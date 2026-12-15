@@ -460,6 +460,7 @@ pub fn show(
                 .show_separator_line(false)
                 .frame(flush(0, SP_1 as i8));
             let mut lane_summary_shown = false;
+            let mut lane_question_row = false;
             let mut composer_and_status = |ui: &mut Ui| {
                     // The band, or the questions when there is none, sits flush on the
                     // composer, as in the embedded workbench.
@@ -480,6 +481,7 @@ pub fn show(
                         effects,
                     );
                     lane_summary_shown = room.as_ref().is_some_and(|room| room.lane_summary);
+                    lane_question_row = room.as_ref().is_some_and(|room| room.lane_question_row);
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
                     let show_status = |ui: &mut Ui| {
                         status_strip(
@@ -522,10 +524,25 @@ pub fn show(
                     // editor itself extends below the screen. Otherwise an overflowing
                     // bottom panel moves its reported top down into the composer.
                     let top = ui.cursor().top();
+                    let allocated = ui.max_rect().height();
                     let mut child = ui.new_child(egui::UiBuilder::new().id_salt("compact-composer"));
                     composer_and_status(&mut child);
                     let mut used = child.min_rect();
+                    let natural_height = used.height();
                     used.max.y = used.max.y.min(top + space.height);
+                    if compact_lane {
+                        let key = composer_id.with("compact-lane-panel-height");
+                        let changed = ui.data_mut(|data| {
+                            let prior = data.get_temp::<f32>(key);
+                            data.insert_temp(key, natural_height);
+                            prior.is_none_or(|prior| (prior - natural_height).abs() > 0.5)
+                        });
+                        // Recovering from an extremely short viewport can release
+                        // the previous cap without changing the intrinsic height.
+                        if changed || (used.height() - allocated).abs() > 0.5 {
+                            redraw_compact_lane(ui, "lane composer and status height changed");
+                        }
+                    }
                     ui.advance_cursor_after_rect(used);
                 } else {
                     composer_and_status(ui);
@@ -548,18 +565,22 @@ pub fn show(
                 // must not push the input below the viewport when the keyboard opens.
                 // Give the header at most half of what remains, leaving the questions their
                 // least share of the conversation (and at least a finger's height).
-                if lane_summary_shown && ui.available_height() >= TOUCH_TARGET {
-                    let phase = thread_phase(io.cache, &thread, root, activity);
-                    let stalled = io.cache.threads.get(thread.as_str())
-                        .is_some_and(|view| view.lane_delivery_scan_stalled);
-                    compact_lane::lane_summary(
-                        ui,
-                        lane.as_ref().map(|(_, card)| card),
-                        phase,
-                        stalled,
-                        &mut open.header,
-                        |ui| compact_lane::stop(ui, stop.as_ref(), !io.sync_shown, effects),
-                    );
+                if lane_summary_shown {
+                    if ui.available_height() < TOUCH_TARGET {
+                        redraw_compact_lane(ui, "lane summary is waiting for the composer panel");
+                    } else {
+                        let phase = thread_phase(io.cache, &thread, root, activity);
+                        let stalled = io.cache.threads.get(thread.as_str())
+                            .is_some_and(|view| view.lane_delivery_scan_stalled);
+                        compact_lane::lane_summary(
+                            ui,
+                            lane.as_ref().map(|(_, card)| card),
+                            phase,
+                            stalled,
+                            &mut open.header,
+                            |ui| compact_lane::stop(ui, stop.as_ref(), !io.sync_shown, effects),
+                        );
+                    }
                 }
                 let remaining = ui.available_height();
                 let header_room = if questions.is_empty() {
@@ -577,6 +598,11 @@ pub fn show(
                     } else {
                         room
                     }
+                };
+                let header_room = if lane_question_row {
+                    header_room.min((remaining - TOUCH_TARGET - ui.spacing().item_spacing.y).max(0.0))
+                } else {
+                    header_room
                 };
                 if header_room > 0.0 && (!compact_lane || open.header) {
                     egui::ScrollArea::vertical()
@@ -601,6 +627,11 @@ pub fn show(
                 let share = |part: f32| remaining - conversation_height * part;
                 share(questions::card::DOCK_MAX)
                     .max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
+            };
+            let band_room = if lane_question_row {
+                band_room.min(remaining - TOUCH_TARGET)
+            } else {
+                band_room
             };
             if band_shown {
                 egui::Panel::bottom(composer_id.with("progress"))
@@ -630,17 +661,26 @@ pub fn show(
                     });
             }
             if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
-                egui::Panel::bottom(composer_id.with("legacy-questions"))
+                let panel = egui::Panel::bottom(composer_id.with("legacy-questions"))
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(flush(SP_1 as i8, 0))
-                    .show(ui, |ui| questions::card::legacy_notice(ui, io.cache, Some(&thread)));
+                    .frame(flush(SP_1 as i8, 0));
+                let panel = if lane_question_row {
+                    panel.max_size((ui.available_height() - TOUCH_TARGET).max(0.0))
+                } else {
+                    panel
+                };
+                panel.show(ui, |ui| questions::card::legacy_notice(ui, io.cache, Some(&thread)));
+            }
+            let question_row_ready = lane_question_row && ui.available_height() >= TOUCH_TARGET;
+            if lane_question_row && !question_row_ready {
+                redraw_compact_lane(ui, "lane question row is waiting for the footer panels");
             }
             // An already opened dock must still lay out its fields when the keyboard
             // clips it. A closed dock has no fields: omit it rather than paint part
             // of a touch target beside the warning and Send.
             if !questions.is_empty()
-                && (!compact_lane || open.questions || ui.available_height() >= TOUCH_TARGET)
+                && (!compact_lane || open.questions || question_row_ready)
             {
                 // Read once the composer, the band and the notice have their height: inside its
                 // panel the height is the panel's own, from the last frame. The questions never
@@ -713,6 +753,11 @@ pub fn show(
                 });
         });
     });
+}
+
+fn redraw_compact_lane(ui: &Ui, reason: &'static str) {
+    ui.ctx().request_discard(reason);
+    ui.ctx().request_repaint();
 }
 
 /// A run tab and the phase its badge follows with whether it is unread.

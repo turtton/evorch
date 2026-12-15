@@ -4,6 +4,8 @@ use egui::{Align, Id, Layout, Rect, Response, RichText, Sense, Ui, UiBuilder, ve
 use workbench_protocol::commands::ObservedStop;
 use workbench_protocol::ids::ThreadId;
 
+pub(super) mod budget;
+
 use super::{Activity, StatusUsage, StopChat, stop_action, thread_phase, wall_text};
 use crate::core_client::cache::Cache;
 use crate::core_client::features::lanes::LaneCardView;
@@ -90,16 +92,39 @@ pub(in crate::core_client) fn warning_chip(ui: &mut Ui, label: &str, meaning: &s
     badge(ui, label, p.WARNING_FG, p.WARNING_SURFACE).on_hover_text(meaning);
 }
 
+pub(super) fn stop_label(stop: &StopChat) -> &'static str {
+    match stop.expected {
+        ObservedStop::RootOnly => "Stop",
+        _ => "Stop agents",
+    }
+}
+
+pub(super) fn action_width(ui: &Ui, label: &str) -> f32 {
+    let text = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    (text.size().x + 2.0 * ui.spacing().button_padding.x).max(TOUCH_TARGET)
+}
+
 pub(super) fn stop(ui: &mut Ui, stop: Option<&StopChat>, enabled: bool, effects: &mut Vec<Effect>) {
     if let Some(stop) = stop {
-        let label = match stop.expected {
-            ObservedStop::RootOnly => "Stop",
-            _ => "Stop agents",
-        };
-        let button = egui::Button::new(RichText::new(label).color(palette().ERROR_FG))
+        let button = egui::Button::new(RichText::new(stop_label(stop)).color(palette().ERROR_FG))
             .fill(palette().ERROR_SURFACE)
             .min_size(egui::Vec2::splat(TOUCH_TARGET));
-        if ui.add_enabled(enabled, button).clicked() {
+        let key = Id::unique(("compact-lane-stop", &stop.thread));
+        let frame = ui.ctx().cumulative_frame_nr();
+        if ui.add_enabled(enabled, button).clicked()
+            && ui.data_mut(|data| {
+                if data.get_temp::<u64>(key) == Some(frame) {
+                    return false;
+                }
+                data.insert_temp(key, frame);
+                true
+            })
+        {
             effects.push(Effect::send(stop_action(stop)));
         }
     }
@@ -183,7 +208,7 @@ pub(super) fn status(
         *open = !*open;
     }
     let line = TOUCH_TARGET;
-    if *open && room >= TOUCH_TARGET + line {
+    if *open && room >= TOUCH_TARGET + ui.spacing().item_spacing.y + line {
         let current = super::current_root(cache, thread, root).filter(|run| &run.thread == thread);
         egui::ScrollArea::horizontal()
             .id_salt("compact-lane-status")

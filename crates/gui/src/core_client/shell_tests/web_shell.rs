@@ -1498,6 +1498,335 @@ fn the_lane_yolo_warning_and_send_fit_above_a_landscape_keyboard() {
     check_yolo_warning_in_a_short_touch_view(true);
 }
 
+#[test]
+fn the_first_stop_tap_works_after_the_lane_status_row_loses_room() {
+    use workbench_protocol::namespaces::ExecutionCommand;
+
+    let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+    let mut screen = web_screen_from(egui::vec2(844.0, 390.0), web, |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+        shared.cache.questions.clear();
+        shared.cache.approvals.clear();
+        shared.cache.runs.get_mut("run-1").unwrap().phase = RunPhase::Running;
+    });
+    screen.settle();
+    dom.type_text("composer", "hello");
+    for (before, after) in [(275.0, 235.0), (260.0, 220.0)] {
+        screen.harness.set_size(egui::vec2(844.0, before));
+        screen.harness.run();
+        if before == 275.0 {
+            screen.harness.get_by_label("Show status details");
+        }
+        screen.harness.set_size(egui::vec2(844.0, after));
+        screen.harness.run();
+        if before == 275.0 {
+            assert!(
+                screen
+                    .harness
+                    .query_by_label("Show status details")
+                    .is_none()
+            );
+        }
+        let button = screen.harness.get_by_label("Stop").rect();
+        assert_eq!(screen.harness.query_all_by_label("Stop").count(), 1);
+        assert!(button.height() >= 44.0 && button.width() >= 44.0 && button.bottom() <= after);
+        let at = button.center();
+        screen.harness.hover_at(at);
+        screen.harness.drag_at(at);
+        screen.harness.run();
+        screen.harness.drop_at(at);
+        let sent = screen.settle();
+        assert_eq!(
+            commands(&sent)
+                .iter()
+                .filter(|command| matches!(
+                    command,
+                    Command::Execution(ExecutionCommand::StopChat(_))
+                ))
+                .count(),
+            1,
+        );
+    }
+}
+
+#[test]
+fn the_lane_inline_composer_keeps_its_editor_and_essential_actions() {
+    check_lane_inline_composer(false);
+}
+
+#[test]
+fn the_lane_inline_composer_fits_queue_and_stop_agents_together() {
+    check_lane_inline_composer(true);
+}
+
+fn check_lane_inline_composer(subagents: bool) {
+    use workbench_protocol::namespaces::{
+        settings::SandboxEscalationMode,
+        workspace::{ThreadReviewOrigin, ThreadSandboxReview},
+    };
+    let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+    let mut screen = web_screen_from(PHONE, web, |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+        shared.cache.questions.clear();
+        shared.cache.approvals.clear();
+        shared.cache.runs.get_mut("run-1").unwrap().phase = if subagents {
+            RunPhase::Cancelled
+        } else {
+            RunPhase::Running
+        };
+        if subagents {
+            shared.cache.runs.insert(
+                "run-child".into(),
+                view(json!({
+                    "id": "run-child", "thread": "thr-1", "parent_run": "run-1",
+                    "role": "worker", "phase": "running", "revision": "1",
+                })),
+            );
+            // The thread still has an active root while its current root is cancelled.
+            // The older root makes this Queue, but Stop targets the current root's child.
+            shared.cache.runs.insert(
+                "run-other".into(),
+                view(json!({
+                    "id": "run-other", "thread": "thr-1",
+                    "role": "worker", "phase": "running", "revision": "1",
+                })),
+            );
+        }
+    });
+    screen.settle_with(&|_, reply| {
+        if let WorkspaceReply::ThreadDetail(detail) = reply {
+            detail.sandbox_review = Some(ThreadSandboxReview {
+                value: composer::review_value(SandboxEscalationMode::Yolo),
+                origin: ThreadReviewOrigin::Inherited,
+            });
+            detail.root_run = Some(RunId::new("run-1").unwrap());
+        }
+    });
+    dom.type_text("composer", "続けてください");
+    screen.harness.run();
+    screen.harness.get_by_label("Message settings").click();
+    screen.harness.run();
+    screen.harness.get_by_label_contains("Role:");
+    let label = if subagents { "Stop agents" } else { "Stop" };
+    for (width, height) in [(320.0, 220.0), (360.0, 200.0), (320.0, 220.0)] {
+        screen.harness.set_size(egui::vec2(width, height));
+        screen.harness.run();
+        let message = dom.field("composer").unwrap();
+        let send = dom.button("composer-send").unwrap();
+        let stop = screen.harness.get_by_label(label).rect();
+        assert_eq!(message.rect, message.shown);
+        assert!(
+            message.shown.width() >= 96.0,
+            "Message at {width}×{height}: {message:?}"
+        );
+        assert_eq!(send.rect, send.shown);
+        assert!(send.enabled && send.label == "Queue");
+        assert!(send.rect.top() < message.rect.bottom());
+        assert_eq!(screen.harness.query_all_by_label(label).count(), 1);
+        assert!(stop.height() >= 44.0 && stop.width() >= 44.0 && stop.bottom() <= height);
+        let (warning, clip) = painted_text_bounds(&screen, "Starts in Yolo.").unwrap();
+        assert!(clip.contains_rect(warning) && warning.bottom() <= message.rect.top());
+        screen.harness.run_steps(2);
+        assert_eq!(dom.field("composer").unwrap().shown, message.shown);
+        assert_eq!(dom.button("composer-send").unwrap().shown, send.shown);
+        assert_eq!(screen.harness.get_by_label(label).rect(), stop);
+        if subagents && width == 320.0 {
+            assert!(screen.harness.query_by_label_contains("Role:").is_none());
+        }
+    }
+    if subagents {
+        screen.harness.set_size(egui::vec2(280.0, 220.0));
+        screen.harness.run();
+        assert!(dom.field("composer").unwrap().shown.width() < 96.0);
+        let queue = dom.button("composer-send").unwrap();
+        assert_eq!(queue.rect, queue.shown);
+        assert_eq!(queue.label, "Queue");
+        assert!(!queue.enabled);
+        dom.press_button("composer-send");
+        dom.press_submit("composer");
+        assert!(commands(&screen.settle()).is_empty());
+    }
+    screen.harness.set_size(egui::vec2(320.0, 105.0));
+    screen.harness.run();
+    assert!(!dom.button("composer-send").unwrap().enabled);
+    dom.press_button("composer-send");
+    dom.press_submit("composer");
+    screen.press(egui::Key::Enter);
+    assert!(commands(&screen.settle()).is_empty());
+    assert_eq!(dom.value("composer"), "続けてください");
+}
+
+#[test]
+fn the_compact_lane_settles_after_keyboard_height_changes_without_another_input() {
+    use workbench_protocol::namespaces::{
+        ExecutionCommand,
+        settings::SandboxEscalationMode,
+        workspace::{ThreadReviewOrigin, ThreadSandboxReview},
+    };
+    let portrait = [
+        844.0, 420.0, 360.0, 275.0, 235.0, 220.0, 200.0, 235.0, 275.0, 844.0,
+    ];
+    let landscape = [390.0, 205.0, 155.0, 105.0, 155.0, 205.0, 390.0];
+    for (width, draft, question, open, yolo, restored) in [
+        (320.0, "hello", false, false, false, false),
+        (360.0, "", false, false, false, false),
+        (
+            390.0,
+            "/run test\none\ntwo\nthree\nfour",
+            true,
+            false,
+            true,
+            false,
+        ),
+        (
+            390.0,
+            "one\ntwo\nthree\nfour\nfive",
+            true,
+            true,
+            true,
+            false,
+        ),
+        (844.0, "/run test", false, false, true, false),
+        (844.0, "/run test", false, false, true, true),
+    ] {
+        let heights: &[f32] = if width == 844.0 {
+            &landscape
+        } else {
+            &portrait
+        };
+        let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+        let web = WebShell::default()
+            .with_coarse_pointer(true)
+            .with_route(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+        let mut screen = web_screen_from(egui::vec2(width, heights[0]), web, |shared| {
+            shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+            shared.cache.approvals.clear();
+            shared.cache.runs.get_mut("run-1").unwrap().phase = if restored {
+                RunPhase::Cancelled
+            } else {
+                RunPhase::Running
+            };
+            if question {
+                shared
+                    .cache
+                    .questions
+                    .values_mut()
+                    .for_each(|q| q.blocking = true);
+            } else {
+                shared.cache.questions.clear();
+            }
+            if restored {
+                let draft = shared.drafts.entry("thr-1".into()).or_default();
+                draft.text = "Restored message".into();
+                draft.reattach = crate::core_client::conversation::Reattach::from_counts(1, 1);
+                shared
+                    .attachment_drafts
+                    .insert("thr-1".into(), vec![composer::file("ready", true, false)]);
+            }
+        });
+        screen.settle_with(&|_, reply| {
+            if !yolo {
+                return;
+            }
+            let value = composer::review_value(SandboxEscalationMode::Yolo);
+            match reply {
+                WorkspaceReply::NewThreadDefaults(reply) => reply.sandbox_review = Some(value),
+                WorkspaceReply::ThreadDetail(detail) => {
+                    detail.sandbox_review = Some(ThreadSandboxReview {
+                        value,
+                        origin: ThreadReviewOrigin::Inherited,
+                    });
+                }
+                _ => {}
+            }
+        });
+        dom.set_value("composer", draft);
+        screen.harness.run();
+        if open {
+            for label in ["Show lane details", "Open questions", "Show status details"] {
+                screen.harness.get_by_label(label).click();
+                screen.harness.run();
+            }
+            dom.press_key(egui::Key::F, egui::Modifiers::CTRL);
+            screen.harness.run();
+            assert!(dom.is_visible("find-query"));
+        }
+        let snapshot = |screen: &Screen| {
+            (
+                dom.field("composer").unwrap().shown,
+                dom.button("composer-send").map(|b| (b.shown, b.enabled)),
+                screen
+                    .harness
+                    .query_by_label("Stop")
+                    .map(|stop| stop.rect()),
+                painted_text_bounds(screen, "Blocking"),
+            )
+        };
+        for &h in heights {
+            screen.harness.set_size(egui::vec2(width, h));
+            let frames = screen.harness.run();
+            assert!(frames <= 6, "{width}×{h} needed {frames} frames to settle");
+            let state = snapshot(&screen);
+            screen.harness.run_steps(2);
+            assert_eq!(
+                state,
+                snapshot(&screen),
+                "unstable {width}×{h}, open={open}, restored={restored}"
+            );
+            if question && h >= 360.0 {
+                let (blocking, clip) = state
+                    .3
+                    .unwrap_or_else(|| panic!("missing Blocking at {width}×{h}, open={open}"));
+                assert!(
+                    clip.contains_rect(blocking),
+                    "clipped Blocking at {width}×{h}, open={open}"
+                );
+            }
+            if let Some((send, true)) = state.1 {
+                assert!(state.0.width() >= 96.0 && state.0.height() >= 31.75);
+                assert!(
+                    send.height() >= 44.0 && send.bottom() <= h,
+                    "{width}×{h}: {send:?}"
+                );
+                if yolo {
+                    let (warning, clip) = painted_text_bounds(&screen, "Starts in Yolo.").unwrap();
+                    assert!(clip.contains_rect(warning) && warning.bottom() <= state.0.top());
+                }
+            }
+            if restored {
+                assert!(state.2.is_none(), "a stopped lane does not have Stop");
+            } else if h >= 155.0 {
+                let stop = state
+                    .2
+                    .unwrap_or_else(|| panic!("missing Stop at {width}×{h}, open={open}"));
+                assert_eq!(screen.harness.query_all_by_label("Stop").count(), 1);
+                assert!(stop.width() >= 44.0 && stop.height() >= 44.0 && stop.bottom() <= h);
+                screen.harness.hover_at(stop.center());
+                screen.harness.drag_at(stop.center());
+                screen.harness.run();
+                screen.harness.drop_at(stop.center());
+                let sent = screen.settle();
+                assert_eq!(
+                    commands(&sent)
+                        .iter()
+                        .filter(|command| {
+                            matches!(command, Command::Execution(ExecutionCommand::StopChat(_)))
+                        })
+                        .count(),
+                    1,
+                    "first Stop tap at {width}×{h}, open={open}",
+                );
+            }
+        }
+    }
+}
+
 fn check_yolo_warning_in_a_short_touch_view(lane: bool) {
     use crate::theme::tokens::TOUCH_TARGET;
     use workbench_protocol::namespaces::{

@@ -10,6 +10,7 @@ use workbench_protocol::namespaces::execution::AskBtw;
 use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 use workbench_protocol::{commands::*, ids::*};
 
+use super::compact_lane::{self, budget};
 use super::skills::{self, SkillSend};
 use super::slash::{self, Ctx, OFFERED, Outcome};
 use super::{Activity, ConversationIo, ConversationPane, stop_action};
@@ -261,6 +262,23 @@ pub(super) struct CompactSpace {
 pub(super) struct CompactRoom {
     pub status: f32,
     pub lane_summary: bool,
+    pub lane_question_row: bool,
+}
+
+fn readable_lane_input(ui: &Ui, rect: egui::Rect, min_height: f32) -> bool {
+    let shown = rect.intersect(ui.clip_rect());
+    ui.is_visible()
+        && shown.width() >= budget::MIN_INLINE_INPUT
+        && shown.height() + 0.25 >= min_height
+        // Match the page field's visibility: a canvas popup can cover it even
+        // when the rectangle is inside the viewport.
+        && [shown.center(), shown.left_top(), shown.right_bottom()]
+            .into_iter()
+            .all(|point| {
+                ui.ctx().layer_id_at(point).is_none_or(|layer| {
+                    layer == ui.layer_id() || layer.order < ui.layer_id().order
+                })
+            })
 }
 
 /// Returns the vertical space left for status in a compact conversation.
@@ -375,7 +393,7 @@ pub(super) fn composer(
         .inner_margin(egui::vec2(SP_3, SP_2));
     let frame_margin = frame.total_margin().sum().y;
     let mut question_room = 0.0;
-    let mut summary_room = 0.0;
+    let mut lane_summary = false;
     let frame = frame.show(ui, |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_1);
@@ -498,16 +516,24 @@ pub(super) fn composer(
                     super::queue::reattach_hint(ui, io, thread);
                 }
             };
-            let mut stacked = lane;
+            let mut stacked = false;
             let mut send_fits = true;
-            let wanted = if let Some(space) = compact_space {
+            let wanted = if let Some(space) = compact_space.filter(|space| space.lane) {
+                let fit = budget::height(
+                    space.height - frame_margin - fixed,
+                    wanted,
+                    min_input,
+                    space.preferred_question_room,
+                    space.find_room,
+                );
+                stacked = fit.stacked;
+                send_fits = fit.send_fits;
+                lane_summary = fit.summary;
+                request_model_lists(pane, effects);
+                fit.input
+            } else if let Some(space) = compact_space {
                 let room = space.height - frame_margin;
-                let stack_extra = SP_1 + TOUCH_TARGET;
-                // If a phone has almost no height above its keyboard, put the editor
-                // beside Send instead of letting the second row spill off screen.
-                stacked = lane && room - fixed >= TOUCH_TARGET + stack_extra;
-                let min_row = TOUCH_TARGET + if stacked { stack_extra } else { 0.0 };
-                send_fits = !lane || room - fixed >= min_row;
+                let min_row = min_input.max(TOUCH_TARGET);
                 // Give questions only what is left after the *wrapped* notices
                 // and the minimum editor/action row, not a fixed estimate.
                 question_room = space
@@ -518,9 +544,7 @@ pub(super) fn composer(
                 // instead of displacing it. Long drafts scroll inside the textarea when
                 // the keyboard leaves less room than their measured height.
                 let controls_room = ((room - fixed - min_row - SP_1) * 0.5).max(0.0);
-                let used = if lane {
-                    if stacked { stack_extra } else { 0.0 }
-                } else if controls_room > 0.0 {
+                let used = if controls_room > 0.0 {
                     let scroll = egui::ScrollArea::vertical()
                         .id_salt("composer-controls")
                         .min_scrolled_height(0.0)
@@ -533,17 +557,12 @@ pub(super) fn composer(
                 };
                 // Keep an open picker's reads alive even if no settings row fits.
                 request_model_lists(pane, effects);
-                let wanted = wanted.min((room - fixed - used).max(min_input));
-                let summary_with_find = TOUCH_TARGET + SP_1 + space.find_room;
-                if lane && room - fixed - used - wanted.max(TOUCH_TARGET) >= summary_with_find {
-                    summary_room = summary_with_find;
-                }
-                wanted
+                wanted.min((room - fixed - used).max(min_input))
             } else {
                 controls(ui, pane, io, effects);
                 wanted
             };
-            let slot = stacked.then(|| super::compact_lane::editor_slot(ui, wanted));
+            let slot = stacked.then(|| compact_lane::editor_slot(ui, wanted));
             let (height, align) = if lane {
                 (
                     if stacked {
@@ -558,7 +577,12 @@ pub(super) fn composer(
             };
             let row = egui::vec2(ui.available_width(), height);
             let layout = egui::Layout::left_to_right(align);
-            ui.allocate_ui_with_layout(row, layout, |ui| {
+            let side_reclaim = if lane && !stacked {
+                budget::inline_side_reclaim(row.x)
+            } else {
+                0.0
+            };
+            let mut show_actions_and_input = |ui: &mut Ui| {
                 if !web {
                     attach_button(
                         ui,
@@ -578,7 +602,59 @@ pub(super) fn composer(
                         .attachment_drafts
                         .get(thread.as_str())
                         .is_some_and(|files| !files.is_empty());
+                    let queues = activity.root_active
+                        && !completing
+                        && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
+                    let label = if queues { "Queue" } else { "Send" };
+                    let dom = web_dom::available(ui.ctx());
+                    let settings_menu = input_id.with(("lane-settings", thread));
+                    let settings_open = lane && egui::Popup::is_id_open(ui.ctx(), settings_menu);
+                    let inline = (lane && !stacked).then(|| {
+                        if side_reclaim > 0.0 {
+                            ui.spacing_mut().item_spacing.x = SP_1;
+                        }
+                        let send_width = if dom {
+                            web_dom::button_size(ui.ctx(), label).x
+                        } else {
+                            compact_lane::action_width(ui, label)
+                        };
+                        let stop_width = stop.map_or(0.0, |stop| {
+                            compact_lane::action_width(ui, compact_lane::stop_label(stop))
+                        });
+                        let paste = if dom {
+                            web_dom::button_size(ui.ctx(), "Paste").x
+                        } else {
+                            0.0
+                        };
+                        let calc = |ui: &Ui| {
+                            budget::inline(
+                                ui.available_width(),
+                                send_width,
+                                stop_width,
+                                paste,
+                                ui.spacing().item_spacing.x,
+                                settings_open && side_reclaim == 0.0,
+                            )
+                        };
+                        let layout = calc(ui);
+                        if layout.input < budget::MIN_INLINE_INPUT {
+                            ui.spacing_mut().item_spacing.x = SP_1;
+                            calc(ui)
+                        } else {
+                            layout
+                        }
+                    });
+                    let preview = slot.or_else(|| {
+                        inline.map(|layout| {
+                            let row = ui.available_rect_before_wrap();
+                            egui::Rect::from_min_size(
+                                egui::pos2(row.left(), row.center().y - wanted * 0.5),
+                                egui::vec2(layout.input, wanted),
+                            )
+                        })
+                    });
                     let can_send = send_fits
+                        && preview.is_none_or(|rect| readable_lane_input(ui, rect, min_input))
                         && !pane.model_saving
                         && io.can_send(thread.as_str())
                         && (!draft_text.trim().is_empty() || has_attachments);
@@ -597,20 +673,16 @@ pub(super) fn composer(
                     {
                         effects.push(Effect::send(stop_action(stop)));
                     }
-                    if lane && summary_room == 0.0 {
-                        super::compact_lane::stop(ui, stop, !io.sync_shown, effects);
+                    if lane && !lane_summary {
+                        compact_lane::stop(ui, stop, !io.sync_shown, effects);
                     }
-                    // A slash command is carried out at once, even while the root works.
-                    let queues = activity.root_active
-                        && !completing
-                        && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
-                    let dom = crate::core_client::web_shell::dom::available(ui.ctx());
                     if dom {
                         // The page's own buttons: a press on them does not take the keyboard
                         // from the text input, which a button of the canvas would.
-                        let label = if queues { "Queue" } else { "Send" };
                         send |= web_dom_button(ui, SEND_KEY, label, send_enabled, true, None);
-                        web_dom_button(ui, PASTE_KEY, "Paste", true, false, Some(INPUT_KEY));
+                        if inline.is_none_or(|layout| layout.paste) {
+                            web_dom_button(ui, PASTE_KEY, "Paste", true, false, Some(INPUT_KEY));
+                        }
                     } else {
                         let send_button = if lane {
                             ui.add_enabled(
@@ -631,15 +703,16 @@ pub(super) fn composer(
                         };
                         send |= send_button.clicked();
                     }
-                    let expand = if lane {
-                        let expand = super::compact_lane::control(
+                    let expand = lane
+                        && inline.is_none_or(|layout| layout.expand)
+                        && compact_lane::control(
                             ui,
                             icons::CORNERS_OUT,
                             "Edit message full screen",
                         )
                         .clicked();
-                        let settings =
-                            super::compact_lane::control(ui, icons::GEAR, "Message settings");
+                    if lane && inline.is_none_or(|layout| layout.settings) {
+                        let settings = compact_lane::control(ui, icons::GEAR, "Message settings");
                         // The settings row owns the model picker's modal. Closing its
                         // popup on a click inside that modal would also hide the picker.
                         let close = if ui.memory(|memory| memory.top_modal_layer().is_some()) {
@@ -648,15 +721,18 @@ pub(super) fn composer(
                             egui::PopupCloseBehavior::CloseOnClickOutside
                         };
                         egui::Popup::menu(&settings)
+                            .id(settings_menu)
                             .close_behavior(close)
                             .show(|ui| {
                                 ui.spacing_mut().interact_size = egui::Vec2::splat(TOUCH_TARGET);
                                 controls(ui, pane, io, effects);
                             });
-                        expand
-                    } else {
-                        false
-                    };
+                    } else if settings_open {
+                        egui::Popup::close_id(ui.ctx(), settings_menu);
+                        pane.model_picker.close();
+                        ui.ctx().request_discard("lane settings no longer fits");
+                        ui.ctx().request_repaint();
+                    }
                     let mut lane_field;
                     let ui = if let Some(slot) = slot {
                         lane_field = ui.new_child(
@@ -821,12 +897,29 @@ pub(super) fn composer(
                             effects.push(Effect::send(stop_action(stop)));
                         }
                         input.request_focus();
-                    } else if (send || enter) && can_send {
+                    } else if (send || enter)
+                        && can_send
+                        && (!lane || readable_lane_input(ui, input.rect, min_input))
+                    {
                         submit(pane, io, project, thread, role, effects);
                         input.request_focus();
                     }
                 });
-            });
+            };
+            if side_reclaim > 0.0 {
+                // Reclaim the frame's side padding for this row only. Moving the
+                // notices would change their wrapping and the stack threshold.
+                let (_, row) = ui.allocate_space(row);
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("narrow-inline-composer")
+                        .max_rect(row.expand2(egui::vec2(side_reclaim, 0.0)))
+                        .layout(layout),
+                );
+                show_actions_and_input(&mut child);
+            } else {
+                ui.allocate_ui_with_layout(row, layout, show_actions_and_input);
+            }
         });
     });
     if (measured - stored).abs() > 0.5 {
@@ -855,9 +948,24 @@ pub(super) fn composer(
             ui.ctx().request_repaint();
         }
     }
-    compact_space.map(|space| CompactRoom {
-        status: space.height - question_room - summary_room - height,
-        lane_summary: summary_room > 0.0,
+    compact_space.map(|space| {
+        let summary_and_find = if lane_summary {
+            budget::summary_room(space.find_room)
+        } else if lane {
+            space.find_room
+        } else {
+            0.0
+        };
+        let left = space.height - height - summary_and_find;
+        let lane_question_row = lane && space.preferred_question_room > 0.0 && left >= TOUCH_TARGET;
+        if lane_question_row {
+            question_room = TOUCH_TARGET;
+        }
+        CompactRoom {
+            status: left - question_room,
+            lane_summary,
+            lane_question_row,
+        }
     })
 }
 
