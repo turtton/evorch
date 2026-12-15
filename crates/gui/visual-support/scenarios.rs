@@ -79,6 +79,10 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         ],
     },
     ScenarioSpec {
+        id: "long-transcript",
+        required: &["Latest message in the long transcript", "Message"],
+    },
+    ScenarioSpec {
         id: "sidebar-categories",
         required: &[
             "Category Work",
@@ -150,6 +154,14 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
 const SHELL_TAIL: &str =
     "Compiling auth v0.1.0\nCompiling session v0.1.0\nFinished `release` profile in 12.3s";
 const SHELL_JOB_UID: &str = "uid-fixture";
+
+fn page<T>(items: Vec<T>) -> Page<T> {
+    Page {
+        items,
+        next_cursor: None,
+        snapshot_revision: Revision(1),
+    }
+}
 
 pub fn size() -> (u32, u32) {
     (WIDTH as u32, HEIGHT as u32)
@@ -301,10 +313,10 @@ fn populated(attention: bool) -> Shared {
     } else {
         "`next` を使うように変更し、テストもすべて成功しました。"
     };
-    cache.history_asked("thr-1"); // The fixture starts with its first page already read.
-    cache.history.insert(
-        "thr-1".into(),
-        vec![
+    // Use the same entry point as a real reply so transcript rows have layout revisions.
+    cache.history_page(
+        "thr-1",
+        page(vec![
             message(0, "user", "ログイン後のページが、`next` を指定しても `/home` になります。直してください。"),
             message(
                 1,
@@ -314,7 +326,8 @@ fn populated(attention: bool) -> Shared {
             message(2, "tool", "exit code: 0\nsrc/auth/login.rs:42: redirect_to(\"/home\")"),
             message(3, "tool", "--- a/src/auth/login.rs\n+++ b/src/auth/login.rs\n-redirect_to(\"/home\")\n+redirect_to(next.unwrap_or(\"/home\"))"),
             message(4, "assistant", closing),
-        ],
+        ]),
+        false,
     );
     if attention {
         let question: QuestionView = view(json!({
@@ -346,13 +359,6 @@ fn answer(
     attention: bool,
     categories: bool,
 ) -> Result<WorkspaceReply, String> {
-    fn page<T>(items: Vec<T>) -> Page<T> {
-        Page {
-            items,
-            next_cursor: None,
-            snapshot_revision: Revision(1),
-        }
-    }
     Ok(match query {
         // The categories scenario: the second project in a category, an empty one after it.
         WorkspaceQuery::GetProjectLayout {} => {
@@ -697,6 +703,27 @@ impl Built {
         }
     }
 
+    /// Enough stable text above the viewport to exercise offscreen reuse at capture time.
+    fn show_long_transcript(&mut self) {
+        const EARLIER_ROWS: u64 = 128;
+        let mut history: Vec<_> = (0..EARLIER_ROWS)
+            .map(|index| {
+                let role = if index % 2 == 0 { "user" } else { "assistant" };
+                message(index, role, &format!("Earlier message {}", index + 1))
+            })
+            .collect();
+        history.push(message(
+            EARLIER_ROWS,
+            "user",
+            "Latest message in the long transcript",
+        ));
+        self.shared
+            .lock()
+            .expect("the fixture is not poisoned")
+            .cache
+            .history_page("thr-1", page(history), false);
+    }
+
     /// A first turn whose calls fold once the person writes again, and a second turn whose
     /// calls stay in sight with one that failed.
     fn show_tool_calls(&mut self) {
@@ -714,8 +741,7 @@ impl Built {
             .lock()
             .expect("the fixture is not poisoned")
             .cache
-            .history
-            .insert("thr-1".into(), history);
+            .history_page("thr-1", page(history), false);
     }
 
     /// thr-1 with two completed turns and two forks of the first, the second of which is
@@ -730,11 +756,6 @@ impl Built {
                     "context_len": len.map(|len| len.to_string()),
                 }))
             };
-        let page = |items: Vec<CommittedMessage>| Page {
-            items,
-            next_cursor: None,
-            snapshot_revision: Revision(1),
-        };
         let fork = |id: &str, title: &str| -> ThreadSummary {
             view(json!({
                 "id": id, "project": "proj-1", "title": title, "state": "idle",
@@ -839,7 +860,7 @@ impl Built {
             observed_seq: 0,
         };
         let mut shared = self.shared.lock().expect("the fixture is not poisoned");
-        shared.cache.history.insert("thr-1".into(), history);
+        shared.cache.history_page("thr-1", page(history), false);
         shared.cache.shell_jobs.insert(job);
     }
 
@@ -1291,6 +1312,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     }
     if id == "branch-versions" {
         built.show_branch_versions();
+    }
+    if id == "long-transcript" {
+        built.show_long_transcript();
     }
     if id == "tool-calls" {
         built.show_tool_calls();
