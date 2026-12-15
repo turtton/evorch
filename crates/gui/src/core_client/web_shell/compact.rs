@@ -608,92 +608,6 @@ fn visible_rows(ui: &mut Ui, ids: &[ThreadId], mut row: impl FnMut(&mut Ui, &Thr
     skip(ui, ids.len() - end);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use workbench_protocol::events::SnapshotItem;
-
-    fn thread(id: &str, project: &str, updated_at: &str) -> SnapshotItem {
-        serde_json::from_value(serde_json::json!({
-            "type": "thread",
-            "payload": {
-                "id": id, "project": project, "title": id, "state": "idle",
-                "revision": "1", "updated_at": updated_at
-            }
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn thread_order_follows_the_current_cut_and_breaks_timestamp_ties_by_id() {
-        let mut cache = Cache::default();
-        cache.snapshot(thread("a", "p", "1"));
-        cache.snapshot(thread("b", "p", "1"));
-        cache.snapshot(thread("c", "p", "2"));
-        cache.snapshot(thread("d", "other", "3"));
-        let project = ProjectId::new("p").unwrap();
-        let ordered = |lists: &ThreadLists| {
-            lists.projects[&project]
-                .live
-                .iter()
-                .map(ThreadId::to_string)
-                .collect::<Vec<_>>()
-        };
-        let mut lists = ThreadLists::default();
-        lists.refresh(&cache, None);
-        assert_eq!(ordered(&lists), ["c", "a", "b"]);
-
-        let SnapshotItem::Thread(thread) = thread("b", "p", "4") else {
-            unreachable!()
-        };
-        let cursor = |seq| {
-            serde_json::from_value(serde_json::json!({"core_epoch": "7", "sequence": seq})).unwrap()
-        };
-        cache.at(cursor("1"));
-        assert!(cache.event(workbench_protocol::events::EventEnvelope {
-            subscription_id: workbench_protocol::ids::SubscriptionId::new("sub").unwrap(),
-            cursor: cursor("2"),
-            caused_by_request_id: None,
-            event: workbench_protocol::events::UiEvent::Workspace(
-                workbench_protocol::namespaces::WorkspaceEvent::ThreadChanged { thread },
-            ),
-        }));
-        lists.refresh(&cache, None);
-        assert_eq!(ordered(&lists), ["b", "c", "a"]);
-
-        lists.refresh(&Cache::default(), None);
-        assert!(lists.projects.is_empty());
-    }
-
-    #[test]
-    fn skipping_rows_preserves_height_and_positions_without_visiting_offscreen_rows() {
-        let ids: Vec<_> = (0..2000)
-            .map(|i| ThreadId::new(format!("thread-{i}")).unwrap())
-            .collect();
-        egui::__run_test_ui(|ui| {
-            let width = ui.available_width();
-            let size = vec2(width, TOUCH_TARGET);
-            let cursor = ui.cursor().top();
-            let stride = TOUCH_TARGET + ui.spacing().item_spacing.y;
-            let inset = 996.0 * stride + 1.0;
-            ui.set_clip_rect(Rect::from_min_size(
-                egui::pos2(ui.clip_rect().left(), cursor + inset),
-                vec2(width, stride * 4.0),
-            ));
-            let mut visited = 0;
-            visible_rows(ui, &ids, |ui, id| {
-                let i: usize = id.as_str()["thread-".len()..].parse().unwrap();
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                assert_eq!(rect.top(), cursor + stride * i as f32);
-                assert!((995..=1001).contains(&i));
-                visited += 1;
-            });
-            assert_eq!(visited, 7);
-            assert_eq!(ui.cursor().top(), cursor + stride * ids.len() as f32);
-        });
-    }
-}
-
 fn threads(
     ui: &mut Ui,
     viewer: &mut Viewer<'_, '_>,
@@ -935,5 +849,91 @@ fn thread_menu(
     {
         ui.ctx().copy_text(thread.id.to_string());
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_protocol::events::SnapshotItem;
+
+    fn thread(id: &str, project: &str, updated_at: &str) -> SnapshotItem {
+        serde_json::from_value(serde_json::json!({
+            "type": "thread",
+            "payload": {
+                "id": id, "project": project, "title": id, "state": "idle",
+                "revision": "1", "updated_at": updated_at
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn thread_order_follows_the_current_cut_and_breaks_timestamp_ties_by_id() {
+        let mut cache = Cache::default();
+        cache.snapshot(thread("a", "p", "1"));
+        cache.snapshot(thread("b", "p", "1"));
+        cache.snapshot(thread("c", "p", "2"));
+        cache.snapshot(thread("d", "other", "3"));
+        let project = ProjectId::new("p").unwrap();
+        let ordered = |lists: &ThreadLists| {
+            lists.projects[&project]
+                .live
+                .iter()
+                .map(ThreadId::to_string)
+                .collect::<Vec<_>>()
+        };
+        let mut lists = ThreadLists::default();
+        lists.refresh(&cache, None);
+        assert_eq!(ordered(&lists), ["c", "a", "b"]);
+
+        let SnapshotItem::Thread(thread) = thread("b", "p", "4") else {
+            unreachable!()
+        };
+        let cursor = |seq| {
+            serde_json::from_value(serde_json::json!({"core_epoch": "7", "sequence": seq})).unwrap()
+        };
+        cache.at(cursor("1"));
+        assert!(cache.event(workbench_protocol::events::EventEnvelope {
+            subscription_id: workbench_protocol::ids::SubscriptionId::new("sub").unwrap(),
+            cursor: cursor("2"),
+            caused_by_request_id: None,
+            event: workbench_protocol::events::UiEvent::Workspace(
+                workbench_protocol::namespaces::WorkspaceEvent::ThreadChanged { thread },
+            ),
+        }));
+        lists.refresh(&cache, None);
+        assert_eq!(ordered(&lists), ["b", "c", "a"]);
+
+        lists.refresh(&Cache::default(), None);
+        assert!(lists.projects.is_empty());
+    }
+
+    #[test]
+    fn skipping_rows_preserves_height_and_positions_without_visiting_offscreen_rows() {
+        let ids: Vec<_> = (0..2000)
+            .map(|i| ThreadId::new(format!("thread-{i}")).unwrap())
+            .collect();
+        egui::__run_test_ui(|ui| {
+            let width = ui.available_width();
+            let size = vec2(width, TOUCH_TARGET);
+            let cursor = ui.cursor().top();
+            let stride = TOUCH_TARGET + ui.spacing().item_spacing.y;
+            let inset = 996.0 * stride + 1.0;
+            ui.set_clip_rect(Rect::from_min_size(
+                egui::pos2(ui.clip_rect().left(), cursor + inset),
+                vec2(width, stride * 4.0),
+            ));
+            let mut visited = 0;
+            visible_rows(ui, &ids, |ui, id| {
+                let i: usize = id.as_str()["thread-".len()..].parse().unwrap();
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                assert_eq!(rect.top(), cursor + stride * i as f32);
+                assert!((995..=1001).contains(&i));
+                visited += 1;
+            });
+            assert_eq!(visited, 7);
+            assert_eq!(ui.cursor().top(), cursor + stride * ids.len() as f32);
+        });
     }
 }
