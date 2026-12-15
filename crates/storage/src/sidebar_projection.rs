@@ -3,6 +3,7 @@
 use crate::{
     StorageError,
     lanes::LaneRecord,
+    lenient::{Lenient, Skipped},
     threads::{ThreadUpsert, ThreadWriter},
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -131,12 +132,29 @@ impl crate::StorageHandle {
 }
 
 impl crate::Database {
-    /// The read-only equivalent of [`crate::StorageHandle::unlisted_lane_threads`].
-    pub fn unlisted_lane_threads(
+    /// Like [`crate::StorageHandle::unlisted_lane_threads`], omitting unlisted
+    /// lanes whose lane or thread row no longer decodes.
+    pub fn unlisted_lane_threads_lenient(
         &self,
         listed: Vec<String>,
-    ) -> Result<Vec<(LaneRecord, Option<crate::threads::ThreadRow>)>, StorageError> {
-        unlisted_lane_threads(&self.conn, listed)
+    ) -> Result<Lenient<Vec<UnlistedLane>>, StorageError> {
+        let listed: std::collections::BTreeSet<_> = listed.into_iter().collect();
+        let mut unlisted = Vec::new();
+        let mut skipped = Skipped::default();
+        for id in crate::repo::lanes::live_thread_ids(&self.conn)? {
+            if listed.contains(&id) {
+                continue;
+            }
+            let Some(Some(lane)) =
+                skipped.row(crate::repo::lanes::get_by_thread(&self.conn, &id))?
+            else {
+                continue;
+            };
+            if let Some(row) = skipped.row(crate::repo::threads::get(&self.conn, &id))? {
+                unlisted.push((lane, row));
+            }
+        }
+        Ok(skipped.finish(unlisted))
     }
 
     /// One short, consistent observation of the live lane links on a saved
@@ -191,6 +209,8 @@ impl crate::Database {
         membership_snapshot(&self.conn, thread_ids)
     }
 }
+
+type UnlistedLane = (LaneRecord, Option<crate::threads::ThreadRow>);
 
 fn unlisted_lane_threads(
     conn: &rusqlite::Connection,

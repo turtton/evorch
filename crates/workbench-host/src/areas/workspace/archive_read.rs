@@ -164,8 +164,9 @@ impl SidebarArchiveReader {
                 .map(|t| t.id.to_string())
                 .collect();
             for (lane, thread) in db
-                .unlisted_lane_threads(listed)
+                .unlisted_lane_threads_lenient(listed)
                 .map_err(|e| e.to_string())?
+                .value
             {
                 Service::materialize_lane(&mut document.sidebar, &lane, thread.as_ref(), &|id| {
                     deleted.contains_thread(id)
