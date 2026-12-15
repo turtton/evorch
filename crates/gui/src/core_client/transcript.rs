@@ -487,7 +487,9 @@ pub(super) fn render_transcript(
         data.insert_temp(find_mode, find.is_some());
         previous.is_some_and(|was| was != find.is_some())
     });
+    let mut layout_offset = 0.0;
     let output = scroll.show_viewport(ui, |ui, viewport| {
+        layout_offset = viewport.min.y;
         view.origin = ui.cursor().min.y;
         view.top = ui.clip_rect().min.y;
         #[cfg(test)]
@@ -693,7 +695,17 @@ pub(super) fn render_transcript(
     // content came or went in this frame), instead of one frame later. A first or an offset-moving
     // pass is already redone, and a held display is not followed.
     if !read_only && before.is_some() && !shifted {
-        follow_end::settle(ui, &output, laid_out_at);
+        // The Web compares physical pixels at fractional DPR. Do not reconstruct the
+        // offset from rounded screen coordinates for that comparison.
+        follow_end::settle(
+            ui,
+            &output,
+            if bodies.web {
+                layout_offset
+            } else {
+                laid_out_at
+            },
+        );
     }
     // Whether the view was above the end it is held to, as the person left it (what a pass that
     // moves the offset sets is where the move puts it, not what egui clamped it to).
@@ -765,14 +777,17 @@ pub(super) fn render_transcript(
     });
     let held = find.is_some_and(FindFrame::revealed) || (held_before && !touched);
     ui.data_mut(|data| data.insert_temp(hold, held));
+    let rerun = ui.ctx().will_discard();
     // The first frame of an area is laid out at the top before it follows the newest
     // message, so it only measures; a page is read from the next frame on.
     if before.is_none() || shifted {
         // What is in view in a frame that is only measured, or thrown away for its offset,
         // is not what the person sees: the next frame asks for what is.
         shell_output::drop_reads(effects, effects_before);
-        ui.ctx().request_repaint();
-    } else if ui.ctx().will_discard() {
+        if !bodies.web || !rerun {
+            ui.ctx().request_repaint();
+        }
+    } else if rerun {
         // A pass that is drawn again (the end of a followed area was settled in it): what it
         // would read is read from the pass that is shown, which asks for it again.
         shell_output::drop_reads(effects, effects_before);
@@ -784,13 +799,9 @@ pub(super) fn render_transcript(
         // populated frame was still laid out before egui followed the end.
         let following_first_rows =
             bodies.web && view.previous.is_none() && !above_end && max_offset - laid_out_at > 0.5;
-        if following_first_rows {
+        if following_first_rows && !rerun {
             ui.ctx().request_repaint();
-        } else if before.is_some()
-            && !shifted
-            && !ui.ctx().will_discard()
-            && !bodies.pending.is_empty()
-        {
+        } else if before.is_some() && !shifted && !rerun && !bodies.pending.is_empty() {
             effects.push(Effect::ReadWebBodies(bodies.pending));
         }
         *requested_bodies = bodies.requested;
@@ -1472,6 +1483,7 @@ mod tests {
         let mut requested = BTreeSet::new();
         let mut draw = |cache: &mut Cache| {
             let mut passes = Vec::new();
+            let mut causes = Vec::new();
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -1481,6 +1493,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    if ui.ctx().current_pass_index() > 0 {
+                        causes.extend(ui.ctx().repaint_causes());
+                    }
                     web.begin_frame(ui.ctx(), super::super::web_shell::Layout::Compact);
                     let mut effects = Vec::new();
                     transcript(
@@ -1513,16 +1528,22 @@ mod tests {
                 },
             );
             output.textures_delta.clear();
-            (output.platform_output.num_completed_passes, passes)
+            (output.platform_output.num_completed_passes, passes, causes)
         };
 
-        let (_, empty) = draw(&mut cache);
+        let no_transcript_repaint = |causes: Vec<egui::RepaintCause>| {
+            assert!(
+                causes.iter().all(|cause| cause.file != file!()),
+                "{causes:?}"
+            );
+        };
+        let (_, empty, _) = draw(&mut cache);
         assert!(empty.iter().all(Vec::is_empty), "{empty:?}");
         cache.history.insert("thr".into(), rows);
-        let (_, measured) = draw(&mut cache);
-        assert!(measured.iter().all(Vec::is_empty), "{measured:?}");
-        let (_, newest) = draw(&mut cache);
-        assert_eq!(newest.concat(), ["body-239"]);
+        let (passes, measured, causes) = draw(&mut cache);
+        assert_eq!(passes, 2);
+        assert_eq!(measured, [vec![], vec!["body-239"]]);
+        no_transcript_repaint(causes);
 
         // Enough older bodies to fill the entire viewport at its stale offset.
         // Once the anchor is restored, those bodies are all above the viewport.
@@ -1531,9 +1552,10 @@ mod tests {
             .get_mut("thr")
             .unwrap()
             .splice(0..0, (0..200).map(unread));
-        let (passes, anchored) = draw(&mut cache);
+        let (passes, anchored, causes) = draw(&mut cache);
         assert!(passes > 1, "the insertion didn't exercise a discarded pass");
         assert!(anchored.iter().all(Vec::is_empty), "{anchored:?}");
+        no_transcript_repaint(causes);
     }
 
     pub(super) fn inline(text: &str) -> serde_json::Value {

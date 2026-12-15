@@ -14,12 +14,25 @@ const composer = '[data-evorch-field=composer]';
 // Runs before the application script in the fixture page. No product code is patched.
 function instrument(displacement) {
   const sample = window.webPerf = {
-    frames: [], keys: [], touches: [], errors: [], wasm: [], firstDraw: null,
+    frames: [], keys: [], commits: [], touches: [], errors: [], wasm: [], firstDraw: null,
     resizeFallback: false, phase: null, scrollMotion: [],
   };
   window.addEventListener('error', event => sample.errors.push(event.message));
   window.addEventListener('unhandledrejection', event => sample.errors.push(String(event.reason)));
   window.addEventListener('securitypolicyviolation', event => sample.errors.push(event.violatedDirective));
+
+  const NativeEventSource = window.EventSource;
+  window.EventSource = class extends NativeEventSource {
+    constructor(...args) {
+      super(...args);
+      // Register first so this timestamp precedes the app's handling of the event.
+      this.addEventListener('ui_event', event => {
+        if (sample.phase === 'commits') {
+          sample.commits.push({ id: event.lastEventId, t: performance.now() });
+        }
+      });
+    }
+  };
 
   let frame, probes = [], canvasContext, previousStrip;
   const measureMotion = () => {
@@ -262,13 +275,13 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     });
     await page.js('document.activeElement.blur()');
     await sleep(530);
-    let finalCommit;
+    const commitIds = [];
     await phase('commits', async () => {
       for (let i = 0; i < commitCount; i++) {
-        finalCommit = fixture.publish(rows + i);
+        commitIds.push(fixture.publish(rows + i));
         await sleep(500);
       }
-      await until(() => lastEvent === finalCommit, 'Missing final committed SSE event');
+      await until(() => lastEvent === commitIds.at(-1), 'Missing final committed SSE event');
     });
     const completed = once(cdp, 'Tracing.tracingComplete', { signal: AbortSignal.timeout(60_000) });
     await cdp.call('Tracing.end');
@@ -281,6 +294,10 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
         browser.keys.at(-1)?.length !== keyCount ||
         (options.scrollInput === 'touch' && browser.touches.filter(e => e.type === 'touchstart').length !== 8)) {
       throw new Error('Not all synthetic key/touch events reached the measured page');
+    }
+    if (browser.commits.length !== commitIds.length ||
+        browser.commits.some(({ id }, i) => id !== commitIds[i])) {
+      throw new Error('Not all measured SSE commits reached the page in order in the commits phase');
     }
     const raw = {
       digest: fixture.digest, diagnostic: fixture.diagnostic, rows, rate, viewport: start.viewport, canvas: start.canvas,

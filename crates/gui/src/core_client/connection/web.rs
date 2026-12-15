@@ -36,3 +36,12 @@ pub use link::{HttpLink, NotResent, Resend, WebCore, WebSubscription};
 pub use serve::{Wake, core_changed, serve};
 pub use store::{KvStore, MemoryStore};
 pub use transport::{EventSource, HttpReply, HttpTransport, NetworkError, SseItem};
+
+#[cfg(test)]
+pub(in crate::core_client) fn apply_live_event_for_test(
+    shared: &std::sync::Arc<std::sync::Mutex<super::super::Shared>>,
+    ctx: &egui::Context,
+    event: workbench_protocol::events::EventEnvelope,
+) {
+    serve::apply_live_event(shared, ctx, event, false);
+}
