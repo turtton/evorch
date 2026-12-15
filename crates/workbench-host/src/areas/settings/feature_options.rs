@@ -322,6 +322,7 @@ pub(super) fn values_of(config: &Config) -> FeatureValues {
         },
         thread_cleanup: ThreadCleanupFeature {
             auto_archive_after_days: retention.auto_archive_after_days,
+            closed_lane_archive_after_days: retention.closed_lane_archive_after_days,
             archived_delete_after_days: retention.archived_delete_after_days,
         },
         idle_compaction: idle_feature_of(&config.compaction.idle, config.compaction.enabled),
@@ -425,6 +426,7 @@ fn edit_of(
             .transpose()?,
         thread_retention: patch.thread_cleanup.map(|cleanup| ThreadRetentionConfig {
             auto_archive_after_days: cleanup.auto_archive_after_days,
+            closed_lane_archive_after_days: cleanup.closed_lane_archive_after_days,
             archived_delete_after_days: cleanup.archived_delete_after_days,
             ..baseline.storage.thread_retention
         }),

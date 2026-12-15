@@ -182,7 +182,8 @@
           "self_improvement": true,
           "thread_cleanup": {
             "archived_delete_after_days": 30,
-            "auto_archive_after_days": 0
+            "auto_archive_after_days": 0,
+            "closed_lane_archive_after_days": 3
           },
           "web_access": {
             "allowed_hosts": [
@@ -641,7 +642,8 @@
           },
           "thread_cleanup": {
             "archived_delete_after_days": 7,
-            "auto_archive_after_days": 7
+            "auto_archive_after_days": 7,
+            "closed_lane_archive_after_days": 1
           },
           "web_access": {
             "allowed_hosts_count": 1,
@@ -708,7 +710,8 @@
           },
           "thread_cleanup": {
             "archived_delete_after_days": 7,
-            "auto_archive_after_days": 7
+            "auto_archive_after_days": 7,
+            "closed_lane_archive_after_days": 1
           },
           "web_access": {
             "allowed_hosts": [

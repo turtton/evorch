@@ -67,6 +67,7 @@ pub struct BrowserFeature {
 #[serde(deny_unknown_fields)]
 pub struct ThreadCleanupFeature {
     pub auto_archive_after_days: u32,
+    pub closed_lane_archive_after_days: u32,
     pub archived_delete_after_days: u32,
 }
 
@@ -423,6 +424,7 @@ impl FeatureSettingsPatch {
         }
         if let Some(cleanup) = &self.thread_cleanup
             && (cleanup.auto_archive_after_days > MAX_RETENTION_DAYS
+                || cleanup.closed_lane_archive_after_days > MAX_RETENTION_DAYS
                 || cleanup.archived_delete_after_days > MAX_RETENTION_DAYS)
         {
             return Err(invalid("thread_cleanup", "a number of days is too large"));
@@ -601,6 +603,19 @@ mod tests {
             FeatureSettingsPatch {
                 thread_cleanup: Some(ThreadCleanupFeature {
                     auto_archive_after_days: MAX_RETENTION_DAYS + 1,
+                    closed_lane_archive_after_days: 0,
+                    archived_delete_after_days: 0,
+                }),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            FeatureSettingsPatch {
+                thread_cleanup: Some(ThreadCleanupFeature {
+                    auto_archive_after_days: 0,
+                    closed_lane_archive_after_days: MAX_RETENTION_DAYS + 1,
                     archived_delete_after_days: 0,
                 }),
                 ..Default::default()

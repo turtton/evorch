@@ -264,6 +264,7 @@ fn browser(max_tabs: u32) -> BrowserFeature {
 fn cleanup(archive: u32) -> ThreadCleanupFeature {
     ThreadCleanupFeature {
         auto_archive_after_days: archive,
+        closed_lane_archive_after_days: 1,
         archived_delete_after_days: 7,
     }
 }
@@ -1200,4 +1201,44 @@ async fn the_reporting_mode_is_not_written_from_a_connection_that_is_not_a_verif
         .await;
     assert_ne!(done.operation.state, OperationState::Ready);
     assert_eq!(f.file(), START);
+}
+
+// Given: a running core that started with the default Thread cleanup
+// When: only the closed-lane archive days are saved
+// Then: only that key is written, the section waits for a restart, and the running value stays
+#[tokio::test]
+async fn a_closed_lane_archive_change_alone_is_saved_and_waits_for_a_restart() {
+    let mut f = Fixture::new(START, FakeCore::new());
+    let before = f.view();
+    assert_eq!(
+        before.running.thread_cleanup.closed_lane_archive_after_days,
+        1
+    );
+
+    f.save_features(
+        "closed-lane",
+        before.revision,
+        FeatureSettingsPatch {
+            thread_cleanup: Some(ThreadCleanupFeature {
+                closed_lane_archive_after_days: 0,
+                ..cleanup(7)
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let file = f.file();
+    assert!(
+        file.contains("closed_lane_archive_after_days = 0"),
+        "{file}"
+    );
+    assert!(!file.contains("auto_archive_after_days"), "{file}");
+    let view = f.view();
+    assert_eq!(view.restart_pending, [FeatureSection::ThreadCleanup]);
+    assert_eq!(
+        view.running.thread_cleanup.closed_lane_archive_after_days,
+        1
+    );
+    assert_eq!(view.saved.thread_cleanup.closed_lane_archive_after_days, 0);
 }

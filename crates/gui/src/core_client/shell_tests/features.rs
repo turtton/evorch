@@ -39,6 +39,7 @@ pub(super) fn values(pull_requests_on: bool) -> FeatureValues {
         },
         thread_cleanup: ThreadCleanupFeature {
             auto_archive_after_days: 0,
+            closed_lane_archive_after_days: 1,
             archived_delete_after_days: 30,
         },
         self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
