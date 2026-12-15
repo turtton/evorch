@@ -1,6 +1,6 @@
 # Product Overview
 
-[Mission・Vision・原則](../identity/mission.md) / [MVP ロードマップ](../technology/mvp-roadmap.md)
+[Mission・Vision・原則](mission.md) / [MVP ロードマップ](roadmap.md)
 
 ## これは何か
 
@@ -35,4 +35,4 @@ evorch は Rust 製の **AI-native Agent Harness / Agent Workbench** である�
 
 > **複数の専門 Agent が並行して活動し、その状態・判断・cache・provider・tool execution を人間が常時観測できる、自己改善可能な Native Agent Workbench**
 
-詳細は [features/](../features/) 配下の各 feature overview と [technology/architecture.md](../technology/architecture.md) を参照。
+詳細は [機能領域別の設計の理由](../dev/design-rationale.md) と [architecture](../dev/architecture.md) を参照。

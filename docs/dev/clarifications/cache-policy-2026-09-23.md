@@ -5,7 +5,7 @@
 
 ## 背景・観測
 
-[ADR 0003](../decisions/0003-cache-first-context-engine.md) の append-only 要件と、
+[ADR 0003](../../adr/0003-cache-first-context-engine.md) の append-only 要件と、
 大きなツール出力をプレビューとファイル参照へ制限する機能の整合を修復する。
 2026-09-23 の thread-32 では、ツール結果が9件になった時点から古い結果が毎ターン
 書き換えられ、キャッシュ再利用が低下した。提示された要求は provider 実測で

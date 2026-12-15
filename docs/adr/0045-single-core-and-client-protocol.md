@@ -317,7 +317,7 @@ After C6, a plain `cargo build` that does not run the web build script will not 
 
 ## Related
 
-- [mission.md](../../mission.md): 原則 6（GUI は Headless Agent Kernel の上に乗るだけ）。
+- [mission.md](../product/mission.md): 原則 6（GUI は Headless Agent Kernel の上に乗るだけ）。
 - [ADR 0003](0003-cache-first-context-engine.md): キャッシュ第一コンテキストエンジン（run 内安定性）。
 - [ADR 0005](0005-headless-kernel-and-gui-separation.md): Headless Agent Kernel と GUI の分離。
 - [ADR 0008](0008-threat-model-phased-adoption.md): 脅威モデル（credential 隔離・漏洩防止）。

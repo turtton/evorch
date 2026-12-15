@@ -1,9 +1,9 @@
 # 技術選定再評価（2026-08）
 
-[architecture](architecture.md) / [mvp-roadmap](mvp-roadmap.md)
+[architecture](../architecture.md) / [mvp-roadmap](../../product/roadmap.md)
 
-`agent-harness-concept.md` の構想段階の技術指定を、2026-08 時点の現状で再評価した記録。
-変更を確定する場合は decisions/ に ADR として記録し、該当する feature overview / architecture を更新する。
+初期の構想書の構想段階の技術指定を、2026-08 時点の現状で再評価した記録。
+変更を確定する場合は docs/adr/ に ADR として記録し、該当する設計文書と architecture を更新する。
 
 ## 1. プロバイダサブスクリプション — 実装ベースで再評価（方針維持）
 

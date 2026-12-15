@@ -8,7 +8,7 @@
 例えば 0% → 50% → 75% と正常に温まる3要求のサブエージェントは、
 トークン加重の累積で約57%と表示される。キャッシュが壊れていないのに
 利用者が不安になる見せ方であり、「cache は runtime health metric」という
-[概要](../features/context-engine/overview.md) の意図とも合わない。
+[概要](../design-rationale.md#context-engine) の意図とも合わない。
 
 本補足は 2026-09-23 の「GUIの率も同じ分母を使う」だけを更新する。
 `cache_hit_ratio`・`cache_retention_ratio` の定義、比較条件、`CacheRegression` の閾値は維持する。

@@ -1,6 +1,6 @@
 # MVP Roadmap（v0.1 – v0.9）
 
-[architecture](architecture.md) / [product overview](../product/overview.md)
+[architecture](../dev/architecture.md) / [product overview](overview.md)
 
 最初から全機能を作らない。段階的に拡張する。
 
@@ -41,7 +41,7 @@ Features:
 
 ## v0.2 — 実装ループ内製化と GUI 再構成
 
-grill `grill-v02-loop-foundation`（2026-09-02、11/11 accepted、`intents/evorch/interviews/grill-v02-loop-foundation.json`）で確定。`subagent-internalization`（2026-08-30）の messaging / workspace 計画を内包しつつ、loop 完結に必要な全層を v0.2 に確定する。
+grill `grill-v02-loop-foundation`（2026-09-02、11/11 accepted）で確定。`subagent-internalization`（2026-08-30）の messaging / workspace 計画を内包しつつ、loop 完結に必要な全層を v0.2 に確定する。
 
 ```text
 Loop 基盤（packet 9 本）:
@@ -66,7 +66,7 @@ Loop 基盤（packet 9 本）:
 
 **v0.2 進捗（2026-09-03、issue #57）**: OTel span exporter の slice ②（写像層の span 化拡張＋OTLP span exporter）が landed。`crates/event-bus` の `event_bus::otel::span` に stateful span mapper（feature 非依存、opentelemetry 非参照）を追加し、内部 event から session / run / agent(`invoke_agent`) / request(`chat`) / tool(`execute_tool`) の 5 層 span tree を構築する（GenAI spans v1.37.0 pin）。run 相関のため `LifecycleEvent::AgentRunStarted` と provider / tool event の `run_id` フィールドを additive に schema 追加（schema_version=1 維持）し、runtime / providers / tools の boundary context（AgentInvocationContext / ObservationContext / ToolExecutionContext）で threading した（ObservationContext は wire 非搭載）。span attribute はソート済み whitelist 18 key の閉集合＋key 別閉 domain 検査＋raw-content denylist で規律化し、ID 系は span 層限定（metrics whitelist との非交差を guard で保証）。run sampling（決定的 FNV-1a、ratio 既定 1.0、子相続）と ADR 0012 hard limits（per-run in-flight 128／global 4096／window 10_000・60s／属性 32 件・16KiB・値 1KiB／lifetime 30min eviction／tombstone 4096）を admission 一箇所に実装し、写像不能事象は typed drop 10 種として記録する。SDK 接続層は feature `otel-exporter` の `OtelSpanEmitter`＋OTLP / InMemory tracer provider 構築関数（`/v1/traces` 手動 normalize、`SimpleSpanProcessor`＋`Sampler::AlwaysOn`、新規依存なし）。検証は手書き golden fixture 10 本＋cardinality guard span 5 本追加＋InMemory／loopback OTLP HTTP（POST `/v1/traces` 疎通 assert）の二重 reader span E2E＋runtime integration（実 provider wire 経由の run_id 相関）で、issue の AC1-7（委譲親子 = span 親子写像／semconv pin 明記／ID の span 保持と metrics 非載／raw 非含有／sampling＋hard limits 実効／golden＋CI cardinality guard 拡張／最小 OTLP E2E 1 本）を充足した。subscription wiring（EventBus→mapper→emitter の常駐配線）は ADR 0014 の config 有効化経路に属するため後続 slice に defer。これにより v0.2 seed の OTel export 面（metrics＋span）は揃った。
 
-**成功基準**: evorch orchestrator が goal+contract 投入から worker 起動・実装・PR 作成・review 往復を経て人間 merge 承認まで GUI 起点で完走し（OpenCode / omo / herdr 非依存。GitHub / intent-cli 連携は shell tool 経由）、queue 済み v0.2 unit の後半 1-2 本を evorch 自身のループで消費できること（headless で再現可能）。
+**成功基準**: evorch orchestrator が goal+contract 投入から worker 起動・実装・PR 作成・review 往復を経て人間 merge 承認まで GUI 起点で完走し（OpenCode / omo / herdr 非依存。GitHub 連携は shell tool 経由）、queue 済み v0.2 unit の後半 1-2 本を evorch 自身のループで消費できること（headless で再現可能）。
 
 **v0.3 以降へ送り**: Librarian / Oracle role 追加、Role / Category separation の role 拡張面、Tree-sitter / LSP、ContentOrigin の web tools 外 generalization、provider affinity、cache metrics 単独項目（compaction / OTel で部分カバー。v0.2 slice ① で cache_read/cache_write の `gen_ai.token.type` 拡張値は出力済み、`CacheStats` の hit/miss 集計はこちらに残す）、github-copilot / anthropic-subscription provider（v0.3 計画維持）、diff / file tree 完全版。Planner / Multimodal の導入は v0.6 で正式化（下記「v0.6 以降の拡張 wave」を参照）。
 
@@ -152,7 +152,7 @@ test harness instance
 ### Bundle Browser: 埋め込みブラウザ（opt-in、v0.7）
 - 既定: 外部 Playwright/Chromium プロセス + CDP screencast を egui の Browser pane へ JPEG フレームとして stream
 - 将来: `cef-rs` OSR / `browser-relay` を feature flag で追加
-- 2026-10-18 更新（[ADR 0034](../decisions/0034-browser-engine-split.md)）: agent の閲覧は外部 Chromium + CDP、`present` した HTML のプレビューと操作は CEF OSR に分ける。agent 用 tool は AX snapshot と ref による共通の層とする
+- 2026-10-18 更新（[ADR 0034](../adr/0034-browser-engine-split.md)）: agent の閲覧は外部 Chromium + CDP、`present` した HTML のプレビューと操作は CEF OSR に分ける。agent 用 tool は AX snapshot と ref による共通の層とする
 - 2026-10-19 進捗（ADR 0034 A 段階 1）: `crates/browser` の `agent` module（`CdpTarget` / `PageAgent` / `AgentBrowser`）と `browser_*` tool 8 種を追加。Chromium 検出時のみ登録し、WebResearcher と会話 root Worker に公開。全通信を evorch の loopback proxy（DNS pinning・TLS のみ）経由にし、CDP Fetch と合わせて `web_fetch` と同じ guard に通す。GUI 観察 pane は段階 2
 - 2026-10-19 進捗（ADR 0034 A 段階 2）: GUI に読み取り専用の **Agent browser** window を追加。`AgentBrowser::pages`（page 開閉の購読）と `AgentBrowser::screencast` で選択中 run の page だけを screencast し、`PageAgent::activity`（直近の操作・遮断した request）を重ねて表示する。run ごとの executor も親の agent browser を共有する。あわせて GUI Browser pane の起動 switch が `----` になり無視されていた不具合を修正
 - 2026-10-19 進捗（ADR 0034 A 段階 3-1）: user 設定に `[tools.browser]`（`enabled` / `executable` / `max_pages` / `coordinate_actions`）を追加。`comment_checker` と同じく defaults と user/global ファイルからのみ読み、project・env・CLI では変えられない。`coordinate_actions = true` のときだけ座標クリックの `browser_click_at` を登録する。headless と run ごとの executor も設定に従う

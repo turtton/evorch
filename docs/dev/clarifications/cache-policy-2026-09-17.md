@@ -6,8 +6,8 @@
 ## 背景・対象
 
 監査基準: `f907cc8d6628a61802c5a4ce25b78fcabba3bfcd`。
-[ADR 0003](../decisions/0003-cache-first-context-engine.md) と
-[Context Engine](../features/context-engine/overview.md) の語彙を補足する。
+[ADR 0003](../../adr/0003-cache-first-context-engine.md) と
+[Context Engine](../design-rationale.md#context-engine) の語彙を補足する。
 番号付き ADR は変更せず、未実装要件を達成済みに読み替えない。
 
 ## 問い・選択肢・結論
@@ -38,7 +38,7 @@
   `crates/providers/src/wire/anthropic/convert.rs:73-86`、
   `crates/providers/src/wire/openai/request.rs:20-27`、
   `crates/providers/src/wire/codex/mod.rs:128-167`。
-  [runtime-kernel の post-tool rules](../features/agent-runtime-kernel/overview.md) は
+  runtime-kernel の post-tool rules は
   対象ルールを再読して User message として末尾に追記する。既存 system の書換えではない
   （`crates/runtime/src/rules/api.rs:41-72`、`agent_loop/tool_calls.rs:667-671`）。
   「全 AGENTS.md を開始時に固定」は、この後続の追記機構まで禁止する意味にはしない。
@@ -55,7 +55,7 @@
   `openai_compatible.rs:37-45`、`crates/runtime/src/compose.rs:268-272`）。
 - 全完了 request の expected/actual 比率は tracing に記録。SQLite は usage の1分集計と
   発行済み診断を保存するが、全 request の expected や比率の系列は保持しない。
-  [ADR 0012](../decisions/0012-metrics-architecture.md) の downsampled-only 原則を維持し、
+  [ADR 0012](../../adr/0012-metrics-architecture.md) の downsampled-only 原則を維持し、
   health 比率の永続化不足を全 request の生ログ保存で埋めない
   （`crates/providers/src/observe.rs:129-156`、`observe/cache.rs:89-109`、
   `crates/recorder/src/storage_bridge.rs` の `PersistencePolicy`、`crates/storage/src/repo/metrics.rs:13-24`）。

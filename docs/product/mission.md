@@ -1,11 +1,4 @@
----
-facets: [vocabulary]
----
-
 # Mission
-
-> Ask intent-cli for guidance before editing:
-> `intent-cli guide intent-work setup --kind tree-layout --domain evorch --format markdown`
 
 ## Mission statement
 

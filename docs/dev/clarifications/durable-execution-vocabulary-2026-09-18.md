@@ -21,5 +21,4 @@ orchestration 層の公式記録として新たに durable task/run を導入し
 
 ## 関連
 
-- ADR: [0026-durable-execution-substrate](../decisions/0026-durable-execution-substrate.md)
-- 状態遷移図: [durable-execution-states](../features/orchestration/durable-execution-states.md)
+- ADR: [0026-durable-execution-substrate](../../adr/0026-durable-execution-substrate.md)
