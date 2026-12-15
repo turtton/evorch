@@ -72,7 +72,7 @@ that are missing belong to removed ADRs.
 - [0044](adr/0044-lane-threads.md) Manage lanes as independent Orchestrator threads
 - [0045](adr/0045-single-core-and-client-protocol.md) One core process, with GUI, Web, and CLI as clients of a common protocol
 - [0046](adr/0046-development-roles-and-review-rounds.md) Self-review plans and implementations, and use an opposing model for the final verdict on implementations
-- [0047](adr/0047-project-discord-integration.md) Notify a dedicated intake of new project Discord messages, limiting reading and replies to dedicated tools
+- [0047](adr/0047-project-discord-integration.md) Notify a project's new Discord messages to a dedicated intake, and limit reading and replying to dedicated tools
 - [0048](adr/0048-claude-subscription-agent-sdk.md) Move Claude subscription inference to the Claude Agent SDK, and keep tool execution permissions in evorch
 - [0049](adr/0049-project-discord-multi-source-intake.md) The project's Discord intake handles multiple connections and subscribes to chosen public threads
 - [0050](adr/0050-core-federation-for-cluster-lanes.md) Federate a cluster core with the local core to run lanes off the PC
