@@ -2,13 +2,13 @@
 
 ## Status
 
-Accepted（2026-10-18）。利用者との設計相談で方針に合意した。[ADR 0029](0029-conversation-artifacts.md) が保留した「egui内でのwebview埋め込みと、会話内での対話的なHTML表示」を閉じる。ADR 0029 段階2の「HTMLはChromiumのスナップショットを撮り、操作はBrowser paneで行う」のうち、Browser paneの実体をこのADRで決める。→ 2026-10-22 に、利用者との相談で配布の方針を変更した。Nixの既定パッケージ（x86_64-linux）はCEFを含み、`gui`の`browser` featureは既定で有効にする。cargoの`cef` featureはopt-inのまま残す（下記「配布」）。→ 2026-10-23 に、利用者との相談で手動のBrowser windowを廃止し、Agent browserはwindowから会話ごとのdockタブに移した（[docs/browser.md](../../../docs/browser.md)）。→ 2026-12-01 に、利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）で、desktop previewの描画をGUI所有のrenderer helperへ移す方針と、CEFが使えないときの扱い（Portal fallbackの廃止）を決めた（下記「2026-12-01 改訂」）。sidecarの未決事項も閉じた。→ 2026-12-12 に、会話カードの静止画を大きくし、押すとその場でライブにする改訂を行った（下記「2026-12-12 改訂」）。→ 同日、その後続（PR-C）として、カードの拡大modalと「既定のアプリで開く」を実装し、カードからBrowser paneへ開く入口を撤去した。外部アプリに渡す操作は信頼境界の変更を含み、利用者の承認を得た（qgroup-53b9f965、qgroup-d6ccc2a5。同じ「2026-12-12 改訂」の「PR-Cの実装」）。
+Accepted（2026-10-18）。利用者との設計相談で方針に合意した。[ADR 0029](0029-conversation-artifacts.md) が保留した「egui内でのwebview埋め込みと、会話内での対話的なHTML表示」を閉じる。ADR 0029 段階2の「HTMLはChromiumのスナップショットを撮り、操作はBrowser paneで行う」のうち、Browser paneの実体をこのADRで決める。→ 2026-10-22 に、利用者との相談で配布の方針を変更した。Nixの既定パッケージ（x86_64-linux）はCEFを含み、`gui`の`browser` featureは既定で有効にする。cargoの`cef` featureはopt-inのまま残す（下記「配布」）。→ 2026-10-23 に、利用者との相談で手動のBrowser windowを廃止し、Agent browserはwindowから会話ごとのdockタブに移した（[docs/browser.md](../browser.md)）。→ 2026-12-01 に、利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）で、desktop previewの描画をGUI所有のrenderer helperへ移す方針と、CEFが使えないときの扱い（Portal fallbackの廃止）を決めた（下記「2026-12-01 改訂」）。sidecarの未決事項も閉じた。→ 2026-12-12 に、会話カードの静止画を大きくし、押すとその場でライブにする改訂を行った（下記「2026-12-12 改訂」）。→ 同日、その後続（PR-C）として、カードの拡大modalと「既定のアプリで開く」を実装し、カードからBrowser paneへ開く入口を撤去した。外部アプリに渡す操作は信頼境界の変更を含み、利用者の承認を得た（qgroup-53b9f965、qgroup-d6ccc2a5。同じ「2026-12-12 改訂」の「PR-Cの実装」）。
 
 ## Context
 
 2026-10-17時点の部品は次のとおりである。
 
-- opt-inの`browser` feature（`crates/gui/src/browser/`、[docs/browser.md](../../../docs/browser.md)）は、chromiumoxideで外部のChromiumを起動し、CDPのscreencastで届くJPEGをeguiのtextureに描く。操作はHTTP(S)へのNavigateとCSSセレクタのClickだけで、マウス・キー・IMEは転送しない。浮動windowとして開き、agentからは使えない。
+- opt-inの`browser` feature（`crates/gui/src/browser/`、[docs/browser.md](../browser.md)）は、chromiumoxideで外部のChromiumを起動し、CDPのscreencastで届くJPEGをeguiのtextureに描く。操作はHTTP(S)へのNavigateとCSSセレクタのClickだけで、マウス・キー・IMEは転送しない。浮動windowとして開き、agentからは使えない。
 - `present`したHTMLは、カードの「Open」でXDG Desktop Portal経由の外部アプリに渡すだけである（`crates/gui/src/model/artifact_opener.rs`）。
 - agentが使えるWebツールは`web_search`と`web_fetch`だけである。
 - tool結果は`ToolResultContent::Text`だけで、MCPの画像も`McpToolResult::text()`で捨てている。

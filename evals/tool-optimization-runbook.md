@@ -1,7 +1,7 @@
 # ツール説明・プロンプトの評価と最適化の runbook
 
 実際の失敗から作った sample で、モデルごとのツール説明とプロンプトを比べ、精度と context 量を改善するための手順。
-既存の thread 再実行による評価（[ADR 0036](../intents/evorch/decisions/0036-thread-replay-evaluation.md)、末尾の追補）を使う。別の評価基盤は無い。
+既存の thread 再実行による評価（[ADR 0036](../docs/adr/0036-thread-replay-evaluation.md)、末尾の追補）を使う。別の評価基盤は無い。
 
 この文書が扱うのは、実装済みの次の範囲だけである。
 

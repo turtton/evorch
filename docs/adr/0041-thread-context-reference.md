@@ -746,8 +746,8 @@ Phase 0 の計測は完了した。正規化時間は Python の JSON parse・�
   - origin/main は v24 を使っていない（最新は v23）ため、マイグレーション番号は v24 のままとした。
   - rebase した結果は、ローカルのブランチ `feat/thread-context-ref-rebased-local`（ea269e8e、push していない）に残してある。コードは merge 後と同じで、差は「その後に origin/main に入った #341 の `crates/gui/tests/terminal_headless.rs`」と「ADR の記載」だけである。
   - PR 作成前に `git merge-tree` で origin/main との衝突がないことを再確認する。
-- [x] ADR 作成 — commit: （この ADR を追加したコミット。`git log -- intents/evorch/decisions/0041-thread-context-reference.md` で確認）
-- [x] Phase 0 計測 — commit: 計測結果を記入したコミット（`git log -- intents/evorch/decisions/0041-thread-context-reference.md` で確認）
+- [x] ADR 作成 — commit: （この ADR を追加したコミット。`git log --follow -- docs/adr/0041-thread-context-reference.md` で確認）
+- [x] Phase 0 計測 — commit: 計測結果を記入したコミット（`git log --follow -- docs/adr/0041-thread-context-reference.md` で確認）
 - [x] A-1 storage — commit: 35021ada
 - [x] A-2 runtime — commit: 11d6a7ae（系譜の記録）, 20f18190（visibility / normalize）, 2dfdabcc（3 ツールと登録）, ee488e59（history_read の案内）, 25b4b6a6（受け入れテストとキャッシュ契約テスト）
   - ADR に記載のない実装判断: 3 ツールを `agent_loop/tool_calls/ledger_events.rs` の `VISIBLE_META_OPS` に加え、GUI の会話にツール呼び出しとして表示する（他スレッドを読んだことを利用者が見られるようにするため。Orchestrator 承認済み）。`thread_grep` / `thread_read` の `thread` 引数は 256 バイト以下とし、超えると存在に依存しない `thread_args_invalid` で拒否する（拒否文が ID をそのまま返すので、出力上限内に収めるため）。
@@ -814,7 +814,7 @@ Phase 0 の計測は完了した。正規化時間は Python の JSON parse・�
 
 1. worktree `/home/turtton/.ghr/github.com/turtton/evorch/.worktrees/thread-context-ref`（ブランチ `feat/thread-context-ref`、起点は origin/main の 86d5b332。2026-10-25 に merge コミット 091442b1 で origin/main の d3900116 を取り込んだ）に移動する。メインのチェックアウトは触らない。
 2. この ADR を最初から読み、「実装状況」で最初の未チェック項目から再開する。
-3. `git log --oneline -- intents/evorch/decisions/0041-thread-context-reference.md crates/storage crates/runtime/src/meta crates/gui/src/app` などで、チェック済みでもコミットが残っているか確かめる。
+3. `git log --oneline -- docs/adr/0041-thread-context-reference.md crates/storage crates/runtime/src/meta crates/gui/src/app` などで、チェック済みでもコミットが残っているか確かめる。
 4. マイグレーション番号、`HistoryRead` の位置、`capabilities()` の形などは、実装前に現行のコードで確認する（この ADR の番号は 2026-10-24 時点）。
 5. コミットは署名つきで、`type(scope): subject` 形式にする。マージは「実装状況」の PR の行の条件（CI 成功と独立レビュー合格）を満たしてから squash で行う。
 
@@ -834,7 +834,7 @@ Phase B の進捗を記録する。各項目の完了時に `[x]` にして、co
 
 ### 計画と契約
 
-- [x] ADR に計画記載 — commit: この節を書いたコミット（`git log -- intents/evorch/decisions/0041-thread-context-reference.md` で確認）。Phase A の merge commit（`5d23cab4`）と Phase 0 計測の要約も同じコミットで記録した。
+- [x] ADR に計画記載 — commit: この節を書いたコミット（`git log --follow -- docs/adr/0041-thread-context-reference.md` で確認）。Phase A の merge commit（`5d23cab4`）と Phase 0 計測の要約も同じコミットで記録した。
 - [x] plan review 指摘 R1–R5 反映 — provenance の保存・変換 API、状態遷移表、物理 reserve / admission、normalize / guarded note、CLI request / owner の契約と受け入れケースを追加。S1 の単独ファイル owner と S2 の計測条件も反映。commit: 本項目を追加した `docs(adr): address Phase B plan review contracts`（SHA は `git log` で確認）。コード変更なし。差分範囲・B-1〜B-4 不変・必須契約の記載を確認（実装テストは未実施）。
 - [x] 計画の独立レビュー（plan review）— M1〜M6 と R1〜R5 / S1〜S2 を反映済み。独立 Reviewer による再レビューで合格（must 0 件）。判定: 合格
 - [x] 順序 1 契約の固定 — R1 の保存形式・全変換・W1/W2/W4 API / fixture、R2–R5、設定型・API とファイル所有表を固定。順序 2 / 3 の開始ゲート。storage 共有契約は `crates/storage/src/thread_index.rs` / `thread_index/contracts.rs` に型・trait として定義（SQL / writer / job の実装ではない）。`read.rs` は W1 単独所有。W3 の strict 設定型・検証の合流が完了し、契約固定完了。commit: `6f632712` および設定コミット
@@ -952,7 +952,7 @@ trigram の `conversation_fts` を読む本番経路はなくなっていたが�
 この前提は GUI が 1 プロセスであることだった。複数の GUI プロセスが 1 つの `sidebar.json` を保存すると、
 後から保存したプロセスが他方の変更を上書きして失った。thread ID は `thread-<件数+1>` の連番で、別プロセスが
 同じ ID の別 thread を作りうるうえ、ID が衝突すると `threads` のミラーと thread ツールの参照先が混ざる。
-attach 時の events の表示同期は [ADR 0024](0024-process-owner-claim.md) の同日付 addendum に記録する。
+attach 時の events の表示同期は ADR 0024 の同日付 addendum に記録する。
 
 ### Decision
 

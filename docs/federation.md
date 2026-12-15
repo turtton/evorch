@@ -5,7 +5,7 @@ credentials and your signing keys) can start lanes on another `evorch-core` that
 runs on a cluster (the **cluster core**), so the lanes keep working while your PC
 is off. The lead opens, instructs, answers and closes those lanes with its usual
 lane tools; their notices arrive in its conversation like those of local lanes.
-The design is [ADR 0050](../intents/evorch/decisions/0050-core-federation-for-cluster-lanes.md).
+The design is [ADR 0050](adr/0050-core-federation-for-cluster-lanes.md).
 
 Federation is off by default. It needs a cluster core with
 `[federation] accept_peers = true` and a registration in the local core's config.

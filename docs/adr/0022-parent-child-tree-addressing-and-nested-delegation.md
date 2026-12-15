@@ -6,7 +6,7 @@ Accepted（2026-08-30、grill セッション `subagent-internalization` の Q1/
 
 ## Context
 
-[herdr-opencode-loop](../../../.opencode/skill/herdr-opencode-loop/SKILL.md) の運用で、lead ↔ worker の別 pane 委譲、`[herdr-relay]` による中継、worktree 配置制約、sandbox 下 `.git` read-only に伴う bundle 運用といった跨ハーネス連携の痛みが蓄積した。これらを harness 内部の background delegation / messaging 機能として内製化するにあたり、subagent 間通信の宛先規則（topology）とネスト委譲の可否を実装に先立って確定する必要があった。
+herdr-opencode-loop の運用で、lead ↔ worker の別 pane 委譲、`[herdr-relay]` による中継、worktree 配置制約、sandbox 下 `.git` read-only に伴う bundle 運用といった跨ハーネス連携の痛みが蓄積した。これらを harness 内部の background delegation / messaging 機能として内製化するにあたり、subagent 間通信の宛先規則（topology）とネスト委譲の可否を実装に先立って確定する必要があった。
 
 先行実装調査として oh-my-pi（can1357/oh-my-pi、commit 51f0380）を読解した結果:
 
@@ -50,10 +50,10 @@ oh-my-pi 型 flat peer DM（registry 上の running/idle peer への任意 DM）
 
 - [ADR 0001: 固定 workflow を採用しない](0001-no-fixed-workflow.md) — orchestrator はツリーの根であり、動的 topology は委譲辺で構成される
 - [ADR 0002: Role は capability boundary とし、prompt discipline ではなく権限で分離する](0002-role-capability-boundaries.md) — can_delegate 開放による適用範囲拡大。boundary 設計自体は不変
-- [ADR 0018: SQLite event sourcing と storage schema](0018-sqlite-storage-schema.md) — メッセージの durable 化・監査・再送の基盤
+- ADR 0018: SQLite event sourcing と storage schema — メッセージの durable 化・監査・再送の基盤
 - [ADR 0049: project の Discord 受付](0049-project-discord-multi-source-intake.md) — §7 の候補への `send` は委譲ツリーのメッセージ経路ではない（本 ADR の宛先規則は不変）
-- grill セッション確定記録: [interviews/subagent-internalization.json](../interviews/subagent-internalization.json)
-- [herdr-opencode-loop SKILL.md](../../../.opencode/skill/herdr-opencode-loop/SKILL.md) — 内製化の動機となった運用ガイド
+- grill セッション確定記録: `subagent-internalization`
+- herdr-opencode-loop SKILL.md — 内製化の動機となった運用ガイド
 
 ## References
 

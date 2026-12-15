@@ -294,7 +294,7 @@ summary の質問は attached と同じ配送・wake 規則に従う（summary �
 
 #### 単一コア構成の検討と wake 往復の実装順序（Phase 1c 制約）
 
-[ADR 0024](0024-process-owner-claim.md)（ownership）を廃止し「コアを 1 つだけ起動し GUI と Web はそこへ接続する」構成が議論されている（thread-9gkyvvvf）。この構成が採用されると、wake → root 復元 → ACK の往復と、他 GUI 所有 thread に対する NACK は GUI ではなくコア内で完結する。
+ADR 0024（ownership）を廃止し「コアを 1 つだけ起動し GUI と Web はそこへ接続する」構成が議論されている（thread-9gkyvvvf）。この構成が採用されると、wake → root 復元 → ACK の往復と、他 GUI 所有 thread に対する NACK は GUI ではなくコア内で完結する。
 
 方針確定までの間、GUI 側の wake 往復（`frame.rs` / `actions.rs` / `restoration.rs` 等）の作り込みは最小限（コアから呼べる入口程度）にとどめ、runtime/storage 側（durable outbox、重複排除、受領記録、無進展往復 guard）を先行実装・検証する。
 
@@ -331,7 +331,7 @@ artifact revision の有無・一致、clean な checkout、PR facts（[ADR 0043
 `close_id` は `(lane, kind, management_revision, request_revision, ready_seq)` から決まる。同じ引数の再送は同じ `close_id` と `already_closed` を返し、行も通知も増やさない（最初の close の記録が残る）。lane への新しい入力、新しい Report、brief／management の変更があれば現在の close は解除されて `request_revision` が進み、古い引数の再送は `stale_request` 等で拒否して現在の revision（`current`）を返す。
 
 新たに成立した明示 close は lane とその sidebar 子孫を archive し、PR 監視・auto-fix を停止する。一時 scratch と添付は利用中でないことを確認してから回収する。解除後は未着手の close 由来の回収を行わない。過去の close と maintenance の一括 close は対象外。
-回収の最終判定は core の writer fence に依拠する。[ストレージ保守の契約](../../../docs/storage-maintenance.md) に従い、writer lease を守らない書き込みは保証対象外とする。
+回収の最終判定は core の writer fence に依拠する。[ストレージ保守の契約](../storage-maintenance.md) に従い、writer lease を守らない書き込みは保証対象外とする。
 
 #### `lane_verify`（任意の補助）
 
@@ -479,7 +479,7 @@ brief 検証
 
 作成再試行は冪等にし、GUI 保存前の crash で lane を失わない。保存失敗時は成功を返さない。
 
-Phase 1b（PR #477）で GUI 起動経路に入れた `recover_unstarted_lanes` の呼び出しと、lane root の command sink 登録（`bind_lane_root`）は、単一コア構成（thread-9gkyvvvf、[ADR 0024](0024-process-owner-claim.md) 廃止検討）になった場合はコア側へ移す対象である。
+Phase 1b（PR #477）で GUI 起動経路に入れた `recover_unstarted_lanes` の呼び出しと、lane root の command sink 登録（`bind_lane_root`）は、単一コア構成（thread-9gkyvvvf、ADR 0024 廃止検討）になった場合はコア側へ移す対象である。
 
 既存 thread 全体を SQL 正本へ移す変更は行わない。ただし lane の存在、管理関係、policy、実行管理は台帳を正とし、sidebar はその投影を持つ。title 等の既存 GUI 管理属性は host が管理する。
 
@@ -573,7 +573,7 @@ detach は management revision を更新し、以下を一つの管理遷移と�
 | 人間による close／破棄の範囲 | 明示 close として扱う。run の停止、thread／worktree の削除、detach は別操作 |
 | 未回収 lane 進捗の抑止閾値 | Phase 4B の初期閾値は 100。初期値 100 と 20 の比較は Phase 4E で評価し、既定値を 20 へ変更するにはユーザーの追加確認を要する |
 | cursor 保持期間 | bounded な snapshot 保持と明示的 `stale_cursor`。現在の権限検査は省略しない |
-| 単一コア構成への移行 | [ADR 0024](0024-process-owner-claim.md) 廃止・コア集約（thread-9gkyvvvf）確定時の、`recover_unstarted_lanes` / `bind_lane_root` や wake 往復・NACK 処理のコア側移管 |
+| 単一コア構成への移行 | ADR 0024 廃止・コア集約（thread-9gkyvvvf）確定時の、`recover_unstarted_lanes` / `bind_lane_root` や wake 往復・NACK 処理のコア側移管 |
 | 導入タイミング | operator/orchestrator が旧 run の完了・停止状況を確認して決定 |
 
 ## Validation and limits
@@ -585,7 +585,7 @@ detach は management revision を更新し、以下を一つの管理遷移と�
 
 - [ADR 0003](0003-cache-first-context-engine.md): キャッシュ第一コンテキストエンジン（run 内安定性）。
 - [ADR 0022](0022-parent-child-tree-addressing-and-nested-delegation.md): 親子・派生スレッドのアドレス指定。
-- [ADR 0024](0024-process-owner-claim.md): thread process owner / claim モデル（単一コア構成による廃止検討、thread-9gkyvvvf 参照）。
+- ADR 0024: thread process owner / claim モデル（単一コア構成による廃止検討、thread-9gkyvvvf 参照）。
 - [ADR 0028](0028-thread-goals-and-completion-checks.md): スレッドゴールと完了チェック。
 - [ADR 0031](0031-remove-isolated-workspaces.md): workspace 衝突はシステム強制せず宣言と運用で解決。
 - [ADR 0033](0033-file-tool-path-boundary.md): ファイルパス境界と escalation 審査。

@@ -10,7 +10,7 @@ Proposed
 
 この構成により、複数 GUI 間の協調において以下の複雑さが生じている。
 
-- **所有権と調停の複雑さ**: [ADR 0024](0024-process-owner-claim.md) で導入された `owners.db`、プロセス間 Unix domain socket、heartbeat、claim/handoff、generation fence、`readonly_threads`。
+- **所有権と調停の複雑さ**: ADR 0024 で導入された `owners.db`、プロセス間 Unix domain socket、heartbeat、claim/handoff、generation fence、`readonly_threads`。
 - **表示同期と競合**: 共有 DB ポーリングによる表示同期（`shared_feed`）、および `sidebar.json` の 3-way merge。
 - **高負荷時の障害実績**: 高負荷環境下で `owners.db` のロック競合により run が Error 終了し、終端イベント欠落によって GUI 上で実行中表示が残る問題が発生した（ADR 0024 追記参照）。
 - **プロセス独立の利点の形骸化**: 「個別の GUI を再起動して最新版に更新できる」という利点は、頻繁な SQLite スキーマ変更により結局すべての GUI プロセスの停止が必要となるため、実際には薄れている。
@@ -110,7 +110,7 @@ Web UI はデスクトップ GUI の別表現であり、機能制限は設け�
 - **出力保護（クライアント表示と漏洩防止の境界）**:
   - 本人用クライアント（Unix domain socket のデスクトップ GUI、loopback / Tailscale 経由の Web）への出力（reply、snapshot、event）には、表示目的の伏せ字をかけない。
   - 表示目的の伏せ字は、第三者が見る空間（Discord 等）につなぐ adapter にだけ適用する。非プライベート空間を判定する仕組みや新しい設定項目は設けない。
-  - 外部や他経路への漏洩を防ぐための保護は維持し、弱めない。対象は [ADR 0008](0008-threat-model-phased-adoption.md) の credential 隔離、[ADR 0018](0018-sqlite-storage-schema.md) の DB 保存、[ADR 0041](0041-thread-context-reference.md) の thread 参照と検索テキスト、各種保存、ログ・診断、および agent や provider への漏洩防止である。
+  - 外部や他経路への漏洩を防ぐための保護は維持し、弱めない。対象は [ADR 0008](0008-threat-model-phased-adoption.md) の credential 隔離、ADR 0018 の DB 保存、[ADR 0041](0041-thread-context-reference.md) の thread 参照と検索テキスト、各種保存、ログ・診断、および agent や provider への漏洩防止である。
   - なお、ツール結果に含まれる secret 形の文字列を保存・送信前に伏せ字化して run を止めない扱いは別途定める。
 
 ### 6. Provenance とマルチクライアント協調
@@ -268,7 +268,7 @@ After C6, a plain `cargo build` that does not run the web build script will not 
 ## Consequences
 
 ### メリット（消せる複雑さ）
-- [ADR 0024](0024-process-owner-claim.md) に由来する `owners.db`、Unix domain socket による claim/handoff、heartbeat、`Suspect`/`Stale`/`Claimable` 状態遷移、generation fence のコードを全廃できる。
+- ADR 0024 に由来する `owners.db`、Unix domain socket による claim/handoff、heartbeat、`Suspect`/`Stale`/`Claimable` 状態遷移、generation fence のコードを全廃できる。
 - `owners.db` のロック競合による run のエラーや、終端イベント欠落による GUI のゾンビ実行中表示が根本的に解消される。
 - 各 GUI が SQLite を直接ポーリングして同期していた `shared_feed` や、`sidebar.json` の 3-way merge の複雑さを撤去できる。
 - 外出先・別端末（スマホ等）から安全に会話の閲覧、返答、質問への回答、ツール承認を行えるようになる。
@@ -323,10 +323,10 @@ After C6, a plain `cargo build` that does not run the web build script will not 
 - [ADR 0008](0008-threat-model-phased-adoption.md): 脅威モデル（credential 隔離・漏洩防止）。
 - [ADR 0009](0009-platform-linux-first-gui-only.md): プラットフォーム方針（Linux first GUI）。
 - [ADR 0017](0017-event-bus-transport.md): Event Bus の transport（in-process tokio broadcast のコア内維持）。
-- [ADR 0018](0018-sqlite-storage-schema.md): SQLite アクセス層と storage schema（DB 保存時の秘密情報保護）。
-- [ADR 0024](0024-process-owner-claim.md): thread process owner / claim モデル（本 ADR により置換・撤去済み）。
+- ADR 0018: SQLite アクセス層と storage schema（DB 保存時の秘密情報保護）。
+- ADR 0024: thread process owner / claim モデル（本 ADR により置換・撤去済み）。
 - [ADR 0027](0027-restore-contract.md): 復旧契約（restore contract）。
-- [ADR 0037](0037-owner-checkpoint-metadata.md): owner checkpoint metadata。
+- ADR 0037: owner checkpoint metadata。
 - [ADR 0041](0041-thread-context-reference.md): 他スレッドの会話参照（thread 参照・検索テキストの秘密情報保護）。
 - [ADR 0042](0042-event-driven-waits.md): イベント駆動待機。
 - [ADR 0044](0044-lane-threads.md): lane を独立した Orchestrator thread として管理する。

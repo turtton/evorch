@@ -1,8 +1,8 @@
 # Discord intake: setting up a real bot
 
 This guide is for the person who runs evorch and wants a project to watch Discord
-channels. It follows [ADR 0047](../intents/evorch/decisions/0047-project-discord-integration.md)
-(Phase 1) and [ADR 0049](../intents/evorch/decisions/0049-project-discord-multi-source-intake.md)
+channels. It follows [ADR 0047](adr/0047-project-discord-integration.md)
+(Phase 1) and [ADR 0049](adr/0049-project-discord-multi-source-intake.md)
 (Phase 2). It is written for the owner who sets it up and for whoever operates the core.
 
 **Verification status.** Every statement about evorch here was checked against the

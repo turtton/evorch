@@ -2,7 +2,7 @@
 
 `generate_image` creates one PNG or edits it using up to five reference images.
 It is an optional provider capability, not a hosted chat tool and not `codex exec`
-([ADR 0038](../intents/evorch/decisions/0038-image-generation.md)).
+([ADR 0038](adr/0038-image-generation.md)).
 
 ## Availability and routing
 

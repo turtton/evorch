@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（2026-08-30、grill session `metrics-attribute-semconv` の7決定から確定。interview 記録: `intents/evorch/interviews/metrics-attribute-semconv.json`）
+Accepted（2026-08-30、grill session `metrics-attribute-semconv` の7決定から確定）
 
 ## Context
 

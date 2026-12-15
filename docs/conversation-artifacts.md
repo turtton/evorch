@@ -2,7 +2,7 @@
 
 Agents can show images and HTML mocks to the user as cards in a conversation,
 for example to compare UI layouts. Capturing and presenting are separate
-permissions ([ADR 0029](../intents/evorch/decisions/0029-conversation-artifacts.md)).
+permissions ([ADR 0029](adr/0029-conversation-artifacts.md)).
 
 ## Tools
 
@@ -38,10 +38,10 @@ to a visual Worker and presents its returned artifact IDs.
 ## Capture rules
 
 - The file must be a regular file inside the run's workspace or its thread's
-  temporary directory (`$TMPDIR`, [ADR 0033](../intents/evorch/decisions/0033-file-tool-path-boundary.md))
+  temporary directory (`$TMPDIR`, [ADR 0033](adr/0033-file-tool-path-boundary.md))
   after symlinks are resolved. Relative paths resolve from the workspace root.
   Another thread's `$TMPDIR` and allowed directories
-  ([ADR 0032](../intents/evorch/decisions/0032-project-allowed-directories.md)) are not
+  ([ADR 0032](adr/0032-project-allowed-directories.md)) are not
   sources, even when file tools can read them. Reference material and drafts
   can stay in `$TMPDIR` so they do not touch the repository. Reads use retained
   root directory descriptors, refuse symlinks in every resolved path component,
@@ -58,7 +58,7 @@ to a visual Worker and presents its returned artifact IDs.
 
 The stored HTML must not need other files, because the preview loads nothing
 else ([browser.md](browser.md)). Capturing HTML therefore inlines the images it
-references by path ([ADR 0038](../intents/evorch/decisions/0038-image-generation.md)):
+references by path ([ADR 0038](adr/0038-image-generation.md)):
 
 - `<img src>` values and CSS `url()` in `<style>` elements and `style`
   attributes become `data:` URIs. Paths resolve like a browser opening the real

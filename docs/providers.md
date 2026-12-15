@@ -362,7 +362,7 @@ the value changes.
 ## Claude subscription on the Agent SDK (the default for new runs)
 
 A `anthropic-subscription` profile that leaves `backend` out starts its **new**
-runs on the Agent SDK backend ([ADR 0048](../intents/evorch/decisions/0048-claude-subscription-agent-sdk.md)):
+runs on the Agent SDK backend ([ADR 0048](adr/0048-claude-subscription-agent-sdk.md)):
 evorch runs the pinned Claude Code in its sandbox, as a child of the core, on a
 dedicated login that you make once in the settings (see
 [Signing in](#signing-in)), and the run's inference goes through it. The browser sign-in
@@ -1064,7 +1064,7 @@ used it manually:
 ## Model kinds and the image generator
 
 Each model of a profile has a kind: `chat` for conversations, or
-`image_generation` for image generation ([ADR 0038](../intents/evorch/decisions/0038-image-generation.md)).
+`image_generation` for image generation ([ADR 0038](adr/0038-image-generation.md)).
 A model entry may set it explicitly; otherwise it is inferred from the model
 ID. IDs starting with `gpt-image-`, `chatgpt-image-` or `dall-e-` (ignoring
 case) are `image_generation`, and every other ID is `chat`. An explicit `kind`

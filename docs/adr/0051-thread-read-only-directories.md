@@ -1,4 +1,4 @@
-# ADR 0037: thread 単位の読み取り専用ディレクトリで、self-improvement の draft を調査 agent に読ませる
+# ADR 0051: thread 単位の読み取り専用ディレクトリで、self-improvement の draft を調査 agent に読ませる
 
 ## Status
 

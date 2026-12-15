@@ -1,6 +1,6 @@
 # run_js 第 1 段階の観察用 課題セット
 
-ADR 0039（`intents/evorch/decisions/0039-js-code-mode-tool.md`）の「評価 / 第 1 段階」で使う課題セット。題材は evorch 自身の固定コミット `4391a7e5`（`run_js` 未実装の時点）。Worker に `run_js` を有効にして課題を解かせ、ターン数・トークン・`run_js` の使い方・shell の使い方・品質を観察する。
+ADR 0039（`docs/adr/0039-js-code-mode-tool.md`）の「評価 / 第 1 段階」で使う課題セット。題材は evorch 自身の固定コミット `4391a7e5`（`run_js` 未実装の時点）。Worker に `run_js` を有効にして課題を解かせ、ターン数・トークン・`run_js` の使い方・shell の使い方・品質を観察する。
 
 各課題のプロンプトは `run_js` の使用を指示しない（自然に使うかを見る）。課題ごとに「正解で exit 0、未着手で exit 1」になる検証コマンドを付けてある。
 

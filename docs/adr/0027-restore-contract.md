@@ -4,7 +4,7 @@
 
 Accepted（2026-09-21）。root履歴の明示的な権限更新と終端処理を2026-09-23に改訂。
 改訂範囲は利用者が「OK。承認する」と最終承認した。
-回答は `intents/evorch/interviews/harness-reliability-20260923.json` の
+回答は interview 記録 `harness-reliability-20260923` の
 `final-approval` に記録している。
 2026-09-24、利用者の「実行結果が取れなかったものはそういうエラーとして処理して
 会話を継続させる」指示に基づき、第5節のchat継続契約を改訂した。
@@ -144,7 +144,7 @@ run-29ではGUIが現在のownership permitを再発行するにもかかわら�
 - `crates/runtime/tests/restore.rs`、`escalation_handoff.rs`、`escalation_questions.rs`:
   既存の非致命保存失敗、終端通知順序、質問継承失敗時の起動抑止。
 - GUIのgoal復元テスト: 現在のproject/threadの権限、拒否理由、別projectの拒否。
-- 再現手順は [docs/harness-reliability.md の Repeatable checks](../../../docs/harness-reliability.md#repeatable-checks) と `scripts/check-harness.sh`。2026-09-23 時点の実行結果は git 履歴を参照（commit abf7761b の `docs/`）。
+- 再現手順は `docs/harness-reliability.md` の Repeatable checks と `scripts/check-harness.sh`。2026-09-23 時点の実行結果は git 履歴を参照（commit abf7761b の `docs/`）。
 
 ## Consequences
 

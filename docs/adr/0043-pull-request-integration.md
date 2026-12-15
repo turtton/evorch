@@ -135,7 +135,7 @@ PR を使うスレッドでは、CI の結果、head SHA、マージ状態、レ
   - 状態の前提を確かめるのに使う。
   - 事実がないことは、条件が満たされないことを意味しない。
   - stale な事実は弱い証拠である。
-- 将来、手順の前提（例: 「merged かつ head が一致」）をコードで判定する余地を残す（[conversation-procedures](../../../docs/conversation-procedures.md) の procedure_step）。今回は範囲外。
+- 将来、手順の前提（例: 「merged かつ head が一致」）をコードで判定する余地を残す（[conversation-procedures](../conversation-procedures.md) の procedure_step）。今回は範囲外。
 - 審査入力の manifest（予定）には、`harness_facts` のハッシュを含める。
 
 ### ローカル worktree の HEAD
