@@ -735,9 +735,11 @@ mod tests {
         fn manifest(&self) -> PathBuf {
             self.dir.join("product-manifest.json")
         }
+        #[cfg(target_os = "linux")]
         fn helper(&self) -> PathBuf {
             self.dir.join(GUARD_FILE)
         }
+        #[cfg(target_os = "linux")]
         fn bundle(&self) -> PathBuf {
             self.dir.join(GUARD_BUNDLE_FILE)
         }

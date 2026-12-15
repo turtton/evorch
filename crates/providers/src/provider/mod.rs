@@ -17,7 +17,7 @@ pub mod claude;
 pub mod cursor;
 
 // ADR 0048: resident Claude Agent SDK backend of `anthropic-subscription`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod claude_agent_sdk;
 
 /// A run reached a terminal state: ends its Claude Agent SDK session, process

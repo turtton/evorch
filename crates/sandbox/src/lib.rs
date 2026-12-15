@@ -11,7 +11,7 @@ pub mod credential;
 pub mod egress;
 pub mod error;
 pub mod exec;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod inference;
 #[cfg(feature = "keychain")]
 pub mod keychain;

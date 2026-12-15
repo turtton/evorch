@@ -366,7 +366,7 @@ impl super::BrowserFeature {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl super::BrowserFeature {
     /// Plays the system for the window's tests: the pages the worker hands over are read from the
     /// descriptor and sent to the returned receiver, one text per page; the files are made in

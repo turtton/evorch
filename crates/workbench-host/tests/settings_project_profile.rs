@@ -821,14 +821,7 @@ async fn only_a_plain_file_is_read() {
     let root = f.root();
     let path = config::project_main_config_path(&root);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &path,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_raw_mode(0o600),
-        0,
-    )
-    .unwrap();
+    test_support::make_fifo(&path);
     assert!(f.settings.project_role_profile(&root).is_none());
     let (state, _) = f
         .select(

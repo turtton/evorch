@@ -69,6 +69,7 @@ fn host_environment_policy_preserves_native_values_and_explicit_overrides() {
             )
             .envs(VARIABLES.iter().copied());
         // The bwrap probe is guard-owned, so the cleared child still needs the bundle.
+        #[cfg(target_os = "linux")]
         if let Some(bundle) = std::env::var_os(process_guard::BUNDLE_ENV) {
             child.env(process_guard::BUNDLE_ENV, bundle);
         }

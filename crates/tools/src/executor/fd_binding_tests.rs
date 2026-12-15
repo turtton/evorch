@@ -196,14 +196,7 @@ async fn a_fifo_swapped_in_after_the_check_is_refused_without_blocking() {
         if !done && reached == replaced {
             done = true;
             std::fs::remove_file(&replaced).unwrap();
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &replaced,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .unwrap();
+            crate::test_fifo::make(&replaced);
         }
     });
 
@@ -1429,14 +1422,7 @@ mod lsp {
         let hidden = elsewhere.path().canonicalize().unwrap().join("hidden.rs");
         std::fs::write(&hidden, SECRET).unwrap();
         let fifo = fixture.project.join("pipe");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
+        crate::test_fifo::make(&fifo);
         let dangling = fixture.project.join("dangling.rs");
         symlink(fixture.project.join("missing.rs"), &dangling).unwrap();
 

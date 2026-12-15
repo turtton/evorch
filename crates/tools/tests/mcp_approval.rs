@@ -560,12 +560,7 @@ fn ledger_nonregular_files_and_insecure_permissions_fail_closed() {
         Err(McpErrorKind::NeedsApproval)
     ));
     std::fs::remove_file(&file).unwrap();
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        &file,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )
-    .unwrap();
+    make_fifo(&file);
     assert!(matches!(
         ledger.check(&current),
         Err(McpErrorKind::NeedsApproval)
@@ -756,4 +751,13 @@ fn previous_approval_summary_is_the_recorded_safe_metadata_not_current_values() 
     assert_eq!(preview.summary, current.summary);
     assert_ne!(preview.summary, before.summary);
     assert!(!format!("{preview:?}").contains("secret-sentinel"));
+}
+
+/// `rustix::fs::mkfifoat` does not exist on Apple targets, `mkfifo(3)` does on every Unix.
+fn make_fifo(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
 }

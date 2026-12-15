@@ -448,7 +448,7 @@ async fn storage_prepared_proof_does_not_authorize_a_corrupt_runtime_root() {
                         target_identity: "fixture-target".into(),
                     },
                 ),
-                handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+                handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
                 snapshot_version: 1,
                 storage_version: 62,
                 old_builtin_tool_names: Default::default(),

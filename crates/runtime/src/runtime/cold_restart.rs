@@ -95,7 +95,7 @@ impl AgentRuntime {
             config_identity: physical.config_identity().into(),
             epoch: physical.epoch(),
             build: physical.build().into(),
-            handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
             snapshot_version,
             storage_version: *storage::supported_schema_versions().map_err(error)?.end(),
         };

@@ -39,11 +39,11 @@ fn rejects_swap(image: bool, scratch: bool, swap: &str) {
             }
             "fifo" => {
                 std::fs::remove_file(&changed).unwrap();
-                rustix::fs::mkfifoat(rustix::fs::CWD, &changed, rustix::fs::Mode::RUSR).unwrap();
+                test_support::make_fifo(&changed);
             }
             "ancestor-fifo" => {
                 std::fs::rename(&directory, directory.with_file_name("original")).unwrap();
-                rustix::fs::mkfifoat(rustix::fs::CWD, &directory, rustix::fs::Mode::RUSR).unwrap();
+                test_support::make_fifo(&directory);
             }
             _ => unreachable!(),
         },

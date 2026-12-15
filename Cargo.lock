@@ -8861,6 +8861,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "test-socket-dir",
+ "test-support",
  "thiserror 2.0.18",
  "tokio",
  "toml",

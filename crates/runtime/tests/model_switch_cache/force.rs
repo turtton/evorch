@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ForceAt {
     ManualCompaction,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ModelSwitch,
 }
 

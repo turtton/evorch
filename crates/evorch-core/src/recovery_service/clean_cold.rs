@@ -441,7 +441,7 @@ mod tests {
             old_epoch: 1,
             old_build: "old-build".into(),
             purpose: RestartPurpose::CleanStop,
-            handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
             snapshot_version: crate::restart::SNAPSHOT_FORMAT_VERSION,
             storage_version,
             old_builtin_tool_names: BTreeSet::new(),

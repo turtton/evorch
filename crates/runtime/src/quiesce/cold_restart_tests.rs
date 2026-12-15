@@ -118,7 +118,7 @@ impl ColdFixture {
             old_epoch: 1,
             old_build: core_instance::handoff::running_elf_identity().unwrap(),
             purpose: RestartPurpose::CleanStop,
-            handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
             snapshot_version: 5,
             storage_version: *storage::supported_schema_versions().unwrap().end(),
             old_builtin_tool_names: self.old.runtime.restart_builtin_tool_names(),

@@ -29,15 +29,18 @@ struct Core {
 }
 
 fn command(dir: &test_socket_dir::SplitDir, args: &[&str]) -> tokio::process::Command {
-    // The core refuses to run without its guard helpers bound to the executable it runs from.
+    // On Linux the core refuses to run without its guard helpers bound to the executable it
+    // runs from; elsewhere there are none.
     let executable = dir.path().join("evorch-core");
     std::fs::copy(
         std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap(),
         &executable,
     )
     .unwrap();
+    #[cfg(target_os = "linux")]
     let guard_bundle = test_support::guard_bundle::bind_copy(&executable, "core").unwrap();
     let mut command = tokio::process::Command::new(executable);
+    #[cfg(target_os = "linux")]
     command.env("EVORCH_PROCESS_GUARD_BUNDLE", guard_bundle);
     command
         .args(["--config-dir", dir.path().to_str().unwrap(), "--foreground"])

@@ -63,6 +63,7 @@ struct Running {
     server: tokio::task::JoinHandle<io::Result<()>>,
 }
 struct Peer(UnixStream);
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Peer {
     async fn connect(path: &Path, name: &str) -> Self {
         Self::hello(UnixStream::connect(path).await.unwrap(), name).await

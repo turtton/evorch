@@ -322,14 +322,7 @@ async fn a_bounded_call_without_an_approval_is_denied() {
 async fn a_fifo_is_neither_read_nor_waited_for() {
     let fixture = fixture();
     let fifo = fixture.project.join("dir/pipe");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RWXU,
-        0,
-    )
-    .unwrap();
+    crate::test_fifo::make(&fifo);
     let grep = Grep::default();
 
     let named = run(&grep, FileScope::Unrestricted, "needle", &fifo).await;

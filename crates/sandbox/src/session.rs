@@ -142,6 +142,7 @@ mod raw {
             &self.group
         }
 
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         pub(crate) fn id(&self) -> u32 {
             self.child.id()
         }

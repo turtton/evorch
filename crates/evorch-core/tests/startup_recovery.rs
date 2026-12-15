@@ -1558,7 +1558,7 @@ fn add_clean_seal(config: &storage::StorageConfig, root: &str) {
             old_epoch: 1,
             old_build: "fixture-predecessor".into(),
             purpose: RestartPurpose::CleanStop,
-            handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
             snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_version: *storage::supported_schema_versions().unwrap().end(),
             old_builtin_tool_names: Default::default(),

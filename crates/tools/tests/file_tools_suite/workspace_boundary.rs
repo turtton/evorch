@@ -89,14 +89,7 @@ async fn recorded_workspace_allows_local_reads_and_writes_but_denies_future_evid
 
     // A trial-created FIFO must be rejected before a host-side blocking read.
     let pipe = root.join("blocking-pipe");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &pipe,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .unwrap();
+    make_fifo(&pipe);
     assert!(matches!(
         executor.validate_call(
             context(),
@@ -228,4 +221,13 @@ impl Tool for LargeOutput {
     async fn execute(&self, _: serde_json::Value) -> Result<ToolResult, ToolError> {
         Ok(ToolResult::success("1\n".repeat(400)))
     }
+}
+
+/// `rustix::fs::mknodat` does not exist on Apple targets, `mkfifo(3)` does on every Unix.
+fn make_fifo(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
 }

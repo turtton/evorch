@@ -119,6 +119,7 @@ impl RestartCoordinator {
         id: RestartId,
         deadline: tokio::time::Instant,
     ) -> Result<Observed, RuntimeError> {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut recipes = {
             let state = self.0.state.lock().unwrap();
             if state.id != Some(id) || state.phase != RestartPhase::PreparingDrains {

@@ -150,7 +150,9 @@ prepare_guard_bundle() {
   [[ -e "$dir/guard-bundle.json" ]] || return 1
   printf '%s\n' "$dir/guard-bundle.json"
 }
-if [[ -z "${EVORCH_PROCESS_GUARD_BUNDLE:-}" ]]; then
+# The helper exists on Linux only (crates/process-guard); elsewhere there is
+# nothing to prepare.
+if [[ -z "${EVORCH_PROCESS_GUARD_BUNDLE:-}" && "$(uname -s)" == "Linux" ]]; then
   if guard_bundle="$(prepare_guard_bundle)" && [[ -n "$guard_bundle" ]]; then
     export EVORCH_PROCESS_GUARD_BUNDLE="$guard_bundle"
   else

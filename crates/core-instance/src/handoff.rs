@@ -28,8 +28,7 @@ pub mod receipt;
 const SEALS: i32 = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
 const TICKET_LIMIT: u64 = 8192;
 
-/// Owner-free planned handoff. Older tickets are rejected before adoption.
-pub const HANDOFF_FORMAT_VERSION: u32 = 2;
+pub use crate::HANDOFF_FORMAT_VERSION;
 
 /// Values read back from the durable transaction by the integrator. A serialized
 /// record alone grants no authority: the inherited sealed FD and lock are required.

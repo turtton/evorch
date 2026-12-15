@@ -45,14 +45,7 @@ async fn restart_pause_refuses_evaluation_without_approval_or_queued_launch() {
 /// directory, then fails for `fail-*` threads, holds `slow-*`
 /// threads until the test opens the `gate` FIFO for writing and otherwise writes a finished evaluation.
 pub(super) fn fake_cli(bin: &Path) -> PathBuf {
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        bin.join("gate"),
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .unwrap();
+    test_support::make_fifo(bin.join("gate"));
     output::write_json(&bin.join(output::MANIFEST_FILE), &manifest(true)).unwrap();
     output::write_json(&bin.join(output::REPORT_JSON_FILE), &evaluation_report()).unwrap();
     // The Nix build sandbox has neither /bin/sh nor /usr/bin/env.

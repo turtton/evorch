@@ -1,5 +1,7 @@
 //! Platforms without the GUI-owned offline renderer: every open ends at once
 //! as unavailable, so the Browser pane shows its reason and the HTML source.
+//! The types mirror `local_preview`'s, so most of them are never built here.
+#![allow(dead_code)]
 
 use std::{path::PathBuf, sync::Arc, thread::JoinHandle};
 

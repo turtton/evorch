@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 pub use observed::ChildLog;
 
 /// How long closing the window waits for a core it killed to be gone before it lets go of
@@ -35,7 +35,7 @@ struct Inner {
     task: Option<tokio::task::AbortHandle>,
     core_spawns: usize,
     gui_spawns: usize,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
     log: Option<ChildLog>,
 }
 
@@ -134,7 +134,7 @@ impl Slot {
 
     /// Record every child this slot starts in `log` from now on (see [`ChildLog`]). Only a fixture
     /// that asks for it is observed.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
     pub fn observe(&self, log: ChildLog) {
         self.lock().log = Some(log);
     }
@@ -153,7 +153,7 @@ impl Slot {
         };
         let successor = start(&guard).map_err(SpawnError::Launch)?;
         inner.core = Some(successor.handle());
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
         if let Some(log) = &inner.log {
             // Still under the lock and before anyone else can reap it: its number is this process.
             log.core(successor.pid());
@@ -178,7 +178,7 @@ impl Slot {
         }
         let gui = start().map_err(SpawnError::Io)?;
         inner.gui = Some(gui.clone());
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
         if let Some(log) = &inner.log {
             log.gui(&gui);
         }
@@ -249,7 +249,7 @@ impl Slot {
 /// same critical section that registers it, while nothing else can have reaped the child: the
 /// descriptor names that process for good. A test ends them through these descriptors, never by
 /// a number read back later, which may by then belong to another child of the same test process.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 mod observed {
     use super::GuiChild;
     use rustix::{

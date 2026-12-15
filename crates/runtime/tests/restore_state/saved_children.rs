@@ -1,3 +1,5 @@
+// Most of these cases watch saved children through Linux-only process control (`HeldWorker`).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use crate::support::{ScriptedModel, text_response, tool_response};
 use event_bus::{AgentMessageKind, AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolResultContent, ToolSpec};
@@ -177,7 +179,7 @@ async fn an_excluded_active_shell_child_restarts_only_after_parent_send() {
         old_epoch: 1,
         old_build: core_instance::handoff::running_elf_identity().unwrap(),
         purpose: RestartPurpose::CleanStop,
-        handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+        handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
         storage_version,
         snapshot_version: 5,
         old_builtin_tool_names: old.restart_builtin_tool_names(),

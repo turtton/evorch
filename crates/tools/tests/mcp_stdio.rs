@@ -1076,14 +1076,7 @@ async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releas
     let ledger = sandbox::SpawnLedger::new();
     let root = h.inspection.scope.canonical_root.clone();
     let fifo = root.join("alive.fifo");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .unwrap();
+    make_fifo(&fifo);
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (open_gate, gate) = std::sync::mpsc::channel();
     let limiter = Arc::new(ParkedLimiter {
@@ -1163,4 +1156,13 @@ async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releas
         (1, 1, 0)
     );
     assert_eq!(h.limiter.live.load(Ordering::Acquire), 0);
+}
+
+/// `rustix::fs::mknodat` does not exist on Apple targets, `mkfifo(3)` does on every Unix.
+fn make_fifo(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
 }

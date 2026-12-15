@@ -91,6 +91,20 @@ pub fn model_catalog_dir() -> PathBuf {
     isolated_state_dir().join("models-dev")
 }
 
+/// Makes a FIFO at `path` that only its owner may read and write. `rustix::fs::mknodat` does
+/// not exist on Apple targets, `mkfifo(3)` does on every Unix.
+///
+/// # Panics
+/// The path holds a NUL byte, or the FIFO cannot be made.
+#[cfg(unix)]
+pub fn make_fifo(path: impl AsRef<Path>) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_ref().as_os_str().as_bytes()).unwrap();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
