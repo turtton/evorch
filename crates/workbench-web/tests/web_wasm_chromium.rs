@@ -2535,6 +2535,97 @@ async fn open_mobile_lane(fixture: &Fixture, width: i64, height: i64) -> Page {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
+    let page = open_mobile_lane(&fixture, 390, 844).await;
+    page.execute(InsertTextParams::new("Wgypj")).await.unwrap();
+    until_stored(&page, DRAFT, Some("Wgypj")).await;
+    resize_visual_viewport(&page, 160).await;
+    until_js(
+        &page,
+        "the one-line field and Queue share the same row and height",
+        r#"(() => {
+            const field = document.activeElement;
+            const a = field.getBoundingClientRect();
+            const b = document.querySelector('[data-evorch-button="composer-send"]').getBoundingClientRect();
+            return field.dataset.evorchField === 'composer' && b.height >= 44
+                && Math.abs(a.top - b.top) < 1 && Math.abs(a.bottom - b.bottom) < 1;
+        })()"#,
+    )
+    .await;
+
+    resize_visual_viewport(&page, 420).await;
+    let draft = "Wgypj\nPpygj\nTjjg";
+    page.execute(InsertTextParams::new("\nPpygj\nTjjg"))
+        .await
+        .unwrap();
+    until_stored(&page, DRAFT, Some(draft)).await;
+    until_js(
+        &page,
+        "the three lines have their normal height above the keyboard",
+        "document.activeElement.clientHeight >= 83",
+    )
+    .await;
+
+    resize_visual_viewport(&page, 200).await;
+    until_js(
+        &page,
+        "all three lines fit even with less room for the editor",
+        r#"(() => {
+            const field = document.activeElement;
+            return field.dataset.evorchField === 'composer' && field.clientHeight < 83
+                && field.clientHeight >= field.scrollHeight
+                && field.selectionStart === field.value.length;
+        })()"#,
+    )
+    .await;
+    resize_visual_viewport(&page, 180).await;
+    until_js(
+        &page,
+        "when three full lines no longer fit, the end of the focused draft stays visible",
+        r#"(() => {
+            const field = document.activeElement;
+            return field.dataset.evorchField === 'composer' && field.clientHeight < field.scrollHeight
+                && field.scrollTop + field.clientHeight >= field.scrollHeight - 1
+                && field.selectionStart === field.value.length && field.selectionEnd === field.value.length;
+        })()"#,
+    )
+    .await;
+    assert_eq!(value(&page, &field("composer")).await, draft);
+
+    resize_visual_viewport(&page, 420).await;
+    page.execute(InsertTextParams::new("\nFqpgy"))
+        .await
+        .unwrap();
+    until_stored(&page, DRAFT, Some("Wgypj\nPpygj\nTjjg\nFqpgy")).await;
+    until_js(
+        &page,
+        "four lines require the editor's own scrollbar",
+        r#"document.activeElement.clientHeight >= 83
+            && document.activeElement.scrollHeight > document.activeElement.clientHeight"#,
+    )
+    .await;
+    js::<bool>(&page, "(document.activeElement.scrollTop = 0, true)").await;
+    resize_visual_viewport(&page, 180).await;
+    until_js(
+        &page,
+        "shrinking the editor does not undo a manual scroll away from the caret",
+        r#"(() => {
+            const field = document.activeElement;
+            return field.dataset.evorchField === 'composer' && field.clientHeight < 70
+                && field.scrollHeight > field.clientHeight && field.scrollTop === 0
+                && field.selectionStart === field.value.length;
+        })()"#,
+    )
+    .await;
+    assert_eq!(problems(&page).await, json!([]));
+    assert!(posted_commands(&fixture.http).is_empty());
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_first_stop_tap_works_after_the_lane_status_row_is_removed() {
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;

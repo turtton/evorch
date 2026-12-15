@@ -22,6 +22,7 @@ use web_sys::{
     KeyboardEvent,
 };
 
+use crate::core_client::web_shell::compact;
 use crate::core_client::web_shell::dom::{
     self, ButtonSpec, DomHost, FieldReport, FieldSpec, Key, Kind, LINE_HEIGHT, Look,
 };
@@ -55,6 +56,8 @@ struct Element {
     /// The text the height was last measured for, and the width.
     measured: RefCell<(String, f32)>,
     content_height: Cell<f32>,
+    /// Last applied size of a compact, auto-growing textarea, before any viewport resize.
+    editor_size: Cell<egui::Vec2>,
     /// The focus was asked for and the element has not been shown yet (egui lays a new popup out
     /// in a frame that is not drawn): `Some(select)` until it takes the focus.
     focus_wanted: Cell<Option<bool>>,
@@ -277,6 +280,7 @@ impl BrowserDom {
             applied: RefCell::default(),
             measured: RefCell::default(),
             content_height: Cell::new(0.0),
+            editor_size: Cell::default(),
             focus_wanted: Cell::new(None),
             shown: Cell::new(false),
             edit_on_hide: RefCell::default(),
@@ -337,6 +341,7 @@ impl BrowserDom {
             applied: RefCell::default(),
             measured: RefCell::default(),
             content_height: Cell::new(0.0),
+            editor_size: Cell::default(),
             focus_wanted: Cell::new(None),
             shown: Cell::new(false),
             edit_on_hide: RefCell::default(),
@@ -455,6 +460,44 @@ fn apply(element: &Element, declarations: &[(String, String)]) {
         let _ = style.set_property(name, value);
     }
     *element.applied.borrow_mut() = signature;
+}
+
+fn place_field(element: &Element, spec: &FieldSpec<'_>, compact: bool) {
+    let mut look = spec.look;
+    let mut follow_end = None;
+    if compact
+        && spec.measure_content
+        && let Some(area) = element.node.dyn_ref::<HtmlTextAreaElement>()
+    {
+        // The sizer keeps the normal padding. Trim the live padding only if that
+        // lets all the text fit; a longer draft must still scroll at the row cap.
+        let missing = (element.content_height.get() - spec.rect.height()).max(0.0);
+        if missing <= 2.0 * look.pad_y {
+            look.pad_y -= missing * 0.5;
+        }
+
+        let size = spec.rect.size();
+        let previous = element.editor_size.replace(size);
+        if (size.x < previous.x || size.y < previous.y)
+            && element.events.focused.get()
+            && !element.events.composing.get()
+            && let (Ok(Some(start)), Ok(Some(end))) = (area.selection_start(), area.selection_end())
+            && start == end
+            && end == area.text_length()
+            && area.scroll_top() + area.client_height() >= area.scroll_height() - 1
+        {
+            // WebKit can keep the selection but leave it below the viewport when
+            // a keyboard resize shrinks the focused textarea. Preserve a previously
+            // visible end without moving selection or overriding a manual scroll.
+            follow_end = Some(area);
+        }
+    } else {
+        element.editor_size.set(egui::Vec2::ZERO);
+    }
+    apply(element, &declarations(spec.rect, spec.shown, &look));
+    if let Some(area) = follow_end {
+        area.set_scroll_top(area.scroll_height());
+    }
 }
 
 fn value_of(node: &HtmlElement) -> String {
@@ -641,9 +684,6 @@ impl DomHost for BrowserDom {
         }
         let shown = spec.shown.width() > 0.0 && spec.shown.height() > 0.0;
         element.shown.set(shown);
-        if shown {
-            apply(element, &declarations(spec.rect, spec.shown, &spec.look));
-        }
 
         // The text: what the person typed since the last frame is the pane's; what the pane
         // changed since is the element's (never in the middle of an IME conversion).
@@ -661,6 +701,9 @@ impl DomHost for BrowserDom {
                 element.content_height.set(height);
                 *element.measured.borrow_mut() = (current.to_owned(), width);
             }
+        }
+        if shown {
+            place_field(element, spec, compact(&self.ctx));
         }
         if spec.focus {
             element.focus_wanted.set(Some(spec.select));
@@ -740,10 +783,7 @@ impl DomHost for BrowserDom {
             }
             if !drawn || !element.shown.get() {
                 let style = element.node.style();
-                if drawn
-                    && element.events.focused.get()
-                    && crate::core_client::web_shell::compact(&self.ctx)
-                {
+                if drawn && element.events.focused.get() && compact(&self.ctx) {
                     // A transient viewport can leave even a reserved row no room.
                     // Clip the old rectangle (including hit testing), but don't dismiss the IME.
                     let _ = style.set_property("clip-path", "inset(50%)");
@@ -751,6 +791,7 @@ impl DomHost for BrowserDom {
                     let _ = style.set_property("display", "none");
                 }
                 element.applied.borrow_mut().clear();
+                element.editor_size.set(egui::Vec2::ZERO);
             }
         }
         for (key, element) in self.buttons.borrow().iter() {
