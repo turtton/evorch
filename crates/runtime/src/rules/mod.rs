@@ -31,7 +31,7 @@ mod tests {
 
     use super::{
         ProjectTrust, RulesSession, RulesSettings, RulesSource, after_successful_tools,
-        startup_snapshot,
+        prepare_after_successful_tools, startup_snapshot,
     };
 
     fn settings() -> RulesSettings {
@@ -267,6 +267,72 @@ mod tests {
         assert!(before.contains("before-token"));
         assert!(after.contains("after-token"));
         assert!(!after.contains("before-token"));
+    }
+
+    // Given: root の AGENTS.md・AGENTS.local.md と深い AGENTS.md / When: tool 後 snapshot / Then: 深い規則が最後で、狭い予算でも深い規則が残る
+    #[test]
+    fn tool_snapshot_keeps_agents_local_md_before_nested_rules() {
+        let tmp = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let long = "x".repeat(300);
+        write(&tmp.path().join("AGENTS.md"), &format!("shared-{long}"));
+        write(
+            &tmp.path().join("AGENTS.local.md"),
+            &format!("local-{long}"),
+        );
+        write(&tmp.path().join("src/AGENTS.md"), "deep-token");
+        let targets = [tmp.path().join("src/new.rs")];
+        let ordered = RulesSession::new(
+            Arc::new(approved_source(tmp.path())),
+            Some(tmp.path().to_path_buf()),
+        );
+        let tight = RulesSession::new(
+            Arc::new(RulesSource::new(
+                ProjectTrust::Approved,
+                RulesSettings {
+                    max_injection_bytes: 300,
+                    ..settings()
+                },
+                None,
+                Some(tmp.path().to_path_buf()),
+                None,
+            )),
+            Some(tmp.path().to_path_buf()),
+        );
+
+        let all = prepare_after_successful_tools(&ordered, &targets, &Default::default())
+            .expect("規則がある")
+            .text;
+        let narrow = prepare_after_successful_tools(&tight, &targets, &Default::default())
+            .expect("規則がある")
+            .text;
+
+        let position = |heading: &str| all.find(heading).expect(heading);
+        assert!(position("## rules: AGENTS.md") < position("## rules: AGENTS.local.md"));
+        assert!(position("## rules: AGENTS.local.md") < position("## rules: src/AGENTS.md"));
+        assert!(narrow.contains("deep-token"));
+        assert!(!narrow.contains("shared-") && !narrow.contains("local-"));
+    }
+
+    // Given: root の外へ出る対象だけ / When: tool 後 snapshot / Then: 探索が失敗した結果に root の規則を足さない
+    #[test]
+    fn tool_snapshot_adds_no_root_rules_when_every_target_fails() {
+        let tmp = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let root = tmp.path().join("project");
+        write(&root.join("AGENTS.md"), "shared-token");
+        write(&root.join("AGENTS.local.md"), "local-token");
+        let source = Arc::new(approved_source(&root));
+        let session = RulesSession::new(source, Some(root));
+
+        let output = prepare_after_successful_tools(
+            &session,
+            &[tmp.path().join("elsewhere/x.rs")],
+            &Default::default(),
+        )
+        .expect("失敗 marker がある")
+        .text;
+
+        assert!(output.contains("[rules disabled:"));
+        assert!(!output.contains("shared-token") && !output.contains("local-token"));
     }
 
     // Given: alwaysApply と glob-only の user 規則 / When: startup snapshot / Then: alwaysApply だけを含む

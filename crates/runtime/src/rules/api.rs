@@ -142,15 +142,23 @@ pub(crate) fn prepare_after_successful_tools(
             target_paths.push(relative);
         }
     }
+    // The root files read at startup are re-read as well, so an edit reaches the run like
+    // an edit of `AGENTS.md` does. They keep their startup place right after the root
+    // `AGENTS.md`, so deeper rules still win a tight budget.
+    let root_sources = if chains.is_empty() {
+        Vec::new()
+    } else {
+        project_root_sources(root, &mut markers)
+    };
     let mut sources = union_targets(chains);
-    // The root files read at startup are re-read here as well, so an edit reaches the
-    // run like an edit of `AGENTS.md` does. They come last, as at startup.
-    for source in project_root_sources(root, &mut markers) {
+    let mut at = sources.partition_point(|known| known.depth == 0);
+    for source in root_sources {
         if !sources
             .iter()
             .any(|known| known.canonical_path == source.canonical_path)
         {
-            sources.push(source);
+            sources.insert(at, source);
+            at += 1;
         }
     }
     let mut resolved = Vec::new();
