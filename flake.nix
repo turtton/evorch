@@ -2,8 +2,8 @@
   description = "A basic flake with a shell";
 
   nixConfig = {
-    extra-substituters = [ "https://attic.taile2777.ts.net/home" "https://attic.taile2777.ts.net/evorch" ];
-    extra-trusted-public-keys = [ "home:00byWMpTTw/3xTntv8EF6LQmlWlR9RU5Tl0GVG5Vwn8=" "evorch:3SVh1bZasXKr2msvXipPMDhIMbfWHCncCRLK1ovZwyQ=" ];
+    extra-substituters = [ "https://attic.taile2777.ts.net/evorch" ];
+    extra-trusted-public-keys = [ "evorch:3SVh1bZasXKr2msvXipPMDhIMbfWHCncCRLK1ovZwyQ=" ];
   };
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -27,6 +27,7 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        productLicense = with pkgs.lib.licenses; [ mit asl20 ];
         fenixPkgs = fenix.packages.${system};
         rustToolchainManifestHash = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
         # Darwin takes the `minimal` profile plus the file's components rather
@@ -551,6 +552,7 @@
               exit 1
             fi
           '';
+          meta.license = productLicense;
         };
         # What a finished core carries of the dist, read from the very table it would serve
         # (`--print-web-ui-digest`), against the dist it was built from; and that its Web
@@ -647,6 +649,7 @@
           '';
           nativeInstallCheckInputs = webUiInstallCheckInputs;
           meta.mainProgram = "evorch";
+          meta.license = productLicense;
         });
         evorch-core = craneLib.buildPackage (commonArgs // bundledSdkEnv // {
           pname = "evorch-core";
@@ -672,6 +675,7 @@
             ${bundledSdkCheck "$out/bin/evorch-core"}
           '';
           meta.mainProgram = "evorch-core";
+          meta.license = productLicense;
         });
         # CEF for the in-app HTML preview (ADR 0034 B), pinned to the build cef-rs
         # 154.5.0 binds. cef-dll-sys reads it through CEF_PATH instead of
@@ -907,6 +911,7 @@
             runHook postInstallCheck
           '';
           meta.mainProgram = "evorch-gui-cef";
+          meta.license = productLicense;
           meta.platforms = [ "x86_64-linux" ];
         });
         # The default package on CEF systems: the CLI and tools from `evorch`,
@@ -915,6 +920,7 @@
         evorch-with-cef = pkgs.runCommand "evorch-with-cef-${commonArgs.version}" {
           nativeBuildInputs = [ pkgs.makeWrapper ];
           meta.mainProgram = "evorch-gui";
+          meta.license = productLicense;
           meta.platforms = [ "x86_64-linux" ];
         } ''
           # The wrapper PATH contract that core-launcher's EnvPolicy relies on, checked
