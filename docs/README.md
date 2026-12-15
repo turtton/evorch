@@ -87,5 +87,4 @@ that are missing belong to removed ADRs.
 - Clarifications: [cache policy 2026-09-17](dev/clarifications/cache-policy-2026-09-17.md),
   [2026-09-23](dev/clarifications/cache-policy-2026-09-23.md),
   [2026-10-03](dev/clarifications/cache-policy-2026-10-03.md),
-  [durable execution vocabulary](dev/clarifications/durable-execution-vocabulary-2026-09-18.md),
-  [open clarifications](dev/clarifications/open.md)
+  [durable execution vocabulary](dev/clarifications/durable-execution-vocabulary-2026-09-18.md)
