@@ -27,18 +27,20 @@ function connectOutcome(host) {
   });
 }
 
-export async function checkIsolation() {
-  const interfaces = readFileSync("/proc/net/dev", "utf8")
+// The interface list is reported but not a condition: the kernel adds down, address-less fallback
+// tunnel devices (tunl0, sit0, ip6tnl0) to every new netns, and /proc has no interface state. What
+// proves isolation is no IPv4 route and ENETUNREACH on both direct probes. `read` and `probe` are
+// injectable for tests.
+export async function checkIsolation({ read = (path) => readFileSync(path, "utf8"), probe = connectOutcome } = {}) {
+  const interfaces = read("/proc/net/dev")
     .split("\n")
     .slice(2)
     .map((line) => line.split(":")[0].trim())
     .filter(Boolean);
-  const ipv4Routes = readFileSync("/proc/net/route", "utf8").split("\n").slice(1).filter((l) => l.trim()).length;
+  const ipv4Routes = read("/proc/net/route").split("\n").slice(1).filter((l) => l.trim()).length;
   const direct = {};
-  for (const { family, host } of PROBES) direct[family] = await connectOutcome(host);
+  for (const { family, host } of PROBES) direct[family] = await probe(host);
   const ok =
-    interfaces.length === 1 &&
-    interfaces[0] === "lo" &&
     ipv4Routes === 0 &&
     Object.values(direct).every((outcome) => outcome === "ENETUNREACH");
   return { ok, interfaces, ipv4Routes, direct };
