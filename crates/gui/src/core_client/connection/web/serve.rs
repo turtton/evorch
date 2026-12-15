@@ -481,6 +481,8 @@ async fn session<T: HttpTransport, S: KvStore>(
     Session::Ended(ended, started.elapsed())
 }
 
+const WEB_LIVE_REPAINT: Duration = Duration::from_millis(50);
+
 pub(super) fn apply_live_event(
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
@@ -492,6 +494,7 @@ pub(super) fn apply_live_event(
             event.event,
             UiEvent::Diagnostics(DiagnosticsEvent::SystemStatsChanged { .. })
         );
+    let may_wait = redraw_may_wait(&event.event);
     publish(shared, ctx, |state| {
         let applied = catch_up::apply(
             |_| true,
@@ -503,7 +506,15 @@ pub(super) fn apply_live_event(
         // Compact has no stats footer. Keep the reading and cursor current for
         // the next frame (including a resize into the dock), but don't wake it.
         // If delivery ended the session, that change still needs a repaint.
-        let repaint = !hidden_stats || applied.end.is_some();
+        let repaint = if applied.end.is_some() {
+            Repaint::Now
+        } else if hidden_stats {
+            Repaint::None
+        } else if may_wait {
+            Repaint::After(WEB_LIVE_REPAINT)
+        } else {
+            Repaint::Single
+        };
         (applied, repaint)
     })
 }

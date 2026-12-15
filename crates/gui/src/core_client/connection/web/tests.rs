@@ -159,6 +159,114 @@ fn heavy(sequence: u64, text: &str) -> EventEnvelope {
     )
 }
 
+#[test]
+fn one_pending_paint_covers_a_burst_in_cursor_order() {
+    let screen = Screen::new();
+    for _ in 0..8 {
+        let mut initial = screen.ctx.run_ui(egui::RawInput::default(), |_| {});
+        initial.textures_delta.clear();
+        if initial.viewport_output[&egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
+            break;
+        }
+    }
+    assert!(!screen.ctx.has_requested_repaint());
+    screen.shared.lock().unwrap().cache.at(cursor(CUT));
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let scheduled = delays.clone();
+    screen.ctx.set_request_repaint_callback(move |info| {
+        scheduled.lock().unwrap().push(info.delay);
+    });
+    for sequence in CUT + 1..=CUT + 3 {
+        let applied =
+            serve::apply_live_event(&screen.shared, &screen.ctx, changed(sequence), false);
+        assert!(applied.end.is_none());
+    }
+    assert_eq!(*delays.lock().unwrap(), [Duration::from_nanos(1)]);
+    let mut rendered = screen.ctx.run_ui(egui::RawInput::default(), |_| {
+        let shared = screen.shared.lock().unwrap();
+        assert_eq!(shared.cache.cursor(), Some(cursor(CUT + 3)));
+        assert_eq!(
+            shared.published,
+            (CUT + 1..=CUT + 3)
+                .map(|n| Some(cursor(n)))
+                .collect::<Vec<_>>()
+        );
+        for sequence in CUT + 1..=CUT + 3 {
+            assert!(
+                shared
+                    .cache
+                    .threads
+                    .contains_key(&format!("event-{sequence}"))
+            );
+        }
+    });
+    rendered.textures_delta.clear();
+    assert_eq!(
+        rendered.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::MAX
+    );
+}
+
+#[test]
+fn progress_is_published_now_but_a_commit_can_paint_before_its_delay() {
+    use workbench_protocol::namespaces::{ConversationEvent, ExecutionEvent};
+
+    let screen = Screen::new();
+    screen.shared.lock().unwrap().cache.at(cursor(CUT));
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let observed = delays.clone();
+    screen.ctx.set_repaint_observer(move |info| {
+        observed.lock().unwrap().push(info.delay);
+    });
+    let composing = |preview| {
+        UiEvent::Conversation(ConversationEvent::ComposingChanged {
+            thread: ThreadId::new("t").unwrap(),
+            run: workbench_protocol::ids::RunId::new("r").unwrap(),
+            preview,
+        })
+    };
+    let progress = [
+        event(
+            CUT + 1,
+            composing(Some(
+                serde_json::from_value(serde_json::json!({"text": "so far"})).unwrap(),
+            )),
+        ),
+        event(
+            CUT + 2,
+            UiEvent::Execution(ExecutionEvent::ShellJobOutput {
+                thread: ThreadId::new("t").unwrap(),
+                run: workbench_protocol::ids::RunId::new("r").unwrap(),
+                job_uid: "job".into(),
+                offset: 0,
+                chunk: "line\n".into(),
+            }),
+        ),
+    ];
+    for next in progress {
+        let expected = next.cursor;
+        assert!(
+            serve::apply_live_event(&screen.shared, &screen.ctx, next, false)
+                .end
+                .is_none()
+        );
+        assert_eq!(screen.shared.lock().unwrap().cache.cursor(), Some(expected));
+    }
+    assert_eq!(*delays.lock().unwrap(), [Duration::from_millis(50); 2]);
+    serve::apply_live_event(&screen.shared, &screen.ctx, heavy(CUT + 3, "final"), false);
+    serve::apply_live_event(
+        &screen.shared,
+        &screen.ctx,
+        event(CUT + 4, composing(None)),
+        false,
+    );
+    assert_eq!(&delays.lock().unwrap()[2..], [Duration::from_nanos(1); 2]);
+    assert_eq!(
+        screen.shared.lock().unwrap().cache.cursor(),
+        Some(cursor(CUT + 4))
+    );
+}
+
 fn resync_required(sequence: u64) -> EventEnvelope {
     event(
         sequence,
@@ -175,6 +283,25 @@ fn closed(sequence: u64) -> EventEnvelope {
             reason: workbench_protocol::events::CloseReason::CoreShuttingDown,
         }),
     )
+}
+
+#[test]
+fn ending_the_stream_requests_an_immediate_repaint() {
+    for ending in [resync_required(CUT + 1), closed(CUT + 1)] {
+        let screen = Screen::new();
+        screen.shared.lock().unwrap().cache.at(cursor(CUT));
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let observed = delays.clone();
+        screen.ctx.set_repaint_observer(move |info| {
+            observed.lock().unwrap().push(info.delay);
+        });
+        assert!(
+            serve::apply_live_event(&screen.shared, &screen.ctx, ending, false)
+                .end
+                .is_some()
+        );
+        assert_eq!(*delays.lock().unwrap(), [Duration::ZERO]);
+    }
 }
 
 fn error_body(request_id: Option<&RequestId>, code: ErrorCode) -> Vec<u8> {

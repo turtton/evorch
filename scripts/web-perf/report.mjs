@@ -15,6 +15,7 @@ export function summarize(raw, trace) {
   const frames = phase => raw.browser.frames.filter(frame => frame.phase === phase && frame.draws > 0);
   const scroll = frames('scroll');
   const input = frames('input');
+  const commitFrames = frames('commits');
   const keys = raw.browser.keys.filter(event => event.type === 'keydown');
   const { origin, events } = traceWindow(raw, trace, 'input');
   const blink = events.filter(event => event.name === 'Paint' && event.ph === 'X')
@@ -29,6 +30,11 @@ export function summarize(raw, trace) {
     canvasLatencies.push(matching[0]?.end - key.t);
     blinkLatencies.push(blink.find(inWindow)?.end - key.t);
   }
+  const commits = raw.browser.commits ?? [];
+  const commitLatencies = commits.map((event, i) => {
+    const end = commits[i + 1]?.t ?? raw.windows.commits[1];
+    return commitFrames.find(frame => frame.start >= event.t && frame.end <= end)?.end - event.t;
+  });
   const sum = (records, field) => records.reduce((n, item) => n + (item[field] ?? 0), 0);
   return {
     digest: raw.digest, diagnostic: raw.diagnostic, rows: raw.rows, rate: raw.rate, canvas: raw.canvas,
@@ -43,7 +49,11 @@ export function summarize(raw, trace) {
       keys: keys.length, paintsPerKey: paints, paints: percentile(paints),
       keyToCanvasMs: percentile(canvasLatencies), keyToBlinkMs: percentile(blinkLatencies),
     },
-    commits: { events: raw.commitCount, paints: frames('commits').length },
+    commits: {
+      events: raw.commitCount,
+      paints: commitFrames.length,
+      eventToCanvasMs: percentile(commitLatencies),
+    },
     idle: { ms: Math.round(raw.windows.idle[1] - raw.windows.idle[0]), paints: frames('idle').length },
     startup: {
       posts: raw.startup.requests.length,
@@ -62,7 +72,7 @@ export function markdown(results) {
   const n = value => value.toLocaleString('en-US');
   const headings = [
     'Build', 'Fixture', 'CPU', 'Stimulus RAF ms p50/p95', 'Motion check (up/down frames)', 'Paints/key p50/p95',
-    'Key→Blink ms p50/p95', 'Key→canvas ms p50/p95', 'Paints / 15 commits',
+    'Key→Blink ms p50/p95', 'Key→canvas ms p50/p95', 'Paints / 15 commits', 'Commit→canvas ms p50/p95',
     'Idle paints', 'Startup POSTs', 'POST req / resp B', 'Asset / snapshot B',
   ];
   const line = fields => `| ${fields.join(' | ')} |`;
@@ -73,7 +83,7 @@ export function markdown(results) {
       r.label + (r.diagnostic ? ' (diagnostic)' : ''), r.fixture, `${r.rate}×`, p(r.scroll.paintedRafMs),
       r.scroll.motionProof ? `${r.scroll.motionProof.up} / ${r.scroll.motionProof.down}` : 'Unverified touch', p(r.input.paints),
       p(r.input.keyToBlinkMs, r.input.keys), p(r.input.keyToCanvasMs, r.input.keys),
-      r.commits.paints, r.idle.paints, r.startup.posts,
+      r.commits.paints, p(r.commits.eventToCanvasMs, r.commits.events), r.idle.paints, r.startup.posts,
       `${n(r.startup.postRequestBytes)} / ${n(r.startup.postResponseBytes)}`,
       `${n(r.startup.assetBytes)} / ${n(r.startup.snapshotBytes)}`,
     ])),

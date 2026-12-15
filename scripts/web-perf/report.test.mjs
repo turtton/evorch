@@ -36,3 +36,26 @@ test('input metrics exclude other renderers and never borrow the next key’s pa
   assert.equal(result.startup.posts, 1);
   assert.equal(result.startup.postResponseBytes, 12);
 });
+
+test('commit latency uses the first drawing RAF before the next event; paint count includes extras', () => {
+  const frame = (start, end, draws = 1) => ({ phase: 'commits', start, end, draws });
+  const raw = {
+    startup: { transfers: [], requests: [] },
+    windows: { input: [0, 100], idle: [100, 300], commits: [300, 500] },
+    commitCount: 3,
+    browser: {
+      keys: [], touches: [], wasm: [],
+      commits: [{ t: 310 }, { t: 350 }, { t: 410 }],
+      frames: [
+        frame(303, 305), frame(320, 330, 0), frame(355, 380),
+        frame(420, 430), frame(440, 450, 2),
+      ],
+    },
+  };
+  const trace = [
+    { name: 'web-perf:input', ts: 1_000_000, pid: 1, tid: 1, args: { data: { startTime: 0 } } },
+  ];
+  assert.deepEqual(summarize(raw, trace).commits, {
+    events: 3, paints: 4, eventToCanvasMs: { n: 2, p50: 20, p95: 30 },
+  });
+});

@@ -123,13 +123,22 @@ pub(super) fn update(
     ctx: &egui::Context,
     f: impl FnOnce(&mut Shared),
 ) {
-    publish(shared, ctx, |state| (f(state), true));
+    publish(shared, ctx, |state| (f(state), Repaint::Now));
+}
+
+enum Repaint {
+    #[cfg(any(target_arch = "wasm32", test))]
+    None,
+    Now,
+    #[cfg(any(target_arch = "wasm32", test))]
+    Single,
+    After(std::time::Duration),
 }
 
 fn publish<T>(
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
-    f: impl FnOnce(&mut Shared) -> (T, bool),
+    f: impl FnOnce(&mut Shared) -> (T, Repaint),
 ) -> T {
     let (changed, result, repaint) = {
         let mut state = shared
@@ -144,8 +153,14 @@ fn publish<T>(
         (state.changed.clone(), result, repaint)
     };
     changed.notify_waiters();
-    if repaint {
-        ctx.request_repaint();
+    match repaint {
+        #[cfg(any(target_arch = "wasm32", test))]
+        Repaint::None => {}
+        Repaint::Now => ctx.request_repaint(),
+        // A positive delay still runs on the next RAF without egui's extra settling paint.
+        #[cfg(any(target_arch = "wasm32", test))]
+        Repaint::Single => ctx.request_repaint_after(std::time::Duration::from_nanos(1)),
+        Repaint::After(delay) => ctx.request_repaint_after(delay),
     }
     result
 }
@@ -160,8 +175,7 @@ fn publish<T>(
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const LIVE_REPAINT: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Whether the screen may show this event one `LIVE_REPAINT` later instead of at once.
-#[cfg(not(target_arch = "wasm32"))]
+/// Whether the screen may defer showing this event without holding up other events.
 fn redraw_may_wait(event: &UiEvent) -> bool {
     use workbench_protocol::namespaces::{
         ConversationEvent, ExecutionEvent, diagnostics::DiagnosticsEvent,
@@ -188,15 +202,15 @@ fn apply_received(
     orderly: bool,
 ) -> catch_up::Applied {
     let may_wait = events.iter().all(|e| redraw_may_wait(&e.event));
-    let (applied, now) = publish(shared, ctx, |s| {
+    publish(shared, ctx, |s| {
         let applied = catch_up::apply(stands, s, events, orderly, web_time::Instant::now());
-        let now = !may_wait || applied.end.is_some();
-        ((applied, now), now)
-    });
-    if !now {
-        ctx.request_repaint_after(LIVE_REPAINT);
-    }
-    applied
+        let repaint = if !may_wait || applied.end.is_some() {
+            Repaint::Now
+        } else {
+            Repaint::After(LIVE_REPAINT)
+        };
+        (applied, repaint)
+    })
 }
 
 /// What the actor does with events the reader holds, for screen tests outside this module.

@@ -21,11 +21,7 @@ pub(super) enum Settle {
 
 /// Tells whether the pass `out` is laid out where an area held to its end now stands.
 /// `laid_out_at` is the offset the pass was laid out at (the `viewport.min.y` it was given).
-/// The Web is left as it is.
 pub(super) fn settle<R>(ui: &Ui, out: &ScrollAreaOutput<R>, laid_out_at: f32) -> Settle {
-    if super::web_shell::compact_layout(ui.ctx()).is_some() {
-        return Settle::Kept;
-    }
     let ppp = ui.pixels_per_point();
     let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
     let next = out.state.unclamped_offset().y;
@@ -33,14 +29,23 @@ pub(super) fn settle<R>(ui: &Ui, out: &ScrollAreaOutput<R>, laid_out_at: f32) ->
     // Where the content starts on the screen, in pixels: what differs between two offsets only
     // when something moves.
     let px = |offset: f32| ((out.inner_rect.min.y - offset) * ppp).round();
-    if !held_to_end || px(laid_out_at) == px(next) {
+    // At a deep, fractional-DPR Web offset a re-layout can move the rounded end back and
+    // forth by a pixel. Treat that as settled so retries cannot keep the browser painting.
+    let web = super::web_shell::is_web(ui.ctx());
+    let tolerance = if web { 1.0 } else { 0.0 };
+    if !held_to_end || (px(laid_out_at) - px(next)).abs() <= tolerance {
         return Settle::Kept;
     }
     ui.ctx().request_discard("show the end of a followed area");
     if ui.ctx().will_discard() {
         Settle::Rerun
     } else {
-        ui.ctx().request_repaint();
+        if web {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_nanos(1));
+        } else {
+            ui.ctx().request_repaint();
+        }
         Settle::NextFrame
     }
 }
@@ -136,9 +141,9 @@ mod tests {
     }
 
     /// Frames until a frame takes one pass: the area has taken its end.
-    fn settled(ctx: &egui::Context, rows: &Cell<usize>) {
+    fn settled(ctx: &egui::Context, mut web: Option<&mut WebShell>, rows: &Cell<usize>) {
         for _ in 0..8 {
-            if frame(ctx, None, rows, true).passes == 1 {
+            if frame(ctx, web.as_deref_mut(), rows, true).passes == 1 {
                 return;
             }
         }
@@ -155,7 +160,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(ppp);
                 let rows = Cell::new(from);
-                settled(&ctx, &rows);
+                settled(&ctx, None, &rows);
                 rows.set(to);
                 let frame = frame(&ctx, None, &rows, true);
                 assert_eq!(frame.passes, 2, "ppp {ppp}: {from} -> {to} rows");
@@ -165,13 +170,13 @@ mod tests {
     }
 
     // Given: a followed area at its end
-    // When: nothing changes, or the area is not held to the end, or it is the Web
+    // When: nothing changes, or the area is not held to the end
     // Then: the frame takes one pass
     #[test]
     fn a_frame_that_changes_nothing_takes_one_pass() {
         let ctx = egui::Context::default();
         let rows = Cell::new(20);
-        settled(&ctx, &rows);
+        settled(&ctx, None, &rows);
         assert_eq!(frame(&ctx, None, &rows, true).passes, 1);
 
         let above = egui::Context::default();
@@ -179,16 +184,49 @@ mod tests {
         frame(&above, None, &rows, false);
         rows.set(25);
         assert_eq!(frame(&above, None, &rows, false).passes, 1);
+    }
 
-        let on_web = egui::Context::default();
+    #[test]
+    fn a_followed_web_area_shows_growth_and_shrinkage_in_the_same_frame() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.6);
         let mut web = WebShell::default();
         let rows = Cell::new(20);
-        for _ in 0..8 {
-            frame(&on_web, Some(&mut web), &rows, true);
+        settled(&ctx, Some(&mut web), &rows);
+        for to in [25, 8, 0] {
+            rows.set(to);
+            let changed = frame(&ctx, Some(&mut web), &rows, true);
+            assert_eq!(changed.passes, 2, "at {to} rows");
+            assert_eq!(changed.shown, changed.held, "at {to} rows");
         }
-        rows.set(25);
-        let grown = frame(&on_web, Some(&mut web), &rows, true);
-        assert_eq!(grown.passes, 1, "the Web is not settled");
+    }
+
+    #[test]
+    fn the_followed_web_area_does_not_retry_for_one_physical_pixel() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.6);
+        let mut web = WebShell::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            web.begin_frame(ui.ctx(), Layout::Compact);
+            let out = ScrollArea::vertical()
+                .max_height(VIEW)
+                .stick_to_bottom(true)
+                .show(ui, |ui| ui.add_space(67_000.0));
+            let next = out.state.unclamped_offset().y;
+            assert!(next > 50_000.0, "the area did not reach the distant end");
+            let pixel = 1.0 / ui.pixels_per_point();
+            for sign in [-1.0, 1.0] {
+                assert_eq!(settle(ui, &out, next + sign * pixel), Settle::Kept);
+            }
+            let expected = if ui.ctx().current_pass_index() == 0 {
+                Settle::Rerun
+            } else {
+                Settle::NextFrame
+            };
+            assert_eq!(settle(ui, &out, next + 3.0 * pixel), expected);
+        });
+        output.textures_delta.clear();
+        assert_eq!(output.platform_output.num_completed_passes, 2);
     }
 
     // Given: egui may draw one pass only
