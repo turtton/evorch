@@ -1,69 +1,49 @@
-# ADR 0022: 親子限定ツリー addressing と can_delegate の Role capability 開放
+# ADR 0022: Parent-child tree addressing and opening can_delegate to other roles
 
 ## Status
 
-Accepted（2026-08-30、grill セッション `subagent-internalization` の Q1/Q2 で確定。実装は v0.2 ターゲット）
+Accepted (2026-08-30). Partly amended on 2026-10-27 and 2026-11-16 (see Consequences). The
+wait timeout and the reply-only wait mentioned there are removed by [ADR 0042](0042-event-driven-waits.md).
 
 ## Context
 
-herdr-opencode-loop の運用で、lead ↔ worker の別 pane 委譲、`[herdr-relay]` による中継、worktree 配置制約、sandbox 下 `.git` read-only に伴う bundle 運用といった跨ハーネス連携の痛みが蓄積した。これらを harness 内部の background delegation / messaging 機能として内製化するにあたり、subagent 間通信の宛先規則（topology）とネスト委譲の可否を実装に先立って確定する必要があった。
+The operator used the herdr-opencode-loop workflow for delegation across panes and relays, with
+worktree and sandbox constraints that required bundle operations. The plan was to bring delegation
+and messaging into the harness. Before implementation, the topology for sending messages between
+subagents and the rule for nested delegation had to be fixed.
 
-先行実装調査として oh-my-pi（can1357/oh-my-pi、commit 51f0380）を読解した結果:
-
-- メッセージングは **flat peer DM**（registry 上の running/idle peer への任意 DM）で、宛先認可は「自 send 禁止」と「advisor 除外」のみ。
-- 親子関係は lifecycle 管理と tree 表示（agent-tree）にのみ使われ、DM 認可には使われていない。
-- 一方で irc-bridge は「送信者が親かどうか」で busy 時の注入挙動を steer（親）/ aside（非親）に切り替えており、親子関係が通信语义上特別であることの実装的証左がある。
-
-現行 evorch は Orchestrator のみが `can_delegate = true`（`crates/agents/src/capability.rs`）で、meta-op `send_message` は送信後に相手 run の完了を待つ同期寄りの形を取り、宛先検証ルールは未定式だった。
+A study of oh-my-pi found flat peer messaging, where any running peer may message any other. Parent
+and child relations were used for lifecycle and display, not for message authorization. Its IRC bridge,
+however, treats messages from a parent differently from messages from others, which shows that the
+relation matters for communication.
 
 ## Decision
 
-### 宛先規則: 親子限定ツリー addressing（Q1: comm-topology）
+Message routes follow the delegation tree only. An agent run may send messages to its parent (the run
+that delegated to it) and to its children (the runs it delegated to). Siblings cannot message each other.
+When siblings need to communicate, the Orchestrator at the root relays.
 
-subagent 間通信の合法なメッセージ経路を **委譲ツリーの辺（delegator → delegatee）のみ** とする。任意の AgentRun は自分を委譲した run（親）と自分が委譲した run（子）のみにメッセージを送信可能。sibling 間の通信が必要な場合は orchestrator（ツリーの根）が中継する。
+Nested delegation is allowed. `can_delegate` is a role capability that is no longer limited to the
+Orchestrator, so a Worker may call subagents. Conditions:
 
-oh-my-pi 型 flat peer DM（registry 上の running/idle peer への任意 DM）は不採用。oh-my-pi では親子関係が DM 認可に使われていないが、本ドメインではそれより厳格な規律を取る。
+- a maximum delegation depth,
+- no self-spawning,
+- the delegation-abuse framework in the product overview applies.
 
-追記（2026-12-09、[ADR 0049](0049-project-discord-multi-source-intake.md) §7：Discord 受付の候補への結果記録）：**候補への `send`（`kind="reply"`、`reply_to` に候補 ID）は、委譲ツリーのメッセージ経路ではない。** mailbox への配送はなく、自由文もなく、受領済み候補の状態（`accepted`／`declined`／`completed`）を記録するだけである。委譲ツリーの辺にはならず、受付を通常の宛先にもしない。**メッセージの宛先を直接の親か子に限る規則は変えない。**
+## Rejected alternatives
 
-### ネスト委譲: can_delegate の Role capability 開放（Q2: nested-delegation）
-
-`can_delegate` を Role capability として Orchestrator 以外の Role（Worker 等）にも開放し、worker がさらに subagent を呼ぶネスト委譲を可能にする。付帯条件:
-
-- 最大委譲深度の cap（推奨 2–3。実装時に確定）
-- 自己 spawn 禁止（agent が自分へ委譲できない）
-- [product overview の「Orchestrator と delegation」](../product/overview.md#orchestrator-and-delegation) の delegation 乱用防止枠組みの適用（委譲の正当性・value の説明可能性）
+- Flat peer messaging, as in oh-my-pi. The parent-child rule is stricter because the domain needs it.
 
 ## Consequences
 
-- 宛先検証が delegation tree の親子関係の有無で完結するため、認可・監査・再送の管理が単純になる。
-- tool visibility に messaging 用の capability 次元を新設しない。可視化は従来どおり capability 行列（`RoleCapabilities`）による tool filtering で制御する。
-- ADR 0002 との関係: boundary 自体の設計は変更せず、`can_delegate` の適用範囲（どの Role が持ち得るか）を拡大する。capability 強制は引き続き runtime が `RoleCapabilities` のみを消費する構造で行う。
-- Q1 の親子ルールにより、ネスト委譲で N 階層になっても sibling へのアクセス経路は増えず、topology 上の安全性は depth に依らず保たれる。相互 await の deadlock cycle はツリー規則上構造的に不可能になる（wait timeout は二重の安全網）。
-  - 2026-10-27 追記: [ADR 0042](0042-event-driven-waits.md) で `wait` の timeout を廃止した。安全網は無くなったが、相互 await が起きない根拠は上の親子ツリー規則のままである。
-  - 2026-11-16 追記: PR #630 で `wait_reply` を廃止し、一般ロール向けにイベント駆動の `wait` へ一本化した。返信専用待機はなくなり、通常 send・返信・lane・親・shell を同一の `wait` で観測する。
-- herdr-opencode-loop で「worker からの再委譲は未検証」とされていた運用上の未解決が、evorch 内では構造として解決する。
-- 影響先: `crates/agents/src/capability.rs`（`RoleCapabilities.can_delegate` の意味拡張。現行は Orchestrator のみ true）、`policy.rs` の tool filtering（delegate 系 meta-op を capability を持つ Role に可視化）、`crates/runtime/src/meta.rs` の宛先検証（sender → target が親子関係であること）。
-- メッセージング op 構成・配送语义・workspace 绑定の詳細設計（grill Q3/Q4）は本 ADR ではなく feature overview の v0.2 計画に記す。agent-runtime-kernel、orchestration を参照。
-
-## Related
-
-- [ADR 0001: 固定 workflow を採用しない](0001-no-fixed-workflow.md) — orchestrator はツリーの根であり、動的 topology は委譲辺で構成される
-- [ADR 0002: Role は capability boundary とし、prompt discipline ではなく権限で分離する](0002-role-capability-boundaries.md) — can_delegate 開放による適用範囲拡大。boundary 設計自体は不変
-- ADR 0018: SQLite event sourcing と storage schema — メッセージの durable 化・監査・再送の基盤
-- [ADR 0049: project の Discord 受付](0049-project-discord-multi-source-intake.md) — §7 の候補への `send` は委譲ツリーのメッセージ経路ではない（本 ADR の宛先規則は不変）
-- grill セッション確定記録: `subagent-internalization`
-- herdr-opencode-loop SKILL.md — 内製化の動機となった運用ガイド
-
-## References
-
-oh-my-pi（can1357/oh-my-pi）の参照は commit 51f0380 の調査に基づく。参照ファイル:
-
-- `registry/agent-lifecycle.ts`（idle → parked → revive のライフサイクル）
-- `registry/agent-tree.ts`（親子 tree。lifecycle / 表示用途であり DM 認可には未使用）
-- `irc/bus.ts`（mailbox + waiter + delivery receipt）
-- `session/irc-bridge.ts`（送信者が親かどうかで分岐する steer / aside の注入 policy）
-- `task/engine.ts`（task agent 実行。`spawns: "*"` によるネスト委譲）
-- `config/agents-config.ts`（最大再帰深度・自己 spawn 禁止の検査）
-- `messaging.ts`（DM メッセージ型）
-- `projections/pipeline.ts`（イベント投影）
+- Message authorization is decided by whether two runs are parent and child in the delegation tree.
+  This keeps authorization, audit, and retry simple.
+- Nesting to any depth adds no new sibling access path, so the topology stays safe. Mutual waiting cannot
+  form a cycle under this tree rule.
+- Amendment (2026-10-27): the wait timeout was removed by ADR 0042. The tree rule still prevents mutual
+  waits.
+- Amendment (2026-11-16): the reply-only wait was removed. Ordinary sends, replies, lanes, the parent, and
+  the shell are observed through one event-driven wait.
+- Amendment (2026-12-09, [ADR 0049](0049-project-discord-multi-source-intake.md) §7): a `send` that
+  records a result on a Discord intake candidate is not a delegation-tree message. It delivers no mailbox
+  message and does not make the intake a route target. The parent-child rule for messages is unchanged.

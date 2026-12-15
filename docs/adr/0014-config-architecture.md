@@ -1,51 +1,49 @@
-# ADR 0014: 設定アーキテクチャ — TOML・マルチソース・versioned schema
+# ADR 0014: Configuration architecture: TOML, multiple sources, versioned schema
 
 ## Status
 
-Accepted（2026-08-29、grill による全体構想レビューから確定）
+Accepted (2026-08-29).
 
 ## Context
 
-構想書に設定アーキテクチャの言及が皆無だった。grill backlog の「設定まわり」として追加し、配置場所・形式・schema・nix 連携を確定した。
+The product document said nothing about configuration. This ADR fixes the location, format,
+schema, and Nix integration.
 
 ## Decision
 
-### 配置と優先順位（高→低）
+### Precedence
 
-```
-CLI 引数
-  > 環境変数
-  > project config（./.evorch/config.toml + ./.evorch/config.d/*.toml）
-  > user config（$XDG_CONFIG_HOME/evorch/config.toml + 同ディレクトリの config.d/*.toml、未設定時は ~/.config/evorch/）
-  > builtin defaults（コンパイル時）
-```
+From highest to lowest: command-line arguments, environment variables, project config, user config,
+built-in defaults. The project config lives under `.evorch/` only. Legacy project-root paths are not
+read. Project config is kept out of git (ignored by this repository) so that local settings stay
+local.
 
-後続変更でプロジェクト層は新レイアウト `.evorch/config.toml` + `.evorch/config.d/*.toml` のみに移行。旧パス（プロジェクト直下の `evorch.toml` と `config.d/`）は読み込まれない。
+### Format and schema
 
-当初は project config の git 管理によるチーム共有を想定していた。後続変更ではローカル設定保護のため、このリポジトリの `.gitignore` 対象を `/evorch.toml` と `/.evorch/` とする。
+- TOML, with typed structures. This is consistent with the provider TOML in the product document.
+- Each config carries a version field. Migration functions handle future schema changes. This avoids
+  the breaking V1→V2 change seen in OpenCode ([ADR 0010](0010-extension-architecture-v2-style.md)).
+- A JSON Schema is generated from the config types and published, so that editors can complete and
+  validate the config.
+- Credentials are never written in config. Config holds only a profile name that refers to the
+  keychain ([ADR 0008](0008-threat-model-phased-adoption.md)).
 
-### 形式と schema
+### Nix and home-manager
 
-- **TOML + serde typed schema**。構想書 §8.1 の provider TOML 想定と一貫
-- **version フィールド** を各 config に持たせ、マイグレーション関数で将来の schema 変更に対応（OpenCode V2 の V1→V2 破壊の教訓。ADR 0010-6）
-- **JSON Schema 生成**: schemars で config 構造体から生成し公開。ユーザー config の先頭に `$schema` 一行（taplo / Even Better TOML が補完・検証に対応）でエディタ補完を提供
-- **credential は config に書かない**（ADR 0008: keychain 側。config には profile 名の参照のみ）
+- The loader deep-merges multiple sources. The user layer and the project layer each contain a main
+  file and a `config.d/` directory of drop-ins. Drop-ins are merged in lexical order, and later
+  values win.
+- Generated configuration uses a reserved low-priority drop-in (`00-` prefix). Hand edits go into
+  later drop-ins, so generated and hand-written settings never collide in one file.
+- A home-manager module is out of scope for v0.1. The loader's merge mechanism is what v0.1 needs.
 
-### nix / home-manager 連携
+### Config and domain transforms
 
-- loader を **マルチソース deep merge** にする: ユーザ層は `$XDG_CONFIG_HOME/evorch/config.toml`（未設定時 `~/.config/evorch/config.toml`）+ 同ディレクトリの `config.d/*.toml`、プロジェクト層は `.evorch/config.toml` + `.evorch/config.d/*.toml`。drop-in は辞書順に deep merge（後勝ち）
-- home-manager は `config.d/00-nix-generated.toml` を生成（00 プレフィックスで優先度最低固定）。ユーザー手編集は `config.d/50-*.toml` 等で上書き。宣言的生成と手編集の衝突をファイル分割で可視化
-- home-manager module（programs.evorch）自体は v0.2 以降で正式提供。v0.1 で必要なのは loader の merge 機構のみ（これがあればユーザーが独自 module を書ける）
-
-### config も domain transform 対象
-
-ADR 0010 整合: config 由来の定義（agent override 等）は core の registry に transform として流れる。builtin と外部の差を作らない。
-
-### v0.1 で公開する設定領域
-
-provider profiles / model routing / panel layout・keybind / diagnostics（auto_issue 無効化・issue 先）/ permission preset / 計測（cache 閾値・metrics 保持期間・panel 表示設定）
+Definitions that come from config (for example agent overrides) flow into the core registry as
+transforms, the same as built-in definitions ([ADR 0010](0010-extension-architecture-v2-style.md)).
 
 ## Consequences
 
-- architecture.md の crate 構成に config 層を追加
-- operations/ に config リファレンスの配置予定（v0.1 実装時）
+- Users edit one file per layer, and generated settings stay separate from hand edits.
+- Config schema changes require a migration function. Old project-root layouts fail to load rather than
+  being read silently.

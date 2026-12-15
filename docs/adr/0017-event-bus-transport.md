@@ -1,40 +1,39 @@
-# ADR 0017: Event Bus の transport を in-process tokio broadcast に確定する
+# ADR 0017: Event bus transport fixed to in-process tokio broadcast
 
 ## Status
 
-Accepted（2026-08-29、PR #11 で実装確定。issue #2 / v01-event-stream）
+Accepted (2026-08-29). Partly superseded by [ADR 0045](0045-single-core-and-client-protocol.md):
+the event bus is limited to the core process, and clients receive protocol events instead.
 
 ## Context
 
-architecture.md の Open question「Event Bus の transport 実装」が未解決だった。v0.1 の全購読者（gui-panes / session-storage / metrics 集計）は同一プロセス内の Tokio runtime 上に存在し、ADR 0012 は「raw はメモリ保持・downsampled のみ永続化」を定めている。分散 transport の有無は購読 API とイベント schema の設計に直接効くため、最初に固定する必要があった。
+The architecture left the transport of the event bus open. In v0.1 all subscribers (GUI panes,
+session storage, metrics aggregation) run in one process on one Tokio runtime. [ADR 0012](0012-metrics-architecture.md)
+keeps raw events in memory and persists only aggregates. The transport choice affects the
+subscription API and the event schema, so it had to be fixed early.
 
 ## Decision
 
-### transport
+- The v0.1 transport is an in-process Tokio broadcast channel. The capacity is set by the consumer.
+- A slow receiver loses the oldest events. It detects the loss through a lag count.
+- Each lag episode produces one warning and one subscriber-lag fault event, so that the GUI and the
+  diagnostics can see slow consumers. Further lags in the same episode are logged at debug level.
+- The fault event is emitted at most once per episode. Re-emitting it without that limit can push
+  the receiver's own events out of the buffer and loop forever.
+- Events are self-describing tagged JSON with a schema version. A distributed transport can later
+  be added as a gateway subscriber that bridges serialized events to an external transport. The event
+  types and the subscription API do not change.
+- The schema version is the single gate for compatibility. New categories and variants are added
+  backward compatibly, and a breaking change raises the version with an acceptance period for the old
+  version.
 
-v0.1 の transport は **in-process の tokio broadcast 固定**とする（`crates/event-bus/` の `EventBus`）。
+## Rejected alternatives
 
-- capacity は利用側が指定（tokio は 2 の冪に切り上げ）
-- 受信者が追従できない場合は tokio broadcast 標準の「最古から上書き drop」。受信者は `Lagged(n)` で取りこぼし件数を検知
-- slow-consumer 検知: `recv()` が `Lagged(n)` を返す lag エピソードごとに 1 回 `tracing::warn!`（subscriber_id / skipped 付き）を発火する。同じエピソード中の後続 lag は `debug!` とする。さらに lag エピソードごとに 1 回 `FaultEvent::SubscriberLagged` をバスへ emit し、他の購読者（GUI / 診断）が slow consumer の存在を観測可能にする
-- fault 再 emit は **1 エピソード 1 回に抑制**する（`fault_suppressed` フラグ）。無条件再 emit は fault 自身が受信者の再配置先を押し出して無限ループになることが判明しているため
-
-### 将来の分散化への接続方針
-
-- Event schema は serde 隣接タグ（`{"kind","payload"}`）+ `schema_version` で自己記述的であり、wire format として外部 transport に流せる形に既に揃っている
-- 将来の分散化は「bus の上流に gateway subscriber を 1 つ置き、serde_json 化して外部 transport へ bridge する」形で接続し、**イベント型自体と購読 API（`EventReceiver::recv`）は変更しない**
-- 分散 transport（外部ブローカ等）は観測レイテンシ・運用コスト・順序保証の複雑化を招くため、単一プロセス構成が揺らぐまでは導入しない
-
-### schema versioning
-
-`EventMeta.schema_version`（現在 1）が拡張の単一ゲート。新カテゴリ・新 variant の追加は後方互換（既存 reader は無視可能）として進め、破壊的変更が必要になった時点でバージョンを上げ、旧バージョン event の受け入れ期間を設ける。
+- A distributed broker in v0.1. It adds latency, operating cost, and ordering complexity while the
+  process is single. It is introduced only if the single-process setup changes.
 
 ## Consequences
 
-- architecture.md の transport Open question は解決
-- GUI（#9 gui-panes）・永続化（#3 session-storage）・計測（ADR 0012）は `EventReceiver` で購読する共通 API に乗る
-- 購読 API は将来の分散化でも不変 — gateway bridge 方式の前提は、versioning された不変 schema が存在すること
-
-## Related
-
-- [ADR 0045](0045-single-core-and-client-protocol.md): 単一コアプロセスと共通 protocol クライアント（Event Bus をコアプロセス内に限定し、クライアントへは protocol の UiEvent で配信することで一部置換）
+- Subscribers use one common receiver API.
+- The subscription API stays stable under a future distributed transport, as long as the versioned
+  schema is kept.

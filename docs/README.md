@@ -32,7 +32,7 @@ that are missing belong to removed ADRs.
 
 - [0001](adr/0001-no-fixed-workflow.md) No fixed workflow
 - [0002](adr/0002-role-capability-boundaries.md) Roles are capability boundaries enforced by permissions, not prompt discipline
-- [0003](adr/0003-cache-first-context-engine.md) Cache-first Context Engine
+- [0003](adr/0003-cache-first-context-engine.md) Cache-first context engine
 - [0004](adr/0004-provider-routing-separation.md) Separate provider type, provider profile, logical model, and API protocol
 - [0005](adr/0005-headless-kernel-and-gui-separation.md) Headless agent kernel and GUI separation
 - [0006](adr/0006-self-improvement-and-diagnostics.md) Diagnostics and self-improvement of the harness itself
@@ -42,16 +42,16 @@ that are missing belong to removed ADRs.
 - [0010](adr/0010-extension-architecture-v2-style.md) Extension architecture: small typed core, default plugins, domain transforms
 - [0011](adr/0011-release-and-diagnostics-ops.md) Release form and operating policy for turning diagnostics into issues
 - [0012](adr/0012-metrics-architecture.md) Metrics architecture: OTel API, bounded in-memory buffer, downsampled SQLite, optional OTLP export
-- [0013](adr/0013-model-catalog.md) Model catalog — a hybrid of four sources
-- [0014](adr/0014-config-architecture.md) Configuration architecture — TOML, multiple sources, versioned schema
+- [0013](adr/0013-model-catalog.md) Model catalog: hybrid of four sources
+- [0014](adr/0014-config-architecture.md) Configuration architecture: TOML, multiple sources, versioned schema
 - [0015](adr/0015-verification-two-layer.md) Verification operations — two layers: CI mock contract tests and periodic live API verification
-- [0017](adr/0017-event-bus-transport.md) The Event Bus transport is fixed to in-process tokio broadcast
+- [0017](adr/0017-event-bus-transport.md) Event bus transport fixed to in-process tokio broadcast
 - [0019](adr/0019-runtime-reload-semantics.md) Runtime reload semantics
-- [0020](adr/0020-canonical-message-normalization.md) Canonical message normalization and conversion for OpenAI / Anthropic / OpenAI-compatible
+- [0020](adr/0020-canonical-message-normalization.md) Canonical message normalization and conversion for OpenAI, Anthropic, and OpenAI-compatible
 - [0021](adr/0021-bwrap-linux-sandbox.md) Adopt bubblewrap (bwrap) as the first Linux v0.1 sandbox implementation
-- [0022](adr/0022-parent-child-tree-addressing-and-nested-delegation.md) Parent-child tree addressing and opening the can_delegate Role capability
-- [0023](adr/0023-otel-attribute-conventions.md) OTel attribute conventions
-- [0025](adr/0025-agent-experience-evaluation.md) Feature direction based on experience evaluation of the agent environment
+- [0022](adr/0022-parent-child-tree-addressing-and-nested-delegation.md) Parent-child tree addressing and opening can_delegate to other roles
+- [0023](adr/0023-otel-attribute-conventions.md) OTel attribute conventions: partial gen-ai semantic conventions, evorch.* extensions, mapping layer
+- [0025](adr/0025-agent-experience-evaluation.md) Feature direction based on experience evaluation of the agent environment (2026-09-12)
 - [0026](adr/0026-durable-execution-substrate.md) Durable execution substrate
 - [0027](adr/0027-restore-contract.md) Restore contract and separation of execution state
 - [0028](adr/0028-thread-goals-and-completion-checks.md) General thread goals and completion checks
