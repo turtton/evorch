@@ -813,6 +813,22 @@ impl Window {
             notification.await;
         }
     }
+
+    pub async fn clipboard_text(&mut self) -> String {
+        let changed = self.shared.lock().unwrap().changed.clone();
+        loop {
+            let notification = changed.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            self.harness.step();
+            for command in &self.harness.output().platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    return text.clone();
+                }
+            }
+            notification.await;
+        }
+    }
 }
 
 /// The file of the workspace the interactive page names as an image and as a CSS background.
@@ -924,6 +940,7 @@ addEventListener('resize', () => {{ report.w = innerWidth; show(); }});
 document.getElementById('go').addEventListener('click', () => {{
   report.click = 'yes';
   document.getElementById('t').focus();
+  document.getElementById('t').select();
   show();
 }});
 addEventListener('keydown', (event) => {{ report.key = event.key; show(); }});

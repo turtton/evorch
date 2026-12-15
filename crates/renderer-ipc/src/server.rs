@@ -30,10 +30,10 @@ use crate::codec::{
 };
 use crate::frames::FrameQueue;
 use crate::protocol::{
-    Ack, ErrorKind, EventFrame, EventKind, FrameMeta, MAX_TABS, MAX_TIMEOUT_MS, Notices,
-    OpenArtifact, Outcome, PROTOCOL_VERSION, RemoteError, RendererGeneration, Reply, Request,
-    RequestFrame, RequestId, ResponseFrame, SessionId, SnapshotArtifact, TabGoneReason, TabId,
-    Viewport,
+    Ack, ErrorKind, EventFrame, EventKind, FrameMeta, MAX_CLIPBOARD_BYTES, MAX_TABS,
+    MAX_TIMEOUT_MS, Notices, OpenArtifact, Outcome, PROTOCOL_VERSION, RemoteError,
+    RendererGeneration, Reply, Request, RequestFrame, RequestId, ResponseFrame, SessionId,
+    SnapshotArtifact, TabGoneReason, TabId, Viewport,
 };
 
 /// Requests that may wait for the executor. A fuller queue answers `Busy`.
@@ -240,6 +240,7 @@ struct Outgoing {
     kind: Kind,
     meta: Vec<u8>,
     body: Vec<u8>,
+    clipboard: bool,
 }
 
 struct Shared {
@@ -252,6 +253,7 @@ struct Shared {
     valve_threads: Mutex<Vec<JoinHandle<()>>>,
     queue: Arc<FrameQueue>,
     out: Mutex<Option<SyncSender<Outgoing>>>,
+    clipboard_in_flight: AtomicBool,
     exit: Mutex<Option<ExitReason>>,
     shutting_down: AtomicBool,
     control_abort: UnixStream,
@@ -278,7 +280,12 @@ impl Shared {
 
     fn send(&self, kind: Kind, meta: Vec<u8>, body: Vec<u8>) {
         let result = match lock(&self.out).as_ref() {
-            Some(out) => out.try_send(Outgoing { kind, meta, body }),
+            Some(out) => out.try_send(Outgoing {
+                kind,
+                meta,
+                body,
+                clipboard: false,
+            }),
             None => return,
         };
         match result {
@@ -488,13 +495,48 @@ pub struct BackendContext {
     pub events: EventSink,
 }
 
-/// Lets a backend tell the core about a tab that went away without a request.
+/// Lets a backend report unsolicited events to its owner.
 #[derive(Clone)]
 pub struct EventSink {
     shared: Arc<Shared>,
 }
 
 impl EventSink {
+    /// Best-effort notification to a clipboard-enabled owner. A page must not
+    /// fill the control outbox (which also carries replies and tab lifetimes).
+    pub fn clipboard_copied(&self, tab: TabId, text: String) {
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+            return;
+        }
+        let tabs = lock(&self.shared.tabs);
+        if !tabs.contains_key(&tab) {
+            return;
+        }
+        let frame = EventFrame {
+            generation: self.shared.generation(),
+            event: EventKind::ClipboardCopied { tab },
+        };
+        let Ok(meta) = encode_meta(&frame) else {
+            return;
+        };
+        let out = lock(&self.shared.out);
+        if let Some(out) = out.as_ref()
+            && !self.shared.clipboard_in_flight.swap(true, Ordering::AcqRel)
+            && out
+                .try_send(Outgoing {
+                    kind: Kind::Event,
+                    meta,
+                    body: text.into_bytes(),
+                    clipboard: true,
+                })
+                .is_err()
+        {
+            self.shared
+                .clipboard_in_flight
+                .store(false, Ordering::Release);
+        }
+    }
+
     /// The tab is gone: forget it and tell the core.
     pub fn tab_gone(&self, tab: TabId, reason: TabGoneReason) {
         let known = lock(&self.shared.tabs).contains_key(&tab);
@@ -559,6 +601,7 @@ pub fn serve_with_valve<B: Backend>(
         valve_threads: Mutex::new(Vec::new()),
         queue: Arc::new(FrameQueue::default()),
         out: Mutex::new(Some(out_tx)),
+        clipboard_in_flight: AtomicBool::new(false),
         exit: Mutex::new(None),
         shutting_down: AtomicBool::new(false),
         control_abort,
@@ -931,7 +974,13 @@ fn write_loop(
     config: ServeConfig,
 ) {
     let _ = stream.set_write_timeout(Some(config.io_timeout));
-    for Outgoing { kind, meta, body } in outgoing.iter() {
+    for Outgoing {
+        kind,
+        meta,
+        body,
+        clipboard,
+    } in outgoing.iter()
+    {
         if let Err(error) = write_message(&stream, kind, &meta, &body, CONTROL_LIMITS) {
             shared.abort(ExitReason::ProtocolViolation(format!(
                 "cannot write to the control channel: {error}"
@@ -939,6 +988,9 @@ fn write_loop(
             // Keep draining so senders never block on a dead writer.
             for _ in outgoing.iter() {}
             return;
+        }
+        if clipboard {
+            shared.clipboard_in_flight.store(false, Ordering::Release);
         }
     }
 }

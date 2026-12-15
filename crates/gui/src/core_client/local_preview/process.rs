@@ -166,7 +166,12 @@ fn launch_spec(executable: &Path, profile: &Path) -> LaunchSpec {
         env.push((bytes("LD_LIBRARY_PATH"), bytes(value)));
     }
     LaunchSpec {
-        argv: vec![bytes(executable), bytes("--cache-dir"), bytes(profile)],
+        argv: vec![
+            bytes(executable),
+            bytes("--cache-dir"),
+            bytes(profile),
+            bytes("--forward-copies"),
+        ],
         env,
         cwd: bytes(profile),
     }

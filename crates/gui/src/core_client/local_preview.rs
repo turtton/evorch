@@ -125,6 +125,7 @@ type Output = Arc<Mutex<TabOutput>>;
 struct TabOutput {
     status: Status,
     frame: Option<Arc<ReceivedFrame>>,
+    clipboard: Option<String>,
     action: ActionState,
 }
 
@@ -152,11 +153,17 @@ impl Tab {
         self.output.lock().unwrap().frame.take()
     }
 
+    pub fn take_clipboard(&self) -> Option<String> {
+        self.output.lock().unwrap().clipboard.take()
+    }
+
     pub fn set_visible(&self, visible: bool) {
         self.update(|slot| {
             slot.visible = visible;
             if !visible {
-                slot.output.lock().unwrap().frame = None;
+                let mut output = slot.output.lock().unwrap();
+                output.frame = None;
+                output.clipboard = None;
             }
         });
     }
@@ -441,6 +448,7 @@ impl LocalPreview {
         let output = Arc::new(Mutex::new(TabOutput {
             status: Status::Opening,
             frame: None,
+            clipboard: None,
             action: ActionState::Empty,
         }));
         state.tabs.insert(
@@ -604,6 +612,7 @@ impl Slot {
         *self.output.lock().unwrap() = TabOutput {
             status: Status::Ended(error),
             frame: None,
+            clipboard: None,
             action: ActionState::Empty,
         };
     }
@@ -835,6 +844,12 @@ impl Worker {
             }
         }
         for (&id, slot) in &state.tabs {
+            if let Some(text) = client.wait_clipboard(id, Some(Duration::ZERO))
+                && slot.wanted()
+            {
+                slot.output.lock().unwrap().clipboard = Some(text);
+                changed = true;
+            }
             if let Some(frame) = client.wait_frame_for(id, Some(Duration::ZERO))
                 && slot.visible
                 && slot.streaming

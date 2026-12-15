@@ -195,12 +195,18 @@ impl Drop for PendingSnapshot {
     }
 }
 
+struct OpenTab {
+    session: SessionId,
+    frame: Option<Arc<ReceivedFrame>>,
+    clipboard: Option<String>,
+}
+
 #[derive(Default)]
 struct State {
     closed: Option<CloseReason>,
     /// The single authoritative latest frame of each tab. Data-plane senders
     /// hold clones of the same `Arc`; nothing copies pixels.
-    tabs: HashMap<TabId, (SessionId, Option<Arc<ReceivedFrame>>)>,
+    tabs: HashMap<TabId, OpenTab>,
     events: VecDeque<EventKind>,
     stats: ClientStats,
 }
@@ -272,7 +278,7 @@ impl Inner {
                 };
             let outcome = match message.kind {
                 Kind::Response => self.on_response(&message.meta, message.body),
-                Kind::Event => self.on_event(&message.meta),
+                Kind::Event => self.on_event(&message.meta, message.body),
                 other => Err(CodecError::Malformed(format!(
                     "unexpected {other:?} on the control channel"
                 ))),
@@ -308,17 +314,37 @@ impl Inner {
         Ok(())
     }
 
-    fn on_event(&self, meta: &[u8]) -> Result<(), CodecError> {
+    fn on_event(&self, meta: &[u8], body: Vec<u8>) -> Result<(), CodecError> {
         let event: EventFrame = decode_meta(meta)?;
         let mut state = lock(&self.state);
         if event.generation != self.generation {
             state.stats.stale_messages += 1;
             return Ok(());
         }
-        if state.events.len() >= MAX_QUEUED_EVENTS {
-            state.stats.dropped_events += 1;
-        } else {
-            state.events.push_back(event.event);
+        match event.event {
+            EventKind::ClipboardCopied { tab } => {
+                if body.is_empty() || body.len() > crate::MAX_CLIPBOARD_BYTES {
+                    return Err(CodecError::Malformed("invalid clipboard size".into()));
+                }
+                let text = String::from_utf8(body)
+                    .map_err(|_| CodecError::Malformed("clipboard text is not UTF-8".into()))?;
+                if let Some(slot) = state.tabs.get_mut(&tab) {
+                    slot.clipboard = Some(text);
+                }
+            }
+            EventKind::TabGone { tab, .. } => {
+                if !body.is_empty() {
+                    return Err(CodecError::Malformed("unexpected tab event body".into()));
+                }
+                if let Some(slot) = state.tabs.get_mut(&tab) {
+                    slot.clipboard = None;
+                }
+                if state.events.len() >= MAX_QUEUED_EVENTS {
+                    state.stats.dropped_events += 1;
+                } else {
+                    state.events.push_back(event.event);
+                }
+            }
         }
         drop(state);
         self.changed.notify_all();
@@ -405,11 +431,11 @@ impl Inner {
         );
         let mut state = lock(&self.state);
         state.stats.received_frames += 1;
-        let Some((_, slot)) = state.tabs.get_mut(&frame.tab) else {
+        let Some(slot) = state.tabs.get_mut(&frame.tab) else {
             state.stats.stale_frames += 1;
             return Ok(());
         };
-        if slot.replace(frame).is_some() {
+        if slot.frame.replace(frame).is_some() {
             state.stats.dropped_frames += 1;
         }
         drop(state);
@@ -600,7 +626,14 @@ impl RendererClient {
                         "tab frame slots exhausted",
                     )));
                 }
-                state.tabs.insert(open.tab, (open.session, None));
+                state.tabs.insert(
+                    open.tab,
+                    OpenTab {
+                        session: open.session,
+                        frame: None,
+                        clipboard: None,
+                    },
+                );
                 Some(open.tab)
             }
         } else {
@@ -675,7 +708,7 @@ impl RendererClient {
                 state.tabs.remove(&tab);
             }
             if let Some(session) = close_session {
-                state.tabs.retain(|_, (s, _)| *s != session);
+                state.tabs.retain(|_, slot| slot.session != session);
             }
         } else if matches!(result, Err(ClientError::Remote(_)))
             && let Some(tab) = opened
@@ -859,7 +892,7 @@ impl RendererClient {
                 .tabs
                 .iter_mut()
                 .filter(|(id, _)| tab.is_none_or(|tab| **id == tab))
-                .find_map(|(_, (_, slot))| slot.take())
+                .find_map(|(_, slot)| slot.frame.take())
             {
                 return Some(frame);
             }
@@ -909,10 +942,14 @@ impl RendererClient {
             if let Some(reason) = state.closed.clone() {
                 return Err(FrameWaitEnd::Closed(reason));
             }
-            let Some((_, slot)) = state.tabs.get(&tab) else {
+            let Some(slot) = state.tabs.get(&tab) else {
                 return Err(FrameWaitEnd::TabGone);
             };
-            if let Some(frame) = slot.as_ref().filter(|f| after.is_none_or(|s| f.seq > s)) {
+            if let Some(frame) = slot
+                .frame
+                .as_ref()
+                .filter(|f| after.is_none_or(|s| f.seq > s))
+            {
                 return Ok(Some(Arc::clone(frame)));
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -928,7 +965,37 @@ impl RendererClient {
         }
     }
 
-    /// The next event, waiting up to `timeout` (`None`: until one arrives or
+    /// The tab's latest copy. Copies do not share the lifecycle event queue:
+    /// one pending value per open tab is enough.
+    pub fn wait_clipboard(&self, tab: TabId, timeout: Option<Duration>) -> Option<String> {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let mut state = lock(&self.inner.state);
+        loop {
+            if let Some(text) = state.tabs.get_mut(&tab)?.clipboard.take() {
+                return Some(text);
+            }
+            state = match deadline {
+                None => self
+                    .inner
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner()),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    self.inner
+                        .changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+
+    /// The next lifecycle event, waiting up to `timeout` (`None`: until one arrives or
     /// the connection ends).
     pub fn next_event(&self, timeout: Option<Duration>) -> Option<EventKind> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);

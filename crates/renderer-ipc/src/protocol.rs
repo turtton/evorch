@@ -7,9 +7,8 @@ use serde_json::Value;
 
 pub use crate::ids::{RendererGeneration, RequestId, SessionId, TabId};
 
-/// Version 2 adds [`Request::SnapshotArtifact`] and [`ErrorKind::Expired`]. `Hello` refuses a
-/// peer of another version, so a helper that cannot take a card snapshot is never asked to.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Version 3 adds [`EventKind::ClipboardCopied`]. `Hello` refuses peers of another version.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Tabs one helper hosts at once. Bounds the pending-frame memory too.
 pub const MAX_TABS: usize = 4;
@@ -26,6 +25,8 @@ pub const MAX_METHOD_BYTES: usize = 128;
 pub const MAX_TIMEOUT_MS: u32 = 120_000;
 /// Longest error or notice text carried over the wire.
 pub const MAX_TEXT_BYTES: usize = 4096;
+/// Maximum UTF-8 payload of a clipboard event (not JSON-escaped metadata).
+pub const MAX_CLIPBOARD_BYTES: usize = 1 << 20;
 /// Notices (blocked requests, dialogs) returned by one `TakeNotices`.
 pub const MAX_NOTICES: usize = 256;
 /// Index document every artifact bundle must contain.
@@ -318,7 +319,14 @@ pub enum TabGoneReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
-    TabGone { tab: TabId, reason: TabGoneReason },
+    TabGone {
+        tab: TabId,
+        reason: TabGoneReason,
+    },
+    /// The event body carries the copied UTF-8 text, not a paste request.
+    ClipboardCopied {
+        tab: TabId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

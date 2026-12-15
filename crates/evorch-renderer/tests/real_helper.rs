@@ -162,6 +162,10 @@ impl Spawned {
 }
 
 fn spawn_helper() -> Spawned {
+    spawn_helper_with_args(&[])
+}
+
+fn spawn_helper_with_args(args: &[&str]) -> Spawned {
     let exe = renderer_exe();
     let cef_helper = exe.with_file_name("evorch-cef-helper");
     assert!(
@@ -172,6 +176,7 @@ fn spawn_helper() -> Spawned {
     let channels = stdio_channels().unwrap();
     let mut command = Command::new(&exe);
     command
+        .args(args)
         .arg("--cache-dir")
         .arg(dir.path().join("profile"))
         .arg("--log-file")
@@ -238,6 +243,47 @@ fn open_html(client: &RendererClient, html: &str, width: u32, height: u32) {
     );
     let viewport = client.open_artifact(open, &body).unwrap();
     assert_eq!((viewport.width, viewport.height), (width, height));
+}
+
+#[test]
+#[ignore = "starts the real CEF helper"]
+fn ctrl_c_copies_selected_page_text_through_renderer_ipc() {
+    let helper = spawn_helper_with_args(&["--forward-copies"]);
+    let client = &helper.client;
+    open_html(
+        client,
+        r#"<!doctype html><meta charset="utf-8"><p id="copy">a 寿司 b</p>
+<script>
+const range = document.createRange();
+range.selectNodeContents(document.getElementById("copy"));
+getSelection().addRange(range);
+</script>"#,
+        640,
+        480,
+    );
+    let tab = TabId(1);
+    // The same CDP key events as the GUI's translation of egui::Event::Copy.
+    for kind in ["rawKeyDown", "keyUp"] {
+        client
+            .cdp(
+                tab,
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": kind, "key": "c", "code": "KeyC",
+                    "windowsVirtualKeyCode": 67, "modifiers": 2,
+                }),
+                5000,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        client.wait_clipboard(tab, None).as_deref(),
+        Some("a 寿司 b")
+    );
+    assert_eq!(
+        client.shutdown(std::time::Duration::from_secs(60)),
+        CloseReason::ShutdownAcknowledged
+    );
 }
 
 #[test]

@@ -107,11 +107,26 @@ impl ArtifactPage {
     }
 
     /// Blocks until the page's renderer process crashes or the browser closes;
-    /// true for a crash. Returns after [`close`](Self::close) too.
-    pub fn wait_gone(&self) -> bool {
-        self.browser
-            .wait_for(|status| status.closed || status.renderer_crashes > 0);
-        self.browser.status().renderer_crashes > 0
+    /// true for a crash. Returns after [`close`](Self::close) too. While live,
+    /// hands the latest copy to the caller on this thread, not on CEF's UI thread.
+    pub fn watch(&self, mut copied: Option<impl FnMut(String)>) -> bool {
+        loop {
+            self.browser.wait_for(|status| {
+                status.closed
+                    || status.renderer_crashes > 0
+                    || (copied.is_some() && !status.copied.is_empty())
+            });
+            let latest = {
+                let mut status = self.browser.shared.status();
+                if status.renderer_crashes > 0 || status.closed {
+                    return status.renderer_crashes > 0;
+                }
+                std::mem::take(&mut status.copied).pop()
+            };
+            if let (Some(copied), Some(text)) = (&mut copied, latest) {
+                copied(text);
+            }
+        }
     }
 
     /// Detaches DevTools and closes the browser, waiting for CEF to release it.

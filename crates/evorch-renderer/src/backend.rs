@@ -48,6 +48,7 @@ pub struct CefBackend {
     watchers: Mutex<Vec<JoinHandle<()>>>,
     frames: Arc<FrameQueue>,
     events: EventSink,
+    forward_copies: bool,
     _runtime: CefRuntime,
 }
 
@@ -71,7 +72,11 @@ fn remote(error: String) -> RemoteError {
 impl CefBackend {
     /// Initializes CEF with the offline settings; must run on the thread that
     /// later drops the backend.
-    pub fn start(ctx: BackendContext, config: RuntimeConfig) -> Result<Self, RemoteError> {
+    pub fn start(
+        ctx: BackendContext,
+        config: RuntimeConfig,
+        forward_copies: bool,
+    ) -> Result<Self, RemoteError> {
         let runtime = CefRuntime::initialize(config).map_err(|error| {
             RemoteError::new(
                 ErrorKind::Unavailable,
@@ -84,6 +89,7 @@ impl CefBackend {
             watchers: Mutex::default(),
             frames: ctx.frames,
             events: ctx.events,
+            forward_copies,
             _runtime: runtime,
         })
     }
@@ -130,8 +136,13 @@ impl Backend for CefBackend {
         let watcher = {
             let tabs = Arc::clone(&self.tabs);
             let events = self.events.clone();
+            let forward_copies = self.forward_copies;
             std::thread::spawn(move || {
-                let crashed = tab.page.wait_gone();
+                let crashed = tab.page.watch(forward_copies.then_some(|text| {
+                    if !tab.close_requested.load(Ordering::Acquire) {
+                        events.clipboard_copied(id, text);
+                    }
+                }));
                 if tab.close_requested.load(Ordering::Acquire) {
                     return;
                 }

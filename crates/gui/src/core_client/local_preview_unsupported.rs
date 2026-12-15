@@ -90,6 +90,9 @@ impl Tab {
     pub fn take_frame(&self) -> Option<Arc<ReceivedFrame>> {
         match self.0 {}
     }
+    pub fn take_clipboard(&self) -> Option<String> {
+        match self.0 {}
+    }
     pub fn set_visible(&self, _visible: bool) {
         match self.0 {}
     }
