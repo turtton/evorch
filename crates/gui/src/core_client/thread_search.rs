@@ -97,6 +97,9 @@ fn merge_rows(
         else {
             continue;
         };
+        if hit.title_only && !title_still_matches(&scope.query, &summary.title) {
+            continue;
+        }
         rows.push(Row {
             project: summary.project.clone(),
             thread: summary.id.clone(),
@@ -106,6 +109,16 @@ fn merge_rows(
         });
     }
     rows
+}
+
+/// Match the acceptance rule of `TitleQuery::score` / `word_score` in
+/// `runtime/src/meta/threads/host.rs`, without re-ranking the core's results.
+fn title_still_matches(query: &str, title: &str) -> bool {
+    let title = title.to_lowercase();
+    query.split_whitespace().all(|word| {
+        let mut rest = title.chars();
+        word.to_lowercase().chars().all(|c| rest.any(|t| t == c))
+    })
 }
 
 /// Keys pressed this frame that act on the search.
@@ -547,6 +560,101 @@ mod tests {
         assert!(rows[0].archived);
     }
 
+    fn title_search_view<'a>(
+        scope: &'a SearchScope,
+        hits: &'a [crate::core_client::features::workspace::BodyHit],
+    ) -> SearchView<'a> {
+        SearchView {
+            scope: Some(scope),
+            hits,
+            state: &SearchState::Done,
+            index: None,
+            title_scan_limited: false,
+        }
+    }
+
+    fn core_title_hit() -> crate::core_client::features::workspace::BodyHit {
+        workbench_protocol::namespaces::workspace::ThreadSearchHit {
+            thread: ThreadId::new("a").unwrap(),
+            title: Some("Payment gateway rewrite".into()),
+            snippet: None,
+            snippet_kind: Some("title".into()),
+            archived: false,
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_late_title_reply_cannot_list_a_thread_under_its_old_name() {
+        let cache = cache_of(&[("a", "p1", "Refactor tests", 10)]);
+        let scope = SearchScope {
+            project: ProjectId::new("p1").unwrap(),
+            query: "PMGW".into(),
+        };
+        let hits = [core_title_hit()];
+        assert!(
+            merge_rows(
+                vec![],
+                &title_search_view(&scope, &hits),
+                &cache,
+                Some(&scope),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn fuzzy_rows_use_the_current_title_for_each_word_and_never_need_a_second_reply() {
+        let hits = [core_title_hit()];
+        let mut cache = Cache::default();
+        let mut scope = SearchScope {
+            project: ProjectId::new("p1").unwrap(),
+            query: "PMGW".into(),
+        };
+        let rows = |cache: &Cache, scope: &SearchScope| {
+            merge_rows(
+                search_titles(cache, Some(&scope.project), &scope.query),
+                &title_search_view(scope, &hits),
+                cache,
+                Some(scope),
+            )
+        };
+        assert!(rows(&cache, &scope).is_empty());
+        cache = cache_of(&[("a", "p1", "Payment gateway rewrite", 10)]);
+        for query in ["PMGW", "pg", "pg rwt"] {
+            scope.query = query.into();
+            let found = rows(&cache, &scope);
+            assert_eq!(titles(&found), ["Payment gateway rewrite"]);
+            assert_eq!(found[0].snippet, None);
+        }
+        scope.query = "pg xyz".into();
+        assert!(rows(&cache, &scope).is_empty());
+
+        scope.query = "PMGW".into();
+        cache.threads.get_mut("a").unwrap().title = "Payment gateway rewrite v2".into();
+        assert_eq!(
+            titles(&rows(&cache, &scope)),
+            ["Payment gateway rewrite v2"]
+        );
+        cache.threads.get_mut("a").unwrap().title = "Refactor tests".into();
+        assert!(rows(&cache, &scope).is_empty());
+
+        let mut search = ThreadSearch::default();
+        search.open(Some(scope.project.clone()));
+        search.query.clone_from(&scope.query);
+        search.settle_query();
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            search.keys.enter = true;
+            assert!(!matches!(
+                search.show(ui.ctx(), &cache, title_search_view(&scope, &hits)),
+                Some(Outcome::Open(_))
+            ));
+        })
+        .drop_without_applying_deltas();
+        assert!(search.is_open());
+    }
+
     // Given: sixty title matches and a thread only the core's text search found
     // When: the rows are merged
     // Then: none is dropped, and the core's thread is the last row
@@ -568,6 +676,7 @@ mod tests {
         let hit = crate::core_client::features::workspace::BodyHit {
             thread: ThreadId::new("body").unwrap(),
             snippet: Some("the text".into()),
+            title_only: false,
         };
         let hits = [hit];
         let state = SearchState::Done;
