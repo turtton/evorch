@@ -87,6 +87,114 @@ fn compose(
     output.textures_delta.clear();
     output
 }
+
+#[test]
+fn compact_defers_reads_for_hidden_chrome_until_it_can_be_seen() {
+    use crate::core_client::web_shell::{Layout, WebShell};
+    use workbench_protocol::namespaces::{
+        diagnostics::{DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, ProviderQuotas},
+        improvement::ImprovementQuery,
+        settings::SettingsQuery,
+    };
+
+    let mut features = Features::default();
+    let ctx = egui::Context::default();
+    let cache = Cache::default();
+    let selection = Selection::default();
+    let view = FeatureView {
+        connected: true,
+        reads_held: false,
+        capabilities: &[Capability::Commands, Capability::Queries],
+        cache: &cache,
+        selection: &selection,
+    };
+    let mut web = WebShell::default();
+    enum Pane {
+        Hidden,
+        Context,
+        Usage,
+    }
+    let mut draw = |features: &mut Features, layout, pane: Pane| {
+        let mut frame = None;
+        let mut output = ctx.run_ui(input(false), |ui| {
+            web.begin_frame(ui.ctx(), layout);
+            let mut pass = features.begin_dock_pass(false, view);
+            match pane {
+                Pane::Hidden => {}
+                Pane::Context => assert!(pass.render_context_tab(ui)),
+                Pane::Usage => assert!(pass.render_tab(FeatureId::Diagnostics, ui)),
+            }
+            frame = Some(pass.finish(ui));
+        });
+        output.textures_delta.clear();
+        frame.unwrap().actions
+    };
+    let reads = |actions: &[FeatureAction]| {
+        actions
+            .iter()
+            .filter_map(|action| match &action.request {
+                FeatureRequest::Query(Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(q)))
+                    if q.operation_id.as_str().starts_with("diagnostics-today-") =>
+                {
+                    Some("today")
+                }
+                FeatureRequest::Query(Query::Diagnostics(DiagnosticsQuery::GetProviderQuotas(
+                    _,
+                ))) => Some("quota"),
+                FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueReporting(
+                    _,
+                ))) => Some("report"),
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})) => {
+                    Some("settings")
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    assert!(reads(&draw(&mut features, Layout::Compact, Pane::Hidden)).is_empty());
+    assert!(reads(&draw(&mut features, Layout::Compact, Pane::Context)).is_empty());
+    let diagnostics = features.diagnostics().unwrap();
+    assert_eq!(
+        diagnostics.quotas.refresh_in(web_time::Instant::now()),
+        None
+    );
+    assert_eq!(diagnostics.today_refresh_in(web_time::Instant::now()), None);
+
+    let opened = draw(&mut features, Layout::Compact, Pane::Usage);
+    assert_eq!(reads(&opened), BTreeSet::from(["quota", "today"]));
+    let quota = opened
+        .iter()
+        .find(|action| {
+            matches!(
+                action.request,
+                FeatureRequest::Query(Query::Diagnostics(DiagnosticsQuery::GetProviderQuotas(_)))
+            )
+        })
+        .unwrap();
+    features.reply(
+        FeatureId::Diagnostics,
+        quota.tag,
+        FeatureReply::Query(Ok(QueryReply::Diagnostics(
+            DiagnosticsReply::ProviderQuotas(ProviderQuotas::default()),
+        ))),
+    );
+    assert!(reads(&draw(&mut features, Layout::Compact, Pane::Hidden)).is_empty());
+    features.event(&UiEvent::Diagnostics(
+        DiagnosticsEvent::ProviderQuotasChanged {},
+    ));
+    assert!(reads(&draw(&mut features, Layout::Compact, Pane::Hidden)).is_empty());
+    let diagnostics = features.diagnostics().unwrap();
+    assert_eq!(
+        diagnostics.quotas.refresh_in(web_time::Instant::now()),
+        None
+    );
+    assert_eq!(diagnostics.today_refresh_in(web_time::Instant::now()), None);
+
+    let mut dock = reads(&draw(&mut features, Layout::Dock, Pane::Hidden));
+    // Today's total may also be due for a periodic refresh.
+    dock.remove("today");
+    assert_eq!(dock, BTreeSet::from(["quota", "report", "settings"]));
+}
 // The probe's tab as drawn while behind the Artifacts tab, which shows its icon alone.
 fn probe_tab() -> String {
     crate::core_client::shell::feature_icon(FeatureId::Browser).to_owned()

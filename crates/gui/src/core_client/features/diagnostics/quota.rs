@@ -22,6 +22,7 @@ pub struct Quotas {
     dirty: bool,
     in_flight: bool,
     next: Option<Instant>,
+    hidden: bool,
 }
 impl Default for Quotas {
     fn default() -> Self {
@@ -30,10 +31,15 @@ impl Default for Quotas {
             dirty: true,
             in_flight: false,
             next: None,
+            hidden: false,
         }
     }
 }
 impl Quotas {
+    pub(super) fn hide_chrome_reads(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
     pub(super) fn maintain(
         &mut self,
         ctx: &mut FeatureContext<'_>,
@@ -41,7 +47,7 @@ impl Quotas {
         next_tag: &mut u64,
         pending: &mut std::collections::BTreeMap<u64, Pending>,
     ) {
-        if !visibility.available || !self.take_due(Instant::now()) {
+        if self.hidden || !visibility.available || !self.take_due(Instant::now()) {
             return;
         }
         *next_tag += 1;
@@ -84,7 +90,7 @@ impl Quotas {
         }
     }
     pub fn refresh_in(&self, now: Instant) -> Option<Duration> {
-        (self.dirty && !self.in_flight).then(|| {
+        (!self.hidden && self.dirty && !self.in_flight).then(|| {
             self.next
                 .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
         })

@@ -180,6 +180,7 @@ pub struct SettingsFeature {
     features: FeatureOptions,
     /// The workbench composer consumes live escalation settings without opening a modal.
     composer_shield: bool,
+    chrome_reads_hidden: bool,
     /// The provider selected in the Providers list (the form edits it), when one is.
     selected: Option<String>,
     login_after_save: Option<LoginAfterSave>,
@@ -239,6 +240,7 @@ impl Default for SettingsFeature {
             form_serial: 0,
             features: FeatureOptions::default(),
             composer_shield: false,
+            chrome_reads_hidden: false,
             selected: None,
             login_after_save: None,
             fetch: None,
@@ -1022,6 +1024,10 @@ impl Feature for SettingsFeature {
             },
             _ => {}
         }
+    }
+
+    fn hide_chrome_reads(&mut self, hidden: bool) {
+        self.chrome_reads_hidden = hidden;
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {

@@ -456,7 +456,9 @@ impl SettingsFeature {
             ctx.pull_request(PullRequestIntent::Refresh);
         }
         // The composer uses the same projection even when neither settings modal is open.
-        if (self.composer_shield || self.features.open || self.modal.is_some())
+        if ((self.composer_shield && !self.chrome_reads_hidden)
+            || self.features.open
+            || self.modal.is_some())
             && self.features.stale
             && !self.features.in_flight
         {
