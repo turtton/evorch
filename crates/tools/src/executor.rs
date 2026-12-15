@@ -127,9 +127,24 @@ pub struct ToolExecutionContext {
     /// The file targets this call may open under the run's boundary. The executor
     /// sets it on every call, so a value placed here by a caller never survives.
     pub file_scope: crate::file_scope::FileScope,
+    /// Video access for a plain `read` call. The executor passes it on only to a
+    /// `read` that no other tool started; elsewhere it is `None`, and a `read` without
+    /// it treats a video like any other file. Not compared by `PartialEq`.
+    pub video: Option<crate::video::VideoAccess>,
 }
 
 pub use crate::tools::browser::BrowserUploadApproval;
+
+/// The video access a call may use: only a plain `read`, not one a `run_js` program
+/// started.
+pub(crate) fn video_for_call(
+    ctx: &ToolExecutionContext,
+    tool_name: &str,
+) -> Option<crate::video::VideoAccess> {
+    ctx.video
+        .clone()
+        .filter(|_| ctx.parent_call_id.is_none() && tool_name == "read")
+}
 
 impl PartialEq for ToolExecutionContext {
     fn eq(&self, other: &Self) -> bool {
@@ -1177,6 +1192,7 @@ impl ToolExecutor {
         }
         let call_ctx = ToolExecutionContext {
             file_scope,
+            video: video_for_call(ctx, tool_name),
             ..ctx.clone()
         };
         let ctx = &call_ctx;

@@ -992,6 +992,8 @@
             pkgs.mold
             # process-guard の lifecycle 試験が system call の順序を観測する(Linux のみ)
             pkgs.strace
+            # the video tests run the real ffmpeg/ffprobe (a `read` of a video needs them on PATH)
+            pkgs.ffmpeg-headless
           ];
           shellHook = ''
             export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (devShellGuiLibraries ++ runtimeLibraries)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}

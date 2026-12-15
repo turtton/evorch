@@ -813,6 +813,7 @@ impl LoopState {
             file_access_observer: self.file_touch.as_ref().map(|tracking| tracking.observer()),
             browser_upload_approval: None,
             file_scope: tools::file_scope::FileScope::default(),
+            video: None,
         };
         if self.stop_for_run_js_unconfirmed() {
             return false;

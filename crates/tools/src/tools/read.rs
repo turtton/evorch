@@ -96,7 +96,7 @@ impl Tool for Read {
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
-        self.run(args, &FileScope::Unrestricted, None).await
+        self.run(args, &FileScope::Unrestricted, None, None).await
     }
 
     async fn execute_with_context(
@@ -104,8 +104,13 @@ impl Tool for Read {
         ctx: &ToolExecutionContext,
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
-        self.run(args, &ctx.file_scope, ctx.file_access_observer.as_deref())
-            .await
+        self.run(
+            args,
+            &ctx.file_scope,
+            ctx.file_access_observer.as_deref(),
+            ctx.video.as_ref(),
+        )
+        .await
     }
 }
 
@@ -116,6 +121,7 @@ impl Read {
         args: serde_json::Value,
         scope: &FileScope,
         observer: Option<&dyn FileAccessObserver>,
+        video: Option<&crate::video::VideoAccess>,
     ) -> Result<ToolResult, ToolError> {
         // 直接呼び出しでも別名は executor と同じ規則で path に畳む（異なる値は拒否）。
         let mut args = args;
@@ -136,6 +142,15 @@ impl Read {
         // The file is opened here, from what the executor approved, and only then
         // handed to the blocking task: checking and reading use the same descriptor.
         let file = open_source(scope, &path)?;
+        if let Some(access) = video
+            && crate::video::VideoKind::from_path(std::path::Path::new(&path)).is_some()
+        {
+            let result = access.open(file, std::path::Path::new(&path)).await;
+            if !result.is_error {
+                report(observer, FileAccess::Read(std::path::Path::new(&path)));
+            }
+            return Ok(result);
+        }
         // 大きなファイルの offset 探索は async executor を塞がない。
         let result = tokio::task::spawn_blocking(move || {
             match crate::image::ImageFormat::from_extension(std::path::Path::new(&read_path)) {

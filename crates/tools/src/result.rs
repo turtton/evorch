@@ -57,6 +57,8 @@ pub struct ToolResult {
     pub runtime_only: Option<Box<RuntimeOnly>>,
     /// Images returned to the model with `content`.
     pub images: Vec<ToolImage>,
+    /// The video `read` opened, when the file was a video.
+    pub video: Option<ToolVideo>,
     /// In-process provenance, never serialized or read from tool payloads.
     agent_redacted: bool,
     agent_body_omitted: bool,
@@ -77,6 +79,14 @@ pub struct ToolImage {
     pub data: String,
     /// File holding the same bytes, so a model that cannot view images can
     /// hand the path to another agent.
+    pub path: Option<std::path::PathBuf>,
+}
+
+/// A video opened for the model: the id its frames are read with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolVideo {
+    pub video_id: String,
+    pub media_type: String,
     pub path: Option<std::path::PathBuf>,
 }
 
@@ -387,6 +397,7 @@ impl ToolResult {
             idle_wait_ms: 0,
             runtime_only: None,
             images: Vec::new(),
+            video: None,
             agent_redacted: false,
             agent_body_omitted: false,
             agent_body_bounded: false,
@@ -414,6 +425,11 @@ impl ToolResult {
 
     pub fn with_image(mut self, image: ToolImage) -> Self {
         self.images.push(image);
+        self
+    }
+
+    pub fn with_video(mut self, video: ToolVideo) -> Self {
+        self.video = Some(video);
         self
     }
 }

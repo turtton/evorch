@@ -33,6 +33,7 @@ mod shell_jobs;
 pub use shell_jobs::{ShellJobIdentity, ShellJobResult, ShellJobSnapshot, ShellJobState};
 pub mod tool;
 pub mod tools;
+pub mod video;
 
 pub use error::ToolError;
 pub use executor::{ToolExecutionContext, ToolExecutor};
@@ -42,7 +43,7 @@ pub use network_guard::{
     NetworkGuardError,
 };
 pub use origin::{ContentOrigin, derive_content_origin};
-pub use result::{CutOffTold, Progress, RuntimeOnly, ToolImage, ToolResult};
+pub use result::{CutOffTold, Progress, RuntimeOnly, ToolImage, ToolResult, ToolVideo};
 pub use sanitize::escape_control_markers;
 pub use search::{
     ExaKeylessProvider, McpToolSuccess, McpTransport, NetworkGuardMcpTransport,
