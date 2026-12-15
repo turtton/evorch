@@ -135,7 +135,8 @@ pub struct Key {
 pub trait DomHost {
     /// Consumes a pending edit, including a paste committed as the field was hidden.
     fn take_text(&self, key: &str, current: &str) -> Option<String>;
-    /// Retires a field and any pending submit before reusing their keys for another draft.
+    /// Retires a field and any pending submit before reusing their keys.
+    /// `submit` is empty for a line without a separate submit button.
     /// Returns any final edit from the old field.
     fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String>;
     /// Called for each field drawn in this frame.
@@ -408,12 +409,21 @@ fn line_focus_id(key: &str) -> Id {
 /// took it. Forget the previous focus sample so that hiding is not a commit on return.
 pub fn suspend_line(ctx: &egui::Context, key: &str, text: &mut String, focus: &mut bool) {
     if let Some(host) = host() {
-        if let Some(pending) = host.take_text(key, text) {
+        let pending = match host.focused().as_deref() {
+            Some(owner) if owner == key => {
+                *focus = true;
+                host.take_text(key, text)
+            }
+            Some(_) => {
+                *focus = false;
+                // The hidden element can also have a pending focus request of its own.
+                // Retire it without ending the pane's draft.
+                host.release_field(key, "", text)
+            }
+            None => host.take_text(key, text),
+        };
+        if let Some(pending) = pending {
             *text = pending;
-        }
-        match host.focused().as_deref() {
-            Some(owner) => *focus = owner == key,
-            None => {} // Hiding the field blurs it without moving focus to another field.
         }
         ctx.data_mut(|data| data.remove::<bool>(line_focus_id(key)));
     }
