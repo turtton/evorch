@@ -132,6 +132,16 @@ impl StorageHandle {
     ) -> Result<(LaneCloseResult, Vec<crate::reminders::ReminderChange>), StorageError> {
         self.close_archive_job(move |c| ledger::close_lane(c, request))
     }
+    /// Decides the archive of the oldest lane whose explicit-close grace ended at `cutoff_ns`, at
+    /// `now_ns`, and returns its id (`None` when no lane is due). It only records the decision and the
+    /// pending projection; the sidebar and `threads.archived` follow through the projection.
+    pub fn archive_due_lane_close(
+        &self,
+        cutoff_ns: i64,
+        now_ns: i64,
+    ) -> Result<Option<String>, StorageError> {
+        self.close_archive_job(move |c| ledger::archive_due_close(c, cutoff_ns, now_ns))
+    }
     /// Derived unresolved state; does not mark anything read or append input.
     pub fn lane_attention(
         &self,

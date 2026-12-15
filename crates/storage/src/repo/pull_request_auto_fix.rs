@@ -64,6 +64,16 @@ fn check_link(
             PrAutoFixRejection::ArchivedDestination,
         ));
     }
+    let closed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lanes WHERE thread_id=?1 AND explicit_close_at_ns IS NOT NULL)",
+        [thread],
+        |r| r.get(0),
+    )?;
+    if closed {
+        return Err(StorageError::PrAutoFix(
+            PrAutoFixRejection::ClosedLaneDestination,
+        ));
+    }
     let Some(link) = active_link_at(conn, thread, revision)? else {
         return Err(StorageError::PrAutoFix(if has_active_link(conn, thread)? {
             PrAutoFixRejection::StaleLink

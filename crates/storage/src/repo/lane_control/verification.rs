@@ -418,6 +418,29 @@ pub(crate) fn close_lane(
     tx.commit()?;
     Ok((result, cancelled))
 }
+/// Decides the archive of the first lane whose closed-lane grace ended at `cutoff_ns` (the same
+/// candidate rule as the read-only probe, chosen again inside the transaction). The archive time
+/// is `now_ns`, never before the close itself. The lane is marked pending for the projection.
+pub(crate) fn archive_due_close(
+    conn: &Connection,
+    cutoff_ns: i64,
+    now_ns: i64,
+) -> Result<Option<String>, StorageError> {
+    let tx = tx(conn)?;
+    let Some(lane): Option<String> = tx
+        .prepare_cached(crate::sidebar_projection::DUE_LANE_CLOSE)?
+        .query_row([cutoff_ns], |row| row.get(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    tx.execute(
+        "UPDATE lanes SET close_archived_at_ns=MAX(?2,explicit_close_at_ns),close_projection_pending=1 WHERE lane_id=?1",
+        params![lane, now_ns],
+    )?;
+    tx.commit()?;
+    Ok(Some(lane))
+}
 pub(crate) enum CloseArchive {
     Explicit,
     Maintenance,

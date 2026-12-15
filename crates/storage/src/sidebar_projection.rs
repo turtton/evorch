@@ -166,6 +166,16 @@ impl crate::Database {
         close_projection(&self.conn, lane)
     }
 
+    /// The first lane (oldest explicit close, then lane id) whose closed-lane grace ended at
+    /// `cutoff_ns`. A read; it archives nothing.
+    pub fn due_lane_close(&self, cutoff_ns: i64) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .conn
+            .prepare_cached(DUE_LANE_CLOSE)?
+            .query_row([cutoff_ns], |row| row.get(0))
+            .optional()?)
+    }
+
     pub fn pending_close_projection_after(
         &self,
         after: Option<&str>,
@@ -187,9 +197,18 @@ impl crate::Database {
     }
 }
 
-const CLOSE_SELECT: &str = "SELECT l.lane_id,l.thread_id,l.current_close_id,c.archive_at_ns,l.request_revision,l.management_revision
+const CLOSE_SELECT: &str = "SELECT l.lane_id,l.thread_id,l.current_close_id,COALESCE(c.archive_at_ns,l.close_archived_at_ns),l.request_revision,l.management_revision
     FROM lanes l LEFT JOIN lane_closes c ON c.close_id=l.current_close_id AND c.lane_id=l.lane_id";
 const LIVE: &str = "l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)";
+
+/// The lane whose explicit-close grace has run out (`explicit_close_at_ns <= ?1`) and that has not been
+/// archived yet, oldest first. A lane whose thread or root run is tombstoned is skipped: its writes are
+/// fenced, and it must not hold back the candidates behind it. The probe and the writer share it.
+pub(crate) const DUE_LANE_CLOSE: &str = "SELECT lane_id FROM lanes
+    WHERE explicit_close_at_ns IS NOT NULL AND close_archived_at_ns IS NULL AND explicit_close_at_ns <= ?1
+      AND NOT EXISTS (SELECT 1 FROM thread_tombstones t WHERE t.thread_id=lanes.thread_id)
+      AND NOT EXISTS (SELECT 1 FROM run_tombstones r WHERE r.run_id=lanes.root_run_id)
+    ORDER BY explicit_close_at_ns, lane_id LIMIT 1";
 
 fn decode_close(row: &Row<'_>) -> rusqlite::Result<CloseProjection> {
     Ok(CloseProjection {
