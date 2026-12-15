@@ -267,11 +267,10 @@ fn the_model_follows_the_selected_root_and_not_late_replies_or_subagents() {
         .runs
         .insert(child.id.to_string(), child);
     let actions = screen.settle_with(&|_, reply| {
-        if let WorkspaceReply::ThreadDetail(detail) = reply {
-            match detail.thread.as_str() {
-                "thr-1" => detail.root_run = None,
-                _ => {}
-            }
+        if let WorkspaceReply::ThreadDetail(detail) = reply
+            && detail.thread.as_str() == "thr-1"
+        {
+            detail.root_run = None;
         }
     });
     let reads = models_asked(&actions);
