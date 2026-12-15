@@ -2626,6 +2626,72 @@ async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn typing_a_wrapped_third_line_keeps_the_caret_visible_without_resizing() {
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
+    let page = open_mobile_lane(&fixture, 390, 844).await;
+    resize_visual_viewport(&page, 169).await;
+    let mut draft = "test\nCould you help me with this".to_owned();
+    page.execute(InsertTextParams::new(draft.clone()))
+        .await
+        .unwrap();
+    until_stored(&page, DRAFT, Some(&draft)).await;
+    assert!(
+        js::<bool>(
+            &page,
+            "document.activeElement.scrollHeight === document.activeElement.clientHeight"
+        )
+        .await,
+        "the initial two lines should fit"
+    );
+    let size: (f64, f64) = js(
+        &page,
+        r#"(() => {
+            const field = document.activeElement;
+            const {width, height} = field.getBoundingClientRect();
+            return [width, height];
+        })()"#,
+    )
+    .await;
+    let mut wrapped = false;
+    // Check the first wrap, not the final paragraph: later keystrokes can
+    // scroll to the caret again and hide a failure on the wrap itself.
+    for ch in " bug? It is clipping. Another few words.".chars() {
+        draft.push(ch);
+        page.execute(InsertTextParams::new(ch.to_string()))
+            .await
+            .unwrap();
+        until_stored(&page, DRAFT, Some(&draft)).await;
+        let (overflow, at_end, caret_at_end, width, height): (bool, bool, bool, f64, f64) = js(
+            &page,
+            r#"(() => {
+                const field = document.activeElement;
+                const {width, height} = field.getBoundingClientRect();
+                return [field.scrollHeight > field.clientHeight,
+                    field.scrollTop + field.clientHeight >= field.scrollHeight - 1,
+                    field.dataset.evorchField === 'composer'
+                        && field.selectionStart === field.value.length && field.selectionEnd === field.value.length,
+                    width, height];
+            })()"#,
+        )
+        .await;
+        if overflow {
+            assert_eq!((width, height), size, "the textarea should not resize");
+            assert!(
+                at_end && caret_at_end,
+                "the end must remain visible after wrapping {draft:?}"
+            );
+            wrapped = true;
+            break;
+        }
+    }
+    assert!(wrapped, "the next line must wrap and require scrolling");
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_first_stop_tap_works_after_the_lane_status_row_is_removed() {
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;

@@ -56,8 +56,7 @@ struct Element {
     /// The text the height was last measured for, and the width.
     measured: RefCell<(String, f32)>,
     content_height: Cell<f32>,
-    /// Last applied size of a compact, auto-growing textarea, before any viewport resize.
-    editor_size: Cell<egui::Vec2>,
+    editor_geometry: Cell<Option<EditorGeometry>>,
     /// The focus was asked for and the element has not been shown yet (egui lays a new popup out
     /// in a frame that is not drawn): `Some(select)` until it takes the focus.
     focus_wanted: Cell<Option<bool>>,
@@ -66,6 +65,22 @@ struct Element {
     /// A paste committed when this field left the screen, for its previous draft owner.
     edit_on_hide: RefCell<Option<String>>,
     _listeners: Vec<Listener>,
+}
+
+#[derive(Clone, Copy)]
+struct EditorGeometry {
+    size: egui::Vec2,
+    pad_y: f32,
+}
+
+impl EditorGeometry {
+    fn shrank_since(self, previous: Self) -> bool {
+        self.size.x < previous.size.x
+            || self.size.y < previous.size.y
+            // Restoring the padding after a wrap shrinks the space for text
+            // even if the composer has already reached its height limit.
+            || self.size.y - 2.0 * self.pad_y < previous.size.y - 2.0 * previous.pad_y
+    }
 }
 
 impl Element {
@@ -280,7 +295,7 @@ impl BrowserDom {
             applied: RefCell::default(),
             measured: RefCell::default(),
             content_height: Cell::new(0.0),
-            editor_size: Cell::default(),
+            editor_geometry: Cell::default(),
             focus_wanted: Cell::new(None),
             shown: Cell::new(false),
             edit_on_hide: RefCell::default(),
@@ -341,7 +356,7 @@ impl BrowserDom {
             applied: RefCell::default(),
             measured: RefCell::default(),
             content_height: Cell::new(0.0),
-            editor_size: Cell::default(),
+            editor_geometry: Cell::default(),
             focus_wanted: Cell::new(None),
             shown: Cell::new(false),
             edit_on_hide: RefCell::default(),
@@ -476,9 +491,12 @@ fn place_field(element: &Element, spec: &FieldSpec<'_>, compact: bool) {
             look.pad_y -= missing * 0.5;
         }
 
-        let size = spec.rect.size();
-        let previous = element.editor_size.replace(size);
-        if (size.x < previous.x || size.y < previous.y)
+        let geometry = EditorGeometry {
+            size: spec.rect.size(),
+            pad_y: look.pad_y,
+        };
+        let previous = element.editor_geometry.replace(Some(geometry));
+        if previous.is_some_and(|previous| geometry.shrank_since(previous))
             && element.events.focused.get()
             && !element.events.composing.get()
             && let (Ok(Some(start)), Ok(Some(end))) = (area.selection_start(), area.selection_end())
@@ -486,13 +504,13 @@ fn place_field(element: &Element, spec: &FieldSpec<'_>, compact: bool) {
             && end == area.text_length()
             && area.scroll_top() + area.client_height() >= area.scroll_height() - 1
         {
-            // WebKit can keep the selection but leave it below the viewport when
-            // a keyboard resize shrinks the focused textarea. Preserve a previously
+            // A resize or restored padding can leave the selection below the
+            // viewport of the focused textarea. Preserve a previously
             // visible end without moving selection or overriding a manual scroll.
             follow_end = Some(area);
         }
     } else {
-        element.editor_size.set(egui::Vec2::ZERO);
+        element.editor_geometry.set(None);
     }
     apply(element, &declarations(spec.rect, spec.shown, &look));
     if let Some(area) = follow_end {
@@ -791,7 +809,7 @@ impl DomHost for BrowserDom {
                     let _ = style.set_property("display", "none");
                 }
                 element.applied.borrow_mut().clear();
-                element.editor_size.set(egui::Vec2::ZERO);
+                element.editor_geometry.set(None);
             }
         }
         for (key, element) in self.buttons.borrow().iter() {
