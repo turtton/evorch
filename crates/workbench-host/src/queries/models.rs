@@ -168,7 +168,7 @@ pub(crate) fn collect(
                             },
                         })
                     })();
-                    let mut summary = ThreadSummary {
+                    let summary = ThreadSummary {
                         id,
                         project: ProjectId::new(project_id).unwrap(),
                         // Masked: the Web client puts the title in `document.title`, which
@@ -204,7 +204,6 @@ pub(crate) fn collect(
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };
-                    summary.revision = revision(&summary);
                     let root_run = row.root_run_id.as_ref().and_then(|id| RunId::new(id).ok());
                     m.threads.insert(
                         row.thread_id.clone(),
@@ -408,33 +407,37 @@ pub(crate) fn collect(
         project.revision = revision(&project);
         m.projects.insert(id.as_str().to_owned(), project);
     }
+    // One pass over the runs and one over the questions, not one pass of each per thread.
+    // `m.runs` is in run id order, so the first live run of a thread seen is the one the
+    // per-thread scan used to find; a count does not depend on the order.
+    let mut active: BTreeMap<&str, &RunId> = BTreeMap::new();
+    for run in m.runs.values() {
+        if matches!(
+            run.phase,
+            RunPhase::Running | RunPhase::WaitingForUser | RunPhase::WaitingForApproval
+        ) {
+            active.entry(run.thread.as_str()).or_insert(&run.id);
+        }
+    }
+    let mut pending: BTreeMap<&str, usize> = BTreeMap::new();
+    for question in m.questions.values() {
+        if question.is_pending() && question.target == QuestionTarget::User {
+            *pending
+                .entry(question.requester.thread.as_str())
+                .or_default() += 1;
+        }
+    }
     for thread in m.threads.values_mut() {
-        let runs: Vec<_> = m
-            .runs
-            .values()
-            .filter(|r| r.thread == thread.summary.id)
-            .collect();
-        thread.active_run = runs
-            .iter()
-            .find(|r| {
-                matches!(
-                    r.phase,
-                    RunPhase::Running | RunPhase::WaitingForUser | RunPhase::WaitingForApproval
-                )
-            })
-            .map(|r| r.id.clone());
+        thread.active_run = active
+            .get(thread.summary.id.as_str())
+            .map(|id| (*id).clone());
         if thread.active_run.is_some() {
             thread.summary.state = ThreadState::Running;
         }
-        thread.pending_questions = m
-            .questions
-            .values()
-            .filter(|q| {
-                q.requester.thread == thread.summary.id
-                    && q.is_pending()
-                    && q.target == QuestionTarget::User
-            })
-            .count() as u32;
+        thread.pending_questions = pending
+            .get(thread.summary.id.as_str())
+            .copied()
+            .unwrap_or_default() as u32;
         if thread.pending_questions > 0 {
             thread.summary.state = ThreadState::WaitingForUser;
         }
@@ -776,6 +779,118 @@ mod tests {
         assert_eq!(summary("lane-thread").held_count, 1);
         assert_eq!(summary("lead").active_count, 1);
         assert_eq!(summary("lead").held, None);
+        storage.close();
+    }
+
+    // Given: a thread whose runs are, by id, done, waiting and running (stored in another
+    //        order), a thread with only a pending question, and one with an answered question
+    // When: the Projects collection derives each thread's active run and pending questions
+    // Then: the active run is the first live one by id; a pending question is counted for its
+    //       requester's thread only and outranks Running; an answered one is not counted
+    #[tokio::test]
+    async fn the_derived_thread_fields_follow_its_runs_and_pending_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let handle = storage.handle();
+        let sql = rusqlite::Connection::open(&config.db_path).unwrap();
+        for (thread, runs) in [
+            (
+                "busy",
+                &[
+                    ("run-3", "running"),
+                    ("run-2", "waiting"),
+                    ("run-1", "done"),
+                ][..],
+            ),
+            ("asking", &[("run-4", "done")][..]),
+            ("answered", &[("run-5", "done")][..]),
+        ] {
+            sql.execute(
+                "INSERT INTO threads(thread_id,project_id,project_root,title,created_at_ns,\
+                 updated_at_ns,source) VALUES(?1,'p1',?2,?1,0,0,'host')",
+                rusqlite::params![thread, root.to_string_lossy()],
+            )
+            .unwrap();
+            for (run, phase) in runs {
+                sql.execute(
+                    "INSERT INTO run_contexts(run_id,role,name,config_json,checkpoints_json,\
+                     terminal_phase,restorable,updated_at_ns) VALUES(?1,'worker',?1,'{}','[]',?2,0,0)",
+                    rusqlite::params![run, phase],
+                )
+                .unwrap();
+                sql.execute(
+                    "INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) VALUES(?1,?2,?1,0)",
+                    rusqlite::params![run, thread],
+                )
+                .unwrap();
+            }
+        }
+        let ask = |nonce: &str, run: &str| {
+            let question = event_bus::UserQuestion::new_single(
+                nonce,
+                run,
+                run,
+                run,
+                "which?",
+                vec!["A".into()],
+                true,
+            );
+            handle.create_user_question(&question).unwrap();
+            question
+        };
+        ask("openbusy", "run-3");
+        ask("openasking", "run-4");
+        let done = ask("done", "run-5");
+        handle
+            .answer_user_question_group(
+                &done.group_id,
+                &[storage::GroupAnswerItem {
+                    question_id: done.id.clone(),
+                    answer: "A".into(),
+                    expected_routing_revision: None,
+                }],
+                &event_bus::AnswerOrigin::Host {
+                    channel: Default::default(),
+                },
+                &[],
+            )
+            .unwrap();
+
+        let bus = Arc::new(event_bus::EventBus::new(16));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(Idle),
+        );
+        let db = storage::Database::open(&config).unwrap();
+        let (models, _skips) = collect(
+            &runtime,
+            Some(&db),
+            &[(ProjectId::new("p1").unwrap(), root.clone())],
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+
+        let thread = |id: &str| &models.threads[id];
+        let active = |id: &str| thread(id).active_run.as_ref().map(|run| run.as_str());
+        assert_eq!(active("busy"), Some("run-2"));
+        assert_eq!(thread("busy").pending_questions, 1);
+        assert_eq!(thread("busy").summary.state, ThreadState::WaitingForUser);
+        assert_eq!(active("asking"), None);
+        assert_eq!(thread("asking").pending_questions, 1);
+        assert_eq!(thread("asking").summary.state, ThreadState::WaitingForUser);
+        assert_eq!(active("answered"), None);
+        assert_eq!(thread("answered").pending_questions, 0);
+        assert_ne!(
+            thread("answered").summary.state,
+            ThreadState::WaitingForUser
+        );
         storage.close();
     }
 }
