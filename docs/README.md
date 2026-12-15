@@ -30,18 +30,18 @@ documents in this directory.
 Architecture decision records are in [adr/](adr/). They keep their original numbers; numbers
 that are missing belong to removed ADRs.
 
-- [0001](adr/0001-no-fixed-workflow.md) Do not adopt a fixed workflow
-- [0002](adr/0002-role-capability-boundaries.md) Roles are capability boundaries, separated by permissions rather than by prompt discipline
+- [0001](adr/0001-no-fixed-workflow.md) No fixed workflow
+- [0002](adr/0002-role-capability-boundaries.md) Roles are capability boundaries enforced by permissions, not prompt discipline
 - [0003](adr/0003-cache-first-context-engine.md) Cache-first Context Engine
-- [0004](adr/0004-provider-routing-separation.md) Separation of Provider Type / Profile / Logical Model / API Protocol
-- [0005](adr/0005-headless-kernel-and-gui-separation.md) Separation of the Headless Agent Kernel and the GUI
+- [0004](adr/0004-provider-routing-separation.md) Separate provider type, provider profile, logical model, and API protocol
+- [0005](adr/0005-headless-kernel-and-gui-separation.md) Headless agent kernel and GUI separation
 - [0006](adr/0006-self-improvement-and-diagnostics.md) Diagnostics and self-improvement of the harness itself
-- [0007](adr/0007-gui-framework-egui-first.md) egui + egui_dock as the first GUI candidate; Floem limited to an evaluation prototype
+- [0007](adr/0007-gui-framework-egui-first.md) GUI framework: egui + egui_dock first, Floem limited to prototypes
 - [0008](adr/0008-threat-model-phased-adoption.md) Threat model — phased adoption of countermeasures
 - [0009](adr/0009-platform-linux-first-gui-only.md) v0.1 platform: Linux first; client form
-- [0010](adr/0010-extension-architecture-v2-style.md) Extension architecture — OpenCode V2 style
+- [0010](adr/0010-extension-architecture-v2-style.md) Extension architecture: small typed core, default plugins, domain transforms
 - [0011](adr/0011-release-and-diagnostics-ops.md) Release form and operating policy for turning diagnostics into issues
-- [0012](adr/0012-metrics-architecture.md) Metrics architecture
+- [0012](adr/0012-metrics-architecture.md) Metrics architecture: OTel API, bounded in-memory buffer, downsampled SQLite, optional OTLP export
 - [0013](adr/0013-model-catalog.md) Model catalog — a hybrid of four sources
 - [0014](adr/0014-config-architecture.md) Configuration architecture — TOML, multiple sources, versioned schema
 - [0015](adr/0015-verification-two-layer.md) Verification operations — two layers: CI mock contract tests and periodic live API verification

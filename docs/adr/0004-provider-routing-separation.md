@@ -1,4 +1,4 @@
-# ADR 0004: Provider Type / Profile / Logical Model / API Protocol の分離
+# ADR 0004: Separate provider type, provider profile, logical model, and API protocol
 
 ## Status
 
@@ -6,37 +6,36 @@ Accepted
 
 ## Context
 
-特定の Agent SDK を中心に据えると、Claude / OpenAI / GitHub Copilot 等を一律に扱えなくなる。pi と同様に Provider を普通の Model Provider として扱い、抽象化したい。
+Centring the system on one vendor's agent SDK prevents uniform handling of Claude, OpenAI, GitHub
+Copilot, and others. Like pi, evorch treats providers as ordinary model providers and keeps the
+layers separate.
 
 ## Decision
 
-以下の 4 層に分離する。
+Four layers are kept apart:
 
 ```text
-logical model
-  ↓
-route
-  ↓
-provider profile
-  ↓
-API protocol
+logical model → route → provider profile → API protocol
 ```
 
-- **Provider Type**: anthropic / anthropic-subscription / openai / openai-codex / github-copilot / openrouter / openai-compatible
-- **Provider Profile**: Provider Type 上の credential instance。同一 type に複数 profile を作れる（claude-personal / claude-business / copilot-work 等）
-- **Logical Model**: 抽象化されたモデルクラス（claude-class / gpt-class 等）
-- **API Protocol**: Provider とは独立（anthropic-messages / openai-responses / openai-completions 等）
+- **Provider type** is the vendor integration kind (for example anthropic, openai, github-copilot,
+  openai-compatible).
+- **Provider profile** is a credential instance of a provider type. One type can have several
+  profiles, for example one personal and one business account.
+- **Logical model** is an abstract model class (for example a "claude-class" model).
+- **API protocol** is independent of the provider type.
 
-fallback は current provider profile → same model / another profile → alternative logical model の順とする。Session affinity は prompt cache のために同一 task / session で同一 profile に留まる。
+Fallback order: the current provider profile first, then the same model with another profile,
+then an alternative logical model. Session affinity keeps a task on the same profile, because
+that is what makes the prompt cache work.
+
+## Rejected alternatives
+
+- Building the core on one vendor's agent SDK. It cannot handle several providers uniformly.
 
 ## Consequences
 
-- Provider 追加・入れ替えが容易になる。
-- capability（prompt_cache / reasoning / tool_calling / compaction / streaming / transport）を provider ごとに明示する必要がある。
-- 認証フローが provider 種別ごとに異なるため、profile 設定が複雑になる。
-
-## Related
-
-- [design-rationale: Provider routing](../dev/design-rationale.md#provider-routing)
-- [design-rationale: Context engine](../dev/design-rationale.md#context-engine)
-- [design-rationale: Agent runtime kernel](../dev/design-rationale.md#agent-runtime-kernel)
+- Providers can be added or replaced easily.
+- Each provider must declare its capabilities (prompt cache, reasoning, tool calling, compaction,
+  streaming, transport).
+- Authentication differs by provider type, so profile configuration is more complex.

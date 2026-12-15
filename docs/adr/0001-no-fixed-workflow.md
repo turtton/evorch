@@ -1,4 +1,4 @@
-# ADR 0001: 固定 workflow を採用しない
+# ADR 0001: No fixed workflow
 
 ## Status
 
@@ -6,37 +6,34 @@ Accepted
 
 ## Context
 
-一般的な Coding Agent ツールは `Explore → Plan → Execute → Review → Fix` のような固定状態機械を中核にしている。しかし evorch のターゲットとなる依頼は調査・実装・バグ解析・コードレビュー・設計相談・ドキュメント作成・リポジトリ探索・リファクタリング・比較検証・単純な質問など多様であり、固定フローは必ずしも最適ではない。
+Typical coding agents build their core around a fixed state machine such as
+`Explore → Plan → Execute → Review → Fix`. The requests evorch must serve (investigation,
+implementation, bug analysis, code review, design consultation, documentation, repository
+exploration, refactoring, comparison, simple questions) vary too much for one fixed flow to be
+the best fit.
 
 ## Decision
 
-固定 workflow を採用せず、以下の流れを採用する。
+- Do not adopt a fixed workflow. Each request enters an intent gate that chooses an execution
+  shape: Direct (a single run) or Coordinated (an Orchestrator builds the agent topology
+  dynamically from the required capabilities).
+- Entry uses a local keyword rule to detect clearly single-task requests and start a Worker
+  directly. Without such a match, an Orchestrator starts. The default is Orchestrator; the
+  fail-safe is on the Orchestrator side.
+- A Direct run that finds the work spans several modules, needs dependency research, or should
+  run in parallel may escalate. It records a structured handoff memo, becomes terminal, and a new
+  Orchestrator root run starts. The workspace moves to the new run only after the old run is
+  terminal, under exclusive ownership.
 
-```text
-User Request
-    ↓
-Intent Gate
-    ↓
-Execution Shape
-    ↓
-Orchestrator / Direct Agent
-    ↓
-Dynamic Agent Topology
-```
+## Rejected alternatives
 
-- Intent Gate は粗い `ExecutionShape`（Direct / Coordinated）だけを決める。
-- Coordinated の場合、Orchestrator が required capabilities から動的に topology を構築する。
-- entry ではローカルキーワードルール（omo `ulw` 型）で「明らかに単一作業」を判定し、該当すれば Worker 直接起動、該当しなければ Orchestrator 起動へ分岐する。デフォルトは Orchestrator 起動、明示 direct キーワード時のみ Worker 直接起動。fail-safe は Orchestrator 側。
-- Direct として起動した run が「これは複数モジュールまたぐ / 依存調査が必要 / 並列化したい」と気づいた場合、専用 meta op で `EscalationMemo`（構造化スキーマ: `source_run_id`, `original_request`, `findings`, `files_touched: Vec<PathBuf>`, `blockers`, `workspace_state(dirty files/summary)`, `escalation_reason`, `suggested_next`）を記録して旧 run を terminal にし、新しい Orchestrator root run を起動する。workspace は引き継ぐ（旧 run terminal 保証後に排他的に譲渡）。
+- A fixed state machine for every request. The request types vary too much for one flow to be
+  optimal.
 
 ## Consequences
 
-- 依頼の種類に応じた最適な Agent 構成を作れる。
-- Orchestrator は capability boundary と delegation value を元に自己判断で subagent を起動する。
-- タスク追跡や再現性の担保は event log / session persistence で補う。
-
-## Related
-
-- [design-rationale: Orchestration](../dev/design-rationale.md#orchestration)
-- [design-rationale: Agent runtime kernel](../dev/design-rationale.md#agent-runtime-kernel)
-- [product/overview](../product/overview.md)
+- The agent composition can match the kind of request.
+- The Orchestrator decides on its own when to start subagents, based on capability boundaries and
+  delegation value.
+- Task tracking and reproducibility rely on the event log and session persistence instead of a
+  fixed flow.

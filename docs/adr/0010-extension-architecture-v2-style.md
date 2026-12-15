@@ -1,35 +1,51 @@
-# ADR 0010: 拡張アーキテクチャ — OpenCode V2 型（小さな typed core + default plugins + domain transforms）
+# ADR 0010: Extension architecture: small typed core, default plugins, domain transforms
 
 ## Status
 
-Accepted（2026-08-29、grill による全体構想レビューから確定）
+Accepted (2026-08-29).
 
 ## Context
 
-オペレータの実体験: pi 上の oh-my-openagent（omo）の subagent 機能は拡張・調整が事実上不可能で、「どうしようもなかった」。2026-08-29 に pi-mono / OpenCode V2 / omo 実コードを調査し構造原因を特定した。
+In pi, the oh-my-openagent (omo) subagent feature could not be extended or adjusted in practice.
+A study of pi-mono, OpenCode V2, and omo found the structural causes:
 
-**pi/omo 側の失敗の構造的原因:**
-- pi core は subagent を持たず、「別 session を main TUI に bind する API」が存在しない（pi Issue #830）。拡張は replica UI を作るしかない
-- TUI side panel / 永続 layout の公式 API がなく（pi Issue #3769）、omo も固定形式の toast / tmux pane のみ。spawn 方式・状態追跡・通知・renderer・layout の差し替えポイントが存在しない
-- 基盤 API の UI/lifecycle 不足を omo が内部 singleton（7種の Map/store）で補完した結果、拡張境界が消失。変更可能なのは model/role/prompt/tool のみ
+- pi core has no subagent concept and no API to bind a separate session to the main TUI. Extensions
+  must build replica UIs.
+- There is no official API for a TUI side panel or persistent layout. omo supports only fixed
+  toast and tmux-pane output.
+- omo fills these gaps with internal singletons, so the extension boundary disappears. Only
+  model, role, prompt, and tool can be changed.
 
-**OpenCode V2 の検証結果:**
-- 「core の大部分を plugin 化」は正確には「小さな typed core + default plugins」。core は state / schema / events / hook contracts を持ち、provider / auth / agent / command / skill / model discovery は built-in plugin として boot。内部実装も外部 plugin と同じ registry / transform API を通る
-- domain ごとの typed transform（agent/catalog/command/tool/integration/skill）、immutable input + mutable output の順序付き hook、TUI 用の独立した plugin boundary
-- 失敗例も教訓として特定: V1→V2 の破壊的変更（Issue #39345）、silent plugin failure（#41234, #44920）、hook 型と runtime call site の drift（#28066）
+OpenCode V2 shows that "a plugin-based core" means a small typed core plus default plugins. The core
+owns state, schema, events, and hook contracts. Providers, auth, and agents are built-in plugins
+that pass through the same registry and transform API as external plugins. Its failures are also
+instructive: breaking V1→V2 changes, silent plugin failures, and drift between hook types and
+their call sites.
 
 ## Decision
 
-1. **core は小さな typed kernel**: state / schema / typed error / event bus / minimal operations を所有。session runner、event bus、storage は core のまま
-2. **built-in も外部も同じ API**: provider profile / agent role 定義 / tool 登録 / UiRegion 登録は全て typed transform / registry 経由。builtin provider も特別扱いしない
-3. **subagent / session ライフサイクルは core の typed event bus として公開**（AgentEvent、§7 どおり）。拡張の「頑張りどころ」にしない。pi/omo で起きた「extension 実装に押し出された」問題の構造的対策
-4. **UI は独立した拡張境界**: Workspace Model の UiRegionRegistry（panel / widget / renderer / layout region の登録）として定義。構想書 §23 Panel enum + §24 Semantic UI API が枠組み
-5. **失敗は静かにしない**: plugin load / transform 失敗は DiagnosticBus に流し、明示エラーで表示
-6. **type と runtime を別々に進化させない**: hook trait の実装有無を test で検証（call site drift の防止）
-7. **サードパーティ動的プラグイン（WASM 等の隔離方式）は v0.3 以降**。v0.1 から「内部は plugin 構成」で作り、動的 loading は後付け可能にする。隔離方式は別途 ADR
+1. The core is a small typed kernel that owns state, schema, typed errors, the event bus, and minimal
+   operations. The session runner, event bus, and storage stay in the core.
+2. Built-in and external extensions use the same API. Provider profiles, agent role definitions,
+   tool registration, and UI region registration all go through typed transforms or registries.
+   Built-in providers get no special treatment.
+3. Subagent and session lifecycle events are a typed event bus exposed by the core. They are not
+   left for extensions to implement, which avoids the pi/omo failure.
+4. The UI is a separate extension boundary: a UI region registry in the workspace model.
+5. Failures are not silent. Plugin load and transform failures go to the diagnostic bus and are
+   shown as explicit errors.
+6. Types and runtime do not evolve separately. A test checks that each hook trait is implemented
+   where it is called.
+7. Third-party dynamic plugins (WASM or another isolation method) come after v0.3. The design is
+   plugin-based from v0.1 so that dynamic loading can be added later. The isolation method needs its
+   own ADR.
+
+## Rejected alternatives
+
+- Extension APIs without lifecycle or UI hooks, which force extensions to use singletons (the omo
+  approach).
+- Dynamic plugin loading in v0.1.
 
 ## Consequences
 
-- architecture.md の crate 構成に plugin registry / transform 層を追加
-- tools-sandbox feature に「plugin も sandbox 対象（動的 loading 時）」の将来項目として追記
-- Orchestrator / role 定義は AgentRoleRegistry として外部登録可能な形に設計
+- Orchestrator and role definitions are registered externally through a registry.
