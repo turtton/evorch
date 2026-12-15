@@ -42,6 +42,7 @@ const history = Array.from({ length: 50 }, (_, index) => richRow(index));
 function json(res, value, record) {
   const body = JSON.stringify(value);
   record.responseBytes = Buffer.byteLength(body);
+  if (record.started !== undefined) record.handlerMs = performance.now() - record.started;
   res.writeHead(200, { 'Content-Type': 'application/json' }).end(body);
 }
 
@@ -49,13 +50,32 @@ function packet(event, id, data) {
   return `event: ${event}\nid: ${id}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-export async function startFixture(dist, protocolVersion, { includeQuestion = true } = {}) {
+export async function startFixture(dist, protocolVersion, { includeQuestion = true, threadCount = 0 } = {}) {
   const manifest = JSON.parse(readFileSync(join(dist, 'dist-manifest.json')));
   const assets = new Set(manifest.files.map(({ path }) => path));
   const requests = [], transfers = [];
   const streams = new Set();
   let sequence = 1, lastRequestAt = performance.now();
-  const snapshotItems = includeQuestion ? items : items.filter(item => item.type !== 'question');
+  let snapshotItems = includeQuestion ? items : items.filter(item => item.type !== 'question');
+  const listThreads = new Map();
+  if (threadCount) {
+    const project = { ...items[1].payload, thread_count: threadCount };
+    const target = { ...items[2].payload, lead_thread: undefined };
+    listThreads.set(target.id, target);
+    for (let i = 1; i < threadCount; i++) {
+      const id = `thread-${String(i).padStart(4, '0')}`;
+      listThreads.set(id, {
+        id, project: project.id, title: `Fixture ${i} — ${topic.slice(0, i % topic.length)}`,
+        state: 'idle', revision: '1', updated_at: String(1700000000000 - i),
+      });
+    }
+    snapshotItems = [items[0], { type: 'project', payload: project },
+      ...Array.from(listThreads.values(), payload => ({ type: 'thread', payload }))];
+  }
+  const snapshotPage = (start = 0, limit = threadCount ? 200 : snapshotItems.length) => ({
+    items: snapshotItems.slice(start, start + limit), snapshot_revision: '1',
+    ...(start + limit < snapshotItems.length ? { next_cursor: String(start + limit) } : {}),
+  });
   const failures = [];
   const hello = {
     status: 'ok', adapter: { name: 'workbench-web', version: '0.1.0' },
@@ -90,11 +110,13 @@ export async function startFixture(dist, protocolVersion, { includeQuestion = tr
     if (req.method === 'GET' && url.pathname === '/api/v1/events') {
       if (sequence !== 1 || streams.size) failures.push('Unexpected SSE reconnect: the fixture cannot replay a cut');
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+      const started = performance.now();
       const snapshot = packet('subscription_started', '7:1', {
         subscription_id: 'sub-0', snapshot_id: 'snap-0', high_water: { core_epoch: '7', sequence: '1' },
-        initial_page: { items: snapshotItems, snapshot_revision: '1' },
+        initial_page: snapshotPage(),
       });
-      transfers.push({ kind: 'snapshot', bytes: Buffer.byteLength(snapshot) });
+      transfers.push({ kind: 'snapshot', bytes: Buffer.byteLength(snapshot),
+        ...(threadCount ? { handlerMs: performance.now() - started } : {}) });
       res.write(snapshot);
       streams.add(res);
       res.once('close', () => streams.delete(res));
@@ -105,21 +127,26 @@ export async function startFixture(dist, protocolVersion, { includeQuestion = tr
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = Buffer.concat(chunks);
+      const started = performance.now();
       const request = JSON.parse(body);
       const q = request.payload.payload;
-      const rec = { namespace: request.payload.type, kind: q.type, requestBytes: body.length };
+      const rec = { namespace: request.payload.type, kind: q.type, requestBytes: body.length,
+        ...(threadCount ? { started, id: request.request_id, thread: q.payload?.thread } : {}) };
       requests.push(rec);
       lastRequestAt = performance.now();
       const ok = (type, payload) => json(res, { request_id: request.request_id, status: 'success',
         payload: { type: 'query', payload: { type: request.payload.type, payload: { type, payload } } },
       }, rec);
-      if (q.type === 'read_committed_history') {
+      if (q.type === 'read_snapshot' && threadCount) {
+        ok('snapshot', { snapshot_id: 'snap-0', high_water: { core_epoch: '7', sequence: '1' },
+          page: snapshotPage(Number(q.payload.page.cursor), q.payload.page.limit) });
+      } else if (q.type === 'read_committed_history') {
         // Only the initial 50 come from history. The replay uses the same SSE path as live commits.
         if (q.payload.thread !== 'thr-1' || q.payload.page.limit < 50) failures.push('Unexpected history request');
         ok('committed_history', { items: history, snapshot_revision: '1' });
       } else if(q.type==="list_families" || q.type==="list_projects") {
         const projects = q.type==="list_projects";
-        ok(projects?"projects":"families",{items:projects?[items[1].payload]:[],snapshot_revision:"1"});
+        ok(projects?"projects":"families",{items:projects?[snapshotItems[1].payload]:[],snapshot_revision:"1"});
       } else if(q.type==='list_lanes') { ok('lanes',{items:[lane],snapshot_revision:'1'});
       } else if(q.type==='get_lane') {ok('lane',{summary:lane,latest_report:report,delivery:{held:false,pending_count:0},attention:[]});
       } else if(q.type==='list_root_runs' || q.type==='list_run_details') { ok('run_details',{items:[],snapshot_revision:'1'});
@@ -127,7 +154,10 @@ export async function startFixture(dist, protocolVersion, { includeQuestion = tr
       } else if(q.type==="get_project_access") {
         ok("project_access",{project:"proj-1",name:"evorch",root:"/workspace",trust:"approved",allowed_directories:[],revision:"1"});
       } else if(q.type==="get_thread_detail") {
-        ok("thread_detail",{thread:q.payload.thread,project:"proj-1",title:q.payload.thread==="lead"?"Lead fixture":items[2].payload.title,root_run:q.payload.thread==="lead"?"run-lead":"run-root",model_choice:{type:"role_default"},extra_read_dirs:[],archived:false,pinned:false,revision:"1"});
+        const id = q.payload.thread;
+        const thread = listThreads.get(id);
+        if (threadCount && !thread) throw new Error(`Unexpected thread detail: ${id}`);
+        ok("thread_detail",{thread:id,project:"proj-1",title:thread?.title ?? (id==="lead"?"Lead fixture":items[2].payload.title),root_run:id==="lead"?"run-lead":id==="thr-1"?"run-root":undefined,model_choice:{type:"role_default"},extra_read_dirs:[],archived:threadCount > 0 && Number(id.slice(7)) % 2 === 1,pinned:false,revision:"1"});
       } else if(q.type==="model_choices") {
         const role={model:"fixture"};
         ok(q.type,{project:"proj-1",profiles:[],worker:role,orchestrator:role});
@@ -152,7 +182,8 @@ export async function startFixture(dist, protocolVersion, { includeQuestion = tr
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return {
-    url: `http://127.0.0.1:${server.address().port}/next/#/t/thr-1`,
+    url: `http://127.0.0.1:${server.address().port}/next/#/${threadCount ? 'p/proj-1' : 't/thr-1'}`,
+    threadCount,
     digest: manifest.digest,
     diagnostic: manifest.diagnostic === true,
     requests, transfers, failures,

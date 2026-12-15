@@ -182,6 +182,7 @@ pub enum Outgoing {
 pub struct SidebarModel {
     pub families: BTreeMap<String, FamilyView>,
     pub details: BTreeMap<String, ThreadDetail>,
+    pub(in crate::core_client) archive_revision: super::super::cache::Revision,
     /// Trust and allowed directories of the projects asked about.
     pub access: BTreeMap<String, ProjectAccessView>,
     /// The projects as last listed; until then the snapshot's are shown.
@@ -1500,6 +1501,9 @@ impl WorkspaceFeature {
                 }
                 self.refetch_details.remove(&thread);
                 self.refetch_model_choices.remove(&thread);
+                if self.model.archived(&thread) != detail.archived {
+                    self.model.archive_revision = super::super::cache::next_view_revision();
+                }
                 self.model.details.insert(thread.clone(), *detail);
                 if self.intents.contains_key(&thread) {
                     self.send_intent(&thread);
@@ -1519,7 +1523,14 @@ impl WorkspaceFeature {
                     Some(CommandResult::Workspace(WorkspaceResult::Rejected(rejection))) => {
                         self.notice = Some(rejection_text(rejection));
                         // Whatever it was decided on is not current any more.
-                        self.model.details.remove(&thread);
+                        if self
+                            .model
+                            .details
+                            .remove(&thread)
+                            .is_some_and(|detail| detail.archived)
+                        {
+                            self.model.archive_revision = super::super::cache::next_view_revision();
+                        }
                         self.refresh_after_thread_command(&thread, model_choice);
                     }
                     _ => self.notice = Some("the core answered something unexpected".into()),
@@ -1909,7 +1920,15 @@ impl Feature for WorkspaceFeature {
         let mut requests = Requests::default();
         self.ensure_role_profile();
         self.ensure_discord_form(ctx.cache());
-        self.draw_sidebar(ui, ctx, &mut requests);
+        // The compact shell has its own selector. Keep the background reads (including the
+        // archive flags used by that selector) without laying out the invisible desktop tree.
+        if ui.is_visible() || !crate::core_client::web_shell::compact(ui.ctx()) {
+            self.draw_sidebar(ui, ctx, &mut requests);
+        } else {
+            // There is no category header or drop target to return to on this screen.
+            self.layout.confirm_delete = None;
+            self.layout.slots.clear();
+        }
         self.apply_layout_actions(crate::core_client::reads_held(ui.ctx()));
         if ui.is_visible() {
             // A modal is drawn over the whole window, so the hidden pass that only

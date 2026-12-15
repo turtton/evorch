@@ -4,15 +4,16 @@
 //! comes from the address ([`Route`]), so the back button of the phone or the browser goes up one
 //! screen.
 use egui::{Align, Layout, Rect, Sense, Ui, UiBuilder, vec2};
+use std::collections::BTreeMap;
 use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::views::ThreadState;
 
 use super::Route;
 use super::inbox::{self, Counts};
-use crate::core_client::cache::Cache;
+use crate::core_client::cache::{Cache, Revision};
 use crate::core_client::connection::Action;
 use crate::core_client::features::pull_requests::PullRequestIntent;
-use crate::core_client::features::workspace::Intent;
+use crate::core_client::features::workspace::{Intent, SidebarModel};
 use crate::core_client::features::{FeatureId, Navigation, Selection};
 use crate::core_client::shell::{CoreTab, Effect, Viewer};
 use crate::panes::sidebar_widgets::{Attention, RowAttention};
@@ -47,6 +48,7 @@ pub(in crate::core_client) fn show(
     ui: &mut Ui,
     viewer: &mut Viewer<'_, '_>,
     input: Input<'_>,
+    thread_lists: &mut ThreadLists,
 ) -> Output {
     let mut out = Output::default();
     let counts = inbox::counts(viewer.io.cache);
@@ -55,8 +57,21 @@ pub(in crate::core_client) fn show(
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(SP_2 as i8, 0)))
         .show(ui, |ui| match input.route {
-            Route::Projects => projects(ui, viewer, counts, &mut out),
-            Route::Threads(project) => threads(ui, viewer, project, &mut out),
+            Route::Projects | Route::Threads(_) => {
+                thread_lists.refresh(viewer.io.cache, viewer.pass.workspace().map(|w| w.model()));
+                match input.route {
+                    Route::Threads(project) => {
+                        threads(
+                            ui,
+                            viewer,
+                            project,
+                            thread_lists.projects.get(project),
+                            &mut out,
+                        );
+                    }
+                    _ => projects(ui, viewer, counts, thread_lists, &mut out),
+                }
+            }
             Route::Conversation(_) | Route::Pane { .. } | Route::Inbox => {
                 if input.missing {
                     if empty_state(
@@ -336,6 +351,7 @@ fn touch_row(
     }
     let mut content = ui.new_child(
         UiBuilder::new()
+            .scope_id(response.id.with("content"))
             .max_rect(rect.shrink2(vec2(SP_3, 0.0)))
             .layout(Layout::right_to_left(Align::Center)),
     );
@@ -343,7 +359,13 @@ fn touch_row(
     response
 }
 
-fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut Output) {
+fn projects(
+    ui: &mut Ui,
+    viewer: &mut Viewer<'_, '_>,
+    counts: Counts,
+    thread_lists: &ThreadLists,
+    out: &mut Output,
+) {
     let cache = viewer.io.cache;
     let by_project = inbox::by_project(cache);
     let listed: Vec<_> = match viewer.pass.workspace() {
@@ -372,24 +394,14 @@ fn projects(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, counts: Counts, out: &mut 
             (project.id.clone(), project.display_name.clone(), category)
         })
         .collect();
-    let archived = |thread: &str| {
-        viewer
-            .pass
-            .workspace()
-            .is_some_and(|workspace| workspace.model().archived(thread))
-    };
-    let live = |project: &ProjectId| {
-        cache
-            .threads
-            .values()
-            .filter(|thread| &thread.project == project && !archived(thread.id.as_str()))
-            .count()
-    };
     let lines: Vec<_> = rows
         .into_iter()
         .map(|(id, name, category)| {
             let waiting = by_project.get(&id).copied().unwrap_or_default();
-            let count = live(&id);
+            let count = thread_lists
+                .projects
+                .get(&id)
+                .map_or(0, |rows| rows.live.len());
             (id, name, category, waiting, count)
         })
         .collect();
@@ -512,26 +524,188 @@ struct ThreadRow<'a> {
     archived: bool,
 }
 
-fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &mut Output) {
-    let cache: &Cache = viewer.io.cache;
+#[derive(Debug, Default)]
+struct ProjectRows {
+    live: Vec<ThreadId>,
+    archived: Vec<ThreadId>,
+}
+
+/// Cache only membership and order. Paint visible rows from the current summary and detail.
+#[derive(Debug, Default)]
+pub(in crate::core_client) struct ThreadLists {
+    revision: Option<(Revision, Revision)>,
+    projects: BTreeMap<ProjectId, ProjectRows>,
+}
+
+impl ThreadLists {
+    fn refresh(&mut self, cache: &Cache, sidebar: Option<&SidebarModel>) {
+        let revision = (
+            cache.thread_list_revision,
+            sidebar.map_or(0, |model| model.archive_revision),
+        );
+        if self.revision == Some(revision) {
+            return;
+        }
+        self.revision = Some(revision);
+        let mut projects: BTreeMap<ProjectId, Vec<_>> = BTreeMap::new();
+        for thread in cache.threads.values() {
+            projects
+                .entry(thread.project.clone())
+                .or_default()
+                .push(thread);
+        }
+        self.projects = projects
+            .into_iter()
+            .map(|(project, mut threads)| {
+                threads.sort_unstable_by(|a, b| {
+                    b.updated_at
+                        .cmp(&a.updated_at)
+                        .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+                });
+                let mut rows = ProjectRows::default();
+                for thread in threads {
+                    let group = if sidebar.is_some_and(|model| model.archived(thread.id.as_str())) {
+                        &mut rows.archived
+                    } else {
+                        &mut rows.live
+                    };
+                    group.push(thread.id.clone());
+                }
+                (project, rows)
+            })
+            .collect();
+    }
+}
+
+/// Unlike `show_rows`, the height reserved here is only one section inside the outer scroll
+/// area. The new-conversation button and the animated archive header keep their normal layout.
+fn visible_rows(ui: &mut Ui, ids: &[ThreadId], mut row: impl FnMut(&mut Ui, &ThreadId)) {
+    let stride = TOUCH_TARGET + ui.spacing().item_spacing.y;
+    let top = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let start = (((clip.top() - top) / stride).floor() as usize)
+        .saturating_sub(1)
+        .min(ids.len());
+    let end = (((clip.bottom() - top) / stride).ceil() as usize)
+        .saturating_add(1)
+        .clamp(start, ids.len());
+    let skip = |ui: &mut Ui, count| {
+        if count != 0 {
+            let rect = Rect::from_min_size(
+                ui.next_widget_position(),
+                vec2(
+                    ui.available_width(),
+                    stride * count as f32 - ui.spacing().item_spacing.y,
+                ),
+            );
+            ui.advance_cursor_after_rect(rect);
+        }
+    };
+    skip(ui, start);
+    for id in &ids[start..end] {
+        row(ui, id);
+    }
+    skip(ui, ids.len() - end);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_protocol::events::SnapshotItem;
+
+    fn thread(id: &str, project: &str, updated_at: &str) -> SnapshotItem {
+        serde_json::from_value(serde_json::json!({
+            "type": "thread",
+            "payload": {
+                "id": id, "project": project, "title": id, "state": "idle",
+                "revision": "1", "updated_at": updated_at
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn thread_order_follows_the_current_cut_and_breaks_timestamp_ties_by_id() {
+        let mut cache = Cache::default();
+        cache.snapshot(thread("a", "p", "1"));
+        cache.snapshot(thread("b", "p", "1"));
+        cache.snapshot(thread("c", "p", "2"));
+        cache.snapshot(thread("d", "other", "3"));
+        let project = ProjectId::new("p").unwrap();
+        let ordered = |lists: &ThreadLists| {
+            lists.projects[&project]
+                .live
+                .iter()
+                .map(ThreadId::to_string)
+                .collect::<Vec<_>>()
+        };
+        let mut lists = ThreadLists::default();
+        lists.refresh(&cache, None);
+        assert_eq!(ordered(&lists), ["c", "a", "b"]);
+
+        let SnapshotItem::Thread(thread) = thread("b", "p", "4") else {
+            unreachable!()
+        };
+        let cursor = |seq| {
+            serde_json::from_value(serde_json::json!({"core_epoch": "7", "sequence": seq})).unwrap()
+        };
+        cache.at(cursor("1"));
+        assert!(cache.event(workbench_protocol::events::EventEnvelope {
+            subscription_id: workbench_protocol::ids::SubscriptionId::new("sub").unwrap(),
+            cursor: cursor("2"),
+            caused_by_request_id: None,
+            event: workbench_protocol::events::UiEvent::Workspace(
+                workbench_protocol::namespaces::WorkspaceEvent::ThreadChanged { thread },
+            ),
+        }));
+        lists.refresh(&cache, None);
+        assert_eq!(ordered(&lists), ["b", "c", "a"]);
+
+        lists.refresh(&Cache::default(), None);
+        assert!(lists.projects.is_empty());
+    }
+
+    #[test]
+    fn skipping_rows_preserves_height_and_positions_without_visiting_offscreen_rows() {
+        let ids: Vec<_> = (0..2000)
+            .map(|i| ThreadId::new(format!("thread-{i}")).unwrap())
+            .collect();
+        egui::__run_test_ui(|ui| {
+            let width = ui.available_width();
+            let size = vec2(width, TOUCH_TARGET);
+            let cursor = ui.cursor().top();
+            let stride = TOUCH_TARGET + ui.spacing().item_spacing.y;
+            let inset = 996.0 * stride + 1.0;
+            ui.set_clip_rect(Rect::from_min_size(
+                egui::pos2(ui.clip_rect().left(), cursor + inset),
+                vec2(width, stride * 4.0),
+            ));
+            let mut visited = 0;
+            visible_rows(ui, &ids, |ui, id| {
+                let i: usize = id.as_str()["thread-".len()..].parse().unwrap();
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                assert_eq!(rect.top(), cursor + stride * i as f32);
+                assert!((995..=1001).contains(&i));
+                visited += 1;
+            });
+            assert_eq!(visited, 7);
+            assert_eq!(ui.cursor().top(), cursor + stride * ids.len() as f32);
+        });
+    }
+}
+
+fn threads(
+    ui: &mut Ui,
+    viewer: &mut Viewer<'_, '_>,
+    project: &ProjectId,
+    project_rows: Option<&ProjectRows>,
+    out: &mut Output,
+) {
+    let cache = viewer.io.cache;
     let workspace = viewer.pass.workspace();
-    let mut rows: Vec<ThreadRow<'_>> = cache
-        .threads
-        .values()
-        .filter(|thread| &thread.project == project)
-        .map(|thread| ThreadRow {
-            thread,
-            pinned: workspace.is_some_and(|w| w.model().pinned(thread.id.as_str())),
-            archived: workspace.is_some_and(|w| w.model().archived(thread.id.as_str())),
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        b.thread
-            .updated_at
-            .cmp(&a.thread.updated_at)
-            .then_with(|| a.thread.id.as_str().cmp(b.thread.id.as_str()))
+    let (rows, archived) = project_rows.map_or((&[][..], &[][..]), |rows| {
+        (rows.live.as_slice(), rows.archived.as_slice())
     });
-    let (archived, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.archived);
     let mut navigation = None;
     let mut asks: Vec<(String, Intent)> = Vec::new();
     // Rename was chosen in a row's menu: the sheet is opened after the list is drawn.
@@ -564,8 +738,13 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                     None,
                 );
             }
-            for row in &rows {
-                let thread = row.thread;
+            visible_rows(ui, rows, |ui, id| {
+                let thread = &cache.threads[id.as_str()];
+                let row = ThreadRow {
+                    thread,
+                    pinned: workspace.is_some_and(|w| w.model().pinned(id.as_str())),
+                    archived: false,
+                };
                 let state = phase(thread.state);
                 let p = palette();
                 let attention = Attention {
@@ -593,18 +772,18 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                 });
                 // A long press on a finger, a right click elsewhere.
                 response.context_menu(|ui| {
-                    thread_menu(ui, row, (&mut asks, &mut rename, &mut link), link_offered);
+                    thread_menu(ui, &row, (&mut asks, &mut rename, &mut link), link_offered);
                 });
                 if response.clicked() {
                     out.go = Some(Route::Conversation(thread.id.clone()));
                 }
-            }
+            });
             if !archived.is_empty() {
                 egui::CollapsingHeader::new(format!("Archived ({})", archived.len()))
                     .id_salt(("web-archived", project.as_str()))
                     .show(ui, |ui| {
-                        for row in &archived {
-                            let thread = row.thread;
+                        visible_rows(ui, archived, |ui, id| {
+                            let thread = &cache.threads[id.as_str()];
                             let label = format!("{}, archived", thread.title);
                             let mut restore = false;
                             let response =
@@ -628,7 +807,11 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                             response.context_menu(|ui| {
                                 thread_menu(
                                     ui,
-                                    row,
+                                    &ThreadRow {
+                                        thread,
+                                        archived: true,
+                                        pinned: false,
+                                    },
                                     (&mut asks, &mut rename, &mut link),
                                     link_offered,
                                 );
@@ -638,7 +821,7 @@ fn threads(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, project: &ProjectId, out: &
                             } else if response.clicked() {
                                 out.go = Some(Route::Conversation(thread.id.clone()));
                             }
-                        }
+                        });
                     });
             }
         });

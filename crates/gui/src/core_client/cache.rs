@@ -17,7 +17,7 @@ use workbench_protocol::{
 };
 
 mod revisions;
-pub(super) use revisions::{Revision, Rows as RowRevisions};
+pub(super) use revisions::{Revision, Rows as RowRevisions, next as next_view_revision};
 
 /// The time one cache kept a run's history ([`Cache::want_run`] to [`Cache::forget_run`]).
 /// A read of a run carries it so an answer that outlives that time is not applied to the
@@ -30,6 +30,8 @@ pub struct RunGeneration(uuid::Uuid);
 pub struct Cache {
     pub projects: BTreeMap<String, ProjectSummary>,
     pub threads: BTreeMap<String, ThreadSummary>,
+    /// The compact list's ordering key, independent of streamed content or the event cursor.
+    pub(super) thread_list_revision: Revision,
     pub runs: BTreeMap<String, RunSummary>,
     /// The run's current prompt-cache notice (memory only; a new projection starts empty).
     pub cache_notices: BTreeMap<String, CacheMissNoticeView>,
@@ -221,7 +223,7 @@ impl Cache {
                 self.projects.insert(p.id.to_string(), p);
             }
             SnapshotItem::Thread(t) => {
-                self.threads.insert(t.id.to_string(), t);
+                self.put_thread(t);
             }
             SnapshotItem::Run(r) => {
                 self.runs.insert(r.id.to_string(), r);
@@ -232,6 +234,24 @@ impl Cache {
             SnapshotItem::Approval(a) => {
                 self.approvals.insert(a.id.to_string(), a);
             }
+        }
+    }
+
+    fn put_thread(&mut self, thread: ThreadSummary) {
+        let entry = self.threads.entry(thread.id.to_string());
+        let moved = match entry {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(thread);
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let before = entry.insert(thread);
+                let after = entry.get();
+                before.project != after.project || before.updated_at != after.updated_at
+            }
+        };
+        if moved {
+            self.thread_list_revision = next_view_revision();
         }
     }
 
@@ -324,7 +344,7 @@ impl Cache {
         match envelope.event {
             UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { .. }) => (),
             UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) => {
-                self.threads.insert(thread.id.to_string(), thread);
+                self.put_thread(thread);
             }
             UiEvent::Execution(ExecutionEvent::ShellJobChanged { job }) => {
                 self.observe_shell_job(job)
