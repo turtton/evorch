@@ -2470,13 +2470,11 @@ impl CoreClientScreen {
         }
         self.theme.apply_restored(ui.ctx());
         self.theme.show(ui.ctx());
-        let (model, search) = shared.features.workspace().map_or(
-            (None, features::workspace::SearchView::empty()),
-            |workspace| (Some(workspace.model()), workspace.search_view()),
-        );
-        let outcome = self
-            .thread_search
-            .show(ui.ctx(), &shared.cache, model, search);
+        let search = match shared.features.workspace() {
+            Some(workspace) => workspace.search_view(),
+            None => features::workspace::SearchView::empty(),
+        };
+        let outcome = self.thread_search.show(ui.ctx(), &shared.cache, search);
         if let Some(request) = self.thread_search.take_request()
             && let Some(workspace) = shared.features.workspace_mut()
         {

@@ -396,6 +396,7 @@ async fn session<T: HttpTransport, S: KvStore>(
     let started = web_time::Instant::now();
     let mut orderly = false;
     let mut pending = VecDeque::new();
+    let mut overtakes = 0;
     let ended = loop {
         let upload = if stream.end().is_none() {
             next_upload(shared, uncertain)
@@ -440,7 +441,7 @@ async fn session<T: HttpTransport, S: KvStore>(
                     history::refresh_for_renumbering(link, shared, ctx, thread).await;
                 }
             }
-            action = next_live_action(actions, &mut pending) => {
+            action = next_live_action(actions, &mut pending, &mut overtakes) => {
                 let Some(action) = action else { return Session::Stop };
                 Shared::web_action_dequeued(shared, ctx);
                 match action {
@@ -519,14 +520,17 @@ fn is_thread_detail(action: &Action) -> bool {
     )
 }
 
+const DETAIL_OVERTAKE_LIMIT: usize = 8;
+
 async fn next_live_action(
     actions: &mut mpsc::Receiver<Action>,
     pending: &mut VecDeque<Action>,
+    overtakes: &mut usize,
 ) -> Option<Action> {
     if pending.is_empty() {
         pending.push_back(actions.recv().await?);
     }
-    if pending.front().is_some_and(is_thread_detail) {
+    if pending.front().is_some_and(is_thread_detail) && *overtakes < DETAIL_OVERTAKE_LIMIT {
         // Inspect at most the receiver's capacity in total; don't keep filling a
         // second queue while history is busy or cross a session-control barrier.
         for _ in pending.len()..actions.max_capacity() {
@@ -543,9 +547,11 @@ async fn next_live_action(
         if foreground
             && let Some(index) = pending.iter().position(|action| !is_thread_detail(action))
         {
+            *overtakes += 1;
             return pending.remove(index);
         }
     }
+    *overtakes = 0;
     pending.pop_front()
 }
 
@@ -578,26 +584,62 @@ async fn queued_history_and_receipts_pass_details_without_passing_a_reconnect() 
         tx.try_send(action).unwrap();
     }
     let mut pending = VecDeque::new();
+    let mut overtakes = 0;
     assert!(matches!(
-        next_live_action(&mut rx, &mut pending).await,
+        next_live_action(&mut rx, &mut pending, &mut overtakes).await,
         Some(Action::History(_, None, false))
     ));
     assert!(matches!(
-        next_live_action(&mut rx, &mut pending).await,
+        next_live_action(&mut rx, &mut pending, &mut overtakes).await,
         Some(Action::Receipts(_))
     ));
     for tag in [1, 2] {
         assert!(
-            matches!(next_live_action(&mut rx, &mut pending).await, Some(Action::Feature(read)) if read.tag == tag)
+            matches!(next_live_action(&mut rx, &mut pending, &mut overtakes).await, Some(Action::Feature(read)) if read.tag == tag)
         );
     }
     assert!(matches!(
-        next_live_action(&mut rx, &mut pending).await,
+        next_live_action(&mut rx, &mut pending, &mut overtakes).await,
         Some(Action::Reconnect)
     ));
     assert!(matches!(
-        next_live_action(&mut rx, &mut pending).await,
+        next_live_action(&mut rx, &mut pending, &mut overtakes).await,
         Some(Action::History(_, None, true))
+    ));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn continuing_history_cannot_starve_a_waiting_detail() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let thread = ThreadId::new("thread").unwrap();
+    tx.try_send(Action::Feature(FeatureAction {
+        tag: 1,
+        feature: FeatureId::Workspace,
+        request: FeatureRequest::Query(Query::Workspace(WorkspaceQuery::GetThreadDetail(
+            workbench_protocol::commands::ThreadTarget {
+                thread: thread.clone(),
+            },
+        ))),
+    }))
+    .unwrap();
+    let mut pending = VecDeque::new();
+    let mut overtakes = 0;
+    for _ in 0..DETAIL_OVERTAKE_LIMIT {
+        tx.try_send(Action::History(thread.clone(), None, false))
+            .unwrap();
+        assert!(matches!(
+            next_live_action(&mut rx, &mut pending, &mut overtakes).await,
+            Some(Action::History(..))
+        ));
+    }
+    tx.try_send(Action::History(thread, None, false)).unwrap();
+    assert!(
+        matches!(next_live_action(&mut rx, &mut pending, &mut overtakes).await, Some(Action::Feature(read)) if read.tag == 1)
+    );
+    assert!(matches!(
+        next_live_action(&mut rx, &mut pending, &mut overtakes).await,
+        Some(Action::History(..))
     ));
 }
 

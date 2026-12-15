@@ -111,16 +111,19 @@ impl Service {
                 |id| ids.contains(id),
             )
             .map_err(str::to_owned)?;
-        if document != before {
+        let saved = document != before;
+        if saved {
             self.store
                 .write(&lock, &document)
                 .map_err(|e| e.to_string())?;
         }
         let upserts = Self::upserts_matching(&document, |id| ids.contains(id));
-        writer
-            .project_sidebar_close(upserts, snapshot.fence, lane_id.into())
-            .map_err(|e| e.to_string())?;
+        let projected = writer.project_sidebar_close(upserts, snapshot.fence, lane_id.into());
         drop(lock);
+        if saved {
+            self.refresh_sidebar_summaries();
+        }
+        projected.map_err(|e| e.to_string())?;
         self.publish();
         let mut hints = 0;
         if hint_safe

@@ -42,10 +42,7 @@ pub struct Scope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BodyHit {
     pub thread: ThreadId,
-    pub title: Option<String>,
-    pub snippet_kind: Option<String>,
     pub snippet: Option<String>,
-    pub archived: bool,
 }
 
 /// Why an operation stopped before the core ran out of pages.
@@ -238,6 +235,11 @@ impl BodySearch {
     ) {
         let mut new_rows = 0;
         for hit in page.hits.into_iter().filter(|hit| openable(&hit.thread)) {
+            // Only the current summaries may match a title. A late title-only
+            // reply cannot bring an old name back into the results.
+            if hit.snippet_kind.as_deref() == Some("title") {
+                continue;
+            }
             match self
                 .hits
                 .iter_mut()
@@ -287,17 +289,13 @@ impl From<ThreadSearchHit> for BodyHit {
     fn from(hit: ThreadSearchHit) -> Self {
         Self {
             thread: hit.thread,
-            title: hit.title,
-            snippet_kind: hit.snippet_kind,
             snippet: hit.snippet,
-            archived: hit.archived,
         }
     }
 }
 
 fn merge_snippet(known: &mut BodyHit, hit: ThreadSearchHit) {
     if known.snippet.is_none() && hit.snippet.is_some() {
-        known.snippet_kind = hit.snippet_kind;
         known.snippet = hit.snippet;
     }
 }

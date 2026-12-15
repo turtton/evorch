@@ -736,20 +736,14 @@ fn threads(
         *menu_thread = open_menu;
     }
     if let Some(target) = menu_thread.as_ref() {
-        let (pinned, archived) = workspace.map_or((false, false), |w| {
-            let model = w.model();
-            (
-                model.pinned(target.as_str()),
-                model.archived(target.as_str()),
-            )
-        });
-        // A row move keeps the same actions; changing between Pin and Restore does not.
-        let menu_id = ui.make_persistent_id(("web-thread-menu", project, target, archived));
-        if let Some(thread) = cache
+        let thread = cache
             .threads
             .get(target.as_str())
-            .filter(|thread| &thread.project == project)
-        {
+            .filter(|thread| &thread.project == project);
+        // A row move keeps the same actions; changing between Pin and Restore does not.
+        let archived = thread.is_some_and(|thread| thread.archived);
+        let menu_id = ui.make_persistent_id(("web-thread-menu", project, target, archived));
+        if let Some(thread) = thread {
             // The menu follows the thread, not the virtual row. Keep its original pointer anchor
             // and the usual egui dismissal rules even when the row is clipped or reordered away.
             let mut popup = egui::Popup::new(

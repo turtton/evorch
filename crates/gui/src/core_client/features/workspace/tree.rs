@@ -1,12 +1,12 @@
 //! The thread tree of a project as the sidebar shows it, built from the core's
-//! projection and the details the workspace feature read. Pure: nothing here draws.
+//! projection. Pure: nothing here draws.
 //!
 //! What the core does not say is approximated, never invented:
 //! - a thread hangs under its lead when it is a lane (`ThreadSummary::lead_thread`),
-//!   otherwise under `ThreadDetail::parent_thread`;
+//!   otherwise under its projected parent;
 //! - a rewind replaces its source, so a version group shows one member: the one no
 //!   other rewind points to (the newest of several);
-//! - a thread whose detail is not read yet is a root titled by its summary.
+//! - a thread with no projected tree is a root.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use workbench_protocol::{
@@ -15,7 +15,6 @@ use workbench_protocol::{
     views::{ApprovalState, QuestionTarget, RunPhase, RunSummary, ThreadState, ThreadSummary},
 };
 
-use super::SidebarModel;
 use super::learning::Learning;
 use crate::core_client::cache::Cache;
 use crate::panes::sidebar_widgets::{Attention, BranchKind, Hidden, RowStatus, nest};
@@ -28,7 +27,6 @@ pub struct ThreadRow<'a> {
     pub summary: &'a ThreadSummary,
     /// Always use the summary in the list: a cached detail can outlive a rename.
     pub title: &'a str,
-    pub detail_title: Option<&'a str>,
     /// Hangs under no displayed parent: only roots pin and archive.
     pub display_root: bool,
     /// Why it hangs under its parent; `None` for a root.
@@ -175,7 +173,6 @@ pub(super) fn working_threads(cache: &Cache) -> HashSet<&str> {
 /// was not opened yet.
 pub fn project_tree<'a>(
     cache: &'a Cache,
-    model: &'a SidebarModel,
     project: &str,
     unread: &BTreeSet<String>,
     learning: &Learning,
@@ -275,7 +272,6 @@ pub fn project_tree<'a>(
 
     let row = |id: &'a str| -> ThreadRow<'a> {
         let summary = threads[id];
-        let detail = model.details.get(id);
         let tree = tree(id);
         let parent = display_parent(id);
         let root = root_run(cache, id);
@@ -303,7 +299,6 @@ pub fn project_tree<'a>(
         ThreadRow {
             summary,
             title: summary.title.as_str(),
-            detail_title: detail.map(|d| d.title.as_str()),
             display_root: parent.is_none(),
             kind: kind(id).filter(|_| parent.is_some()),
             status,
@@ -674,7 +669,6 @@ mod tests {
 
     struct World {
         cache: Cache,
-        model: SidebarModel,
         learning: Learning,
         next_tag: u64,
     }
@@ -687,7 +681,6 @@ mod tests {
             }
             Self {
                 cache,
-                model: SidebarModel::default(),
                 learning: Learning::default(),
                 next_tag: 0,
             }
@@ -709,13 +702,7 @@ mod tests {
         }
 
         fn tree(&self) -> ProjectTree<'_> {
-            project_tree(
-                &self.cache,
-                &self.model,
-                "p",
-                &BTreeSet::new(),
-                &self.learning,
-            )
+            project_tree(&self.cache, "p", &BTreeSet::new(), &self.learning)
         }
     }
 
@@ -1352,13 +1339,7 @@ mod tests {
             learned(&mut world, id, &roots[id], &[(&roots[id], Failed)]);
         }
         let tree = world.tree();
-        let without = project_tree(
-            &world.cache,
-            &world.model,
-            "p",
-            &BTreeSet::new(),
-            &Learning::default(),
-        );
+        let without = project_tree(&world.cache, "p", &BTreeSet::new(), &Learning::default());
         let status = |id: &str| find(&tree.main, id).status;
         assert_eq!(status("failed"), RowStatus::DoneLearningFailed);
         assert_eq!(status("newer"), RowStatus::DoneLearningFailed);

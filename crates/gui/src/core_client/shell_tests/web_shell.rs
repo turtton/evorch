@@ -2904,34 +2904,20 @@ mod rows_by_identity {
         screen.harness.run();
 
         {
-            screen
-                .shared
-                .lock()
-                .unwrap()
-                .features
-                .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
-                    revision: workbench_protocol::wire::Revision(2),
-                }));
-        }
-        let mut sent = screen.settle_with(&|_, reply| {
-            if let WorkspaceReply::ThreadDetail(detail) = reply
-                && detail.thread.as_str() == "thr-1"
-            {
-                detail.archived = true;
-                detail.revision.0 += 1;
+            let mut shared = screen.shared.lock().unwrap();
+            if shared.cache.cursor().is_none() {
+                shared.cache.at(EventCursor {
+                    core_epoch: InstanceEpoch(1),
+                    sequence: Sequence(0),
+                });
             }
-        });
-        assert!(
-            screen
-                .shared
-                .lock()
-                .unwrap()
-                .features
-                .workspace()
-                .unwrap()
-                .model()
-                .archived("thr-1")
-        );
+            let mut thread = shared.cache.threads["thr-1"].clone();
+            thread.archived = true;
+            thread.revision.0 += 1;
+            thread_changed(&mut shared, thread);
+        }
+        let mut sent = screen.settle();
+        assert!(screen.shared.lock().unwrap().cache.threads["thr-1"].archived);
         assert!(screen.harness.query_by_label_contains("Rename…").is_none());
         screen.harness.drop_at(pin);
         screen.harness.run();
@@ -2996,6 +2982,7 @@ mod rows_by_identity {
             .get_by_label("Fix login redirect")
             .click_secondary();
         screen.harness.run();
+        screen.settle();
         screen.harness.get_by_label_contains("Rename…").click();
         screen.harness.run();
         assert_eq!(dom.focused().as_deref(), Some("thread-rename"));
@@ -3028,6 +3015,79 @@ mod rows_by_identity {
             renames(&mut screen),
             [("thr-1".to_owned(), "My rename draft finished".to_owned())]
         );
+    }
+
+    #[test]
+    fn dock_rename_and_copy_use_the_summary_and_an_unedited_draft_cannot_overwrite_it() {
+        let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+        let mut screen = web_screen(DESKTOP, WebShell::default());
+        screen.settle();
+        screen.harness.get_by_label("Fix login redirect").click();
+        screen.settle();
+        screen
+            .harness
+            .get_by_label("Refactor storage writer")
+            .click();
+        screen.settle();
+        let rename_elsewhere = |screen: &Screen, title: &str| {
+            let mut shared = screen.shared.lock().unwrap();
+            if shared.cache.cursor().is_none() {
+                shared.cache.at(EventCursor {
+                    core_epoch: InstanceEpoch(1),
+                    sequence: Sequence(0),
+                });
+            }
+            let mut summary = shared.cache.threads["thr-1"].clone();
+            summary.title = title.into();
+            thread_changed(&mut shared, summary);
+        };
+        assert_eq!(
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .features
+                .workspace()
+                .unwrap()
+                .model()
+                .details["thr-1"]
+                .title,
+            "Fix login redirect"
+        );
+        rename_elsewhere(&screen, "Name from another window");
+        screen.harness.run();
+        screen
+            .harness
+            .get_by_label("Name from another window")
+            .click_secondary();
+        screen.harness.run();
+        screen
+            .harness
+            .get_by_label_contains("Copy thread title")
+            .click();
+        screen.harness.step();
+        assert!(screen.harness.output().platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(title) if title == "Name from another window")
+        }));
+
+        screen
+            .harness
+            .get_by_label("Name from another window")
+            .click_secondary();
+        screen.harness.run();
+        screen.harness.get_by_label_contains("Rename…").click();
+        screen.harness.run();
+        assert_eq!(dom.value("thread-rename"), "Name from another window");
+
+        rename_elsewhere(&screen, "Renamed again while editing");
+        screen.harness.run();
+        dom.press_submit("thread-rename");
+        // The DOM input is hidden in the pass after it reports submit.
+        screen.harness.step();
+        screen.harness.run();
+        assert!(renames(&mut screen).is_empty());
+        assert!(!dom.is_visible("thread-rename"));
+        screen.harness.get_by_label("Renamed again while editing");
     }
 }
 

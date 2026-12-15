@@ -621,9 +621,8 @@ impl WorkspaceArea {
                         WorkspaceCommand::SetFamilyArchived(_)
                             | WorkspaceCommand::SetFamilyPinned(_)
                     )
-                    && let Some(source) = &service.source
                 {
-                    source.sidebar_summaries_changed();
+                    service.refresh_sidebar_summaries();
                 }
                 if matches!(&command, WorkspaceCommand::RenameThread(_))
                     && done.applied.changed
@@ -638,10 +637,8 @@ impl WorkspaceArea {
             Err(rejection) => {
                 // An archive may have been saved before a later step failed.
                 service.notify_archive_changed();
-                if saved.is_some()
-                    && let Some(source) = &service.source
-                {
-                    source.sidebar_summaries_changed();
+                if saved.is_some() {
+                    service.refresh_sidebar_summaries();
                 }
                 WorkspaceResult::Rejected(rejection)
             }
@@ -1806,6 +1803,12 @@ impl Service {
 
     fn notify_archive_changed(&self) {
         self.archive_changes.send_modify(|tick| *tick += 1);
+    }
+
+    fn refresh_sidebar_summaries(&self) {
+        if let Some(source) = &self.source {
+            source.sidebar_summaries_changed();
+        }
     }
 
     fn publish(&self) {

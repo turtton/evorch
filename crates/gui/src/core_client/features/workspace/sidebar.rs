@@ -11,7 +11,9 @@ use super::categories::draw::{CatUi, Entry};
 use super::discord::{self, row_mark};
 use super::plan_bar;
 use super::tree::{self, ThreadRow};
-use super::{Dialog, Intent, Requests, SidebarModel, THREAD_RENAME_FIELD, WorkspaceFeature};
+use super::{
+    Dialog, Intent, Requests, SidebarModel, THREAD_RENAME_FIELD, ThreadRename, WorkspaceFeature,
+};
 use crate::core_client::cache::Cache;
 use crate::core_client::features::lanes::{LaneIntent, LaneMenu, LaneMenuEntry};
 use crate::core_client::features::pull_requests::{PullRequestIntent, PullRequestMenu};
@@ -55,7 +57,7 @@ struct Scope<'a> {
 }
 
 struct Rename<'a> {
-    editing: &'a mut Option<(String, String)>,
+    editing: &'a mut Option<ThreadRename>,
     focus: &'a mut bool,
 }
 
@@ -106,7 +108,7 @@ impl WorkspaceFeature {
         // The Web adds and edits no project: those dialogs are the desktop's.
         let web = crate::core_client::web_shell::is_web(ui.ctx());
         let rollup = |id: &ProjectId| {
-            let tree = tree::project_tree(cache, model, id.as_str(), unread, learning);
+            let tree = tree::project_tree(cache, id.as_str(), unread, learning);
             tree.main.iter().fold(
                 (false, Attention::default()),
                 |(running, attention), (row, _)| (running || row.running, attention.merge(row.own)),
@@ -315,7 +317,7 @@ fn threads(
     requests: &mut Requests,
 ) {
     let project = scope.project.as_str();
-    let tree = tree::project_tree(scope.cache, scope.model, project, unread, scope.learning);
+    let tree = tree::project_tree(scope.cache, project, unread, scope.learning);
     if tree.main.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(SP_2 + 16.0);
@@ -527,7 +529,7 @@ fn draw_tree(
                     && rename
                         .editing
                         .as_ref()
-                        .is_none_or(|(editing, _)| editing != row.id())
+                        .is_none_or(|edit| edit.thread != row.id())
                 {
                     plan_bar::paint(ui, progress);
                 }
@@ -729,10 +731,10 @@ fn title(
     requests: &mut Requests,
 ) {
     let id = row.id();
-    let editable_title = row.detail_title.unwrap_or(row.title);
-    if let Some((editing, text)) = rename.editing.as_mut()
-        && editing == id
+    if let Some(edit) = rename.editing.as_mut()
+        && edit.thread == id
     {
+        let text = &mut edit.text;
         let focus = std::mem::take(rename.focus);
         let width = ui.available_width();
         let (cancelled, done) = if let Some(line) = web_dom::line(
@@ -759,7 +761,7 @@ fn title(
             *rename.editing = None;
         } else if done {
             let title = text.trim().to_owned();
-            if !title.is_empty() && title != editable_title {
+            if !title.is_empty() && title != edit.original.trim() {
                 requests.asks.push((id.to_owned(), Intent::Rename(title)));
             }
             *rename.editing = None;
@@ -783,14 +785,18 @@ fn title(
         let rename_item = ui.button(icons::with_icon(icons::PENCIL_SIMPLE, "Rename…"));
         accessible(&rename_item, "Rename…");
         if rename_item.clicked() {
-            *rename.editing = Some((id.to_owned(), editable_title.to_owned()));
+            *rename.editing = Some(ThreadRename {
+                thread: id.to_owned(),
+                original: row.title.to_owned(),
+                text: row.title.to_owned(),
+            });
             *rename.focus = true;
             ui.close();
         }
         let copy_title = ui.button(icons::with_icon(icons::COPY, "Copy thread title"));
         accessible(&copy_title, "Copy thread title");
         if copy_title.clicked() {
-            ui.ctx().copy_text(editable_title.to_owned());
+            ui.ctx().copy_text(row.title.to_owned());
             ui.close();
         }
         let copy_id = ui.button(icons::with_icon(icons::HASH, "Copy thread ID"));

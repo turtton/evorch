@@ -78,6 +78,12 @@ const MAX_BUSY_RETRIES: u8 = 5;
 const THREAD_RENAME_FIELD: &str = "thread-rename";
 const CATEGORY_NAME_FIELD: &str = "category-name";
 
+struct ThreadRename {
+    thread: String,
+    original: String,
+    text: String,
+}
+
 /// What the user asked for on a thread, to be sent once its revision is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
@@ -373,7 +379,7 @@ pub struct WorkspaceFeature {
     refreshing: bool,
     notice: Option<String>,
     /// The thread whose title is being edited, and the text typed so far.
-    renaming: Option<(String, String)>,
+    renaming: Option<ThreadRename>,
     /// The rename field takes the keyboard focus when it next appears.
     focus_rename: bool,
     /// The pages of the family list read so far, until the last one arrives.
@@ -1183,16 +1189,7 @@ impl WorkspaceFeature {
 
     /// Whether `thread` or a member of `family` had a working run at the last pass.
     fn family_works(&self, thread: &str, family: &FamilyView) -> bool {
-        self.working_families.contains(&family.key)
-            || self.working.iter().any(|member| {
-                member == thread
-                    || self
-                        .model
-                        .details
-                        .get(member)
-                        .and_then(|detail| detail.family.as_ref())
-                        .is_some_and(|key| *key == family.key)
-            })
+        self.working.contains(thread) || self.working_families.contains(&family.key)
     }
 
     /// Reads the detail and the family list again of a lane that was detached after its detail
@@ -1954,8 +1951,13 @@ impl Feature for WorkspaceFeature {
             self.draw_sidebar(ui, ctx, &mut requests);
         } else {
             use crate::core_client::web_shell::dom::suspend_line;
-            if let Some((_, text)) = &mut self.renaming {
-                suspend_line(ui.ctx(), THREAD_RENAME_FIELD, text, &mut self.focus_rename);
+            if let Some(edit) = &mut self.renaming {
+                suspend_line(
+                    ui.ctx(),
+                    THREAD_RENAME_FIELD,
+                    &mut edit.text,
+                    &mut self.focus_rename,
+                );
             }
             if let Some(edit) = &mut self.layout.name_edit {
                 suspend_line(
@@ -4079,29 +4081,88 @@ mod tests {
     // When: archiving its root is asked, then again once the run ended
     // Then: the first is ignored and the second is sent
     #[test]
-    fn a_family_with_a_working_run_is_not_archived() {
+    fn a_family_with_a_working_lane_is_not_archived_even_without_its_detail() {
         let mut feature = WorkspaceFeature::default();
         feature
             .model
             .families
             .insert("root".into(), family("root", 5, 7));
-        for id in ["root", "fork"] {
+        feature
+            .model
+            .details
+            .insert("root".into(), detail("root", 1, "root"));
+        let selection = showing(None);
+        let mut cache = cache_with(&[("root", RunPhase::Done), ("lane", RunPhase::Running)]);
+        let lane = cache.threads.get_mut("lane").unwrap();
+        lane.lane = true;
+        lane.lead_thread = Some(thread("root"));
+        lane.tree = Some(Box::new(workbench_protocol::views::ThreadTreeSummary {
+            family: Some(thread("root")),
+            ..Default::default()
+        }));
+        pass(&mut feature, &cache, &selection, true);
+        feature.ask("root", Intent::Archive(true));
+        assert!(!feature.model.details.contains_key("lane"));
+        assert!(feature.take_outbox().is_empty());
+
+        cache.runs.get_mut("lane-root").unwrap().phase = RunPhase::Done;
+        pass(&mut feature, &cache, &selection, false);
+        feature.ask("root", Intent::Archive(true));
+        let (_, command) = only_command(feature.take_outbox());
+        assert!(matches!(command, WorkspaceCommand::SetFamilyArchived(a) if a.archived));
+    }
+
+    #[test]
+    fn detaching_a_running_lane_releases_the_former_lead_even_with_stale_detail() {
+        let mut feature = WorkspaceFeature::default();
+        feature
+            .model
+            .families
+            .insert("root".into(), family("root", 5, 7));
+        for id in ["root", "lane"] {
             feature
                 .model
                 .details
                 .insert(id.into(), detail(id, 1, "root"));
         }
         let selection = showing(None);
-        let mut cache = cache_with(&[("root", RunPhase::Done), ("fork", RunPhase::Running)]);
+        let mut cache = cache_with(&[("root", RunPhase::Done), ("lane", RunPhase::Running)]);
+        let mut lane = cache.threads["lane"].clone();
+        lane.lane = true;
+        lane.lead_thread = Some(thread("root"));
+        lane.tree = Some(Box::new(workbench_protocol::views::ThreadTreeSummary {
+            family: Some(thread("root")),
+            ..Default::default()
+        }));
+        cache.snapshot(workbench_protocol::events::SnapshotItem::Thread(
+            lane.clone(),
+        ));
         pass(&mut feature, &cache, &selection, true);
         feature.ask("root", Intent::Archive(true));
         assert!(feature.take_outbox().is_empty());
 
-        cache.runs.get_mut("fork-root").unwrap().phase = RunPhase::Done;
+        lane.lead_thread = None;
+        lane.tree.as_mut().unwrap().family = Some(thread("lane"));
+        let cursor = workbench_protocol::events::EventCursor {
+            core_epoch: workbench_protocol::wire::InstanceEpoch(1),
+            sequence: workbench_protocol::wire::Sequence(0),
+        };
+        cache.at(cursor);
+        assert!(cache.event(workbench_protocol::events::EventEnvelope {
+            subscription_id: workbench_protocol::ids::SubscriptionId::new("sub").unwrap(),
+            cursor: workbench_protocol::events::EventCursor {
+                sequence: workbench_protocol::wire::Sequence(1),
+                ..cursor
+            },
+            caused_by_request_id: None,
+            event: UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread: lane }),
+        }));
         pass(&mut feature, &cache, &selection, false);
+        assert_eq!(feature.model.details["lane"].family, Some(thread("root")));
         feature.ask("root", Intent::Archive(true));
         let (_, command) = only_command(feature.take_outbox());
-        assert!(matches!(command, WorkspaceCommand::SetFamilyArchived(a) if a.archived));
+        assert!(matches!(command, WorkspaceCommand::SetFamilyArchived(a)
+            if a.archived && a.thread == thread("root")));
     }
 
     // Given: a refresh whose project listing fails

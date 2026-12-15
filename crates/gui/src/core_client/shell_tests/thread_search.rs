@@ -4,9 +4,12 @@ use egui::{Key, Modifiers};
 use egui_kittest::kittest::Queryable;
 use workbench_protocol::commands::Command;
 use workbench_protocol::errors::ErrorCode;
+use workbench_protocol::events::{EventEnvelope, UiEvent};
+use workbench_protocol::ids::SubscriptionId;
 use workbench_protocol::namespaces::ConversationCommand;
 use workbench_protocol::namespaces::workspace::{
     SearchThreads, ThreadSearchCursor, ThreadSearchHit, ThreadSearchIndex, ThreadSearchResults,
+    WorkspaceEvent,
 };
 use workbench_protocol::views::ThreadSummary;
 
@@ -47,6 +50,70 @@ fn ctrl_k_narrows_by_title_and_enter_opens_the_chosen_thread() {
     assert!(actions.iter().any(
         |action| matches!(action, Action::History(thread, None, false) if thread.as_str() == "thr-5")
     ));
+}
+
+#[test]
+fn ctrl_k_uses_a_remote_rename_and_archive_even_when_an_inactive_detail_is_stale() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen
+        .harness
+        .get_by_label("Refactor storage writer")
+        .click();
+    screen.settle();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let model = shared.features.workspace().unwrap().model();
+        assert_eq!(model.details["thr-1"].title, "Fix login redirect");
+        assert!(
+            !model.details.contains_key("thr-5"),
+            "never selected this thread"
+        );
+        shared.cache.at(EventCursor {
+            core_epoch: InstanceEpoch(1),
+            sequence: Sequence(0),
+        });
+        for (seq, id, name) in [
+            (1, "thr-1", "Remote rename"),
+            (2, "thr-5", "Remote archived"),
+        ] {
+            let mut thread = shared.cache.threads[id].clone();
+            thread.title = name.into();
+            thread.archived = true;
+            assert!(shared.cache.event(EventEnvelope {
+                subscription_id: SubscriptionId::new("sub").unwrap(),
+                cursor: EventCursor {
+                    core_epoch: InstanceEpoch(1),
+                    sequence: Sequence(seq)
+                },
+                caused_by_request_id: None,
+                event: UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }),
+            }));
+        }
+    }
+    open(&mut screen);
+    screen.type_query("remote");
+    screen.harness.get_by_label("Remote rename (archived)");
+    screen.harness.get_by_label("Remote archived (archived)");
+    screen.harness.key_press(Key::Escape);
+    screen.harness.run();
+    open(&mut screen);
+    screen.type_query("Fix login");
+    screen.searched(|_| {
+        Ok(page(
+            vec![ThreadSearchHit {
+                title: Some("Fix login redirect".into()),
+                snippet_kind: Some("title".into()),
+                ..hit("thr-1", "Fix login redirect")
+            }],
+            None,
+        ))
+    });
+    screen.harness.get_by_label("No matching threads");
+    assert_eq!(
+        screen.harness.state().selected.as_ref().map(|t| t.as_str()),
+        Some("thr-2"),
+    );
 }
 
 // Given: the search opened with Ctrl+K
