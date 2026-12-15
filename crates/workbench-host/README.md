@@ -243,7 +243,7 @@ Payload examples (wire u64 values are decimal strings):
 - `PrepareExistingThread` is deliberately narrower than general recovery: the
   persisted project root must match a currently approved host sidebar declaration,
   the old owner must be Released **and** its IPC endpoint demonstrably offline,
-  and canonical ADR0024 claim must pass. Live/uncertain/stale owners are not
+  and canonical ADR0045 claim must pass. Live/uncertain/stale owners are not
   forcibly acquired. Tombstones are checked before and after claim. Preparation
   binds the saved root; actual resume still uses the runtime's canonical restore
   through SendChat/ContinueChat. This is not PR05 checkpoint recovery.
