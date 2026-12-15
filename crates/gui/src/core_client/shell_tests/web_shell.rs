@@ -2895,6 +2895,51 @@ mod rows_by_identity {
             [("thr-1".to_owned(), "Fix login redirect!!".to_owned())]
         );
     }
+
+    #[test]
+    fn a_suspended_dock_rename_does_not_take_focus_back_from_the_composer() {
+        let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+        let wide = egui::vec2(1200.0, 800.0);
+        let narrow = egui::vec2(700.0, 800.0);
+        let mut screen = selected(wide, WebShell::default());
+        screen
+            .harness
+            .get_by_label("Fix login redirect")
+            .click_secondary();
+        screen.harness.run();
+        screen.harness.get_by_label_contains("Rename…").click();
+        screen.harness.run();
+        assert_eq!(dom.focused().as_deref(), Some("thread-rename"));
+        dom.set_value("thread-rename", "My rename draft");
+        let requested = || {
+            dom.focus_requests()
+                .iter()
+                .filter(|key| key.as_str() == "thread-rename")
+                .count()
+        };
+        let before = requested();
+
+        screen.harness.set_size(narrow);
+        screen.harness.run();
+        assert!(!dom.is_visible("thread-rename"));
+        dom.type_text("composer", "hello");
+        screen.harness.run();
+        screen.harness.set_size(wide);
+        screen.harness.run();
+
+        assert_eq!(requested(), before);
+        assert_eq!(dom.focused().as_deref(), Some("composer"));
+        assert_eq!(dom.value("thread-rename"), "My rename draft");
+        assert_eq!(dom.value("composer"), "hello");
+        assert!(renames(&mut screen).is_empty());
+        dom.type_text("thread-rename", " finished");
+        dom.press_submit("thread-rename");
+        screen.harness.run();
+        assert_eq!(
+            renames(&mut screen),
+            [("thr-1".to_owned(), "My rename draft finished".to_owned())]
+        );
+    }
 }
 
 mod link_pr {

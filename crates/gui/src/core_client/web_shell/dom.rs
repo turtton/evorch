@@ -404,14 +404,17 @@ fn line_focus_id(key: &str) -> Id {
 }
 
 /// The dock's field is about to be hidden by a change of layout, not by the person finishing
-/// the edit. Keep the pending text and resume focus if it owned the keyboard. Forget the previous
-/// focus sample before the browser hides the element, so that blur is not a commit on return.
+/// the edit. Keep the pending text and resume focus if it owned the keyboard and no other field
+/// took it. Forget the previous focus sample so that hiding is not a commit on return.
 pub fn suspend_line(ctx: &egui::Context, key: &str, text: &mut String, focus: &mut bool) {
     if let Some(host) = host() {
         if let Some(pending) = host.take_text(key, text) {
             *text = pending;
         }
-        *focus |= host.focused().as_deref() == Some(key);
+        match host.focused().as_deref() {
+            Some(owner) => *focus = owner == key,
+            None => {} // Hiding the field blurs it without moving focus to another field.
+        }
         ctx.data_mut(|data| data.remove::<bool>(line_focus_id(key)));
     }
 }

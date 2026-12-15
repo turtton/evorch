@@ -906,6 +906,52 @@ mod web {
         );
     }
 
+    #[test]
+    fn a_suspended_category_does_not_take_focus_back_from_the_composer() {
+        let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+        let view = two_categories();
+        let wide = egui::vec2(1200.0, 800.0);
+        let narrow = egui::vec2(700.0, 800.0);
+        let route = Route::Conversation(workbench_protocol::ids::ThreadId::new("thr-1").unwrap());
+        let mut screen = web_screen(wide, WebShell::default().with_route(route), Ok(&view));
+
+        screen.harness.get_by_label("New category").click();
+        screen.harness.run();
+        assert_eq!(dom.focused().as_deref(), Some("category-name"));
+        dom.set_value("category-name", "My category draft");
+        let requested = || {
+            dom.focus_requests()
+                .iter()
+                .filter(|key| key.as_str() == "category-name")
+                .count()
+        };
+        let before = requested();
+
+        screen.harness.set_size(narrow);
+        assert!(screen.layout_sent(&view).is_none());
+        assert!(!dom.is_visible("category-name"));
+        dom.type_text("composer", "hello");
+        screen.harness.run();
+        screen.harness.set_size(wide);
+        assert!(screen.layout_sent(&view).is_none());
+
+        assert_eq!(requested(), before);
+        assert_eq!(dom.focused().as_deref(), Some("composer"));
+        assert_eq!(dom.value("category-name"), "My category draft");
+        assert_eq!(dom.value("composer"), "hello");
+        dom.type_text("category-name", " finished");
+        dom.press_submit("category-name");
+        let sent = screen
+            .layout_sent(&view)
+            .expect("Enter creates the category");
+        assert!(
+            sent.categories
+                .iter()
+                .any(|category| category.name == "My category draft finished")
+        );
+        assert!(screen.layout_sent(&view).is_none());
+    }
+
     // Given: a category with a long name on the one-column screen
     // Then: the project's name keeps its width, the category is cut to what is left
     #[test]
