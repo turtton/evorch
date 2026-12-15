@@ -643,6 +643,17 @@ impl Rig {
         assert_eq!(sign_in_trees().0, 0);
     }
 
+    /// A sign-in of the Add form (a draft) that is complete and kept for the save.
+    async fn sign_in_draft(&mut self, id: &str, name: &str) {
+        let url = self.start(id, name, Some(subscription(name))).await;
+        let input = self.input_of(&url);
+        assert_eq!(self.paste(id, &input), LoginInputOutcome::Accepted);
+        assert_eq!(
+            self.settled(id).await.operation.state,
+            OperationState::Ready
+        );
+    }
+
     async fn sign_in(&mut self, id: &str, profile: &str) {
         let url = self.start(id, profile, None).await;
         let input = self.input_of(&url);
@@ -1170,4 +1181,92 @@ async fn a_rename_never_separates_a_provider_from_its_sign_in_or_joins_it_to_ano
             .unwrap()
             .contains("[providers.claude-free]")
     );
+}
+
+// Given: an Add form of a Claude provider whose sign-in is complete and kept for the save
+// When: it ends in each of four ways: the kept sign-in is cancelled, it is discarded after the
+//       code was exchanged (the host ends), a core is killed while it is kept and starts again,
+//       and the form is saved (the normal end)
+// Then: after each, the config is as it was except for the saved provider, the managed root holds
+//       nothing but the saved provider's own directory, no process is in the ledger, the sign-in
+//       slot is free (the next sign-in starts), and no keychain was asked
+#[tokio::test(flavor = "multi_thread")]
+async fn every_end_of_a_kept_sign_in_leaves_no_residue_slot_or_ledger_entry() {
+    let mut rig = Rig::new("version = 3\n").await;
+    let config_path = rig_config(&rig);
+    let config = || std::fs::read(&config_path).unwrap();
+    let before = config();
+
+    // A kept sign-in that is cancelled.
+    rig.sign_in_draft("login-1", "claude-personal").await;
+    assert!(rig.drafts.models(&op("login-1")).is_some());
+    rig.run(AuthCommand::CancelLogin(CancelLogin {
+        login_id: op("login-1"),
+    }));
+    assert!(rig.drafts.models(&op("login-1")).is_none(), "cancelled");
+    assert_eq!(config(), before);
+    assert!(names(&managed_root(rig.dir())).is_empty());
+    rig.assert_nothing_left();
+
+    // A kept sign-in that is discarded after its code was exchanged.
+    rig.sign_in_draft("login-2", "claude-personal").await;
+    rig.drafts.discard_all();
+    assert!(rig.drafts.models(&op("login-2")).is_none(), "discarded");
+    assert_eq!(config(), before);
+    assert!(names(&managed_root(rig.dir())).is_empty());
+    rig.assert_nothing_left();
+
+    // A core killed while a sign-in is kept: what its managed root holds is what a successor's
+    // bootstrap finds, and it removes all of it.
+    rig.sign_in_draft("login-3", "claude-personal").await;
+    let killed = tempfile::Builder::new()
+        .prefix("sg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let left = managed_root(killed.path());
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(managed_root(rig.dir()))
+        .arg(&left)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    assert!(
+        !names(&left).is_empty(),
+        "a kept sign-in leaves its area in the root until it ends"
+    );
+    rig.drafts.discard_all();
+    providers::provider::claude_agent_sdk::clean_leftovers(&left);
+    assert!(names(&left).is_empty(), "{:?}", names(&left));
+    assert_eq!(config(), before);
+    assert!(names(&managed_root(rig.dir())).is_empty());
+    rig.assert_nothing_left();
+
+    // The normal end: the save.
+    rig.sign_in_draft("login-4", "claude-personal").await;
+    assert_eq!(
+        rig.save_with_sign_in("save-1", "claude-personal", "login-4")
+            .await,
+        OperationState::Ready
+    );
+    assert_ne!(config(), before, "the provider is saved");
+    assert_eq!(
+        names(&managed_root(rig.dir())),
+        vec![managed_root_name(&rig.managed("claude-personal")),]
+    );
+    rig.assert_nothing_left();
+    assert_eq!(rig.keyring.asked.load(Ordering::SeqCst), 0);
+}
+
+fn rig_config(rig: &Rig) -> PathBuf {
+    rig.dir().join("config.toml")
+}
+
+fn managed_root_name(profile: &ManagedProfile) -> String {
+    profile
+        .dir()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
 }
