@@ -1017,7 +1017,7 @@ fn a_free_text_answer_is_written_through_the_edit_sheet() {
 
 // Given: a group of two questions from a lane, with long headings and the lead's note, on a
 //        touch screen about 260 points wide
-// When: the conversation shows it above the composer
+// When: the person opens it above the composer
 // Then: nothing of the card sticks out of the screen: the line of where it comes from wraps,
 //       the details button takes its short name, the heading tabs are cut short and the row
 //       of Send wraps
@@ -1050,6 +1050,8 @@ fn the_question_card_fits_a_narrow_touch_screen() {
         }
     });
     screen.harness.set_size(egui::vec2(width, 760.0));
+    screen.harness.run_steps(6);
+    screen.harness.get_by_label("Open questions").click();
     screen.harness.run_steps(6);
     screen.capture("question-card-web-narrow");
     // Without the keyboard, the card has its share of the conversation, as on the desktop.
@@ -1086,6 +1088,131 @@ fn the_question_card_fits_a_narrow_touch_screen() {
     screen.harness.get_by_label("Question details");
 }
 
+#[test]
+fn compact_lane_disclosures_keep_their_state_through_resize() {
+    let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
+        let thread = shared.cache.threads.get_mut("thr-1").unwrap();
+        thread.lane = true;
+        thread.lane_delivery_scan_stalled = true;
+        let mut question = populated().cache.questions.into_values().next().unwrap();
+        question.blocking = true;
+        shared
+            .cache
+            .questions
+            .insert(question.id.to_string(), question);
+    });
+    screen.harness.set_size(egui::vec2(390.0, 844.0));
+    screen.harness.run_steps(6);
+
+    for label in [
+        "Show lane details",
+        "Open questions",
+        "Show status details",
+        "Message settings",
+        "Edit message full screen",
+    ] {
+        let rect = screen.harness.get_by_label(label).rect();
+        assert!(
+            rect.width() >= 44.0 && rect.height() >= 44.0,
+            "{label}: {rect:?}"
+        );
+    }
+    for warning in ["Stalled", "Blocking"] {
+        let (bounds, clip) = painted_text_bounds(&screen, warning).unwrap();
+        assert!(clip.contains_rect(bounds), "hidden warning: {warning}");
+    }
+    assert!(screen.harness.query_by_label("Question for you").is_none());
+
+    for label in ["Show lane details", "Open questions", "Show status details"] {
+        screen.harness.get_by_label(label).click();
+        screen.harness.run_steps(4);
+    }
+    for height in [420.0, 844.0] {
+        screen.harness.set_size(egui::vec2(390.0, height));
+        screen.harness.run_steps(6);
+        for label in ["Hide lane details", "Hide questions", "Hide status details"] {
+            screen.harness.get_by_label(label);
+        }
+    }
+    screen.harness.get_by_label("Hide questions").click();
+    screen.harness.run_steps(4);
+    assert!(screen.harness.query_by_label("Question for you").is_none());
+}
+
+#[test]
+fn compact_lane_keeps_send_warnings_outside_the_disclosures() {
+    use workbench_protocol::namespaces::settings::SandboxEscalationMode;
+
+    let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+    let mut screen = web_screen_from(egui::vec2(390.0, 844.0), web, |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+        shared.cache.approvals.clear();
+        let draft = shared.drafts.entry("thr-1".into()).or_default();
+        draft.text = "/run summarize the changes".into();
+        draft.reattach = crate::core_client::conversation::Reattach::from_counts(1, 2);
+    });
+    screen.settle_with(&|_, reply| {
+        if let WorkspaceReply::NewThreadDefaults(defaults) = reply {
+            defaults.sandbox_review = Some(composer::review_value(SandboxEscalationMode::Yolo));
+        }
+    });
+    screen.harness.set_size(egui::vec2(390.0, 420.0));
+    screen.harness.run_steps(6);
+
+    for step in [None, Some("Show lane details"), Some("Open questions")] {
+        if let Some(label) = step {
+            screen.harness.get_by_label(label).click();
+            screen.harness.run_steps(6);
+        }
+        let input = dom.field("composer").expect("composer");
+        let send = dom.button("composer-send").expect("Send");
+        assert_eq!(input.shown, input.rect);
+        assert_eq!(send.shown, send.rect);
+        for notice in ["Starts in Yolo.", "Re-attach 1 image", "Re-attach 1 file"] {
+            let (rect, clip) = painted_text_bounds(&screen, notice).unwrap();
+            assert!(
+                clip.contains_rect(rect) && rect.bottom() <= input.rect.top(),
+                "{notice}: {rect:?}, clip={clip:?}, input={:?}",
+                input.rect
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_lane_settings_keeps_the_model_options_open() {
+    use crate::panes::model_picker::{APPLY_LABEL, OPTIONS_HEADING, SEARCH_LABEL};
+
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+    let mut screen = web_screen_from(egui::vec2(390.0, 844.0), web, |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+    });
+    composer::offer_models("fixture/default");
+    MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+        profiles[0]
+            .effort_levels
+            .insert("m1".into(), ["low", "high"].map(str::to_owned).into());
+    });
+    screen.settle();
+    screen.harness.get_by_label("Message settings").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("fixture/default").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(SEARCH_LABEL);
+
+    screen.harness.get_by_label("p / m1").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(OPTIONS_HEADING);
+    screen.harness.get_by_label(APPLY_LABEL).click();
+    screen.harness.run_steps(4);
+    assert_eq!(composer::model_choices_sent(&mut screen).len(), 1);
+}
+
 // Given: a question from a lane with a long name, on a touch screen 260 points wide
 // When: the screen is tall, and then short
 // Then: on the tall one the line of where it comes from wraps; on the short one it is cut to
@@ -1103,6 +1230,8 @@ fn a_short_card_cuts_the_line_of_where_its_question_comes_from() {
     });
     let origin = |screen: &Screen| screen.harness.get_by_label_contains("Lane: A lane").rect();
     screen.harness.set_size(egui::vec2(width, 760.0));
+    screen.harness.run_steps(6);
+    screen.harness.get_by_label("Open questions").click();
     screen.harness.run_steps(6);
     let row = screen.harness.get_by_label("Details").rect().height();
     assert!(origin(&screen).height() > row, "{:?}", origin(&screen));

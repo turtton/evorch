@@ -126,6 +126,7 @@ struct Request {
     generation: u64,
     label: String,
     value: String,
+    fullscreen: bool,
 }
 
 /// What a pane and the sheet pass each other within a frame: the fields that ask for the edit
@@ -179,7 +180,27 @@ pub(in crate::core_client) fn ask_edit(ctx: &egui::Context, key: &str, label: &s
     ask_edit_for(ctx, key, 0, label, value);
 }
 
+pub(in crate::core_client) fn ask_fullscreen_edit(
+    ctx: &egui::Context,
+    key: &str,
+    label: &str,
+    value: &str,
+) {
+    ask_sized_edit(ctx, key, 0, label, value, true);
+}
+
 fn ask_edit_for(ctx: &egui::Context, key: &str, instance: u64, label: &str, value: &str) {
+    ask_sized_edit(ctx, key, instance, label, value, false);
+}
+
+fn ask_sized_edit(
+    ctx: &egui::Context,
+    key: &str,
+    instance: u64,
+    label: &str,
+    value: &str,
+    fullscreen: bool,
+) {
     with_mailbox(ctx, |mailbox| {
         let request = Request {
             key: key.to_owned(),
@@ -187,6 +208,7 @@ fn ask_edit_for(ctx: &egui::Context, key: &str, instance: u64, label: &str, valu
             generation: mailbox.generation,
             label: label.to_owned(),
             value: value.to_owned(),
+            fullscreen,
         };
         mailbox.requests.push(request);
     });
@@ -492,8 +514,13 @@ impl WebShell {
         let requests = with_mailbox(ctx, |mailbox| std::mem::take(&mut mailbox.requests));
         for request in requests {
             if request.generation == self.generation {
-                self.sheet
-                    .open(request.key, request.instance, request.label, &request.value);
+                self.sheet.open_sized(
+                    request.key,
+                    request.instance,
+                    request.label,
+                    &request.value,
+                    request.fullscreen,
+                );
             }
         }
         if let Some((key, instance, outcome)) = self.sheet.show(ctx) {

@@ -39,6 +39,7 @@ struct Open {
     instance: u64,
     label: String,
     value: String,
+    fullscreen: bool,
     /// Not drawn yet: its field takes the focus on the first frame.
     fresh: bool,
 }
@@ -53,12 +54,24 @@ impl EditSheet {
         label: impl Into<String>,
         value: &str,
     ) {
+        self.open_sized(key, instance, label, value, false);
+    }
+
+    pub(super) fn open_sized(
+        &mut self,
+        key: impl Into<String>,
+        instance: u64,
+        label: impl Into<String>,
+        value: &str,
+        fullscreen: bool,
+    ) {
         self.open = Some(Open {
             key: key.into(),
             instance,
             label: label.into(),
             value: value.to_owned(),
             fresh: true,
+            fullscreen,
         });
     }
 
@@ -78,32 +91,52 @@ impl EditSheet {
         let id = Id::unique("web-edit-sheet");
         let mut outcome = None;
         let palette = crate::theme::tokens::palette();
+        let area = Modal::default_area(id);
+        let area = if open.fullscreen {
+            area.anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        } else {
+            area.anchor(Align2::CENTER_BOTTOM, Vec2::ZERO)
+        };
         let sheet = Modal::new(id)
             .backdrop_color(palette.OVERLAY)
-            .area(Modal::default_area(id).anchor(Align2::CENTER_BOTTOM, Vec2::ZERO))
+            .area(area)
             .frame(
                 egui::Frame::new()
                     .fill(palette.SURFACE_RAISED)
                     .stroke(egui::Stroke::new(STATUS_STROKE, palette.BORDER))
                     .corner_radius(egui::CornerRadius {
-                        nw: R_XL,
-                        ne: R_XL,
+                        nw: if open.fullscreen { 0 } else { R_XL },
+                        ne: if open.fullscreen { 0 } else { R_XL },
                         sw: 0,
                         se: 0,
                     })
                     .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_3 as i8)),
             )
             .show(ctx, |ui| {
-                ui.set_width(ctx.content_rect().width() - 2.0 * SP_3);
+                let margin = 2.0 * (SP_3 + if open.fullscreen { STATUS_STROKE } else { 0.0 });
+                ui.set_width((ctx.content_rect().width() - margin).max(0.0));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = SP_2;
                     ui.label(crate::theme::text::h3(&open.label));
                     let fresh = std::mem::take(&mut open.fresh);
+                    let height = if open.fullscreen {
+                        let heading = ui.text_style_height(&egui::TextStyle::Heading);
+                        (ctx.content_rect().height() - margin - heading - 2.0 * SP_2 - TOUCH_TARGET)
+                            .max(super::dom::field_height(1.0))
+                    } else {
+                        super::dom::field_height(3.0)
+                    };
+                    let mut converting = false;
                     if super::dom::available(ui.ctx()) {
-                        let size = egui::vec2(ui.available_width(), super::dom::field_height(3.0));
-                        super::dom::Field::new(FIELD_KEY, super::dom::Kind::Multiline, &open.label)
-                            .focus(fresh)
-                            .show(ui, &mut open.value, size);
+                        let size = egui::vec2(ui.available_width(), height);
+                        let edit = super::dom::Field::new(
+                            FIELD_KEY,
+                            super::dom::Kind::Multiline,
+                            &open.label,
+                        )
+                        .focus(fresh)
+                        .show(ui, &mut open.value, size);
+                        converting = open.fullscreen && edit.composing;
                         if super::dom::consume_key(
                             ui.ctx(),
                             egui::Modifiers::NONE,
@@ -115,6 +148,11 @@ impl EditSheet {
                         let field = ui.add(
                             egui::TextEdit::multiline(&mut open.value)
                                 .desired_rows(3)
+                                .min_size(if open.fullscreen {
+                                    egui::vec2(0.0, height)
+                                } else {
+                                    Vec2::ZERO
+                                })
                                 .desired_width(f32::INFINITY),
                         );
                         if fresh {
@@ -124,7 +162,7 @@ impl EditSheet {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().button_padding.y = (TOUCH_TARGET - FONT_BODY) / 2.0;
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if primary_button(ui, "Done").clicked() {
+                            if primary_button(ui, "Done").clicked() && !converting {
                                 outcome = Some(true);
                             }
                             if ui.button("Cancel").clicked() {

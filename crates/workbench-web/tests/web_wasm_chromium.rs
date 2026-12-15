@@ -2344,6 +2344,99 @@ async fn the_lane_composer_stays_in_view_during_keyboard_resize() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_full_screen_lane_editor_applies_or_discards_the_same_draft_without_sending() {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::input::{ImeSetCompositionParams, InsertTextParams};
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question_in_a_lane).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document("delete ResizeObserverEntry.prototype.devicePixelContentBoxSize")
+        .await
+        .unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(390, 844, 3.0, true))
+        .await
+        .unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    let editor = field("composer");
+    let sheet = field("edit-sheet");
+    touch(&page, &editor).await;
+    until_js(
+        &page,
+        "composer focus",
+        &format!("document.activeElement.matches('{editor}')"),
+    )
+    .await;
+    page.execute(InsertTextParams::new("Draft")).await.unwrap();
+    until_value(&page, &editor, "Draft").await;
+
+    for (text, done) in [(" discard", false), (" 編集済み", true)] {
+        // The expand control is the first 44pt button to the left of Paste.
+        let (x, y): (f64, f64) = js(&page, r#"(() => {
+            const p = document.querySelector('[data-evorch-button="composer-paste"]').getBoundingClientRect();
+            return [p.left - 30, p.top + 22];
+        })()"#).await;
+        tap(&page, x, y).await;
+        until_value(&page, &sheet, "Draft").await;
+        until_js(
+            &page,
+            "the full-screen textarea takes focus",
+            &format!(
+                r#"
+            document.activeElement.matches('{sheet}') && document.activeElement.clientHeight > 650
+        "#
+            ),
+        )
+        .await;
+        resize_visual_viewport(&page, 420).await;
+        until_js(
+            &page,
+            "the focused full-screen editor fits above the keyboard",
+            &format!(
+                r#"
+            document.activeElement.matches('{sheet}')
+            && document.activeElement.getBoundingClientRect().bottom <= 380
+            && document.activeElement.clientHeight > 250
+        "#
+            ),
+        )
+        .await;
+        js::<bool>(
+            &page,
+            "(document.activeElement.selectionStart = document.activeElement.value.length, true)",
+        )
+        .await;
+        if done {
+            page.execute(ImeSetCompositionParams::new(" へんしゅう", 6, 6))
+                .await
+                .unwrap();
+            until_value(&page, &sheet, "Draft へんしゅう").await;
+            until_stored(&page, DRAFT, Some("Draft")).await;
+        }
+        page.execute(InsertTextParams::new(text)).await.unwrap();
+        let edited = format!("Draft{text}");
+        until_value(&page, &sheet, &edited).await;
+        let x = if done { 350.0 } else { 280.0 };
+        tap(&page, x, 387.0).await;
+        until_js(&page, "the full-screen sheet closes", &format!(r#"
+            !document.querySelector('{sheet}') || getComputedStyle(document.querySelector('{sheet}')).display === 'none'
+        "#)).await;
+        resize_visual_viewport(&page, 844).await;
+        until_value(&page, &editor, if done { &edited } else { "Draft" }).await;
+        until_stored(&page, DRAFT, Some(if done { &edited } else { "Draft" })).await;
+    }
+    assert!(
+        posted_commands(&fixture.http).is_empty(),
+        "editing a draft must not submit it"
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_landscape_composer_stays_in_view_during_keyboard_resize() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_question).await;
     check_composer_through_keyboard_resize(fixture, 844, 390, [205, 155]).await;
@@ -2429,24 +2522,37 @@ async fn check_composer_through_keyboard_resize(
     page.execute(InsertTextParams::new("いう")).await.unwrap();
     until_value(&page, &selector, "あいう").await;
 
-    // In portrait there is room for every intermediate height. In landscape the
-    // composer may hit the height cap before reaching five lines.
+    // The lane's input grows to three visible rows with the keyboard open, then
+    // scrolls internally. The landscape case exercises the unchanged composer.
     let additions = if lane {
         &["\n二", "\n三", "\n四", "\n五"][..]
     } else {
         &["\n二\n三\n四\n五"][..]
     };
     let mut draft = String::from("あいう");
-    for &addition in additions {
+    for (i, &addition) in additions.iter().enumerate() {
         let before: f64 = js(&page, "__composer.getBoundingClientRect().height").await;
         page.execute(InsertTextParams::new(addition)).await.unwrap();
         draft.push_str(addition);
         until_value(&page, &selector, &draft).await;
-        until_js(
-            &page,
-            "the textarea grows without clipping the input row",
-            &format!("__composerBlurred || (__composer.getBoundingClientRect().height > {before} && __composerRowVisible())"),
-        ).await;
+        if lane && i >= 2 {
+            until_js(
+                &page,
+                "the capped textarea scrolls without clipping the input row",
+                "__composerBlurred || (__composer.scrollHeight > __composer.clientHeight && __composerRowVisible())",
+            ).await;
+            assert!(
+                (js::<f64>(&page, "__composer.getBoundingClientRect().height").await - before)
+                    .abs()
+                    < 1.0
+            );
+        } else {
+            until_js(
+                &page,
+                "the textarea grows without clipping the input row",
+                &format!("__composerBlurred || (__composer.getBoundingClientRect().height > {before} && __composerRowVisible())"),
+            ).await;
+        }
         until_focused_composer_row(&page, short).await;
     }
     assert!(
@@ -2454,7 +2560,35 @@ async fn check_composer_through_keyboard_resize(
         "the focused composer collapsed while measuring its text",
     );
 
-    if !lane {
+    if lane {
+        let check_lane = |rows: u8| {
+            format!(
+                r#"(() => {{
+            const r = __composer.getBoundingClientRect();
+            const c = getComputedStyle(__composer);
+            const h = parseFloat(c.lineHeight);
+            const padding = parseFloat(c.paddingTop) + parseFloat(c.paddingBottom)
+                + parseFloat(c.borderTopWidth) + parseFloat(c.borderBottomWidth);
+            const send = document.querySelector('[data-evorch-button="composer-send"]').getBoundingClientRect();
+            return r.width > 320 && r.bottom <= send.top + 1 && send.height >= 44
+                && Math.abs(r.height - ({rows} * h + padding)) < 1;
+        }})()"#
+            )
+        };
+        assert!(
+            js::<bool>(&page, &check_lane(3)).await,
+            "full-width three-row editor"
+        );
+        resize_visual_viewport(&page, height).await;
+        until_js(
+            &page,
+            "the editor shows four rows after the keyboard closes",
+            &check_lane(4),
+        )
+        .await;
+        until_focused_composer_row(&page, height).await;
+        assert_eq!(value(&page, &selector).await, "あいう\n二\n三\n四\n五");
+    } else {
         // A viewport smaller than the top bar cannot show the row at all. It must come
         // back, on the same focused DOM node, when there is room again.
         resize_visual_viewport(&page, 48).await;
