@@ -45,8 +45,8 @@ pub use hub::{
     RunEnd, SessionRecord, StagedCandidate, UnsentBoundary, UnsentError,
     acknowledge_first_response, close_unsent_boundary, forget_run, holds_session_record,
     install_host_services, live_sessions, release_run, release_runs_confirmed, run_copy_dir,
-    session_record_of, suspend_all, take_launch_failure, unconfirmed_children, unsent_boundary,
-    wait_retired,
+    run_end_pending, session_record_of, suspend_all, take_launch_failure, unconfirmed_children,
+    unsent_boundary, wait_retired,
 };
 #[cfg(feature = "live-test-endpoints")]
 pub use hub::{end_pending_for_tests, retire_with_proc_source_for_tests};

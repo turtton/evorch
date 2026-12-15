@@ -524,7 +524,17 @@ impl AgentRuntime {
         } else {
             self.validate_history_restore(&record, &descriptor, &authority)?;
         }
-        Self::refuse_finished_sdk_run(&record, &descriptor)?;
+        // The continuation goes where the input's own choice sends it, else where the run
+        // was saved.
+        let preference = update
+            .selection()
+            .unwrap_or_else(|| descriptor.model_preference.clone());
+        Self::refuse_finished_sdk_run(
+            &record,
+            &descriptor,
+            preference.as_ref(),
+            super::child_renewal::SdkContinuation::InPlace,
+        )?;
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
             .map(|prompt| {
@@ -1367,6 +1377,14 @@ impl AgentRuntime {
                                 fail(RunRestoreFailure::from_descriptor_decode(error))
                             })?;
                         self.validate_history_restore(&record, &descriptor, &config)?;
+                        // A new run ID holds no SDK session: its history cannot start one. Judged
+                        // before any evidence is written or an ID is registered.
+                        Self::refuse_finished_sdk_run(
+                            &record,
+                            &descriptor,
+                            config.model_preference.as_ref(),
+                            super::child_renewal::SdkContinuation::NewRun,
+                        )?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                         config.spawn_credits = descriptor.spawn_credits.clone();
                         if Role::from_name(&record.role) != Ok(role)

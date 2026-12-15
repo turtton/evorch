@@ -10,26 +10,55 @@ use crate::{CorruptContextError, RunRestoreFailure};
 /// the backend cannot yet start a session from saved history.
 const SDK_FINISHED_RUN_BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
 
-/// Whether the saved, finished run `record` can still be continued, or why not. Only a run in
-/// whose history the SDK backend answered (its saved first-SDK-answer pin, never a profile name)
-/// and whose session record is gone is refused. A run that only stopped for a restart still holds
-/// its record and continues; every other backend is unaffected.
+/// The same, while the end of the run's session is still being carried out: what the run holds
+/// of it is going away and vouches for nothing yet.
+const SDK_FINISHED_RUN_RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
+
+/// Where a continuation of a finished run would run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SdkContinuation {
+    /// Under the run's own ID, so the SDK needs the session the run still holds.
+    InPlace,
+    /// Its history under a new run ID, which never holds a session.
+    NewRun,
+}
+
+/// Whether the saved, finished run `record` can still be continued, or why not. A run is refused
+/// only when the SDK backend is where the continuation would go (the model choice it carries,
+/// `preference`, or else the member the run pinned in its own chain; an SDK answer somewhere in
+/// the history is not enough) and no session is there to continue: in place, the run's record
+/// is gone or its end is still under way; under a new ID, always. A record a stopped core kept
+/// (or an unfinished summary boundary) still continues in place, and every other backend is
+/// unaffected.
 pub(super) fn sdk_continuation_block(
     record: &storage::RunContextRecord,
     descriptor: &RunRestoreDescriptor,
+    preference: Option<&crate::ModelPreference>,
+    continuation: SdkContinuation,
 ) -> Result<(), String> {
-    use providers::provider::claude_agent_sdk::holds_session_record;
-    if !matches!(record.terminal_phase.as_str(), "Done" | "Error" | "Stopped") {
+    use providers::provider::claude_agent_sdk::{holds_session_record, run_end_pending};
+    if continuation == SdkContinuation::InPlace
+        && !matches!(record.terminal_phase.as_str(), "Done" | "Error" | "Stopped")
+    {
         return Ok(());
     }
-    let served = crate::compose::backend::sdk_profile_in_saved_history(
+    if !crate::compose::backend::continues_on_sdk(
         &record.run_id,
         &descriptor.route_pins,
-        u64::MAX,
+        &descriptor.role,
+        descriptor.category.as_deref(),
+        preference,
     )
-    .map_err(|error| error.to_string())?;
-    if served.is_none() {
+    .map_err(|error| error.to_string())?
+    {
         return Ok(());
+    }
+    if continuation == SdkContinuation::NewRun {
+        return Err(SDK_FINISHED_RUN_BLOCKED.into());
+    }
+    // Before the record is looked at: it is only about to go, or to be kept as the end settles.
+    if run_end_pending(&record.run_id) {
+        return Err(SDK_FINISHED_RUN_RELEASING.into());
     }
     match holds_session_record(&record.run_id) {
         Ok(true) => Ok(()),
@@ -46,8 +75,10 @@ impl AgentRuntime {
     pub(super) fn refuse_finished_sdk_run(
         record: &storage::RunContextRecord,
         descriptor: &RunRestoreDescriptor,
+        preference: Option<&crate::ModelPreference>,
+        continuation: SdkContinuation,
     ) -> Result<(), RuntimeError> {
-        sdk_continuation_block(record, descriptor).map_err(|reason| {
+        sdk_continuation_block(record, descriptor, preference, continuation).map_err(|reason| {
             RuntimeError::RunRestoreFailed {
                 run_id: record.run_id.clone(),
                 reason: RunRestoreFailure::UnsupportedConfig(reason),
@@ -100,7 +131,12 @@ impl AgentRuntime {
                 reason: RunRestoreFailure::ThreadDeleted(deleted),
             }
         })?;
-        Self::refuse_finished_sdk_run(record, descriptor)?;
+        Self::refuse_finished_sdk_run(
+            record,
+            descriptor,
+            descriptor.model_preference.as_ref(),
+            SdkContinuation::InPlace,
+        )?;
         let history = descriptor.conversation_descriptor();
         if !(record.restorable && history.restorable) && !descriptor.renewable_ownership_only() {
             return Err(RuntimeError::RunRestoreFailed {
@@ -147,7 +183,12 @@ impl AgentRuntime {
             .ok_or_else(|| RunRestoreFailure::MissingContext.to_string())?;
         let descriptor: RunRestoreDescriptor =
             serde_json::from_str(&record.config_json).map_err(|error| error.to_string())?;
-        sdk_continuation_block(&record, &descriptor)?;
+        sdk_continuation_block(
+            &record,
+            &descriptor,
+            descriptor.model_preference.as_ref(),
+            SdkContinuation::InPlace,
+        )?;
         let history = descriptor.conversation_descriptor();
         if (record.restorable && history.restorable) || descriptor.renewable_ownership_only() {
             Ok(())
@@ -227,7 +268,12 @@ impl AgentRuntime {
         }
         self.reject_nested_orchestrator(record, &descriptor)
             .map_err(|error| error.to_string())?;
-        sdk_continuation_block(record, &descriptor)?;
+        sdk_continuation_block(
+            record,
+            &descriptor,
+            descriptor.model_preference.as_ref(),
+            SdkContinuation::InPlace,
+        )?;
         let history = descriptor.conversation_descriptor();
         if !(record.restorable && history.restorable) && !descriptor.renewable_ownership_only() {
             return Err(history

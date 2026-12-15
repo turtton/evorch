@@ -207,6 +207,45 @@ impl RoutedModel {
     }
 }
 
+/// Whether the SDK backend is where the saved run `run_id` would be continued, given the model
+/// choice the continuation would carry (`preference`: an explicit selection of the input, else
+/// the run's saved one). "The history holds an SDK answer" is not enough: the answer says where
+/// the conversation was, not where it goes next. An explicit selection decides by its profile;
+/// without one the member pinned in the run's own chain decides. A run whose target cannot be
+/// told is taken to continue on the SDK, the side that refuses.
+pub(crate) fn continues_on_sdk(
+    run_id: &str,
+    pins: &[RoutePinRecord],
+    role: &str,
+    category: Option<&str>,
+    preference: Option<&crate::ModelPreference>,
+) -> Result<bool, RuntimeError> {
+    let mut answered: Vec<String> = pins
+        .iter()
+        .filter(|pin| pin.chain == FIRST_SDK_END_PIN_CHAIN)
+        .map(|pin| pin.profile.clone())
+        .collect();
+    if answered.is_empty() {
+        answered.extend(sdk_profile_in_saved_history(run_id, pins, u64::MAX)?);
+    }
+    if answered.is_empty() {
+        return Ok(false);
+    }
+    let target = match preference {
+        Some(preference) => Some(preference.profile.as_str()),
+        None => crate::Role::from_name(role).ok().and_then(|role| {
+            let key = super::chain_key(role, category);
+            pins.iter()
+                .filter(|pin| !is_backend_metadata(pin))
+                .find(|pin| super::normalize_chain_key(&pin.chain) == key)
+                .map(|pin| pin.profile.as_str())
+        }),
+    };
+    Ok(answered
+        .iter()
+        .any(|profile| profile.is_empty() || target.is_none_or(|target| target == profile)))
+}
+
 /// The subscription profile whose SDK backend answered in the history of the saved run `run_id`
 /// up to `context_len` non-system messages, `None` when no SDK response is in it.
 ///

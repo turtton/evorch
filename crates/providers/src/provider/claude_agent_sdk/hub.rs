@@ -495,6 +495,21 @@ fn ending() -> MutexGuard<'static, Option<HashMap<String, usize>>> {
     ENDING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether the end of `run_id` (its terminal release or a deletion) has begun and is not done:
+/// its session is still stopping, or its directory is still to be reclaimed. Whatever record the
+/// run holds then is going away (or is about to be kept, for an unfinished summary boundary,
+/// which only the finished end settles), so it vouches for nothing yet. Read under the session
+/// table, the lock a request's drop holds while it hands the mark over.
+pub fn run_end_pending(run_id: &str) -> bool {
+    let _table = table();
+    ended()
+        .as_ref()
+        .is_some_and(|ended| ended.contains_key(run_id))
+        || ending()
+            .as_ref()
+            .is_some_and(|runs| runs.contains_key(run_id))
+}
+
 /// Whether an end of `run_id`'s directory is still being carried out (a request of the run
 /// waits for it). Tests only.
 #[cfg(any(test, feature = "live-test-endpoints"))]

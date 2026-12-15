@@ -133,3 +133,142 @@ async fn finished_sdk_child_is_not_continuable_and_says_why() {
         })
     ));
 }
+
+fn chain_pin(profile: &str) -> crate::RoutePinRecord {
+    crate::RoutePinRecord {
+        chain: "worker".into(),
+        position: 0,
+        profile: profile.into(),
+        model: "model".into(),
+        attributes: config::ModelAttributes::default(),
+    }
+}
+
+fn selection(profile: &str) -> crate::ModelPreference {
+    crate::ModelPreference {
+        profile: profile.into(),
+        model: None,
+        speed: config::ModelSpeed::default(),
+        daybreak: config::DaybreakAccess::default(),
+        reasoning_effort: None,
+    }
+}
+
+fn save_choice(
+    fixture: &Fixture,
+    run: RunId,
+    pins: Vec<crate::RoutePinRecord>,
+    saved: Option<crate::ModelPreference>,
+) {
+    save_pins(fixture, run, pins);
+    let store = fixture.runtime.shared.run_store.get().unwrap();
+    let mut record = store.restore_record(run).unwrap().unwrap();
+    let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json).unwrap();
+    descriptor.model_preference = saved;
+    record.config_json = serde_json::to_string(&descriptor).unwrap();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+}
+
+// Given: a Done root the SDK answered in (profile `claude`), with its own chain pinned and its
+//        saved model choice varied
+// When: a follow-up is sent with the saved choice kept, or with an explicit or default update
+// Then: only a continuation that goes to the SDK profile is refused: the history having an SDK
+//       answer says where the conversation was, not where it goes next
+#[tokio::test]
+async fn only_a_continuation_that_goes_to_the_sdk_is_refused() {
+    use crate::ModelPreferenceUpdate::{Explicit, Keep, RoleDefault};
+    let cases = [
+        // (pinned member of the run's chain, saved choice, update, refused)
+        (Some("claude"), None, Keep, true),
+        (Some("other"), None, Keep, false),
+        (Some("claude"), Some("other"), Keep, false),
+        (Some("other"), Some("claude"), Keep, true),
+        (
+            Some("other"),
+            None,
+            Explicit(Box::new(selection("claude"))),
+            true,
+        ),
+        (
+            Some("claude"),
+            None,
+            Explicit(Box::new(selection("other"))),
+            false,
+        ),
+        (Some("other"), Some("claude"), RoleDefault, false),
+        (None, None, Keep, true),
+    ];
+    for (pinned, saved, update, refused) in cases {
+        let fixture = Fixture::new();
+        let run = fixture.terminal().await;
+        let mut pins = sdk_answered();
+        pins.extend(pinned.map(chain_pin));
+        save_choice(&fixture, run, pins, saved.map(selection));
+
+        let result = fixture.runtime.continue_goal_with_model_update(
+            run,
+            "again".into(),
+            RunConfig::default(),
+            update,
+        );
+
+        assert_eq!(
+            result.is_err(),
+            refused,
+            "pinned {pinned:?}, saved {saved:?}: {result:?}"
+        );
+    }
+}
+
+// Given: a thread whose root finished after the SDK answered in it (or never used the SDK)
+// When: a new run on the same thread and role is started, as `run --thread` does
+// Then: the SDK thread is refused before an ID is registered or anything is written: a new run
+//       ID would hold the history without a session; the other thread starts as before
+#[tokio::test]
+async fn a_new_run_on_a_finished_sdk_thread_is_refused_before_it_is_registered() {
+    for (pins, refused) in [
+        (sdk_answered(), true),
+        (vec![pin("@backend", 0, "native")], false),
+    ] {
+        let fixture = Fixture::new();
+        let source = fixture
+            .runtime
+            .delegate_chat("thread", Role::Worker, "first".into(), RunConfig::default())
+            .unwrap();
+        fixture.runtime.wait(source).await.unwrap();
+        save_pins(&fixture, source, pins);
+
+        let result = fixture.runtime.delegate_chat(
+            "thread",
+            Role::Worker,
+            "second".into(),
+            RunConfig::default(),
+        );
+
+        if refused {
+            let reason = refusal(result);
+            assert!(reason.contains("Claude Agent SDK") && reason.contains("new run or thread"));
+            assert_eq!(lock_runs(&fixture.runtime.shared.runs).len(), 1);
+            assert_eq!(
+                fixture.runtime.latest_chat_run("thread").unwrap(),
+                Some(source)
+            );
+        } else {
+            assert_ne!(result.unwrap(), source);
+        }
+    }
+}
+
+fn refusal(result: Result<RunId, RuntimeError>) -> String {
+    match result {
+        Err(RuntimeError::RunRestoreFailed {
+            reason: RunRestoreFailure::UnsupportedConfig(reason),
+            ..
+        }) => reason,
+        other => panic!("expected a refused restore, got {other:?}"),
+    }
+}
