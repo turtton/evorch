@@ -4,7 +4,9 @@
 //! pending inheritances of derived threads. It sleeps until the earliest due time or until
 //! something it plans from changes (a link, an unlink, an archive, a settings change, a
 //! refresh, the end of a command that publishes), and wakes through [`Notify`](tokio::sync::Notify) and watch
-//! channels, never by polling at a fixed rate.
+//! channels, never by polling at a fixed rate. The one exception is a link that an explicit lane
+//! close holds: a close can be cleared without any signal to this loop, so while one is seen the
+//! plan is read again at the pending pace.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -43,6 +45,9 @@ struct Plan {
     stored: HashMap<PullRequestKey, (u64, bool)>,
     /// Pending inheritances: the child and the pull request it waits for.
     children: Vec<(String, PullRequestKey)>,
+    /// An active link was seen that an explicit lane close holds out of `targets`. The close can be
+    /// cleared at any time without a signal to this loop, so a round that saw one plans a recheck.
+    held_by_close: bool,
 }
 
 pub(super) async fn run(inner: Arc<Inner>) {
@@ -108,12 +113,12 @@ fn earlier(current: Option<Instant>, candidate: Instant) -> Option<Instant> {
 
 fn plan_blocking(inner: &Inner) -> Result<Plan, StorageError> {
     let mut targets = Vec::new();
+    let mut held_by_close = false;
     let mut after = 0;
     loop {
-        let page = inner.storage.active_pull_request_links(after, PAGE)?;
-        let full = page.len() == PAGE;
-        for link in page {
-            after = link.link_id;
+        let page = inner.storage.classified_pull_request_links(after, PAGE)?;
+        held_by_close |= page.held;
+        for link in page.monitored {
             targets.push(Target {
                 thread_id: link.thread_id,
                 key: link.key,
@@ -121,8 +126,9 @@ fn plan_blocking(inner: &Inner) -> Result<Plan, StorageError> {
                 link_revision: link.link_revision,
             });
         }
-        if !full {
-            break;
+        match page.last_link_id {
+            Some(last) if page.full => after = last,
+            _ => break,
         }
     }
     let mut stored = HashMap::new();
@@ -160,6 +166,7 @@ fn plan_blocking(inner: &Inner) -> Result<Plan, StorageError> {
         targets,
         stored,
         children,
+        held_by_close,
     })
 }
 
@@ -241,6 +248,7 @@ impl Inner {
             return None;
         }
         let now = Instant::now();
+        let held_by_close = plan.held_by_close;
         let live: HashSet<Target> = plan.targets.iter().cloned().collect();
         let mut earliest = self.coordinate(&plan.targets).await;
         let mut groups: HashMap<PullRequestKey, Vec<Target>> = HashMap::new();
@@ -381,6 +389,16 @@ impl Inner {
                 self.spawn_resolution(child, Arc::clone(flight));
             }
         }
+        // A lane's close pauses its link without ending it: look again at the pending pace, so a
+        // close cleared meanwhile brings the link back with no signal of its own.
+        if held_by_close {
+            earliest = earlier(
+                earliest,
+                Instant::now() + Duration::from_secs(config.pending_poll_seconds),
+            );
+        }
+        #[cfg(test)]
+        self.run_stage_hook(Stage::RoundDecided);
         earliest
     }
 

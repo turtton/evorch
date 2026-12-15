@@ -24,6 +24,7 @@ pub(super) struct PredecessorCatalog {
     pub lane_revisions: bool,
     pub planner_delegate: bool,
     pub lane_answer: bool,
+    pub lane_close: bool,
     pub candidate_send: bool,
     /// The previous build's `delegate` before the `module-fix` category, for this model family.
     pub module_fix: Option<crate::module_fix_delegate_fixture::Effective>,
@@ -58,7 +59,7 @@ impl PredecessorCatalog {
             return self.catalog_before_the_mark(successor);
         }
         // The build before this change already marked its tools; only a description differs.
-        if self.lane_answer || self.candidate_send || self.module_fix.is_some() {
+        if self.lane_answer || self.lane_close || self.candidate_send || self.module_fix.is_some() {
             return self.catalog_before_the_mark(successor);
         }
         super::nullable_oracle::predecessor(self.catalog_before_the_mark(successor))
@@ -146,6 +147,9 @@ impl PredecessorCatalog {
         }
         if self.lane_answer {
             return super::lane_answer_description::old_tools(successor);
+        }
+        if self.lane_close {
+            return super::lane_close_archive_description::old_tools(successor);
         }
         if self.candidate_send {
             return super::candidate_send_description::old_tools(successor);
