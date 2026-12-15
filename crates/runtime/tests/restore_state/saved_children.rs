@@ -220,6 +220,7 @@ async fn an_excluded_active_shell_child_restarts_only_after_parent_send() {
         )]
         .into(),
         &Default::default(),
+        &Default::default(),
         tx,
     )
     .unwrap();

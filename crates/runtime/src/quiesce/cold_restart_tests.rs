@@ -236,7 +236,7 @@ impl ColdFixture {
         let tx = self
             .old
             .runtime
-            .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), tx)
+            .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), &BTreeSet::new(), tx)
             .unwrap();
         assert_eq!(tx.expected.len(), count, "{tx:?}");
         tx
