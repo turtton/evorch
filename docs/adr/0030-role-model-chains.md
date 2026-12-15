@@ -140,7 +140,7 @@ E1 の往復、通常の compaction、Responses scope の変更、tools-only 境
 
 ## 追補: 待機中の自動 compact（idle）の要約モデル
 
-`[compaction.idle]`（[config-reference](../operations/config-reference.md)）による待機中の compact だけは、上記の選択順（公式 compaction → チェーン → 構造的要約）の例外とする。
+`[compaction.idle]`（[config-reference](../config/evorch-core.md#compactionidle-automatic-compact-while-waiting)）による待機中の compact だけは、上記の選択順（公式 compaction → チェーン → 構造的要約）の例外とする。
 
 - 要約は **最後に成功した通常リクエストと同じ profile / モデル**へ、そのリクエスト（system・tools・`tool_choice`・設定・送信先は不変）に最終 assistant 応答と一時的な要約指示を足して送る。目的は、cache が切れる直前に旧 prefix の cache を使うことだからである。別モデル・別 system への送り直しはしない。
 - 公式（native）compaction は使わない。部分範囲だけを置き換える checkpoint に旧 prefix 全体から得た不透明 blob を入れると、保持する tail が二重になるため。Codex を明示の分指定で有効にした場合も同一モデルのテキスト要約を使う。

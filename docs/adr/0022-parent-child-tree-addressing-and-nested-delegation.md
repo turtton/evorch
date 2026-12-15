@@ -32,7 +32,7 @@ oh-my-pi 型 flat peer DM（registry 上の running/idle peer への任意 DM）
 
 - 最大委譲深度の cap（推奨 2–3。実装時に確定）
 - 自己 spawn 禁止（agent が自分へ委譲できない）
-- [構想書 §5.1](../../../agent-harness-concept.md) の delegation 乱用防止枠組みの適用（委譲の正当性・value の説明可能性）
+- [product overview の「Orchestrator と delegation」](../product/overview.md#orchestrator-と-delegation) の delegation 乱用防止枠組みの適用（委譲の正当性・value の説明可能性）
 
 ## Consequences
 

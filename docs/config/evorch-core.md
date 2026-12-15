@@ -108,10 +108,7 @@ rounded down to `N`.
 Writing the same key in the project's `.agents/evorch/config.toml` lets you narrow the limit further
 within that project. The effective value is `min(project, global)`. For example, with a global
 value of 6, 2 for A, and 8 for B, the total of A's shells is 2, and the total of all shells of A, B, and others is 6.
-The user layer reads, after `config.toml`, the files that the root `include` array names explicitly,
-in array order (globs in lexicographic order), and later entries win. `config.d/` is not read unless
-it is listed in `include`, and the project layer reads only `.agents/evorch/config.toml`
-(neither `config.d/` nor `include`). An invalid global value is a configuration error;
+For the files each layer reads, see [Source layers and precedence](#source-layers-and-precedence). An invalid global value is a configuration error;
 if the project's final setting is invalid, a warning is logged and the global value is used.
 No other `[sandbox]` setting can be changed from the project.
 It cannot be overridden by environment variables or the CLI.
@@ -264,24 +261,391 @@ Maintenance while stopped has three kinds, which are treated as separate operati
 
 For [storage.thread_retention], auto_archive_after_days and archived_delete_after_days each default to 7 days, and an independent 0 stops new processing. Because the default for deletion changed from 30 to 7 days, existing archives from 7 to 30 days ago may become deletion targets in the exclusive phase of the next startup. An explicit setting of 30 is kept.
 
-~~~toml
-[storage.thread_retention]
-archived_temp_file_delete_after_days = 1 # 0 means no grace period (it does not disable deletion)
-~~~
-
-The scratch directory and attachments of an archived thread are deleted after
-`archived_temp_file_delete_after_days` (default 1 day, in units of 24 hours) have passed since the archive.
-The archive itself (manual, automatic, or the close of a lane) stays immediate, and if the thread is
-restored during the grace period, the files remain.
-Unlike the other keys in the same section, `0` means "no grace period": the files are deleted at the
-first opportunity after archiving, as before.
-The starting point is the archive time of the family; for an archive caused only by a close, it is the
-current close time (ns). An old archive without a time is treated as past the grace period.
-No deadline is recorded; the existing cleanup sweep and the cleanup at core startup compare each time,
-so deletion after the grace period happens at the next sweep or the next startup.
-Reclaim after a tombstone and explicit disposal do not wait for the grace period. For details, see the
-[configuration reference](../../intents/evorch/operations/config-reference.md#storagethread_retentionthreadretentionconfig).
+For `archived_temp_file_delete_after_days`, see
+[storage.thread_retention](#storagethread_retention-threadretentionconfig).
 
 PR1 does not hand auto-archive authority to the normal core (even a single core), and defers automatic archiving, attachment cleanup, and scratch hints with `AuthorityUnavailable` (during this time it does not open the DB, sidebar, or attachments, and does not take the lock). It is wired in PR2. The decision keeps no derived state and reads one family per tick directly from the canonical source. For details, see [Storage maintenance](../storage-maintenance.md#thread-auto-archive-and-online-deletion-pr2apr2b).
 
 Maintenance backlog and future deadlines are not added to busy(). Idle exit is not suppressed merely for maintenance, and there is no separate daemon while stopped. It resumes at the next run. Shutdown / planned exit stops the retention producers, and the bridge flush / storage barrier happens after the ACK of the bounded processing in progress and the worker join. No retention commit is allowed after the barrier.
+
+## Configuration reference
+
+The settings are TOML, based on multiple sources, deep merge and version migration (ADR 0014).
+This reference for users treats the implementation in `crates/config` as the source of truth.
+
+### Source layers and precedence
+
+The layers are listed from the lowest; a later layer overrides an earlier one.
+
+1. **Built-in defaults** (`Config::default()`; every section may be omitted)
+2. **User layer**: `$XDG_CONFIG_HOME/evorch/config.toml` (`~/.config/evorch/config.toml` when unset), and the files that the `include` array at its root names explicitly (in array order; see [Include](#include-additional-files-of-the-user-layer)). `config.d/` is **not read automatically**
+3. **Project layer**: only `<project_dir>/.agents/evorch/config.toml` (enabled by `LoadOptions.project_dir`). Neither `config.d/` nor `include` is read
+4. **Environment variable layer** (through `crates/config/src/env.rs`)
+5. **CLI overrides** (highest priority; `LoadOptions.cli_overrides`)
+
+The project layer reads only `<project_dir>/.agents/evorch/config.toml`. The old paths (`evorch.toml` and `config.d/` directly under the project) and `.agents/evorch/config.d/` are not read. The project layer accepts only `version`, `role_profile` and `sandbox.cpu_limit` (read separately, not mixed into the common settings); any other key (including `include`) is ignored with a warning. When `*.toml` files remain in `.agents/evorch/config.d/`, a warning log asks you to move `role_profile` and `sandbox.cpu_limit` into the project's `config.toml` (`include` cannot be added to a project).
+
+The files are deep-merged in order (later wins) (`deep_merge` in `merge.rs`). A key with the same name is overwritten by the layer read later, tables are merged recursively, and arrays and scalars are replaced.
+
+#### Include (additional files of the user layer)
+
+When you write a lowercase `include` array at the **root** of the user's `config.toml` (before the first `[table]` header), the files it lists are read as the user layer, after the main file, in array order. `include` is an instruction to the loader and enters neither the effective `Config` nor the tool schema.
+
+```toml
+include = ["config.d/*.toml", "~/dotfiles/evorch/work.toml"]
+```
+
+- **Order**: defaults → user main file → each element of `include` (array order; a glob in ascending order of the matched file names) → project main file → environment variables → CLI. Later wins. Each file goes through version migration per file, as before.
+- **Duplicates**: the same entity (after resolving symlinks) is read **only once, at the position where it first appears**. With `A, B, A`, A does not win again at the end.
+- **Missing files**: if a directly named file does not exist, a warning is logged and loading continues. A glob that matches 0 files is not an error either. A wrong type (not a string), an empty element, a direct name that is not a regular file, a permission error, invalid TOML and a future `version` are errors.
+- **No cycles or nesting**: naming the main file itself is an error. If an included file has an `include` key (even an empty array), it is an error. Therefore neither nesting nor mutual references occur.
+- **Relative paths**: relative to the directory of the main file (not the current directory). Only absolute paths and a leading `~/` (`HOME`) are expanded. `~user`, environment variables and shell syntax are not expanded.
+- **glob**: only the last file-name part can use `*` (any length, including 0 characters) and `?` (1 character). Both also match a leading dot. A wildcard in the directory part, `**`, `[...]`, `{...}` and a trailing `/` are errors. Only the regular files of one directory (and symlinks to them) are targets; it does not recurse.
+- **Where it can be written**: only in the user main file. A project `include` is ignored with a warning, and its paths are not opened. Files cannot be added from environment variables or the CLI.
+- **Trust**: an included file can supply settings with the same authority as the user main file (programs to run, restart targets and so on). Do not name places an agent can write to (inside a registered project or an allowed directory) or places others can rewrite. Name only trusted places.
+- **Diagnostics**: the contents of included files are put neither in errors nor in warnings. A failure of a configuration that read even one included file cannot identify which file it was, so it shows only the key path (user-given names such as provider names and route names become `<name>`) and the kind (`unknown route`, `unknown field` and so on). A syntax error shows only the file name and the line and column.
+- **Saving**: the GUI and typed saves write only the user main file. Included files are not rewritten. Saving, renaming and deleting a provider profile or named role profile whose edited key is also defined in an included file is refused, showing the name of the defining file. A change to `include` itself is refused before the candidate paths are opened, unless it is a locally verified operation.
+
+**Migration**: if `config.d/*.toml` used to be read automatically, add the following line at the root of `config.toml` (unless everything is named explicitly, the guidance keeps appearing while unnamed files exist).
+
+```toml
+include = ["config.d/*.toml"]
+```
+
+If `include` already exists, do not create a second `include` line (it would be a duplicate TOML key); add `"config.d/*.toml"` to the existing array. The contents of `config.d` are neither read automatically nor migrated automatically. If the `agents` of the main file refers to routes and the like defined only in the old `config.d`, after the update the core stops at the strict load at startup (the error message carries the guidance above).
+
+This guidance appears in the following three places.
+
+- The warning log at startup and load: `Add include = ["config.d/*.toml"] at the top of config.toml, before any [table] to read the N file(s) in config.d that are no longer read automatically` (when `include` already exists, `Add "config.d/*.toml" to the existing include list in config.toml (do not add a second include line) to read the N file(s) ...`).
+- The warning in the Config file screen: the same steps followed by `to read the N file(s) in config.d that are not read (a.toml, b.toml, c.toml and M more).`. When a directly named file does not exist, `Included file not found, so it is skipped: <path>`. At most 4 entries of at most 400 bytes each, shown separately from a `problem` that blocks saving.
+- When loading fails: the same guidance in parentheses after the reason for the failure (even if the core's `load_strict` at startup stops, you can deal with it without opening the GUI).
+
+### Root structure (`Config`)
+
+```toml
+version = 2          # schema version (currently 2; ADR 0014; a larger or missing one goes through migration)
+include = []         # user main file only. List of files to read (see "Include" above). Not part of the effective settings
+
+[providers.<profile-name>]   # the map key is the profile name
+[routing]
+[panel]
+[diagnostics]
+[permissions]
+[metrics]
+[self_improvement]           # disabled by default. Candidates and local drafts only
+[storage.thread_index]       # full-text conversation index (enabled by default, logical budget 512 MiB)
+[storage.thread_retention]   # grace periods for automatic archiving, deletion after expiry, and deleting temporary files after archiving
+[compaction.idle]            # automatic compact while waiting (disabled by default)
+```
+
+The regular `Config::load` ignores only unknown and misspelled keys, and writes config paths such as `diagnotics` (a typo directly under the root), `diagnostics.log_lvl` and `providers.foo.timeout` to the warning log. Values are not written to the log. Valid settings such as providers and routing are loaded as they are. `Config::load_strict` and the validation before saving also reject unknown keys. Both validate the merged value after deep merge and version migration.
+
+The maps that accept arbitrary keys are only the profile names of `providers`, the route names of `routing.routes` and the keys of `panel.keybinds`. Invalid values other than unknown keys, and plaintext credentials, are errors even in regular loading.
+
+Version migration is applied at startup (`migrate.rs`; an old version is converted to the current one, and a future version is an error).
+
+### providers (`ProviderProfileConfig`)
+
+| Key | Type | Description |
+|---|---|---|
+| `provider_type` | enum | anthropic / openai / openai-compatible and so on (the types of ADR 0004) |
+| `api_protocol` | enum | anthropic-messages / openai-chat and so on (the profile selects the protocol) |
+| `base_url` | string | Endpoint (openai-compatible is switched here) |
+| `credential` | enum | **Reference only. Do not write plaintext values** (ADR 0008) |
+| `models` | string[] | Model ids this profile provides |
+| `default_model` | string | Default model when omitted |
+| `edit_tool` | enum | Editing tool shown to the model (`apply-patch` / `edit`). Optional |
+
+#### edit_tool (choosing the editing tool)
+
+`edit_tool` can be written both directly under the profile and in a model entry (table form). The value is `apply-patch` (Codex-compatible `apply_patch`) or `edit` (string replacement); any other value is rejected even by regular loading, with the config path `providers.<profile>.edit_tool` / `providers.<profile>.models[<i>].edit_tool`.
+
+```toml
+[providers.openai]
+type = "openai"
+edit_tool = "edit"                      # for the whole profile
+models = [
+  { id = "gpt-5.5", enabled = true, edit_tool = "apply-patch" },  # the per-model setting wins
+  "gpt-6-astra",
+]
+```
+
+The resolution order is model entry > profile > default rule. Model IDs are matched exactly against the `id` of the model entry, and `+fast` is not treated specially (a remaining `+fast` is treated as a literal, separate model ID). The `speed` / `daybreak` attributes do not affect `edit_tool`. The default rule chooses `apply-patch` only when the provider type is `openai` or `openai-codex` and the model ID is `gpt-<N>` (a run of digits right after `gpt-` with N≥5; for example `gpt-5`, `gpt-5.1-codex` and `gpt-6-astra`), and `edit` otherwise (`gpt-4.1`, `o3`, `gpt-oss-120b`, and other types such as openai-compatible). The `gpt-` check on the model ID is case-insensitive (like the runtime's model family check, `GPT-5` is also covered). Matching against the `id` of the model entry is exact.
+
+When a profile is saved or renamed from the GUI, a hand-written `edit_tool` directly under the profile is carried over. For the tools shown to the model, history replay, the approval policy and the file boundary, see `docs/apply-patch.md`.
+
+#### credential (`CredentialRefConfig`, `type`-tagged, kebab-case)
+
+```toml
+# Fetch from the OS keyring (preferred)
+credential = { type = "keyring", service = "evorch", account = "anthropic-personal" }
+# Fetch from an environment variable
+credential = { type = "env", var = "ANTHROPIC_API_KEY" }
+```
+
+#### Explicit rejection of plaintext credentials
+
+As ADR 0014 states, credentials are not written in the config. Writing a credential-like key such as `api_key` / `api-key` / `token` / `secret` / `password` / `credential_value` directly under `providers.<profile>` or inside its `credential` table is rejected. Key names are matched case-insensitively, and `-` and `_` are treated as the same (for example, `API_Key` and `api-KEY` also match).
+
+```toml
+[providers.foo]
+api_key = "sk-..."   # rejected
+```
+
+The error on rejection includes the config path (`providers.<profile>.<field>`) and remediation guidance. Replace it with one of the following reference forms:
+
+```toml
+credential = { type = "keyring", service = "evorch", account = "..." }
+credential = { type = "env", var = "..." }
+```
+
+### routing (`RoutingConfig`)
+
+An ordered list of candidate profiles per logical route. Fallback tries them from the top.
+
+```toml
+[routing.routes]
+claude-main = [
+  { profile = "claude-business", model = "claude-sonnet-4-5" },
+  { profile = "claude-personal" },   # when model is omitted, the profile's default_model
+]
+```
+
+| Key | Type | Description |
+|---|---|---|
+| `routes.<name>` | `RouteCandidateConfig[]` | Ordered list of candidates with `profile` (required) + `model` (optional). `speed` and `daybreak` can be given as attributes |
+
+#### Candidate attributes (`speed` / `daybreak`)
+
+```toml
+[routing.routes]
+sol = [
+  { profile = "codex-personal", model = "gpt-6-sol" },
+  { profile = "codex-personal", model = "gpt-6-sol", speed = "fast" },
+  { profile = "codex-personal", model = "gpt-6-sol", daybreak = "blue" },
+]
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `speed` | enum (`"standard"` \| `"fast"` \| `"ultrafast"`) | `"standard"` | Processing speed. `standard` sends no `service_tier`. `fast` is `service_tier = "priority"` (usable with `openai-responses` / `openai-completions` / `openai-codex-responses`). `ultrafast` is `service_tier = "ultrafast"` (Codex `openai-codex-responses` only) |
+| `daybreak` | enum (`"off"` \| `"blue"` \| `"red"`) | `"off"` | Codex Daybreak (`openai-codex-responses` only). `off` does not send the `access_programs` key at all. `blue` sends `{"cyber": "daybreak_blue"}`, and `red` sends `{"cyber": "daybreak_red"}` |
+
+- The member identity (`MemberKey`) has the 4 elements `(profile, resolved model ID, speed, daybreak)`; even with the same profile and the same slug, different attributes make separate fallback candidates and pin targets (the same applies in `role_profiles.<name>.routing.routes`).
+- Specifying a non-default `speed` / `daybreak` for an `image_generation` model, or for an unsupported protocol, is an error at load and save.
+- A candidate that the Codex catalog has confirmed as unsupported is sent no inference HTTP request, and the next candidate is tried. When it is unknown, the request is sent as specified (an intentional difference from upstream Codex).
+- On 403 `access_program_not_enabled` (taken from the `rust-v0.171.0` source; not observed), only that `MemberKey` is stopped; 429 is shared per `(profile, actual slug)` across attributes.
+
+#### Manual migration from `+fast`
+
+The `+fast` suffix is no longer used as a speed setting. **The settings are not rewritten automatically and there is no compatibility parser**, so if you use old settings, follow the steps below manually.
+
+1. **Merge `providers.*.models` and `default_model` into actual slugs**
+   Merge the `<slug>+fast` notation in `providers.<profile>.models` and `default_model` into the actual model slug the provider receives (for example `"gpt-6-sol"`). Merge a duplicated `<slug>` and `<slug>+fast` into one `<slug>` entry.
+2. **Add `speed = "fast"` to the route candidates that need it**
+   In `[routing.routes.<name>]`, change the candidates that pointed to `<slug>+fast` to `model = "<slug>"` and add `speed = "fast"` (do not bulk-replace provider-specific `-fast` / `-flex` or arbitrary route names).
+3. **Check named `role_profiles` and per-model setting differences**
+   Update the `+fast` references left in `role_profiles.<name>.routing.routes` in the same way. Also check and merge the places where `model_tool_descriptions`, `edit_tool`, `context_window`, pricing (`input_price` / `fast_price` and so on) and `preset` had different settings for `<slug>+fast` and `<slug>`.
+4. **Choose saved selections and pins again**
+   If a chat selection or route pin saved in a thread points to `<slug>+fast`, choose the candidate with the new actual slug / attributes again manually.
+5. **A remaining `+fast` is treated as a literal slug**
+   A `<slug>+fast` left in the settings file after the migration is not interpreted as a fast speed setting; it is validated and sent as a literal name (a literal slug, with the default `speed = "standard"`).
+
+### role_profiles (named role configurations and the per-project selection)
+
+`role_profiles.<name>` holds a named pair of `routing` and `agents`. `default` is a reserved name and is the root `routing` / `agents` itself. The configuration to use is chosen with the root `role_profile = "<name>"` (user layer; the default for all projects) or with the project's `role_profile`. Names are `[a-z0-9_-]{1,64}`.
+
+#### Creating a named configuration and choosing it per project
+
+1. **Save**: with **New profile** in Model Settings, duplicate the selected configuration under another name and save it. Saving alone changes neither the root `agents` / `routing` nor the project's selection (it is not reflected in the global settings). The definition of a named configuration is in the user layer (the main file, or a file that `include` names).
+2. **Select**: choose the name in **Role configuration** of Project settings. The selection is saved only in the `role_profile` key of `<project>/.agents/evorch/config.toml` (not in `sidebar.json`, the DB or the local state of the GUI). It is saved only when the revision of that file is the same as when it was read; on a conflict with another window or a hand edit, it does not overwrite the file and asks you to reload. `sandbox.cpu_limit`, comments and other keys are kept.
+3. **Clear**: choosing **Use global settings** deletes that key (it does not write `role_profile = "default"`). A project with no selection follows the selection of the user layer (the root `role_profile`, or `default` if there is none), and gets the same effective values as before this feature was introduced. Clearing while nothing is selected does not create the file.
+
+```toml
+# <project>/.agents/evorch/config.toml
+role_profile = "cheap"
+```
+
+- **Candidates**: the list of names defined by the user main file and the files its [`include`](#include-additional-files-of-the-user-layer) names (in name order). A configuration from an included file **can be selected**, but **its definition cannot be created, changed or deleted from the GUI** (edit the defining file; on refusal, `Role profile '<name>' is defined in <file>; edit that file instead.` is shown).
+- **Unknown names**: a hand-written name that has no definition in the user layer (including a deleted one) is kept, not removed, and that project runs with `default`. Project settings shows the name and why the project runs with `default`. Only names that the user layer defines at the time of saving can be saved as a selection.
+- **Where it writes**: only the root of a registered project. Clients do not pass paths. A project whose root or an ancestor of it became a link after registration, whose `.agents/evorch` is a link or not a regular file, or that lies inside the core's own config directory is refused.
+
+#### Which runs a selection affects
+
+A selection affects **the runs started from now on**. The selection operation itself sends no provider request and is not a prompt cache boundary.
+
+| Run | Configuration after the selection changes |
+|---|---|
+| A run whose loop is alive (including one waiting idle) | Keeps the old configuration. It uses the same model reference from admission to the end, and the next request also extends the already-sent prefix |
+| A run started after the change (including a child run started by a parent with the old configuration) | The configuration of the new selection |
+| A run restored from a snapshot (after a core restart, resuming an archived thread, a follow-up message to a completed child, continuing a child after a question is answered) | Configured with the saved current selection, and the route pin returns to the model of that run's project. If the pinned target does not remain in the new chain, one role-chain model switch boundary occurs |
+| An explicit **Reload Models** | Also reaches runs with the old configuration; they run with the saved selection (the new configuration) from the next request. All projects are covered |
+
+Saving or clearing a selection reconfigures only that project. Other projects, trust, allowed directories and the behavior of the global Reload Models do not change. There is no mechanism that fixes and saves the old configuration per run.
+
+### panel (`PanelConfig`)
+
+| Key | Type | Description |
+|---|---|---|
+| `layout` | string | Name of a panel layout preset |
+| `keybinds` | map | Key → command name |
+
+### diagnostics (`DiagnosticsConfig`)
+
+| Key | Type | Description |
+|---|---|---|
+| `log_level` | string | tracing level (debug/info/warn/error) |
+| `log_dir` | string? | Log output directory (the default when omitted) |
+
+### permissions (`PermissionConfig`)
+
+| Key | Type | Description |
+|---|---|---|
+| `preset` | string | Default approval policy (the basis of auto-allow / ask / deny; v01-sandbox-approval) |
+
+### metrics (`MetricsConfig`)
+
+| Key | Type | Description |
+|---|---|---|
+| `enabled` | bool | Enables downsampled metrics and the recording of the per-request usage ledger (ADR 0012) |
+| `retention_days` | u32 | Days to keep the per-request rows of the usage ledger (default 90). Older rows are folded into the daily aggregate `usage_daily`. 0 disables folding |
+
+### self_improvement (`SelfImprovementConfig`)
+
+`[self_improvement]` is **disabled by default**. With `enabled = false` it stops completely, including candidate collection and draft generation.
+Phase A handles only evidence-based improvement candidates and local packet / issue drafts, and does not create or publish GitHub issues automatically. Publishing is subject to the confirmation gate of ADR 0011.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Enables self-improvement draft generation |
+| `draft_dir` | string? | unset (`None`) | The runtime resolves it to the default location under the storage dir |
+| `max_candidates` | u32 | `200` | Upper limit of the candidates kept per project (1..=10_000) |
+| `evidence_max_bytes` | u32 | `2048` | Maximum bytes of evidence per candidate (256..=65_536) |
+| `daily_limit` | u32 | `20` | Upper limit of new candidates created per day; the day changes at UTC (1..=1_000) |
+| `duplicate_cooldown_secs` | u64 | `86_400` | Cooldown seconds before the same dedup_key is created again (60..=31_536_000) |
+| `collect_diagnostics` | bool | `true` | Collect from Diagnostic events (disabled when `enabled = false`) |
+| `collect_lessons` | bool | `true` | Collect from approved lessons (disabled when `enabled = false`) |
+
+Out-of-range values are rejected at load and save even while disabled, and are not clamped. For the command that regenerates the schema, see [JSON Schema](#json-schema) below.
+
+### compaction.idle (automatic compact while waiting)
+
+While a conversation is waiting for input after a completed turn, this feature summarizes the history using the cache just before the prompt cache expires, so that the next request does not pay for the full text again. **Disabled by default**. Even when it is enabled, the regular `compaction.enabled = false` always wins. It does not change the meaning of the regular automatic compaction (`threshold`, `model_overrides`).
+
+```toml
+[compaction.idle]
+enabled = true
+threshold_percent = 40          # integer 1..=70, default 40
+
+[compaction.idle.providers."work-claude"]
+delay = 4                       # minutes. Omitted / "inherit" = inherit
+
+[compaction.idle.providers."work-claude".models]
+"claude-opus-4-7" = 55
+"claude-haiku-4-5" = "off"
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Global switch. A change while running also applies to waiting runs (Off removes the reservations that have not fired at once) |
+| `threshold_percent` | integer | `40` | Applies only when the context usage is at or above this ratio (inclusive). 1..=70 |
+| `providers.<profile>.delay` | minutes / `"off"` / `"inherit"` | inherit | Time per provider (the configured profile name) |
+| `providers.<profile>.models.<model-id>` | minutes / `"off"` / `"inherit"` | inherit | Time per actual model ID. `/` and `.` are not reinterpreted as separators |
+
+- **The time is resolved** in the order model → provider → default of the provider type. Even when the provider is `"off"`, a minute setting of a model is valid. Minutes are integers 1..=1440, and `0` cannot be used instead of Off. Out-of-range values and wrong types are rejected at load and save even while disabled.
+- **Defaults per type**: Claude subscription 55 minutes (because the cache marker is 1h); Anthropic API, OpenAI and OpenRouter 4 minutes (the usual 5 minutes − 1 minute; environments that use the per-model 1h cache of the API specify it explicitly); Codex subscription and the types with no basis for the cache lifetime are Off. An explicit minute setting can be set for any type, but on protocols whose wire has not been verified, **prefix reuse is unverified**. A cache hit itself is not guaranteed.
+- **The time starts at the send time of the last successful regular request of that run** (not the time the response completed, nor the time waiting started). It fires only for an eligible wait (a non-archived conversation root waiting after a completed turn). After entering the wait, it **sends nothing for at least 60 seconds (an internal constant)**. The planned firing is `max(cache expiry, wait entry + 60 seconds)`; if this exceeds `cache expiry + 30 seconds`, or the expiry has already passed, that round is skipped. A timer that wakes after an OS suspend more than `delay + 30 seconds` past the expiry also sends nothing, and the reservation is removed.
+- The summary is sent by appending the last assistant response and a temporary summary instruction at the end, without changing the system, tools, settings or destination of the last successful request. Even when Codex is specified explicitly, a text summary by the same model is used (ADR 0030 addendum). A response that contains a tool call, an empty or over-length response, and an abnormal termination are not treated as a success.
+- **Conflict with input**: if input arrives before the history replacement is committed, the summary request is aborted and discarded without waiting, and the input is processed as usual on the old history (no separator appears). Input that arrives after the commit continues on the new history. An idle attempt does not consume the remaining count of `max_compactions_per_run`.
+- **Archived threads are not covered**. Whether a thread is archived is decided by the host's `sidebar.json` (the effective state including family inheritance and lane close), not by the SQLite projection. When it cannot be confirmed, nothing is reserved. If a thread is archived while a reservation exists, the reservation is removed, and unarchiving does not replay the same reservation.
+- Reservations, times and cancellation state are local to the incarnation and are not persisted. A reservation is lost when the core exits, hands off or recovers, and it is not sent late after a restart (a reservation is made only after a response newly finishes after recovery).
+
+#### GUI (workbench protocol 20)
+
+- **Features** (⚙ → Features): the "Idle compaction" card toggles only the global switch (default Off). While it is Off, Model Settings does not show the **Compaction** section. Saving goes through the same path as the other Features (writer lock, expected revision, strict validation, atomic write), edits only `[compaction.idle]` of `config.toml`, and applies to the running core when it is saved (no restart needed).
+- **Model Settings → Compaction** is a provider → model tree; each row chooses Inherit / Custom (the minute input appears only for Custom) / Off, and the Effective column shows the minutes actually used (or off). The defaults per provider type are supplied by the core and are not computed in the GUI. The section edits only the threshold and the changed rows, and does not rewrite other settings or comments. If another client disables the whole feature after a save, an old draft is not saved. The "minutes" in the wording are the configured time since the last request, not the time since the wait started.
+- **Remaining time**: only during an eligible wait for which the core has committed a reservation, the status line under the chatbox and the Agents card show `compact in 12m` (minutes, rounded up). The value is the planned firing that reflects the 60-second minimum wait, and the core sends it as `RunSummary.idle_compact_due_at` only on reservation and cancellation (there is no per-minute event). It is not shown in the thread list. The time in the GUI is for display only and is not used to decide the firing.
+- **Compaction card**: each compact appears in the conversation as one card per operation that started work (keyed by run and operation; those rejected before any work by a guard, the threshold or the cut do not appear). While it works: `Compacting context…`, a spinner and the elapsed time (the GUI clock from when this window first received it; no progress percentage). A model summary shows `Summarizing context…` and the body as it is written (a retry discards the previous body). On success, the committed line is replaced with `Context compacted`, which shows the reason (automatic, manual, agent, model switch, idle) and the token counts before and after, and a closed `Details` holds the range, threshold, window, checkpoint and summary (plain text; official compaction shows only a fixed description). Idle shows a moon icon and `while idle (55 min)`, where the minutes are the configured value of the effective delay used for the firing (not the measured wait time). A failure or interruption appears only as `Context compaction did not complete`, a live element at the end of the conversation that is not kept in history; it disappears at the next committed assistant line of that run or at the start of another compaction (not at a committed line of the user or a line of another run).
+- Because the protocol version was raised from 19 to 20 (the live state of compaction and the extension of committed lines), **a cold restart of the core and the GUI is required** (updating only one side is refused at the handshake).
+
+### storage.thread_index (`ThreadIndexConfig`)
+
+Settings of the full-text conversation index (the index of `thread_grep`, ADR 0041 Phase B). It can be set in the user / env / CLI layers; a value in the project layer is ignored (because the DB is shared per user).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | Creating and updating the index. Even with `false`, the canonical conversations and notes are saved |
+| `max_bytes` | u64 | `536_870_912` (512 MiB) | Logical budget of the index (1_048_576..=10_737_418_240). Not the physical file size but an upper limit on the logical accounting of bodies, attributes and per-block / per-run overhead (`ACCOUNTING_VERSION=2`, no FTS coefficient). When it is exceeded, runs are removed from the index starting from the oldest creation time |
+
+Out-of-range, negative and wrongly typed values are rejected at load and save even while disabled, and are not clamped (disabling with `0` is not allowed; use `enabled = false`). At present only the type, the validation and the defaults exist, and it is not wired to the writer yet. In step 7 of ADR 0041, it is applied by mapping it to `StorageConfig.thread_index` passed to `Storage::open` at GUI startup, and changes while running are taken in by the writer's `apply_index_settings` in writer command order.
+
+### storage.thread_retention (`ThreadRetentionConfig`)
+
+Settings for the automatic archiving of threads, the deletion of archived threads after expiry, and the deletion of temporary files after archiving. All are `u32` days (1 day = 24 hours) and are applied at core startup. Negative, wrongly typed and out-of-range values are rejected.
+
+| Key | Default | Meaning of `0` | Description |
+|---|---|---|---|
+| `auto_archive_after_days` | `7` | No new automatic archiving | Days from the last activity until automatic archiving |
+| `archived_delete_after_days` | `7` | No new deletion commits | Days from archiving until the thread is deleted |
+| `tool_body_delete_after_days` | `7` | Only the body removal is not done | Days from the last activity until the long display bodies of Tools are removed |
+| `archived_temp_file_delete_after_days` | `1` | **No grace period** (it does not disable deletion) | Days from archiving until the scratch directory and the attachments of that thread are deleted |
+
+Unlike the other keys, `0` for `archived_temp_file_delete_after_days` means "no grace period (delete at the first opportunity after archiving)". Archiving itself (manual, automatic, or a lane close) stays immediate; the grace period delays only the deletion of the files.
+
+- **Starting point**: for a regular family archive, the archive time of the family saved in the sidebar (seconds). For an archive caused only by a lane close, the time of the current close that matches the lane ledger (ns; the oldest if there are several). While the family is archived, only the time of the family is used. An old archive without a time is treated as past the grace period.
+- **Restore**: if the thread is restored during the grace period (unarchive, pin, lane resume), the files remain. A restore after the grace period first completes the deletion of the remaining attachments, as before. Re-archiving counts from the new time.
+- **Retry**: there is no record of deadlines and no dedicated worker; the existing archive cleanup sweep and the cleanup at core startup compare the times each time. Nothing is deleted before the grace period ends, but deletion right after it ends is not guaranteed (the order of the sweep, runs in use, the core being stopped and so on).
+- **cold start**: when the grace period is positive, the scratch cleanup at startup keeps the archives in the grace period (and the close archives that cannot be matched with a current close). At a startup with unprojected lane closes, or a startup that cannot read an existing sidebar, the scratch cleanup of the whole root is deferred to the next startup. The attachment cleanup at startup targets only the family archives past the grace period.
+- **Deletion unrelated to the grace period**: the reclaim after a thread's deletion is committed (tombstone) and explicit disposal do not wait for the grace period.
+
+The Features screen of the GUI has no item for it, and even when the screen saves other items, this key keeps the value in the file.
+
+```toml
+[storage.thread_retention]
+archived_temp_file_delete_after_days = 1   # 0 means no grace period
+```
+
+### Network settings of Web tools
+
+`web_tools_enabled` in `[sandbox]` is `true` by default. Setting it to `false` removes `web_search` / `web_fetch` from the Web tool list of new runs, and also refuses the calls of existing runs at run time. On the CLI, `--web-tools-enabled true|false` overrides the setting at startup.
+
+The permission of Web tools is decided per call, not for the whole run.
+If the role has `web_search` and the tool policy is auto-allow, the search runs.
+`sandbox.escalation_approval` is the review mode shared by escalated shells (including the stdin / close of escalated jobs), read / grep / write / edit outside the boundary, and `web_fetch` / `browser_navigate` / `browser_upload_file` whose tool policy is auto-allow.
+
+| Value | Decision for the target calls |
+|---|---|
+| `auto` (default) | The reviewer decides. Approval of serious Web risks goes to the user's confirmation; ordinary refusals and review errors do not run |
+| `user` | The user's confirmation every time. An upload shows the origin of the receiving frame, the file name and the size |
+| `off` | Refused every time. New URLs cannot be opened with `browser_navigate`, but searches and click / back / forward on an open page are outside this setting |
+| `yolo` | No reviewer and no user confirmation. The sandbox, NetworkGuard, the upload boundary, the 32 MiB limit, the known-credential check, the file input confirmation and so on stay in effect |
+
+Even with `yolo`, a tool policy `Deny` is refused, and `Ask` in the Web/MCP scope stays a user confirmation.
+The persistent approval of MCP servers, starting evaluations and applying settings, and the user's own answers to `ask_user` are also independent.
+NetworkGuard keeps allowing loopback / RFC1918, and with `yolo` the reviewer does not stop such destinations or sending files that the request did not ask for. For WebResearcher, which has no shell, this becomes a new unreviewed sending path. Thread replay in evaluations keeps `off`, and only `web_fetch` specified internally by the runner gets the automatic URL review.
+Each decision is recorded in a diagnostic event with the run ID, the call ID, the arguments and the source of the decision.
+
+Network access of `shell` is requested with the command's `sandbox_access = "network"`.
+The default `isolated` isolates the network. `network` keeps the filesystem isolation and allows network access for that command only, and `unsandboxed` removes both isolations.
+The latter two need a non-empty reason, and the decision in the table above applies per call.
+
+### JSON Schema
+
+The JSON Schema generated automatically from `Config` by `schemars` is published as a versioned artifact (ADR 0014).
+
+- **Published artifact**: [`docs/config/evorch-config-v3.schema.json`](evorch-config-v3.schema.json). The `v{n}` in the file name corresponds to `CURRENT_VERSION` of `Config` (on a version bump, add an artifact with the new `v{n}` name).
+- **Regenerating**: `cargo run -p config --example dump_schema -- docs/config/evorch-config-v3.schema.json`. Generation is deterministic (byte-identical), and CI checks the drift against the checked-in artifact, so hand edits are not allowed. Running it without an argument prints to standard output.
+- **Using it in an editor**: writing a schema directive at the top of the settings file enables completion and validation (taplo / the Even Better TOML extension).
+
+  ```toml
+  #:schema <relative path to this repository>/docs/config/evorch-config-v3.schema.json
+  ```
+
+  `#:schema` takes a path relative to the settings file or a URL.
+
+### Related
+
+- [ADR 0004: Separating Provider Type / Profile / Logical Model / API Protocol](../adr/0004-provider-routing-separation.md)
+- [ADR 0008: Threat model](../adr/0008-threat-model-phased-adoption.md)
+- [ADR 0014: Config architecture](../adr/0014-config-architecture.md)
+- [Design rationale: Provider routing](../dev/design-rationale.md#provider-routing)

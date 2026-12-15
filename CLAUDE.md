@@ -1,29 +1,20 @@
-# CLAUDE.md — host repo guide for Claude / chat-first agents
+# CLAUDE.md — repository guide for Claude / chat-first agents
 
-This is an **intent host repository** for the `evorch` domain.
-See `AGENTS.md` for the canonical host working policy. This file mirrors
+See `AGENTS.md` for the canonical working policy. This file mirrors
 that policy for Claude-specific tool conventions.
 
 - Target repo: `turtton/evorch`
 
 ## Reading order
 
-1. The current GitHub Issue body (when running an automation loop).
-2. `AGENTS.md` (host policy baseline).
-3. `intent-cli guide ...` (chat-first canonical guidance — never read
-   `intents/rules/**` or workflow-restating local skills for routine
-   operation; intent-cli installed by
-   `intent-cli skill install` is exempt).
+1. The current GitHub Issue body (when working on an issue).
+2. `AGENTS.md` (working policy baseline).
+3. `docs/README.md` (index of the documents and the ADRs in `docs/adr/`).
 
-## Hard rules (host repo)
+## Hard rules
 
-- Work directly on `main` for host-state updates; pull before edit, commit
-  and push after each coherent change. Open a PR only if the operator
-  explicitly asks.
-- Workflow label transitions go through `intent-cli automation` /
-  `intent-cli worker`. Never raw `gh ... edit --add-label`.
-- Do NOT call `intent-cli run`, `dotnet run`, or ask intent-cli to launch
-  an AI provider.
-- On any `Could not find .intent-cli` failure, follow the structured
-  fail-closed guidance (G299) — do not fall back to ordinary GitHub
-  review or raw PR comments.
+- Operating docs (`docs/`, `AGENTS.md`, `CLAUDE.md`): work directly on
+  `main`; pull before edit, commit and push after each coherent change.
+  Open a PR only if the operator explicitly asks.
+- evorch code changes (`crates/` etc.): work in a worktree and open a PR;
+  do not work directly on `main`.

@@ -1,23 +1,15 @@
 # AGENTS.md — working policy
 
-`turtton/evorch` is both the **intent host** (`.intent-cli/`, `intents/evorch/`, domain `evorch`) and the **implementation repository** (`crates/` etc.).
+`turtton/evorch` is the **implementation repository** (`crates/` etc.) and also holds the operating docs (`docs/`, with the ADRs in `docs/adr/`).
 
 ## Working policy
 
-- **Host state and operating docs** (`.intent-cli/`, `intents/`, `docs/`, `AGENTS.md`, `CLAUDE.md`): work directly on `main`; do NOT open a PR unless the operator explicitly asks.
+- **Operating docs** (`docs/`, `AGENTS.md`, `CLAUDE.md`): work directly on `main`; do NOT open a PR unless the operator explicitly asks.
 - **evorch code changes** (`crates/` etc.): work in a worktree and open a PR (`worktree-pr` skill). Do not work directly on `main`.
 - Screenshots for review/sharing are attached to the PR with `gh pr create/comment --attach`; do not commit them to the repository.
 - **Commits**: real commits must use an email verified on the committer's GitHub account and be signed with the configured signing method/key. Never bypass signing failures; GitHub must report pushed commits as verified. Applies even when the `git-best-practices` skill is unavailable.
-- **Sync and publish**: `git pull --ff-only` before edits; commit and push after each coherent change (`main` for host state/operating docs, PR branch for code).
-- **Language**: write new issues, PRs, commit messages, docs, ADRs, and intents in English (existing Japanese documents do not need bulk translation).
-
-## intent-cli operations
-
-- Workflow label transitions go only through installed `intent-cli automation` / `intent-cli worker`. Never edit GitHub labels by hand.
-- Routine collaboration uses `intent-cli guide ...`. Do NOT read `intents/rules/**`, copied prompt files, or local workflow-restating skills (`gh-issue-to-pr`, `gh-fix-pr-comment`, copied runbooks). Carve-out: the CLI-owned `intent-cli` dispatcher skill installed via `intent-cli skill install` (single-sourced with `intent-cli skill diff`) is permitted.
-- Do NOT call `intent-cli run` or `dotnet run` as a fallback, and do NOT ask `intent-cli` to launch Claude/Codex.
-- **Self-describing & ledger**: never answer `intent-cli` command, concept, or protocol questions from memory alone. Resolve from the CLI (`intent-cli --help`, `intent-cli guide commands list`, `intent-cli <group> --help`, and CLI-owned G-numbered guides `grill`/`inspect`/`stack`/`improve`/`next`), and always read `docs/dev/intent-cli-ledger.md` first before operating `intent-cli`. When compressing long sessions, keep only pointers to the CLI and `docs/dev/intent-cli-ledger.md`; do not copy command catalogs or ledger entries into summaries.
-- **Wrong-host (G301)**: `.intent-cli/host-binding.toml` records the canonical host repo. If `intent-cli` emits a wrong-host warning from another repo, follow its remediation and do not silently mutate parent state.
+- **Sync and publish**: `git pull --ff-only` before edits; commit and push after each coherent change (`main` for operating docs, PR branch for code).
+- **Language**: write new issues, PRs, commit messages, docs, and ADRs in English (existing Japanese documents do not need bulk translation).
 
 ## Compatibility policy (pre-v1)
 
@@ -49,7 +41,7 @@ Prompt cache preservation is a cost-sensitive correctness contract enforced in C
 
 ## Current role boundary (ADR 0035, ADR 0040, ADR 0046)
 
-- Flow: **Plan → Work → Final review** (`intents/evorch/decisions/0046-development-roles-and-review-rounds.md` §1). The Planner may prototype in its own dedicated scratch (read-only workspace and allowed directories, no escalation; lightweight PR2, #1550) and returns the plan in its response body, which the parent passes on by `output_ref`; file submission (`submit_plan`, #1179) is not adopted (ADR 0046 Appendix A).
+- Flow: **Plan → Work → Final review** (`docs/adr/0046-development-roles-and-review-rounds.md` §1). The Planner may prototype in its own dedicated scratch (read-only workspace and allowed directories, no escalation; lightweight PR2, #1550) and returns the plan in its response body, which the parent passes on by `output_ref`; file submission (`submit_plan`, #1179) is not adopted (ADR 0046 Appendix A).
 - Ownership: **Worker** implements; **Planner** writes detailed execution plans; **Reviewer** exclusively verifies plans/implementations against requirements and issues acceptance verdicts. Plans with design choices receive an initial `plan-review` yielding a three-way verdict (`Approve`, `Conditional approval`, `Send back`; ADR 0046 §4).
 - **Final review** allows at most **3 rounds**: specify the primary Worker via `review_of` to pick the Reviewer from configured opposing `review_models`, consult Advisor after a 2nd failure before the next fix, and stop unaccepted if round 3 fails unless the lead decides to continue (ADR 0046 §5 exception).
 - Category selection follows the effective `delegate` catalog; model assignments in config are provisional pending eval review (ADR 0046 §3).

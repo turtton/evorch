@@ -376,6 +376,33 @@ sed -i "s#bundle = \"$bridge\"#bundle = \"/nix/store/111111111111111111111111111
 run_setup configure "$want" > "$work/out" 2>&1 || fail "configure failed"
 [[ "$(cat "$home/.config/evorch/config.toml")" == "$config_before" ]] || fail "configure did not restore the bundle path"
 
+# The old bundle path also stands in another profile (as its bundle and as a
+# store) and in a comment: only [providers.claude].sdk_live.bundle changes, for
+# the inline form and for the sub-table form.
+old_bundle="/nix/store/11111111111111111111111111111111-evorch-claude-agent-sdk-bridge-0.0.0"
+others_of_old() {
+  printf '# bundle = "%s"\n[providers.side]\ntype = "anthropic-subscription"\n' "$old_bundle"
+  printf 'sdk_live = { bundle = "%s", store = "%s", expected_account = "x" }\n' "$old_bundle" "$old_bundle"
+  printf '[providers.third]\ntype = "openai"\nnote = "%s"\n' "$old_bundle"
+}
+for form in inline subtable; do
+  if [[ "$form" == inline ]]; then
+    { printf 'version = 3\n'; others_of_old; printf '[providers.claude]\ntype = "anthropic-subscription"\n'
+      printf 'sdk_live = { bundle = "%s", store = "%s", expected_account = "%s" }\n' "$old_bundle" "$store" "$want"; } > "$cfg"
+  else
+    { printf 'version = 3\n[providers.claude]\ntype = "anthropic-subscription"\n[providers.claude.sdk_live]\n'
+      printf 'bundle = "%s"\nstore = "%s"\nexpected_account = "%s"\n' "$old_bundle" "$store" "$want"; others_of_old; } > "$cfg"
+  fi
+  toml_json | jq -S 'del(.providers.claude)' > "$work/others.before"
+  grep -c "\"$old_bundle\"" "$cfg" > "$work/count.before"
+  run_setup configure "$want" > "$work/out" 2>&1 || fail "($form) configure refused with the old path elsewhere: $(cat "$work/out")"
+  [[ "$(toml_json | jq -r .providers.claude.sdk_live.bundle)" == "$bridge" ]] || fail "($form) the claude bundle was not replaced"
+  [[ "$(toml_json | jq -S 'del(.providers.claude) | del(.routing)')" == "$(jq 'del(.routing)' "$work/others.before")" ]] || fail "($form) something besides the claude bundle changed"
+  [[ "$(grep -c "\"$old_bundle\"" "$cfg")" == "$(($(cat "$work/count.before") - 1))" ]] || fail "($form) the old path was not kept everywhere else"
+  grep -q "^# bundle = \"$old_bundle\"" "$cfg" || fail "($form) the comment changed"
+done
+cp "$work/config.single" "$cfg"
+
 # ---- the first thread -------------------------------------------------------
 sends() { { cat "$work/mock/sends.log" 2> /dev/null || true; } | wc -l; }
 thread_count() { jq length "$work/mock/threads.json"; }
