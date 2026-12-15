@@ -189,8 +189,8 @@ impl CursorClient {
                 }
             }
             sessions
-                .entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Conversation::new())))
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Conversation::new(&key))))
                 .clone()
         };
         Ok(session.lock_owned().await)
