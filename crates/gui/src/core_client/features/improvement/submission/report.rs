@@ -374,7 +374,12 @@ impl ImprovementFeature {
             self.reporting.due(open);
             self.reporting.features_due |= shown || open || self.reporting.switch.is_some();
         }
-        if !self.reporting.status_flight
+        let reporting_needed = !self.chrome_reads_hidden
+            || shown
+            || self.reporting.form.is_some()
+            || self.reporting.switch.is_some();
+        if reporting_needed
+            && !self.reporting.status_flight
             && let Some(check_gh) = self.reporting.status_due.take()
         {
             self.reporting.status_flight = true;
@@ -388,7 +393,10 @@ impl ImprovementFeature {
                 })),
             );
         }
-        if !self.reporting.features_flight && std::mem::take(&mut self.reporting.features_due) {
+        if reporting_needed
+            && !self.reporting.features_flight
+            && std::mem::take(&mut self.reporting.features_due)
+        {
             self.reporting.features_flight = true;
             let tag = self.tag(Pending::Features {
                 generation: self.reporting.generation,

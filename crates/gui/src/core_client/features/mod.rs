@@ -505,6 +505,9 @@ pub trait Feature: Send {
     /// maintain, even while hidden/disconnected; ctx.selection() is the new value.
     fn selection_changed(&mut self, _ctx: &mut FeatureContext<'_>) {}
 
+    /// Compact Web has no dock footer; its reads can wait for a visible consumer.
+    fn hide_chrome_reads(&mut self, _hidden: bool) {}
+
     /// Every composition pass, including placeholders, missing capabilities,
     /// collapsed bodies and disconnection. Minimized windows use App::logic instead
     /// (eframe skips UI passes); never run twice if logic is followed by UI. Use ctx
@@ -1312,6 +1315,17 @@ fn maintain_feature(
     selection_changed: bool,
     visibility: Visibility,
 ) {
+    maintain_with_chrome(feature, ctx, selection_changed, visibility, false);
+}
+
+fn maintain_with_chrome(
+    feature: &mut dyn Feature,
+    ctx: &mut FeatureContext<'_>,
+    selection_changed: bool,
+    visibility: Visibility,
+    hide_chrome_reads: bool,
+) {
+    feature.hide_chrome_reads(hide_chrome_reads);
     if selection_changed {
         feature.selection_changed(ctx);
     }
@@ -1953,7 +1967,13 @@ impl<'a> DockPass<'a> {
                 expanded: true,
                 minimized: false,
             };
-            maintain_feature(entry.as_mut(), &mut ctx, self.selection_changed, visibility);
+            maintain_with_chrome(
+                entry.as_mut(),
+                &mut ctx,
+                self.selection_changed,
+                visibility,
+                super::web_shell::compact(ui.ctx()),
+            );
         }
         layout::in_pane(ui, None, |ui| {
             if let Some(diagnostics) = entry.as_diagnostics_mut() {
@@ -2030,6 +2050,7 @@ impl<'a> DockPass<'a> {
         if self.minimized {
             return self.frame;
         }
+        let compact = super::web_shell::compact(ui.ctx());
         for feature in self.features.iter_mut() {
             let id = feature.id();
             if self.drawn.contains(&id) || (id == FeatureId::Diagnostics && self.context_maintained)
@@ -2060,7 +2081,13 @@ impl<'a> DockPass<'a> {
             } else {
                 self.selection_changed
             };
-            maintain_feature(feature.as_mut(), &mut ctx, selection_changed, visibility);
+            maintain_with_chrome(
+                feature.as_mut(),
+                &mut ctx,
+                selection_changed,
+                visibility,
+                compact,
+            );
         }
         // The live page of the conversation has its turn once every area that could draw a card
         // has been drawn, whether or not the Browser tab was one of them.

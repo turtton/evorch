@@ -455,7 +455,8 @@ impl SettingsFeature {
         if std::mem::take(&mut self.features.refresh_pull_requests) {
             ctx.pull_request(PullRequestIntent::Refresh);
         }
-        // The composer uses the same projection even when neither settings modal is open.
+        // The workbench also needs this projection for PR tracking invalidation, even in
+        // Compact without a composer shield or an open settings modal.
         if (self.composer_shield || self.features.open || self.modal.is_some())
             && self.features.stale
             && !self.features.in_flight

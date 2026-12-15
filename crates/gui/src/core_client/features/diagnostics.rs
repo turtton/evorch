@@ -235,6 +235,7 @@ pub struct DiagnosticsFeature {
     today_request: Option<GetUsageSummary>,
     today: Option<UsageTotals>,
     today_next: Option<Instant>,
+    today_hidden: bool,
     thread_usage: thread_usage::ThreadUsageState,
     run_usage: run_usage::RunUsageState,
     live_read: Read,
@@ -299,6 +300,7 @@ impl Default for DiagnosticsFeature {
             today_request: None,
             today: None,
             today_next: None,
+            today_hidden: false,
             thread_usage: thread_usage::ThreadUsageState::default(),
             run_usage: run_usage::RunUsageState::default(),
             live_read: Read::default(),
@@ -335,6 +337,9 @@ impl DiagnosticsFeature {
 
     /// How long until the cost of today is asked again, so the screen wakes for it.
     pub fn today_refresh_in(&self, now: Instant) -> Option<Duration> {
+        if self.today_hidden {
+            return None;
+        }
         self.today_next
             .map(|next| next.saturating_duration_since(now))
     }
@@ -1411,6 +1416,11 @@ impl Feature for DiagnosticsFeature {
         Some(self)
     }
 
+    fn hide_chrome_reads(&mut self, hidden: bool) {
+        self.today_hidden = hidden;
+        self.quotas.hide_chrome_reads(hidden);
+    }
+
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
         // While the cut is replaced the reads that keep the numbers fresh are not made: what
         // makes them due stays, and the install makes every one due again.
@@ -1418,7 +1428,9 @@ impl Feature for DiagnosticsFeature {
             return;
         }
         let now = Instant::now();
-        self.keep_today(ctx, visibility, now);
+        if !self.today_hidden {
+            self.keep_today(ctx, visibility, now);
+        }
         self.keep_thread_usage(ctx, visibility, now);
         self.quotas
             .maintain(ctx, visibility, &mut self.next_tag, &mut self.pending);

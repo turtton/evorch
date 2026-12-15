@@ -119,6 +119,7 @@ pub struct ImprovementFeature {
     update_failed: bool,
     reports: BTreeMap<submission::CandidateKey, submission::Tracked>,
     reporting: submission::Reporting,
+    chrome_reads_hidden: bool,
 }
 
 fn new_operation() -> OperationId {
@@ -389,6 +390,10 @@ impl Feature for ImprovementFeature {
             .values_mut()
             .for_each(submission::Tracked::invalidate);
         self.reporting.disconnected();
+    }
+
+    fn hide_chrome_reads(&mut self, hidden: bool) {
+        self.chrome_reads_hidden = hidden;
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
