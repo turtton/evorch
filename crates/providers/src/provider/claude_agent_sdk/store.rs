@@ -2960,6 +2960,10 @@ mod tests {
         assert_eq!(cause(held(77, &|pid| pid == 77)), Cause::ForeignHolder);
         assert!(held(77, &|_| false).is_ok());
         assert!(held(10, &|_| true).is_ok(), "our own pid");
+        assert!(
+            held(0, &|_| true).is_ok(),
+            "a released record has no holder, whoever is alive"
+        );
         let mut other = settled();
         other.format = BINDING_FORMAT + 1;
         assert_eq!(cause(judge_plain(&other, conversation)), Cause::OtherFormat);

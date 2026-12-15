@@ -1139,7 +1139,10 @@ async fn seal_chat(
     record: &StopRecord<'_>,
     quiesce: bool,
     during_stop: impl FnOnce(),
-) -> storage::recovery::restart::RestartTransaction {
+) -> (
+    storage::recovery::restart::RestartTransaction,
+    BTreeMap<String, String>,
+) {
     use storage::recovery::restart::{RestartPurpose, clean_stop::SealCommit};
     let attempt = old.begin_clean_stop().unwrap();
     during_stop();
@@ -1155,7 +1158,16 @@ async fn seal_chat(
     }
     let capture = old.reserve_clean_stop_capture(&attempt).unwrap();
     old.retire_clean_stop(&attempt).unwrap();
+    // The product's stop of the SDK sessions: the latch, the runs joined, the idle sessions
+    // retired, then their records released (see the core's clean stop).
+    let stopping = sdk::begin_restart_stop();
     old.join_clean_stop_runs().await.unwrap();
+    let stop = stopping.finish(tokio::time::Instant::now() + budget).await;
+    let unconfirmed = stop
+        .release_holders(std::time::Instant::now() + budget)
+        .unwrap();
+    let excluded_sdk: std::collections::BTreeSet<RunId> =
+        unconfirmed.keys().map(|run| run.parse().unwrap()).collect();
 
     let id = record.id;
     let mut metadata = support::fixture_restart_metadata(id);
@@ -1185,11 +1197,17 @@ async fn seal_chat(
         })
         .collect();
     let captured = old
-        .write_clean_stop_capture(&capture, &recipes, &std::collections::BTreeSet::new(), tx)
+        .write_clean_stop_capture(
+            &capture,
+            &recipes,
+            &std::collections::BTreeSet::new(),
+            &excluded_sdk,
+            tx,
+        )
         .unwrap();
     let commit = SealCommit::new(std::time::Instant::now() + budget);
     writer.barrier_for_clean_stop(&commit).unwrap();
-    writer
+    let sealed = writer
         .mutate_restart(
             id.into(),
             Some(captured.revision),
@@ -1198,7 +1216,8 @@ async fn seal_chat(
                 commit,
             },
         )
-        .unwrap()
+        .unwrap();
+    (sealed, unconfirmed)
 }
 
 /// A chat with a tool call and result in its history, stopped cleanly and sealed by a build
@@ -1346,7 +1365,7 @@ async fn cold_boot_of(
         .unwrap()
         .into_iter()
         .find(|intent| intent.run_id == run);
-    let sealed = seal_chat(
+    let (sealed, unconfirmed) = seal_chat(
         old,
         &members,
         &identity,
@@ -1358,13 +1377,29 @@ async fn cold_boot_of(
     .await;
     assert_eq!(sealed.components.len(), 1, "{sealed:?}");
     let manifest = sealed.components[0].manifest_id.clone();
-    sdk::suspend_all().await;
+    // The stop retired every session and released its record: nothing is left for this test to
+    // stand in for the process exit.
+    assert!(
+        unconfirmed.is_empty(),
+        "every session of the stopped runs was confirmed stopped: {unconfirmed:?}"
+    );
     rig.settle().await;
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+    for member in &members {
+        if let Some(copy) = rig.copy_of(*member) {
+            assert_eq!(
+                binding_of(&copy)["holder"],
+                0,
+                "the stop released the record of {member}"
+            );
+        }
+    }
     assert!(
         rig.copy_of(run).is_some(),
         "a clean stop is not the run's end: the copy stays"
     );
+    // The core that takes over installs its own host services (and lowers the stop latch).
+    rig.restart_sdk_host();
     // The new process opens the storage the old one closed.
     let old_lists = mcp_lists(&rig.copy_of(run).expect("the run has a copy"));
     if let Some(edit) = edit_copy {
@@ -1618,7 +1653,7 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
     assert_eq!(rig.executed.count(), 0);
     let dirs = test_socket_dir::SplitDir::new();
     let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
-    let sealed = seal_chat(
+    let (sealed, _) = seal_chat(
         &rig.runtime,
         &[run],
         &identity,
@@ -1636,7 +1671,6 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         registry.list_pending(None, 1).is_empty(),
         "the interrupted run's approval request did not outlive it"
     );
-    sdk::suspend_all().await;
     rig.settle().await;
     assert_eq!(
         rig.executed.count(),
@@ -1648,6 +1682,131 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         1,
         "nothing more reached the model"
     );
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+// Given: four chats that each hold an idle session when the clean stop begins: one whose process
+//        table cannot be read (X), one whose record cannot be rewritten (Y), one whose record is
+//        not the one the core last saved (W), and one without a fault (Z)
+// When: the stop retires the sessions, releases their records and seals the capture
+// Then: only Z is sealed and released; X, Y and W are unconfirmed for their own reasons, each is
+//       excluded from the seal on its own, W's record is not overwritten, and every process is
+//       reaped afterwards
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_sessions_confirmed_stopped_and_released_are_sealed() {
+    use core_instance::ConfigIdentity;
+    use sdk::{ProcSource, ProcStat};
+    struct Blind;
+    impl ProcSource for Blind {
+        fn pids(&self) -> Result<Vec<u32>, String> {
+            Err("the process table cannot be read".into())
+        }
+        fn stat(&self, _: u32) -> Result<Option<ProcStat>, String> {
+            Err("the process table cannot be read".into())
+        }
+        fn ns_pids(&self, _: u32) -> Result<Option<Vec<u32>>, String> {
+            Err("the process table cannot be read".into())
+        }
+    }
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut runs = Vec::new();
+    for thread in ["t4-x", "t4-y", "t4-w", "t4-z"] {
+        let run = rig
+            .runtime
+            .delegate_chat(thread, Role::Worker, "hello".into(), run_config())
+            .unwrap();
+        until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+        runs.push(run);
+    }
+    let [x, y, w, z] = runs.clone().try_into().unwrap();
+    let copy = |run: RunId| rig.copy_of(run).expect("the run has a copy");
+
+    sdk::retire_with_proc_source_for_tests(Some((x.to_string(), Arc::new(Blind))));
+    std::fs::create_dir(copy(y).join("binding.json.tmp")).unwrap();
+    let mut tampered = binding_of(&copy(w));
+    tampered["session_id"] = json!("a-session-the-core-did-not-save");
+    let tampered = serde_json::to_vec_pretty(&tampered).unwrap();
+    std::fs::write(copy(w).join("binding.json"), &tampered).unwrap();
+
+    let dirs = test_socket_dir::SplitDir::new();
+    let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
+    let record = StopRecord {
+        id: "sdk-partial-stop",
+        epoch: 1,
+        old_build: "predecessor-build",
+    };
+    let (sealed, unconfirmed) = seal_chat(
+        &rig.runtime,
+        &runs,
+        &identity,
+        &rig.db.as_ref().unwrap().handle(),
+        &record,
+        true,
+        || {},
+    )
+    .await;
+
+    let own = u64::from(std::process::id());
+    assert_eq!(
+        sealed
+            .expected
+            .iter()
+            .map(|member| member.run_id.clone())
+            .collect::<Vec<_>>(),
+        [z.to_string()],
+        "only the confirmed run is sealed: {sealed:?}"
+    );
+    let conn = rusqlite::Connection::open_with_flags(
+        rig.dir.path().join("sdk-e2e.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let excluded: Vec<(String, String)> = conn
+        .prepare("SELECT run_id, reason FROM restart_excluded_members WHERE restart_id = 'sdk-partial-stop' ORDER BY run_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut wanted: Vec<_> = [x, y, w]
+        .iter()
+        .map(|run| {
+            (
+                run.to_string(),
+                "Claude Agent SDK session not confirmed stopped".to_owned(),
+            )
+        })
+        .collect();
+    wanted.sort();
+    assert_eq!(excluded, wanted);
+    assert_eq!(
+        unconfirmed
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [x, y, w].iter().map(ToString::to_string).collect(),
+        "{unconfirmed:?}"
+    );
+    assert!(
+        unconfirmed[&y.to_string()].contains("could not be released"),
+        "{unconfirmed:?}"
+    );
+    assert!(
+        unconfirmed[&w.to_string()].contains("not the one this core last saved"),
+        "{unconfirmed:?}"
+    );
+    assert_eq!(binding_of(&copy(z))["holder"], 0, "Z is released");
+    assert_eq!(binding_of(&copy(x))["holder"], own, "X is still held");
+    assert_eq!(binding_of(&copy(y))["holder"], own, "Y is still held");
+    assert_eq!(
+        std::fs::read(copy(w).join("binding.json")).unwrap(),
+        tampered,
+        "a record that is not the one this core saved is not overwritten"
+    );
+
+    rig.settle().await;
+    sdk::retire_with_proc_source_for_tests(None);
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 

@@ -49,7 +49,7 @@ pub(super) async fn seal_chat(
         },
     )]);
     let captured = old
-        .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), tx)
+        .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), &BTreeSet::new(), tx)
         .unwrap();
     let commit = SealCommit::new(Instant::now() + budget);
     writer.barrier_for_clean_stop(&commit).unwrap();

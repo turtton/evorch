@@ -1,6 +1,7 @@
 //! Linux clean stop engine, owned by the lifecycle after accepting a stop.
 use super::*;
 use runtime::quiesce::CleanStopAttempt;
+use std::collections::BTreeSet;
 use std::time::Duration;
 use std::{future::Future, pin::Pin};
 use storage::recovery::restart::{
@@ -326,7 +327,18 @@ impl RestartCoordinator {
                     let _ = tokio::join!(
                         exit.reap(),
                         core.0.preparing.evaluations.shutdown(),
-                        core.0.gate.drained()
+                        core.0.gate.drained(),
+                        async {
+                            // Nothing takes an SDK session once the core stops; the idle ones
+                            // are retired so that the reap above can finish. Not captured.
+                            let stopping =
+                                providers::provider::claude_agent_sdk::begin_restart_stop();
+                            drop(
+                                stopping
+                                    .finish(owner.operation.accepted + SEAL_BUDGET)
+                                    .await,
+                            );
+                        }
                     );
                     let _ = exit.drain().await;
                     drop(exit);
@@ -466,14 +478,22 @@ impl Finalizer {
         .await;
         self.core.0.gate.close_clean_capture_ingress();
         let retired = runtime.retire_clean_stop(&self.attempt).map_err(text);
+        // After the runs were retired: nothing takes an SDK session from here on, and the
+        // sessions that were idle are retired while the runs are joined (#1763).
+        let restart_stopping = providers::provider::claude_agent_sdk::begin_restart_stop();
         self.owner.stage(CleanStopProgress::Reaping);
-        let (reaped, joined, evaluated, ()) = tokio::join!(
+        let (reaped, (joined, sdk), evaluated, ()) = tokio::join!(
             self.exit.reap(),
-            runtime.join_clean_stop_runs(),
+            async {
+                let joined = runtime.join_clean_stop_runs().await;
+                (joined, restart_stopping.finish(deadline).await)
+            },
             self.core.0.preparing.evaluations.shutdown(),
             self.core.0.gate.drained()
         );
         let prepared = async {
+            // Moved in, so that a failed preparation releases the sessions at once.
+            let sdk = sdk;
             let (capture, excluded_cli, metadata) = prepared?;
             retired?;
             reaped?;
@@ -486,7 +506,7 @@ impl Finalizer {
                 return Err("clean stop recipe observation expired".into());
             }
             let recipes = (&mut self.source).await?;
-            Ok::<_, String>((capture, recipes, excluded_cli, metadata))
+            Ok::<_, String>((capture, recipes, excluded_cli, metadata, sdk))
         }
         .await;
 
@@ -502,10 +522,21 @@ impl Finalizer {
             Ok(())
         };
         let captured = match prepared.and_then(|capture| prior_aborted.map(|()| capture)) {
-            Ok((capture, recipes, excluded_cli, metadata)) if Instant::now() < deadline => {
+            Ok((capture, recipes, excluded_cli, metadata, sdk)) if Instant::now() < deadline => {
                 attempted_create = true;
                 let writer = writer.clone();
                 tokio::task::spawn_blocking(move || {
+                    // Records the sessions' release first, so that nothing of a session stays
+                    // held by this core; a run that cannot be released is left out of the capture.
+                    let unconfirmed = sdk.release_holders(deadline.into_std())?;
+                    if std::time::Instant::now() >= deadline.into_std() {
+                        return Err("clean stop capture expired".to_owned());
+                    }
+                    // An id that is not a run's cannot be a member of the capture: nothing to exclude.
+                    let excluded_sdk = unconfirmed
+                        .keys()
+                        .filter_map(|run| run.parse::<runtime::RunId>().ok())
+                        .collect::<BTreeSet<_>>();
                     let created = writer
                         .mutate_restart(
                             metadata.restart_id.clone(),
@@ -514,7 +545,13 @@ impl Finalizer {
                         )
                         .map_err(text)?;
                     runtime
-                        .write_clean_stop_capture(&capture, &recipes, &excluded_cli, created)
+                        .write_clean_stop_capture(
+                            &capture,
+                            &recipes,
+                            &excluded_cli,
+                            &excluded_sdk,
+                            created,
+                        )
                         .map_err(text)
                 })
                 .await

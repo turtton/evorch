@@ -767,6 +767,16 @@ impl Rig {
         })
     }
 
+    /// The core that takes over: the host services are installed again over the same directories,
+    /// which also lowers the stop latch the stopped core raised and sweeps its scratch.
+    pub fn restart_sdk_host(&self) {
+        providers::provider::claude_agent_sdk::install_host_services(
+            self.ledger.clone(),
+            &self.work_base,
+        )
+        .unwrap();
+    }
+
     /// Waits for every ended session to be confirmed stopped and its copy removed,
     /// then for the ledger to account for every child.
     pub async fn settle(&self) {

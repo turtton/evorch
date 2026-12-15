@@ -38,6 +38,7 @@ impl AgentRuntime {
         capture: &CleanStopCapture,
         recipes: &std::collections::BTreeMap<RunId, RecoveryRecipe>,
         excluded_cli: &BTreeSet<RunId>,
+        excluded_sdk: &BTreeSet<RunId>,
         mut tx: RestartTransaction,
     ) -> Result<RestartTransaction, RuntimeError> {
         self.validate_clean_stop_capture(capture)?;
@@ -145,6 +146,10 @@ impl AgentRuntime {
                     || excluded_cli.contains(&record.root)
                 {
                     reason.get_or_insert("CLI-owned execution cannot be resumed in a new process");
+                } else if excluded_sdk.contains(&record.run_id)
+                    || excluded_sdk.contains(&record.root)
+                {
+                    reason.get_or_insert("Claude Agent SDK session not confirmed stopped");
                 } else if prior.contains(&id) {
                     reason.get_or_insert("prior adopted recovery pending");
                 } else if capture.running_shells.contains(&record.run_id) {
