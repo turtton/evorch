@@ -533,9 +533,10 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 54 client refuses a version 53 core at the handshake.
 // Version 55 added `ThreadCleanupFeature::closed_lane_archive_after_days`, which a version 54 peer cannot decode, so a
 // version 55 client refuses a version 54 core at the handshake.
+// Version 56 adds effective archive/pin flags and sidebar tree metadata to thread summaries.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(55));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(56));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -592,6 +593,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(52),
         ProtocolVersion(53),
         ProtocolVersion(54),
+        ProtocolVersion(55),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

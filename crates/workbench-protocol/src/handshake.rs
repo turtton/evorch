@@ -135,7 +135,8 @@ impl ProtocolVersion {
     /// earlier peer cannot decode (it denies unknown variants and fields).
     /// Version 55 adds `ThreadCleanupFeature::closed_lane_archive_after_days`, which an earlier peer cannot decode (it
     /// denies unknown fields).
-    pub const CURRENT: Self = Self(55);
+    /// Version 56 adds effective archive/pin flags and sidebar tree metadata to `ThreadSummary`.
+    pub const CURRENT: Self = Self(56);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
