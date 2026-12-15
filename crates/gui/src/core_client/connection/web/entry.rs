@@ -89,6 +89,30 @@ impl eframe::App for Entry {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut screen = self.screen.borrow_mut();
         screen.ui(ui);
+        // eframe opens URLs with only a target argument, even for a new tab.
+        // Consume these after the shell has applied its link/read-only filters:
+        // never replace the workbench, or let the other tab access its opener.
+        let links = ui.ctx().output_mut(|output| {
+            output
+                .commands
+                .extract_if(.., |command| {
+                    matches!(command, egui::OutputCommand::OpenUrl(_))
+                })
+                .collect::<Vec<_>>()
+        });
+        if let Some(window) = web_sys::window() {
+            for command in links {
+                if let egui::OutputCommand::OpenUrl(open) = command
+                    && crate::panes::web_link::is_web_url(&open.url)
+                {
+                    let _ = window.open_with_url_and_target_and_features(
+                        &open.url,
+                        "_blank",
+                        "noopener,noreferrer",
+                    );
+                }
+            }
+        }
         // Each screen the person went to is an entry of the history.
         if let Some(hash) = screen.take_web_hash() {
             web_shell::browser::push_hash(&hash);
@@ -150,6 +174,7 @@ pub async fn run() -> Result<(), String> {
             eframe::WebOptions::default(),
             Box::new(move |creation| {
                 let ctx = creation.egui_ctx.clone();
+                ctx.options_mut(|options| options.screen_reader = true);
                 let preset = theme_store::browser_saved().unwrap_or(ThemePreset::Graphite);
                 crate::theme::style::install_preset(&ctx, preset);
                 web_shell::browser::dom::BrowserDom::install(&ctx, stage);

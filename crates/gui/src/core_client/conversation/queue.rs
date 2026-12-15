@@ -534,6 +534,7 @@ pub(in crate::core_client) fn settle(
             draft.text = words.text;
             draft.revision += 1;
             draft.reattach = Reattach::from_counts(words.image_count, words.attachment_count);
+            crate::core_client::web_shell::drafts::edited(&request.thread, &draft.text);
             shared.status = match request.kind {
                 Kind::Edit => "The follow-up was taken back and is in the composer.".into(),
                 Kind::Restore => "The text is in the composer. It was not sent.".into(),

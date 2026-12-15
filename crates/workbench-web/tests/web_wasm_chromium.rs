@@ -47,6 +47,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
+use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::handler::viewport::Viewport;
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures_util::StreamExt;
@@ -120,6 +121,8 @@ struct World {
     expire_second_page: bool,
     /// What the first snapshot holds (a project and a thread, for the tests that need a screen).
     items: Vec<Value>,
+    /// The newest page of committed messages returned to the canvas.
+    history: Vec<Value>,
     /// A lane detail shown over the conversation in the keyboard resize test.
     lane: Option<Value>,
     /// The review setting a `/run` inherits from the project.
@@ -139,6 +142,7 @@ struct World {
 #[derive(Default)]
 struct Backend {
     world: Mutex<World>,
+    requests_changed: tokio::sync::Notify,
 }
 
 impl Backend {
@@ -150,6 +154,18 @@ impl Backend {
             .iter()
             .filter(|request| request.starts_with(what))
             .count()
+    }
+
+    async fn wait_for_requests(&self, what: &str, count: usize) {
+        loop {
+            let changed = self.requests_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.count(what) >= count {
+                return;
+            }
+            changed.await;
+        }
     }
 
     fn subscribes(&self) -> usize {
@@ -202,6 +218,7 @@ impl WorkbenchBackend for Backend {
                 world.commands.push(value.clone());
             }
         }
+        self.requests_changed.notify_waiters();
         if kind == "command" {
             while self.world.lock().unwrap().hold_commands {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -260,7 +277,7 @@ impl WorkbenchBackend for Backend {
             ("query", "read_committed_history") => query_reply(
                 "conversation",
                 "committed_history",
-                json!({"items": [], "snapshot_revision": "1"}),
+                json!({"items": world.history, "snapshot_revision": "1"}),
             ),
             ("query", "get_input_receipts") if world.lane.is_some() => query_reply(
                 "conversation",
@@ -3580,6 +3597,211 @@ const NEW_CONVERSATION_BUTTON: (f64, f64) = (195.0, 78.0);
 
 const NEW_CONVERSATION: &str = "evorch:new-conversation:proj-1";
 
+// `is_connected` alone can become true before the canvas has painted its enabled controls.
+// Observe WebGL draw calls from eframe and remember the first frame that had a live cut.
+fn connected_paint_probe(glue: &str) -> String {
+    format!(
+        r#"(() => {{
+            let ui;
+            import('./{glue}').then(module => {{ ui = module; }});
+            for (const Context of [WebGLRenderingContext, WebGL2RenderingContext]) {{
+                const draw = Context.prototype.drawElements;
+                Context.prototype.drawElements = function (...args) {{
+                    const result = draw.apply(this, args);
+                    if (this.canvas.id === 'evorch-canvas' && ui?.is_connected()) {{
+                        window.__paints = (window.__paints ?? 0) + 1;
+                        if (window.__readHistory) window.__paintedHistory = true;
+                        window.dispatchEvent(new Event('evorch-test-state'));
+                    }}
+                    return result;
+                }};
+            }}
+            for (const key of ['setItem', 'removeItem']) {{
+                const change = Storage.prototype[key];
+                Storage.prototype[key] = function (...args) {{
+                    const result = change.apply(this, args);
+                    window.dispatchEvent(new Event('evorch-test-state'));
+                    return result;
+                }};
+            }}
+        }})()"#
+    )
+}
+
+// Wait for a change, not for a quiet period. pushState uses Navigation's currententrychange,
+// not hashchange. The same condition check also handles events that already occurred.
+async fn wait_for_web_state(page: &Page, predicate: &str) {
+    let expression = format!(
+        r#"new Promise(resolve => {{
+            const check = () => {{
+                if (!({predicate})) return;
+                observer.disconnect();
+                window.removeEventListener('evorch-test-state', check);
+                navigation.removeEventListener('currententrychange', check);
+                resolve(true);
+            }};
+            const observer = new MutationObserver(check);
+            observer.observe(document, {{subtree: true, childList: true, attributes: true}});
+            window.addEventListener('evorch-test-state', check);
+            navigation.addEventListener('currententrychange', check);
+            check();
+        }})"#
+    );
+    let matched = page
+        .evaluate_expression(
+            EvaluateParams::builder()
+                .expression(expression)
+                .await_promise(true)
+                .return_by_value(true)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("waiting for {predicate}: {error}"))
+        .into_value::<bool>()
+        .unwrap();
+    assert!(matched, "{predicate}");
+}
+
+const MARKDOWN_PROBE: &str = r#"
+(() => {
+    const read = Response.prototype.arrayBuffer;
+    Response.prototype.arrayBuffer = async function (...args) {
+        const buffer = await read.apply(this, args);
+        if (this.url.endsWith('/api/v1/request')) {
+            const reply = JSON.parse(new TextDecoder().decode(buffer));
+            if (reply.payload?.payload?.payload?.type === 'committed_history') {
+                window.__readHistory = true;
+            }
+        }
+        return buffer;
+    };
+    window.__spoken = [];
+    SpeechSynthesis.prototype.speak = function (utterance) {
+        window.__spoken.push(utterance.text);
+        window.dispatchEvent(new Event('evorch-test-state'));
+    };
+})()
+"#;
+
+// A target's own CDP record, not the arguments the workbench passed to window.open.
+async fn open_markdown_tab(fixture: &Fixture, page: &Page, destination: &str, point: (f64, f64)) {
+    use chromiumoxide::cdp::browser_protocol::target::{
+        CloseTargetParams, EventTargetCreated, EventTargetInfoChanged,
+    };
+    let mut targets = futures_util::stream::select(
+        fixture
+            .browser
+            .event_listener::<EventTargetCreated>()
+            .await
+            .unwrap()
+            .map(|event| event.target_info.clone()),
+        fixture
+            .browser
+            .event_listener::<EventTargetInfoChanged>()
+            .await
+            .unwrap()
+            .map(|event| event.target_info.clone()),
+    );
+    tap(page, point.0, point.1).await;
+    let target = loop {
+        let target = targets.next().await.expect("browser target event");
+        if target.url == destination {
+            break target;
+        }
+    };
+    assert_eq!(target.r#type, "page");
+    assert_ne!(&target.target_id, page.target_id());
+    assert!(!target.can_access_opener, "{target:?}");
+    let opened = fixture
+        .browser
+        .get_page(target.target_id.clone())
+        .await
+        .unwrap();
+    assert!(js::<bool>(&opened, "window.opener === null").await);
+    assert_eq!(js::<String>(&opened, "document.referrer").await, "");
+    assert_eq!(js::<String>(page, "location.hash").await, "#/t/thr-1");
+    fixture
+        .browser
+        .execute(CloseTargetParams::new(target.target_id))
+        .await
+        .unwrap();
+    page.bring_to_front().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn markdown_links_open_openerless_tabs_without_replacing_the_conversation() {
+    use chromiumoxide::cdp::browser_protocol::input::{
+        DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
+    };
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let destination = |name: &str| format!("{}/link-test/{name}", fixture.base);
+    let (ordinary, bare, image) = (
+        destination("ordinary"),
+        destination("bare"),
+        destination("image.png"),
+    );
+    fixture.backend.world.lock().unwrap().history.push(json!({
+        "thread": "thr-1", "run": "run-1", "index": "1", "role": "assistant",
+        "content": {"type": "inline", "payload": {"text": format!(
+            "Link examples:\n\n[Ordinary link]({ordinary})\n\n{bare}\n\n![Image label]({image})"
+        )}}
+    }));
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(connected_paint_probe(&fixture.glue()))
+        .await
+        .unwrap();
+    page.evaluate_on_new_document(MARKDOWN_PROBE).await.unwrap();
+    page.goto(format!("{}/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    wait_for_web_state(&page, "window.__paintedHistory === true").await;
+    save(&page, "r1-markdown-links.png").await;
+    assert!(
+        !fixture
+            .http
+            .all()
+            .iter()
+            .any(|seen| seen.target.ends_with("image.png")),
+        "an image in Markdown must not be loaded automatically"
+    );
+    let ordinary_at = (60.0, 152.0);
+    open_markdown_tab(&fixture, &page, &ordinary, ordinary_at).await;
+    wait_for_web_state(
+        &page,
+        "window.__spoken.some(text => text.includes('Ordinary link'))",
+    )
+    .await;
+
+    let before: u64 = js(&page, "window.__paints").await;
+    for event in [
+        DispatchMouseEventType::MousePressed,
+        DispatchMouseEventType::MouseReleased,
+    ] {
+        page.execute(
+            DispatchMouseEventParams::builder()
+                .r#type(event)
+                .x(ordinary_at.0)
+                .y(ordinary_at.1)
+                .button(MouseButton::Right)
+                .click_count(1)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    wait_for_web_state(&page, &format!("window.__paints > {before}")).await;
+    save(&page, "r1-markdown-menu.png").await;
+    open_markdown_tab(&fixture, &page, &ordinary, (111.0, 165.0)).await;
+    open_markdown_tab(&fixture, &page, &bare, (75.0, 186.0)).await;
+    open_markdown_tab(&fixture, &page, &image, (70.0, 220.0)).await;
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
 /// Where the page is, as the thread id of the conversation it shows (`#/t/<id>`).
 async fn thread_of_the_address(page: &Page) -> String {
     until_js(
@@ -3606,12 +3828,32 @@ fn created_executions(fixture: &Fixture) -> usize {
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it_in() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
-    let page = fixture.open_at("#/p/proj-1").await;
-    quiet(2).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(connected_paint_probe(&fixture.glue()))
+        .await
+        .unwrap();
+    page.goto(format!("{}/#/p/proj-1", fixture.base))
+        .await
+        .unwrap();
+    wait_for_web_state(&page, "window.__paints > 0").await;
     tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
-    let thread = thread_of_the_address(&page).await;
-    until_composer(&page).await;
+    wait_for_web_state(
+        &page,
+        &format!(
+            "location.hash.startsWith('#/t/') && document.querySelector('{}')?.getClientRects().length > 0",
+            field("composer")
+        ),
+    )
+    .await;
+    let hash: String = js(&page, "location.hash").await;
+    let thread = hash.strip_prefix("#/t/").unwrap().to_owned();
     let draft = format!("evorch:draft:{thread}");
+    let has_draft = format!("localStorage.getItem('{draft}') === 'first words'");
+    let has_words = format!(
+        "document.querySelector('{}')?.value === 'first words'",
+        field("composer")
+    );
     click(&page, &field("composer")).await;
     page.find_element(field("composer"))
         .await
@@ -3619,7 +3861,7 @@ async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it
         .type_str("first words")
         .await
         .unwrap();
-    until_stored(&page, &draft, Some("first words")).await;
+    wait_for_web_state(&page, &has_draft).await;
     assert_eq!(
         js::<Option<String>>(
             &page,
@@ -3636,32 +3878,27 @@ async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it
     fixture.backend.world.lock().unwrap().refuse_commands = true;
     click(&page, &button("composer-send")).await;
     fixture
-        .until("the first message was put to the core", |backend| {
-            backend.count("command:create_execution") == 1
-        })
+        .backend
+        .wait_for_requests("command:create_execution", 1)
         .await;
-    until_value(&page, &field("composer"), "first words").await;
+    wait_for_web_state(&page, &has_words).await;
     assert_eq!(stored(&page, &draft).await.as_deref(), Some("first words"));
 
     // Reloaded: the same tab finds the same conversation and the words.
     page.reload().await.unwrap();
-    until_composer(&page).await;
-    assert_eq!(thread_of_the_address(&page).await, thread);
-    until_value(&page, &field("composer"), "first words").await;
+    wait_for_web_state(&page, &has_words).await;
+    assert_eq!(js::<String>(&page, "location.hash").await, hash);
 
     // The core takes it in: the key and the tab's id go (the first one is no draft any more).
     fixture.backend.world.lock().unwrap().refuse_commands = false;
     click(&page, &button("composer-send")).await;
     fixture
-        .until("the first message was put to the core again", |backend| {
-            backend.count("command:create_execution") == 2
-        })
+        .backend
+        .wait_for_requests("command:create_execution", 2)
         .await;
-    until_stored(&page, &draft, None).await;
-    until_js(
+    wait_for_web_state(
         &page,
-        "the tab's id of the new conversation is gone",
-        &format!("sessionStorage.getItem('{NEW_CONVERSATION}') === null"),
+        &format!("localStorage.getItem('{draft}') === null && sessionStorage.getItem('{NEW_CONVERSATION}') === null"),
     )
     .await;
     assert_eq!(created_executions(&fixture), 2);
