@@ -11,7 +11,7 @@ use super::categories::draw::{CatUi, Entry};
 use super::discord::{self, row_mark};
 use super::plan_bar;
 use super::tree::{self, ThreadRow};
-use super::{Dialog, Intent, Requests, SidebarModel, WorkspaceFeature};
+use super::{Dialog, Intent, Requests, SidebarModel, THREAD_RENAME_FIELD, WorkspaceFeature};
 use crate::core_client::cache::Cache;
 use crate::core_client::features::lanes::{LaneIntent, LaneMenu, LaneMenuEntry};
 use crate::core_client::features::pull_requests::{PullRequestIntent, PullRequestMenu};
@@ -737,7 +737,7 @@ fn title(
         let width = ui.available_width();
         let (cancelled, done) = if let Some(line) = web_dom::line(
             ui,
-            ("thread-rename", "Rename thread", ""),
+            (THREAD_RENAME_FIELD, "Rename thread", ""),
             focus,
             text,
             width,

@@ -7,12 +7,13 @@ import { until, withChromium } from './chromium.mjs';
 import { rowCounts, startFixture } from './fixture.mjs';
 import { markdown, summarize } from './report.mjs';
 import { scrollDisplacement, verifyScroll } from './scroll.mjs';
+import { measureThreadList, threadListMarkdown } from './thread-list.mjs';
 
 const width = 412, height = 915, dpr = 2.6, keyCount = 15, commitCount = 15;
 const composer = '[data-evorch-field=composer]';
 
 // Runs before the application script in the fixture page. No product code is patched.
-function instrument(displacement) {
+function instrument(displacement, threadList) {
   const sample = window.webPerf = {
     frames: [], keys: [], commits: [], touches: [], errors: [], wasm: [], firstDraw: null,
     resizeFallback: false, phase: null, scrollMotion: [],
@@ -25,6 +26,9 @@ function instrument(displacement) {
   window.EventSource = class extends NativeEventSource {
     constructor(...args) {
       super(...args);
+      if (threadList) this.addEventListener('subscription_started', () => {
+        sample.snapshotReceived = performance.now();
+      });
       // Register first so this timestamp precedes the app's handling of the event.
       this.addEventListener('ui_event', event => {
         if (sample.phase === 'commits') {
@@ -33,6 +37,37 @@ function instrument(displacement) {
       });
     }
   };
+  if (threadList) {
+    sample.rpc = [];
+    sample.wheels = [];
+    window.addEventListener('wheel', () => {
+      if (sample.phase === 'list-scroll') sample.wheels.push(performance.now());
+    }, { capture: true, passive: true });
+    const fetch = window.fetch;
+    window.fetch = function (url, options) {
+      if (url !== '/api/v1/request') return fetch.apply(this, arguments);
+      const request = JSON.parse(new TextDecoder().decode(options.body));
+      const { type } = request.payload.payload;
+      // Detail reads are numerous; instrument only the critical path.
+      if (!['read_snapshot', 'list_families', 'read_committed_history', 'get_input_receipts'].includes(type)) {
+        return fetch.apply(this, arguments);
+      }
+      const rpc = { type, id: request.request_id, start: performance.now() };
+      sample.rpc.push(rpc);
+      return fetch.apply(this, arguments).then(response => {
+        const arrayBuffer = response.arrayBuffer.bind(response);
+        response.arrayBuffer = async () => {
+          const buffer = await arrayBuffer();
+          rpc.body = performance.now();
+          return buffer;
+        };
+        return response;
+      });
+    };
+    window.addEventListener('pointerup', () => {
+      if (sample.phase === 'open') sample.open = performance.now();
+    }, { capture: true });
+  }
 
   let frame, probes = [], canvasContext, previousStrip;
   const measureMotion = () => {
@@ -147,7 +182,9 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     await page.call('Emulation.setDeviceMetricsOverride', { mobile: true, width, height, deviceScaleFactor: dpr });
     await page.call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await page.call('Emulation.setCPUThrottlingRate', { rate });
-    await page.call('Page.addScriptToEvaluateOnNewDocument', { source: `(${instrument.toString()})(${scrollDisplacement.toString()})` });
+    await page.call('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(${instrument.toString()})(${scrollDisplacement.toString()}, ${Boolean(fixture.threadCount)})`,
+    });
     await page.call('Page.navigate', { url: fixture.url });
 
     const state = () => page.js(`(() => {
@@ -166,6 +203,9 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
       if (errors.length) throw new Error(errors.join('\n'));
       return status;
     };
+    if (fixture.threadCount) {
+      return await measureThreadList(page, fixture, stateChecked, options, prefix, dpr);
+    }
     const start = await until(async () => {
       const status = await stateChecked();
       return status?.firstDraw != null && status?.composer && lastEvent === '7:1' &&
@@ -308,7 +348,9 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     await writeFile(`${prefix}.trace.json`, JSON.stringify({ traceEvents }));
     return summarize(raw, traceEvents);
   } catch (error) {
-    throw new Error(`${error.message}; fixture POSTs: ${fixture.requests.map(({ kind }) => kind).join(', ')}`, { cause: error });
+    const counts = new Map();
+    for (const { kind } of fixture.requests) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    throw new Error(`${error.message}; fixture POSTs: ${JSON.stringify(Object.fromEntries(counts))}`, { cause: error });
   } finally {
     if (tracing) await cdp.call('Tracing.end').catch(() => {});
     for (const remove of cleanup) remove();
@@ -327,7 +369,7 @@ async function main() {
   } });
   if (args.help) {
     console.log(`Usage: node scripts/web-perf/profile.mjs (--dist DIR | --base DIR --head DIR) --out NEW_DIR
-  [--fixture control50|replay250|replay1000] [--cpu 4|6] (repeatable)
+  [--fixture control50|replay250|replay1000|list500|list2000] [--cpu 4|6] (repeatable)
   [--scroll-input wheel|touch] [--chromium EXE] [--no-sandbox] [--protocol N] [--cpu-profile] [--screenshots]`);
     return;
   }
@@ -336,11 +378,14 @@ async function main() {
     throw new Error('Use --dist or both --base and --head, and a new --out directory (see --help)');
   }
   const fixtures = args.fixture ?? ['control50', 'replay250'];
+  const listFixtures = { list500: 500, list2000: 2000 };
   const rates = (args.cpu ?? ['4', '6']).map(Number);
   const protocol = Number(args.protocol);
   const scrollInput = args['scroll-input'];
   if (!['wheel', 'touch'].includes(scrollInput)) throw new Error('Invalid --scroll-input: expected wheel or touch');
-  if (fixtures.some(name => !Object.hasOwn(rowCounts, name)) || rates.some(rate => ![4, 6].includes(rate)) ||
+  if (fixtures.some(name => !Object.hasOwn(rowCounts, name) && !Object.hasOwn(listFixtures, name)) ||
+      (scrollInput !== 'wheel' && fixtures.some(name => Object.hasOwn(listFixtures, name))) ||
+      rates.some(rate => ![4, 6].includes(rate)) ||
       !Number.isSafeInteger(protocol) || protocol <= 0 ||
       new Set(fixtures).size !== fixtures.length || new Set(rates).size !== rates.length) {
     throw new Error('Invalid or duplicate --fixture/--cpu values, or invalid --protocol (see --help)');
@@ -354,11 +399,13 @@ async function main() {
         for (const [label, dist] of builds) {
           const prefix = join(args.out, `${label}-${name}-${rate}x`);
           console.error(`Measuring ${label} / ${name} / ${rate}x on ${version}`);
-          const fixture = await startFixture(dist, protocol, { includeQuestion: scrollInput === 'touch' });
+          const fixture = await startFixture(dist, protocol, {
+            includeQuestion: scrollInput === 'touch', threadCount: listFixtures[name],
+          });
           try {
             if (fixture.diagnostic && builds.length !== 1) throw new Error('Cannot compare a diagnostic dist');
             const result = await measure(cdp, fixture, rate, rowCounts[name], {
-              cpuProfile: args['cpu-profile'], screenshots: args.screenshots, scrollInput,
+              cpuProfile: args['cpu-profile'], screenshots: args.screenshots, scrollInput, rate,
             }, prefix);
             results.push({ label, fixture: name, ...result });
           } finally {
@@ -367,7 +414,9 @@ async function main() {
         }
       }
     }
-    const table = `Chromium: ${version}\n\n${markdown(results)}`;
+    const transcript = results.filter(r => !r.threads);
+    const lists = results.filter(r => r.threads);
+    const table = `Chromium: ${version}\n\n${transcript.length ? markdown(transcript) : ''}${lists.length ? threadListMarkdown(lists) : ''}`;
     await writeFile(join(args.out, 'summary.json'), JSON.stringify({ version, protocol, results }, null, 2) + '\n');
     await writeFile(join(args.out, 'summary.md'), table);
     console.log(table);

@@ -10,7 +10,7 @@ use workbench_protocol::views::CommittedMessage;
 
 pub(in crate::core_client) type Revision = u64;
 
-fn next() -> Revision {
+pub(in crate::core_client) fn next() -> Revision {
     // The same egui view can outlive a replacement or clone of a Cache.
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::Relaxed) + 1
