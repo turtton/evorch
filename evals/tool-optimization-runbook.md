@@ -148,7 +148,7 @@ grep = "評価する説明文"
 ```
 
 - 最初のキーは `[providers.<profile>]` の profile 名、2 番目は実際のモデル ID（provider が受け取る正確な slug。`tools` の下には置かない）。
-- `model_tool_descriptions` は provider が受け取る実 slug 単位で適用し、同じモデルの属性違いで別キーには分けない。`speed` / `daybreak` は routing 候補（`[[routing.routes.<名前>]]`、評価時は `common.toml` 等）の属性である。残った `+fast` は literal な別モデル ID として扱われる（移行手順は [config-reference.md](../intents/evorch/operations/config-reference.md#fast-からの手動移行手順) を参照）。
+- `model_tool_descriptions` は provider が受け取る実 slug 単位で適用し、同じモデルの属性違いで別キーには分けない。`speed` / `daybreak` は routing 候補（`[[routing.routes.<名前>]]`、評価時は `common.toml` 等）の属性である。残った `+fast` は literal な別モデル ID として扱われる（移行手順は [config-reference](../docs/config/evorch-core.md#manual-migration-from-fast) を参照）。
 - profile が未登録、または ID が profile のモデルでなければ、設定の読み込みで拒否される。
 - 対象は、build が所有する固定の builtin tool（`read`、`edit`、`write`、`apply_patch`、`grep`、`shell`、`git_diff`、`web_fetch`、`web_search`、`delegate`、runtime の meta 操作など）の、トップレベルの説明文だけである。`apply_patch` はモデルがその edit interface を選んだ場合に限る。引数 schema 内の説明、tool 名、順序、権限、公開範囲は変わらない。
 - 1 説明は非空で 8 KiB 以下（UTF-8）、1 モデルあたり 64 tool 以下。秘密情報は拒否される。

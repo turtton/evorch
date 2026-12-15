@@ -52,7 +52,7 @@ The first matching rule wins:
 
 Other values are rejected when the configuration is loaded, with the
 `providers.<profile>.edit_tool` or `providers.<profile>.models[<i>].edit_tool`
-path. The [configuration reference](../intents/evorch/operations/config-reference.md)
+path. The [configuration reference](config/evorch-core.md#edit_tool-choosing-the-editing-tool)
 describes the key as well.
 
 The selection only narrows what a request shows. All three tools stay
