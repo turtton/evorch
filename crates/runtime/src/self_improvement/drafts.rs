@@ -21,14 +21,14 @@ pub fn render_issue_draft(c: &ImprovementCandidate) -> String {
     )
 }
 
-/// Comment-marked mirror of implementation_issue_packet/acceptance_criteria from
-/// the repository packet shape. This is Markdown review material, NOT packet.yaml.
+/// Comment-marked Markdown review draft with an illustrative implementation-issue
+/// and acceptance-criteria structure. It is not a canonical or approved record.
 pub fn render_packet_draft(c: &ImprovementCandidate) -> String {
     // JSON strings are valid YAML quoted scalars; indent every evidence line so
     // candidate content cannot inject fields or a canonical-packet claim.
     let scalar = |text: &str| serde_json::Value::String(text.to_owned()).to_string();
     format!(
-        "{DRAFT_MARKER}\n<!-- DRAFT for review only — not a canonical packet; do not place under .intent-cli -->\n\n# Packet draft\n\n    # DRAFT for review only — not a canonical packet; do not place under .intent-cli\n    implementation_issue_packet:\n      id: {}\n      status: draft\n      issue_title: {}\n      issue_kind: improvement\n      problem: {}\n      code: {}\n      evidence: |\n{}      acceptance_criteria:\n{}",
+        "{DRAFT_MARKER}\n<!-- DRAFT for review only — not a canonical packet; do not treat as an approved packet -->\n\n# Packet draft\n\n    # DRAFT for review only — not a canonical packet; do not treat as an approved packet\n    implementation_issue_packet:\n      id: {}\n      status: draft\n      issue_title: {}\n      issue_kind: improvement\n      problem: {}\n      code: {}\n      evidence: |\n{}      acceptance_criteria:\n{}",
         scalar(&format!("draft-si-{}", c.id)),
         scalar(&super::title(&c.title)),
         scalar(&super::title(&c.title)),

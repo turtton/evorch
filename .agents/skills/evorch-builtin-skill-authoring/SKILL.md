@@ -4,7 +4,7 @@ description: evorchの組み込みskillを追加・更新するときに参照�
 ---
 # evorch: 組み込みskillの作成
 
-このskillはevorch開発専用の技術ガイド。配置先は `.agents/evorch/skills/evorch-builtin-skill-authoring/SKILL.md` とし、組み込みテーブルには登録しない。汎用builtinの内容へevorch固有の作業規則・APIを混ぜない。Git操作や公開は、別途適用される指示・規則・許可に従う。
+このskillはevorch開発専用の技術ガイド。配置先は `.agents/skills/evorch-builtin-skill-authoring/SKILL.md` とし、組み込みテーブルには登録しない。汎用builtinの内容へevorch固有の作業規則・APIを混ぜない。Git操作や公開は、別途適用される指示・規則・許可に従う。
 
 ## 1. 現在の実装を確認する
 
@@ -28,7 +28,7 @@ description: evorchの組み込みskillを追加・更新するときに参照�
 `evorch-setup` は製品のユーザー全員に配布するサポート用 builtin。公式セットアップの開始時だけ同梱本文を固定で使う。製品の操作案内は含めるが、開発・Git・委譲規則は含めない。汎用 builtin と同様、skill 自体は実行権限を付与しない。
 
 - **汎用builtin**: evorchを使う他のプロジェクトでも役立つ内容。`crates/runtime/skills/builtin/<name>/` に配置し、バイナリに同梱する。
-- **evorch開発専用skill**: このガイドのような実装手順・repo固有情報。`.agents/evorch/skills/<name>/` に配置する。全ユーザー向けbuiltinには登録しない。
+- **evorch開発専用skill**: このガイドのような実装手順・repo固有情報。`.agents/skills/<name>/` に配置する。全ユーザー向けbuiltinには登録しない。
 - builtin本文にevorch固有のロール名、ツール呼び出し構文、リポジトリ方針を入れない。必要な利用方法は `crates/runtime/skills/builtin/README.md` 等の開発文書へ分離する。
 - skillは指針であり、ツール権限の拡張、実行許可、強制チェックの代わりにはならない。
 
@@ -126,7 +126,7 @@ scripts/check-cache-contracts.sh
 
 新規の結合テストを作った場合は、そのtargetも実行する。キャッシュに影響するシナリオは `scripts/check-cache-contracts.sh` の対象へ追加し、既存契約を弱めない。
 
-この開発専用skill自体も、frontmatter、repoスコープでの発見・本文読み込み、builtinに混入しないことを `crates/runtime/tests/repo_skill_authoring.rs` で検証する。
+この開発専用skill自体も、frontmatter、repo-agentsスコープ（repo `.agents/skills`）での発見・本文読み込み、builtinに混入しないことを `crates/runtime/tests/repo_skill_authoring.rs` で検証する。
 
 ## 完了条件
 

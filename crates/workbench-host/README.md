@@ -240,13 +240,14 @@ Payload examples (wire u64 values are decimal strings):
   a legacy thread, upload an image, and discard an unused image. Project lookup
   never adds settings or asserts trust. Existing `SendChat` / `ContinueChat`
   remain the common continuation/queue path.
-- `PrepareExistingThread` is deliberately narrower than general recovery: the
-  persisted project root must match a currently approved host sidebar declaration,
-  the old owner must be Released **and** its IPC endpoint demonstrably offline,
-  and canonical ADR0024 claim must pass. Live/uncertain/stale owners are not
-  forcibly acquired. Tombstones are checked before and after claim. Preparation
-  binds the saved root; actual resume still uses the runtime's canonical restore
-  through SendChat/ContinueChat. This is not PR05 checkpoint recovery.
+- The former `PrepareExistingThread` flow was deliberately narrower than general
+  recovery: the persisted project root had to match a currently approved host
+  sidebar declaration, and the old owner had to be Released with its IPC endpoint
+  demonstrably offline before the ADR 0024 claim. ADR 0045 removed that
+  cross-process owner/claim mechanism. Live/uncertain/stale owners were not
+  forcibly acquired. Tombstones were checked before and after preparation.
+  Preparation bound the saved root; actual resume used the runtime's canonical
+  restore through SendChat/ContinueChat. This was not PR05 checkpoint recovery.
 - Uploads accept base64 bytes, never paths. PNG/JPEG/GIF/WebP must decode, match
   their MIME, fit 4096x4096 / 64 MiB decode limits and 512 KiB base64 per upload.
   Opaque IDs are scoped to project/thread and the core epoch. The bounded pending

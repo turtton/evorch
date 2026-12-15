@@ -224,7 +224,7 @@ pub struct ThreadRecord {
     /// Inspected active root of the thread's runs.
     #[serde(default)]
     pub active_root: Option<PathBuf>,
-    /// Extra directories this thread's runs (including subagents) may read, never write (ADR 0037).
+    /// Extra directories this thread's runs (including subagents) may read, never write (ADR 0051).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_read_dirs: Vec<PathBuf>,
     #[serde(default)]

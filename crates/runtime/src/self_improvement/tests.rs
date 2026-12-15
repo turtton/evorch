@@ -221,7 +221,7 @@ fn renders_marked_deterministic_review_only_drafts() {
     ] {
         assert!(issue.contains(heading));
     }
-    assert!(packet.contains("not a canonical packet; do not place under .intent-cli"));
+    assert!(packet.contains("not a canonical packet; do not treat as an approved packet"));
     assert!(packet.contains("implementation_issue_packet:"));
     assert!(packet.contains("status: draft"));
     assert!(packet.contains("Reproduce the no-progress loop using evidence.fields"));

@@ -179,7 +179,7 @@ async fn serve(
         .or_else(|| std::env::home_dir().map(|p| p.join(".local/state")))
         .ok_or("cannot resolve ownership state directory")?
         .join("evorch");
-    // Same owner registry as the unchanged GUI (ADR 0024).
+    // Same owner registry as the unchanged GUI (ADR 0045).
     let bootstrap = BootstrapOptions {
         config_dir,
         ownership_root: state_dir.join("threads"),

@@ -316,7 +316,7 @@ pub(crate) struct Shared {
     pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
     /// Allowed directories per canonical project root; runs hold the same live list.
     pub(crate) allowed_directories: Mutex<HashMap<PathBuf, sandbox::LivePaths>>,
-    /// Read-only directories per thread id (ADR 0037), read when a run builds its sandbox.
+    /// Read-only directories per thread id (ADR 0051), read when a run builds its sandbox.
     pub(crate) thread_read_dirs: Mutex<HashMap<String, Vec<PathBuf>>>,
     next_message_id: AtomicU64,
     active_restart_capture: OnceLock<String>,

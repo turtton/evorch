@@ -1,9 +1,9 @@
 # PR 20: current restart/recovery authority
 
-The ADR 0024 process-owner registry, permits, handoff holds, worker and
-owner-blocked retry loop have been removed. Historical measurement notes below
-record the earlier implementation; their owner-specific assertions are not
-current contracts or retained coverage.
+ADR 0045 removed the process-owner registry, permits, handoff holds, worker and
+owner-blocked retry loop. Historical measurement notes below record the earlier
+implementation; their owner-specific assertions are not current contracts or
+retained coverage.
 
 ## Current state (read first)
 

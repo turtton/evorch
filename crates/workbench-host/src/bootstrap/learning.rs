@@ -1,6 +1,6 @@
 //! PR03b: shared legacy-GUI/core learning and passive evidence factories.
 //!
-//! Run jobs are local and fenced by ADR0024; claim_learning is the durable
+//! Run jobs are local and fenced by ADR0045; claim_learning is the durable
 //! root/goal idempotency barrier. Every local bus feeds passive diagnostics;
 //! atomic database observation receipts deduplicate shared events. A short flock
 //! serializes spool intake without a lifetime-elected consumer.

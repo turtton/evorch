@@ -32,9 +32,9 @@ prepare or approve changes.
 ## evorch development guide
 
 The repository-local skill
-[evorch-builtin-skill-authoring](../../../../.agents/evorch/skills/evorch-builtin-skill-authoring/SKILL.md)
+[evorch-builtin-skill-authoring](../../../../.agents/skills/evorch-builtin-skill-authoring/SKILL.md)
 documents the implementation and validation steps in detail. It is discovered
-only from this project's `.agents/evorch/skills` and is not registered as a builtin.
+only from this project's `.agents/skills` and is not registered as a builtin.
 
 ## Adding a skill
 
