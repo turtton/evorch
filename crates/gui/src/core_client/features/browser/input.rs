@@ -121,6 +121,7 @@ pub(in crate::core_client) enum Input {
         key: KeyInfo,
         modifiers: u32,
     },
+    CopySelection,
     Char {
         text: String,
         modifiers: u32,
@@ -136,9 +137,9 @@ pub(in crate::core_client) enum Input {
 }
 
 impl Input {
-    /// The DevTools method and its parameters.
-    pub fn cdp(&self) -> (&'static str, Value) {
-        match self {
+    /// The DevTools method and its parameters, for inputs forwarded to the page.
+    pub fn cdp(&self) -> Option<(&'static str, Value)> {
+        Some(match self {
             Self::Move { x, y, buttons } => (
                 METHOD_MOUSE,
                 json!({
@@ -194,6 +195,7 @@ impl Input {
                 (METHOD_KEY, key_params("rawKeyDown", key, *modifiers))
             }
             Self::KeyUp { key, modifiers } => (METHOD_KEY, key_params("keyUp", key, *modifiers)),
+            Self::CopySelection => return None,
             Self::Char { text, modifiers } => (
                 METHOD_KEY,
                 json!({
@@ -206,7 +208,7 @@ impl Input {
                 json!({ "text": text, "selectionStart": start, "selectionEnd": end }),
             ),
             Self::Insert { text } => (METHOD_INSERT, json!({ "text": text })),
-        }
+        })
     }
 
     fn is_pointer_motion(&self) -> bool {
@@ -719,13 +721,11 @@ impl Translator {
                         });
                     }
                 }
-                Event::Copy | Event::Cut if surface.focused && !self.composing => {
-                    let key = if *event == Event::Copy {
-                        Key::C
-                    } else {
-                        Key::X
-                    };
-                    if let Some(info) = key_info(key, false) {
+                Event::Copy if surface.focused && !self.composing => {
+                    out.push(Input::CopySelection);
+                }
+                Event::Cut if surface.focused && !self.composing => {
+                    if let Some(info) = key_info(Key::X, false) {
                         out.push(Input::KeyDown {
                             key: info.clone(),
                             modifiers: CTRL,

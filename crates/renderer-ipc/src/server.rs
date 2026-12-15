@@ -61,6 +61,13 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// A PNG of the loaded page.
     fn capture(&self, tab: TabId, timeout: Duration) -> Result<Vec<u8>, RemoteError>;
+
+    fn copy_selection(&self, _tab: TabId, _timeout: Duration) -> Result<String, RemoteError> {
+        Err(RemoteError::new(
+            ErrorKind::Unsupported,
+            "copying selections is not supported",
+        ))
+    }
     fn cdp(
         &self,
         tab: TabId,
@@ -871,6 +878,17 @@ fn execute_now<B: Backend>(
             backend
                 .capture(tab, ms(timeout_ms))
                 .map(|png| (Reply::Png, png))
+        }
+        Request::CopySelection { tab, timeout_ms } => {
+            shared.require_pane(tab)?;
+            let text = backend.copy_selection(tab, ms(timeout_ms))?;
+            if text.len() > crate::MAX_COPY_BYTES {
+                return Err(RemoteError::new(
+                    ErrorKind::TooLarge,
+                    "selected text exceeds the clipboard limit",
+                ));
+            }
+            Ok((Reply::Selection, text.into_bytes()))
         }
         Request::Cdp {
             tab,

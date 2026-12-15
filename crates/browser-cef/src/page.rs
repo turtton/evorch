@@ -3,15 +3,33 @@
 //! egui, tokio or agent type in it. `evorch-renderer` serves it over IPC.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::artifact::{ArtifactContext, NetLog};
 use crate::browser::{Dialogs, OsrBrowser, RawFrame};
+use crate::clipboard::MAX_COPY_BYTES;
 use crate::devtools::DevTools;
 use crate::notices::NoticeCursor;
 use crate::offline::{ArtifactBundle, INDEX};
+
+// A page can replace selection APIs in its own world. Run these reads in an
+// isolated world and don't fire a clipboard event the page could override.
+const READ_SELECTION: &str = r#"(limit => {
+    let field = document.activeElement;
+    while (field?.shadowRoot?.activeElement) {
+        field = field.shadowRoot.activeElement;
+    }
+    if (field instanceof HTMLInputElement && field.type === "password") {
+        return "";
+    }
+    const text = (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)
+        && field.selectionStart !== null
+        ? field.value.slice(field.selectionStart, field.selectionEnd)
+        : String(window.getSelection());
+    return text.length <= limit ? text : "";
+})"#;
 
 /// How the page is created.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +97,49 @@ impl ArtifactPage {
     /// One DevTools command; `timeout` bounds the wait for its result.
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         self.devtools.call(method, params, timeout)
+    }
+
+    /// Reads the current selection for an explicit GUI copy command, not the
+    /// headless clipboard or the page's clipboard-event payload.
+    pub fn copy_selection(&self, timeout: Duration) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
+        let call = |method, params| {
+            self.call(
+                method,
+                params,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+        };
+        let tree = call("Page.getFrameTree", json!({}))?;
+        let frame = tree
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .ok_or("copy selection: no main frame")?;
+        let world = call(
+            "Page.createIsolatedWorld",
+            json!({"frameId": frame, "worldName": "evorch.clipboard.selection"}),
+        )?;
+        let context_id = world["executionContextId"]
+            .as_u64()
+            .ok_or("copy selection: no isolated world")?;
+        let result = call(
+            "Runtime.evaluate",
+            json!({
+                "contextId": context_id,
+                "expression": format!("{READ_SELECTION}({MAX_COPY_BYTES})"),
+                "returnByValue": true,
+            }),
+        )?;
+        let text = result
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or("copy selection: no text result")?;
+        Ok(if text.len() <= MAX_COPY_BYTES {
+            text
+        } else {
+            ""
+        }
+        .to_owned())
     }
 
     /// Waits for a load that is under way to finish.

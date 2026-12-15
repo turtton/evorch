@@ -785,6 +785,20 @@ impl RendererClient {
         }
     }
 
+    pub fn copy_selection(&self, tab: TabId, timeout_ms: u32) -> Result<String, ClientError> {
+        match self.request(
+            Request::CopySelection { tab, timeout_ms },
+            &[],
+            self.wait_for(timeout_ms),
+        )? {
+            (Reply::Selection, text) if text.len() <= crate::MAX_COPY_BYTES => {
+                String::from_utf8(text)
+                    .map_err(|_| ClientError::Local("selected text is not UTF-8".into()))
+            }
+            _ => Err(ClientError::Local("invalid copy selection reply".into())),
+        }
+    }
+
     pub fn cdp(
         &self,
         tab: TabId,

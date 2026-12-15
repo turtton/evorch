@@ -369,8 +369,8 @@ const PAGE_READY: &[&str] = &[
 ];
 
 /// What a user does with an open preview: the page runs (its image, its CSS background, its
-/// script, with the network refused), a click, a paste (which is not forwarded), a key and a text
-/// reach it, a resize reaches it, and Notices, Capture and Inspect are answered.
+/// script, with the network refused), click, type, try to paste (not forwarded), copy selected
+/// text to the GUI's clipboard output, resize, and get answers to Notices, Capture and Inspect.
 async fn drive(window: &mut Window) {
     say("drive: the page runs");
     inspect_until(window, |w| {
@@ -384,6 +384,7 @@ async fn drive(window: &mut Window) {
         "the page got through an isolation probe"
     );
     let width = reported_width(window).expect("the page reports its width");
+    let clipboard = window.record_clipboard();
 
     say("drive: click, paste, key, text");
     click_page(window);
@@ -392,7 +393,7 @@ async fn drive(window: &mut Window) {
     window.harness.event(egui::Event::Text("k".into()));
     window.harness.run_steps(4);
     inspect_until(window, |w| {
-        ["click=yes", "key=k", "typed="]
+        ["click=yes", "key=k", "typed=", "clipwrite=ok"]
             .iter()
             .all(|report| shows(w, report))
     })
@@ -400,6 +401,18 @@ async fn drive(window: &mut Window) {
     // The paste came first and was not forwarded: the only text the page got is the typed one.
     assert!(shows(window, "typed=k"));
     assert!(!shows(window, "pasted"));
+    assert!(
+        clipboard.lock().unwrap().is_empty(),
+        "a page script wrote to the OS clipboard"
+    );
+
+    say("drive: copy the selected text");
+    click_page(window); // The fixture selects the existing input value on click.
+    window.harness.event(egui::Event::Copy);
+    window
+        .until(|_| !clipboard.lock().unwrap().is_empty())
+        .await;
+    assert_eq!(clipboard.lock().unwrap().as_slice(), ["k"]);
 
     say("drive: resize");
     window.harness.set_size(egui::vec2(900.0, 1500.0));
@@ -990,7 +1003,7 @@ fn the_tap_recognizes_every_request_for_the_cores_renderer_and_the_old_preview()
 // When: a window process started as the product starts it (its helper bound with
 //       `bind_installed("gui")`) runs it in place from the conversation's card and, after Stop, opens
 //       it in the pane from the Artifacts view, and with the pane does what a user does (the
-//       page runs, a click, a paste, a key, a resize, Notices, Capture, Inspect, close)
+//       page runs, click, paste, type, copy, resize, Notices, Capture, Inspect, close)
 // Then: it all works, every probe was refused (the page, the Notices and the loopback listener
 //       agree), and every connection of the window to the core, read to its end, sent no
 //       request of the core's renderer or of the old preview and opened no data connection: the

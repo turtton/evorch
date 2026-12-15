@@ -241,6 +241,52 @@ fn open_html(client: &RendererClient, html: &str, width: u32, height: u32) {
 }
 
 #[test]
+#[ignore = "starts the real CEF helper"]
+fn a_copy_request_reads_selection_not_page_overrides_or_passwords() {
+    let helper = spawn_helper();
+    let client = &helper.client;
+    open_html(
+        client,
+        r#"<!doctype html><meta charset="utf-8"><p id="copy">a 寿司 b</p>
+<input id="password" type="password" value="not clipboard text">
+<script>
+const range = document.createRange();
+range.selectNodeContents(document.getElementById("copy"));
+getSelection().addRange(range);
+window.getSelection = () => "page override";
+Selection.prototype.toString = () => "page override";
+</script>"#,
+        640,
+        480,
+    );
+    let tab = TabId(1);
+    assert_eq!(client.copy_selection(tab, 5000).unwrap(), "a 寿司 b");
+    let focused = client
+        .cdp(
+            tab,
+            "Runtime.evaluate",
+            json!({
+                "expression": "(() => {
+                    const field = document.getElementById('password');
+                    field.focus();
+                    field.select();
+                    return document.activeElement === field &&
+                        field.selectionEnd > field.selectionStart;
+                })()",
+                "returnByValue": true,
+            }),
+            5000,
+        )
+        .unwrap();
+    assert_eq!(focused["result"]["value"], true);
+    assert_eq!(client.copy_selection(tab, 5000).unwrap(), "");
+    assert_eq!(
+        client.shutdown(std::time::Duration::from_secs(60)),
+        CloseReason::ShutdownAcknowledged
+    );
+}
+
+#[test]
 fn a_helper_that_cannot_use_its_channels_exits_with_a_diagnostic() {
     // stdin and stdout are not sockets here, so it must refuse to start
     // instead of waiting on them.

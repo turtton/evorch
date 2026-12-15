@@ -370,7 +370,10 @@ fn everything_sent_is_a_valid_command_of_the_cdp_allowlist() {
             text: "あ".to_owned(),
         },
     ];
-    let mut methods: Vec<(&str, Value)> = inputs.iter().map(Input::cdp).collect();
+    let mut methods: Vec<(&str, Value)> = inputs
+        .iter()
+        .map(|input| input.cdp().expect("CDP input"))
+        .collect();
     methods.extend(InspectKind::ALL.iter().map(|k| (k.method(), k.params())));
     for (method, _) in methods {
         assert!(allow.contains(&format!("\"{method}\"")), "{method}");
@@ -968,7 +971,9 @@ mod flow {
                         self.with(|f| f.test_preview().unwrap().answer(tab, Ok(result)));
                     }
                     Served::Input { input, .. } => {
-                        self.asked.push(Asked::Input(input.cdp().0.into()))
+                        if let Some((method, _)) = input.cdp() {
+                            self.asked.push(Asked::Input(method.into()));
+                        }
                     }
                     Served::Snapshot { tab, html } => {
                         self.asked.push(Asked::Snapshot(html));
@@ -1297,8 +1302,30 @@ mod flow {
             &on_page,
             &mut queue,
         );
-        let methods: Vec<_> = drain(&mut queue).iter().map(|i| i.cdp().0).collect();
+        let methods: Vec<_> = drain(&mut queue)
+            .iter()
+            .filter_map(|i| i.cdp().map(|(method, _)| method))
+            .collect();
         assert!(methods.contains(&input::METHOD_INSERT), "{methods:?}");
+    }
+
+    #[test]
+    fn an_explicit_copy_is_only_requested_by_the_focused_surface() {
+        let mut queue = InputQueue::default();
+        let mut translator = Translator::default();
+        let size = vec2(100.0, 100.0);
+        let mut on_page = surface(Rect::from_min_size(pos2(0.0, 0.0), size), size);
+        on_page.focused = false;
+        translator.translate(&[Event::Copy], &on_page, &mut queue);
+        assert!(queue.pop().is_none());
+
+        on_page.focused = true;
+        translator.translate(&[Event::Copy], &on_page, &mut queue);
+        assert!(matches!(queue.pop(), Some(Input::CopySelection)));
+        assert!(
+            queue.pop().is_none(),
+            "copy is never sent as a page key event"
+        );
     }
 
     // Given: more artifacts than the renderer has tabs

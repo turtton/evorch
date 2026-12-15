@@ -236,10 +236,8 @@ This section covers two different things. Keep them apart:
 - **The legacy in-process `CefView`** ("Isolation and the legacy `CefView`"
   below): the egui widget in `browser-cef` (`crates/browser-cef/src/view.rs`)
   that ran CEF
-  inside the GUI process. The product GUI no longer uses it. Its features
-  (native popups drawn over the pane, a modal for JS dialogs, copying to the
-  host clipboard) are covered only by the `interaction` test of `browser-cef`.
-  They are not features of the current desktop preview.
+  inside the GUI process. The product GUI no longer uses it. Its native popups
+  and modal for JS dialogs are not features of the current desktop preview.
 
 ### Current desktop preview
 
@@ -265,6 +263,10 @@ This section covers two different things. Keep them apart:
 - **What the user can do.**
   - Input: mouse, wheel, keys and IME are forwarded. A host paste is not
     forwarded: the page never reads the host clipboard (ADR 0034).
+  - Copy: Ctrl+C on a selection in the pane or live card copies that selection
+    to the host clipboard. The GUI asks headless CEF for the selected text only
+    on that explicit shortcut; a script's clipboard write cannot reach the
+    host. The native CEF context menu remains disabled.
   - The page follows the size of the pane.
   - Capture, Notices (the requests the offline policy blocked, and the dialogs
     the page opened), and Inspect (Layout, Accessibility, DOM).

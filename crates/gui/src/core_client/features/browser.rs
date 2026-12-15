@@ -665,6 +665,9 @@ impl BrowserFeature {
         {
             let p = &mut self.previews[idx];
             let Some(tab) = &p.tab else { return };
+            if let Some(text) = tab.take_clipboard() {
+                egui_ctx.copy_text(text);
+            }
             if let Some(frame) = tab.take_frame() {
                 match bgra_to_image(&frame) {
                     Ok(image) => {

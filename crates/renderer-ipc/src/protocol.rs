@@ -7,9 +7,8 @@ use serde_json::Value;
 
 pub use crate::ids::{RendererGeneration, RequestId, SessionId, TabId};
 
-/// Version 2 adds [`Request::SnapshotArtifact`] and [`ErrorKind::Expired`]. `Hello` refuses a
-/// peer of another version, so a helper that cannot take a card snapshot is never asked to.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Version 3 adds [`Request::CopySelection`]. `Hello` refuses peers of another version.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Tabs one helper hosts at once. Bounds the pending-frame memory too.
 pub const MAX_TABS: usize = 4;
@@ -26,6 +25,8 @@ pub const MAX_METHOD_BYTES: usize = 128;
 pub const MAX_TIMEOUT_MS: u32 = 120_000;
 /// Longest error or notice text carried over the wire.
 pub const MAX_TEXT_BYTES: usize = 4096;
+/// Maximum UTF-8 payload of a selected-text reply.
+pub const MAX_COPY_BYTES: usize = 1 << 20;
 /// Notices (blocked requests, dialogs) returned by one `TakeNotices`.
 pub const MAX_NOTICES: usize = 256;
 /// Index document every artifact bundle must contain.
@@ -131,6 +132,11 @@ pub enum Request {
     },
     /// Replies with a PNG of the loaded page in the response body.
     Capture {
+        tab: TabId,
+        timeout_ms: u32,
+    },
+    /// Reads the selected text in response to the GUI's explicit copy command.
+    CopySelection {
         tab: TabId,
         timeout_ms: u32,
     },
@@ -285,6 +291,8 @@ pub enum Reply {
     Done,
     /// The response body is a PNG.
     Png,
+    /// The response body is selected UTF-8 text, or empty when nothing is selected.
+    Selection,
     Cdp {
         result: Value,
     },
@@ -655,7 +663,9 @@ impl Request {
             | Self::CloseTab { .. }
             | Self::CloseSession { .. }
             | Self::Shutdown => no_body(),
-            Self::Capture { timeout_ms, .. } | Self::Settle { timeout_ms, .. } => {
+            Self::Capture { timeout_ms, .. }
+            | Self::CopySelection { timeout_ms, .. }
+            | Self::Settle { timeout_ms, .. } => {
                 no_body()?;
                 validate_timeout(*timeout_ms)
             }

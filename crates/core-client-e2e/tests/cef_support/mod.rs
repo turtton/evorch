@@ -813,6 +813,27 @@ impl Window {
             notification.await;
         }
     }
+
+    /// `Harness::run_steps` only retains the last frame's output. Record copy
+    /// commands across all frames so even a transient write fails the test.
+    pub fn record_clipboard(&self) -> Arc<Mutex<Vec<String>>> {
+        let copies = Arc::new(Mutex::new(Vec::new()));
+        let captured = copies.clone();
+        self.harness.ctx.on_end_pass(
+            "record clipboard",
+            Arc::new(move |ui| {
+                ui.ctx().output(|output| {
+                    let mut captured = captured.lock().unwrap();
+                    for command in &output.commands {
+                        if let egui::OutputCommand::CopyText(text) = command {
+                            captured.push(text.clone());
+                        }
+                    }
+                });
+            }),
+        );
+        copies
+    }
 }
 
 /// The file of the workspace the interactive page names as an image and as a CSS background.
@@ -924,6 +945,11 @@ addEventListener('resize', () => {{ report.w = innerWidth; show(); }});
 document.getElementById('go').addEventListener('click', () => {{
   report.click = 'yes';
   document.getElementById('t').focus();
+  document.getElementById('t').select();
+  navigator.clipboard.writeText("script-only").then(
+    () => {{ report.clipwrite = 'ok'; show(); }},
+    () => {{ report.clipwrite = 'blocked'; show(); }},
+  );
   show();
 }});
 addEventListener('keydown', (event) => {{ report.key = event.key; show(); }});

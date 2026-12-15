@@ -185,6 +185,10 @@ impl Backend for CefBackend {
         self.tab(tab)?.page.capture_png(timeout).map_err(remote)
     }
 
+    fn copy_selection(&self, tab: TabId, timeout: Duration) -> Result<String, RemoteError> {
+        self.tab(tab)?.page.copy_selection(timeout).map_err(remote)
+    }
+
     fn cdp(
         &self,
         tab: TabId,

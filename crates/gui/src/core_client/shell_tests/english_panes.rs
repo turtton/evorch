@@ -316,8 +316,9 @@ impl Renderer {
                     local.answer(tab, Ok(result));
                 }
                 Served::Input { input, .. } => {
-                    let (method, params) = input.cdp();
-                    self.inputs.push((method.to_owned(), params));
+                    if let Some((method, params)) = input.cdp() {
+                        self.inputs.push((method.to_owned(), params));
+                    }
                 }
                 Served::Streaming { .. }
                 | Served::Close

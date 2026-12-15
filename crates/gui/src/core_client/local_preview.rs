@@ -125,6 +125,7 @@ type Output = Arc<Mutex<TabOutput>>;
 struct TabOutput {
     status: Status,
     frame: Option<Arc<ReceivedFrame>>,
+    clipboard: Option<String>,
     action: ActionState,
 }
 
@@ -152,11 +153,17 @@ impl Tab {
         self.output.lock().unwrap().frame.take()
     }
 
+    pub fn take_clipboard(&self) -> Option<String> {
+        self.output.lock().unwrap().clipboard.take()
+    }
+
     pub fn set_visible(&self, visible: bool) {
         self.update(|slot| {
             slot.visible = visible;
             if !visible {
-                slot.output.lock().unwrap().frame = None;
+                let mut output = slot.output.lock().unwrap();
+                output.frame = None;
+                output.clipboard = None;
             }
         });
     }
@@ -441,6 +448,7 @@ impl LocalPreview {
         let output = Arc::new(Mutex::new(TabOutput {
             status: Status::Opening,
             frame: None,
+            clipboard: None,
             action: ActionState::Empty,
         }));
         state.tabs.insert(
@@ -604,6 +612,7 @@ impl Slot {
         *self.output.lock().unwrap() = TabOutput {
             status: Status::Ended(error),
             frame: None,
+            clipboard: None,
             action: ActionState::Empty,
         };
     }
@@ -965,9 +974,18 @@ impl Worker {
                 };
                 Ok(Update::Action(result.map_err(Error::from)))
             }
+            Work::Input(Input::CopySelection) => match client.copy_selection(tab, CDP_TIMEOUT_MS) {
+                Ok(text) if !text.is_empty() => Ok(Update::Clipboard(text)),
+                Ok(_) => return false,
+                Err(error) => {
+                    tracing::debug!(%error, "GUI preview copy did not complete");
+                    return false;
+                }
+            },
             Work::Input(input) => {
-                let (method, params) = input.cdp();
-                if let Err(error) = client.cdp(tab, method, params, CDP_TIMEOUT_MS) {
+                if let Some((method, params)) = input.cdp()
+                    && let Err(error) = client.cdp(tab, method, params, CDP_TIMEOUT_MS)
+                {
                     // Never resend input whose effect cannot be known.
                     tracing::debug!(%error, "GUI preview input did not complete");
                 }
@@ -1049,6 +1067,7 @@ enum Update {
     Resized(Viewport),
     Streaming(bool),
     Action(Result<ActionResult, Error>),
+    Clipboard(String),
 }
 
 fn commit_update(shared: &Shared, tab: TabId, update: Update) {
@@ -1066,6 +1085,11 @@ fn commit_update(shared: &Shared, tab: TabId, update: Update) {
             }
             Update::Resized(viewport) => out.status = Status::Ready(viewport),
             Update::Action(result) => out.action = ActionState::Done(result),
+            Update::Clipboard(text) => {
+                if slot.wanted() {
+                    out.clipboard = Some(text);
+                }
+            }
         }
     }
 }
