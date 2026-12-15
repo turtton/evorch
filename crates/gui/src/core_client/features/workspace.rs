@@ -1590,8 +1590,9 @@ impl WorkspaceFeature {
         // A read that stayed Busy through every retry ends here: it is shown, and not
         // asked for again by a pass of the sidebar until the core reports a change.
         let gave_up = busy_refusal(error);
+        let not_found = error.code == Some(workbench_protocol::errors::ErrorCode::NotFound);
         if let Inflight::Detail(thread, _) = what
-            && (gave_up || error.code == Some(workbench_protocol::errors::ErrorCode::NotFound))
+            && (gave_up || not_found)
         {
             self.absent_details.insert(thread.clone());
             // The thread list comes from the core's thread rows and the details from its
@@ -1619,8 +1620,10 @@ impl WorkspaceFeature {
                 .insert(project.clone(), RoleProfileState::Unavailable);
         }
         if let Inflight::Access(project, _) = what
-            && gave_up
+            && (gave_up || not_found)
         {
+            // A listed project can lack a sidebar record. Do not let its refusal
+            // wake a frame that issues the same read again.
             self.absent_access.insert(project.clone());
             // What was asked for was never decided on a revision: it is dropped, not
             // sent by a later read the person did not ask for it with.
@@ -2468,6 +2471,65 @@ mod tests {
             )),
             "{asked:?}"
         );
+    }
+
+    #[test]
+    fn missing_project_access_is_not_read_again_until_a_workspace_change_or_settings_open() {
+        use egui_kittest::kittest::Queryable;
+        use workbench_protocol::errors::{ErrorCode, RetryAdvice};
+
+        let mut harness = screen(false);
+        let take_access = |screen: &mut Screen| {
+            drain_asks(screen)
+                .into_iter()
+                .filter_map(|(tag, query)| match query {
+                    Query::Workspace(WorkspaceQuery::GetProjectAccess(target))
+                        if target.project.as_str() == "p" =>
+                    {
+                        Some(tag)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let refuse_access = |screen: &mut Screen, tag| {
+            screen.feature.reply(
+                tag,
+                FeatureReply::Query(Err(FeatureError::new("unknown project")
+                    .with_code(ErrorCode::NotFound)
+                    .with_retry(RetryAdvice::Never))),
+            );
+        };
+
+        // A listed project can have no corresponding access record.
+        harness.run();
+        let tags = take_access(harness.state_mut());
+        let [tag] = tags.as_slice() else {
+            panic!("expected one initial access read, got {tags:?}");
+        };
+        refuse_access(harness.state_mut(), *tag);
+        for _ in 0..3 {
+            harness.run();
+            assert!(take_access(harness.state_mut()).is_empty());
+        }
+
+        harness
+            .state_mut()
+            .feature
+            .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+        harness.run();
+        let tags = take_access(harness.state_mut());
+        let [tag] = tags.as_slice() else {
+            panic!("expected one access read after the workspace change, got {tags:?}");
+        };
+        refuse_access(harness.state_mut(), *tag);
+
+        harness.get_by_label("Project settings").click();
+        harness.run();
+        harness.run();
+        assert_eq!(take_access(harness.state_mut()).len(), 1);
     }
 
     // Given: a trust change and a rename waiting for an access that stayed Busy
