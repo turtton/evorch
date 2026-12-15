@@ -168,7 +168,7 @@ pub(crate) fn collect(
                             },
                         })
                     })();
-                    let mut summary = ThreadSummary {
+                    let summary = ThreadSummary {
                         id,
                         project: ProjectId::new(project_id).unwrap(),
                         // Masked: the Web client puts the title in `document.title`, which
@@ -204,7 +204,6 @@ pub(crate) fn collect(
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };
-                    summary.revision = revision(&summary);
                     let root_run = row.root_run_id.as_ref().and_then(|id| RunId::new(id).ok());
                     m.threads.insert(
                         row.thread_id.clone(),
@@ -408,33 +407,37 @@ pub(crate) fn collect(
         project.revision = revision(&project);
         m.projects.insert(id.as_str().to_owned(), project);
     }
+    // One pass over the runs and one over the questions, not one pass of each per thread.
+    // `m.runs` is in run id order, so the first live run of a thread seen is the one the
+    // per-thread scan used to find; a count does not depend on the order.
+    let mut active: BTreeMap<&str, &RunId> = BTreeMap::new();
+    for run in m.runs.values() {
+        if matches!(
+            run.phase,
+            RunPhase::Running | RunPhase::WaitingForUser | RunPhase::WaitingForApproval
+        ) {
+            active.entry(run.thread.as_str()).or_insert(&run.id);
+        }
+    }
+    let mut pending: BTreeMap<&str, usize> = BTreeMap::new();
+    for question in m.questions.values() {
+        if question.is_pending() && question.target == QuestionTarget::User {
+            *pending
+                .entry(question.requester.thread.as_str())
+                .or_default() += 1;
+        }
+    }
     for thread in m.threads.values_mut() {
-        let runs: Vec<_> = m
-            .runs
-            .values()
-            .filter(|r| r.thread == thread.summary.id)
-            .collect();
-        thread.active_run = runs
-            .iter()
-            .find(|r| {
-                matches!(
-                    r.phase,
-                    RunPhase::Running | RunPhase::WaitingForUser | RunPhase::WaitingForApproval
-                )
-            })
-            .map(|r| r.id.clone());
+        thread.active_run = active
+            .get(thread.summary.id.as_str())
+            .map(|id| (*id).clone());
         if thread.active_run.is_some() {
             thread.summary.state = ThreadState::Running;
         }
-        thread.pending_questions = m
-            .questions
-            .values()
-            .filter(|q| {
-                q.requester.thread == thread.summary.id
-                    && q.is_pending()
-                    && q.target == QuestionTarget::User
-            })
-            .count() as u32;
+        thread.pending_questions = pending
+            .get(thread.summary.id.as_str())
+            .copied()
+            .unwrap_or_default() as u32;
         if thread.pending_questions > 0 {
             thread.summary.state = ThreadState::WaitingForUser;
         }
