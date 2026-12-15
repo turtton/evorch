@@ -325,6 +325,9 @@ async fn a_byte_budget_overflow_is_also_slow() {
             cursor(1, sequence),
             UiEvent::Workspace(WorkspaceEvent::ThreadChanged {
                 thread: workbench_protocol::views::ThreadSummary {
+                    archived: false,
+                    pinned: false,
+                    tree: None,
                     id: thread(),
                     project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
                     title: "t".repeat(300 * 1024),

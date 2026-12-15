@@ -4,6 +4,13 @@ use super::*;
 #[derive(Clone, Debug)]
 pub struct SidebarArchiveReader(SidebarStore);
 
+pub(crate) struct EffectiveThreadView {
+    pub archived: bool,
+    pub pinned: bool,
+    pub reminders_held: bool,
+    pub tree: workbench_protocol::views::ThreadTreeSummary,
+}
+
 pub struct SidebarArchiveLease {
     pub(super) lock: workspace_state::SidebarLock,
 }
@@ -92,21 +99,42 @@ impl SidebarArchiveReader {
         ))
     }
 
-    /// Whether the reminders of every resolved thread are held, from one sidebar observation: the
-    /// state `reminder_thread` reports, in bulk.
-    pub(crate) fn reminder_held(
+    /// In one sidebar observation, read the list's flags and tree and the hold
+    /// reported by `reminder_thread`. A closed lane in its grace can hold
+    /// reminders without being archived.
+    pub(crate) fn effective_thread_views(
         &self,
         db: &storage::Database,
-    ) -> Result<BTreeMap<String, bool>, String> {
+    ) -> Result<BTreeMap<String, EffectiveThreadView>, String> {
         let (sidebar, closed) = self.effective_sidebar(db)?;
+        let states = sidebar.resolve_effective_states();
         Ok(sidebar
-            .resolve_effective_states()
+            .threads
             .into_iter()
-            .filter(|(_, state)| state.is_resolved())
-            .map(|(id, state)| {
-                let id = id.to_string();
-                let held = state.archived || closed.contains(&id);
-                (id, held)
+            .map(|record| {
+                let id = record.id.to_string();
+                let state = states.get(&record.id);
+                let wire_thread = |id: &ThreadId| WireThread::new(id.to_string()).ok();
+                let view = EffectiveThreadView {
+                    archived: state.is_some_and(|state| state.archived),
+                    pinned: state.is_some_and(|state| state.pinned),
+                    reminders_held: state.is_some_and(|state| {
+                        state.is_resolved() && (state.archived || closed.contains(&id))
+                    }),
+                    tree: workbench_protocol::views::ThreadTreeSummary {
+                        family: state
+                            .and_then(|s| s.family.as_ref().ok())
+                            .and_then(wire_thread),
+                        parent_thread: record.parent_thread_id.as_ref().and_then(wire_thread),
+                        lineage: thread_lineage(&record),
+                        root_run: record
+                            .root_run_id
+                            .as_deref()
+                            .and_then(|id| workbench_protocol::ids::RunId::new(id).ok()),
+                        active_root: record.active_root.as_deref().map(path_text),
+                    },
+                };
+                (id, view)
             })
             .collect())
     }
@@ -621,9 +649,10 @@ mod tests {
             ThreadArchive::Active,
             "idle compaction sees no archive before the grace ends"
         );
-        let bulk = w.reader.reminder_held(&w.db()).unwrap();
-        assert!(bulk["lane-thread"]);
-        assert!(!bulk["fork"]);
+        let bulk = w.reader.effective_thread_views(&w.db()).unwrap();
+        assert!(bulk["lane-thread"].reminders_held);
+        assert!(!bulk["lane-thread"].archived);
+        assert!(!bulk["fork"].reminders_held);
 
         w.clear("lane");
         assert_eq!(w.held("lane-thread"), Some(false));

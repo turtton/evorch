@@ -58,6 +58,7 @@ export async function startFixture(dist, protocolVersion, { includeQuestion = tr
   let sequence = 1, lastRequestAt = performance.now();
   let snapshotItems = includeQuestion ? items : items.filter(item => item.type !== 'question');
   const listThreads = new Map();
+  const summaryTree = protocolVersion >= 56;
   if (threadCount) {
     const project = { ...items[1].payload, thread_count: threadCount };
     const target = { ...items[2].payload, lead_thread: undefined };
@@ -68,6 +69,11 @@ export async function startFixture(dist, protocolVersion, { includeQuestion = tr
         id, project: project.id, title: `Fixture ${i} — ${topic.slice(0, i % topic.length)}`,
         state: 'idle', revision: '1', updated_at: String(1700000000000 - i),
       });
+    }
+    for (const [id, thread] of listThreads) {
+      if (!summaryTree) break;
+      if (Number(id.slice(7)) % 2 === 1) thread.archived = true;
+      thread.tree = { family: id, ...(id === 'thr-1' ? { root_run: 'run-root' } : {}) };
     }
     snapshotItems = [items[0], { type: 'project', payload: project },
       ...Array.from(listThreads.values(), payload => ({ type: 'thread', payload }))];
@@ -183,7 +189,8 @@ export async function startFixture(dist, protocolVersion, { includeQuestion = tr
   await once(server, 'listening');
   return {
     url: `http://127.0.0.1:${server.address().port}/next/#/${threadCount ? 'p/proj-1' : 't/thr-1'}`,
-    threadCount,
+    threadCount, summaryTree,
+    threadSnapshotBytes: snapshotItems.filter(item => item.type === 'thread').reduce((n, item) => n + Buffer.byteLength(JSON.stringify(item)), 0),
     digest: manifest.digest,
     diagnostic: manifest.diagnostic === true,
     requests, transfers, failures,

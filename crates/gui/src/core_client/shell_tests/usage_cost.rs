@@ -270,7 +270,6 @@ fn the_model_follows_the_selected_root_and_not_late_replies_or_subagents() {
         if let WorkspaceReply::ThreadDetail(detail) = reply {
             match detail.thread.as_str() {
                 "thr-1" => detail.root_run = None,
-                "thr-6" => detail.root_run = Some(RunId::new("run-replacement").unwrap()),
                 _ => {}
             }
         }
@@ -319,7 +318,13 @@ fn the_model_follows_the_selected_root_and_not_late_replies_or_subagents() {
         .get_by_label("Rebuild the search index")
         .click();
     screen.harness.run_steps(2);
-    let actions = screen.settle();
+    let actions = screen.settle_with(&|_, reply| {
+        if let WorkspaceReply::ThreadDetail(detail) = reply
+            && detail.thread.as_str() == "thr-6"
+        {
+            detail.root_run = Some(RunId::new("run-replacement").unwrap());
+        }
+    });
     let reads = models_asked(&actions);
     let (tag, target) = reads
         .iter()

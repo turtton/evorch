@@ -101,7 +101,7 @@ pub(crate) fn collect(
     // Each query finishes its own read. Do not wrap the full collection in a
     // transaction: an old WAL snapshot can block the writer's FULL checkpoint.
     let mut read = |db: &storage::Database| {
-        let archived = reminder_archive.and_then(|reader| reader.reminder_held(db).ok());
+        let sidebar = reminder_archive.and_then(|reader| reader.effective_thread_views(db).ok());
         for (project, root) in projects {
             let mut cursor = None;
             loop {
@@ -151,6 +151,12 @@ pub(crate) fn collect(
                         Lookup::Unreadable => (true, None),
                     };
                     let is_lane = crate::lane::belongs_to_lane(in_ledger, row.lineage_kind);
+                    // The sidebar owns these flags. Without it (or for a thread it
+                    // cannot resolve), keep the GUI's old no-detail defaults.
+                    let effective = sidebar.as_ref().and_then(|states| states.get(thread_key));
+                    let archived = effective.as_ref().is_some_and(|view| view.archived);
+                    let pinned = effective.as_ref().is_some_and(|view| view.pinned);
+                    let root_run = row.root_run_id.as_ref().and_then(|id| RunId::new(id).ok());
                     let branch_origin = (|| {
                         if row.lineage_kind != Some(storage::threads::ThreadLineageKind::Fork)
                             || is_lane
@@ -175,6 +181,9 @@ pub(crate) fn collect(
                         // reaches the browser history, outside the owner's own display.
                         title: protected_text(row.title.as_deref().unwrap_or("Untitled"), 1024),
                         state: ThreadState::Idle,
+                        archived,
+                        pinned,
+                        tree: effective.map(|view| Box::new(view.tree.clone())),
                         lead_thread,
                         branch_origin,
                         lane: is_lane,
@@ -192,11 +201,7 @@ pub(crate) fn collect(
                             .map(|counts| {
                                 super::reminders::summary(
                                     counts,
-                                    archived
-                                        .as_ref()
-                                        .and_then(|states| states.get(&row.thread_id))
-                                        .copied()
-                                        .unwrap_or(false),
+                                    effective.is_some_and(|view| view.reminders_held),
                                     false,
                                 )
                             })
@@ -204,7 +209,6 @@ pub(crate) fn collect(
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };
-                    let root_run = row.root_run_id.as_ref().and_then(|id| RunId::new(id).ok());
                     m.threads.insert(
                         row.thread_id.clone(),
                         ThreadView {

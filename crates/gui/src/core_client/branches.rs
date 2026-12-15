@@ -267,16 +267,20 @@ impl BranchView<'_> {
 
     /// Whether `thread`, as the owner of a turn, is the original of the versions of that turn.
     /// A fork is known by its origin; any other thread must be known not to be an old rewind
-    /// (a rewind replaces its source, and is never a version), which its detail says.
+    /// (a rewind replaces its source, and is never a version).
     pub fn is_original(&self, cache: &Cache, thread: &ThreadId) -> bool {
         let Some(summary) = cache.threads.get(thread.as_str()) else {
             return false;
         };
         summary.branch_origin.is_some()
-            || self
-                .details
-                .get(thread.as_str())
-                .is_some_and(|detail| detail.lineage != Some(LineageType::Rewind))
+            || summary.tree.as_ref().map_or_else(
+                || {
+                    self.details
+                        .get(thread.as_str())
+                        .is_some_and(|detail| detail.lineage != Some(LineageType::Rewind))
+                },
+                |tree| tree.lineage != Some(LineageType::Rewind),
+            )
     }
 }
 

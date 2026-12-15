@@ -13,7 +13,7 @@ use super::inbox::{self, Counts};
 use crate::core_client::cache::{Cache, Revision};
 use crate::core_client::connection::Action;
 use crate::core_client::features::pull_requests::PullRequestIntent;
-use crate::core_client::features::workspace::{Intent, SidebarModel};
+use crate::core_client::features::workspace::Intent;
 use crate::core_client::features::{FeatureId, Navigation, Selection};
 use crate::core_client::shell::{CoreTab, Effect, Viewer};
 use crate::panes::sidebar_widgets::{Attention, RowAttention};
@@ -58,7 +58,7 @@ pub(in crate::core_client) fn show(
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(SP_2 as i8, 0)))
         .show(ui, |ui| match input.route {
             Route::Projects | Route::Threads(_) => {
-                thread_lists.refresh(viewer.io.cache, viewer.pass.workspace().map(|w| w.model()));
+                thread_lists.refresh(viewer.io.cache);
                 match input.route {
                     Route::Threads(project) => {
                         threads(
@@ -534,17 +534,14 @@ struct ProjectRows {
 /// Cache only membership and order. Paint visible rows from the current summary and detail.
 #[derive(Debug, Default)]
 pub(in crate::core_client) struct ThreadLists {
-    revision: Option<(Revision, Revision)>,
+    revision: Option<Revision>,
     projects: BTreeMap<ProjectId, ProjectRows>,
     menu_thread: Option<ThreadId>,
 }
 
 impl ThreadLists {
-    fn refresh(&mut self, cache: &Cache, sidebar: Option<&SidebarModel>) {
-        let revision = (
-            cache.thread_list_revision,
-            sidebar.map_or(0, |model| model.archive_revision),
-        );
+    fn refresh(&mut self, cache: &Cache) {
+        let revision = cache.thread_list_revision;
         if self.revision == Some(revision) {
             return;
         }
@@ -566,7 +563,7 @@ impl ThreadLists {
                 });
                 let mut rows = ProjectRows::default();
                 for thread in threads {
-                    let group = if sidebar.is_some_and(|model| model.archived(thread.id.as_str())) {
+                    let group = if thread.archived {
                         &mut rows.archived
                     } else {
                         &mut rows.live
@@ -619,7 +616,6 @@ fn threads(
     out: &mut Output,
 ) {
     let cache = viewer.io.cache;
-    let workspace = viewer.pass.workspace();
     let (rows, archived) = project_rows.map_or((&[][..], &[][..]), |rows| {
         (rows.live.as_slice(), rows.archived.as_slice())
     });
@@ -774,8 +770,8 @@ fn threads(
                     ui,
                     &ThreadRow {
                         thread,
-                        pinned,
-                        archived,
+                        pinned: thread.pinned,
+                        archived: thread.archived,
                     },
                     (&mut asks, &mut rename, &mut link),
                     link_offered,
@@ -811,6 +807,9 @@ fn threads(
     }
     for (thread, intent) in asks {
         viewer.pass.ask_thread(&ctx, &thread, intent);
+    }
+    if let Some(thread) = menu_thread.as_ref() {
+        viewer.pass.want_thread_detail(thread);
     }
     if let Some(thread) = link {
         viewer
@@ -932,7 +931,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut lists = ThreadLists::default();
-        lists.refresh(&cache, None);
+        lists.refresh(&cache);
         assert_eq!(ordered(&lists), ["c", "a", "b"]);
 
         let SnapshotItem::Thread(thread) = thread("b", "p", "4") else {
@@ -950,10 +949,10 @@ mod tests {
                 workbench_protocol::namespaces::WorkspaceEvent::ThreadChanged { thread },
             ),
         }));
-        lists.refresh(&cache, None);
+        lists.refresh(&cache);
         assert_eq!(ordered(&lists), ["b", "c", "a"]);
 
-        lists.refresh(&Cache::default(), None);
+        lists.refresh(&Cache::default());
         assert!(lists.projects.is_empty());
     }
 

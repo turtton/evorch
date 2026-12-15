@@ -38,8 +38,9 @@ use super::{
     transport::HttpTransport,
 };
 use crate::core_client::ReloadNotice;
+use std::collections::VecDeque;
 use workbench_protocol::handshake::{ProtocolVersion, ServerHello};
-use workbench_protocol::namespaces::diagnostics::DiagnosticsEvent;
+use workbench_protocol::namespaces::{WorkspaceQuery, diagnostics::DiagnosticsEvent};
 
 /// What the page tells the actor: it became visible, or the network came back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +395,7 @@ async fn session<T: HttpTransport, S: KvStore>(
     }
     let started = web_time::Instant::now();
     let mut orderly = false;
+    let mut pending = VecDeque::new();
     let ended = loop {
         let upload = if stream.end().is_none() {
             next_upload(shared, uncertain)
@@ -438,7 +440,7 @@ async fn session<T: HttpTransport, S: KvStore>(
                     history::refresh_for_renumbering(link, shared, ctx, thread).await;
                 }
             }
-            action = actions.recv() => {
+            action = next_live_action(actions, &mut pending) => {
                 let Some(action) = action else { return Session::Stop };
                 Shared::web_action_dequeued(shared, ctx);
                 match action {
@@ -469,6 +471,24 @@ async fn session<T: HttpTransport, S: KvStore>(
             }
         }
     };
+    // Priority lookahead removed these actions from the channel, not from
+    // the current cut. Handle them as unsent, as with actions left at install.
+    let mut reconnect = false;
+    let mut shutdown = false;
+    if !pending.is_empty() {
+        update(shared, ctx, |s| {
+            for action in pending {
+                match action {
+                    Action::Shutdown => shutdown = true,
+                    Action::Reconnect => reconnect = true,
+                    action => refuse_in(s, action),
+                }
+            }
+        });
+    }
+    if shutdown {
+        return Session::Stop;
+    }
     // What the stream already held when it ended (the goodbye of the core) is applied.
     if matches!(ended, Ended::Lost { .. }) {
         while let Ok(Some(event)) = crate::rt::timeout(Duration::ZERO, stream.next()).await {
@@ -478,7 +498,107 @@ async fn session<T: HttpTransport, S: KvStore>(
         }
     }
     drop(stream);
+    let ended = if reconnect {
+        Ended::Lost {
+            reason: "Reconnecting…".into(),
+            reconnect: true,
+        }
+    } else {
+        ended
+    };
     Session::Ended(ended, started.elapsed())
+}
+
+fn is_thread_detail(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Feature(FeatureAction {
+            request: FeatureRequest::Query(Query::Workspace(WorkspaceQuery::GetThreadDetail(_))),
+            ..
+        })
+    )
+}
+
+async fn next_live_action(
+    actions: &mut mpsc::Receiver<Action>,
+    pending: &mut VecDeque<Action>,
+) -> Option<Action> {
+    if pending.is_empty() {
+        pending.push_back(actions.recv().await?);
+    }
+    if pending.front().is_some_and(is_thread_detail) {
+        // Inspect at most the receiver's capacity in total; don't keep filling a
+        // second queue while history is busy or cross a session-control barrier.
+        for _ in pending.len()..actions.max_capacity() {
+            if let Ok(action) = actions.try_recv() {
+                pending.push_back(action);
+            } else {
+                break;
+            }
+        }
+        let foreground = pending
+            .iter()
+            .take_while(|action| !matches!(action, Action::Shutdown | Action::Reconnect))
+            .any(|action| matches!(action, Action::History(..) | Action::Receipts(_)));
+        if foreground
+            && let Some(index) = pending.iter().position(|action| !is_thread_detail(action))
+        {
+            return pending.remove(index);
+        }
+    }
+    pending.pop_front()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn queued_history_and_receipts_pass_details_without_passing_a_reconnect() {
+    use workbench_protocol::commands::ThreadTarget;
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let thread = ThreadId::new("thread").unwrap();
+    let detail = |tag| {
+        Action::Feature(FeatureAction {
+            tag,
+            feature: FeatureId::Workspace,
+            request: FeatureRequest::Query(Query::Workspace(WorkspaceQuery::GetThreadDetail(
+                ThreadTarget {
+                    thread: thread.clone(),
+                },
+            ))),
+        })
+    };
+    for action in [
+        detail(1),
+        Action::History(thread.clone(), None, false),
+        detail(2),
+        Action::Receipts(thread.clone()),
+        Action::Reconnect,
+        Action::History(thread, None, true),
+    ] {
+        tx.try_send(action).unwrap();
+    }
+    let mut pending = VecDeque::new();
+    assert!(matches!(
+        next_live_action(&mut rx, &mut pending).await,
+        Some(Action::History(_, None, false))
+    ));
+    assert!(matches!(
+        next_live_action(&mut rx, &mut pending).await,
+        Some(Action::Receipts(_))
+    ));
+    for tag in [1, 2] {
+        assert!(
+            matches!(next_live_action(&mut rx, &mut pending).await, Some(Action::Feature(read)) if read.tag == tag)
+        );
+    }
+    assert!(matches!(
+        next_live_action(&mut rx, &mut pending).await,
+        Some(Action::Reconnect)
+    ));
+    assert!(matches!(
+        next_live_action(&mut rx, &mut pending).await,
+        Some(Action::History(_, None, true))
+    ));
 }
 
 const WEB_LIVE_REPAINT: Duration = Duration::from_millis(50);

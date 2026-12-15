@@ -295,6 +295,9 @@ fn populated(attention: bool) -> Shared {
         let summary: ThreadSummary = view(json!({
             "id": fixture.id, "project": fixture.project, "title": fixture.title,
             "state": fixture.state, "lead_thread": null,
+            "archived": false, "pinned": fixture.pinned,
+            "tree": {"family": detail(&fixture).family, "parent_thread": detail(&fixture).parent_thread,
+                "lineage": detail(&fixture).lineage, "root_run": fixture.root_run},
             "revision": "3", "updated_at": fixture.updated.to_string(),
         }));
         cache.threads.insert(fixture.id.into(), summary);

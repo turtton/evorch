@@ -205,7 +205,7 @@ impl WorkspaceFeature {
                                     hover_root: model.access.get(id).map(|a| a.root.as_str()),
                                     selected: selection.project.as_ref() == Some(&project.id),
                                     open,
-                                    count: tree::live_count(cache, model, id),
+                                    count: tree::live_count(cache, id),
                                     search: false,
                                     settings: !web,
                                     discord: row_mark(&discord_mark),
@@ -552,9 +552,8 @@ fn draw_tree(
                                 own: row.own,
                                 hidden,
                                 display_root: row.display_root,
-                                // Archive waits for the detail: until then the row may be
-                                // a pinned or running family's root shown as a plain one.
-                                family_running: row.family_running || !row.detail_known,
+                                // An unresolved row still cannot offer a family operation.
+                                family_running: row.family_running || !row.has_sidebar_record,
                                 pinned: row.pinned,
                             },
                         );
@@ -730,6 +729,7 @@ fn title(
     requests: &mut Requests,
 ) {
     let id = row.id();
+    let editable_title = row.detail_title.unwrap_or(row.title);
     if let Some((editing, text)) = rename.editing.as_mut()
         && editing == id
     {
@@ -759,7 +759,7 @@ fn title(
             *rename.editing = None;
         } else if done {
             let title = text.trim().to_owned();
-            if !title.is_empty() && title != row.title {
+            if !title.is_empty() && title != editable_title {
                 requests.asks.push((id.to_owned(), Intent::Rename(title)));
             }
             *rename.editing = None;
@@ -776,20 +776,21 @@ fn title(
     };
     let response = title_label(ui, row.title, color, !row.display_root, false, &hover);
     response.context_menu(|ui| {
+        requests.details.push(id.to_owned());
         if let (Some(lanes), Some(lead)) = (lanes, &row.summary.lead_thread) {
             lane_items(ui, lanes, row, lead, requests);
         }
         let rename_item = ui.button(icons::with_icon(icons::PENCIL_SIMPLE, "Rename…"));
         accessible(&rename_item, "Rename…");
         if rename_item.clicked() {
-            *rename.editing = Some((id.to_owned(), row.title.to_owned()));
+            *rename.editing = Some((id.to_owned(), editable_title.to_owned()));
             *rename.focus = true;
             ui.close();
         }
         let copy_title = ui.button(icons::with_icon(icons::COPY, "Copy thread title"));
         accessible(&copy_title, "Copy thread title");
         if copy_title.clicked() {
-            ui.ctx().copy_text(row.title.to_owned());
+            ui.ctx().copy_text(editable_title.to_owned());
             ui.close();
         }
         let copy_id = ui.button(icons::with_icon(icons::HASH, "Copy thread ID"));

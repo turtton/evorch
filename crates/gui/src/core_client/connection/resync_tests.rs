@@ -26,6 +26,9 @@ pub(super) fn cursor(sequence: u64) -> EventCursor {
 
 pub(super) fn thread(id: &str, title: &str) -> ThreadSummary {
     ThreadSummary {
+        archived: false,
+        pinned: false,
+        tree: None,
         id: ThreadId::new(id).unwrap(),
         project: ProjectId::new("p").unwrap(),
         title: title.into(),

@@ -572,9 +572,15 @@ fn screen_with_sized_threads(kind: &str, count: usize, size: egui::Vec2) -> Scre
     let title = format!("{}{}", kind[..1].to_uppercase(), &kind[1..]);
     let mut screen = screen_from(size, local, |shared| {
         for number in 0..count {
+            let id = format!("thr-{kind}-{number}");
+            let name = if kind == "long" {
+                extra_lane(&id).unwrap().title.to_owned()
+            } else {
+                format!("{title} {number}")
+            };
             let thread: ThreadSummary = view(json!({
-                "id": format!("thr-{kind}-{number}"), "project": "proj-1",
-                "title": format!("{title} {number}"), "state": "idle", "revision": "3",
+                "id": id, "project": "proj-1",
+                "title": name, "state": "idle", "revision": "3",
                 "updated_at": (1_793_000_000_000_u64 + number as u64).to_string(),
             }));
             shared.cache.threads.insert(thread.id.to_string(), thread);

@@ -1545,6 +1545,15 @@ impl<'a> DockPass<'a> {
         }
     }
 
+    pub(super) fn want_thread_detail(&mut self, thread: &ThreadId) {
+        if self.is_available(FeatureId::Workspace)
+            && !self.view.reads_held
+            && let Some(workspace) = self.features.iter_mut().find_map(|f| f.as_workspace_mut())
+        {
+            workspace.want_detail(thread.as_str());
+        }
+    }
+
     /// What the person asked of the pull request feature outside the sidebar (the Web's list of
     /// threads); "Link PR…" also brings the feature's tab forward, as the sidebar's does.
     pub fn pull_request(&mut self, intent: pull_requests::PullRequestIntent) {

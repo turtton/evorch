@@ -2087,6 +2087,29 @@ mod review_round_one {
         sent
     }
 
+    fn answer_thread_detail(screen: &mut Screen, actions: Vec<Action>, thread: &str) {
+        let mut answered = false;
+        for action in actions {
+            if let Action::Feature(FeatureAction {
+                tag,
+                request:
+                    FeatureRequest::Query(Query::Workspace(query @ WorkspaceQuery::GetThreadDetail(_))),
+                ..
+            }) = action
+                && matches!(&query, WorkspaceQuery::GetThreadDetail(target) if target.thread.as_str() == thread)
+            {
+                assert!(!answered, "asked twice for {thread}");
+                screen.shared.lock().unwrap().features.reply(
+                    FeatureId::Workspace,
+                    tag,
+                    FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query)))),
+                );
+                answered = true;
+            }
+        }
+        assert!(answered, "did not ask for {thread}");
+    }
+
     fn web(screen: &mut Screen) -> &mut WebShell {
         screen.harness.state_mut().web_shell_mut().unwrap()
     }
@@ -2290,6 +2313,9 @@ mod review_round_one {
                 "{item}"
             );
         }
+        let requests = drain(&mut screen);
+        answer_thread_detail(&mut screen, requests, "thr-7");
+        screen.harness.run_steps(2);
         screen.capture("web-phone-row-menu");
         screen
             .harness
@@ -2352,6 +2378,9 @@ mod review_round_one {
         screen.capture("web-phone-archived");
         screen.harness.get_by_label_contains("Restore").click();
         screen.harness.run_steps(4);
+        let requests = drain(&mut screen);
+        answer_thread_detail(&mut screen, requests, "thr-5");
+        screen.harness.run_steps(2);
         let sent = drain(&mut screen);
         let restores: Vec<_> = workspace_commands(&sent)
             .into_iter()
@@ -2783,6 +2812,7 @@ mod rows_by_identity {
             .click_secondary();
         screen.harness.run();
         screen.harness.get_by_label_contains("Rename…");
+        screen.settle();
     }
 
     fn assert_virtualized(screen: &Screen) {
@@ -2929,6 +2959,7 @@ mod rows_by_identity {
             .get_by_label("Fix login redirect")
             .click_secondary();
         screen.harness.run();
+        screen.settle();
         screen.harness.get_by_label_contains("Rename…").click();
         screen.harness.run();
         assert_eq!(dom.focused().as_deref(), Some("thread-rename"));

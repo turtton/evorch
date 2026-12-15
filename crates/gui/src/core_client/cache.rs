@@ -247,7 +247,9 @@ impl Cache {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let before = entry.insert(thread);
                 let after = entry.get();
-                before.project != after.project || before.updated_at != after.updated_at
+                before.project != after.project
+                    || before.updated_at != after.updated_at
+                    || before.archived != after.archived
             }
         };
         if moved {

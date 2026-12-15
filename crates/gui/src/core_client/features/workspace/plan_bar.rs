@@ -173,6 +173,9 @@ mod row_tests {
 
     fn thread(id: &str, title: &str, plan: Option<(u32, u32)>) -> ThreadSummary {
         ThreadSummary {
+            archived: false,
+            pinned: false,
+            tree: None,
             id: ThreadId::new(id).unwrap(),
             project: ProjectId::new("p").unwrap(),
             title: title.into(),

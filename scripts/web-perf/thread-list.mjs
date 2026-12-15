@@ -11,19 +11,27 @@ const percentile = (xs, fraction) => [...xs].sort((a, b) => a - b)[Math.ceil(xs.
 
 export async function measureThreadList(page, fixture, state, options, prefix, dpr) {
   const { threadCount: threads } = fixture;
-  await until(async () => {
+  const details = () => fixture.requests.filter(r => r.kind === 'get_thread_detail' && r.responseBytes);
+  const startup = await until(async () => {
     const s = await state();
     if (s?.firstDraw != null && (!s.coarse ||
         s.canvas?.some((pixels, i) => Math.abs(pixels - s.viewport[i] * dpr) > 1))) {
       throw new Error(`Unexpected phone viewport/backing store: ${JSON.stringify(s)}`);
     }
-    return s?.firstDraw != null &&
-      new Set(fixture.requests.filter(r => r.kind === 'get_thread_detail' && r.responseBytes).map(r => r.thread)).size === threads;
-    // The pre-fix 2,000-thread build processes the details over many heavily throttled
-    // frames. This watchdog catches a stalled fixture, not a performance regression.
-  }, 'Thread list did not load all details', 8 * 60_000);
-  // The request count is a server-side signal. Wait for the last replies to be applied.
-  const afterReplies = (await state()).now;
+    if (!s?.firstDraw) return null;
+    if (!fixture.summaryTree && new Set(details().map(r => r.thread)).size !== threads) return null;
+    const ready = await page.js(`(() => {
+      const {rpc,frames} = webPerf;
+      const first = rpc.find(r => r.type === 'list_families');
+      const bodies = ['list_families', 'get_project_access', 'get_project_discord_status']
+        .map(type => rpc.find(r => r.type === type)?.body);
+      if (bodies.some(t => t == null)) return null;
+      const frame = frames.find(f => f.draws && f.start >= Math.max(...bodies));
+      return frame && {start: first.start, ready: frame.end};
+    })()`);
+    return ready && { ...ready, observed: s.now };
+  }, 'Thread list did not reach its startup state', 8 * 60_000);
+  const afterReplies = fixture.summaryTree ? startup.ready : startup.observed;
   const wheel = deltaY => page.call('Input.dispatchMouseEvent', {
     type: 'mouseWheel', x: 156, y: 450, deltaX: 0, deltaY,
   });
@@ -58,6 +66,10 @@ export async function measureThreadList(page, fixture, state, options, prefix, d
   }
   await scroll('list-scroll');
   const profile = options.cpuProfile && (await page.call('Profiler.stop')).profile;
+  const startupDetails = details();
+  if (fixture.summaryTree && startupDetails.length !== 0) {
+    throw new Error(`Unexpected ${startupDetails.length} thread detail reads before opening a thread`);
+  }
   const top = (await state()).now;
   await wheel(-1_000_000);
   await until(async () => (await state()).lastDraw > top, 'List did not scroll back');
@@ -106,6 +118,8 @@ export async function measureThreadList(page, fixture, state, options, prefix, d
     wheelCoverage: [wheelLag.length, browser.wheels.length],
     detailsLoadMs: afterReplies - firstFamily,
     detailsFrameP95: loadingDraws.length ? percentile(loadingDraws, 0.95) : null,
+    startupDetails: startupDetails.length,
+    threadSnapshotBytes: fixture.threadSnapshotBytes,
     open: open.firstRow.end - open.click, openBeforeRequest: open.history.start - open.click,
     historyWait: network(open.history), historyHandler: handler(open.history),
     openAfterBody: open.firstRow.end - open.history.body,
@@ -126,11 +140,11 @@ export async function measureThreadList(page, fixture, state, options, prefix, d
 export function threadListMarkdown(results) {
   const ms = n => n === null ? '—' : n.toFixed(1);
   const header = [
-    '| Build | Threads | CPU | List frame p50 | Scroll frame p95 | Wheel → draw p95 | Click → first history paint | Click → POST | History RPC | Body → paint | Snapshot page RPCs | Snapshot between pages | Last page → first workspace query | Cache apply¹ |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Build | Threads | CPU | List frame p50 | Scroll frame p95 | Wheel → draw p95 | Click → first history paint | Click → POST | History RPC | Body → paint | Snapshot page RPCs | Snapshot between pages | Last page → first workspace query | Cache apply¹ | Startup details | Startup reads² | Thread snapshot bytes |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   const rows = results.map(({ label, threads, rate, metrics: m }) =>
     `| ${label} | ${threads} | ${rate}× | ${[m.listP50, m.listP95, m.wheelP95, m.open, m.openBeforeRequest, m.historyWait,
-      m.openAfterBody, m.snapshotWait, m.snapshotInterPage, m.snapshotTail, m.snapshotApply].map(ms).join(' | ')} |`);
-  return [...header, ...rows, '', 'Wall times in ms. ¹ Cache apply requires a diagnostic build; see raw JSON for fixture handler times.', ''].join('\n');
+      m.openAfterBody, m.snapshotWait, m.snapshotInterPage, m.snapshotTail, m.snapshotApply].map(ms).join(' | ')} | ${m.startupDetails} | ${ms(m.detailsLoadMs)} | ${m.threadSnapshotBytes} |`);
+  return [...header, ...rows, '', 'Wall times in ms. ¹ Cache apply requires a diagnostic build; see raw JSON for fixture handler times. ² From the first workspace query to the final detail observed in the fixture, or (without detail reads) the first draw after the startup workspace replies.', ''].join('\n');
 }
