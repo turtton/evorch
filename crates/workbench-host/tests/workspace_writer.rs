@@ -2000,7 +2000,7 @@ fn a_pinned_family_with_an_open_lane_is_not_archived_and_a_closed_lane_does_not_
     assert!(f.detail("lead").pinned && !f.detail("lead").archived);
     assert!(!f.detail("lane-thread").archived);
 
-    // When a human closes the lane, which archives it
+    // When a human closes the lane, which starts its grace, and the grace ends
     let context = handle.lane_close_context(lane.lane_id.clone()).unwrap();
     handle
         .close_lane(CloseLane {
@@ -2018,6 +2018,17 @@ fn a_pinned_family_with_an_open_lane_is_not_archived_and_a_closed_lane_does_not_
             at_ns: 30_000_000_000,
         })
         .unwrap();
+    assert!(
+        !f.detail("lane-thread").archived,
+        "a close archives nothing until its grace ends"
+    );
+    assert_eq!(
+        handle
+            .archive_due_lane_close(30_000_000_000, 31_000_000_000)
+            .unwrap()
+            .as_deref(),
+        Some(lane.lane_id.as_str())
+    );
 
     // Then the lane is archived without the lead's pin, in the view and in the
     // threads table, while the lead keeps its pin

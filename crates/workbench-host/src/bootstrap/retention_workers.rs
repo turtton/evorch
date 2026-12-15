@@ -59,6 +59,12 @@ impl BootstrappedHost {
             },
         )
         .with_close_recovery(self.recovery_diagnostics.clone())
+        .with_closed_lane_archive_policy(
+            self.config
+                .storage
+                .thread_retention
+                .closed_lane_archive_after_days,
+        )
         .with_tool_body_policy(
             self.config
                 .storage

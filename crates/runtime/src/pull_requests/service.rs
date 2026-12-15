@@ -376,6 +376,9 @@ pub(crate) enum Stage {
     /// The scheduler found what to start and has not yet registered the flights.
     #[cfg(test)]
     StartPlanned,
+    /// The scheduler has decided when to plan next and is about to wait for it.
+    #[cfg(test)]
+    RoundDecided,
 }
 
 #[cfg(test)]

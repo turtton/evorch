@@ -2,6 +2,30 @@ use super::apply_up_to;
 use crate::{Database, sidebar_projection::CloseProjection};
 use rusqlite::Connection;
 
+/// The close projection as it read at v89/v90: the reason is only `lane_closes.archive_at_ns`.
+/// The production query also reads columns that exist from v118, so it cannot run on these versions.
+fn close_projection_v90(conn: &Connection, lane: &str) -> Option<CloseProjection> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT l.lane_id,l.thread_id,l.current_close_id,c.archive_at_ns,l.request_revision,l.management_revision
+         FROM lanes l LEFT JOIN lane_closes c ON c.close_id=l.current_close_id AND c.lane_id=l.lane_id
+         WHERE l.lane_id=?1 AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)",
+        [lane],
+        |row| {
+            Ok(CloseProjection {
+                lane_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                current_close_id: row.get(2)?,
+                archive_at_ns: row.get(3)?,
+                request_revision: row.get(4)?,
+                management_revision: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .unwrap()
+}
+
 #[test]
 fn only_live_current_closes_without_a_reason_become_pending() {
     let conn = Connection::open_in_memory().unwrap();
@@ -33,16 +57,16 @@ fn only_live_current_closes_without_a_reason_become_pending() {
     )
     .unwrap();
     let db = Database { conn };
-    let before = db.close_projection("legacy").unwrap().unwrap();
-    let reopened = db.close_projection("reopened").unwrap().unwrap();
-    let projected = db.close_projection("projected").unwrap().unwrap();
+    let before = close_projection_v90(&db.conn, "legacy").unwrap();
+    let reopened = close_projection_v90(&db.conn, "reopened").unwrap();
+    let projected = close_projection_v90(&db.conn, "projected").unwrap();
     assert!(before.archive_at_ns.is_none());
     assert!(reopened.current_close_id.is_none());
     assert_eq!(db.pending_close_projection_after(None).unwrap(), None);
 
     apply_up_to(&db.conn, 90).unwrap();
 
-    let current = db.close_projection("legacy").unwrap().unwrap();
+    let current = close_projection_v90(&db.conn, "legacy").unwrap();
     let at_ns = current.archive_at_ns.expect("backfilled reason");
     assert!(at_ns > 1);
     assert_eq!(
@@ -60,8 +84,8 @@ fn only_live_current_closes_without_a_reason_become_pending() {
         db.pending_close_projection_after(Some("legacy")).unwrap(),
         None
     );
-    assert_eq!(db.close_projection("reopened").unwrap(), Some(reopened));
-    assert_eq!(db.close_projection("projected").unwrap(), Some(projected));
+    assert_eq!(close_projection_v90(&db.conn, "reopened"), Some(reopened));
+    assert_eq!(close_projection_v90(&db.conn, "projected"), Some(projected));
     let unchanged: i64 = db
         .conn
         .query_row(

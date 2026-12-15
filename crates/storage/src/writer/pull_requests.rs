@@ -11,8 +11,8 @@ use rusqlite::Connection;
 use super::{Command, StorageHandle, lanes::LaneJob};
 use crate::StorageError;
 use crate::pull_requests::{
-    AutoLinkOutcome, AutoLinkPullRequest, CandidatePresented, CandidateState, FetchCommit,
-    FetchFailure, InheritanceCursor, InheritanceRecord, InheritanceResolution,
+    AutoLinkOutcome, AutoLinkPullRequest, CandidatePresented, CandidateState, ClassifiedLinks,
+    FetchCommit, FetchFailure, InheritanceCursor, InheritanceRecord, InheritanceResolution,
     InheritanceSkipReason, LinkPullRequest, LinkReceipt, LocalHeadObservation,
     NewPullRequestCandidate, NewPullRequestInheritance, NotificationKey, PullRequestCandidate,
     PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestLink, PullRequestSnapshot,
@@ -142,6 +142,20 @@ impl StorageHandle {
         limit: usize,
     ) -> Result<Vec<PullRequestLink>, StorageError> {
         self.pull_request_job(move |conn| repo::active_links(conn, after_link_id, limit))
+    }
+
+    /// One page of the active links split by whether an explicit lane close holds them, in link ID
+    /// order after `after_link_id` (0 for the first page), at most `limit` (200 at most). One read, so
+    /// a link released concurrently is in the monitored set or reported held, never lost.
+    ///
+    /// # Errors
+    /// SQLite failure or a closed writer.
+    pub fn classified_pull_request_links(
+        &self,
+        after_link_id: u64,
+        limit: usize,
+    ) -> Result<ClassifiedLinks, StorageError> {
+        self.pull_request_job(move |conn| repo::classified_links(conn, after_link_id, limit))
     }
 
     /// Records the thread's local checkout HEAD for the link revision it was observed

@@ -286,6 +286,13 @@ pub fn edit_feature_settings_text(
         put(
             &mut doc,
             &table,
+            "closed_lane_archive_after_days",
+            &Scalar::int(retention.closed_lane_archive_after_days)?,
+            was.closed_lane_archive_after_days == retention.closed_lane_archive_after_days,
+        )?;
+        put(
+            &mut doc,
+            &table,
             "archived_delete_after_days",
             &Scalar::int(retention.archived_delete_after_days)?,
             was.archived_delete_after_days == retention.archived_delete_after_days,

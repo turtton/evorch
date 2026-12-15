@@ -315,6 +315,18 @@ fn a_close_ends_the_relationship_with_one_terminal_row() {
     let (first, effects) = c.h().federation_close_lane(request.clone()).unwrap();
     assert!(first.applied, "{first:?}");
     assert!(effects.closed.is_some());
+    let grace_start: Option<i64> = c
+        .sql()
+        .query_row(
+            "SELECT explicit_close_at_ns FROM lanes WHERE current_close_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        grace_start.is_some(),
+        "a federated close starts the grace like any explicit close"
+    );
     let rows = c.rows(PEER);
     assert_eq!(kinds(&rows), ["ready", "closed"]);
     assert!(rows[1].terminal);

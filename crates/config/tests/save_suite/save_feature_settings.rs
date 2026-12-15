@@ -443,3 +443,31 @@ fn web_access_that_is_already_effective_is_not_written() {
     );
     assert!(edit.differing(&baseline).is_empty());
 }
+
+#[test]
+fn a_closed_lane_archive_change_writes_only_its_own_key() {
+    let text = "version = 3\n[storage.thread_retention]\nauto_archive_after_days = 7\n";
+    let baseline = effective(text);
+    assert_eq!(
+        baseline
+            .storage
+            .thread_retention
+            .closed_lane_archive_after_days,
+        1
+    );
+    let edit = FeatureSettingsEdit {
+        thread_retention: Some(ThreadRetentionConfig {
+            closed_lane_archive_after_days: 0,
+            ..baseline.storage.thread_retention
+        }),
+        ..Default::default()
+    };
+
+    let edited = edit_feature_settings_text(text, &edit, &baseline).unwrap();
+
+    assert_eq!(
+        edited,
+        format!("{text}closed_lane_archive_after_days = 0\n")
+    );
+    assert_eq!(edit.differing(&effective(&edited)), Vec::<&str>::new());
+}

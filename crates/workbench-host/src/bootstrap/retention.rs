@@ -514,7 +514,7 @@ mod tests {
     }
 
     /// A lead with an attached lane, saved in the sidebar, whose lane a human
-    /// closed at `at_ns` (not projected yet).
+    /// closed at `at_ns`, with the archive decided at once (not projected yet).
     fn lane_closed_at(plan: &RetentionPlan, at_ns: i64) -> (storage::Storage, String) {
         use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
         use storage::lanes::{LaneBrief, LanePolicy, NewLane};
@@ -597,6 +597,15 @@ mod tests {
                 at_ns,
             })
             .unwrap();
+        // The close only starts the grace; the sweep decides the archive (here at the close time),
+        // which leaves the projection pending as an unprojected close used to.
+        assert_eq!(
+            handle
+                .archive_due_lane_close(at_ns, at_ns)
+                .unwrap()
+                .as_deref(),
+            Some("lane")
+        );
         (storage, lane.lane_id)
     }
 

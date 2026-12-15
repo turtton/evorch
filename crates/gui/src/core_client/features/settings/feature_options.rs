@@ -41,9 +41,14 @@ struct Step {
 
 impl Step {
     fn of(days: u32) -> Self {
+        Self::of_or(days, DEFAULT_DAYS)
+    }
+
+    /// The same with the number of days a switched-off step shows when it is turned on.
+    fn of_or(days: u32, default: u32) -> Self {
         Self {
             on: days > 0,
-            days: if days > 0 { days } else { DEFAULT_DAYS },
+            days: if days > 0 { days } else { default },
         }
     }
 
@@ -149,6 +154,7 @@ struct Draft {
     web_tools: bool,
     browser: BrowserDraft,
     archive: Step,
+    closed_lanes: Step,
     delete: Step,
     /// The switch of idle compaction. Its thresholds and delays are edited in Model Settings.
     idle_enabled: bool,
@@ -166,6 +172,7 @@ impl Draft {
             web_tools: saved.agent_web_tools,
             browser: BrowserDraft::of(&saved.browser),
             archive: Step::of(saved.thread_cleanup.auto_archive_after_days),
+            closed_lanes: Step::of_or(saved.thread_cleanup.closed_lane_archive_after_days, 1),
             delete: Step::of(saved.thread_cleanup.archived_delete_after_days),
             idle_enabled: saved.idle_compaction.enabled,
             escalation: saved.sandbox_escalation,
@@ -176,6 +183,7 @@ impl Draft {
     fn cleanup(&self) -> ThreadCleanupFeature {
         ThreadCleanupFeature {
             auto_archive_after_days: self.archive.wire(),
+            closed_lane_archive_after_days: self.closed_lanes.wire(),
             archived_delete_after_days: self.delete.wire(),
         }
     }
@@ -231,6 +239,8 @@ impl Draft {
             browser.max_tabs != was_browser.max_tabs,
             browser.coordinate_actions != was_browser.coordinate_actions,
             cleanup.auto_archive_after_days != saved.thread_cleanup.auto_archive_after_days,
+            cleanup.closed_lane_archive_after_days
+                != saved.thread_cleanup.closed_lane_archive_after_days,
             cleanup.archived_delete_after_days != saved.thread_cleanup.archived_delete_after_days,
             self.idle_enabled != saved.idle_compaction.enabled,
             self.escalation.mode != saved.sandbox_escalation.mode,
@@ -1199,13 +1209,17 @@ fn cleanup_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
     let Some(draft) = &mut options.draft else {
         return;
     };
-    let (archive, delete) = (&mut draft.archive, &mut draft.delete);
+    let (archive, closed_lanes, delete) = (
+        &mut draft.archive,
+        &mut draft.closed_lanes,
+        &mut draft.delete,
+    );
     card(
         ui,
         (icons::ARCHIVE, "Thread cleanup"),
         restart,
         (
-            "Pinned, eval and running threads are kept",
+            "Pinned, eval and running threads are kept; when enabled, closed lanes are archived regardless",
             "Deletion is confirmed when the core starts, and while it runs when nothing else is working on the thread.",
         ),
         None,
@@ -1217,6 +1231,13 @@ fn cleanup_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
                 "Archive threads inactive for",
                 "days",
                 "Archive inactive threads",
+            );
+            step_row(
+                ui,
+                closed_lanes,
+                "Archive closed lanes after",
+                "days",
+                "Archive closed lanes",
             );
             step_row(
                 ui,
@@ -1511,5 +1532,24 @@ mod web_draft_tests {
         assert_eq!(draft.patch(&web), None);
         draft.enabled = false;
         assert_eq!(draft.patch(&web).unwrap().allowed_hosts, None);
+    }
+}
+
+#[cfg(test)]
+mod closed_lane_step_tests {
+    use super::*;
+
+    // Given: closed-lane archiving saved as off (0)
+    // When: the step is made for the screen and then switched on
+    // Then: it is off with 1 day shown, and switching it on writes 1 day, not the 7 of the others
+    #[test]
+    fn turning_closed_lane_archiving_on_from_off_writes_one_day() {
+        let mut step = Step::of_or(0, 1);
+        assert!(!step.on);
+        assert_eq!(step.wire(), 0);
+        step.on = true;
+        assert_eq!(step.wire(), 1);
+        assert_eq!(Step::of_or(3, 1).wire(), 3);
+        assert_eq!(Step::of(0).days, DEFAULT_DAYS);
     }
 }

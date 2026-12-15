@@ -460,6 +460,20 @@ pub(crate) fn normalize_repository(
     Ok(repository)
 }
 
+/// One page of the active links of live, unarchived threads, split by whether an explicit lane
+/// close holds them (the lane's own PR monitoring is paused while the close stands).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedLinks {
+    /// The links to monitor now.
+    pub monitored: Vec<PullRequestLink>,
+    /// At least one link of the page is held by an explicit lane close.
+    pub held: bool,
+    /// The last link id of the page before the split (the next cursor); `None` for an empty page.
+    pub last_link_id: Option<u64>,
+    /// The page filled `limit` rows before the split, so another page may follow.
+    pub full: bool,
+}
+
 /// One link of a thread to a pull request (an active one, or history).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestLink {

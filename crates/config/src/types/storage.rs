@@ -23,6 +23,9 @@ pub const DEFAULT_ARCHIVED_DELETE_AFTER_DAYS: u32 = 7;
 /// アーカイブしてから一時ファイル（scratch・添付）を削除するまでの日数の既定値。
 pub const DEFAULT_ARCHIVED_TEMP_FILE_DELETE_AFTER_DAYS: u32 = 1;
 
+/// Days after an explicit lane close before the lane thread is archived, by default.
+pub const DEFAULT_CLOSED_LANE_ARCHIVE_AFTER_DAYS: u32 = 1;
+
 /// User settings for the storage layer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -42,6 +45,9 @@ pub struct StorageConfig {
 pub struct ThreadRetentionConfig {
     /// Number of days after the last activity before auto-archiving. Default 7; 0 disables new processing.
     pub auto_archive_after_days: u32,
+    /// Days after an explicit lane close before the lane thread and its sidebar descendants are archived.
+    /// Default 1; 0 disables archiving by a close (the close still pauses the lane's PR monitoring and holds its reminders).
+    pub closed_lane_archive_after_days: u32,
     /// Number of days after the last activity before the long display body of a Tool is removed. Default 7; 0 disables only body removal.
     pub tool_body_delete_after_days: u32,
     /// Number of days after archiving before deletion. Default 7; 0 disables committing new deletions.
@@ -59,6 +65,7 @@ impl Default for ThreadRetentionConfig {
     fn default() -> Self {
         Self {
             auto_archive_after_days: 7,
+            closed_lane_archive_after_days: DEFAULT_CLOSED_LANE_ARCHIVE_AFTER_DAYS,
             tool_body_delete_after_days: 7,
             archived_delete_after_days: DEFAULT_ARCHIVED_DELETE_AFTER_DAYS,
             archived_temp_file_delete_after_days: DEFAULT_ARCHIVED_TEMP_FILE_DELETE_AFTER_DAYS,
@@ -129,6 +136,22 @@ mod tests {
         assert!(config.thread_index.enabled);
         assert_eq!(config.thread_index.max_bytes, 536_870_912);
         config.validate().expect("既定値は有効");
+    }
+
+    // Given: closed_lane_archive_after_days を指定しない / When: パースする
+    // Then: 既定は 1 日で、0 は単独で停止を表し、他のキーに影響しない
+    #[test]
+    fn closed_lane_archive_defaults_to_one_day_and_zero_disables_it() {
+        assert_eq!(
+            StorageConfig::default()
+                .thread_retention
+                .closed_lane_archive_after_days,
+            1
+        );
+        let disabled: StorageConfig =
+            toml::from_str("[thread_retention]\nclosed_lane_archive_after_days = 0\n").unwrap();
+        assert_eq!(disabled.thread_retention.closed_lane_archive_after_days, 0);
+        assert_eq!(disabled.thread_retention.auto_archive_after_days, 7);
     }
 
     // Given: 一部のキーだけを指定した TOML / When: パースする

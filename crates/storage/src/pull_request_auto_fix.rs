@@ -105,6 +105,7 @@ pub enum PrGuardSignal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrAutoFixRejection {
     ArchivedDestination,
+    ClosedLaneDestination,
     NotLinked,
     StaleLink,
     DestinationConfirmationRequired,
@@ -130,6 +131,7 @@ impl std::fmt::Display for PrAutoFixRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ArchivedDestination => "pr_notice_archived_destination",
+            Self::ClosedLaneDestination => "pr_notice_closed_lane_destination",
             Self::NotLinked => "pr_notice_not_linked",
             Self::StaleLink => "pr_notice_stale_link",
             Self::DestinationConfirmationRequired => "pr_notice_destination_confirmation_required",

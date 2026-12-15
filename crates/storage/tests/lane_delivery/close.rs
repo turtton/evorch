@@ -413,7 +413,26 @@ fn close_projection_fences_a_clear_and_reclose_and_is_not_consumed_by_a_regular_
     };
     assert_eq!(pending(), None);
     let first = writer.close_lane(close_now(&f)).unwrap();
-    assert_eq!(reason().archive_at_ns, Some(first.at_ns));
+    assert_eq!(
+        reason().archive_at_ns,
+        None,
+        "an explicit close starts a grace period; it archives nothing"
+    );
+    assert_eq!(pending(), None);
+    assert_eq!(
+        writer.archive_due_lane_close(first.at_ns - 1, 0).unwrap(),
+        None,
+        "the grace has not run out"
+    );
+    let first_archived_at = first.at_ns + 10;
+    assert_eq!(
+        writer
+            .archive_due_lane_close(first.at_ns, first_archived_at)
+            .unwrap()
+            .as_deref(),
+        Some("lane-1")
+    );
+    assert_eq!(reason().archive_at_ns, Some(first_archived_at));
     assert_eq!(pending().as_deref(), Some("lane-1"));
     let original = snapshot().fence;
     writer
@@ -430,6 +449,15 @@ fn close_projection_fences_a_clear_and_reclose_and_is_not_consumed_by_a_regular_
         .unwrap();
     let second = writer.close_lane(close_now(&f)).unwrap();
     assert_ne!(first.close_id, second.close_id);
+    let second_archived_at = second.at_ns + 10;
+    assert_eq!(
+        writer
+            .archive_due_lane_close(second.at_ns, second_archived_at)
+            .unwrap()
+            .as_deref(),
+        Some("lane-1"),
+        "a new close starts a new grace period and is decided again"
+    );
     assert!(
         writer
             .project_sidebar_close(vec![], original, "lane-1".into())
@@ -455,7 +483,7 @@ fn close_projection_fences_a_clear_and_reclose_and_is_not_consumed_by_a_regular_
         writer.close_lane(retry).unwrap().outcome,
         LaneCloseOutcome::AlreadyClosed
     );
-    assert_eq!(reason().archive_at_ns, Some(second.at_ns));
+    assert_eq!(reason().archive_at_ns, Some(second_archived_at));
     assert_eq!(pending(), None);
     revise_brief(&f, 7);
     assert_eq!(reason().archive_at_ns, None);
@@ -479,6 +507,7 @@ fn opening_a_v84_close_backfills_the_archive_reason_without_reclosing() {
     {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.execute_batch(concat!(
+            include_str!("../../undo/undo_v118.sql"),
             include_str!("../../undo/undo_v117.sql"),
             include_str!("../../undo/undo_v116.sql"),
             include_str!("../../undo/undo_v115.sql"),
