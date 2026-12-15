@@ -58,6 +58,7 @@ use workbench_protocol::{
     operation::OperationState,
     queries::{PageRequest, Query, QueryReply},
     views::ProjectSummary,
+    wire::Revision,
 };
 
 fn family_identity(family: &FamilyView) -> FamilyIdentity {
@@ -393,6 +394,9 @@ pub struct WorkspaceFeature {
     /// Details and accesses that may be out of date. They stay shown until the fresh
     /// one replaces them, but nothing is decided on them.
     refetch_details: BTreeSet<String>,
+    /// Detached lanes whose detail was read again for the summary revision stored here: the
+    /// detail named another family than the lane itself, so it predates the detach.
+    detached_reread: BTreeMap<String, Revision>,
     /// Only model saves wait for their readback before the composer can send.
     /// A background refresh of the same detail does not block sending.
     refetch_model_choices: BTreeSet<String>,
@@ -1192,6 +1196,37 @@ impl WorkspaceFeature {
         })
     }
 
+    /// Reads the detail and the family list again of a lane that was detached after its detail
+    /// was read. A managed lane is a member of its lead's family; once detached it is a family
+    /// of its own (ADR 0044 §10). Nothing but a workspace change refreshes a detail, so a
+    /// detail that still names the lead's family keeps the row waiting on the lead's runs, and
+    /// Archive stays hidden or is refused. The summary carries the detach (no lead), so it is
+    /// the cue. Once per summary revision: a lane whose family the core really keeps elsewhere
+    /// is not read again and again.
+    fn reread_detached_lanes(&mut self, cache: &Cache) {
+        for (id, summary) in &cache.threads {
+            if !summary.lane || summary.lead_thread.is_some() {
+                continue;
+            }
+            let Some(detail) = self.model.details.get(id) else {
+                continue;
+            };
+            let in_flight = self
+                .inflight
+                .values()
+                .any(|f| matches!(f, Inflight::Detail(t, _) if t == id));
+            if detail.family.as_ref().is_none_or(|f| f.as_str() == id)
+                || in_flight
+                || self.detached_reread.get(id) == Some(&summary.revision)
+            {
+                continue;
+            }
+            self.detached_reread.insert(id.clone(), summary.revision);
+            self.refetch_details.insert(id.clone());
+            self.stale = true;
+        }
+    }
+
     /// Asks for the family list again when the core said something changed.
     pub fn refresh_if_stale(&mut self) {
         if !self.stale || self.refreshing || self.listing_projects {
@@ -1726,6 +1761,7 @@ impl Feature for WorkspaceFeature {
         self.model_catalog_generation += 1;
         self.forget_skills();
         self.refetch_details.clear();
+        self.detached_reread.clear();
         self.refetch_model_choices.clear();
         self.refetch_access.clear();
         self.absent_access.clear();
@@ -1983,6 +2019,7 @@ impl Feature for WorkspaceFeature {
 impl WorkspaceFeature {
     /// The reads the sidebar makes by itself for what it shows, from the state it is in.
     fn read_for_display(&mut self, ctx: &FeatureContext<'_>) {
+        self.reread_detached_lanes(ctx.cache());
         self.refresh_if_stale();
         self.want_selection(ctx.selection(), ctx.cache());
         let threads: Vec<String> = ctx.cache().threads.keys().cloned().collect();
@@ -4650,6 +4687,108 @@ mod tests {
                 Outgoing::Query(_, Query::Workspace(WorkspaceQuery::GetNewThreadDefaults(_)))
             )),
             "{outbox:?}"
+        );
+    }
+
+    /// The reads the sidebar makes by itself for what it shows, as one drawn frame asks them.
+    fn display_reads(feature: &mut WorkspaceFeature, cache: &Cache) -> Vec<Outgoing> {
+        let selection = showing(None);
+        let mut frame = super::super::FeatureFrame::default();
+        let mut data = super::super::DataInbox::default();
+        let ctx = FeatureContext {
+            feature: FeatureId::Workspace,
+            view: super::super::FeatureView {
+                reads_held: false,
+                connected: true,
+                capabilities: &[],
+                cache,
+                selection: &selection,
+            },
+            frame: &mut frame,
+            data: &mut data,
+        };
+        feature.read_for_display(&ctx);
+        feature.take_outbox()
+    }
+
+    fn lane_detail_tags(reads: &[Outgoing]) -> Vec<u64> {
+        reads
+            .iter()
+            .filter_map(|read| match read {
+                Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(target)))
+                    if target.thread.as_str() == "lane" =>
+                {
+                    Some(*tag)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn lists_families(reads: &[Outgoing]) -> bool {
+        reads.iter().any(|read| {
+            matches!(
+                read,
+                Outgoing::Query(_, Query::Workspace(WorkspaceQuery::ListFamilies(_)))
+            )
+        })
+    }
+
+    /// A lane its lead manages (detail read: the lead's family), then the host's summary of it
+    /// after a detach: no lead, a new revision. The host never sets a lane thread's parent.
+    fn managed_lane_then_detached() -> (WorkspaceFeature, Cache) {
+        let mut feature = WorkspaceFeature::default();
+        let mut cache = cache_with(&[("lead", RunPhase::Running), ("lane", RunPhase::Failed)]);
+        let lane = cache.threads.get_mut("lane").unwrap();
+        lane.lane = true;
+        lane.lead_thread = Some(thread("lead"));
+        feature
+            .model
+            .details
+            .insert("lane".into(), detail("lane", 1, "lead"));
+        assert!(
+            lane_detail_tags(&display_reads(&mut feature, &cache)).is_empty(),
+            "a managed lane's detail is current"
+        );
+        let lane = cache.threads.get_mut("lane").unwrap();
+        lane.lead_thread = None;
+        lane.revision = Revision(2);
+        (feature, cache)
+    }
+
+    // Given: a lane whose detail was read while its lead managed it, so it names the lead's
+    //        family, which works
+    // When: the lead detaches the lane (its summary has no lead any more)
+    // Then: the detail and the family list are read again, so the row is no longer held by the
+    //       lead's runs and can be archived; the fresh detail (the lane's own family) ends it
+    #[test]
+    fn a_lane_detached_after_its_detail_was_read_is_read_again() {
+        let (mut feature, cache) = managed_lane_then_detached();
+        let reads = display_reads(&mut feature, &cache);
+        let [tag] = lane_detail_tags(&reads)[..] else {
+            panic!("the stale detail is read again once: {reads:?}");
+        };
+        assert!(lists_families(&reads), "the family list is read again");
+        feature.on_reply(tag, detail_reply(detail("lane", 2, "lane")));
+        let reads = display_reads(&mut feature, &cache);
+        assert!(lane_detail_tags(&reads).is_empty(), "{reads:?}");
+    }
+
+    // Given: a detached lane whose fresh detail still names another family
+    // When: the sidebar is drawn again with the same summary
+    // Then: it is not read again and again; a newer summary of the lane reads it once more
+    #[test]
+    fn a_detached_lane_whose_family_stays_elsewhere_is_read_once_per_summary() {
+        let (mut feature, mut cache) = managed_lane_then_detached();
+        let [tag] = lane_detail_tags(&display_reads(&mut feature, &cache))[..] else {
+            panic!("the stale detail is read again");
+        };
+        feature.on_reply(tag, detail_reply(detail("lane", 2, "lead")));
+        assert!(lane_detail_tags(&display_reads(&mut feature, &cache)).is_empty());
+        cache.threads.get_mut("lane").unwrap().revision = Revision(3);
+        assert_eq!(
+            lane_detail_tags(&display_reads(&mut feature, &cache)).len(),
+            1
         );
     }
 }
