@@ -584,7 +584,13 @@ async fn seal(
         })
         .collect();
     let captured = old
-        .write_clean_stop_capture(&capture, &recipes, &std::collections::BTreeSet::new(), tx)
+        .write_clean_stop_capture(
+            &capture,
+            &recipes,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            tx,
+        )
         .unwrap();
     let commit = SealCommit::new(std::time::Instant::now() + budget);
     writer.barrier_for_clean_stop(&commit).unwrap();

@@ -202,7 +202,7 @@ async fn seal_graph(old: &Old, identity: &ConfigIdentity) -> RestartTransaction 
     let recipes = BTreeMap::from([(old.parent, recipe()), (old.child, recipe())]);
     let captured = old
         .runtime
-        .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), tx)
+        .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), &BTreeSet::new(), tx)
         .unwrap();
     let commit = SealCommit::new(Instant::now() + budget);
     writer.barrier_for_clean_stop(&commit).unwrap();

@@ -234,6 +234,89 @@ async fn a_lane_whose_provider_is_not_set_up_is_refused_once_and_woken_again_onl
         .await;
 }
 
+// A lane root can fail after accepting the lead's input, but before presenting it to the
+// provider. With no outbox input left to claim, recovery must still classify and hold the
+// saved Error root on the first setup refusal, even when the lead later cancels it.
+#[tokio::test]
+async fn setup_refusal_holds_an_error_root_with_acknowledged_unpresented_input() {
+    MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let (lead, _) = f.lead().await;
+            let lane = f.lane(lead, "setup-after-receipt").await;
+            let run = lane.root_run_id;
+            let thread = &lane.thread_id;
+            let host = Arc::new(LaneHost {
+                targets: Mutex::new(HashMap::from([(
+                    thread.clone(),
+                    LaneDeliveryTarget {
+                        root_run_id: run,
+                        generation: 1,
+                        authority: authority(),
+                    },
+                )])),
+                restores: Mutex::default(),
+            });
+            *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+            queue_delivery(&f, lead, &lane, "received");
+            let (release, pending_failure) = tokio::sync::oneshot::channel();
+            *f.model.fail_after.lock().unwrap() = Some(pending_failure);
+            f.model.fail_next.store(true, Ordering::SeqCst);
+            assert_eq!(
+                f.runtime.drive_lane_deliveries(thread).await.unwrap(),
+                LaneDeliveryOutcome::Delivered { notifications: 1 }
+            );
+            assert_eq!(pending(&f, thread), 0, "the instruction was acknowledged");
+            release.send(()).unwrap();
+            assert_eq!(f.runtime.wait(run).await.unwrap(), AgentRunPhase::Error);
+            let handle = f.storage.handle();
+            // Exclude the initial execution failure from the recovery-report count.
+            let before_recovery = handle
+                .lane(&lane.lane_id)
+                .unwrap()
+                .unwrap()
+                .latest_report_seq;
+            assert!(
+                handle
+                    .pending_lane_delivery_destinations(String::new())
+                    .unwrap()
+                    .contains(thread),
+                "the received input still needs presentation"
+            );
+            assert_eq!(host.wakes(&lane), 0);
+
+            f.model.admission_required.store(true, Ordering::SeqCst);
+            f.model.refuse_setup.lock().unwrap().insert(run.to_string());
+            for scan in 0..3 {
+                if scan == 1 {
+                    // This is the same runtime call that makes the lead's cancel tool
+                    // return "cancelled". Setup suppression already took effect.
+                    f.runtime.cancel(run).unwrap();
+                }
+                assert_eq!(
+                    f.runtime.drive_lane_deliveries(thread).await.unwrap(),
+                    LaneDeliveryOutcome::Nacked(LaneDeliveryNack::SetupRequired)
+                );
+                let episode = handle
+                    .active_lane_recovery(thread.clone())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(episode.state, LaneRecoveryState::Suppressed);
+                assert_eq!(episode.attempts, 1);
+                assert_eq!(host.wakes(&lane), 1);
+                assert_eq!(f.model.setup_refusals.load(Ordering::SeqCst), 1);
+                let reports = handle
+                    .lane_reports(&lane.lane_id, before_recovery, 50)
+                    .unwrap();
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].status, event_bus::LaneStatus::Failed);
+                assert_eq!(reports[0].reason_code.as_deref(), Some(SETUP_REQUIRED));
+                assert!(reports[0].needs_human);
+            }
+        })
+        .await;
+}
+
 /// A pull-request notice ready for delivery to `lane`'s thread, which carries no lane input.
 fn pr_notice(f: &Fixture, lane: &crate::lanes::LaneOpened) {
     use storage::pull_request_auto_fix::*;

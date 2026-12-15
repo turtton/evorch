@@ -11,3 +11,5 @@
 /.evorch/
 # Local project config and state.
 /.agents/evorch/*
+# Local project rules (never committed)
+/AGENTS.local.md

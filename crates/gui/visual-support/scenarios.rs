@@ -1473,6 +1473,7 @@ fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettin
         },
         thread_cleanup: ThreadCleanupFeature {
             auto_archive_after_days: 0,
+            closed_lane_archive_after_days: 1,
             archived_delete_after_days: 0,
         },
         self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {

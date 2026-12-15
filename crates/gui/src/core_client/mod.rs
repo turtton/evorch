@@ -2189,11 +2189,13 @@ impl CoreClientScreen {
                 fronts: &fronts,
                 closes: Vec::new(),
             };
-            let web_route = self.web.as_ref().map(|web| web.route().clone());
             // One column, or the page that says management is off (in either layout).
-            if let Some(route) =
-                web_route.filter(|route| compact_layout || *route == web_shell::Route::Admin)
+            if let Some(web) = self
+                .web
+                .as_mut()
+                .filter(|web| compact_layout || *web.route() == web_shell::Route::Admin)
             {
+                let route = web.route().clone();
                 let missing = match route.thread() {
                     Some(thread) => {
                         s.connected
@@ -2213,6 +2215,7 @@ impl CoreClientScreen {
                         status: &s.status,
                         missing,
                     },
+                    &mut web.thread_lists,
                 ));
             } else {
                 let mut side_events = Vec::new();

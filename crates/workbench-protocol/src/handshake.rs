@@ -133,7 +133,9 @@ impl ProtocolVersion {
     /// Version 54 adds the Claude Agent SDK sign-in to the auth and settings areas (`LoginMethod::ClaudeAgentSdk`,
     /// `CredentialSlot::sdk`, `StartLogin::draft`, `SaveProvider::sign_in`, `FetchProviderModels::sign_in`), which an
     /// earlier peer cannot decode (it denies unknown variants and fields).
-    pub const CURRENT: Self = Self(54);
+    /// Version 55 adds `ThreadCleanupFeature::closed_lane_archive_after_days`, which an earlier peer cannot decode (it
+    /// denies unknown fields).
+    pub const CURRENT: Self = Self(55);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

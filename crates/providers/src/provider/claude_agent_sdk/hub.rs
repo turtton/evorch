@@ -25,6 +25,10 @@ use std::{
 
 use sandbox::SpawnLedger;
 
+mod restart_stop;
+use restart_stop::holds_stopping_marker;
+pub use restart_stop::{RestartStop, RestartStopping, begin_restart_stop};
+
 use super::{
     intent::{self, IntentKey},
     session::{BridgeSession, LinuxProc, ProcSource, RetireError, Retired},
@@ -560,6 +564,10 @@ fn is_deleted(run_id: &str) -> bool {
     deleted().as_ref().is_some_and(|runs| runs.contains(run_id))
 }
 
+fn stopping_error(run_id: &str) -> String {
+    format!("{run_id}: the core is stopping for a restart: no Claude Agent SDK session is taken")
+}
+
 fn deleted_error(run_id: &str) -> String {
     format!("{run_id} was deleted with its thread: nothing more is started for it")
 }
@@ -641,6 +649,11 @@ fn ended() -> MutexGuard<'static, Option<HashMap<String, End>>> {
 /// A stale directory could not be removed. The services are installed regardless.
 pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Result<usize> {
     let swept = sweep_stale_sessions(base);
+    // A core that is installed is not stopping: matters for a second core in one process (tests).
+    {
+        let _slots = table();
+        RESTART_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     *HOST.write().unwrap_or_else(PoisonError::into_inner) = Some(HostServices {
         ledger,
         work_root: base.join(std::process::id().to_string()),
@@ -1123,7 +1136,15 @@ impl Drop for RunSession {
 enum Slot {
     Idle(Box<RunSession>),
     Busy,
+    /// The core is stopping for a restart and an owner still holds the run's session (or the
+    /// request that had it): the marker can be neither lent nor given back, and only that owner's
+    /// [`Reservation`] removes it once the session is handed to its drop.
+    Stopping,
 }
+
+/// Set (under the table's lock) once a clean stop of the core began: nothing is taken from the
+/// table any more. A new core in the same process (tests) resets it in [`install_host_services`].
+static RESTART_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn table() -> MutexGuard<'static, Option<HashMap<String, Slot>>> {
     SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1150,6 +1171,8 @@ enum Refusal {
     Ending,
     /// The run's thread was deleted: nothing is started for it again.
     Deleted(String),
+    /// The core is stopping for a restart: nothing is taken any more.
+    Stopping(String),
 }
 
 /// The longest a request waits for the end of its run to be carried out. A safety valve for a
@@ -1173,7 +1196,9 @@ pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
             done.as_mut().enable();
             match try_take(run_id) {
                 Ok(taken) => return Ok(taken),
-                Err(Refusal::Busy(message) | Refusal::Deleted(message)) => return Err(message),
+                Err(
+                    Refusal::Busy(message) | Refusal::Deleted(message) | Refusal::Stopping(message),
+                ) => return Err(message),
                 Err(Refusal::Ending) => done.await,
             }
         }
@@ -1185,6 +1210,9 @@ pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
 
 fn try_take(run_id: &str) -> Result<(Reservation, Taken), Refusal> {
     let mut guard = table();
+    if RESTART_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(Refusal::Stopping(stopping_error(run_id)));
+    }
     if is_deleted(run_id) {
         return Err(Refusal::Deleted(deleted_error(run_id)));
     }
@@ -1201,6 +1229,10 @@ fn try_take(run_id: &str) -> Result<(Reservation, Taken), Refusal> {
             return Err(Refusal::Busy(format!(
                 "{run_id} already has a request in flight"
             )));
+        }
+        Some(Slot::Stopping) => {
+            slots.insert(run_id.to_owned(), Slot::Stopping);
+            return Err(Refusal::Stopping(stopping_error(run_id)));
         }
         Some(Slot::Idle(session)) => Taken::Session(session),
         None => Taken::Absent,
@@ -1239,6 +1271,13 @@ impl Reservation {
                             .insert(self.run_id.clone(), fork);
                     }
                     None
+                }
+                Some(Slot::Stopping) => {
+                    // The core is stopping: the marker is not turned back into a session. This
+                    // reservation keeps owning it until the session is dropped below, and its
+                    // own drop then removes the marker and carries out an end that was published.
+                    self.armed = true;
+                    Some(session)
                 }
                 _ => Some(session),
             }
@@ -1557,7 +1596,7 @@ impl Drop for Reservation {
         if self.armed {
             let mut guard = table();
             if let Some(slots) = guard.as_mut()
-                && matches!(slots.get(&self.run_id), Some(Slot::Busy))
+                && matches!(slots.get(&self.run_id), Some(Slot::Busy | Slot::Stopping))
             {
                 slots.remove(&self.run_id);
             }
@@ -1699,15 +1738,26 @@ fn end_run(run_id: &str, end: End) {
             }
         })
         .or_insert(end);
-    let slot = {
+    let (slot, stopping) = {
         let mut guard = table();
         // Removed with the slot, under its lock: a session put back after this finds no slot
         // and publishes nothing, and a fork that began before this is withdrawn below.
         forget_fork_point(run_id);
-        guard.as_mut().and_then(|slots| slots.remove(run_id))
+        let slots = guard.as_mut();
+        // A stop of the core still has an owner for this run: its marker stays (no end of the
+        // directory runs before the owner is done) and the end waits in `ENDED` for the owner's
+        // session or reservation, whichever is dropped last.
+        if slots
+            .as_ref()
+            .is_some_and(|slots| matches!(slots.get(run_id), Some(Slot::Stopping)))
+        {
+            (None, true)
+        } else {
+            (slots.and_then(|slots| slots.remove(run_id)), false)
+        }
     };
     withdraw_auxiliary(run_id);
-    if slot.is_some() {
+    if slot.is_some() || stopping {
         // The session's own drop ends the copy once its processes are confirmed gone; it marks
         // the end itself, before `mark` is let go.
         drop(slot);
@@ -1777,6 +1827,7 @@ fn wait_run_stopped(run_id: &str) {
     // request of the run.
     if cancelled
         && is_deleted(run_id)
+        && !holds_stopping_marker(run_id)
         && let Some(host) = host_services()
         && let Err(error) = host.run_dir(run_id).reclaim(End::Deleted)
     {
@@ -2206,16 +2257,132 @@ mod tests {
         assert!(register_auxiliary(run_id, std::sync::Arc::new(withdraw)).is_err());
     }
 
-    /// A run holding a boundary record, a transcript copy and a staged candidate that is still
-    /// stopping: its stop is held until `finish` is sent, and ends with one last write into the
-    /// candidate's directory and the removal of that directory.
-    fn run_with_a_stopping_candidate(run_id: &str) -> (RunDir, tokio::sync::oneshot::Sender<()>) {
+    /// Installs the host services over a temporary directory, once for the test process.
+    fn install_base() {
         static BASE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         BASE.get_or_init(|| {
             let base = tempfile::tempdir().unwrap();
             install_host_services(SpawnLedger::new(), base.path()).unwrap();
             base
         });
+    }
+
+    /// Lowers the stop latch when a test that raised it ends, however it ends.
+    struct LatchReset;
+
+    impl Drop for LatchReset {
+        fn drop(&mut self) {
+            let _slots = table();
+            RESTART_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn far() -> tokio::time::Instant {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(3600)
+    }
+
+    fn is_stopping_refusal<T>(taken: Result<T, Refusal>) -> bool {
+        matches!(taken, Err(Refusal::Stopping(_)))
+    }
+
+    // Given: runs that hold a slot (one in flight) when the stop begins
+    // When: a new run and the run in flight ask for their slot after that, and again once the
+    //       slots are marked
+    // Then: every one is refused as stopping, whatever the run
+    #[tokio::test]
+    async fn nothing_is_taken_once_the_stop_began() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        install_base();
+        let _reset = LatchReset;
+        let held = "stop-u1-held";
+        let (reservation, _) = take(held).await.unwrap();
+
+        let stopping = begin_restart_stop();
+        assert!(is_stopping_refusal(try_take("stop-u1-new")));
+        assert!(is_stopping_refusal(try_take(held)));
+        assert!(take("stop-u1-new").await.is_err());
+        let stop = stopping.finish(far()).await;
+        assert!(holds_stopping_marker(held));
+        assert!(
+            is_stopping_refusal(try_take(held)),
+            "a marker is not lent either"
+        );
+        assert_eq!(stop.unconfirmed().keys().collect::<Vec<_>>(), [held]);
+        drop(stop);
+        drop(reservation);
+    }
+
+    // Given: one run in flight and one that released its slot after the stop began
+    // When: the stop finishes, then the run in flight is released
+    // Then: both are unconfirmed, each for its own reason; the run in flight keeps a marker
+    //       nobody can take until its owner is done, and the table is empty after that
+    #[tokio::test]
+    async fn a_run_in_flight_or_gone_is_not_confirmed_and_its_owner_keeps_the_marker() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        install_base();
+        let _reset = LatchReset;
+        let (held, gone) = ("stop-u2-held", "stop-u2-gone");
+        let (held_slot, _) = take(held).await.unwrap();
+        let (gone_slot, _) = take(gone).await.unwrap();
+
+        let stopping = begin_restart_stop();
+        drop(gone_slot);
+        let stop = stopping.finish(far()).await;
+
+        let unconfirmed = stop.unconfirmed();
+        assert_eq!(unconfirmed.len(), 2);
+        assert!(unconfirmed[held].contains("still held its session"));
+        assert!(unconfirmed[gone].contains("was gone"));
+        assert!(stop.confirmed_runs().is_empty());
+        assert!(holds_stopping_marker(held));
+        assert!(!holds_stopping_marker(gone));
+        drop(held_slot);
+        assert!(!holds_stopping_marker(held), "the owner released it");
+        assert!(
+            !table()
+                .as_ref()
+                .is_some_and(|slots| slots.contains_key(held))
+        );
+    }
+
+    // Given: a run whose owner holds its marker during a stop, with a copy on disk
+    // When: the run is ended as terminal and then deleted (the notices overlap) while the owner
+    //       still holds the marker
+    // Then: the marker and the copy stay through both, and the owner's release ends the run as
+    //       deleted: the copy goes only after the owner
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overlapping_ends_leave_the_marker_and_the_copy_to_the_owner() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        install_base();
+        let _reset = LatchReset;
+        let run_id = "stop-u3-run";
+        let run = host_services().unwrap().run_dir(run_id);
+        std::fs::create_dir_all(&run.0).unwrap();
+        let record = run.0.join("binding.json");
+        std::fs::write(&record, b"{}").unwrap();
+        let (owner, _) = take(run_id).await.unwrap();
+        let stop = begin_restart_stop().finish(far()).await;
+        assert!(holds_stopping_marker(run_id));
+
+        release_run(run_id);
+        assert!(holds_stopping_marker(run_id), "a terminal end keeps it");
+        assert!(record.exists());
+        forget_run(run_id);
+        assert!(holds_stopping_marker(run_id), "a deletion keeps it too");
+        assert!(record.exists(), "nothing ended the copy before its owner");
+
+        drop(owner);
+        wait_retired().await;
+        assert!(!holds_stopping_marker(run_id));
+        assert!(!record.exists(), "the owner's release ended the run");
+        drop(stop);
+    }
+
+    /// A run holding a boundary record, a transcript copy and a staged candidate that is still
+    /// stopping: its stop is held until `finish` is sent, and ends with one last write into the
+    /// candidate's directory and the removal of that directory.
+    fn run_with_a_stopping_candidate(run_id: &str) -> (RunDir, tokio::sync::oneshot::Sender<()>) {
+        install_base();
         let run = host_services().unwrap().run_dir(run_id);
         let candidate = run.candidate("candidate-session");
         std::fs::create_dir_all(run.config_dir()).unwrap();
@@ -2394,7 +2561,7 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
     {
         let guard = table();
         match guard.as_ref().and_then(|slots| slots.get(run_id)) {
-            Some(Slot::Busy) => {
+            Some(Slot::Busy | Slot::Stopping) => {
                 return Err(UnsentError::Busy {
                     run_id: run_id.to_owned(),
                 });

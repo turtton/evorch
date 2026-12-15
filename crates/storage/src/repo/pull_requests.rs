@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
 use crate::pull_requests::{
-    AutoLinkOutcome, AutoLinkPullRequest, CandidatePresented, CandidateState, InheritanceReason,
-    LinkEnd, LinkEndReason, LinkOrigin, LinkPullRequest, LinkReceipt, LinkSource,
-    LocalHeadObservation, NewPullRequestCandidate, NotificationKey, PULL_REQUEST_CANDIDATES_MAX,
-    PULL_REQUEST_ID_MAX_BYTES, PULL_REQUEST_LIST_MAX, PULL_REQUEST_NOTIFICATION_KIND_MAX_BYTES,
-    PULL_REQUEST_NOTIFIED_MAX, PullRequestCandidate, PullRequestKey, PullRequestLink,
-    PullRequestProvider, PullRequestRejection, ThreadPullRequestState, UnlinkReceipt, invalid,
-    link_source_id_is_valid,
+    AutoLinkOutcome, AutoLinkPullRequest, CandidatePresented, CandidateState, ClassifiedLinks,
+    InheritanceReason, LinkEnd, LinkEndReason, LinkOrigin, LinkPullRequest, LinkReceipt,
+    LinkSource, LocalHeadObservation, NewPullRequestCandidate, NotificationKey,
+    PULL_REQUEST_CANDIDATES_MAX, PULL_REQUEST_ID_MAX_BYTES, PULL_REQUEST_LIST_MAX,
+    PULL_REQUEST_NOTIFICATION_KIND_MAX_BYTES, PULL_REQUEST_NOTIFIED_MAX, PullRequestCandidate,
+    PullRequestKey, PullRequestLink, PullRequestProvider, PullRequestRejection,
+    ThreadPullRequestState, UnlinkReceipt, invalid, link_source_id_is_valid,
 };
 
 pub(crate) mod inheritance;
@@ -589,11 +589,53 @@ pub(crate) fn active_links(
            AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones) \
            AND NOT EXISTS (SELECT 1 FROM threads AS t WHERE t.thread_id = l.thread_id \
                            AND t.archived = 1) \
+           AND NOT EXISTS (SELECT 1 FROM lanes AS x WHERE x.thread_id = l.thread_id \
+                           AND x.explicit_close_at_ns IS NOT NULL) \
          ORDER BY link_id LIMIT ?2"
     ))?;
     Ok(statement
         .query_map(params![after_link_id, limit], link_from_row)?
         .collect::<Result<_, _>>()?)
+}
+
+/// One page of the active links, split by whether an explicit lane close holds them. The cursor and
+/// `full` come from the rows before the split, so a page made only of held links still advances.
+pub(crate) fn classified_links(
+    conn: &Connection,
+    after_link_id: u64,
+    limit: usize,
+) -> Result<ClassifiedLinks, StorageError> {
+    let limit = i64::try_from(limit.clamp(1, PULL_REQUEST_LIST_MAX)).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare(&format!(
+        "SELECT {LINK_COLUMNS}, \
+                EXISTS (SELECT 1 FROM lanes AS x WHERE x.thread_id = l.thread_id \
+                        AND x.explicit_close_at_ns IS NOT NULL) \
+         FROM thread_pull_requests AS l \
+         WHERE superseded_at_ns IS NULL AND link_id > ?1 \
+           AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones) \
+           AND NOT EXISTS (SELECT 1 FROM threads AS t WHERE t.thread_id = l.thread_id \
+                           AND t.archived = 1) \
+         ORDER BY link_id LIMIT ?2"
+    ))?;
+    let rows = statement
+        .query_map(params![after_link_id, limit], |row| {
+            Ok((link_from_row(row)?, row.get::<_, bool>(15)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut page = ClassifiedLinks {
+        monitored: Vec::new(),
+        held: false,
+        last_link_id: rows.last().map(|(link, _)| link.link_id),
+        full: i64::try_from(rows.len()).is_ok_and(|n| n == limit),
+    };
+    for (link, held) in rows {
+        if held {
+            page.held = true;
+        } else {
+            page.monitored.push(link);
+        }
+    }
+    Ok(page)
 }
 
 fn valid_commit(field: &'static str, sha: &str) -> Result<String, StorageError> {

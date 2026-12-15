@@ -1122,28 +1122,39 @@ impl Projection {
                 next.approvals.insert(a.id.as_str().to_owned(), a);
             }
         }
+        // `collect` computed every revision from the finished summary, and nothing changed a
+        // run or a thread since, so only what a pending approval changes is computed again.
+        // Keep it so: a new step that edits `next.runs` or `next.threads` before this point has
+        // to compute its own revisions.
+        let mut pending_runs = std::collections::BTreeSet::new();
+        let mut pending_by_thread: BTreeMap<&str, u32> = BTreeMap::new();
+        for approval in next
+            .approvals
+            .values()
+            .filter(|a| a.state == ApprovalState::Pending)
+        {
+            pending_runs.insert(approval.run.as_str());
+            *pending_by_thread
+                .entry(approval.thread.as_str())
+                .or_default() += 1;
+        }
         for run in next.runs.values_mut() {
-            if next
-                .approvals
-                .values()
-                .any(|a| a.run == run.id && a.state == ApprovalState::Pending)
-            {
+            if pending_runs.contains(run.id.as_str()) {
                 await_approval(run);
+                run.revision = Revision(0);
+                run.revision = queries::revision(&run);
             }
-            run.revision = Revision(0);
-            run.revision = queries::revision(&run);
         }
         for thread in next.threads.values_mut() {
-            thread.pending_approvals = next
-                .approvals
-                .values()
-                .filter(|a| a.thread == thread.summary.id && a.state == ApprovalState::Pending)
-                .count() as u32;
+            thread.pending_approvals = pending_by_thread
+                .get(thread.summary.id.as_str())
+                .copied()
+                .unwrap_or_default();
             if thread.pending_approvals > 0 {
                 thread.summary.state = ThreadState::WaitingForApproval;
+                thread.summary.revision = Revision(0);
+                thread.summary.revision = queries::revision(&thread.summary);
             }
-            thread.summary.revision = Revision(0);
-            thread.summary.revision = queries::revision(&thread.summary);
         }
         let mut changes = Vec::new();
         // Per question whose target moved: the thread/project scopes that no

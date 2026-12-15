@@ -4167,3 +4167,6 @@ mod compaction_live;
 
 #[path = "projection/system_stats_tests.rs"]
 mod system_stats;
+
+#[path = "projection/refresh_sequence_tests.rs"]
+mod refresh_sequence;

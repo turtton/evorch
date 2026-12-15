@@ -26,6 +26,7 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
         },
         thread_cleanup: ThreadCleanupFeature {
             auto_archive_after_days: 0,
+            closed_lane_archive_after_days: 1,
             archived_delete_after_days: 0,
         },
         self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {

@@ -35,8 +35,19 @@ async fn the_core_saves_connection_diagnostics_and_nothing_a_tool_logged() {
         target: "thread_retention::online",
         thread = "thread-held",
         reason = "ClosureMemberBudget",
-        permanent = true,
+        budget = true,
         "online retention candidate held"
+    );
+    tracing::info!(
+        target: "thread_retention::online",
+        thread = "thread-over",
+        stage = "prepare",
+        reason = "TaskBudget",
+        table = "tasks",
+        key = "parent_run_id",
+        limit = 0_u64,
+        used = 1_u64,
+        "online retention budget exceeded"
     );
     tracing::debug!(target: "thread_retention::online", note = "sk-live-online-debug", "quiet");
     tracing::info!(target: "thread_retention", holds = "sk-live-0123456789", "auto archive tick");
@@ -104,10 +115,25 @@ async fn the_core_saves_connection_diagnostics_and_nothing_a_tool_logged() {
         text.contains("online retention candidate held")
             && text.contains("thread=\"thread-held\"")
             && text.contains("reason=\"ClosureMemberBudget\"")
-            && text.contains("permanent=true")
+            && text.contains("budget=true")
             && !text.contains("sk-live-online-debug"),
         "{text}"
     );
+    let over = text
+        .lines()
+        .find(|line| line.contains("online retention budget exceeded"))
+        .unwrap_or_else(|| panic!("no budget line: {text}"));
+    for expected in [
+        "thread=\"thread-over\"",
+        "stage=\"prepare\"",
+        "reason=\"TaskBudget\"",
+        "table=\"tasks\"",
+        "key=\"parent_run_id\"",
+        "limit=0",
+        "used=1",
+    ] {
+        assert!(over.contains(expected), "{expected}: {over}");
+    }
     assert!(
         !text.contains("auto archive tick") && !text.contains("retention failed"),
         "{text}"

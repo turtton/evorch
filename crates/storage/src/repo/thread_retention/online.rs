@@ -3,7 +3,7 @@
 use super::closure::{Expansion, Neighbor, NodeKind, Position, expand_node};
 use crate::thread_retention::{
     ConfirmedFamily, LegacyArchivedPolicy, NANOS_PER_DAY,
-    decision::{self, DecisionBudget, FamilyMember, Verdict},
+    decision::{self, DecisionBudget, DecisionStats, FamilyMember, Verdict},
     online::{CommitFence, OnlineBudget, OnlineClosure, OnlineOutcome, OnlineRequest},
 };
 use crate::{Database, StorageError};
@@ -17,7 +17,31 @@ mod tests;
 type Check<T> = Result<T, Error>;
 enum Error {
     Hold(&'static str),
+    /// A budget ran out. The outcome is the same hold as `Hold`; the details are logged.
+    Over(Box<Over>),
     Storage(StorageError),
+}
+/// Where a budget was exceeded, for one diagnostic line. It never changes the outcome.
+struct Over {
+    reason: &'static str,
+    table: &'static str,
+    key: &'static str,
+    measure: Measure,
+    /// Rows the meter had counted per table and key when the budget ran out.
+    tally: Vec<(&'static str, &'static str, u64)>,
+}
+enum Measure {
+    /// One limit and the value that exceeded it.
+    Count {
+        limit: u64,
+        used: u64,
+        step: Option<u32>,
+    },
+    /// The decision's own limits and what it had read; it has no single limit.
+    Decision {
+        budget: DecisionBudget,
+        stats: DecisionStats,
+    },
 }
 impl From<StorageError> for Error {
     fn from(e: StorageError) -> Self {
@@ -32,6 +56,65 @@ impl From<rusqlite::Error> for Error {
 fn held<T>(reason: &'static str) -> Check<T> {
     Err(Error::Hold(reason))
 }
+fn count_over<T>(
+    reason: &'static str,
+    (table, key): (&'static str, &'static str),
+    (limit, used): (u64, u64),
+    step: Option<u32>,
+    tally: Vec<(&'static str, &'static str, u64)>,
+) -> Check<T> {
+    Err(Error::Over(Box::new(Over {
+        reason,
+        table,
+        key,
+        measure: Measure::Count { limit, used, step },
+        tally,
+    })))
+}
+/// One line per exceeded budget: fixed codes, numbers and the thread ID only.
+fn log_over(seed: &str, stage: &'static str, over: &Over) {
+    let Over {
+        reason,
+        table,
+        key,
+        measure,
+        tally,
+    } = over;
+    match measure {
+        Measure::Count { limit, used, step } => tracing::info!(
+            target: "thread_retention::online",
+            thread = seed,
+            stage,
+            reason,
+            table,
+            key,
+            limit,
+            used,
+            step = ?step,
+            tally = ?tally,
+            "online retention budget exceeded"
+        ),
+        Measure::Decision { budget, stats } => tracing::info!(
+            target: "thread_retention::online",
+            thread = seed,
+            stage,
+            reason,
+            table,
+            key,
+            family_entries_limit = budget.family_entries,
+            tail_rows_per_run_limit = budget.tail_rows_per_run,
+            tail_rows_limit = budget.tail_rows,
+            goal_decodes_limit = budget.goal_decodes,
+            decode_bytes_limit = budget.decode_bytes,
+            statements = stats.statements,
+            tail_rows = stats.tail_rows,
+            decode_bytes = stats.decode_bytes,
+            goal_decodes = stats.goal_decodes,
+            tally = ?tally,
+            "online retention budget exceeded"
+        ),
+    }
+}
 
 /// Costs matching rows BEFORE filters/joins or trigger writes. LIMIT applies to
 /// the indexed key, not to matching rows after an unbounded predicate. Shape
@@ -42,6 +125,7 @@ struct Meter<'a> {
     rows: usize,
     bytes: u64,
     shapes: BTreeMap<&'static str, String>,
+    tally: BTreeMap<(&'static str, &'static str), u64>,
 }
 impl<'a> Meter<'a> {
     fn new(conn: &'a Connection, budget: OnlineBudget) -> Self {
@@ -51,9 +135,13 @@ impl<'a> Meter<'a> {
             rows: 0,
             bytes: 0,
             shapes: BTreeMap::new(),
+            tally: BTreeMap::new(),
         }
     }
-    fn probe(&mut self, table: &'static str, key: &str, id: &str) -> Check<()> {
+    fn tally(&self) -> Vec<(&'static str, &'static str, u64)> {
+        self.tally.iter().map(|(&(t, k), &n)| (t, k, n)).collect()
+    }
+    fn probe(&mut self, table: &'static str, key: &'static str, id: &str) -> Check<()> {
         let shape = if let Some(s) = self.shapes.get(table) {
             s.clone()
         } else {
@@ -79,15 +167,38 @@ impl<'a> Meter<'a> {
         for row in rows {
             self.rows += 1;
             self.bytes = self.bytes.saturating_add(row?);
+            *self.tally.entry((table, key)).or_default() += 1;
             if self.rows > self.budget.side_effect_rows {
-                return held("SideEffectRowBudget");
+                return count_over(
+                    "SideEffectRowBudget",
+                    (table, key),
+                    (self.budget.side_effect_rows as u64, self.rows as u64),
+                    None,
+                    self.tally(),
+                );
             }
             if self.bytes > self.budget.side_effect_bytes {
-                return held("SideEffectByteBudget");
+                return count_over(
+                    "SideEffectByteBudget",
+                    (table, key),
+                    (self.budget.side_effect_bytes, self.bytes),
+                    None,
+                    self.tally(),
+                );
             }
         }
         Ok(())
     }
+}
+/// Why the sink of `closure` stopped the expansion of one node.
+enum Stop {
+    Unresolved,
+    Over {
+        reason: &'static str,
+        key: &'static str,
+        limit: u64,
+        used: u64,
+    },
 }
 fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineClosure> {
     let deleted: bool = conn.query_row(
@@ -134,7 +245,7 @@ fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineC
                 }
             }
         }
-        let mut hold = None;
+        let mut hold: Option<Stop> = None;
         let outcome = expand_node(
             conn,
             kind,
@@ -145,18 +256,28 @@ fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineC
             &mut |neighbor| {
                 let (kind, id, inserted) = match neighbor {
                     Neighbor::Gone(_) => {
-                        hold = Some("FamilyUnresolved");
+                        hold = Some(Stop::Unresolved);
                         return Ok(false);
                     }
                     Neighbor::Thread(id) => (NodeKind::Thread, id.clone(), threads.insert(id)),
                     Neighbor::Run(id) => (NodeKind::Run, id.clone(), runs.insert(id)),
                 };
                 if threads.len() + runs.len() > budget.members.min(1_024) {
-                    hold = Some("ClosureMemberBudget");
+                    hold = Some(Stop::Over {
+                        reason: "ClosureMemberBudget",
+                        key: "members",
+                        limit: budget.members.min(1_024) as u64,
+                        used: (threads.len() + runs.len()) as u64,
+                    });
                     return Ok(false);
                 }
                 if id.len() as u64 > budget.side_effect_bytes {
-                    hold = Some("SideEffectByteBudget");
+                    hold = Some(Stop::Over {
+                        reason: "SideEffectByteBudget",
+                        key: "member_id",
+                        limit: budget.side_effect_bytes,
+                        used: id.len() as u64,
+                    });
                     return Ok(false);
                 }
                 if inserted {
@@ -165,11 +286,36 @@ fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineC
                 Ok(true)
             },
         )?;
-        if let Some(reason) = hold {
-            return held(reason);
+        match hold {
+            Some(Stop::Unresolved) => return held("FamilyUnresolved"),
+            Some(Stop::Over {
+                reason,
+                key,
+                limit,
+                used,
+            }) => {
+                return count_over(
+                    reason,
+                    ("closure", key),
+                    (limit, used),
+                    None,
+                    support.tally(),
+                );
+            }
+            None => {}
         }
-        if matches!(outcome, Expansion::Budget(_)) {
-            return held("ClosureEdgeBudget");
+        if let Expansion::Budget(position) = outcome {
+            let table = match kind {
+                NodeKind::Thread => "thread",
+                NodeKind::Run => "run",
+            };
+            return count_over(
+                "ClosureEdgeBudget",
+                (table, "edges"),
+                (budget.edges, edges),
+                Some(position.step),
+                support.tally(),
+            );
         }
     }
     Ok(OnlineClosure {
@@ -186,7 +332,11 @@ impl Database {
         budget: OnlineBudget,
     ) -> Result<OnlineOutcome, StorageError> {
         let tx = self.conn.unchecked_transaction()?;
-        result(closure(&tx, seed, budget).map(OnlineOutcome::Ready))
+        result(
+            closure(&tx, seed, budget).map(OnlineOutcome::Ready),
+            seed,
+            "closure",
+        )
     }
     /// Read-only common preflight. The owner checks authority and durable root
     /// binding before calling, and never treats this answer as commit permission.
@@ -196,13 +346,25 @@ impl Database {
         budget: OnlineBudget,
     ) -> Result<OnlineOutcome, StorageError> {
         let tx = self.conn.unchecked_transaction()?;
-        result(check(&tx, request, budget).map(|(c, _)| OnlineOutcome::Ready(c)))
+        result(
+            check(&tx, request, budget).map(|(c, _)| OnlineOutcome::Ready(c)),
+            &request.seed,
+            "prepare",
+        )
     }
 }
-fn result(r: Check<OnlineOutcome>) -> Result<OnlineOutcome, StorageError> {
+fn result(
+    r: Check<OnlineOutcome>,
+    seed: &str,
+    stage: &'static str,
+) -> Result<OnlineOutcome, StorageError> {
     match r {
         Ok(o) => Ok(o),
         Err(Error::Hold(h)) => Ok(OnlineOutcome::Hold(h)),
+        Err(Error::Over(over)) => {
+            log_over(seed, stage, &over);
+            Ok(OnlineOutcome::Hold(over.reason))
+        }
         Err(Error::Storage(e)) => Err(e),
     }
 }
@@ -353,14 +515,33 @@ fn check(
             meter.bytes = meter.bytes.saturating_add(id.len() as u64 + 128);
             tasks.insert(id);
             meter.rows += 1;
+            *meter.tally.entry(("tasks", "parent_run_id")).or_default() += 1;
             if meter.rows > budget.side_effect_rows {
-                return held("SideEffectRowBudget");
+                return count_over(
+                    "SideEffectRowBudget",
+                    ("tasks", "parent_run_id"),
+                    (budget.side_effect_rows as u64, meter.rows as u64),
+                    None,
+                    meter.tally(),
+                );
             }
             if tasks.len() > budget.tasks {
-                return held("TaskBudget");
+                return count_over(
+                    "TaskBudget",
+                    ("tasks", "parent_run_id"),
+                    (budget.tasks as u64, tasks.len() as u64),
+                    None,
+                    meter.tally(),
+                );
             }
             if meter.bytes > budget.side_effect_bytes {
-                return held("SideEffectByteBudget");
+                return count_over(
+                    "SideEffectByteBudget",
+                    ("tasks", "parent_run_id"),
+                    (budget.side_effect_bytes, meter.bytes),
+                    None,
+                    meter.tally(),
+                );
             }
         }
     }
@@ -368,17 +549,36 @@ fn check(
         .rows
         .saturating_add(actual.threads.len() * 2 + actual.runs.len() + 1);
     if meter.rows > budget.side_effect_rows {
-        return held("SideEffectRowBudget");
+        return count_over(
+            "SideEffectRowBudget",
+            ("tombstones", "estimate"),
+            (budget.side_effect_rows as u64, meter.rows as u64),
+            None,
+            meter.tally(),
+        );
     }
     let Some(first) = family.first_mut() else {
         return held("FamilyUnresolved");
     };
     // Plan C consumes the union, not a second run→thread graph.
     first.runs = actual.runs.clone();
-    let decision =
-        decision::decide_on_connection(conn, &family, cutoff, &DecisionBudget::default())?;
+    let decision_budget = DecisionBudget::default();
+    let decision = decision::decide_on_connection(conn, &family, cutoff, &decision_budget)?;
     if let Verdict::Hold(reason) = decision.verdict {
-        return held(reason.reason());
+        let reason = reason.reason();
+        if reason.ends_with("Budget") {
+            return Err(Error::Over(Box::new(Over {
+                reason,
+                table: "decision",
+                key: reason,
+                measure: Measure::Decision {
+                    budget: decision_budget,
+                    stats: decision.stats,
+                },
+                tally: meter.tally(),
+            })));
+        }
+        return held(reason);
     }
     Ok((actual, tasks.into_iter().collect()))
 }
@@ -393,6 +593,10 @@ pub(crate) fn confirm(
     let (actual, tasks) = match check(&tx, request, budget) {
         Ok(v) => v,
         Err(Error::Hold(h)) => return Ok(OnlineOutcome::Hold(h)),
+        Err(Error::Over(over)) => {
+            log_over(&request.seed, "confirm", &over);
+            return Ok(OnlineOutcome::Hold(over.reason));
+        }
         Err(Error::Storage(e)) => return Err(e),
     };
     let Some(mut seal) = fence.try_seal() else {

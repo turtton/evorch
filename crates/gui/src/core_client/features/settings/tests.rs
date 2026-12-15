@@ -1836,6 +1836,7 @@ pub(in crate::core_client::features) fn feature_view(
         },
         thread_cleanup: ThreadCleanupFeature {
             auto_archive_after_days: 0,
+            closed_lane_archive_after_days: 1,
             archived_delete_after_days: 0,
         },
         self_improvement: workbench_protocol::namespaces::settings::SelfImprovementFeature {
@@ -4515,4 +4516,32 @@ mod keyring_duplicate {
         screen.get_by_role_and_label(Role::TextInput, "Keyring account");
         assert!(!warned(&screen));
     }
+}
+
+// Given: the Features modal on a view whose Thread cleanup archives closed lanes after 1 day
+// When: nothing is touched, then the closed-lane switch is turned off and saved
+// Then: the untouched draft changes nothing, and the save sends the Thread cleanup section with
+//       only the closed-lane days at 0
+#[test]
+fn switching_off_archiving_of_closed_lanes_saves_only_that_value() {
+    let mut screen = features_loaded();
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Archive closed lanes")
+        .scroll_to_me();
+    screen.run_steps(6);
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Archive closed lanes")
+        .click();
+    screen.run_steps(4);
+    screen.get_by_label("Save").click();
+    let sent = asked(&mut screen);
+    assert_eq!(sent.len(), 1);
+    let SettingsCommand::SaveFeatureSettings(save) = settings_command(&sent[0]) else {
+        panic!("a feature save was expected");
+    };
+    let cleanup = save.changes.thread_cleanup.expect("the cleanup section");
+    assert_eq!(cleanup.closed_lane_archive_after_days, 0);
+    assert_eq!(cleanup.auto_archive_after_days, 0);
+    assert_eq!(cleanup.archived_delete_after_days, 0);
+    assert!(save.changes.pull_requests.is_none());
 }

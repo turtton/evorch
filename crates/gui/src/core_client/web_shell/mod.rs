@@ -302,6 +302,7 @@ pub struct WebShell {
     edited: Option<(String, sheet::Outcome)>,
     /// The project and thread the address was last made to match.
     seen: Option<Selection>,
+    pub(super) thread_lists: compact::ThreadLists,
 }
 
 type Selection = (Option<ProjectId>, Option<ThreadId>);
@@ -318,6 +319,7 @@ impl Default for WebShell {
             generation: 0,
             edited: None,
             seen: None,
+            thread_lists: Default::default(),
         }
     }
 }

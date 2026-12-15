@@ -512,3 +512,339 @@ fn future_reminder_on_family_member_blocks_online_confirmation_after_preflight()
     // A second registration can't resurrect a tombstoned family member.
     assert!(crate::repo::reminders::create(&db.conn, &request, 0).is_err());
 }
+
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+/// The budget diagnostic lines the run wrote, one string per line.
+fn over_lines<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, run);
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines = text
+        .lines()
+        .filter(|l| l.contains("online retention budget exceeded"))
+        .map(str::to_owned)
+        .collect();
+    (value, lines)
+}
+/// A field of a diagnostic line: the text after `name=` up to the next space (`tally`, the
+/// last field, runs to the end of the line).
+fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let rest = line.split_once(&format!(" {name}="))?.1;
+    Some(if name == "tally" {
+        rest
+    } else {
+        rest.split(' ').next().unwrap()
+    })
+}
+fn assert_fields(line: &str, expected: &[(&str, &str)]) {
+    for (name, value) in expected {
+        assert_eq!(field(line, name), Some(*value), "{name}: {line}");
+    }
+}
+#[derive(Clone, Copy)]
+enum Entry {
+    Closure,
+    Prepare,
+    Confirm,
+}
+impl Entry {
+    fn stage(self) -> &'static str {
+        match self {
+            Self::Closure => "\"closure\"",
+            Self::Prepare => "\"prepare\"",
+            Self::Confirm => "\"confirm\"",
+        }
+    }
+}
+/// Runs one entry point with `budget`: it holds with `reason`, writes exactly one diagnostic
+/// line, and (confirm) leaves no tombstone and no seal.
+fn over_at(
+    db: &Database,
+    req: &OnlineRequest,
+    budget: OnlineBudget,
+    reason: &'static str,
+    entry: Entry,
+) -> String {
+    let (outcome, lines) = over_lines(|| match entry {
+        Entry::Closure => db.retention_online_closure(&req.seed, budget).unwrap(),
+        Entry::Prepare => db.retention_online_prepare(req, budget).unwrap(),
+        Entry::Confirm => {
+            let fence = Fence::default();
+            let outcome = confirm(&db.conn, req, budget, &fence).unwrap();
+            assert!(db.tombstones().unwrap().is_empty());
+            assert_eq!(fence.published.load(Ordering::SeqCst), 0);
+            assert_eq!(fence.seals.load(Ordering::SeqCst), 0);
+            outcome
+        }
+    });
+    assert_eq!(outcome, OnlineOutcome::Hold(reason));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = lines.into_iter().next().unwrap();
+    assert_fields(
+        &line,
+        &[
+            ("thread", "\"a\""),
+            ("stage", entry.stage()),
+            ("reason", &format!("\"{reason}\"")),
+        ],
+    );
+    line
+}
+#[test]
+fn an_exceeded_budget_writes_one_line_with_its_limit_and_use_at_every_entry() {
+    let (db, req) = fixture();
+    let all = [Entry::Closure, Entry::Prepare, Entry::Confirm];
+    type Case<'a> = (OnlineBudget, &'a str, [(&'a str, String); 5]);
+    let mut cases: Vec<Case> = Vec::new();
+    let text = |s: &str| format!("\"{s}\"");
+    cases.push((
+        OnlineBudget {
+            members: 1,
+            ..Default::default()
+        },
+        "ClosureMemberBudget",
+        [
+            ("table", text("closure")),
+            ("key", text("members")),
+            ("limit", "1".into()),
+            ("used", "2".into()), // `a` and `ra`
+            ("tally", "[]".into()),
+        ],
+    ));
+    cases.push((
+        OnlineBudget {
+            edges: 1,
+            ..Default::default()
+        },
+        "ClosureEdgeBudget",
+        [
+            ("table", text("thread")),
+            ("key", text("edges")),
+            ("limit", "1".into()),
+            ("used", "1".into()),
+            ("tally", "[]".into()),
+        ],
+    ));
+    cases.push((
+        OnlineBudget {
+            side_effect_rows: 0,
+            ..Default::default()
+        },
+        "SideEffectRowBudget",
+        [
+            ("table", text("threads")),
+            ("key", text("root_run_id")),
+            ("limit", "0".into()),
+            ("used", "1".into()),
+            ("tally", "[(\"threads\", \"root_run_id\", 1)]".into()),
+        ],
+    ));
+    // The size one `threads` row is charged: 128 plus the length of every column.
+    let columns: Vec<String> = db
+        .conn
+        .prepare("PRAGMA table_info(threads)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let sum = columns
+        .iter()
+        .map(|c| format!("COALESCE(octet_length(\"{c}\"),0)"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let charged: u64 = db
+        .conn
+        .query_row(
+            &format!("SELECT 128+{sum} FROM threads WHERE thread_id='a'"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // A member ID above the limit stops the closure before any row is metered.
+    cases.push((
+        OnlineBudget {
+            side_effect_bytes: 1,
+            ..Default::default()
+        },
+        "SideEffectByteBudget",
+        [
+            ("table", text("closure")),
+            ("key", text("member_id")),
+            ("limit", "1".into()),
+            ("used", "2".into()), // `ra`
+            ("tally", "[]".into()),
+        ],
+    ));
+    cases.push((
+        OnlineBudget {
+            side_effect_bytes: 2,
+            ..Default::default()
+        },
+        "SideEffectByteBudget",
+        [
+            ("table", text("threads")),
+            ("key", text("root_run_id")),
+            ("limit", "2".into()),
+            ("used", charged.to_string()),
+            ("tally", "[(\"threads\", \"root_run_id\", 1)]".into()),
+        ],
+    ));
+    for (budget, reason, expected) in &cases {
+        for entry in all {
+            let line = over_at(&db, &req, *budget, reason, entry);
+            for (name, value) in expected {
+                assert_eq!(field(&line, name), Some(value.as_str()), "{line}");
+            }
+        }
+    }
+    assert_fields(
+        &over_at(
+            &db,
+            &req,
+            OnlineBudget {
+                edges: 1,
+                ..Default::default()
+            },
+            "ClosureEdgeBudget",
+            Entry::Closure,
+        ),
+        &[("step", "Some(1)")],
+    );
+
+    // check() runs only at prepare and confirm. Counted by its meter: the member thread, its
+    // run's `thread_runs` rows by both keys, and the task.
+    db.conn.execute("INSERT INTO tasks(id,status,created_at_ns,updated_at_ns,parent_run_id) VALUES('t','completed',0,0,'ra')",[]).unwrap();
+    for entry in [Entry::Prepare, Entry::Confirm] {
+        let line = over_at(
+            &db,
+            &req,
+            OnlineBudget {
+                tasks: 0,
+                ..Default::default()
+            },
+            "TaskBudget",
+            entry,
+        );
+        assert_fields(
+            &line,
+            &[
+                ("table", "\"tasks\""),
+                ("key", "\"parent_run_id\""),
+                ("limit", "0"),
+                ("used", "1"),
+                (
+                    "tally",
+                    "[(\"tasks\", \"parent_run_id\", 1), (\"thread_runs\", \"run_id\", 1), \
+                     (\"thread_runs\", \"thread_id\", 1), (\"threads\", \"thread_id\", 1)]",
+                ),
+            ],
+        );
+    }
+}
+#[test]
+fn a_hold_that_is_not_a_budget_writes_no_budget_line() {
+    let (db, mut req) = fixture();
+    req.input.now_ns -= 1;
+    let (outcome, lines) =
+        over_lines(|| db.retention_online_prepare(&req, OnlineBudget::default()));
+    assert_eq!(outcome.unwrap(), OnlineOutcome::Hold("MemberNotDue"));
+    req.input.now_ns += 1;
+    req.input.threads[0].pinned = true;
+    let (outcome, more) = over_lines(|| db.retention_online_prepare(&req, OnlineBudget::default()));
+    assert_eq!(outcome.unwrap(), OnlineOutcome::Hold("Pinned"));
+    assert!(lines.is_empty() && more.is_empty(), "{lines:?} {more:?}");
+}
+#[test]
+fn a_decision_budget_logs_every_limit_and_what_was_read_but_no_single_limit() {
+    let (db, mut req) = fixture();
+    // 32 runs of the family, each with 16 recent events of 4,100 bytes: the decode budget
+    // (2,097,152 bytes) runs out at the 512th row, 512 x 4,100 = 2,099,200.
+    let kind: event_bus::EventKind = event_bus::LifecycleEvent::AgentRunStateChanged {
+        run_id: String::new(),
+        from: event_bus::AgentRunPhase::Waiting,
+        to: event_bus::AgentRunPhase::Stopped,
+        reason: None,
+        waiting: None,
+    }
+    .into();
+    let mut payload = serde_json::to_string(&kind).unwrap();
+    payload.push_str(&" ".repeat(4_100 - payload.len()));
+    for i in 0..32 {
+        db.conn
+            .execute(
+                "INSERT INTO thread_runs VALUES(?1,'a',?1,0)",
+                [format!("run-{i}")],
+            )
+            .unwrap();
+        for _ in 0..16 {
+            db.conn.execute("INSERT INTO events(schema_version,monotonic_ns,kind,subkind,run_id,wall_clock_ns,payload) VALUES(1,0,'Lifecycle','AgentRunStateChanged',?1,?2,?3)",
+                rusqlite::params![format!("run-{i}"), 6 * NANOS_PER_DAY, payload]).unwrap();
+        }
+    }
+    let OnlineOutcome::Ready(closure) = db
+        .retention_online_closure("a", OnlineBudget::default())
+        .unwrap()
+    else {
+        panic!("the family fits the closure budget");
+    };
+    assert_eq!(closure.runs.len(), 33);
+    req.expected = closure;
+    for entry in [Entry::Prepare, Entry::Confirm] {
+        let line = over_at(
+            &db,
+            &req,
+            OnlineBudget::default(),
+            "ActivityProbeBudget",
+            entry,
+        );
+        assert_fields(
+            &line,
+            &[
+                ("table", "\"decision\""),
+                ("key", "\"ActivityProbeBudget\""),
+                ("family_entries_limit", "1024"),
+                ("tail_rows_per_run_limit", "16"),
+                ("tail_rows_limit", "512"),
+                ("goal_decodes_limit", "128"),
+                ("decode_bytes_limit", "2097152"),
+                ("tail_rows", "512"),
+                ("decode_bytes", "2099200"),
+                ("goal_decodes", "0"),
+                (
+                    "tally",
+                    "[(\"thread_runs\", \"run_id\", 33), (\"thread_runs\", \"thread_id\", 33), \
+                     (\"threads\", \"thread_id\", 1)]",
+                ),
+            ],
+        );
+        assert!(
+            field(&line, "statements")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                > 0
+        );
+        assert!(field(&line, "limit").is_none() && field(&line, "used").is_none());
+    }
+}

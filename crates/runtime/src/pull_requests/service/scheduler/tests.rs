@@ -804,3 +804,369 @@ async fn a_finished_push_does_not_wake_a_pull_request_that_is_done() {
     assert!(flight_of(inner, 1).is_none());
     assert_eq!(process.source.calls().len(), 1);
 }
+
+// An explicit lane close pauses the lane's own pull request without ending the link. The close
+// can be cleared by any lane input, with no signal to the scheduler, so a round that sees a link
+// held by one plans its next look at the pending pace. These tests drive rounds explicitly or
+// advance paused time; nothing waits on a wall clock.
+mod closed_lane {
+    use super::*;
+    use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+    use storage::lanes::{LaneBrief, LanePolicy, NewLane};
+
+    const LEAD_ROOT: &str = "lead-root";
+
+    /// A lane whose thread is `thread`, attached to a lead and not closed yet.
+    fn open_lane(process: &Process, thread: &str) -> String {
+        let lane_id = format!("lane-{thread}");
+        process
+            .storage_handle
+            .create_lane(NewLane {
+                lane_id: lane_id.clone(),
+                thread_id: thread.into(),
+                origin_thread_id: "lead".into(),
+                origin_run_id: LEAD_ROOT.into(),
+                creation_key: lane_id.clone(),
+                brief: LaneBrief {
+                    verification_requirements: Default::default(),
+                    objective: "implement".into(),
+                    inputs: vec![],
+                    deliverables: vec!["patch".into()],
+                    acceptance_criteria: vec!["tests".into()],
+                    constraints: vec![],
+                    workspace: Default::default(),
+                    report_policy: LanePolicy::Attached,
+                },
+                start_seed: "seed".into(),
+                project_id: None,
+                project_root: None,
+                title: None,
+                at_ns: 1,
+            })
+            .unwrap();
+        lane_id
+    }
+
+    /// A human close, which is an explicit one.
+    fn close(process: &Process, lane_id: &str) {
+        let context = process
+            .storage_handle
+            .lane_close_context(lane_id.into())
+            .unwrap();
+        process
+            .storage_handle
+            .close_lane(CloseLane {
+                closer: LaneCloser::Human {
+                    surface: "web".into(),
+                    client_id: None,
+                },
+                kind: LaneCloseKind::Discarded,
+                lane_id: lane_id.into(),
+                ready_seq: None,
+                expected_management_revision: context.management_revision,
+                expected_request_revision: context.request_revision,
+                note: "ending this lane".into(),
+                verification_id: None,
+                at_ns: 30,
+            })
+            .unwrap();
+    }
+
+    fn closed_lane(process: &Process, thread: &str) -> String {
+        let lane = open_lane(process, thread);
+        close(process, &lane);
+        lane
+    }
+
+    /// The close is cleared by new input to the lane's brief (a real revision).
+    fn revise_brief(process: &Process, lane_id: &str) {
+        let lane = process.storage_handle.lane(lane_id).unwrap().unwrap();
+        let mut brief = lane.brief.clone();
+        brief.objective = "revised".into();
+        process
+            .storage_handle
+            .revise_lane_brief(lane_id, lane.management_revision, brief, 40)
+            .unwrap();
+    }
+
+    /// The close is cleared by a user input accepted for the lane's started root.
+    fn user_input(process: &Process, lane_id: &str) {
+        process
+            .storage_handle
+            .accept_lane_user_input(
+                lane_id.into(),
+                storage::HostInputReceipt {
+                    prompt_id: "input-1".into(),
+                    run_id: "lane-run".into(),
+                    root_run_id: "lane-run".into(),
+                    text: "continue".into(),
+                    status: storage::HostInputStatus::Accepted,
+                    reason: None,
+                    accepted_at_ns: 41,
+                    status_at_ns: 41,
+                    evidence_id: None,
+                    provenance: storage::HostInputProvenance::User,
+                },
+            )
+            .unwrap();
+    }
+
+    /// The close is cleared by a report of the lane's agent.
+    fn report(process: &Process, lane_id: &str) {
+        let lane = process.storage_handle.lane(lane_id).unwrap().unwrap();
+        process
+            .storage_handle
+            .append_lane_report(
+                lane_id,
+                lane.management_revision,
+                storage::lanes::LaneReportInput {
+                    status: storage::lanes::LaneStatus::Working,
+                    summary: "back at work".into(),
+                    artifact_refs: vec![],
+                    needs_human: false,
+                    question_refs: vec![],
+                    reason_code: None,
+                    producer: storage::lanes::LaneReportProducer::LaneAgent,
+                    artifact_revision: None,
+                    failure_episode: None,
+                },
+                42,
+            )
+            .unwrap();
+    }
+
+    /// The close is cleared by a management change of the lane.
+    fn management(process: &Process, lane_id: &str) {
+        use storage::lane_management::*;
+        let lane = process.storage_handle.lane(lane_id).unwrap().unwrap();
+        process
+            .storage_handle
+            .apply_lane_management_transition(
+                LaneManagementRequest {
+                    operation_id: "manage-1".into(),
+                    lane_id: lane_id.into(),
+                    expected_management_revision: lane.management_revision,
+                    action: LaneManagementAction::SetPolicy {
+                        policy: ManagedLanePolicy::Summary,
+                    },
+                },
+                LaneManagementActor::User,
+                None,
+                43,
+            )
+            .unwrap();
+    }
+
+    fn start(process: &Process, lane_id: &str) {
+        process
+            .storage_handle
+            .start_lane_run(lane_id, 0, "lane-run", 2)
+            .unwrap();
+    }
+
+    fn pending(inner: &Inner) -> Duration {
+        Duration::from_secs(inner.config().pending_poll_seconds)
+    }
+
+    // Given: the only link belongs to a closed lane
+    // When: a round runs
+    // Then: it starts no fetch and returns a finite next look at most the pending pace away
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_sees_a_held_link_plans_a_look_at_the_pending_pace() {
+        let world = World::new();
+        let process = manual_process(&world).await;
+        let inner = process.service.inner();
+        process.link_directly("t1", 1);
+        closed_lane(&process, "t1");
+
+        let due = inner.round().await.expect("a held link is looked at again");
+
+        assert!(due <= Instant::now() + pending(inner), "{due:?}");
+        assert!(process.source.calls().is_empty());
+        assert!(inner.lock().flights.is_empty());
+    }
+
+    // Given: a round that planned while the link was held
+    // When: the close is cleared by a real brief revision before the round applies its plan
+    // Then: that round still returns a finite next look, and the next round starts the fetch
+    #[tokio::test(start_paused = true)]
+    async fn a_close_cleared_during_a_round_still_gets_its_recheck() {
+        let world = World::new();
+        let process = manual_process(&world).await;
+        let inner = process.service.inner();
+        process.link_directly("t1", 1);
+        let lane = closed_lane(&process, "t1");
+        let answer = process.source.push_gate(&key(1));
+
+        let (planned, apply) = pause_at(inner, Stage::Planned);
+        let old_round = tokio::spawn({
+            let inner = Arc::clone(inner);
+            async move { inner.round().await }
+        });
+        planned.await.unwrap();
+        revise_brief(&process, &lane);
+        apply.send(()).unwrap();
+        let due = old_round
+            .await
+            .unwrap()
+            .expect("the stale plan saw a held link");
+        assert!(due <= Instant::now() + pending(inner), "{due:?}");
+        assert!(process.source.calls().is_empty());
+
+        inner.round().await;
+        let flight = current_flight(inner).expect("the cleared link is monitored again");
+        finish_fetch(&flight, answer).await;
+        assert_eq!(process.source.calls().len(), 1);
+    }
+
+    // Given: the scheduler loop itself ran a round that saw the held link
+    // When: the close is cleared (by each real input path) and paused time passes by the
+    //       pending pace
+    // Then: the loop plans again with no event or notification and fetches the pull request
+    async fn the_loop_brings_a_released_link_back(clear: impl Fn(&Process, &str)) {
+        let world = World::new();
+        let process = world.process(config::PullRequestsConfig {
+            review_max_age_seconds: 0,
+            ..enabled()
+        });
+        let path = world.dir.path().to_path_buf();
+        process.environment.set_directories(vec![path.clone()]);
+        process
+            .environment
+            .set_resolution(CheckoutResolution::Found(Checkout {
+                path,
+                head_sha: "a".repeat(40),
+                remote: "origin".into(),
+            }));
+        let inner = process.service.inner();
+        process.link_directly("t1", 1);
+        let lane = open_lane(&process, "t1");
+        start(&process, &lane);
+        close(&process, &lane);
+        let answer = process.source.push_gate(&key(1));
+
+        let (decided, hook) = oneshot::channel();
+        inner.stage_hooks.lock().unwrap().insert(
+            Stage::RoundDecided,
+            Box::new(move || {
+                let _ = decided.send(());
+            }),
+        );
+        inner.wake.notify_one();
+        hook.await.unwrap();
+        assert!(
+            process.source.calls().is_empty(),
+            "the held link is not fetched"
+        );
+
+        clear(&process, &lane);
+        tokio::time::advance(pending(inner)).await;
+        answer.arrived().await;
+        answer.release_ok(open_passing(1));
+        assert_eq!(process.source.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_recovers_a_link_after_a_brief_revision() {
+        the_loop_brings_a_released_link_back(revise_brief).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_recovers_a_link_after_a_user_input() {
+        the_loop_brings_a_released_link_back(user_input).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_recovers_a_link_after_a_lane_report() {
+        the_loop_brings_a_released_link_back(report).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_recovers_a_link_after_a_management_change() {
+        the_loop_brings_a_released_link_back(management).await;
+    }
+
+    // Given: nothing is held, or a held link next to others
+    // When: rounds run
+    // Then: with nothing at all there is no next look; a held link next to a done one still gets
+    //       one; an earlier look of another pull request is kept
+    #[tokio::test(start_paused = true)]
+    async fn the_recheck_adds_nothing_when_nothing_is_held_and_never_delays_an_earlier_look() {
+        let world = World::new();
+        let process = world.process(config::PullRequestsConfig {
+            review_max_age_seconds: 0,
+            pending_poll_seconds: 60,
+            stable_poll_seconds: 60,
+            ..enabled()
+        });
+        process.service.shutdown_and_drain().await.unwrap();
+        let inner = process.service.inner();
+        inner.shutdown.send_replace(false);
+        let path = world.dir.path().to_path_buf();
+        process.environment.set_directories(vec![path.clone()]);
+        process
+            .environment
+            .set_resolution(CheckoutResolution::Found(Checkout {
+                path,
+                head_sha: "a".repeat(40),
+                remote: "origin".into(),
+            }));
+        assert_eq!(inner.round().await, None, "no link, no held link: no look");
+
+        // A merged pull request is done and wants no look; the held link alone sets one.
+        process.link_directly("done", 2);
+        let answer = process.source.push_gate(&key(2));
+        inner.round().await;
+        let flight = flight_of(inner, 2).unwrap();
+        answer.arrived().await;
+        let mut done = open_passing(2);
+        done.facts.state = PullRequestState::Merged;
+        answer.release_ok(done);
+        assert!(matches!(
+            flight.wait().await,
+            FlightOutcome::Committed { terminal: true, .. }
+        ));
+        assert_eq!(inner.round().await, None);
+        closed_lane(&process, "held");
+        process.link_directly("held", 3);
+        let held_only = inner.round().await.expect("a held link is looked at again");
+        assert!(held_only <= Instant::now() + pending(inner));
+
+        // An open pull request fetched earlier than the held link's look keeps its own, earlier, look.
+        process.link_directly("open", 4);
+        let answer = process.source.push_gate(&key(4));
+        inner.round().await;
+        let flight = flight_of(inner, 4).unwrap();
+        answer.arrived().await;
+        answer.release_ok(open_passing(4));
+        flight.wait().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let due = inner.round().await.expect("an open link is polled");
+        assert!(
+            due <= Instant::now() + Duration::from_secs(50),
+            "the held link's later look does not replace the earlier one: {due:?}"
+        );
+    }
+
+    // Given: more held links than one page, then the links that are still monitored
+    // When: the scheduler plans
+    // Then: the plan reaches the monitored links behind the held page and sees the held ones too
+    #[tokio::test(start_paused = true)]
+    async fn a_page_made_only_of_held_links_does_not_hide_the_links_behind_it() {
+        let world = World::new();
+        let process = manual_process(&world).await;
+        let inner = process.service.inner();
+        for n in 0..PAGE {
+            let thread = format!("held-{n}");
+            process.link_directly(&thread, 1000 + n as u64);
+            closed_lane(&process, &thread);
+        }
+        process.link_directly("watched", 1);
+
+        let plan = plan_blocking(inner).unwrap();
+
+        assert!(plan.held_by_close);
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.targets[0].thread_id, "watched");
+    }
+}

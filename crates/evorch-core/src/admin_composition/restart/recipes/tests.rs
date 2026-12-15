@@ -524,7 +524,9 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
             )
             .unwrap();
         f.boot.enable_retention_producers_for_test().unwrap();
-        let report = f.boot.tick_retention_for_test(closed.at_ns).unwrap();
+        // The close starts a one-day grace; the owner archives the lane when it ends.
+        let grace_end = closed.at_ns + 86_400_000_000_000;
+        let report = f.boot.tick_retention_for_test(grace_end).unwrap();
         assert!(report.failures.is_empty(), "{report:?}");
         let db = storage::Database::open(f.boot.storage_config()).unwrap();
         assert!(db.thread(&lane.thread_id).unwrap().unwrap().archived);

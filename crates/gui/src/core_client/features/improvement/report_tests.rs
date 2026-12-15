@@ -191,6 +191,7 @@ fn values(enabled: bool, boundary_learning: bool) -> FeatureValues {
         },
         thread_cleanup: ThreadCleanupFeature {
             auto_archive_after_days: 0,
+            closed_lane_archive_after_days: 1,
             archived_delete_after_days: 30,
         },
         idle_compaction: IdleCompactionFeature {

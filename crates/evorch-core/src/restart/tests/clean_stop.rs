@@ -1097,3 +1097,152 @@ async fn clean_stop_seals_a_parent_and_a_child_held_by_a_quota_stop() {
     assert!(snapshot(parent).is_some());
     assert!(snapshot(child).is_none());
 }
+
+/// A resident Claude Agent SDK session that is idle between two steps, made through the product
+/// client against the offline stand-in, under the services the host installed (its ledger).
+#[path = "../../../../providers/tests/claude_agent_sdk_bridge/mock.rs"]
+mod sdk_mock;
+
+struct IdleSdkSession {
+    _mock: sdk_mock::Mock,
+    _ca: tempfile::TempDir,
+}
+
+impl IdleSdkSession {
+    const MODEL: &'static str = "claude-sonnet-4-6";
+
+    async fn start(run: &str) -> Self {
+        use providers::provider::claude_agent_sdk::{
+            ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
+        };
+        use providers::{
+            ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient,
+            Role,
+        };
+        let mock = sdk_mock::Mock::start().await;
+        let ca_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let ca = ca_dir.path().join("ca.pem");
+        std::fs::write(&ca, &mock.ca_pem).unwrap();
+        let settings = SdkSettings {
+            profile: "claude".into(),
+            account_id: OFFLINE_ACCOUNT_ID.to_owned(),
+            models: vec![Self::MODEL.into()],
+            bundle_dir: std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE")
+                .map(std::path::PathBuf::from)
+                .expect("EVORCH_CLAUDE_AGENT_SDK_BUNDLE must name the output of `nix build .#claude-agent-sdk-bridge`; these tests never skip"),
+            launch: SdkLaunch::Offline {
+                addr: mock.addr,
+                ca,
+            },
+        };
+        let text = |role, text: &str| Message {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        };
+        let request = ChatRequest {
+            sdk_boundary: None,
+            responses_replay: None,
+            model: Self::MODEL.into(),
+            messages: vec![
+                text(
+                    Role::System,
+                    "You are a fixture. Answer as briefly as you can.",
+                ),
+                text(Role::User, "hello"),
+            ],
+            tools: vec![providers::ToolSpec {
+                name: "read".into(),
+                description: "A host tool of the fixture".into(),
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+                input_schema: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+            }],
+            temperature: None,
+            max_tokens: Some(128),
+            reasoning_effort: Some("low".into()),
+            service_tier: None,
+            access_program: None,
+            output_schema: None,
+            tool_choice: None,
+            observation: Some(ObservationContext {
+                run_id: run.into(),
+                ..Default::default()
+            }),
+        };
+        ClaudeAgentSdkClient::new(settings, None)
+            .send(&ProviderAuth::new(OFFLINE_ACCOUNT_ID), &request)
+            .await
+            .unwrap();
+        Self {
+            _mock: mock,
+            _ca: ca_dir,
+        }
+    }
+}
+
+fn sdk_holder(run: &str) -> u64 {
+    let copy = providers::provider::claude_agent_sdk::run_copy_dir(run).unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copy.join("binding.json")).unwrap()).unwrap();
+    record["holder"].as_u64().unwrap()
+}
+
+// Given: a core that holds an idle Claude Agent SDK session besides an ordinary parked chat
+// When: a clean stop is requested
+// Then: the stop seals, which it does not do while the idle session's processes are still
+//       registered (the reap waits for them); no session or marker is left, every child is
+//       accounted for, and the session's record says that no core holds it
+#[tokio::test]
+async fn clean_stop_retires_an_idle_sdk_session_and_releases_its_record() {
+    use providers::provider::claude_agent_sdk::{live_sessions, unconfirmed_children};
+    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let core = RestartCoordinator::new(&host);
+    let _parked = chat(&host, "parked").await;
+    let _session = IdleSdkSession::start("sdk-wiring").await;
+    assert_eq!(live_sessions(), 1);
+    assert_eq!(sdk_holder("sdk-wiring"), u64::from(std::process::id()));
+    let meta = metadata(&host);
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+        .unwrap();
+    let result = operation.finished().await;
+    assert!(
+        matches!(result, CleanStopProgress::Sealed { .. }),
+        "{result:?}"
+    );
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(unconfirmed_children(), 0);
+    assert_eq!(sdk_holder("sdk-wiring"), 0);
+}
+
+// Given: the same core, whose stop cannot be prepared (no restart metadata)
+// When: the stop runs
+// Then: it does not seal, the idle session is still retired so that the reap finishes, and its
+//       record is not released: nothing was captured that could resume it
+#[tokio::test]
+async fn an_unprepared_clean_stop_retires_an_idle_sdk_session_without_releasing_its_record() {
+    use providers::provider::claude_agent_sdk::{live_sessions, unconfirmed_children};
+    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let core = RestartCoordinator::new(&host);
+    let _session = IdleSdkSession::start("sdk-unprepared").await;
+    let operation = core
+        .request_product_stop(
+            &mut host,
+            CleanStopOrigin::Internal,
+            0,
+            Err("restart metadata is unavailable".into()),
+        )
+        .unwrap();
+    let result = operation.finished().await;
+    assert!(
+        matches!(result, CleanStopProgress::Unsealed { .. }),
+        "{result:?}"
+    );
+    assert_eq!(live_sessions(), 0, "the marker was released");
+    assert_eq!(unconfirmed_children(), 0);
+    assert_eq!(
+        sdk_holder("sdk-unprepared"),
+        u64::from(std::process::id()),
+        "nothing was captured, so the record is not released"
+    );
+}

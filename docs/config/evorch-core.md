@@ -259,7 +259,7 @@ incremental vacuum proceed independently. See
 Maintenance while stopped has three kinds, which are treated as separate operations: switching `auto_vacuum`
 (`evorch maintenance vacuum`), `PRAGMA incremental_vacuum` that returns free pages, and a manual full VACUUM.
 
-For [storage.thread_retention], auto_archive_after_days and archived_delete_after_days each default to 7 days, and an independent 0 stops new processing. Because the default for deletion changed from 30 to 7 days, existing archives from 7 to 30 days ago may become deletion targets in the exclusive phase of the next startup. An explicit setting of 30 is kept.
+For [storage.thread_retention], auto_archive_after_days and archived_delete_after_days each default to 7 days, and an independent 0 stops new processing. `closed_lane_archive_after_days` (default 1 day) is the grace period after an explicit lane close before the lane and its sidebar descendants are archived, and `0` stops archiving because of a close. Because the default for deletion changed from 30 to 7 days, existing archives from 7 to 30 days ago may become deletion targets in the exclusive phase of the next startup. An explicit setting of 30 is kept.
 
 For `archived_temp_file_delete_after_days`, see
 [storage.thread_retention](#storagethread_retention-threadretentionconfig).
@@ -586,13 +586,14 @@ Settings for the automatic archiving of threads, the deletion of archived thread
 | Key | Default | Meaning of `0` | Description |
 |---|---|---|---|
 | `auto_archive_after_days` | `7` | No new automatic archiving | Days from the last activity until automatic archiving |
+| `closed_lane_archive_after_days` | `1` | No archiving because of a lane close (the close still stops the lane's PR monitoring and holds its reminders) | Days from an explicit lane close until the lane and its sidebar descendants are archived; independent of `auto_archive_after_days` |
 | `archived_delete_after_days` | `7` | No new deletion commits | Days from archiving until the thread is deleted |
 | `tool_body_delete_after_days` | `7` | Only the body removal is not done | Days from the last activity until the long display bodies of Tools are removed |
 | `archived_temp_file_delete_after_days` | `1` | **No grace period** (it does not disable deletion) | Days from archiving until the scratch directory and the attachments of that thread are deleted |
 
-Unlike the other keys, `0` for `archived_temp_file_delete_after_days` means "no grace period (delete at the first opportunity after archiving)". Archiving itself (manual, automatic, or a lane close) stays immediate; the grace period delays only the deletion of the files.
+Unlike the other keys, `0` for `archived_temp_file_delete_after_days` means "no grace period (delete at the first opportunity after archiving)". Archiving itself (manual, automatic, or a lane close, which follows its own grace period) is not delayed by it; the grace period delays only the deletion of the files.
 
-- **Starting point**: for a regular family archive, the archive time of the family saved in the sidebar (seconds). For an archive caused only by a lane close, the time of the current close that matches the lane ledger (ns; the oldest if there are several). While the family is archived, only the time of the family is used. An old archive without a time is treated as past the grace period.
+- **Starting point**: for a regular family archive, the archive time of the family saved in the sidebar (seconds). For an archive caused only by a lane close, the time the sweep decided the archive (`close_archived_at_ns`, ns; the oldest if there are several); older closes use the archive time recorded with the close. While the family is archived, only the time of the family is used. An old archive without a time is treated as past the grace period.
 - **Restore**: if the thread is restored during the grace period (unarchive, pin, lane resume), the files remain. A restore after the grace period first completes the deletion of the remaining attachments, as before. Re-archiving counts from the new time.
 - **Retry**: there is no record of deadlines and no dedicated worker; the existing archive cleanup sweep and the cleanup at core startup compare the times each time. Nothing is deleted before the grace period ends, but deletion right after it ends is not guaranteed (the order of the sweep, runs in use, the core being stopped and so on).
 - **cold start**: when the grace period is positive, the scratch cleanup at startup keeps the archives in the grace period (and the close archives that cannot be matched with a current close). At a startup with unprojected lane closes, or a startup that cannot read an existing sidebar, the scratch cleanup of the whole root is deferred to the next startup. The attachment cleanup at startup targets only the family archives past the grace period.

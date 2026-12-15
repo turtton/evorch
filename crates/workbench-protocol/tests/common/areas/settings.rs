@@ -139,6 +139,7 @@ fn feature_values(browser_enabled: bool) -> FeatureValues {
         },
         thread_cleanup: ThreadCleanupFeature {
             auto_archive_after_days: 7,
+            closed_lane_archive_after_days: 1,
             archived_delete_after_days: 7,
         },
         idle_compaction: IdleCompactionFeature {
@@ -348,6 +349,7 @@ pub fn samples() -> AreaSamples {
                     browser: Some(browser()),
                     thread_cleanup: Some(ThreadCleanupFeature {
                         auto_archive_after_days: 0,
+                        closed_lane_archive_after_days: 3,
                         archived_delete_after_days: 30,
                     }),
                     idle_compaction: Some(IdleCompactionPatch {

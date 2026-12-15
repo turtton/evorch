@@ -4,6 +4,8 @@ use crate::areas::workspace::OnlineSnapshot;
 use std::time::{Duration, Instant};
 
 const HOLD_RELOG: Duration = Duration::from_secs(24 * 60 * 60);
+/// A seed held over budget is evaluated again after this long (tick time).
+const BUDGET_RETRY_NS: i64 = NANOS_PER_DAY;
 use storage::thread_retention::{
     BindingInput, NANOS_PER_DAY, ThreadRetentionPolicy,
     online::{OnlineBudget, OnlineClosure, OnlineOutcome, OnlineRequest},
@@ -109,20 +111,39 @@ impl AutoArchiveCoordinator {
                 target: "thread_retention::online",
                 thread = seed,
                 reason,
-                permanent = reason.ends_with("Budget"),
+                budget = reason.ends_with("Budget"),
                 "online retention candidate held"
             );
         }
         due
     }
-    fn online_hold(&mut self, seed: &str, reason: &'static str, report: &mut RetentionReport) {
-        if reason.ends_with("Budget") && !self.permanent_holds.contains_key(seed) {
-            tracing::warn!(
-                thread = seed,
-                reason,
-                "online retention candidate permanently held; no startup fallback"
-            );
-            self.permanent_holds.insert(seed.into(), reason);
+    /// The reason while a budget hold from the last day is still waiting. A hold that has
+    /// reached its time, or was made at a later clock reading, is dropped so the seed is
+    /// evaluated again.
+    fn waiting_budget_hold(&mut self, seed: &str, now: i64) -> Option<&'static str> {
+        let &(reason, at) = self.budget_holds.get(seed)?;
+        if (0..BUDGET_RETRY_NS).contains(&now.saturating_sub(at)) {
+            return Some(reason);
+        }
+        self.budget_holds.remove(seed);
+        None
+    }
+    fn online_hold(
+        &mut self,
+        seed: &str,
+        reason: &'static str,
+        now: i64,
+        report: &mut RetentionReport,
+    ) {
+        if reason.ends_with("Budget") {
+            if !self.budget_holds.contains_key(seed) {
+                tracing::warn!(
+                    thread = seed,
+                    reason,
+                    "online retention candidate held over budget; evaluated again after a day"
+                );
+            }
+            self.budget_holds.insert(seed.into(), (reason, now));
         }
         self.seed_hold(seed, reason, report);
     }
@@ -176,6 +197,8 @@ impl AutoArchiveCoordinator {
         // Bounded by the candidates: a seed that is gone or no longer due is forgotten.
         self.logged_holds
             .retain(|seed, _| candidates.binary_search(seed).is_ok());
+        self.budget_holds
+            .retain(|seed, _| candidates.binary_search(seed).is_ok());
         if candidates.is_empty() {
             self.delete_after = None;
             report.hold("NoDeleteCandidate");
@@ -194,8 +217,8 @@ impl AutoArchiveCoordinator {
             candidates[0].clone()
         };
         self.delete_after = Some(seed.clone());
-        if let Some(&reason) = self.permanent_holds.get(&seed) {
-            // A retried permanent hold is not a new event, but is still re-logged daily.
+        if let Some(reason) = self.waiting_budget_hold(&seed, now) {
+            // A waiting hold is not a new event, but is still re-logged daily.
             self.seed_hold(&seed, reason, report);
             return;
         }
@@ -203,7 +226,7 @@ impl AutoArchiveCoordinator {
         let closure = match db.retention_online_closure(&seed, budget) {
             Ok(OnlineOutcome::Ready(c)) => c,
             Ok(OnlineOutcome::Hold(h)) => {
-                self.online_hold(&seed, h, report);
+                self.online_hold(&seed, h, now, report);
                 return;
             }
             Ok(_) => {
@@ -286,7 +309,7 @@ impl AutoArchiveCoordinator {
         match db.retention_online_prepare(&request, budget) {
             Ok(OnlineOutcome::Ready(_)) => {}
             Ok(OnlineOutcome::Hold(h)) => {
-                self.online_hold(&seed, h, report);
+                self.online_hold(&seed, h, now, report);
                 return;
             }
             Ok(_) => {
@@ -329,7 +352,7 @@ impl AutoArchiveCoordinator {
                 }
                 self.snapshot(host, None, now, report); // Later snapshots repair failures.
             }
-            Ok(OnlineOutcome::Hold(h)) => self.online_hold(&seed, h, report),
+            Ok(OnlineOutcome::Hold(h)) => self.online_hold(&seed, h, now, report),
             Ok(_) => self.seed_hold(&seed, "ConfirmationUnavailable", report),
             Err(e) => report.failure(e),
         }
@@ -365,11 +388,37 @@ mod tests {
         assert!(c.seed_hold_at("t2", "LiveRun", &mut report, t0 + HOLD_RELOG));
         assert_eq!(report.holds.get("LiveRun"), Some(&5));
         assert_eq!(report.holds.get("TaskBudget"), Some(&1));
-        c.online_hold("t3", "TaskBudget", &mut report);
-        assert_eq!(c.permanent_holds.get("t3"), Some(&"TaskBudget"));
+        c.online_hold("t3", "TaskBudget", 7, &mut report);
+        assert_eq!(c.budget_holds.get("t3"), Some(&("TaskBudget", 7)));
         assert_eq!(
             c.logged_holds.get("t3").map(|(r, _)| *r),
             Some("TaskBudget")
         );
+    }
+
+    #[test]
+    fn a_budget_hold_waits_a_day_of_tick_time_and_is_then_evaluated_again() {
+        let mut c = AutoArchiveCoordinator::new(
+            storage::StorageConfig::default(),
+            PathBuf::new(),
+            AutoArchivePolicy::default(),
+        );
+        let mut report = RetentionReport::default();
+        let at = 5 * NANOS_PER_DAY;
+        c.online_hold("t", "TaskBudget", at, &mut report);
+        c.online_hold("o", "LiveRun", at, &mut report);
+        assert_eq!(c.waiting_budget_hold("t", at), Some("TaskBudget"));
+        assert_eq!(
+            c.waiting_budget_hold("t", at + NANOS_PER_DAY - 1),
+            Some("TaskBudget")
+        );
+        assert_eq!(c.waiting_budget_hold("t", at + NANOS_PER_DAY), None);
+        assert!(!c.budget_holds.contains_key("t"));
+        // A clock that went back is not a reason to wait longer.
+        c.online_hold("t", "TaskBudget", at, &mut report);
+        assert_eq!(c.waiting_budget_hold("t", at - 1), None);
+        assert!(!c.budget_holds.contains_key("t"));
+        // Only budget holds are timed.
+        assert_eq!(c.waiting_budget_hold("o", at), None);
     }
 }

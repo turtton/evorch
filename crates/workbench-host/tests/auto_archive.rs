@@ -1006,3 +1006,110 @@ fn scheduled_reminder_in_family_holds_archive_until_last_cancellation() {
         .unwrap();
     assert_eq!(w.drive(&mut c, &host, &a, 15 * DAY).published, 1);
 }
+
+// A family held over the closure budget is not held for good: while it waits (a day of tick
+// time) another family is still deleted, and once the day is over it is evaluated again
+// through the whole protection path, so a protection that arrived meanwhile still holds it
+// and a cause that went away lets it be deleted.
+#[test]
+fn a_family_held_over_budget_is_evaluated_again_after_a_day() {
+    // `thread` (A) has 64 runs, so its 65 members exceed the closure limit of 64. `b` (B) is
+    // an unrelated family: its own run, no lane and no ledger link to A.
+    let w = World::new(64);
+    {
+        let lock = w.store.lock().unwrap();
+        let mut doc = w.store.read(&lock).unwrap();
+        let mut b = ThreadRecord::new(ThreadId::new("b"), ProjectId::new("project"), "b");
+        b.created_at = 0;
+        b.updated_at = 0;
+        b.root_run_id = Some("run-65".into());
+        doc.sidebar.threads.push(b);
+        for id in ["thread", "b"] {
+            doc.sidebar
+                .set_family_archived(&ThreadId::new(id), true, 0)
+                .unwrap();
+        }
+        w.store.write(&lock, &doc).unwrap();
+    }
+    let sql = w.sql();
+    sql.execute("INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) VALUES('run-65','b','run-65',1)", []).unwrap();
+    sql.execute("INSERT INTO events(schema_version,monotonic_ns,kind,subkind,run_id,wall_clock_ns,payload) VALUES(1,0,'Message','MessageCompleted','run-65',0,'{}')", []).unwrap();
+    live!(w, leases, storage, host, a, c);
+    w.runtime(&host)
+        .set_tombstone_guard(runtime::thread_retention::TombstoneGuard::new(
+            storage::thread_retention::TombstoneSet::default(),
+        ))
+        .unwrap();
+    c = c.with_delete_policy(storage::thread_retention::ThreadRetentionPolicy {
+        archived_delete_after_days: 1,
+        ..Default::default()
+    });
+    let deleted = |id: &str| {
+        sql.query_row(
+            "SELECT count(*) FROM thread_tombstones WHERE thread_id=?1",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    };
+    let now0 = 30 * DAY;
+
+    // 1. A is held over budget; B, the other seed, still goes through.
+    let (mut over, mut confirmed) = (false, 0);
+    for _ in 0..8 {
+        let r = c.tick(&host, Some(&a), now0);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        over |= r.holds.contains_key("ClosureMemberBudget");
+        confirmed += r.confirmed;
+        if over && deleted("b") {
+            break;
+        }
+    }
+    assert!(over && deleted("b") && confirmed >= 1);
+    assert!(!deleted("thread"));
+
+    // 2. The cause is gone, but A is not looked at again before a day has passed.
+    sql.execute("DELETE FROM thread_runs WHERE run_id='run-64'", [])
+        .unwrap();
+    let (mut visited, mut confirmed) = (false, 0);
+    for _ in 0..6 {
+        let r = c.tick(&host, Some(&a), now0 + DAY - 1);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        visited |= r.holds.contains_key("ClosureMemberBudget");
+        confirmed += r.confirmed;
+    }
+    assert!(visited, "A was never visited");
+    assert_eq!(confirmed, 0);
+    assert!(!deleted("thread"));
+
+    // 3. After the day it is evaluated again in full: a protection added meanwhile holds it.
+    sql.execute("INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload) VALUES('q','run-1','run-1','r','{}')", []).unwrap();
+    let (mut protected, mut confirmed) = (false, 0);
+    for _ in 0..4 {
+        let r = c.tick(&host, Some(&a), now0 + DAY);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        protected |= r.holds.contains_key("UnansweredQuestion");
+        confirmed += r.confirmed;
+        if protected {
+            break;
+        }
+    }
+    assert!(protected, "A was not evaluated again after a day");
+    assert_eq!(confirmed, 0);
+    assert!(!deleted("thread"));
+
+    // 4. With the protection gone, the same seed is deleted.
+    sql.execute("DELETE FROM user_questions WHERE id='q'", [])
+        .unwrap();
+    let mut confirmed = 0;
+    for _ in 0..4 {
+        let r = c.tick(&host, Some(&a), now0 + DAY);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        confirmed += r.confirmed;
+        if deleted("thread") {
+            break;
+        }
+    }
+    assert!(deleted("thread") && confirmed >= 1);
+}

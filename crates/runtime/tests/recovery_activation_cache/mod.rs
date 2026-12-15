@@ -29,6 +29,7 @@ mod evaluator_start_description;
 mod investigator_catalog;
 mod lane_answer_description;
 mod lane_brief_description;
+mod lane_close_archive_description;
 mod lane_list_closed_schema;
 mod lane_open_plan_link;
 mod lane_revision_description;
@@ -97,6 +98,9 @@ enum SchemaCase {
     /// The lane lead's `lane_answer` description changed (#1641).
     LaneAnswer,
     LaneAnswerUnchanged,
+    /// The lane lead's `lane_close` description changed: an explicit close starts a grace period.
+    LaneClose,
+    LaneCloseUnchanged,
     /// The `send` of a conversation root gained the Discord candidate note (ADR 0049, P5/P6).
     CandidateSend,
     CandidateSendUnchanged,
@@ -502,6 +506,7 @@ async fn recover_case(
     let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
     let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
     let lane_answer = matches!(schema_case, SchemaCase::LaneAnswer);
+    let lane_close = matches!(schema_case, SchemaCase::LaneClose);
     let candidate_send = matches!(schema_case, SchemaCase::CandidateSend);
     let module_fix_change = matches!(
         schema_case,
@@ -554,6 +559,7 @@ async fn recover_case(
         || ask_user
         || lane_send
         || planner_delegate
+        || lane_close
         || lane_answer
         || candidate_send
         || module_fix_change
@@ -572,6 +578,7 @@ async fn recover_case(
                 | SchemaCase::LaneRevisionsUnchanged
                 | SchemaCase::PlannerDelegateUnchanged
                 | SchemaCase::LaneAnswerUnchanged
+                | SchemaCase::LaneCloseUnchanged
                 | SchemaCase::CandidateSendUnchanged
                 | SchemaCase::ModuleFixUnchanged
                 | SchemaCase::CategoriesUnchanged
@@ -643,6 +650,9 @@ async fn recover_case(
     }
     if lane_answer {
         script.insert(0, lane_answer_description::legacy_call());
+    }
+    if lane_close {
+        script.insert(0, lane_close_archive_description::legacy_call());
     }
     if candidate_send {
         script.insert(0, candidate_send_description::legacy_call());
@@ -736,6 +746,7 @@ async fn recover_case(
             lane_revisions,
             planner_delegate,
             lane_answer,
+            lane_close,
             candidate_send,
             module_fix: module_fix_change.then_some(module_fix_family),
             lane_list_closed,
@@ -1098,6 +1109,7 @@ async fn recover_case(
             || lane_revisions
             || planner_delegate
             || lane_answer
+            || lane_close
             || candidate_send
             || module_fix_change
             || lane_list_closed
@@ -1190,6 +1202,7 @@ async fn recover_case(
                 || lane_revisions
                 || planner_delegate
                 || lane_answer
+                || lane_close
                 || candidate_send
                 || module_fix_change
                 || lane_list_closed
@@ -1508,6 +1521,14 @@ async fn recover_case(
             );
         }
     }
+    if matches!(schema_case, SchemaCase::LaneCloseUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"lane_close\""),
+                "the unchanged control must carry lane_close"
+            );
+        }
+    }
     if matches!(schema_case, SchemaCase::LaneSendUnchanged) {
         for request in &requests {
             assert!(
@@ -1711,6 +1732,20 @@ async fn recover_case(
     }
     if planner_delegate {
         planner_delegate_description::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if lane_close {
+        lane_close_archive_description::assert_transition(
             h.wire,
             &requests,
             after_index,

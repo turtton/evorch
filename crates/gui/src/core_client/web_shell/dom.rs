@@ -135,7 +135,8 @@ pub struct Key {
 pub trait DomHost {
     /// Consumes a pending edit, including a paste committed as the field was hidden.
     fn take_text(&self, key: &str, current: &str) -> Option<String>;
-    /// Retires a field and any pending submit before reusing their keys for another draft.
+    /// Retires a field and any pending submit before reusing their keys.
+    /// `submit` is empty for a line without a separate submit button.
     /// Returns any final edit from the old field.
     fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String>;
     /// Called for each field drawn in this frame.
@@ -399,6 +400,35 @@ pub struct Line {
     pub blurred: bool,
 }
 
+fn line_focus_id(key: &str) -> Id {
+    Id::unique(("core-client-web-dom-focused", key))
+}
+
+/// The dock's field is about to be hidden by a change of layout, not by the person finishing
+/// the edit. Keep the pending text and resume focus if it owned the keyboard and no other field
+/// took it. Forget the previous focus sample so that hiding is not a commit on return.
+pub fn suspend_line(ctx: &egui::Context, key: &str, text: &mut String, focus: &mut bool) {
+    if let Some(host) = host() {
+        let pending = match host.focused().as_deref() {
+            Some(owner) if owner == key => {
+                *focus = true;
+                host.take_text(key, text)
+            }
+            Some(_) => {
+                *focus = false;
+                // The hidden element can also have a pending focus request of its own.
+                // Retire it without ending the pane's draft.
+                host.release_field(key, "", text)
+            }
+            None => host.take_text(key, text),
+        };
+        if let Some(pending) = pending {
+            *text = pending;
+        }
+        ctx.data_mut(|data| data.remove::<bool>(line_focus_id(key)));
+    }
+}
+
 /// A field of one line of `width` for a pane that has no sheet of its own: the page's element
 /// where there is one, `None` where the pane draws egui's own text edit.
 pub fn line(
@@ -416,7 +446,7 @@ pub fn line(
         text,
         egui::vec2(width, ROW_COMPACT),
     );
-    let id = Id::unique(("core-client-web-dom-focused", key));
+    let id = line_focus_id(key);
     let was = ui.data_mut(|data| {
         let was = data.get_temp::<bool>(id).unwrap_or(false);
         data.insert_temp(id, edit.focused);

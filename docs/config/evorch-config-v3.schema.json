@@ -293,6 +293,7 @@
           "archived_delete_after_days": 7,
           "archived_temp_file_delete_after_days": 1,
           "auto_archive_after_days": 7,
+          "closed_lane_archive_after_days": 1,
           "tool_body_delete_after_days": 7
         }
       }
@@ -2998,6 +2999,7 @@
             "archived_delete_after_days": 7,
             "archived_temp_file_delete_after_days": 1,
             "auto_archive_after_days": 7,
+            "closed_lane_archive_after_days": 1,
             "tool_body_delete_after_days": 7
           }
         }
@@ -3061,6 +3063,13 @@
           "type": "integer",
           "format": "uint32",
           "default": 7,
+          "minimum": 0
+        },
+        "closed_lane_archive_after_days": {
+          "description": "Days after an explicit lane close before the lane thread and its sidebar descendants are archived.\nDefault 1; 0 disables archiving by a close (the close still pauses the lane's PR monitoring and holds its reminders).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
           "minimum": 0
         },
         "tool_body_delete_after_days": {
