@@ -530,7 +530,14 @@ pub(super) fn composer(
                 send_fits = fit.send_fits;
                 lane_summary = fit.summary;
                 request_model_lists(pane, effects);
-                fit.input
+                if !stacked && send_fits && web_dom::available(ui.ctx()) {
+                    // The inline fallback already reserves at least a touch-height row.
+                    // Use that height for the editor too, rather than centering a shorter
+                    // one-line box next to the 44pt actions.
+                    fit.input.max(TOUCH_TARGET)
+                } else {
+                    fit.input
+                }
             } else if let Some(space) = compact_space {
                 let room = space.height - frame_margin;
                 let min_row = min_input.max(TOUCH_TARGET);
