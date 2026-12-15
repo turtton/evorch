@@ -986,6 +986,96 @@ fn painted_all(screen: &Screen, needle: &str) -> Vec<(egui::Rect, egui::Rect)> {
         .collect()
 }
 
+#[test]
+fn copying_question_text_still_works_after_the_reports_arrive() {
+    let body = "Which branch should I use for the release?";
+    let mut screen = screen_asking(
+        egui::vec2(1440.0, 900.0),
+        vec![question("trio", body, &["main", "release"], 1)],
+    );
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .threads
+        .get_mut("thr-1")
+        .unwrap()
+        .lane = true;
+    screen.settle();
+    screen.dock_node("Reading the lane's reports…");
+
+    let point = |index| {
+        screen
+            .harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                if text.galley.text() != body {
+                    return None;
+                }
+                let pos = text.pos
+                    + text
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(index))
+                        .center()
+                        .to_vec2();
+                clipped.clip_rect.contains(pos).then_some(pos)
+            })
+            .expect("question text is painted")
+    };
+    let (a, b) = (point(6), point(12));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for event in [
+        egui::Event::PointerMoved(a),
+        button(a, true),
+        egui::Event::PointerMoved(b),
+        button(b, false),
+    ] {
+        screen.harness.event(event);
+        screen.harness.step();
+    }
+    let copy = |screen: &mut Screen| {
+        screen.harness.event(egui::Event::Copy);
+        screen.harness.step();
+        screen
+            .harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+    };
+    assert_eq!(copy(&mut screen).as_deref(), Some("branch"));
+
+    let QuestionContext::Loaded(mut context) = trio_context() else {
+        unreachable!()
+    };
+    context.reports.clear();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .question_contexts
+        .insert("qgroup-trio".into(), QuestionContext::Loaded(context));
+    screen.settle();
+    assert!(screen.in_dock("Reading the lane's reports…").is_empty());
+    assert_eq!(copy(&mut screen).as_deref(), Some("branch"));
+}
+
 impl Screen {
     /// Scrolls the card's question down to `end` and checks that the card's header and origin
     /// line stayed where they were, and that the question was painted only inside the card.

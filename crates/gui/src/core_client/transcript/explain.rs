@@ -320,7 +320,7 @@ fn unobserved_highlight(
     })
 }
 
-fn has_selection(galley: &Galley, fill: Color32) -> bool {
+pub(super) fn has_selection(galley: &Galley, fill: Color32) -> bool {
     galley
         .rows
         .iter()

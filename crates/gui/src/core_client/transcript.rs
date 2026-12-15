@@ -33,6 +33,7 @@ mod composing;
 mod discord_rows;
 pub(super) mod explain;
 pub(super) mod read_image;
+mod selection;
 mod shell_output;
 mod window;
 #[cfg(test)]
@@ -465,9 +466,11 @@ pub(super) fn render_transcript(
     // While the live page has the keyboard the conversation stays where the person has it,
     // whatever arrives; once the view is scrolled to the end it follows again.
     let page_has_focus = inline.is_some() && inline_page_has_focus(ui.ctx());
+    let selection = (!bodies.web).then(|| selection::ScrollHold::new(ui, transcript_id, area));
+    let follow = !was_moved && !page_has_focus;
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(salt)
-        .stick_to_bottom(!was_moved && !page_has_focus)
+        .stick_to_bottom(follow && !selection.as_ref().is_some_and(selection::ScrollHold::held))
         .auto_shrink([false, false]);
     if let Some(offset) = moved_offset {
         scroll = scroll.vertical_scroll_offset(offset);
@@ -690,11 +693,21 @@ pub(super) fn render_transcript(
         }
         _ => 0.0,
     };
-    let shifted = shift != 0.0;
+    let selection_offset = selection.and_then(|selection| {
+        selection.finish(
+            ui,
+            &output,
+            layout_offset,
+            follow && !read_only,
+            was_above_end,
+            max_offset,
+        )
+    });
+    let shifted = shift != 0.0 && selection_offset.is_none();
     // A held-to-the-end view that this pass laid out away from the end is laid out again now (the
     // content came or went in this frame), instead of one frame later. A first or an offset-moving
     // pass is already redone, and a held display is not followed.
-    if !read_only && before.is_some() && !shifted {
+    if !read_only && before.is_some() && !shifted && selection_offset.is_none() {
         // The Web compares physical pixels at fractional DPR. Do not reconstruct the
         // offset from rounded screen coordinates for that comparison.
         follow_end::settle(
@@ -740,6 +753,13 @@ pub(super) fn render_transcript(
         ui.data_mut(|data| data.insert_temp(moved, left_the_end));
         ui.ctx()
             .request_discard("keep the messages in view in place");
+    } else if let Some(offset) = selection_offset {
+        ui.data_mut(|data| data.insert_temp(offset_memory, offset));
+        above_end = offset + 0.5 < max_offset;
+        ui.ctx().request_discard("keep the selected text in place");
+        if !ui.ctx().will_discard() {
+            ui.ctx().request_repaint();
+        }
     }
     ui.data_mut(|data| data.insert_temp(above_end_memory, above_end));
     if let Some(compact) = web_layout
