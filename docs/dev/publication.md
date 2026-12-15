@@ -83,4 +83,3 @@ Findings and actions:
 These are not changed by this record. They need a decision or a separate change.
 
 - `THIRD_PARTY_NOTICES.md` does not list the Inter font (SIL OFL 1.1). The license text is already in the repository.
-- The repository has no root `README.md`, although the README is part of the outward-facing material in section 3.
