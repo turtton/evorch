@@ -778,4 +778,116 @@ mod tests {
         assert_eq!(summary("lead").held, None);
         storage.close();
     }
+
+    // Given: a thread whose runs are, by id, done, waiting and running (stored in another
+    //        order), a thread with only a pending question, and one with an answered question
+    // When: the Projects collection derives each thread's active run and pending questions
+    // Then: the active run is the first live one by id; a pending question is counted for its
+    //       requester's thread only and outranks Running; an answered one is not counted
+    #[tokio::test]
+    async fn the_derived_thread_fields_follow_its_runs_and_pending_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let handle = storage.handle();
+        let sql = rusqlite::Connection::open(&config.db_path).unwrap();
+        for (thread, runs) in [
+            (
+                "busy",
+                &[
+                    ("run-3", "running"),
+                    ("run-2", "waiting"),
+                    ("run-1", "done"),
+                ][..],
+            ),
+            ("asking", &[("run-4", "done")][..]),
+            ("answered", &[("run-5", "done")][..]),
+        ] {
+            sql.execute(
+                "INSERT INTO threads(thread_id,project_id,project_root,title,created_at_ns,\
+                 updated_at_ns,source) VALUES(?1,'p1',?2,?1,0,0,'host')",
+                rusqlite::params![thread, root.to_string_lossy()],
+            )
+            .unwrap();
+            for (run, phase) in runs {
+                sql.execute(
+                    "INSERT INTO run_contexts(run_id,role,name,config_json,checkpoints_json,\
+                     terminal_phase,restorable,updated_at_ns) VALUES(?1,'worker',?1,'{}','[]',?2,0,0)",
+                    rusqlite::params![run, phase],
+                )
+                .unwrap();
+                sql.execute(
+                    "INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) VALUES(?1,?2,?1,0)",
+                    rusqlite::params![run, thread],
+                )
+                .unwrap();
+            }
+        }
+        let ask = |nonce: &str, run: &str| {
+            let question = event_bus::UserQuestion::new_single(
+                nonce,
+                run,
+                run,
+                run,
+                "which?",
+                vec!["A".into()],
+                true,
+            );
+            handle.create_user_question(&question).unwrap();
+            question
+        };
+        ask("openbusy", "run-3");
+        ask("openasking", "run-4");
+        let done = ask("done", "run-5");
+        handle
+            .answer_user_question_group(
+                &done.group_id,
+                &[storage::GroupAnswerItem {
+                    question_id: done.id.clone(),
+                    answer: "A".into(),
+                    expected_routing_revision: None,
+                }],
+                &event_bus::AnswerOrigin::Host {
+                    channel: Default::default(),
+                },
+                &[],
+            )
+            .unwrap();
+
+        let bus = Arc::new(event_bus::EventBus::new(16));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(Idle),
+        );
+        let db = storage::Database::open(&config).unwrap();
+        let (models, _skips) = collect(
+            &runtime,
+            Some(&db),
+            &[(ProjectId::new("p1").unwrap(), root.clone())],
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+
+        let thread = |id: &str| &models.threads[id];
+        let active = |id: &str| thread(id).active_run.as_ref().map(|run| run.as_str());
+        assert_eq!(active("busy"), Some("run-2"));
+        assert_eq!(thread("busy").pending_questions, 1);
+        assert_eq!(thread("busy").summary.state, ThreadState::WaitingForUser);
+        assert_eq!(active("asking"), None);
+        assert_eq!(thread("asking").pending_questions, 1);
+        assert_eq!(thread("asking").summary.state, ThreadState::WaitingForUser);
+        assert_eq!(active("answered"), None);
+        assert_eq!(thread("answered").pending_questions, 0);
+        assert_ne!(
+            thread("answered").summary.state,
+            ThreadState::WaitingForUser
+        );
+        storage.close();
+    }
 }
