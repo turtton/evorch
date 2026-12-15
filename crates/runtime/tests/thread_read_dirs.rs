@@ -1,6 +1,6 @@
 //! A thread's read-only directories reach its runs, their delegated children and
 //! the thread an escalation hands off to, through the shared boundary and always
-//! read-only (ADR 0037).
+//! read-only (ADR 0051).
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -246,7 +246,7 @@ async fn delegated_children_inherit_the_threads_directories_read_only() {
     let (runtime, _) = dirs.runtime(model.clone(), Some(factory));
     runtime.set_thread_read_only_directories("thread-a", vec![dirs.drafts.clone()]);
     // The project also allows that exact directory: neither parent nor child may
-    // advertise it as writable for delegated Workers (ADR 0037 wins).
+    // advertise it as writable for delegated Workers (ADR 0051 wins).
     runtime.set_project_allowed_directories(dirs.repo.clone(), vec![dirs.drafts.clone()]);
 
     let root = start_in(&runtime, "thread-a", Role::Orchestrator, "COORDINATE");

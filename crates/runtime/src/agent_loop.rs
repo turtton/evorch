@@ -306,7 +306,7 @@ pub(crate) struct LoopState {
     /// by every command and file tool call. Benchmark runs have none.
     pub(crate) allowed_directories: Option<sandbox::AllowedRegions>,
     /// The thread's read-only directories this run mounted when its sandbox was built
-    /// (ADR 0037); fixed for the run's lifetime.
+    /// (ADR 0051); fixed for the run's lifetime.
     pub(crate) thread_read_dirs: Vec<std::path::PathBuf>,
     pub(crate) attachment_directories: Vec<sandbox::ThreadReadDirectory>,
     /// What a delegated Worker's sandbox gives besides allowed and thread directories:

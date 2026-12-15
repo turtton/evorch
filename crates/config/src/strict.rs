@@ -291,7 +291,7 @@ pub(crate) const CREDENTIAL_MESSAGE: &str = "plaintext credential value must not
 
 /// 廃止済みのセクションが残っていれば、削除が必要なことを示して拒否する。
 ///
-/// `[ownership]` は ADR 0024 のプロセス間所有権の設定で、単一 core 化（ADR 0045）で
+/// `[ownership]` は ADR 0045 のプロセス間所有権の設定で、単一 core 化で
 /// 機構ごと廃止された。黙って無視も自動書き換えもしない。
 fn reject_removed_sections(root: &toml::value::Table) -> Result<(), ConfigError> {
     if root.contains_key("ownership") {

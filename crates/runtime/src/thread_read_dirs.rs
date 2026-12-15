@@ -1,4 +1,4 @@
-//! Read-only directories a thread's runs may read besides the workspace (ADR 0037).
+//! Read-only directories a thread's runs may read besides the workspace (ADR 0051).
 //!
 //! The host declares the list per thread. A run reads its thread's list once,
 //! when it builds its sandbox, and mounts it as `WorkspaceMounts::ro_binds`, so
@@ -14,7 +14,7 @@ use crate::AgentRuntime;
 use crate::agent_loop::LoopState;
 
 impl AgentRuntime {
-    /// Declares the read-only directories of `thread_id`'s runs (ADR 0037). Runs
+    /// Declares the read-only directories of `thread_id`'s runs (ADR 0051). Runs
     /// started afterwards mount them read-only whatever their role; running runs
     /// keep the mounts they started with. Paths are resolved to their real
     /// location, entries that are not existing directories are skipped, and an

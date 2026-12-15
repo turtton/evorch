@@ -93,41 +93,6 @@
         "type": "github"
       }
     },
-    "intent-system": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1787947895,
-        "narHash": "sha256-1HcxiKeaHGfEg3FBKIrOR5RrucozvQR2ShHya91SoZg=",
-        "owner": "J-Tech-Japan",
-        "repo": "intent-system",
-        "rev": "93f07f892f6514bc561493339b11e36de0e36555",
-        "type": "github"
-      },
-      "original": {
-        "owner": "J-Tech-Japan",
-        "repo": "intent-system",
-        "type": "github"
-      }
-    },
-    "intent-system-flake": {
-      "inputs": {
-        "intent-system": "intent-system",
-        "nixpkgs": "nixpkgs"
-      },
-      "locked": {
-        "lastModified": 1787962211,
-        "narHash": "sha256-01WNM55KLd3fpu6K4QRG1qrPXeJgft+PJr+Ew0MXub8=",
-        "owner": "turtton",
-        "repo": "intent-system-flake",
-        "rev": "5b26ddac88ab21c038f415cf356a226e1348b071",
-        "type": "github"
-      },
-      "original": {
-        "owner": "turtton",
-        "repo": "intent-system-flake",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1781074563,
@@ -181,7 +146,6 @@
         "crane": "crane",
         "fenix": "fenix",
         "flake-utils": "flake-utils",
-        "intent-system-flake": "intent-system-flake",
         "nixpkgs": "nixpkgs_2",
         "systems": "systems",
         "turtton-cargo": "turtton-cargo"

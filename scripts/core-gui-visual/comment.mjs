@@ -21,9 +21,9 @@ function image(url, label) {
 
 function comparison({ meta, pr, runUrl, baseRef }) {
   const sides = meta.baseline
-    ? `base \`${baseRef}\` の \`${short(meta.before_sha)}\`（変更前）と merge 結果 \`${short(meta.after_sha)}\`（変更後）`
-    : `merge 結果 \`${short(meta.after_sha)}\`（base \`${baseRef}\` の \`${short(meta.before_sha)}\` には撮影ツールがありません）`;
-  return `比較: ${sides}。PR head \`${short(pr.headSha)}\`。[run](${runUrl})（artifact は run のページにあります）`;
+    ? `base \`${baseRef}\` at \`${short(meta.before_sha)}\` (before) and merge result \`${short(meta.after_sha)}\` (after)`
+    : `merge result \`${short(meta.after_sha)}\`; the capture tool is unavailable on base \`${baseRef}\` at \`${short(meta.before_sha)}\``;
+  return `Comparison: ${sides}. Pull request head \`${short(pr.headSha)}\`. [Run](${runUrl}) (artifacts are available on the run page).`;
 }
 
 /**
@@ -31,28 +31,28 @@ function comparison({ meta, pr, runUrl, baseRef }) {
  * @param urlFor   (file name) => the public URL of an image
  */
 export function renderResult({ report, meta, pr, runUrl, urlFor }) {
-  const lines = [MARKER, '### 新 GUI の画面差分', ''];
+  const lines = [MARKER, '### GUI visual comparison', ''];
   const shown = report.entries.filter((entry) => entry.status !== 'unchanged');
   if (!report.baseline) {
-    lines.push(`**baseline なし**: base に撮影ツールがないため、全 ${report.entries.length} 画面が新規です（差分なしではありません）。`, '');
+    lines.push(`**No baseline**: all ${report.entries.length} screens are new because the capture tool is unavailable on the base (this does not mean there are no differences).`, '');
   } else if (shown.length === 0) {
-    lines.push('画面差分なし', '');
+    lines.push('No visual differences', '');
   } else {
-    lines.push(`変更のあった画面: ${shown.length} / ${report.entries.length}`, '');
+    lines.push(`Changed screens: ${shown.length} / ${report.entries.length}`, '');
   }
   if (report.baseline && report.fixture_changed) {
-    lines.push('撮影 fixture 自体が変わっています（意図した表示内容の変更を含みます）。', '');
+    lines.push('The capture fixture itself changed (this includes intentional changes to displayed content).', '');
   }
   for (const entry of shown) {
-    const title = { changed: `${entry.id}（${entry.changed_pixels.toLocaleString('en-US')} px 変更）`, added: `${entry.id}（新規）`, removed: `${entry.id}（削除）` }[entry.status];
+    const title = { changed: `${entry.id} (${entry.changed_pixels.toLocaleString('en-US')} px changed)`, added: `${entry.id} (added)`, removed: `${entry.id} (removed)` }[entry.status];
     lines.push(`<details open><summary>${title}</summary>`, '');
     if (entry.status === 'changed') {
-      lines.push('| 変更前 | 変更後 | 差分 |', '|---|---|---|');
-      lines.push(`| ${image(urlFor(entry.before), '変更前')} | ${image(urlFor(entry.after), '変更後')} | ${image(urlFor(entry.diff), '差分')} |`);
+      lines.push('| Before | After | Diff |', '|---|---|---|');
+      lines.push(`| ${image(urlFor(entry.before), 'Before')} | ${image(urlFor(entry.after), 'After')} | ${image(urlFor(entry.diff), 'Diff')} |`);
     } else if (entry.status === 'added') {
-      lines.push(image(urlFor(entry.after), '変更後'));
+      lines.push(image(urlFor(entry.after), 'After'));
     } else {
-      lines.push(image(urlFor(entry.before), '変更前'));
+      lines.push(image(urlFor(entry.before), 'Before'));
     }
     lines.push('', '</details>', '');
   }
@@ -61,16 +61,16 @@ export function renderResult({ report, meta, pr, runUrl, urlFor }) {
 }
 
 export function renderIrrelevant({ pr, runUrl }) {
-  return `${[MARKER, '### 新 GUI の画面差分', '', '画面差分なし（対象外の変更のみ）', '', `PR head \`${short(pr.headSha)}\`。[run](${runUrl})`].join('\n')}\n`;
+  return `${[MARKER, '### GUI visual comparison', '', 'No visual differences (only out-of-scope changes)', '', `Pull request head \`${short(pr.headSha)}\`. [Run](${runUrl})`].join('\n')}\n`;
 }
 
 export function renderClosed({ runUrl }) {
   return `${[
     MARKER,
-    '### 新 GUI の画面差分',
+    '### GUI visual comparison',
     '',
-    'この PR は閉じられたため、公開していた画像を削除しました（保存終了）。撮影結果の artifact は保持期間（7 日）のあいだ、各 run のページから参照できます。',
+    'This pull request was closed, so the published images have been deleted. Capture artifacts remain available from each run page for 7 days.',
     '',
-    `[最後の run](${runUrl})`,
+    `[Last run](${runUrl})`,
   ].join('\n')}\n`;
 }

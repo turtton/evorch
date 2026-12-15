@@ -12,7 +12,6 @@
     url = "github:numtide/flake-utils";
     inputs.systems.follows = "systems";
   };
-  inputs.intent-system-flake.url = "github:turtton/intent-system-flake";
   inputs.crane.url = "github:ipetkov/crane";
   inputs.fenix = {
     url = "github:nix-community/fenix";
@@ -23,12 +22,11 @@
   inputs.turtton-cargo.url = "github:turtton/cargo/v0.103.0-9-turtton.5";
 
   outputs =
-    { self, nixpkgs, flake-utils, intent-system-flake, crane, fenix, ... }@inputs:
+    { self, nixpkgs, flake-utils, crane, fenix, ... }@inputs:
     flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        intent-system = intent-system-flake.packages."${system}".intent-cli;
         fenixPkgs = fenix.packages.${system};
         rustToolchainManifestHash = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
         # Darwin takes the `minimal` profile plus the file's components rather
@@ -995,7 +993,6 @@
             rustToolchain
             pkgs.cargo-nextest
             lefthookHooked
-            intent-system
             # GUI (evorch-gui / winit+wgpu) が dev shell から起動できるようにする動的ライブラリ群
             pkgs.pkg-config
             pkgs.cmake

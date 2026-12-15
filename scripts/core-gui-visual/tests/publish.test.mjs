@@ -143,7 +143,7 @@ test('a changed screen is published and the one comment is updated in place', as
   assert.ok(paths.every((p) => p.startsWith('pr-5/attention-')));
   const body = api.comments[0].body;
   assert.ok(body.startsWith(MARKER));
-  assert.match(body, /<details open><summary>attention（12 px 変更）/);
+  assert.match(body, /<details open><summary>attention \(12 px changed\)/);
   assert.match(body, new RegExp(`https://raw.githubusercontent.com/o/r/${BRANCH}/pr-5/attention-before-[0-9a-f]{12}.png`));
   assert.doesNotMatch(body, /calm/, 'an unchanged screen is not shown');
   const id = api.comments[0].id;
@@ -168,7 +168,7 @@ test('no difference updates the comment and removes the images', async () => {
   await run(api, 'publish', artifact([{ id: 'a', status: 'changed', text: 'x' }]));
   const result = await run(api, 'publish', artifact([{ id: 'a', status: 'unchanged', text: 'x' }]), {});
   assert.equal(result.comment.action, 'updated', 'the existing comment is changed to avoid stale diff images');
-  assert.match(api.comments[0].body, /^画面差分なし$/m);
+  assert.match(api.comments[0].body, /^No visual differences$/m);
   assert.equal(await api.getRefOid(BRANCH), null, 'the last directory is gone with the ref');
   assert.doesNotMatch(api.comments[0].body, /<img/);
 });
@@ -186,8 +186,8 @@ test('no baseline is said and shows the new screens', async () => {
   const api = setup();
   await run(api, 'publish', artifact([{ id: 'a', status: 'added', text: 'x' }, { id: 'b', status: 'added', text: 'y' }], { baseline: false }));
   const body = api.comments[0].body;
-  assert.match(body, /baseline なし/);
-  assert.doesNotMatch(body, /^画面差分なし$/m);
+  assert.match(body, /No baseline/);
+  assert.doesNotMatch(body, /^No visual differences$/m);
   assert.equal((body.match(/<img/g) ?? []).length, 2);
 });
 
@@ -196,8 +196,8 @@ test('added and removed screens are shown without an invented side', async () =>
   const api = setup();
   await run(api, 'publish', artifact([{ id: 'n', status: 'added', text: 'x' }, { id: 'o', status: 'removed', text: 'y' }]));
   const body = api.comments[0].body;
-  assert.match(body, /n（新規）/);
-  assert.match(body, /o（削除）/);
+  assert.match(body, /n \(added\)/);
+  assert.match(body, /o \(removed\)/);
   assert.equal((body.match(/<img/g) ?? []).length, 2);
 });
 
@@ -213,7 +213,7 @@ test('an irrelevant PR gets no new comment but fixes up an existing one', async 
   const fixed = await run(api, 'irrelevant', null);
   assert.equal(fixed.comment.action, 'updated');
   assert.equal(api.comments[0].body, renderIrrelevant({ pr: { headSha: HEAD }, runUrl: RUN }));
-  assert.match(api.comments[0].body, /画面差分なし（対象外の変更のみ）/);
+  assert.match(api.comments[0].body, /No visual differences \(only out-of-scope changes\)/);
   assert.equal(await api.getRefOid(BRANCH), null);
 });
 
@@ -312,7 +312,7 @@ test('only the bot comment carrying the marker is ours', async () => {
   const lookalike = api.addComment(5, `${MARKER}\nfake`, { login: 'github-actions', type: 'User' });
   for (let i = 0; i < 120; i += 1) api.addComment(5, `noise ${i}`);
   await run(api, 'publish', artifact([{ id: 'a', status: 'changed', text: 'x' }]));
-  const ours = api.comments.filter((c) => c.body.startsWith(MARKER) && c.user.type === 'Bot' && c.user.login === 'github-actions[bot]' && c.body.includes('新 GUI'));
+  const ours = api.comments.filter((c) => c.body.startsWith(MARKER) && c.user.type === 'Bot' && c.user.login === 'github-actions[bot]' && c.body.includes('GUI visual comparison'));
   assert.equal(ours.length, 1);
   for (const untouched of [copy, human, botWithoutMarker, lookalike]) {
     assert.equal(api.comments.find((c) => c.id === untouched.id).body, untouched.body);

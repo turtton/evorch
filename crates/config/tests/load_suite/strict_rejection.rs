@@ -798,7 +798,7 @@ typo_field = true
     );
 }
 
-// Given: ADR 0024 のプロセス間所有権が廃止された後も残る [ownership] セクション
+// Given: ADR 0045 のプロセス間所有権が廃止された後も残る [ownership] セクション
 // When: strict / 通常のどちらで読み込む
 // Then: 黙って無視せず、セクションごとの削除が必要だと path 付きで伝えて拒否する
 #[test]

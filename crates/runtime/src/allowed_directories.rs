@@ -1,5 +1,5 @@
 //! What a run was told about its project's allowed directories (ADR 0032) and
-//! its thread's read-only directories (ADR 0037).
+//! its thread's read-only directories (ADR 0051).
 //!
 //! The list a run starts with is a fixed section of its system message. Later
 //! changes are appended as `[workspace update]` messages at the next request
@@ -249,7 +249,7 @@ pub(crate) fn can_delegate(policy: &crate::ExecutionPolicy) -> bool {
 }
 
 /// What a run is told: the project's allowed directories and the thread's read-only
-/// directories the run mounted (ADR 0037), sorted by path. Thread directories are
+/// directories the run mounted (ADR 0051), sorted by path. Thread directories are
 /// mounted after allowed ones, so an allowed directory equal to or inside one of
 /// them is listed read-only, which is the access the boundary gives it.
 ///
@@ -371,7 +371,7 @@ impl Scope {
 /// Only when a Worker delegated now gets different access on some of them does it say
 /// whose access the labels describe and what the Worker gets: the most permissive
 /// differing access for every entry, naming the entries where the Worker gets another
-/// (thread read-only ones, ADR 0037, or withdrawn ones it cannot access) as exceptions.
+/// (thread read-only ones, ADR 0051, or withdrawn ones it cannot access) as exceptions.
 /// After such a sentence was told (`told_before`), entries without a difference are
 /// said to have the same access, so the earlier sentence does not stand for them.
 fn delegation_note(labelled: &[&ToldDirectory], scope: Scope, told_before: bool) -> String {
@@ -765,7 +765,7 @@ mod tests {
 
     // Given: runs whose delegated Workers get the same access as the run itself: a Worker,
     //        roles that cannot delegate, and an Orchestrator whose entries are all thread
-    //        read-only directories or inside one (ADR 0037)
+    //        read-only directories or inside one (ADR 0051)
     // When: their list is shown at start, restated after compaction, and announced as additions
     // Then: no message says whose access the labels describe or mentions delegation
     #[test]
