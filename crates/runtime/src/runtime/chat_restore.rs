@@ -524,6 +524,7 @@ impl AgentRuntime {
         } else {
             self.validate_history_restore(&record, &descriptor, &authority)?;
         }
+        Self::refuse_finished_sdk_run(&record, &descriptor)?;
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
             .map(|prompt| {
