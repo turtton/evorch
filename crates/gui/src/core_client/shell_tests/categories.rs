@@ -873,6 +873,39 @@ mod web {
         );
     }
 
+    #[test]
+    fn resizing_the_web_dock_does_not_create_an_unnamed_category() {
+        let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+        let view = two_categories();
+        let wide = egui::vec2(1200.0, 800.0);
+        let narrow = egui::vec2(700.0, 800.0);
+        let mut screen = web_screen(wide, WebShell::default(), Ok(&view));
+
+        screen.harness.get_by_label("New category").click();
+        screen.harness.run();
+        assert_eq!(dom.focused().as_deref(), Some("category-name"));
+        assert_eq!(dom.value("category-name"), "");
+        screen.harness.set_size(narrow);
+        assert!(screen.layout_sent(&view).is_none());
+        assert!(!dom.is_visible("category-name"));
+        screen.harness.set_size(wide);
+        assert!(screen.layout_sent(&view).is_none());
+        assert!(dom.is_visible("category-name"));
+        assert_eq!(dom.focused().as_deref(), Some("category-name"));
+        assert_eq!(dom.value("category-name"), "");
+
+        dom.set_value("category-name", "Later");
+        dom.press_submit("category-name");
+        let sent = screen
+            .layout_sent(&view)
+            .expect("Enter creates the category");
+        assert!(
+            sent.categories
+                .iter()
+                .any(|category| category.name == "Later")
+        );
+    }
+
     // Given: a category with a long name on the one-column screen
     // Then: the project's name keeps its width, the category is cut to what is left
     #[test]

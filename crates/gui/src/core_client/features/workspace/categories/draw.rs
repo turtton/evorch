@@ -620,7 +620,11 @@ impl<'a> CatUi<'a> {
         }
         let (cancelled, done) = if let Some(line) = web_dom::line(
             ui,
-            ("category-name", "Category name", "New category"),
+            (
+                super::super::CATEGORY_NAME_FIELD,
+                "Category name",
+                "New category",
+            ),
             focus,
             &mut edit.text,
             width,

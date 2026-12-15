@@ -74,6 +74,9 @@ const DETAILS_IN_FLIGHT: usize = 16;
 /// is asked again by itself before the refusal is shown.
 const MAX_BUSY_RETRIES: u8 = 5;
 
+const THREAD_RENAME_FIELD: &str = "thread-rename";
+const CATEGORY_NAME_FIELD: &str = "category-name";
+
 /// What the user asked for on a thread, to be sent once its revision is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
@@ -1925,6 +1928,18 @@ impl Feature for WorkspaceFeature {
         if ui.is_visible() || !crate::core_client::web_shell::compact(ui.ctx()) {
             self.draw_sidebar(ui, ctx, &mut requests);
         } else {
+            use crate::core_client::web_shell::dom::suspend_line;
+            if let Some((_, text)) = &mut self.renaming {
+                suspend_line(ui.ctx(), THREAD_RENAME_FIELD, text, &mut self.focus_rename);
+            }
+            if let Some(edit) = &mut self.layout.name_edit {
+                suspend_line(
+                    ui.ctx(),
+                    CATEGORY_NAME_FIELD,
+                    &mut edit.text,
+                    &mut edit.focus,
+                );
+            }
             // There is no category header or drop target to return to on this screen.
             self.layout.confirm_delete = None;
             self.layout.slots.clear();

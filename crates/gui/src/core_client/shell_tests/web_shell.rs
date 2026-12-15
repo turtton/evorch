@@ -2731,61 +2731,88 @@ mod appearance {
 mod rows_by_identity {
     use super::review_round_one::drain;
     use super::*;
-    use workbench_protocol::{commands::Command, namespaces::workspace::WorkspaceCommand};
+    use workbench_protocol::{
+        events::{EventEnvelope, UiEvent},
+        ids::SubscriptionId,
+        namespaces::workspace::{WorkspaceCommand, WorkspaceEvent},
+        wire::UnixMillis,
+    };
 
-    // Given: the menu of the first row of the threads open on a phone
-    // When: another thread is updated and takes the first place, so that the rows are reordered,
-    //       and Rename… is used
-    // Then: the menu stays open on the thread it was opened for, and its rename goes to that
-    //       thread, not to the one that is now drawn where it was
-    #[test]
-    fn a_row_menu_stays_with_its_thread_when_the_rows_are_reordered() {
+    fn long_list() -> Screen {
         let mut screen = web_screen(
             PHONE,
             WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
         );
         screen.settle();
-        screen.harness.run_steps(4);
-        screen
-            .harness
-            .query_all_by_label_contains("Fix login redirect")
-            .next()
-            .unwrap()
-            .click_secondary();
-        screen.harness.run_steps(3);
-        assert!(
-            screen
-                .harness
-                .query_all_by_label_contains("Rename…")
-                .count()
-                > 0
-        );
-
         {
             let mut shared = screen.shared.lock().unwrap();
-            let newest = shared.cache.threads["thr-1"].updated_at;
-            shared.cache.threads.get_mut("thr-2").unwrap().updated_at =
-                workbench_protocol::wire::UnixMillis(newest.0 + 1_000);
+            shared.cache.at(EventCursor {
+                core_epoch: InstanceEpoch(1),
+                sequence: Sequence(0),
+            });
+            let target = shared.cache.threads["thr-1"].clone();
+            for index in 0..60 {
+                let mut thread = target.clone();
+                thread.id = ThreadId::new(format!("extra-{index:02}")).unwrap();
+                thread.title = format!("Extra {index:02}");
+                thread.updated_at = UnixMillis(target.updated_at.0 - 1);
+                thread_changed(&mut shared, thread);
+            }
         }
-        screen.harness.run_steps(4);
+        screen.harness.run();
+        screen
+    }
+
+    fn thread_changed(shared: &mut Shared, thread: ThreadSummary) {
+        let cursor = shared.cache.cursor().unwrap();
+        assert!(shared.cache.event(EventEnvelope {
+            subscription_id: SubscriptionId::new("sub").unwrap(),
+            cursor: EventCursor {
+                sequence: Sequence(cursor.sequence.0 + 1),
+                ..cursor
+            },
+            caused_by_request_id: None,
+            event: UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }),
+        }));
+    }
+
+    fn open_menu(screen: &mut Screen) {
+        screen
+            .harness
+            .get_by_label_contains("Fix login redirect, ")
+            .click_secondary();
+        screen.harness.run();
+        screen.harness.get_by_label_contains("Rename…");
+    }
+
+    fn assert_virtualized(screen: &Screen) {
         assert!(
             screen
                 .harness
-                .query_all_by_label_contains("Rename…")
-                .count()
-                > 0,
-            "the menu closed when the rows were reordered"
+                .query_by_label_contains("Fix login redirect, ")
+                .is_none(),
+            "the source row should no longer be drawn"
         );
+    }
+
+    fn rename_from_menu(screen: &mut Screen) {
         screen.harness.get_by_label_contains("Rename…").click();
-        screen.harness.run_steps(4);
+        screen.harness.run();
         screen
             .harness
             .get_by_role(egui::accesskit::Role::MultilineTextInput)
             .type_text("!");
-        screen.harness.run_steps(2);
+        screen.harness.run();
         screen.harness.get_by_label("Done").click();
-        screen.harness.run_steps(4);
-        let renames: Vec<_> = drain(&mut screen)
+        screen.harness.run();
+        assert_eq!(
+            renames(screen),
+            [("thr-1".to_owned(), "Fix login redirect!".to_owned())]
+        );
+    }
+
+    fn renames(screen: &mut Screen) -> Vec<(String, String)> {
+        drain(screen)
             .iter()
             .filter_map(|action| match action {
                 Action::Feature(FeatureAction {
@@ -2797,10 +2824,75 @@ mod rows_by_identity {
                 }) => Some((rename.thread.as_str().to_owned(), rename.title.clone())),
                 _ => None,
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn a_row_menu_stays_with_its_thread_when_the_rows_are_reordered() {
+        let mut screen = long_list();
+        open_menu(&mut screen);
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            let mut thread = shared.cache.threads["thr-1"].clone();
+            thread.updated_at = UnixMillis(thread.updated_at.0 - 2);
+            thread_changed(&mut shared, thread);
+        }
+        screen.harness.run();
+        assert_virtualized(&screen);
+        rename_from_menu(&mut screen);
+    }
+
+    #[test]
+    fn a_row_menu_stays_with_its_thread_when_scrolled_out_of_view() {
+        let mut screen = long_list();
+        open_menu(&mut screen);
+        screen.harness.hover_at(egui::pos2(32.0, 675.0));
+        screen.harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -1_500.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.harness.run();
+        assert_virtualized(&screen);
+        rename_from_menu(&mut screen);
+    }
+
+    #[test]
+    fn resizing_the_web_dock_keeps_a_rename_without_sending_it() {
+        let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+        let wide = egui::vec2(1200.0, 800.0);
+        let narrow = egui::vec2(700.0, 800.0);
+        let mut screen = web_screen(wide, WebShell::default());
+        screen.settle();
+        screen
+            .harness
+            .get_by_label("Fix login redirect")
+            .click_secondary();
+        screen.harness.run();
+        screen.harness.get_by_label_contains("Rename…").click();
+        screen.harness.run();
+        assert_eq!(dom.focused().as_deref(), Some("thread-rename"));
+        dom.type_text("thread-rename", "!");
+        screen.harness.run();
+        // A DOM edit can also arrive just before the resize, without a dock pass to read it.
+        dom.type_text("thread-rename", "!");
+        screen.harness.set_size(narrow);
+        screen.harness.run();
+        assert!(renames(&mut screen).is_empty());
+        assert!(!dom.is_visible("thread-rename"));
+        screen.harness.set_size(wide);
+        screen.harness.run();
+        assert!(renames(&mut screen).is_empty());
+        assert_eq!(dom.focused().as_deref(), Some("thread-rename"));
+        assert_eq!(dom.value("thread-rename"), "Fix login redirect!!");
+
+        dom.press_submit("thread-rename");
+        screen.harness.run();
         assert_eq!(
-            renames,
-            [("thr-1".to_owned(), "Fix login redirect!".to_owned())]
+            renames(&mut screen),
+            [("thr-1".to_owned(), "Fix login redirect!!".to_owned())]
         );
     }
 }

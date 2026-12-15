@@ -399,6 +399,23 @@ pub struct Line {
     pub blurred: bool,
 }
 
+fn line_focus_id(key: &str) -> Id {
+    Id::unique(("core-client-web-dom-focused", key))
+}
+
+/// The dock's field is about to be hidden by a change of layout, not by the person finishing
+/// the edit. Keep the pending text and resume focus if it owned the keyboard. Forget the previous
+/// focus sample before the browser hides the element, so that blur is not a commit on return.
+pub fn suspend_line(ctx: &egui::Context, key: &str, text: &mut String, focus: &mut bool) {
+    if let Some(host) = host() {
+        if let Some(pending) = host.take_text(key, text) {
+            *text = pending;
+        }
+        *focus |= host.focused().as_deref() == Some(key);
+        ctx.data_mut(|data| data.remove::<bool>(line_focus_id(key)));
+    }
+}
+
 /// A field of one line of `width` for a pane that has no sheet of its own: the page's element
 /// where there is one, `None` where the pane draws egui's own text edit.
 pub fn line(
@@ -416,7 +433,7 @@ pub fn line(
         text,
         egui::vec2(width, ROW_COMPACT),
     );
-    let id = Id::unique(("core-client-web-dom-focused", key));
+    let id = line_focus_id(key);
     let was = ui.data_mut(|data| {
         let was = data.get_temp::<bool>(id).unwrap_or(false);
         data.insert_temp(id, edit.focused);

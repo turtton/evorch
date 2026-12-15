@@ -66,6 +66,7 @@ pub(in crate::core_client) fn show(
                             viewer,
                             project,
                             thread_lists.projects.get(project),
+                            &mut thread_lists.menu_thread,
                             &mut out,
                         );
                     }
@@ -535,6 +536,7 @@ struct ProjectRows {
 pub(in crate::core_client) struct ThreadLists {
     revision: Option<(Revision, Revision)>,
     projects: BTreeMap<ProjectId, ProjectRows>,
+    menu_thread: Option<ThreadId>,
 }
 
 impl ThreadLists {
@@ -613,6 +615,7 @@ fn threads(
     viewer: &mut Viewer<'_, '_>,
     project: &ProjectId,
     project_rows: Option<&ProjectRows>,
+    menu_thread: &mut Option<ThreadId>,
     out: &mut Output,
 ) {
     let cache = viewer.io.cache;
@@ -626,6 +629,17 @@ fn threads(
     let mut rename: Option<(String, String)> = None;
     // Link PR… was chosen in a row's menu: the thread's pull request screen shows its dialog.
     let mut link: Option<ThreadId> = None;
+    let mut open_menu = None;
+    let mut menu_widget = None;
+    let mut row_menu = |id: &ThreadId, response: &egui::Response| {
+        // egui also reports a touch long press as a secondary click.
+        if response.secondary_clicked() {
+            open_menu = Some(id.clone());
+            menu_widget = Some(response.id);
+        } else if open_menu.is_none() && menu_thread.as_ref() == Some(id) {
+            menu_widget = Some(response.id);
+        }
+    };
     let link_offered = viewer
         .pass
         .pull_requests()
@@ -654,11 +668,6 @@ fn threads(
             }
             visible_rows(ui, rows, |ui, id| {
                 let thread = &cache.threads[id.as_str()];
-                let row = ThreadRow {
-                    thread,
-                    pinned: workspace.is_some_and(|w| w.model().pinned(id.as_str())),
-                    archived: false,
-                };
                 let state = phase(thread.state);
                 let p = palette();
                 let attention = Attention {
@@ -684,10 +693,7 @@ fn threads(
                         crate::theme::widgets::status_dot(ui, phase_color(state));
                     });
                 });
-                // A long press on a finger, a right click elsewhere.
-                response.context_menu(|ui| {
-                    thread_menu(ui, &row, (&mut asks, &mut rename, &mut link), link_offered);
-                });
+                row_menu(id, &response);
                 if response.clicked() {
                     out.go = Some(Route::Conversation(thread.id.clone()));
                 }
@@ -718,18 +724,7 @@ fn threads(
                                         );
                                     });
                                 });
-                            response.context_menu(|ui| {
-                                thread_menu(
-                                    ui,
-                                    &ThreadRow {
-                                        thread,
-                                        archived: true,
-                                        pinned: false,
-                                    },
-                                    (&mut asks, &mut rename, &mut link),
-                                    link_offered,
-                                );
-                            });
+                            row_menu(id, &response);
                             if restore {
                                 asks.push((thread.id.to_string(), Intent::Archive(false)));
                             } else if response.clicked() {
@@ -740,6 +735,58 @@ fn threads(
             }
         });
     let ctx = ui.ctx().clone();
+    let opening = open_menu.is_some();
+    if opening {
+        *menu_thread = open_menu;
+    }
+    if let Some(target) = menu_thread.as_ref() {
+        let menu_id = ui.make_persistent_id(("web-thread-menu", project, target));
+        if let Some(thread) = cache
+            .threads
+            .get(target.as_str())
+            .filter(|thread| &thread.project == project)
+        {
+            // The menu follows the thread, not the virtual row. Keep its original pointer anchor
+            // and the usual egui dismissal rules even when the row is clipped or reordered away.
+            let mut popup = egui::Popup::new(
+                menu_id,
+                ctx.clone(),
+                egui::PopupAnchor::PointerFixed,
+                ui.layer_id(),
+            )
+            .kind(egui::PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .style(egui::containers::menu::menu_style)
+            .open_memory(opening.then_some(egui::SetOpenCommand::Bool(true)));
+            if let Some(widget) = menu_widget {
+                popup = popup.anchor_widget(widget);
+            }
+            let (pinned, archived) = workspace.map_or((false, false), |w| {
+                let model = w.model();
+                (
+                    model.pinned(thread.id.as_str()),
+                    model.archived(thread.id.as_str()),
+                )
+            });
+            popup.show(|ui| {
+                thread_menu(
+                    ui,
+                    &ThreadRow {
+                        thread,
+                        pinned,
+                        archived,
+                    },
+                    (&mut asks, &mut rename, &mut link),
+                    link_offered,
+                );
+            });
+        } else {
+            egui::Popup::close_id(&ctx, menu_id);
+        }
+        if !egui::Popup::is_id_open(&ctx, menu_id) {
+            *menu_thread = None;
+        }
+    }
     if let Some((thread, title)) = rename {
         super::ask_edit(
             &ctx,
