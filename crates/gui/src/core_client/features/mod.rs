@@ -505,7 +505,7 @@ pub trait Feature: Send {
     /// maintain, even while hidden/disconnected; ctx.selection() is the new value.
     fn selection_changed(&mut self, _ctx: &mut FeatureContext<'_>) {}
 
-    /// Compact Web has no footer or composer shield; their reads can wait for a visible consumer.
+    /// Compact Web has no dock footer; its reads can wait for a visible consumer.
     fn hide_chrome_reads(&mut self, _hidden: bool) {}
 
     /// Every composition pass, including placeholders, missing capabilities,

@@ -94,7 +94,6 @@ fn compact_defers_reads_for_hidden_chrome_until_it_can_be_seen() {
     use workbench_protocol::namespaces::{
         diagnostics::{DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, ProviderQuotas},
         improvement::ImprovementQuery,
-        settings::SettingsQuery,
     };
 
     let mut features = Features::default();
@@ -144,9 +143,6 @@ fn compact_defers_reads_for_hidden_chrome_until_it_can_be_seen() {
                 FeatureRequest::Query(Query::Improvement(ImprovementQuery::GetIssueReporting(
                     _,
                 ))) => Some("report"),
-                FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})) => {
-                    Some("settings")
-                }
                 _ => None,
             })
             .collect::<BTreeSet<_>>()
@@ -193,7 +189,151 @@ fn compact_defers_reads_for_hidden_chrome_until_it_can_be_seen() {
     let mut dock = reads(&draw(&mut features, Layout::Dock, Pane::Hidden));
     // Today's total may also be due for a periodic refresh.
     dock.remove("today");
-    assert_eq!(dock, BTreeSet::from(["quota", "report", "settings"]));
+    assert_eq!(dock, BTreeSet::from(["quota", "report"]));
+}
+
+#[test]
+fn compact_refreshes_the_visible_pull_request_after_external_settings_change() {
+    use crate::core_client::{
+        apply_frame,
+        web_shell::{Layout, WebShell},
+    };
+    use settings::tests::feature_view;
+    use workbench_protocol::{
+        namespaces::{
+            pull_requests::{PullRequestsQuery, PullRequestsReply, ThreadPullRequest},
+            settings::{SettingsEvent, SettingsQuery, SettingsReply, SettingsRevision},
+        },
+        wire::{Revision, Sequence},
+    };
+
+    let mut shared = Shared {
+        connected: true,
+        capabilities: vec![Capability::Commands, Capability::Queries],
+        ..Shared::default()
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let ctx = egui::Context::default();
+    let mut web = WebShell::default();
+    let thread = ThreadId::new("thr-1").unwrap();
+    let mut selected = Some(thread.clone());
+    let mut project = None;
+    let mut draw = |shared: &mut Shared| {
+        let selection = Selection {
+            project: project.clone(),
+            thread: selected.clone(),
+        };
+        let mut frame = None;
+        let mut output = ctx.run_ui(input(false), |ui| {
+            web.begin_frame(ui.ctx(), Layout::Compact);
+            let view = FeatureView {
+                connected: true,
+                reads_held: false,
+                capabilities: &shared.capabilities,
+                cache: &shared.cache,
+                selection: &selection,
+            };
+            let mut pass = shared.features.begin_dock_pass(false, view);
+            assert!(pass.render_tab(FeatureId::PullRequests, ui));
+            frame = Some(pass.finish(ui));
+        });
+        output.textures_delta.clear();
+        apply_frame(&tx, shared, &mut project, &mut selected, frame.unwrap());
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|action| match action {
+                super::super::connection::Action::Feature(action) => Some(action),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let settings_read = |actions: &[FeatureAction]| {
+        actions.iter().find_map(|action| {
+            matches!(
+                action.request,
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {}))
+            )
+            .then_some(action.tag)
+        })
+    };
+    let pr_read = |actions: &[FeatureAction]| {
+        actions.iter().find_map(|action| matches!(
+            &action.request,
+            FeatureRequest::Query(Query::PullRequests(PullRequestsQuery::GetThreadPullRequest { thread: target, .. }))
+                if target == &thread
+        ).then_some(action.tag))
+    };
+    let initial = draw(&mut shared);
+    let initial_settings =
+        settings_read(&initial).expect("Compact keeps the live settings projection");
+    shared.features.reply(
+        FeatureId::Settings,
+        initial_settings,
+        feature_view('a', true),
+    );
+    let initial_pr = pr_read(&initial).expect("the open PR pane reads its conversation");
+    let mut pr = ThreadPullRequest {
+        thread: thread.clone(),
+        tracking_enabled: false,
+        lifecycle_revision: Revision(0),
+        transition_seq: Sequence(0),
+        links: vec![],
+        omitted_links: 0,
+        focus: None,
+        candidates: vec![],
+    };
+    let pr_reply = |view| {
+        FeatureReply::Query(Ok(QueryReply::PullRequests(PullRequestsReply::Thread(
+            Box::new(view),
+        ))))
+    };
+    shared
+        .features
+        .reply(FeatureId::PullRequests, initial_pr, pr_reply(pr.clone()));
+    assert!(pr_read(&draw(&mut shared)).is_none());
+    assert!(
+        !shared
+            .features
+            .pull_requests_mut()
+            .unwrap()
+            .menu()
+            .link_offered()
+    );
+
+    let revision = SettingsRevision::new("b".repeat(64)).unwrap();
+    shared
+        .features
+        .event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+            revision: revision.clone(),
+            applied_revision: Some(revision),
+        }));
+    let refreshed_settings =
+        settings_read(&draw(&mut shared)).expect("external change reads settings again");
+    let mut reply = feature_view('b', true);
+    let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(view)))) =
+        &mut reply
+    else {
+        unreachable!()
+    };
+    view.saved.pull_requests.enabled = true;
+    view.running.pull_requests.enabled = true;
+    shared
+        .features
+        .reply(FeatureId::Settings, refreshed_settings, reply);
+    draw(&mut shared);
+    let refreshed_pr =
+        pr_read(&draw(&mut shared)).expect("the already-open pane re-reads its PR view");
+    pr.tracking_enabled = true;
+    shared
+        .features
+        .reply(FeatureId::PullRequests, refreshed_pr, pr_reply(pr));
+    assert!(
+        shared
+            .features
+            .pull_requests_mut()
+            .unwrap()
+            .menu()
+            .link_offered()
+    );
 }
 // The probe's tab as drawn while behind the Artifacts tab, which shows its icon alone.
 fn probe_tab() -> String {
