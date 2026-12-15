@@ -3,6 +3,8 @@
 use super::*;
 #[path = "close.rs"]
 mod close;
+#[path = "closed_lane_grace.rs"]
+mod closed_lane_grace;
 #[path = "forward_return.rs"]
 mod forward_return;
 #[path = "inspect_lanes.rs"]

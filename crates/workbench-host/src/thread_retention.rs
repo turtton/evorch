@@ -24,6 +24,8 @@ pub struct RetentionReport {
     pub published: usize,
     pub attachment_calls: usize,
     pub scratch_hints: usize,
+    /// Lanes whose closed-lane archive was decided this tick (at most one).
+    pub closed_lane_archives: usize,
     pub failures: Vec<String>,
     pub confirmed: usize,
     pub stopped_runs: usize,
@@ -74,6 +76,8 @@ pub struct AutoArchiveCoordinator {
     stopped: bool,
     last_holds: BTreeMap<&'static str, usize>,
     online_policy: Option<storage::thread_retention::ThreadRetentionPolicy>,
+    /// Days after an explicit lane close before the lane is archived; 0 turns the sweep off.
+    closed_lane_days: u32,
     tool_body_days: u32,
     tool_body_cursor: storage::thread_retention::tool_bodies::Cursor,
     tool_body_run: Option<tool_bodies::ToolBodyUnit>,
@@ -118,6 +122,7 @@ impl AutoArchiveCoordinator {
             last_holds: BTreeMap::new(),
             online_policy: None,
             tool_body_days: 0,
+            closed_lane_days: 0,
             tool_body_cursor: Default::default(),
             tool_body_run: None,
             tool_body_idle_skip: BTreeSet::new(),
@@ -153,6 +158,51 @@ impl AutoArchiveCoordinator {
     pub(crate) fn recovery_pending(&self) -> bool {
         self.recovery.as_ref().is_some_and(|d| d.has_pending_work())
     }
+
+    /// Archive a lane `days` days after its explicit close; 0 never archives by a close.
+    #[must_use]
+    pub fn with_closed_lane_archive_policy(mut self, days: u32) -> Self {
+        self.closed_lane_days = days;
+        self
+    }
+
+    /// Lanes closed at or before this time are due; `None` when the sweep is off.
+    fn closed_lane_cutoff(&self, now_ns: i64) -> Option<i64> {
+        if self.closed_lane_days == 0 {
+            return None;
+        }
+        let grace = i64::from(self.closed_lane_days).saturating_mul(86_400 * 1_000_000_000);
+        Some(now_ns.saturating_sub(grace))
+    }
+
+    /// Decides the archive of the oldest closed lane whose grace ended, one per tick. The decision is
+    /// one writer transaction; the sidebar and `threads.archived` follow through the pending close
+    /// projection that the same tick continues with.
+    fn closed_lane_sweep(
+        &self,
+        db: &storage::Database,
+        writer: Option<&storage::StorageHandle>,
+        cleanup_bound: bool,
+        now_ns: i64,
+        report: &mut RetentionReport,
+    ) {
+        let Some(cutoff) = self.closed_lane_cutoff(now_ns) else {
+            return;
+        };
+        match db.due_lane_close(cutoff) {
+            Ok(None) => {}
+            Ok(Some(_)) => match writer.filter(|_| cleanup_bound) {
+                None => report.hold("BindingMismatch"),
+                Some(writer) => match writer.archive_due_lane_close(cutoff, now_ns) {
+                    Ok(Some(_)) => report.closed_lane_archives += 1,
+                    Ok(None) => {}
+                    Err(error) => report.failure(error),
+                },
+            },
+            Err(error) => report.failure(error),
+        }
+    }
+
     /// Runs between the family decision and the admission re-check (a test places an
     /// admission exactly there).
     #[cfg(feature = "test-support")]
@@ -239,6 +289,13 @@ impl AutoArchiveCoordinator {
                 }
             }
         });
+        self.closed_lane_sweep(
+            &db,
+            binding.as_ref().map(|(writer, _)| writer),
+            cleanup_bound,
+            now_ns,
+            &mut report,
+        );
         match db.pending_close_projection_after(self.close_projection_after.as_deref()) {
             Ok(Some(lane)) if cleanup_bound => {
                 self.close_projection_after = Some(lane.clone());
@@ -289,8 +346,12 @@ impl AutoArchiveCoordinator {
         report
     }
     fn log(&mut self, report: &RetentionReport) {
-        if self.last_holds != report.holds || !report.failures.is_empty() || report.published > 0 {
-            tracing::info!(target:"thread_retention",holds=?report.holds,published=report.published,inspected_runs=report.inspected_runs,decision=?report.decision,attachment_calls=report.attachment_calls,scratch_hints=report.scratch_hints,failures=report.failures.len(),"auto archive tick");
+        if self.last_holds != report.holds
+            || !report.failures.is_empty()
+            || report.published > 0
+            || report.closed_lane_archives > 0
+        {
+            tracing::info!(target:"thread_retention",holds=?report.holds,published=report.published,closed_lane_archives=report.closed_lane_archives,inspected_runs=report.inspected_runs,decision=?report.decision,attachment_calls=report.attachment_calls,scratch_hints=report.scratch_hints,failures=report.failures.len(),"auto archive tick");
             self.last_holds = report.holds.clone();
         }
     }

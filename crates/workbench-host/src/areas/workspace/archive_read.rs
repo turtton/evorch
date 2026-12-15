@@ -58,14 +58,24 @@ impl SidebarArchiveReader {
         Self(SidebarStore::new(path))
     }
 
-    /// Read project identity and effective archive from the same sidebar
-    /// observation. Never infer eligibility from the SQLite archive mirror.
+    /// Read project identity and whether the thread's reminders are held, from the same sidebar
+    /// observation. A thread holds its reminders when it is archived (family inheritance and the
+    /// lane close overlay included) or when it is a lane whose close stands, whatever the kind of
+    /// close: the same predicate the ledger applies to registration and delivery. Never infer
+    /// eligibility from the SQLite archive mirror.
     pub(crate) fn reminder_thread(
         &self,
         db: &storage::Database,
         thread: &str,
     ) -> Option<(String, bool)> {
-        let sidebar = self.effective_sidebar(db).ok()?;
+        let (project, archived, closed) = self.archive_thread(db, thread)?;
+        Some((project, archived || closed))
+    }
+
+    /// The project and the effective archive flag of one thread, and whether the thread is a lane
+    /// whose close stands. Idle compaction asks for the archive alone.
+    fn archive_thread(&self, db: &storage::Database, thread: &str) -> Option<(String, bool, bool)> {
+        let (sidebar, closed) = self.effective_sidebar(db).ok()?;
         let record = sidebar
             .threads
             .iter()
@@ -75,28 +85,43 @@ impl SidebarArchiveReader {
         }
         let states = sidebar.resolve_effective_states();
         let state = states.get(&record.id).filter(|s| s.is_resolved())?;
-        Some((record.project_id.to_string(), state.archived))
+        Some((
+            record.project_id.to_string(),
+            state.archived,
+            closed.contains(thread),
+        ))
     }
 
-    /// The effective archive flag of every resolved thread, a lane close included,
-    /// from one sidebar observation: the state `reminder_thread` reports, in bulk.
-    pub(crate) fn effective_archived(
+    /// Whether the reminders of every resolved thread are held, from one sidebar observation: the
+    /// state `reminder_thread` reports, in bulk.
+    pub(crate) fn reminder_held(
         &self,
         db: &storage::Database,
     ) -> Result<BTreeMap<String, bool>, String> {
-        let sidebar = self.effective_sidebar(db)?;
+        let (sidebar, closed) = self.effective_sidebar(db)?;
         Ok(sidebar
             .resolve_effective_states()
             .into_iter()
             .filter(|(_, state)| state.is_resolved())
-            .map(|(id, state)| (id.to_string(), state.archived))
+            .map(|(id, state)| {
+                let id = id.to_string();
+                let held = state.archived || closed.contains(&id);
+                (id, held)
+            })
             .collect())
     }
 
+    /// The sidebar with the lane close overlay applied, and the lane threads whose close stands.
     fn effective_sidebar(
         &self,
         db: &storage::Database,
-    ) -> Result<workspace_state::SidebarState, String> {
+    ) -> Result<
+        (
+            workspace_state::SidebarState,
+            std::collections::BTreeSet<String>,
+        ),
+        String,
+    > {
         let mut document = self.0.read_unlocked().map_err(|e| e.to_string())?;
         let deleted = db.tombstones().map_err(|e| e.to_string())?;
         document.prune_threads(&|id| deleted.contains_thread(id));
@@ -111,7 +136,14 @@ impl SidebarArchiveReader {
             )
             .map_err(|e| e.to_string())?;
         Service::apply_membership(&mut document.sidebar, &projection)?;
-        Ok(document.sidebar)
+        let closed = projection
+            .fence
+            .closes
+            .iter()
+            .filter(|close| close.current_close_id.is_some())
+            .map(|close| close.thread_id.clone())
+            .collect();
+        Ok((document.sidebar, closed))
     }
 
     /// Serialize a disposition of retained Waiting with archive/unarchive.
@@ -234,9 +266,9 @@ impl SidebarArchiveReader {
         thread: &str,
     ) -> runtime::idle_compaction::ThreadArchive {
         use runtime::idle_compaction::ThreadArchive;
-        match self.reminder_thread(db, thread) {
-            Some((_, true)) => ThreadArchive::Archived,
-            Some((_, false)) => ThreadArchive::Active,
+        match self.archive_thread(db, thread) {
+            Some((_, true, _)) => ThreadArchive::Archived,
+            Some((_, false, _)) => ThreadArchive::Active,
             None => ThreadArchive::Unknown,
         }
     }
@@ -404,5 +436,255 @@ mod tests {
         service.publish();
 
         assert!(changes.has_changed().unwrap());
+    }
+    struct ClosedLanes {
+        _dir: tempfile::TempDir,
+        config: storage::StorageConfig,
+        storage: storage::Storage,
+        reader: SidebarArchiveReader,
+    }
+
+    /// A lead, an attached lane thread with a fork under it, and an open sibling lane; none is
+    /// closed yet.
+    fn closed_lanes() -> ClosedLanes {
+        use storage::lanes::{LaneBrief, LanePolicy, NewLane};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let handle = storage.handle();
+        handle
+            .upsert_run_context(&storage::RunContextRecord {
+                run_id: "run-1".into(),
+                role: "Orchestrator".into(),
+                name: "chat:Orchestrator:lead".into(),
+                parent_run_id: None,
+                config_json: "{}".into(),
+                messages_json: "[]".into(),
+                checkpoints_json: "[]".into(),
+                terminal_phase: "Done".into(),
+                restorable: true,
+                updated_at_ns: 1,
+                host_inputs_json: "[]".into(),
+            })
+            .unwrap();
+        handle
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "lead".into(),
+                project_id: Some("p1".into()),
+                project_root: Some(root.to_string_lossy().into_owned()),
+                root_run_id: Some("run-1".into()),
+                chat_role: Some("Orchestrator".into()),
+                ..Default::default()
+            }])
+            .unwrap();
+        let store = SidebarStore::new(dir.path().join("sidebar.json"));
+        let mut document = SidebarDocument::default();
+        let project = ProjectId::new("p1");
+        document
+            .sidebar
+            .add_project(project.clone(), "repo", &root)
+            .unwrap();
+        for (id, parent) in [
+            ("lead", None),
+            ("lane-thread", None),
+            ("fork", Some("lane-thread")),
+            ("open-thread", None),
+        ] {
+            let mut record = ThreadRecord::new(ThreadId::new(id), project.clone(), id);
+            record.parent_thread_id = parent.map(ThreadId::new);
+            document.sidebar.threads.push(record);
+        }
+        for (lane_id, thread) in [("lane", "lane-thread"), ("open", "open-thread")] {
+            let lane = handle
+                .create_lane(NewLane {
+                    lane_id: lane_id.into(),
+                    thread_id: thread.into(),
+                    origin_thread_id: "lead".into(),
+                    origin_run_id: "run-1".into(),
+                    creation_key: lane_id.into(),
+                    brief: LaneBrief {
+                        verification_requirements: Default::default(),
+                        objective: "implement".into(),
+                        inputs: vec![],
+                        deliverables: vec!["patch".into()],
+                        acceptance_criteria: vec!["tests".into()],
+                        constraints: vec![],
+                        workspace: Default::default(),
+                        report_policy: LanePolicy::Attached,
+                    },
+                    start_seed: "seed".into(),
+                    project_id: None,
+                    project_root: Some(root.to_string_lossy().into_owned()),
+                    title: Some(lane_id.into()),
+                    at_ns: 1,
+                })
+                .unwrap()
+                .lane;
+            document
+                .sidebar
+                .set_lane_link(
+                    &ThreadId::new(thread),
+                    workspace_state::LaneLink {
+                        lane_id: lane.lane_id.clone(),
+                        origin_thread_id: ThreadId::new("lead"),
+                        lead_thread_id: Some(ThreadId::new("lead")),
+                        policy: workspace_state::LanePolicy::Attached,
+                        management_revision: lane.management_revision,
+                        detached_since_management_revision: None,
+                        close_archive: None,
+                    },
+                )
+                .unwrap();
+        }
+        document.sidebar.refresh_derived();
+        store.write(&store.lock().unwrap(), &document).unwrap();
+        ClosedLanes {
+            _dir: dir,
+            config,
+            storage,
+            reader: SidebarArchiveReader(store),
+        }
+    }
+
+    impl ClosedLanes {
+        fn close(&self, lane: &str, at_ns: i64) {
+            use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+            let handle = self.storage.handle();
+            let context = handle.lane_close_context(lane.into()).unwrap();
+            handle
+                .close_lane(CloseLane {
+                    closer: LaneCloser::Human {
+                        surface: "web".into(),
+                        client_id: None,
+                    },
+                    kind: LaneCloseKind::Discarded,
+                    lane_id: lane.into(),
+                    ready_seq: None,
+                    expected_management_revision: context.management_revision,
+                    expected_request_revision: context.request_revision,
+                    note: "ending this lane".into(),
+                    verification_id: None,
+                    at_ns,
+                })
+                .unwrap();
+        }
+
+        fn db(&self) -> storage::Database {
+            storage::Database::open(&self.config).unwrap()
+        }
+
+        fn held(&self, thread: &str) -> Option<bool> {
+            self.reader
+                .reminder_thread(&self.db(), thread)
+                .map(|(_, held)| held)
+        }
+
+        fn clear(&self, lane: &str) {
+            rusqlite::Connection::open(&self.config.db_path)
+                .unwrap()
+                .execute(
+                    "UPDATE lanes SET brief_revision=brief_revision+1 WHERE lane_id=?1",
+                    [lane],
+                )
+                .unwrap();
+        }
+    }
+
+    // Given: a lane in its closed-lane grace, with a fork under it, and an open sibling lane
+    // When: the reminders' hold and the effective archive are read, then the close is cleared
+    // Then: the lane holds its reminders without being archived, its fork and the sibling do not,
+    //       and clearing the close releases the hold
+    #[test]
+    fn a_lane_in_its_grace_holds_its_reminders_without_being_archived() {
+        use runtime::idle_compaction::ThreadArchive;
+        let w = closed_lanes();
+        assert_eq!(w.held("lane-thread"), Some(false));
+
+        w.close("lane", 30);
+
+        assert_eq!(w.held("lane-thread"), Some(true));
+        assert_eq!(
+            w.held("fork"),
+            Some(false),
+            "a descendant waits for the archive"
+        );
+        assert_eq!(w.held("open-thread"), Some(false));
+        assert_eq!(w.held("lead"), Some(false));
+        assert_eq!(
+            w.reader.effective(&w.db(), "lane-thread"),
+            ThreadArchive::Active,
+            "idle compaction sees no archive before the grace ends"
+        );
+        let bulk = w.reader.reminder_held(&w.db()).unwrap();
+        assert!(bulk["lane-thread"]);
+        assert!(!bulk["fork"]);
+
+        w.clear("lane");
+        assert_eq!(w.held("lane-thread"), Some(false));
+        w.storage.close();
+    }
+
+    // Given: a closed lane in its grace, then the sweep decides its archive
+    // When: the hold and the effective archive are read
+    // Then: the lane, its fork and no other thread are archived and hold their reminders
+    #[test]
+    fn a_decided_archive_reaches_the_lane_and_its_fork_only() {
+        use runtime::idle_compaction::ThreadArchive;
+        let w = closed_lanes();
+        w.close("lane", 30);
+        assert_eq!(
+            w.storage
+                .handle()
+                .archive_due_lane_close(30, 31)
+                .unwrap()
+                .as_deref(),
+            Some("lane")
+        );
+
+        assert_eq!(w.held("fork"), Some(true));
+        assert_eq!(w.held("lane-thread"), Some(true));
+        assert_eq!(
+            w.reader.effective(&w.db(), "lane-thread"),
+            ThreadArchive::Archived
+        );
+        assert_eq!(w.reader.effective(&w.db(), "fork"), ThreadArchive::Archived);
+        assert_eq!(w.held("open-thread"), Some(false));
+        assert_eq!(w.held("lead"), Some(false));
+        w.storage.close();
+    }
+
+    // Given: a lane whose current close is a maintenance close (no grace start, never archives)
+    // When: the hold is read
+    // Then: the reminders are held, whatever the kind of close, and the lane is not archived
+    #[test]
+    fn a_maintenance_close_holds_reminders_but_never_archives() {
+        use runtime::idle_compaction::ThreadArchive;
+        let w = closed_lanes();
+        let sql = rusqlite::Connection::open(&w.config.db_path).unwrap();
+        sql.execute_batch(
+            "INSERT INTO lane_closes(close_id,lane_id,kind,payload) VALUES ('maint','lane','discarded','{}');
+             UPDATE lanes SET current_close_id='maint' WHERE lane_id='lane';",
+        )
+        .unwrap();
+
+        assert_eq!(w.held("lane-thread"), Some(true));
+        assert_eq!(
+            w.reader.effective(&w.db(), "lane-thread"),
+            ThreadArchive::Active
+        );
+        assert_eq!(
+            w.storage
+                .handle()
+                .archive_due_lane_close(i64::MAX, 1)
+                .unwrap(),
+            None
+        );
+        w.storage.close();
     }
 }

@@ -450,8 +450,8 @@ pub(crate) enum CloseArchive {
 /// close records (the close row, `current_close_id`, the Closed notification) is
 /// written here, so a caller that batches several closes keeps them atomic without a
 /// second copy of the transition. An explicit close also cancels the undelivered reminders
-/// an agent registered on the lane's thread (`cancelled` lists them); a user's stay, held by
-/// the closed lane's archive. A maintenance close touches no reminder.
+/// an agent registered on the lane's thread (`cancelled` lists them); a user's stay, held while
+/// the close stands. A maintenance close touches no reminder.
 pub(crate) fn close_lane_in(
     tx: &Connection,
     r: CloseLane,
@@ -602,19 +602,24 @@ pub(crate) fn close_lane_in(
         outcome: LaneCloseOutcome::Closed,
     };
     tx.execute(
-        "INSERT INTO lane_closes(close_id,lane_id,verification_id,kind,payload,archive_at_ns) VALUES (?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO lane_closes(close_id,lane_id,verification_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
         params![
             result.close_id,
             l.lane_id,
             r.verification_id.map(|id| id.to_string()),
             r.kind.as_str(),
             bounded(&result, 32768)?,
-            matches!(archive, CloseArchive::Explicit).then_some(r.at_ns),
         ],
     )?;
+    // An explicit close starts the grace before the lane is archived; the history row stays
+    // without a reason. A maintenance close has no grace start and never archives.
     tx.execute(
-        "UPDATE lanes SET current_close_id=?2 WHERE lane_id=?1",
-        params![l.lane_id, result.close_id],
+        "UPDATE lanes SET current_close_id=?2,explicit_close_at_ns=?3 WHERE lane_id=?1",
+        params![
+            l.lane_id,
+            result.close_id,
+            matches!(archive, CloseArchive::Explicit).then_some(r.at_ns),
+        ],
     )?;
     // Offline maintenance closes only what its preview listed, and reminders are not in it.
     if matches!(archive, CloseArchive::Explicit) {

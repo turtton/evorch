@@ -8,8 +8,10 @@
 //!
 //! - an ordinary family archive: the family's saved `archived_at` (Unix
 //!   seconds, see [`ArchiveGrace::family_due`]);
-//! - an archive by a lane close only: the matched `lane_closes.archive_at_ns`
-//!   of the current close, in nanoseconds (see [`ArchiveGrace::close_due`]).
+//! - an archive by a lane close only: the time the closed-lane sweep decided the archive
+//!   (`CloseProjection.archive_at_ns`: `lanes.close_archived_at_ns`, or the
+//!   `lane_closes.archive_at_ns` of a close recorded before v118), in nanoseconds
+//!   (see [`ArchiveGrace::close_due`]).
 //!
 //! Nothing records a deadline: an archive still in its grace is found again by
 //! the existing archive cleanup scan and the cold start sweep, which compare

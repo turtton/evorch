@@ -160,7 +160,8 @@ async fn closed_lane_in(
     core.phase(&[lead], AgentRunPhase::Stopped).await;
     rt.wait_retention_task(lead).await.unwrap();
     core.boot.enable_retention_producers_for_test().unwrap();
-    (core, lane, closed.at_ns, attachment)
+    // The close only starts the grace; the owner decides the archive when it ends.
+    (core, lane, closed.at_ns + NANOS_PER_DAY, attachment)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -444,11 +445,20 @@ async fn close_archives_only_one_lane_and_existing_attachment_input_delivers_bef
         )
         .unwrap();
     core.boot.enable_retention_producers_for_test().unwrap();
-    let report = core.boot.tick_retention_for_test(closed.at_ns).unwrap();
+    let decided_at = closed.at_ns + NANOS_PER_DAY;
+    let early = core.boot.tick_retention_for_test(decided_at - 1).unwrap();
+    assert!(early.failures.is_empty(), "{early:?}");
+    assert!(
+        !db.thread(&a.thread_id).unwrap().unwrap().archived,
+        "a close archives nothing within its grace"
+    );
+    assert_eq!(early.closed_lane_archives, 0);
+    let report = core.boot.tick_retention_for_test(decided_at).unwrap();
     assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.closed_lane_archives, 1);
     let a_row = db.thread(&a.thread_id).unwrap().unwrap();
     assert!(a_row.archived);
-    assert_eq!(a_row.archived_at_ns, Some(closed.at_ns));
+    assert_eq!(a_row.archived_at_ns, Some(decided_at));
     assert_eq!(
         lead_revision,
         db.thread(LEAD).unwrap().unwrap().archive_revision
@@ -477,7 +487,7 @@ async fn close_archives_only_one_lane_and_existing_attachment_input_delivers_bef
             .unwrap()
             .unwrap()
             .archive_at_ns,
-        Some(closed.at_ns)
+        Some(decided_at)
     );
 
     for (index, (key, rev, archived)) in [
@@ -737,7 +747,8 @@ async fn close_leaves_files_in_use_and_due_lane_cannot_delete_its_active_lead() 
         threads: workbench_host::areas::workspace::sidebar_threads(&document.sidebar),
         sidebar_path: binding.sidebar_path.clone(),
         ownership_root: binding.ownership_root.clone(),
-        now_ns: now,
+        // The lane was archived at `now` (when its grace ended); its deletion is due a day later.
+        now_ns: now + NANOS_PER_DAY,
     };
     let request = OnlineRequest {
         db_identity: db.retention_identity().unwrap(),
@@ -785,10 +796,11 @@ async fn close_leaves_files_in_use_and_due_lane_cannot_delete_its_active_lead() 
     core.boot.shutdown().await.unwrap();
 }
 
-// Given: a one-day temporary file grace over an injected clock and a lane closed at a
-// nanosecond time / When: the owner projects the close, ticks one nanosecond short of the
-// grace's end and then at its end / Then: the close archives the lane at once, its scratch and
-// attachments stay through the grace, and the owner's own scan alone collects both at its end
+// Given: a one-day temporary file grace over an injected clock and a lane whose closed-lane grace
+// ends at a nanosecond time D / When: the owner decides and projects the archive at D, ticks one
+// nanosecond short of the temporary file grace's end and then at its end / Then: the archive time
+// D starts the temporary file grace, the scratch and attachments stay through it, and the owner's
+// own scan alone collects both at its end
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_lane_keeps_its_files_for_the_grace_then_the_owner_collects_them() {
     let now = Arc::new(std::sync::atomic::AtomicI64::new(0));

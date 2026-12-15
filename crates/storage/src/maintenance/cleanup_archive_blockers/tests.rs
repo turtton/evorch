@@ -381,16 +381,17 @@ fn apply_cancels_obsoletes_discards_once_and_a_rerun_changes_nothing() {
         .unwrap();
     assert_eq!(answers, 0, "no answer or acknowledgement is produced");
     for lane in ["lane-open", "lane-summary"] {
-        let (kind, archive_at, pending): (String, Option<i64>, bool) = conn
+        let (kind, archive_at, pending, grace_start): (String, Option<i64>, bool, Option<i64>) = conn
             .query_row(
-                "SELECT c.kind,c.archive_at_ns,l.close_projection_pending FROM lanes l JOIN lane_closes c ON c.close_id=l.current_close_id WHERE l.lane_id=?1",
+                "SELECT c.kind,c.archive_at_ns,l.close_projection_pending,l.explicit_close_at_ns FROM lanes l JOIN lane_closes c ON c.close_id=l.current_close_id WHERE l.lane_id=?1",
                 [lane],
-                |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
         assert_eq!(kind, "discarded");
         assert_eq!(archive_at, None);
         assert!(!pending);
+        assert_eq!(grace_start, None, "a maintenance close has no grace start");
     }
     let closed_notices: i64 = conn
         .query_row(

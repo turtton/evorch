@@ -101,7 +101,7 @@ pub(crate) fn collect(
     // Each query finishes its own read. Do not wrap the full collection in a
     // transaction: an old WAL snapshot can block the writer's FULL checkpoint.
     let mut read = |db: &storage::Database| {
-        let archived = reminder_archive.and_then(|reader| reader.effective_archived(db).ok());
+        let archived = reminder_archive.and_then(|reader| reader.reminder_held(db).ok());
         for (project, root) in projects {
             let mut cursor = None;
             loop {
