@@ -33,6 +33,7 @@ mod composing;
 mod discord_rows;
 pub(super) mod explain;
 pub(super) mod read_image;
+mod selection;
 mod shell_output;
 mod window;
 #[cfg(test)]
@@ -465,9 +466,10 @@ pub(super) fn render_transcript(
     // While the live page has the keyboard the conversation stays where the person has it,
     // whatever arrives; once the view is scrolled to the end it follows again.
     let page_has_focus = inline.is_some() && inline_page_has_focus(ui.ctx());
+    let selecting = !bodies.web && selection::holds_scroll(ui, transcript_id, area);
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(salt)
-        .stick_to_bottom(!was_moved && !page_has_focus)
+        .stick_to_bottom(!was_moved && !page_has_focus && !selecting)
         .auto_shrink([false, false]);
     if let Some(offset) = moved_offset {
         scroll = scroll.vertical_scroll_offset(offset);

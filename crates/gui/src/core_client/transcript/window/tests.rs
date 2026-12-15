@@ -14,6 +14,8 @@ use crate::core_client::{
     web_shell::{Layout as WebLayout, WebShell},
 };
 
+mod selection;
+
 pub(super) fn comparison_id() -> Id {
     Id::unique("compare transcript unit layouts")
 }

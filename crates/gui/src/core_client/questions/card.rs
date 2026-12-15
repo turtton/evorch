@@ -221,7 +221,12 @@ fn card_body(
     }
     context_lines(ui, gid, context, state.context_requested(group.id), false);
     heading_tabs(ui, state, group, active);
-    ui.add(egui::Label::new(RichText::new(&current.body).color(body_color())).wrap());
+    // The reports above can appear or disappear while this label is selected. Its egui
+    // selection must not be transferred to the next label when that changes the widget order.
+    let body_id = ui.make_persistent_id(("question-body", &current.id));
+    ui.scope_builder(egui::UiBuilder::new().scope_id(body_id), |ui| {
+        ui.add(egui::Label::new(RichText::new(&current.body).color(body_color())).wrap());
+    });
     ui.add(
         egui::Label::new(
             RichText::new(if current.blocking {
