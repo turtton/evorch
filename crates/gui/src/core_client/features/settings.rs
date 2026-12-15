@@ -127,6 +127,8 @@ struct PendingProviderSave {
     initial_routing: bool,
     /// The save stored a key under an account the core named: the credential status is read again.
     with_key: bool,
+    /// The save took the sign-in the form held: the core words why it did or did not keep it.
+    with_sign_in: bool,
 }
 
 /// A provider save that worked while the snapshot held may still be the one from before it.
@@ -605,12 +607,17 @@ impl SettingsFeature {
             .filter(|(epoch, _)| *epoch == self.modal_epoch)
             .map(|(_, save)| save.clone());
         let modal_save = modal_save.map(|(_, save)| save);
+        let mut sign_in_save = false;
         if state.is_final()
             && let Some(modal) = &mut self.modal
         {
             modal.refresh_ended(&id, operation_failure(&state, message.as_deref()));
         }
         if state.is_final() {
+            sign_in_save = self
+                .provider_saving
+                .as_ref()
+                .is_some_and(|save| save.id == id && save.with_sign_in);
             self.finish_provider_save(&id, state == OperationState::Ready, revision.clone());
             self.finish_request_limit_save(&id, state == OperationState::Ready);
         }
@@ -627,6 +634,17 @@ impl SettingsFeature {
                     (SettingsOperationKind::Refresh, _) => String::new(),
                     (_, Some(_)) if current_save.is_some() => String::new(),
                     (_, Some(save)) => save.job.notice(),
+                    (
+                        SettingsOperationKind::SaveProvider
+                        | SettingsOperationKind::SaveProviderRequestLimit
+                        | SettingsOperationKind::DeleteProvider,
+                        None,
+                    ) if sign_in_save && message.is_some() => {
+                        // The save worked but the core could not keep the sign-in: it says so.
+                        let said = message.clone().unwrap_or_default();
+                        self.auth.say(&said);
+                        said
+                    }
                     (
                         SettingsOperationKind::SaveProvider
                         | SettingsOperationKind::SaveProviderRequestLimit
@@ -656,7 +674,13 @@ impl SettingsFeature {
                 self.stale = true;
             }
             OperationState::Failed { code } => {
-                self.status = failed_text(code, message.as_deref());
+                self.status = match message.as_deref() {
+                    // The core words why it does not keep the sign-in the save named.
+                    Some(said) if sign_in_save && code != ErrorCode::StaleRevision => {
+                        said.to_owned()
+                    }
+                    _ => failed_text(code, message.as_deref()),
+                };
                 if code == ErrorCode::StaleRevision
                     && let (Some(save), Some(modal)) = (&current_save, &mut self.modal)
                 {
@@ -1058,6 +1082,7 @@ impl Feature for SettingsFeature {
             );
         }
         self.start_login_after_save(ctx);
+        self.sync_draft_sign_in(ctx);
         if !held {
             self.maintain_setup(ctx);
         }

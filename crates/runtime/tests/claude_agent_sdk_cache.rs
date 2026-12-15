@@ -10,6 +10,8 @@
 //! enough. Every other backend keeps its full wire-prefix gate elsewhere.
 #![cfg(target_os = "linux")]
 mod claude_agent_sdk_support;
+#[path = "../../providers/tests/claude_agent_sdk_bridge/profile.rs"]
+mod profile;
 
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
@@ -516,6 +518,61 @@ async fn input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_t
         "host text in a dropped reminder"
     );
 
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
+// Given: a signed-in managed profile (no `backend`, no `sdk_live`), served by the Agent SDK in the
+//        product sandbox against the input-derived mock
+// When: a chat asks two follow-ups, each a long input of its own
+// Then: each follow-up reuses the whole previous turn's input within the tolerance (the mock's
+//       cache is derived from the bytes it receives, not from a fixed fixture), the ordered tool
+//       catalog is the same bytes every turn and the conversation only grows
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followup_on_a_managed_profile_reuses_the_whole_previous_input() {
+    use providers::provider::claude_agent_sdk::{self as sdk, LoopbackUpstream, ManagedProfile};
+    sdk::open_bundles_outside_the_store_for_tests(false);
+    sdk::set_managed_bundle_for_tests(Some(bundle_dir()));
+    let root = profile::private_dir();
+    let config_dir = tempfile::tempdir().unwrap();
+    let signed_in = profile::Profile::create(root.path(), "max", false);
+    ManagedProfile::locate(config_dir.path(), PROFILE)
+        .commit(&signed_in.account(), &signed_in.dir)
+        .unwrap();
+    use_factory_options(routing::factory::FactoryOptions {
+        claude_sdk_config_dir: Some(config_dir.path().to_path_buf()),
+        ..Default::default()
+    });
+    let rig = Rig::start_configured(|config| {
+        let entry = config.providers.get_mut(PROFILE).unwrap();
+        entry.backend = None;
+        entry.sdk_live = None;
+    })
+    .await
+    .with_storage();
+    signed_in.serve(&rig.mock);
+    let ca = rig.dir.sockets().join("mock-ca.pem");
+    sdk::redirect_live_launches_to(Some(LoopbackUpstream::new(rig.mock.addr, ca).unwrap()));
+
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat("sdk-cache-managed", &opening("managed-a", "first"));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    for follow_up in [
+        opening("managed-b", "second"),
+        opening("managed-c", "third"),
+    ] {
+        rig.runtime.send_message(run, follow_up).unwrap();
+        until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    }
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        assert_eq!(broken_continuation(&pair[0], &pair[1]), None);
+        assert_eq!(host_continuity_broken(&pair[0], &pair[1]), None);
+        assert_eq!(tools_of(&pair[0]), tools_of(&pair[1]));
+        assert!(pair[1].message_count > pair[0].message_count);
+    }
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;

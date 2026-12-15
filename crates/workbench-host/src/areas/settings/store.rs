@@ -678,6 +678,29 @@ impl ConfigStore {
         Ok(self.revision_for(text.as_bytes()))
     }
 
+    /// What [`Self::save_provider`] judges before it writes: the revision and the name. Writes
+    /// nothing; a save that is refused here is refused there for the same reason.
+    pub(super) fn precheck_save(
+        &self,
+        expected: &SettingsRevision,
+        original_name: Option<&str>,
+        input: &ProviderInput,
+    ) -> Result<(), SaveError> {
+        self.check_revision(expected)?;
+        let before = Config::load_unresolved(&self.options()).ok();
+        let name = input_name(input);
+        if original_name != Some(name)
+            && before
+                .as_ref()
+                .is_some_and(|config| config.providers.contains_key(name))
+        {
+            return Err(SaveError::Invalid(format!(
+                "a provider named `{name}` already exists"
+            )));
+        }
+        Ok(())
+    }
+
     /// Write one provider through the configuration crate's typed save.
     pub(super) fn save_provider(
         &self,

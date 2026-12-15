@@ -346,6 +346,10 @@ impl Fixture {
                 store: store.clone(),
             }),
             login_timeout,
+            claude_sdk: workbench_host::areas::auth::ClaudeSdk::product(
+                dir.path().to_path_buf(),
+                sandbox::SpawnLedger::new(),
+            ),
         });
         let host = host.with_areas(Areas {
             auth: auth.clone(),
@@ -380,6 +384,7 @@ impl Fixture {
     async fn start_login(&mut self, id: &str) {
         match self
             .run(AuthCommand::StartLogin(StartLogin {
+                draft: None,
                 operation_id: op(id),
                 profile: "sub".into(),
             }))
@@ -723,6 +728,7 @@ async fn cancelling_a_login_settles_it_and_frees_the_profile() {
     let mut f = Fixture::new();
     f.start_login("login-1").await;
     let other = f.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
         operation_id: op("login-2"),
         profile: "sub".into(),
     }));
@@ -732,6 +738,7 @@ async fn cancelling_a_login_settles_it_and_frees_the_profile() {
         .host
         .handle_command(
             Command::Auth(AuthCommand::StartLogin(StartLogin {
+                draft: None,
                 operation_id: op("login-1"),
                 profile: "sub".into(),
             })),
@@ -1028,12 +1035,14 @@ async fn a_slow_login_preparation_does_not_block_the_handler_and_keeps_the_permi
     // Returns while `begin` is still held: were it called by the handler,
     // this would never return.
     f.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
         operation_id: op("login-1"),
         profile: "sub".into(),
     }))
     .unwrap();
     f.probe.begin_entered.notified().await;
     let again = f.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
         operation_id: op("login-2"),
         profile: "sub".into(),
     }));
@@ -1069,6 +1078,7 @@ async fn a_cancel_during_the_preparation_ends_the_login_without_waiting_for_the_
     let mut f = Fixture::new();
     f.probe.hold_begin();
     f.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
         operation_id: op("login-1"),
         profile: "sub".into(),
     }))
@@ -1093,6 +1103,7 @@ async fn a_login_for_a_profile_without_a_login_fails_as_an_operation() {
         ("login-2", "missing", ErrorCode::NotFound),
     ] {
         f.run(AuthCommand::StartLogin(StartLogin {
+            draft: None,
             operation_id: op(id),
             profile: profile.into(),
         }))
@@ -1455,9 +1466,10 @@ async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same(
 
 // Given: a Claude subscription profile with no `backend` (its new runs use the SDK, which runs
 //        on a dedicated profile), next to one that chose native
-// When: the credential status is read and a browser login is started for each
-// Then: the SDK profile offers no login and the request fails as an operation without starting
-//       one; the native profile keeps its login
+// When: the credential status is read and a login is started for each
+// Then: the SDK profile offers no keychain login, and its StartLogin goes to the SDK sign-in
+//       (this fixture's starter has none, so it fails) without touching the keychain starter;
+//       the native profile keeps its login
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_on_the_sdk_default_offers_no_browser_login() {
     let mut f = Fixture::new();
@@ -1475,6 +1487,7 @@ async fn a_profile_on_the_sdk_default_offers_no_browser_login() {
         other => panic!("{other:?}"),
     }
     f.run(AuthCommand::StartLogin(StartLogin {
+        draft: None,
         operation_id: op("login-sdk"),
         profile: "sdkdefault".into(),
     }))
@@ -1482,7 +1495,7 @@ async fn a_profile_on_the_sdk_default_offers_no_browser_login() {
     assert_eq!(
         f.settled("login-sdk").await.operation.state,
         OperationState::Failed {
-            code: ErrorCode::InvalidRequest
+            code: ErrorCode::Internal
         }
     );
     assert_eq!(f.probe.begun.load(Ordering::SeqCst), 0);

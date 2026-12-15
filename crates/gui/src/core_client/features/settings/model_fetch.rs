@@ -46,6 +46,7 @@ impl SettingsFeature {
         self.send(
             ctx,
             SettingsCommand::FetchProviderModels(FetchProviderModels {
+                sign_in: None,
                 draft: None,
                 operation_id,
                 expected_revision: revision.clone(),
@@ -60,6 +61,34 @@ impl SettingsFeature {
         ctx: &mut FeatureContext<'_>,
         revision: &SettingsRevision,
     ) {
+        if let Some(form) = self
+            .form
+            .as_ref()
+            .filter(|form| form.kind.draft_sign_in().is_some())
+        {
+            // The sign-in the core keeps for the form lists them; no key and no address is sent.
+            if let Some(sign_in) = form.signed_in.clone() {
+                let target = FetchTarget::of_draft(form);
+                let provider = form.name.trim().to_owned();
+                let operation_id = new_operation();
+                self.fetch = Some(Fetch {
+                    target,
+                    operation: operation_id.clone(),
+                    phase: FetchPhase::Running,
+                });
+                self.send(
+                    ctx,
+                    SettingsCommand::FetchProviderModels(FetchProviderModels {
+                        sign_in: Some(sign_in),
+                        draft: None,
+                        operation_id,
+                        expected_revision: revision.clone(),
+                        provider,
+                    }),
+                );
+            }
+            return;
+        }
         let Some((target, draft)) = self
             .form
             .as_ref()
@@ -76,6 +105,7 @@ impl SettingsFeature {
         self.send(
             ctx,
             SettingsCommand::FetchProviderModels(FetchProviderModels {
+                sign_in: None,
                 operation_id,
                 expected_revision: revision.clone(),
                 provider: draft.input.name().to_owned(),
@@ -302,6 +332,9 @@ fn found_panel(
     filter: &mut String,
 ) -> bool {
     let mut close = false;
+    if found.models.is_empty() {
+        ui.label(muted("No models were reported. Type a model id."));
+    }
     ui.horizontal(|ui| {
         ui.label(medium(format!("{} models offered", found.models.len())));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

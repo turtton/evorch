@@ -2869,6 +2869,7 @@ mod account {
     /// expiry), or nothing stored.
     fn signed_in(profile: &str, fingerprint: u64, expires_at_unix: u64) -> CredentialSlot {
         CredentialSlot {
+            sdk: None,
             state: CredentialState::Present {
                 expires_at_unix: Some(expires_at_unix),
             },
@@ -2879,6 +2880,7 @@ mod account {
 
     fn signed_out(profile: &str) -> CredentialSlot {
         CredentialSlot {
+            sdk: None,
             profile: profile.into(),
             kind: ProviderKind::OpenaiCodex,
             storage: codex(profile, CODEX_URL).credential,
@@ -3196,6 +3198,7 @@ mod account {
         assert!(screen.query_by_label("Daybreak Blue: Available").is_none());
 
         let unread = CredentialSlot {
+            sdk: None,
             state: CredentialState::Unknown,
             ..signed_out("work")
         };
@@ -3742,6 +3745,7 @@ mod account {
             ..codex("work", CODEX_URL)
         }];
         let followed = status(vec![CredentialSlot {
+            sdk: None,
             storage: moved[0].credential.clone(),
             ..signed_in("work", 2, 100)
         }]);
@@ -3935,6 +3939,7 @@ mod account {
             }
         }
         let followed = status(vec![CredentialSlot {
+            sdk: None,
             storage: moved[0].credential.clone(),
             ..signed_in("work", 2, 100)
         }]);
@@ -4442,11 +4447,7 @@ mod keyring_duplicate {
     // Then: the warning is under the account field, with no Advanced fold
     #[test]
     fn a_new_login_provider_on_a_used_account_is_warned_under_the_account() {
-        for (title, label) in [
-            ("Codex", "Account"),
-            ("Claude", "Credential account"),
-            ("Cursor", "Credential account"),
-        ] {
+        for (title, label) in [("Codex", "Account"), ("Cursor", "Credential account")] {
             let mut screen = loaded_with_stored_accounts();
             add_provider(&mut screen, title);
             screen.run_steps(2);

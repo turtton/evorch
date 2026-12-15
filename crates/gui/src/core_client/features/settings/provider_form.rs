@@ -10,6 +10,7 @@ use crate::theme::{
     widgets::{accessible, ghost, icon_button, info_mark, status_dot},
 };
 use egui::vec2;
+use workbench_protocol::ids::OperationId;
 use workbench_protocol::namespaces::auth::{LoginMethod, SecretValue};
 use workbench_protocol::namespaces::settings::{
     CredentialRef, MAX_CONTEXT_OVERRIDE, ModelInput, ModelKind, ModelView, OpenaiCompatibleKind,
@@ -166,7 +167,7 @@ impl FormKind {
     pub(super) const fn login(self) -> Option<LoginMethod> {
         match self {
             Self::Codex => Some(LoginMethod::Codex),
-            Self::ClaudeSubscription => Some(LoginMethod::Claude),
+            Self::ClaudeSubscription => Some(LoginMethod::ClaudeAgentSdk),
             Self::Cursor => Some(LoginMethod::Cursor),
             Self::Custom
             | Self::Openai
@@ -175,6 +176,15 @@ impl FormKind {
             | Self::Kimi
             | Self::OpencodeGo
             | Self::Neuralwatt => None,
+        }
+    }
+
+    /// The sign-in a new provider of the kind makes before it is saved (the core keeps it until
+    /// the save or a discard); the other kinds sign in after they are saved, or keep a key.
+    pub(super) const fn draft_sign_in(self) -> Option<LoginMethod> {
+        match self {
+            Self::ClaudeSubscription => Some(LoginMethod::ClaudeAgentSdk),
+            _ => None,
         }
     }
 
@@ -227,6 +237,9 @@ const ACCOUNT_ON_SAVE: &str = "Assigned automatically on save";
 
 /// Why a save is refused while the key to store with the provider is not typed.
 pub(super) const TYPED_KEY_MISSING: &str = "Enter the API key.";
+
+/// Why Fetch models waits, for a new provider that signs in before it is saved.
+pub(super) const SIGN_IN_FIRST: &str = "Sign in first";
 
 /// Why Fetch models cannot ask a new provider before it is saved.
 pub(super) const DRAFT_NEEDS_ADDRESS: &str =
@@ -410,6 +423,9 @@ pub(super) struct ProviderForm {
     pub deleted: bool,
     /// Tells this form from the ones opened before and after it.
     pub serial: u64,
+    /// The sign-in the core keeps for this form (a kind that signs in before it is saved): what
+    /// the fetch of models and the save name. It is not a setting; the auth feature owns it.
+    pub signed_in: Option<OperationId>,
     pub error: Option<String>,
 }
 
@@ -495,6 +511,7 @@ impl ProviderForm {
             saved: false,
             deleted: false,
             serial: 0,
+            signed_in: None,
             error: None,
         }
     }
@@ -521,6 +538,8 @@ impl ProviderForm {
                 self.api_format,
                 &self.api_key,
                 (&self.management_key, &self.management_credential),
+                // A sign-in the core keeps for the form is something the person made.
+                self.signed_in.is_some(),
             ),
         ) != (
             source.kind,
@@ -541,6 +560,7 @@ impl ProviderForm {
                 source.api_format,
                 &source.api_key,
                 (&source.management_key, &source.management_credential),
+                source.signed_in.is_some(),
             ),
         )
     }
@@ -551,6 +571,7 @@ impl ProviderForm {
         &mut self,
         ui: &mut egui::Ui,
         name_locked: bool,
+        hide_account: bool,
         providers: &[ProviderView],
     ) {
         let previous_name = self.name.clone();
@@ -598,7 +619,7 @@ impl ProviderForm {
             } else {
                 self.draw_keyring_advanced(ui, taken);
             }
-        } else {
+        } else if !hide_account {
             let label = if self.kind == FormKind::Codex {
                 "Account"
             } else {
@@ -686,6 +707,10 @@ impl ProviderForm {
     /// Why Fetch models cannot ask this form's provider yet, or `None` when it can: the address
     /// and the key are in.
     pub(super) fn draft_fetch_missing(&self) -> Option<&'static str> {
+        if self.kind.draft_sign_in().is_some() {
+            // The models come from the sign-in the core keeps, not from an address and a key.
+            return self.signed_in.is_none().then_some(SIGN_IN_FIRST);
+        }
         if !self.is_typed_key() {
             return Some(FETCH_UNAVAILABLE);
         }
@@ -693,6 +718,35 @@ impl ProviderForm {
             return Some(DRAFT_NEEDS_ADDRESS);
         }
         self.api_key.is_blank().then_some(DRAFT_NEEDS_ADDRESS)
+    }
+
+    /// What the core is told of a form that signs in before it is saved: only enough to judge
+    /// the sign-in (the kind and the name); the models come from the sign-in itself. None while
+    /// the name or the address is missing.
+    pub(super) fn sign_in_input(&self) -> Option<ProviderInput> {
+        self.kind.draft_sign_in()?;
+        let name = self.name.trim().to_owned();
+        let base_url = self.base_url.trim().to_owned();
+        if name.is_empty() || base_url.is_empty() {
+            return None;
+        }
+        let account = match self.account.trim() {
+            "" => name.clone(),
+            account => account.to_owned(),
+        };
+        Some(ProviderInput::Subscription {
+            name,
+            kind: SubscriptionKind::AnthropicSubscription,
+            account,
+            base_url,
+            models: Vec::new(),
+            excluded_models: Vec::new(),
+            default_model: String::new(),
+            show_quota: None,
+            max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
+        })
     }
 
     /// The provider and key a fetch before the save asks with.

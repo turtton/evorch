@@ -442,6 +442,7 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
             &core,
             &save,
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                sign_in: None,
                 api_key: None,
                 operation_id: save.clone(),
                 expected_revision: revision,

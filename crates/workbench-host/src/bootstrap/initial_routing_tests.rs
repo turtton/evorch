@@ -285,6 +285,7 @@ async fn startup_flow_fixture() {
             operation(
                 &core,
                 SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                    sign_in: None,
                     api_key: None,
                     operation_id: op("save-provider"),
                     expected_revision: snapshot(&core).revision,

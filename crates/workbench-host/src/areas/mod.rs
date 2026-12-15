@@ -186,8 +186,21 @@ impl Areas {
         // Capture the same store/owner now; F2 changes only the leaf provider.
         areas.bind_artifacts(handles.artifacts.clone());
         areas.diagnostics.bind_quotas(handles, &areas.settings)?;
+        let _ = areas.bind_sign_in(handles.tasks.clone());
         Ok(areas)
     }
+    /// Joins the `auth` and `settings` areas for the sign-in of the Claude Agent SDK: the sign-in of a
+    /// provider that is not saved is kept where both the sign-in (which makes it) and the save
+    /// (which keeps it) reach it, and a permanent sign-in is made under the writer lock of the
+    /// settings saves. [`Self::new`] does it; so does a test that wires the two areas by hand.
+    pub fn bind_sign_in(&self, tasks: AreaTasks) -> Option<Arc<auth::DraftSignIns>> {
+        let writer = self.settings.writer()?;
+        let drafts = auth::DraftSignIns::new(tasks, auth::DRAFT_LIFETIME);
+        self.auth.bind_sign_in(writer, drafts.clone());
+        self.settings.bind_drafts(drafts.clone());
+        Some(drafts)
+    }
+
     /// The unexpired control-reconnection grace of the renderer previews.
     pub fn renderer_reconnect_grace(&self) -> browser::RendererReconnectGrace {
         self.browser.reconnect_grace()

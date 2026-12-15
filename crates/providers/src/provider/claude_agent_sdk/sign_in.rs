@@ -101,7 +101,7 @@ impl SignInConfig {
         if let Some(upstream) = &self.redirect {
             return profile.redirected_to(upstream.clone());
         }
-        profile
+        super::redirect_for_tests(profile)
     }
 }
 
@@ -153,6 +153,22 @@ pub enum SignInError {
 pub struct Checked {
     pub account: AccountId,
     pub models: Vec<String>,
+}
+
+/// What decides whether a pasted input belongs to one attempt: its `state`.
+#[derive(Debug, Clone)]
+pub struct InputCheck {
+    state: String,
+}
+
+impl InputCheck {
+    /// [`SignInAttempt::check_input`].
+    ///
+    /// # Errors
+    /// [`InputRejection`].
+    pub fn check(&self, input: &str) -> Result<(), InputRejection> {
+        check_input(input.trim(), &self.state)
+    }
 }
 
 /// One sign-in. The login tree and the check tree are made one after the other; the slot of the
@@ -278,6 +294,28 @@ impl SignInAttempt {
     /// [`InputRejection`].
     pub fn check_input(&self, input: &str) -> Result<(), InputRejection> {
         check_input(input.trim(), &self.state)
+    }
+
+    /// The check of [`Self::check_input`] without the attempt, for a caller that keeps the
+    /// attempt behind a lock while it waits.
+    pub fn input_check(&self) -> InputCheck {
+        InputCheck {
+            state: self.state.clone(),
+        }
+    }
+
+    /// Resolves when the login tree ends on its own while it waits for the code (its pipe
+    /// closes or breaks). The CLI sends nothing while it waits, so this reads no frame that
+    /// matters: dropping the future loses nothing, and [`Self::exchange`] or [`Self::release`]
+    /// may follow. Pending once the code was handed over.
+    pub async fn wait_ended(&mut self) {
+        if self.code_taken {
+            return std::future::pending().await;
+        }
+        let Some(session) = self.login.as_mut() else {
+            return std::future::pending().await;
+        };
+        while session.next_frame().await.is_ok() {}
     }
 
     /// Hands the code to the CLI and waits for its exchange with the service to end. On `Ok` the

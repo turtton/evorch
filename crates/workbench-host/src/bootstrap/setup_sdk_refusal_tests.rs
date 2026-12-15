@@ -158,9 +158,9 @@ default_model = "claude-test"
         assert_eq!(refusal.code, ErrorCode::Conflict);
         assert_eq!(refusal.retry, RetryAdvice::UserActionRequired);
         assert!(
-            refusal.message.contains(
-                "claude is not set up for the Claude Agent SDK backend (see docs/providers.md)."
-            ),
+            refusal
+                .message
+                .contains(&event_bus::setup_required::sdk_not_set_up("claude")),
             "{refusal:?}"
         );
         assert!(!refusal.message.contains("native"), "{refusal:?}");

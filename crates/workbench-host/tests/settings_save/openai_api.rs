@@ -40,6 +40,7 @@ async fn an_edit_of_an_openai_profile_keeps_what_the_form_does_not_own() {
         .finish(
             "edit",
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                sign_in: None,
                 api_key: None,
                 operation_id: op("edit"),
                 expected_revision: expected,

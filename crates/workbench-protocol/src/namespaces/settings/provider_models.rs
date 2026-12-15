@@ -41,6 +41,11 @@ pub struct FetchProviderModels {
     /// checked then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<ProviderDraft>,
+    /// The sign-in a form made with `start_login` and a `draft`: the core answers with the models
+    /// the sign-in found, asking nobody. Not together with a `draft`; `provider` is the form's
+    /// name; `expected_revision` is not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<OperationId>,
 }
 
 /// An unsaved API key provider and the key typed for it. Input only; the key is used for
@@ -55,6 +60,12 @@ pub struct ProviderDraft {
 impl FetchProviderModels {
     pub(super) fn validate(&self) -> Result<(), ValidationError> {
         check_line("provider", &self.provider, MAX_NAME_BYTES, false)?;
+        if self.sign_in.is_some() && self.draft.is_some() {
+            return Err(ValidationError::Inconsistent {
+                field: "sign_in",
+                reason: "a draft with a key and a sign-in cannot be asked together",
+            });
+        }
         let Some(draft) = &self.draft else {
             return Ok(());
         };

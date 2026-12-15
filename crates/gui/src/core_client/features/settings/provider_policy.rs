@@ -106,6 +106,11 @@ pub(super) fn new_form(list: &SettingsSnapshot, kind: FormKind) -> ProviderForm 
         }),
     );
     form.fresh = true;
+    if kind.draft_sign_in().is_some() {
+        // The models are listed by the sign-in: none of the template's is offered before it.
+        form.models.clear();
+        form.default_model.clear();
+    }
     if kind.names_credential() {
         // A new API key provider stores a typed key under an account the core names on save.
         form.env_credential = false;
@@ -219,6 +224,8 @@ pub(super) struct Activity<'a> {
     pub fetch_target: Option<&'a FetchTarget>,
     pub can_start_login: bool,
     pub signing_in: bool,
+    /// A sign-in made for the open form is being prepared or checked (not yet kept by the core).
+    pub draft_signing: bool,
     pub auth_busy: bool,
     /// The Max concurrent requests field of the selected provider holds text that was not saved.
     pub limit_edited: bool,
@@ -349,6 +356,11 @@ impl<'a> ProviderState<'a> {
                     return Decision::Deny;
                 };
                 let sign_in = matches!(op, Operation::SaveAndSignIn);
+                if form.kind.draft_sign_in().is_some()
+                    && (sign_in || (matches!(state, New { .. }) && activity.draft_signing))
+                {
+                    return Decision::Deny;
+                }
                 if !matches!(
                     state,
                     New { current: true, .. }
@@ -426,9 +438,7 @@ impl<'a> ProviderState<'a> {
             Operation::Account => self.view().is_some(),
             Operation::Delete => self.view().is_some() && !activity.signing_in,
             Operation::Edit => form.is_some(),
-            Operation::OpenConfigFile => {
-                matches!(state, Saved { view, draft: None } if ProviderForm::from_view(view).is_none())
-            }
+            Operation::OpenConfigFile => matches!(state, Saved { .. }),
             Operation::RefreshCredentials => !activity.auth_busy,
             Operation::CloseWithoutConfirmation
             | Operation::FetchPanel

@@ -66,7 +66,9 @@ harness = false
 
 [dev-dependencies]
 mock-openai = { path = "../mock-openai" }
-providers = { path = "../providers", features = ["test-support"] }
+providers = { path = "../providers", features = ["test-support", "live-test-endpoints"] }
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true, features = ["ring"] }
 wiremock = { workspace = true }
 eval = { path = "../eval", features = ["test-support"] }
 # Integration tests of this crate use the test-support entry points (the

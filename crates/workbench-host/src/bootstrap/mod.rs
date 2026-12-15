@@ -500,6 +500,14 @@ impl BootstrappedHost {
                 ),
             }
         }
+        // What a sign-in or a record write that a crash cut off left in the managed root is removed
+        // before anything runs that could own it. A successor core that is taking over from a
+        // running one leaves it alone: that one may be signing in.
+        if !planned {
+            providers::provider::claude_agent_sdk::clean_leftovers(
+                &providers::provider::claude_agent_sdk::managed_root(&options.config_dir),
+            );
+        }
         let adapters =
             adapters.unwrap_or_else(|| lane_pr::PullRequestAdapters::owned(spawn_ledger.clone()));
         let (

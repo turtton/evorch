@@ -66,6 +66,35 @@ pub enum LoginFailure {
     AccountMismatch,
     /// The sign-in worked but did not grant the ChatGPT plan scope.
     PlanUsageNotAllowed,
+    /// The Claude Agent SDK sign-in (ADR 0048): the closed reasons it ends without a saved
+    /// credential. The words are the approved M2/M3 mock sentences.
+    ///
+    /// The pasted code was refused.
+    ClaudeCodeRejected,
+    /// The service could not be reached.
+    ClaudeUnreachable,
+    /// The account has Extra Usage on.
+    ClaudeExtraUsage,
+    /// The account has no Claude plan.
+    ClaudeNoPlan,
+    /// The sign-in is of another account than the one the provider is bound to.
+    ClaudeOtherAccount,
+    /// The saved sign-in record cannot be read: only a new provider can use that name.
+    ClaudeRecordUnreadable,
+    /// The isolated sign-in process did not start or end as it should.
+    ClaudeCouldNotStart,
+    /// Signed in, but the sign-in could not be made permanent.
+    ClaudeNotSaved,
+    /// A sign-in is running already.
+    ClaudeBusy,
+    /// A previous sign-in could not be confirmed stopped.
+    ClaudeNeedsRestart,
+    /// The provider was changed or removed while the sign-in ran.
+    ClaudeProviderChanged,
+    /// This build carries no Claude Code.
+    ClaudeNoBundle,
+    /// This system cannot run the sign-in.
+    ClaudeUnsupportedSystem,
 }
 
 impl LoginFailure {
@@ -85,6 +114,31 @@ impl LoginFailure {
             }
             Self::PlanUsageNotAllowed => {
                 "ChatGPT plan use was not allowed. Continue with ChatGPT again and allow it."
+            }
+            Self::ClaudeCodeRejected => "The code was rejected. Sign in again to get a new one.",
+            Self::ClaudeUnreachable => {
+                "Could not reach Claude. Check the connection and try again."
+            }
+            Self::ClaudeExtraUsage => {
+                "Extra Usage is on for this account. Turn it off in your Claude settings, then sign in again."
+            }
+            Self::ClaudeNoPlan => {
+                "This account has no Claude plan. Sign in with a Pro or Max account."
+            }
+            Self::ClaudeOtherAccount => "To use a different account, add a new provider.",
+            Self::ClaudeRecordUnreadable => "Add a new provider to sign in.",
+            Self::ClaudeCouldNotStart => "Could not start the sign-in on this machine.",
+            Self::ClaudeNotSaved => "Signed in, but the sign-in could not be saved. Try again.",
+            Self::ClaudeBusy => "Another sign-in is in progress. Finish or cancel it first.",
+            Self::ClaudeNeedsRestart => "Restart evorch to sign in again.",
+            Self::ClaudeProviderChanged => {
+                "The provider changed during sign-in. Nothing was saved."
+            }
+            Self::ClaudeNoBundle => {
+                "Claude sign-in is not available in this build. Use the Nix build of evorch."
+            }
+            Self::ClaudeUnsupportedSystem => {
+                "Claude sign-in is not available on this system. It needs Linux x86_64."
             }
         }
     }
@@ -128,6 +182,14 @@ pub trait LoginFlow: Send + Sync {
     /// is written, so a settled login never keeps a port. Resolves when the
     /// resources are gone; a flow that holds none keeps the default.
     fn release(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Called once when the login is over, whatever way it ended and whether or not
+    /// [`Self::complete`] ran: gives back what a login that took a code but was never completed
+    /// still holds (the gate refused the exchange). Idempotent; a flow that holds nothing keeps
+    /// the default.
+    fn end(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 }
@@ -183,6 +245,31 @@ pub trait LoginStarter: Send + Sync {
         let _ = (method, account);
         Box::pin(async { Ok(None) })
     }
+
+    /// Prepare the Claude Agent SDK sign-in of `target` (ADR 0048): the pinned Claude Code's own
+    /// login in its sandbox, which waits for the code the page shows. Never reads or writes a
+    /// keychain. `login_id` names the sign-in a draft is kept under.
+    ///
+    /// # Errors
+    /// A closed reason the sign-in cannot start.
+    fn begin_claude_sdk(
+        &self,
+        login_id: OperationId,
+        target: SdkTarget,
+    ) -> BoxFuture<'_, Result<Arc<dyn LoginFlow>, LoginFailure>> {
+        let _ = (login_id, target);
+        Box::pin(async { Err(LoginFailure::Unavailable) })
+    }
+}
+
+/// What a Claude Agent SDK sign-in is for.
+#[derive(Debug, Clone)]
+pub enum SdkTarget {
+    /// A provider that is saved: the sign-in is made permanent when it succeeds.
+    Saved { profile: String },
+    /// A provider of an Add form that is not saved: the sign-in is kept until it is saved or
+    /// dropped.
+    Draft,
 }
 
 struct Inner {

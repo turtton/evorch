@@ -21,7 +21,7 @@ pub(super) struct SetupState {
     pub(super) from_failure: bool,
     /// The failure picker is the one asking for the summary view.
     pub(super) picker: bool,
-    chosen: Option<(String, String)>,
+    pub(super) chosen: Option<(String, String)>,
     availability: Option<bool>,
     asked_availability: bool,
     starting: bool,
@@ -262,18 +262,50 @@ impl SettingsFeature {
             && !self.auth.busy()
             && !self.auth.login_of(&provider.name)
             && !self.setup.starting;
-        let verified = self.auth.state_of(&provider.name).2
-            && matches!(
-                self.auth
-                    .credential_of(&provider.name, &provider.credential),
-                auth_controller::CredentialNow::Settled(_)
-            );
+        let verified = self.auth.sdk_config_file_settled(&provider.name)
+            || (self.auth.state_of(&provider.name).2
+                && matches!(
+                    self.auth
+                        .credential_of(&provider.name, &provider.credential),
+                    auth_controller::CredentialNow::Settled(_)
+                ));
         if from_failure && !verified && self.setup.availability == Some(false) {
             ui.label(
                 "Use Refresh credentials to check the selected provider before starting the Settings assistant.",
             );
         }
         let summary_reading = self.summary_reading();
+        if self.auth.needs_sdk_sign_in(&provider.name) {
+            let name = provider.name.clone();
+            let mut go = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Sign in to {name} to start the Settings assistant"));
+                let sign_in = ui.button(icons::with_icon(icons::SIGN_IN, "Sign in"));
+                accessible(&sign_in, "Sign in to start the Settings assistant");
+                go = sign_in.clicked();
+            });
+            if go {
+                // The same switch as choosing the provider in the list: edits that were not
+                // saved are never dropped for it.
+                self.open_modal(SettingsTab::Providers);
+                let snapshot = self.snapshot.clone();
+                let state = self.provider_state(snapshot.as_ref());
+                let switch = self.provider_decision(
+                    &state,
+                    ProviderOperation::Select(&name),
+                    self.form.as_ref(),
+                );
+                if switch.allowed() {
+                    self.setup.open = false;
+                    self.apply_provider_action(ctx, ProviderAction::Select(name));
+                } else {
+                    self.status =
+                        "Save or discard the changes in the open provider first, then sign in."
+                            .into();
+                }
+                return;
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             if self.setup.availability == Some(true) {
                 ui.label("Restart the core to start the Settings assistant");

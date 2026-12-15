@@ -230,6 +230,7 @@ mod tests {
     #[test]
     fn the_digest_form_of_a_command_leaves_every_key_out() {
         let save = SettingsCommand::SaveProvider(Box::new(SaveProvider {
+            sign_in: None,
             api_key: Some(SecretValue::new(KEY)),
             operation_id: workbench_protocol::ids::OperationId::new("op").unwrap(),
             expected_revision: SettingsRevision::from_bytes(&[0; 32]),
@@ -238,6 +239,7 @@ mod tests {
             management_key: None,
         }));
         let fetch = SettingsCommand::FetchProviderModels(FetchProviderModels {
+            sign_in: None,
             operation_id: workbench_protocol::ids::OperationId::new("op").unwrap(),
             expected_revision: SettingsRevision::from_bytes(&[0; 32]),
             provider: "oa".into(),

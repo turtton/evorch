@@ -378,6 +378,7 @@ async fn only_the_verified_local_desktop_can_change_the_restart_targets_by_savin
         &url,
         "req-provider",
         settings(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+            sign_in: None,
             api_key: None,
             operation_id: id.clone(),
             expected_revision: snapshot.revision.clone(),

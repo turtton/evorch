@@ -20,6 +20,8 @@ use workbench_protocol::namespaces::settings::{
     SettingsRevision, SettingsSnapshot,
 };
 
+mod managed;
+
 const SECRET: &str = "SENTINEL-d41d8cd98f00b204";
 
 fn slot(
@@ -29,6 +31,7 @@ fn slot(
     login: Option<LoginMethod>,
 ) -> CredentialSlot {
     CredentialSlot {
+        sdk: None,
         profile: profile.into(),
         kind: ProviderKind::OpenaiCompatible,
         storage,
@@ -878,6 +881,7 @@ const NOW: u64 = 1_791_000_000;
 #[test]
 fn a_sign_in_expiry_reads_as_time_left_in_the_account_card() {
     let signed_in = |profile: &str, kind, at, login| CredentialSlot {
+        sdk: None,
         profile: profile.into(),
         kind,
         storage: keyring(profile),
@@ -956,6 +960,7 @@ fn an_unreadable_credential_store_is_not_shown_as_a_sign_in() {
         FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
             revision: Revision(1),
             slots: vec![CredentialSlot {
+                sdk: None,
                 profile: "claude".into(),
                 kind: ProviderKind::AnthropicSubscription,
                 storage: keyring("claude"),
@@ -1008,6 +1013,7 @@ fn signing_out_says_which_other_providers_share_the_credential() {
         keyring("claude-acct"),
     ));
     let signed_in = CredentialSlot {
+        sdk: None,
         state: CredentialState::Present {
             expires_at_unix: None,
         },
@@ -1088,13 +1094,13 @@ fn settings_ended(id: &OperationId, state: OperationState) -> UiEvent {
     )
 }
 
-/// A screen over the three providers where a new Claude subscription is added and
+/// A screen over the three providers where a new Cursor provider is added and
 /// "Save & sign in" is pressed. Returns the save that was sent and the name it writes.
 fn save_and_sign_in() -> (Harness<'static, Screen>, OperationId, String) {
     let mut screen = loaded();
     screen.get_by_label("Add").click();
     screen.run();
-    screen.get_by_role_and_label(Role::Button, "Claude").click();
+    screen.get_by_role_and_label(Role::Button, "Cursor").click();
     screen.run();
     screen.get_by_label("Save & sign in").click();
     let sent = sent_commands(&mut screen);
@@ -1227,7 +1233,7 @@ fn a_save_of_unknown_outcome_starts_no_login() {
     let mut screen = loaded();
     screen.get_by_label("Add").click();
     screen.run();
-    screen.get_by_role_and_label(Role::Button, "Claude").click();
+    screen.get_by_role_and_label(Role::Button, "Cursor").click();
     screen.run();
     screen.get_by_label("Save & sign in").click();
     let sent = sent_commands(&mut screen);
@@ -1709,6 +1715,7 @@ fn a_credential_is_settled_only_by_a_current_status() {
         revision: Revision(1),
         slots: vec![
             CredentialSlot {
+                sdk: None,
                 fingerprint,
                 ..slot(
                     "work",
@@ -1779,6 +1786,7 @@ fn codex_status(state: CredentialState) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
         revision: Revision(1),
         slots: vec![CredentialSlot {
+            sdk: None,
             profile: "codex".into(),
             kind: ProviderKind::OpenaiCodex,
             storage: keyring("codex-acct"),

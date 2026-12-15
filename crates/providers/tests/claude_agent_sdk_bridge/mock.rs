@@ -65,6 +65,9 @@ struct State {
     rate_limited_ordinals: Vec<usize>,
     other_paths: Vec<String>,
     prompts: Vec<Vec<u8>>,
+    /// Whether a message whose content is a plain string counts as the one text block the CLI
+    /// writes for the same message later (see `Mock::count_string_content_as_text_blocks`).
+    string_content_as_blocks: bool,
     count: tokio::sync::watch::Sender<usize>,
     oauth: Option<OAuth>,
     /// The bearer credential each Messages request carried, by ordinal (synthetic in these tests).
@@ -239,6 +242,7 @@ impl Default for State {
             rate_limited_ordinals: Vec::new(),
             other_paths: Vec::new(),
             prompts: Vec::new(),
+            string_content_as_blocks: false,
             count: tokio::sync::watch::channel(0).0,
             oauth: None,
             bearers: Vec::new(),
@@ -359,6 +363,14 @@ impl Mock {
             refresh: refresh.to_owned(),
             ..OAuth::default()
         });
+    }
+
+    /// The CLI writes a message's content as a plain string while it is the newest and as a list of
+    /// text blocks once it is history. With this on, the mock's cache counts both as the same bytes,
+    /// so a follow-up that reuses the previous input shows as a cache read in the numbers the mock
+    /// answers with. Off (the default) keeps every other suite's cache derivation as it is.
+    pub fn count_string_content_as_text_blocks(&self) {
+        self.state.lock().unwrap().string_content_as_blocks = true;
     }
 
     /// Sets the profile the service holds for this credential family: what a lookup with the
@@ -998,7 +1010,8 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
     let body: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
     let mut recorded = describe(&body);
-    let prompt = prompt_bytes(&body);
+    let string_content_as_blocks = state.lock().unwrap().string_content_as_blocks;
+    let prompt = prompt_bytes(&body, string_content_as_blocks);
     let reply = if let Some(script) = script {
         let Some(blocks) = script.get(ordinal - 1) else {
             return respond_json(
@@ -1228,7 +1241,7 @@ fn describe(body: &Value) -> Recorded {
 /// The cache-relevant input of a request, as bytes: the system blocks (the CLI's
 /// per-request billing header excluded, as ADR 0048 leaves it to the SDK), the tools
 /// and the messages, with `cache_control` markers removed.
-fn prompt_bytes(body: &Value) -> Vec<u8> {
+fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
     fn strip(value: &mut Value) {
         match value {
             Value::Object(map) => {
@@ -1255,6 +1268,9 @@ fn prompt_bytes(body: &Value) -> Vec<u8> {
     }
     for message in body["messages"].as_array().into_iter().flatten() {
         let mut message = message.clone();
+        if string_content_as_blocks && let Value::String(text) = message["content"].clone() {
+            message["content"] = json!([{"type": "text", "text": text}]);
+        }
         strip(&mut message);
         out.extend(serde_json::to_vec(&message).unwrap());
         out.push(b'\n');

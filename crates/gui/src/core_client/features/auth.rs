@@ -25,7 +25,7 @@ use crate::theme::{
     icons,
     text::{medium, muted},
     tokens::*,
-    widgets::{accessible, soft_frame, status_dot},
+    widgets::{accessible, soft_frame, spinner, status_dot},
 };
 use workbench_protocol::{
     commands::{Command, CommandResult},
@@ -36,10 +36,10 @@ use workbench_protocol::{
         AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply,
         AuthResult, AuthStatus, CancelLogin, CredentialFingerprint, CredentialSlot,
         CredentialState, DeleteCredential, LoginInputOutcome, LoginInputRejection, LoginMethod,
-        LoginPhase, LoginView, RefreshCredentials, SaveApiKey, SecretValue, StartLogin,
-        SubmitLoginInput,
+        LoginPhase, LoginView, RefreshCredentials, SaveApiKey, SdkProblem, SdkSlotSource,
+        SdkSlotView, SecretValue, StartLogin, SubmitLoginInput,
     },
-    namespaces::settings::CredentialRef,
+    namespaces::settings::{CredentialRef, ProviderInput},
     operation::{CancelReason, OperationState, OperationView},
     queries::{Query, QueryReply},
     wire::Revision,
@@ -63,6 +63,8 @@ enum Pending {
 enum Sent {
     Operation(OperationId),
     Login(OperationId),
+    /// A sign-in of a form was dropped: nothing waits for the answer.
+    Discard,
 }
 
 /// The login this screen started and what the core says of it.
@@ -70,7 +72,36 @@ struct Session {
     id: OperationId,
     /// The provider the login is for.
     profile: String,
+    /// The form it is for, when the provider is not saved yet (by the form's serial, not its
+    /// name: renaming the form does not detach it).
+    draft: Option<u64>,
     view: Option<LoginView>,
+}
+
+/// The sign-in an Add form made before its provider is saved. The core keeps it (and the login's
+/// id names it) until the save, a discard or a time limit.
+struct DraftSignIn {
+    serial: u64,
+    id: OperationId,
+    /// The models were asked for once the sign-in worked.
+    fetched: bool,
+}
+
+/// What the sign-in of an open form is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DraftState {
+    None,
+    /// Being prepared, waiting for the code or checking the account.
+    Signing,
+    /// The core keeps a sign-in that proved an account.
+    Signed,
+}
+
+/// Where a sign-in panel is drawn: under a saved provider, or in the Add form.
+#[derive(Clone, Copy)]
+enum LoginTarget<'a> {
+    Profile(&'a str),
+    Draft(u64),
 }
 
 /// The first tag of the auth controller; the settings' own tags stay below it.
@@ -107,6 +138,10 @@ pub struct AuthFeature {
     status_in_flight: bool,
     login_stale: bool,
     login_in_flight: bool,
+    /// The sign-in of the open Add form, when it made one.
+    draft: Option<DraftSignIn>,
+    /// Sign-ins dropped on purpose: their end says nothing.
+    quiet: BTreeSet<OperationId>,
     confirm_delete: Option<String>,
     /// Whether the status is known to follow the saved settings: the core read them again
     /// (`RefreshCredentials`) after the last change and the status was read after that. A
@@ -137,6 +172,8 @@ impl Default for AuthFeature {
             status_in_flight: false,
             login_stale: false,
             login_in_flight: false,
+            draft: None,
+            quiet: BTreeSet::new(),
             confirm_delete: None,
             trusted: false,
             trusting: None,
@@ -166,6 +203,7 @@ fn method_label(method: LoginMethod) -> &'static str {
         LoginMethod::Codex => "Codex",
         LoginMethod::Claude => "Claude",
         LoginMethod::Cursor => "Cursor",
+        LoginMethod::ClaudeAgentSdk => "Claude",
     }
 }
 
@@ -189,10 +227,27 @@ const CODEX_BROWSER_STEPS: &str =
 /// A Codex sign-in takes only the final callback URL; it has no code to paste.
 const CODEX_PASTE_HINT: &str = "Paste the final callback URL.";
 
+/// What an Agent SDK sign-in asks of the person in the browser.
+const SDK_BROWSER_STEPS: &str = "Sign in in the browser, then paste the code shown on the page.";
+
+const SDK_PASTE_HINT: &str = "Paste the code shown after sign-in";
+
+/// The core has the code and is asking the service whose account it is.
+const CHECKING_ACCOUNT: &str = "Checking the account…";
+
+/// The sign-in of an Add form that the core keeps until Save.
+const SIGNED_IN_NOT_SAVED: &str = "Signed in \u{b7} not saved yet";
+const KEPT_UNTIL_SAVE: &str = "Kept until you save. Discard drops this sign-in.";
+const SIGN_IN_BEFORE_SAVE: &str = "Sign in before you save, to list the models this account can use. Nothing is saved until you press Save.";
+const NAME_AND_ADDRESS_FIRST: &str = "Enter a name and a base URL first";
+
 fn rejection_label(reason: LoginInputRejection, method: Option<LoginMethod>) -> &'static str {
     match reason {
         LoginInputRejection::Malformed if method == Some(LoginMethod::Codex) => {
             "Paste the final callback URL. It starts with http://127.0.0.1."
+        }
+        LoginInputRejection::Malformed if method == Some(LoginMethod::ClaudeAgentSdk) => {
+            "Paste the code shown on the page after sign-in."
         }
         LoginInputRejection::UnknownLogin => "This sign-in was not found.",
         LoginInputRejection::NotWaiting => "This sign-in is not waiting for input.",
@@ -248,6 +303,9 @@ impl AuthFeature {
             self.session = None;
             self.paste.clear();
         }
+        if self.draft.as_ref().is_some_and(|draft| &draft.id == id) {
+            self.draft = None;
+        }
         self.status_stale = true;
         self.message =
             "The result of the operation could not be confirmed (the core may have restarted). Check the credential status.".into();
@@ -273,10 +331,16 @@ impl AuthFeature {
         // The core's sentences for a Codex sign-in or sign-out say what happened in full, so they
         // are shown alone, without the general sentence of their code.
         let codex = self.is_codex(view.profile.as_deref());
+        let draft = self.draft.as_ref().is_some_and(|draft| draft.id == id);
+        let sdk = draft || self.is_sdk(view.profile.as_deref());
         self.operations.insert(id.clone(), view);
         self.lost.remove(&id);
         if !state.is_final() {
             return;
+        }
+        let quiet = self.quiet.remove(&id);
+        if draft && !matches!(state, OperationState::Ready) {
+            self.draft = None;
         }
         self.status_stale = true;
         if kind == AuthOperationKind::RefreshStatus
@@ -290,7 +354,10 @@ impl AuthFeature {
             self.paste.clear();
         }
         self.message = match state {
+            _ if quiet => String::new(),
             OperationState::Ready => match kind {
+                // The card of a form says what the sign-in is (kept, not saved yet).
+                AuthOperationKind::Login if draft => String::new(),
                 AuthOperationKind::Login => "Signed in.".into(),
                 AuthOperationKind::SaveApiKey => "API key saved.".into(),
                 AuthOperationKind::DeleteCredential if codex => {
@@ -302,6 +369,11 @@ impl AuthFeature {
                 | AuthOperationKind::RemoveDiscordToken
                 | AuthOperationKind::RefreshDiscordCredential => String::new(),
             },
+            // The core words what went wrong with an Agent SDK sign-in (the plan, the account,
+            // the code); the general sentence of its code is about a port and does not fit.
+            OperationState::Failed { .. } if sdk && kind == AuthOperationKind::Login => {
+                detail.unwrap_or_else(|| "The sign-in did not finish. Sign in again.".into())
+            }
             OperationState::Failed { code } => match detail {
                 Some(detail) if codex && kind == AuthOperationKind::Login => detail,
                 Some(detail) if code != ErrorCode::StaleRevision => {
@@ -351,6 +423,42 @@ impl AuthFeature {
             .and_then(|status| status.slots.iter().find(|slot| slot.profile == profile))
     }
 
+    /// Whether `profile` is an Agent SDK provider set up in the config file whose slot the core
+    /// has read since it read the providers: nothing of a keychain stands in its way.
+    pub(super) fn sdk_config_file_settled(&self, profile: &str) -> bool {
+        self.trusted
+            && !self.status_stale
+            && !self.status_in_flight
+            && self.slot(profile).is_some_and(|slot| {
+                slot.sdk.is_some_and(|sdk| {
+                    sdk.source == SdkSlotSource::ConfigFile && sdk.problem.is_none()
+                })
+            })
+    }
+
+    /// Whether `profile` is a managed Agent SDK provider that is not signed in (and can be).
+    pub(super) fn needs_sdk_sign_in(&self, profile: &str) -> bool {
+        self.slot(profile).is_some_and(|slot| {
+            slot.sdk.is_some_and(|sdk| {
+                sdk.source == SdkSlotSource::Managed
+                    && sdk.problem.is_none()
+                    && !matches!(slot.state, CredentialState::Present { .. })
+            })
+        })
+    }
+
+    /// Whether `profile` signs in on the Agent SDK (a managed or hand-set-up Claude provider).
+    pub(super) fn is_sdk_profile(&self, profile: &str) -> bool {
+        self.is_sdk(Some(profile))
+    }
+
+    /// Whether `profile` signs in on the Agent SDK (a managed or hand-set-up Claude provider).
+    fn is_sdk(&self, profile: Option<&str>) -> bool {
+        profile
+            .and_then(|name| self.slot(name))
+            .is_some_and(|slot| slot.sdk.is_some())
+    }
+
     /// Whether `profile` signs in with ChatGPT (a Codex provider).
     fn is_codex(&self, profile: Option<&str>) -> bool {
         profile
@@ -367,6 +475,127 @@ impl AuthFeature {
     /// Whether a login can be started now: nothing runs and no other login waits.
     pub(super) fn can_start_login(&self) -> bool {
         !self.held() && !self.login_active()
+    }
+
+    /// What the sign-in made for the open form `serial` is doing.
+    pub(super) fn draft_state(&self, serial: u64) -> DraftState {
+        let Some(draft) = self.draft.as_ref().filter(|draft| draft.serial == serial) else {
+            return DraftState::None;
+        };
+        match self.operations.get(&draft.id) {
+            _ if self.lost.contains(&draft.id) => DraftState::None,
+            Some(view) if matches!(view.operation.state, OperationState::Ready) => {
+                DraftState::Signed
+            }
+            Some(view) if !view.operation.state.is_final() => DraftState::Signing,
+            _ => DraftState::None,
+        }
+    }
+
+    /// The sign-in the core keeps for the open form `serial`, once it proved an account.
+    pub(super) fn draft_signed(&self, serial: u64) -> Option<OperationId> {
+        (self.draft_state(serial) == DraftState::Signed)
+            .then(|| self.draft.as_ref().map(|draft| draft.id.clone()))
+            .flatten()
+    }
+
+    /// The sign-in of form `serial`, the first time it is seen to have worked: the models it
+    /// found are asked for once.
+    pub(super) fn take_new_sign_in(&mut self, serial: u64) -> Option<OperationId> {
+        let id = self.draft_signed(serial)?;
+        let draft = self.draft.as_mut().filter(|draft| !draft.fetched)?;
+        draft.fetched = true;
+        Some(id)
+    }
+
+    /// Start the sign-in of an Add form that is not saved. A sign-in the form already holds is
+    /// replaced: the core drops it when the new one is kept, and the form asks for it to go now.
+    pub(super) fn start_draft_login(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        serial: u64,
+        input: ProviderInput,
+    ) {
+        if self.login_active() || self.running() || self.draft_state_any() == DraftState::Signing {
+            return;
+        }
+        self.discard_draft(ctx);
+        let profile = input.name().to_owned();
+        let id = new_operation();
+        self.draft = Some(DraftSignIn {
+            serial,
+            id: id.clone(),
+            fetched: false,
+        });
+        self.send(
+            ctx,
+            id.clone(),
+            AuthOperationKind::Login,
+            Some(profile.clone()),
+            AuthCommand::StartLogin(StartLogin {
+                draft: Some(Box::new(input)),
+                operation_id: id,
+                profile,
+            }),
+        );
+    }
+
+    fn draft_state_any(&self) -> DraftState {
+        self.draft
+            .as_ref()
+            .map_or(DraftState::None, |draft| self.draft_state(draft.serial))
+    }
+
+    /// Keep or drop the sign-in of an open form. `form` is the open Add form that can hold one:
+    /// its serial, and whether it is still not saved. A sign-in of a form that is gone (closed,
+    /// discarded, another one opened) is dropped; one whose form was saved was taken by the save.
+    pub(super) fn reconcile_draft(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        form: Option<(u64, bool)>,
+    ) {
+        let Some(serial) = self.draft.as_ref().map(|draft| draft.serial) else {
+            return;
+        };
+        match form {
+            Some((open, true)) if open == serial => {}
+            Some((open, false)) if open == serial => self.draft = None,
+            _ => self.discard_draft(ctx),
+        }
+    }
+
+    /// Drop the sign-in of a form: the core is asked to let go of it (a login being made is
+    /// cancelled, one it keeps is dropped), and its end is not told to the person.
+    pub(super) fn discard_draft(&mut self, ctx: &mut FeatureContext<'_>) {
+        let Some(id) = self.draft.as_ref().map(|draft| draft.id.clone()) else {
+            return;
+        };
+        let Some(view) = self.operations.get(&id) else {
+            self.draft = None;
+            return;
+        };
+        let ended = view.operation.state.is_final();
+        let kept = matches!(view.operation.state, OperationState::Ready);
+        let known = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.id == id);
+        if !ended && !known {
+            // The core has not answered the start yet: there is no login to name; try again.
+            return;
+        }
+        self.draft = None;
+        if self.lost.contains(&id) || (ended && !kept) {
+            return;
+        }
+        if !ended {
+            self.quiet.insert(id.clone());
+        }
+        let tag = self.tag(Pending::Command(Sent::Discard));
+        ctx.command(
+            tag,
+            Command::Auth(AuthCommand::CancelLogin(CancelLogin { login_id: id })),
+        );
     }
 
     /// Whether credential actions wait: an operation runs, or the status is not yet known to
@@ -387,12 +616,15 @@ impl AuthFeature {
 
     /// Whether a sign-in of `profile` is being prepared or waits for a person.
     pub(super) fn login_of(&self, profile: &str) -> bool {
-        self.session.as_ref().is_some_and(|s| s.profile == profile)
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.draft.is_none() && s.profile == profile)
             || self.operations.iter().any(|(id, view)| {
                 view.kind == AuthOperationKind::Login
                     && !view.operation.state.is_final()
                     && !self.lost.contains(id)
                     && view.profile.as_deref() == Some(profile)
+                    && self.draft.as_ref().is_none_or(|draft| &draft.id != id)
             })
     }
 
@@ -468,6 +700,11 @@ impl AuthFeature {
         self.message.clear();
     }
 
+    /// Say something about the last operation under the Account card.
+    pub(super) fn say(&mut self, text: &str) {
+        self.message = text.to_owned();
+    }
+
     /// Drop what was being typed for `profile` (it was deleted or renamed).
     pub(super) fn forget(&mut self, profile: &str) {
         self.keys.remove(profile);
@@ -507,6 +744,7 @@ impl AuthFeature {
             AuthOperationKind::Login,
             Some(profile.to_owned()),
             AuthCommand::StartLogin(StartLogin {
+                draft: None,
                 operation_id: id,
                 profile: profile.to_owned(),
             }),
@@ -522,6 +760,9 @@ impl AuthFeature {
         ctx: &mut FeatureContext<'_>,
         account: &Account<'_>,
     ) -> Option<AccountAction> {
+        if let Some(form) = &account.draft {
+            return self.draft_card(ui, ctx, form);
+        }
         let slot = account.profile.and_then(|name| self.slot(name)).cloned();
         let shared = slot
             .as_ref()
@@ -558,13 +799,110 @@ impl AuthFeature {
                 }
                 outcome = self.account_actions(ui, ctx, account, slot.as_ref(), login, &shared);
                 if let Some(name) = account.profile {
-                    self.login_panel(ui, ctx, name);
+                    self.login_panel(ui, ctx, LoginTarget::Profile(name));
                     if !self.message.is_empty() {
                         ui.add(egui::Label::new(muted(self.message.as_str())).wrap());
                     }
                 }
             });
         outcome
+    }
+
+    /// The Account card of an Add form whose provider signs in before it is saved: the sign-in is
+    /// kept by the core for the form, and the save takes it. Nothing is written until Save.
+    fn draft_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut FeatureContext<'_>,
+        form: &DraftForm,
+    ) -> Option<AccountAction> {
+        let state = self.draft_state(form.serial);
+        let (tone, text) = match state {
+            DraftState::Signed => (Tone::Ok, SIGNED_IN_NOT_SAVED),
+            DraftState::None | DraftState::Signing => (Tone::Off, "Not signed in"),
+        };
+        soft_frame(palette().SURFACE_RAISED)
+            .stroke(egui::Stroke::new(1.0, palette().BORDER))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    status_dot(ui, tone.color());
+                    ui.label(medium(text));
+                });
+                let again = state == DraftState::Signed;
+                let label = if again { "Sign in again" } else { "Sign in" };
+                let enabled = form.input.is_some()
+                    && state != DraftState::Signing
+                    && !self.login_active()
+                    && !self.running();
+                let mut button = egui::Button::new(icons::with_icon(icons::SIGN_IN, label));
+                if !again {
+                    button = button.fill(palette().ACCENT);
+                }
+                let sign_in = ui.add_enabled(enabled, button);
+                accessible(
+                    &sign_in,
+                    if again {
+                        "Sign in again"
+                    } else {
+                        "Sign in to Claude"
+                    },
+                );
+                if form.input.is_none() {
+                    sign_in
+                        .clone()
+                        .on_disabled_hover_text(NAME_AND_ADDRESS_FIRST);
+                }
+                if sign_in.clicked()
+                    && let Some(input) = form.input.clone()
+                {
+                    self.message.clear();
+                    self.start_draft_login(ctx, form.serial, input);
+                }
+                self.login_panel(ui, ctx, LoginTarget::Draft(form.serial));
+                if again {
+                    ui.add(egui::Label::new(muted(KEPT_UNTIL_SAVE)).wrap());
+                } else if !self.message.is_empty() {
+                    ui.add(egui::Label::new(muted(self.message.as_str())).wrap());
+                } else if state == DraftState::None {
+                    ui.add(egui::Label::new(muted(SIGN_IN_BEFORE_SAVE)).wrap());
+                }
+            });
+        None
+    }
+
+    /// What a provider that signs in on the Agent SDK offers in its Account card: Sign in when
+    /// it can, or the way to what sets it up. It never offers a key, a Sign out or a delete: no
+    /// keychain entry is behind it.
+    fn sdk_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut FeatureContext<'_>,
+        name: &str,
+        slot: &CredentialSlot,
+        sdk: SdkSlotView,
+    ) -> Option<AccountAction> {
+        if sdk.problem.is_some() {
+            return None;
+        }
+        if sdk.source == SdkSlotSource::ConfigFile {
+            let open = ui.button(icons::with_icon(icons::FILE_TEXT, "Open Config file"));
+            accessible(&open, "Open Config file");
+            return open.clicked().then_some(AccountAction::OpenConfigFile);
+        }
+        let present = matches!(slot.state, CredentialState::Present { .. });
+        let enabled = !self.login_active() && !self.held();
+        let text = if present { "Sign in again" } else { "Sign in" };
+        let mut button = egui::Button::new(icons::with_icon(icons::SIGN_IN, text));
+        if !present {
+            button = button.fill(palette().ACCENT);
+        }
+        let sign_in = ui.add_enabled(enabled, button);
+        accessible(&sign_in, "Sign in to Claude");
+        if sign_in.clicked() {
+            self.start_login(ctx, name);
+        }
+        None
     }
 
     fn account_actions(
@@ -609,6 +947,9 @@ impl AuthFeature {
             }
             return outcome;
         };
+        if let Some(sdk) = slot.sdk {
+            return self.sdk_actions(ui, ctx, name, slot, sdk);
+        }
         let present = matches!(slot.state, CredentialState::Present { .. });
         let keyring = matches!(slot.storage, CredentialRef::Keyring { .. });
         let mut ask_delete = false;
@@ -804,8 +1145,16 @@ impl AuthFeature {
 
     /// The browser login of `profile`, while one is running: its link, the box for what the
     /// browser ended on when it is not on the core's machine, and Cancel.
-    fn login_panel(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>, profile: &str) {
-        let Some(session) = self.session.as_ref().filter(|s| s.profile == profile) else {
+    fn login_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut FeatureContext<'_>,
+        target: LoginTarget<'_>,
+    ) {
+        let Some(session) = self.session.as_ref().filter(|s| match target {
+            LoginTarget::Profile(profile) => s.draft.is_none() && s.profile == profile,
+            LoginTarget::Draft(serial) => s.draft == Some(serial),
+        }) else {
             return;
         };
         let id = session.id.clone();
@@ -819,7 +1168,15 @@ impl AuthFeature {
             view.profile,
             method_label(view.method)
         )));
+        let sdk = view.method == LoginMethod::ClaudeAgentSdk;
+        let completing = view.phase == LoginPhase::Completing;
         match view.phase {
+            LoginPhase::Completing if sdk => {
+                ui.horizontal(|ui| {
+                    spinner(ui);
+                    ui.label(CHECKING_ACCOUNT);
+                });
+            }
             LoginPhase::Completing => {
                 ui.label("Completing sign-in…");
             }
@@ -832,6 +1189,9 @@ impl AuthFeature {
                     ui.label("Waiting for browser sign-in…");
                     if codex {
                         ui.add(egui::Label::new(muted(CODEX_BROWSER_STEPS)).wrap());
+                    }
+                    if sdk {
+                        ui.add(egui::Label::new(muted(SDK_BROWSER_STEPS)).wrap());
                     }
                     ui.horizontal(|ui| {
                         let open = ui.add_enabled(
@@ -855,16 +1215,25 @@ impl AuthFeature {
                 if view.accepts_input {
                     let (about, hint) = if codex {
                         (
-                            "The browser callback completes sign-in automatically when the browser runs on the core's machine. Otherwise paste the final callback URL below.",
+                            Some(
+                                "The browser callback completes sign-in automatically when the browser runs on the core's machine. Otherwise paste the final callback URL below.",
+                            ),
                             CODEX_PASTE_HINT,
                         )
+                    } else if sdk {
+                        // The page shows a code to paste: nothing completes on its own.
+                        (None, SDK_PASTE_HINT)
                     } else {
                         (
-                            "The browser callback completes sign-in automatically when the browser runs on the core's machine. Otherwise paste the authorization code or final callback URL below.",
+                            Some(
+                                "The browser callback completes sign-in automatically when the browser runs on the core's machine. Otherwise paste the authorization code or final callback URL below.",
+                            ),
                             "Authorization code / callback URL",
                         )
                     };
-                    ui.add(egui::Label::new(muted(about)).wrap());
+                    if let Some(about) = about {
+                        ui.add(egui::Label::new(muted(about)).wrap());
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.paste)
                             .password(true)
@@ -890,7 +1259,9 @@ impl AuthFeature {
                 }
             }
         }
-        if ui.button("Cancel sign-in").clicked() {
+        // The core takes no cancel once it holds the code of an Agent SDK sign-in.
+        let cancel = ui.add_enabled(!(sdk && completing), egui::Button::new("Cancel sign-in"));
+        if cancel.clicked() {
             let tag = self.tag(Pending::Command(Sent::Login(id.clone())));
             ctx.command(
                 tag,
@@ -908,12 +1279,25 @@ pub(super) struct Account<'a> {
     pub login: Option<LoginMethod>,
     /// Whether the provider policy allows a save followed by sign-in.
     pub savable: bool,
+    /// The Add form of a provider that signs in before it is saved.
+    pub draft: Option<DraftForm>,
+}
+
+/// The Add form an Account card is drawn for.
+pub(super) struct DraftForm {
+    /// Tells the form from the ones opened before and after it.
+    pub serial: u64,
+    /// What the core is told of the provider to judge the sign-in; none until the form has a name
+    /// and an address.
+    pub input: Option<ProviderInput>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AccountAction {
     /// Save the provider, then sign in to it once the save has worked.
     SaveAndSignIn,
+    /// Open the Config file (an Agent SDK provider set up there).
+    OpenConfigFile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -943,6 +1327,55 @@ struct Summary {
     note: Option<&'static str>,
 }
 
+/// What an Agent SDK provider's slot reads as: why it cannot sign in from here, where it is set
+/// up, or whether its sign-in is there.
+fn sdk_summary(slot: &CredentialSlot, sdk: SdkSlotView) -> Summary {
+    let line = |tone, text: &str, note| Summary {
+        tone,
+        text: text.into(),
+        tooltip: None,
+        note,
+    };
+    if let Some(problem) = sdk.problem {
+        return match problem {
+            SdkProblem::NoBundledClaudeCode => line(
+                Tone::Error,
+                "Claude sign-in is not available in this build",
+                Some("Use the Nix build of evorch."),
+            ),
+            SdkProblem::UnsupportedPlatform => line(
+                Tone::Error,
+                "Claude sign-in is not available on this system",
+                Some("It needs Linux x86_64."),
+            ),
+            SdkProblem::BindingLost => line(
+                Tone::Error,
+                "The sign-in record is missing",
+                Some("To use a different account, add a new provider."),
+            ),
+            SdkProblem::RecordUnreadable => line(
+                Tone::Error,
+                "The sign-in record is unreadable",
+                Some("Add a new provider to sign in."),
+            ),
+        };
+    }
+    if sdk.source == SdkSlotSource::ConfigFile {
+        return line(
+            Tone::Off,
+            "Set up in the config file",
+            Some("This provider uses sdk_live from config.toml."),
+        );
+    }
+    match slot.state {
+        CredentialState::Present { .. } => line(Tone::Ok, "Signed in", None),
+        CredentialState::Unknown => line(Tone::Off, "Not checked", None),
+        CredentialState::Missing | CredentialState::Unavailable => {
+            line(Tone::Off, "Not signed in", None)
+        }
+    }
+}
+
 /// What a provider's credential reads as: a dot's tone and a sentence.
 fn summary(
     slot: Option<&CredentialSlot>,
@@ -969,6 +1402,9 @@ fn summary(
             .into(),
         );
     };
+    if let Some(sdk) = slot.sdk {
+        return sdk_summary(slot, sdk);
+    }
     match slot.state {
         CredentialState::Unknown => plain(Tone::Off, "Not checked".into()),
         CredentialState::Missing => match (&slot.storage, slot.login) {
@@ -1120,11 +1556,17 @@ impl AuthFeature {
                                 .and_then(|known| known.profile.clone())
                                 .or_else(|| view.profile.clone())
                                 .unwrap_or_default();
+                            let draft = self
+                                .draft
+                                .as_ref()
+                                .filter(|draft| draft.id == id)
+                                .map(|draft| draft.serial);
                             self.operation_update(view);
                             if login {
                                 self.session = Some(Session {
                                     id,
                                     profile,
+                                    draft,
                                     view: None,
                                 });
                                 self.login_stale = true;
@@ -1137,6 +1579,9 @@ impl AuthFeature {
                             self.to_check.insert(id);
                         } else {
                             self.operations.remove(&id);
+                            if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
+                                self.draft = None;
+                            }
                         }
                     }
                 }

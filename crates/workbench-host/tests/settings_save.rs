@@ -205,6 +205,7 @@ fn model(id: &str, enabled: bool) -> ModelInput {
 
 fn save_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> SettingsCommand {
     SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        sign_in: None,
         api_key: None,
         operation_id: op(id),
         expected_revision: expected,
@@ -217,6 +218,7 @@ fn save_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> 
 fn edit_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> SettingsCommand {
     let original_name = input.name().to_owned();
     SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        sign_in: None,
         api_key: None,
         operation_id: op(id),
         expected_revision: expected,
@@ -803,6 +805,7 @@ default_model = 'm'\n",
         models.push(model("fresh", true));
     }
     f.run(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        sign_in: None,
         api_key: None,
         operation_id: op("keep"),
         expected_revision: revision,
@@ -859,6 +862,7 @@ async fn a_provider_save_keeps_model_detail_when_the_file_is_valid_only_with_its
     .unwrap();
     let revision = f.snapshot().revision;
     f.run(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        sign_in: None,
         api_key: None,
         operation_id: op("layered"),
         expected_revision: revision,
@@ -891,6 +895,7 @@ async fn a_provider_save_is_refused_when_the_existing_models_cannot_be_read() {
     let mut f = Fixture::new(&initial);
     let revision = f.snapshot().revision;
     f.run(SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        sign_in: None,
         api_key: None,
         operation_id: op("unreadable"),
         expected_revision: revision,
@@ -1105,6 +1110,7 @@ mod fetch {
 
     fn fetch_command(id: &str, expected: SettingsRevision, provider: &str) -> SettingsCommand {
         SettingsCommand::FetchProviderModels(FetchProviderModels {
+            sign_in: None,
             draft: None,
             operation_id: op(id),
             expected_revision: expected,

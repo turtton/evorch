@@ -33,7 +33,7 @@ use crate::{
     handshake::{Capability, WireLimits},
     ids::{OperationId, ProjectId},
     limits::MAX_NAME_BYTES,
-    namespaces::settings::{CredentialRef, ProviderKind},
+    namespaces::settings::{CredentialRef, ProviderInput, ProviderKind},
     operation::OperationView,
     validation::{ValidationError, check_count, check_line, check_text},
     wire::Revision,
@@ -125,6 +125,10 @@ pub enum LoginMethod {
     Codex,
     Claude,
     Cursor,
+    /// The browser sign-in of a Claude subscription profile that runs on the Agent SDK: the
+    /// pinned Claude Code's own login, with the code the page shows pasted back
+    /// (`submit_login_input`). It never touches a keychain.
+    ClaudeAgentSdk,
 }
 
 /// What the core knows about a credential. Never the credential.
@@ -152,6 +156,43 @@ pub enum CredentialState {
 #[serde(transparent)]
 pub struct CredentialFingerprint(#[serde(with = "crate::wire")] pub u64);
 
+/// Where the Agent SDK of a Claude subscription profile gets its sign-in from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdkSlotSource {
+    /// The managed profile of this core: signed in from here (`start_login`). `state` of the
+    /// slot says whether it holds a credential.
+    Managed,
+    /// Set up by hand in the configuration file (`sdk_live` or `backend = agent-sdk`): nothing
+    /// is signed in from here.
+    ConfigFile,
+}
+
+/// Why a managed profile cannot be signed in from here. A closed set; no text of a disk or a
+/// process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdkProblem {
+    /// This evorch carries no Claude Code (it is not the Nix build).
+    NoBundledClaudeCode,
+    /// The platform is not Linux x86_64.
+    UnsupportedPlatform,
+    /// The saved sign-in lost the record of its account: only a new provider can use it.
+    BindingLost,
+    /// The record of the saved sign-in cannot be read: only a new provider can use it.
+    RecordUnreadable,
+}
+
+/// What a slot of an Agent SDK profile shows instead of a keychain entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdkSlotView {
+    pub source: SdkSlotSource,
+    /// Why a sign-in is not offered; none when it is, or for a hand-set-up profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<SdkProblem>,
+}
+
 /// The credential of one provider profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,6 +207,11 @@ pub struct CredentialSlot {
     /// Which credential is stored, when one is `Present`; none otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<CredentialFingerprint>,
+    /// Present for a Claude subscription profile whose new runs use the Agent SDK. Then the
+    /// slot says nothing of a keychain: `state` is that of the managed sign-in, and a client
+    /// shows no key field, no sign-out and no delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk: Option<SdkSlotView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +440,34 @@ impl ProjectDiscordCredential {
 pub struct StartLogin {
     pub operation_id: OperationId,
     pub profile: String,
+    /// A provider that is not saved yet (an Add form): the sign-in is kept for it until
+    /// `save_provider` names this operation (`sign_in`), `cancel_login` or a time limit drops
+    /// it. `draft.name()` is `profile`. Only a kind of
+    /// [`ProviderInput::is_draft_sign_in_kind`] is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Box<ProviderInput>>,
+}
+
+impl StartLogin {
+    fn validate(&self) -> Result<(), ValidationError> {
+        check_line("profile", &self.profile, MAX_NAME_BYTES, false)?;
+        let Some(draft) = &self.draft else {
+            return Ok(());
+        };
+        if draft.name() != self.profile {
+            return Err(ValidationError::Inconsistent {
+                field: "draft",
+                reason: "the draft is not the profile named",
+            });
+        }
+        if !draft.is_draft_sign_in_kind() {
+            return Err(ValidationError::OutOfRange {
+                field: "draft",
+                reason: "only a Claude subscription provider can be signed in before it is saved",
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Finish the login `login_id` with the redirect address the browser ended on,
@@ -468,7 +542,7 @@ impl AuthCommand {
                     .iter()
                     .try_for_each(|name| check_line("shared_with", name, MAX_NAME_BYTES, false))
             }
-            Self::StartLogin(c) => check_line("profile", &c.profile, MAX_NAME_BYTES, false),
+            Self::StartLogin(c) => c.validate(),
             Self::SubmitLoginInput(c) => c.input.validate("input"),
         }
     }

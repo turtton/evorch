@@ -189,6 +189,13 @@ pub struct FactoryOptions {
     /// endpoint, so a test can serve several Codex profiles from several mock servers. Never set by
     /// production code; no config or environment value reaches it.
     pub codex_profile_base_url_for_tests: bool,
+    /// The user configuration directory: a Claude subscription profile with no sign-in material
+    /// in its configuration is a managed profile below it (ADR 0048, sign-in). `None` (libraries,
+    /// tests) has no managed profile, and such a profile refuses its runs.
+    pub claude_sdk_config_dir: Option<PathBuf>,
+    /// The bundle a managed profile launches. `None` selects the one this build carries
+    /// ([`providers::provider::claude_agent_sdk::bundled_bundle`]); tests give their own.
+    pub claude_sdk_bundle: Option<PathBuf>,
 }
 
 impl FactoryOptions {
@@ -390,6 +397,37 @@ const CLIENT_CAPABILITIES: providers::ProviderCapabilities = providers::Provider
     reasoning: true,
 };
 
+/// The Agent SDK client of a profile that has no sign-in material in its configuration: the managed
+/// profile below the configuration directory, signed in from the product. A build or a caller
+/// that cannot give it one gets a client that refuses with the reason.
+fn managed_sdk(
+    profile: &ProviderProfile,
+    options: &FactoryOptions,
+    event_bus: Option<Arc<EventBus>>,
+) -> Box<dyn ProviderClient> {
+    #[cfg(target_os = "linux")]
+    {
+        use providers::provider::claude_agent_sdk::{
+            ClaudeAgentSdkClient, ManagedProfile, SdkLaunch, SdkSettings, managed_bundle,
+        };
+        let bundle = options.claude_sdk_bundle.clone().or_else(managed_bundle);
+        if let (Some(bundle_dir), Some(config_dir)) = (bundle, &options.claude_sdk_config_dir) {
+            let settings = SdkSettings {
+                profile: profile.name.clone(),
+                account_id: String::new(),
+                models: profile.models.clone(),
+                bundle_dir,
+                launch: SdkLaunch::Managed {
+                    profile: ManagedProfile::locate(config_dir, &profile.name),
+                },
+            };
+            return Box::new(ClaudeAgentSdkClient::new(settings, event_bus));
+        }
+    }
+    let _ = (options, event_bus);
+    Box::new(sdk_not_set_up(profile))
+}
+
 fn sdk_not_set_up(profile: &ProviderProfile) -> crate::UnavailableClient {
     crate::UnavailableClient::not_set_up(
         event_bus::setup_required::sdk_not_set_up(&profile.name),
@@ -429,7 +467,7 @@ pub fn build_subscription_clients(
                 CLIENT_CAPABILITIES,
             )) as Arc<dyn ProviderClient>,
         },
-        None => Arc::new(sdk_not_set_up(profile)) as Arc<dyn ProviderClient>,
+        None => Arc::from(managed_sdk(profile, options, event_bus)),
     };
     Ok(SubscriptionClients { native, sdk })
 }
@@ -449,7 +487,7 @@ fn build_new_run_claude(
     if profile.new_run_backend == Some(config::SubscriptionBackend::AgentSdk) {
         return match &profile.sdk_setup {
             Some(setup) => build_agent_sdk(profile, setup, event_bus),
-            None => Ok(Box::new(sdk_not_set_up(profile))),
+            None => Ok(managed_sdk(profile, options, event_bus)),
         };
     }
     build_claude(profile, store, event_bus, options)
