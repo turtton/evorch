@@ -211,13 +211,29 @@ adopt_login() {
   rm -rf "$scratch"
 }
 
-# replace_literal <file> <old> <new>: every occurrence of the exact text.
-replace_literal() {
-  awk -v old="$2" -v new="$3" '{
-    out = ""; rest = $0
-    while ((i = index(rest, old)) > 0) { out = out substr(rest, 1, i - 1) new; rest = substr(rest, i + length(old)) }
-    print out rest
-  }' "$1"
+# replace_bundle <file> <old> <new>: the quoted old path is replaced only where
+# it is the value of a `bundle` key in the [providers.claude] table or its
+# [providers.claude.sdk_live] sub-table (inline `sdk_live = { bundle = "…" }`,
+# `sdk_live.bundle = "…"` or a `bundle = "…"` line). The same text anywhere else
+# (another profile, another key) is left alone. A form not recognised here
+# leaves the path as it was, and configure then refuses on its read-back.
+replace_bundle() {
+  awk -v old="$2" -v new="$3" '
+    /^[ \t]*\[/ {
+      h = $0
+      sub(/^[ \t]*\[+/, "", h); sub(/\]+[ \t]*(#.*)?$/, "", h); gsub(/[ \t"]/, "", h)
+      scope = ($0 !~ /^[ \t]*\[\[/) && (h == "providers.claude" || h == "providers.claude.sdk_live")
+    }
+    {
+      out = ""; rest = $0
+      while ((i = index(rest, old)) > 0) {
+        pre = out substr(rest, 1, i - 1)
+        if (scope && pre !~ /#/ && pre ~ /(^|[{, \t.])"?bundle"?[ \t]*=[ \t]*$/) out = pre new
+        else out = pre old
+        rest = substr(rest, i + length(old))
+      }
+      print out rest
+    }' "$1"
 }
 
 # configure <account>: the Claude profile and one route per role. An existing
@@ -244,7 +260,7 @@ EOF
   else
     bundle="$(jq -r .bundle <<< "$verdict")"
     if [[ "$bundle" != "$bridge" ]]; then
-      replace_literal "$next" "\"$bundle\"" "\"$bridge\"" > "$next.edit"
+      replace_bundle "$next" "\"$bundle\"" "\"$bridge\"" > "$next.edit"
       mv -T "$next.edit" "$next"
     fi
   fi
