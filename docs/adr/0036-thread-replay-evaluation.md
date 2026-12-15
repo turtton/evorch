@@ -1,6 +1,8 @@
 # ADR 0036: Evaluate agent configurations by replaying threads and judging with an LLM
 
-Status: Proposed
+Status: Accepted
+
+The evaluation mechanism, Evaluator role, isolated replay, simulated user, and LLM judgments are implemented. The legacy `evorch benchmark` command and its documentation remain, so section 11.6 is incomplete.
 
 ## Context
 

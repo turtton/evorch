@@ -8,6 +8,8 @@ This page records the decisions for making evorch public: license, contribution 
 
 evorch stays under `MIT OR Apache-2.0`, as set by `license` in the workspace `Cargo.toml`. The root has `LICENSE-MIT` and `LICENSE-APACHE`. There is no Contributor License Agreement; contributions are inbound = outbound (see `CONTRIBUTING.md`).
 
+The user-facing Nix package outputs declare `meta.license` as MIT and Apache-2.0.
+
 ### Components with their own license
 
 | Component | License | Where the license text is | Status |
@@ -72,9 +74,9 @@ Findings and actions:
 - **Later: GitHub Releases with an AppImage, and `cargo install`.** Both start after the GitHub integration work in another lane is complete. The AppImage release includes the third-party notices for CEF / Chromium and Inter. Tracked in two GitHub issues owned by @turtton.
 - **macOS**: out of scope for this plan. The owner handles it separately.
 
-## 5. Not decided
+## 5. Cache configuration
 
-- The personal substituter (host name and public key) written in `flake.nix`: whether to replace it with a public cache or remove it. This is not decided yet.
+- The public flake and OCI pod image remove the personal `home` Attic substituter and its key; `https://attic.taile2777.ts.net/evorch` and its `evorch` key are the only Attic cache configured (the pod image also retains `cache.nixos.org`).
 
 ## 6. Open items found during this review
 
@@ -82,4 +84,3 @@ These are not changed by this record. They need a decision or a separate change.
 
 - `THIRD_PARTY_NOTICES.md` does not list the Inter font (SIL OFL 1.1). The license text is already in the repository.
 - The repository has no root `README.md`, although the README is part of the outward-facing material in section 3.
-- The package outputs in `flake.nix` do not set `meta.license`.
