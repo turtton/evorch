@@ -60,14 +60,14 @@ that are missing belong to removed ADRs.
 - [0031](adr/0031-remove-isolated-workspaces.md) Remove isolated workspaces and workspace snapshots
 - [0032](adr/0032-project-allowed-directories.md) Deliver project allowed directories to the runtime and to agents
 - [0033](adr/0033-file-tool-path-boundary.md) Give direct file tools the same boundary and escalation path as shell
-- [0034](adr/0034-browser-engine-split.md) Split the browser foundation by purpose
+- [0034](adr/0034-browser-engine-split.md) Split the browser foundation by purpose: CEF OSR for HTML preview, external Chromium over CDP for agent browsing
 - [0035](adr/0035-advisor-consultation-boundary.md) Rename Oracle to Advisor, a consultation-only role
 - [0036](adr/0036-thread-replay-evaluation.md) Evaluate agent configurations by replaying threads and LLM grading
-- [0038](adr/0038-image-generation.md) Image generation tool and image generation model types
+- [0038](adr/0038-image-generation.md) Image generation tool and image generation model kind
 - [0039](adr/0039-js-code-mode-tool.md) A JS execution environment that can call tools (code mode)
 - [0040](adr/0040-advisor-stuck-point-triggers.md) Define when Advisor is consulted when stuck
 - [0041](adr/0041-thread-context-reference.md) Refer to conversations in other threads (thread_search / thread_grep / thread_read)
-- [0042](adr/0042-event-driven-waits.md) Make shell poll and Orchestrator wait block until an event occurs
+- [0042](adr/0042-event-driven-waits.md) Make shell poll and Orchestrator wait return only when an event occurs
 - [0043](adr/0043-pull-request-integration.md) The harness fetches the state of PRs linked to a thread and uses it for display, notification and review
 - [0044](adr/0044-lane-threads.md) Manage lanes as independent Orchestrator threads
 - [0045](adr/0045-single-core-and-client-protocol.md) One core process, with GUI, Web and CLI as clients of a common protocol

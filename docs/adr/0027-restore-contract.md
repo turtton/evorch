@@ -1,324 +1,154 @@
-# ADR 0027: 復元契約と実行状態の分離（2026-09-21、2026-09-23改訂）
+# ADR 0027: Restore contract and separation of execution state
 
 ## Status
 
-Accepted（2026-09-21）。root履歴の明示的な権限更新と終端処理を2026-09-23に改訂。
-改訂範囲は利用者が「OK。承認する」と最終承認した。
-回答は interview 記録 `harness-reliability-20260923` の
-`final-approval` に記録している。
-2026-09-24、利用者の「実行結果が取れなかったものはそういうエラーとして処理して
-会話を継続させる」指示に基づき、第5節のchat継続契約を改訂した。
-2026-10-25、利用者の明示決定により、Done/Error の root も子孫を動かしたまま
-継続でき、同じ thread に複数の live root を許す契約へ改訂した（末尾の追補）。
+Accepted (2026-09-21). Revised on 2026-09-23: explicit permission updates for the root history and the termination handling.
+Revised on 2026-09-24 (section 5, continuation of a chat when a result could not be obtained) and on 2026-10-25 (a Done or
+Error root may continue while its descendants keep running, and several live roots may exist in one thread). The revisions
+were approved by the user.
 
-> **PR #1346 後の注記**: Team root の権限更新による復元は廃止済み。旧 Team run は再開不可。通常 root の会話継続で使う `memory` / `finding_store` は現在の呼出元の権限・設定に従い、旧保存先・権限は復元しない。ディスク配送だけでは権限を更新できない。
+Note (after PR #1346): restoring a Team root by renewing its permissions was removed. Old Team runs cannot be resumed. The memory
+and finding stores of an ordinary root follow the current caller's permissions and settings, not the old destination.
 
 ## Context
 
-run-29ではGUIが現在のownership permitを再発行するにもかかわらず、保存済みの
-`ownership` を復元不可理由として `continue_goal` が履歴の継続を拒否した。
-初版はownershipをrenewable authorityと分類し、履歴と実行権限の区別を定義した。
-
-初版はDynamicTeam、memory、findingなどを全入口で一律に拒否した。そのため、
-現在の呼出元が権限・保存先を明示できるrootでも履歴を継続できなかった。
-今回、ADR 0026の既存run/task基盤を維持したまま、停止したrootの会話履歴を
-現在の設定で再利用する契約を追加する。旧worker、process、lease、workspace branch
-の再開はこの改訂に含めない。
+A stored ownership permit blocked the continuation of a chat history, even though the GUI could issue a current permit. The first
+version treated ownership as a renewable authority and separated the history from the execution permission. It also rejected
+dynamic teams, memory, and findings at every entry point, so a root whose caller could supply current permissions and destinations
+could not continue its history. The revision keeps the run and task execution state of [ADR 0026](0026-durable-execution-substrate.md)
+and lets a stopped root reuse its conversation history with current settings. Resuming old workers, processes, leases, or workspace
+branches is not part of the revision.
 
 ## Decision
 
-復元可否はrun phaseやdurable task状態とは独立した、設定と復元入口の契約とする。
+Whether a restore is allowed is a contract between the configuration and the restore entry point. It is independent of the run phase
+and of durable task state.
 
-### 1. 判定の一元化
+### 1. One place for the judgment
 
-`restore.rs` の書込側と復元入口は次の定数・helperを共有し、理由文字列を
-入口ごとに複写しない。
+The write side and the restore entry points share one set of constants and helpers for each restore reason, and the reason strings are
+not copied per entry point. Each class of renewable history is allowed only at an entry point where the caller supplies the current
+settings and the conditions can be verified. Disk contents alone never allow a restore.
 
-- `OWNERSHIP_ONLY_UNRESTORABLE_REASON` / `renewable_ownership_only()`
-- `ROOT_CONTEXT_RENEWAL_REQUIRED_REASON` / `renewable_root_context()`
-- `TEAM_RENEWAL_REQUIRED_REASON` / `renewable_team_root()`
+### 2. Classification of configuration fields
 
-新しい2つのマーカーもdiskだけで復元可能という意味ではない。呼出元が現在の
-設定を供給し、以下の条件を検証できる入口に限り、履歴の再利用を許す。
-
-### 2. 設定フィールドの分類
-
-| class | フィールド・条件 | 契約 |
+| class | fields and conditions | contract |
 |---|---|---|
-| renewable | `ownership` | 古いpermitを復元せず、呼出元の現在の権限を検証して付与する。既存のownership-only判定を維持する。 |
-| renewable（root限定） | `memory`、`finding_store` | Single/DynamicTeamのrootだけを対象とし、現在の設定を使う。旧MemoryBoundaryや保存先を開かない。履歴中のlessonは過去の参考情報に留める。 |
-| renewable（team root限定） | `topology`（DynamicTeam）、`team`、`team_store`、`delegation_value` | root Orchestratorの履歴を、同一team IDに対する現在のTeamStore・topology・非空の委譲設定で継続する。下記の実行競合・claim条件を必須とする。 |
-| blocking | `team_task`、non-rootのteam構造、childのmemory/finding、`learning_internal`、`workspace_branch` | 旧workerのlease、実行構造、学習処理、branchをこの入口で再開しない。常に拒否する。 |
-| security/privacy | `skip_secret_redaction`などの配慮設定、およびhard blockerを含む組み合わせ | 保存済み情報から権限を拡張しない。ownershipやrenewable設定が同居してもhard blockerを緩めない。 |
+| renewable | ownership | The stored permit is not restored. The caller's current permission is verified and granted. |
+| renewable, root only | memory, finding store | Only single or dynamic-team roots. Current settings are used. The old boundaries and destinations are not opened. Lessons in the history are kept as past reference. |
+| renewable, team root only | topology, team, team store, delegation value | The root history continues against the same team ID, with the current store and topology and a non-empty delegation setting. Execution conflicts and claims must be checked (section 3). |
+| blocking | team task, non-root team structure, child memory or findings, internal learning, workspace branch | Never resumed through these entry points. Always rejected. |
+| security and privacy | settings such as skipping secret redaction, and combinations containing a hard blocker | Nothing stored widens a permission. A renewable setting does not relax a hard blocker. |
 
-### 3. root履歴の継続条件
+### 3. Conditions for continuing root history
 
-- `continue_goal` / `delegate_chat` は記録のroot識別子、role、parentを検証する。
-  Stopped/Done/Error のroot履歴は、子孫が動作中でも再利用できる。同じroot IDの
-  live incarnationまたはprovider admission待ちは拒否する。Checkpoint記録は、
-  元rootと既知の子孫（provider admission待ちを含む）が動作中なら引き続き拒否する。
-  admissions→runsの同じlock順で登録との隙間を作らない。
-  動作中rootへの通常のメッセージ送信は別経路である。
-- 同じthreadに異なるIDのrootが複数動作することを許す。会話単位の排他制限は加えず、
-  同じroot IDの競合だけを防ぐ（Checkpointの子孫条件は上記のとおり）。
-- DynamicTeamの記録にはteam IDとcoordinator run IDだけを保存し、DB path、writer、
-  permit、lease、semaphoreを含めない。記録だけを根拠にTeamStoreを開かない。
-- 現在の呼出元が同一team IDのTeamStore、DynamicTeam topology、非空の委譲設定を
-  明示する。現在のboardを検証し、claimed taskがあれば拒否する。期限切れclaimも
-  自動的に安全とはみなさず、旧ownerの副作用を照合してから既存の管理手段で処理する。
-- 既存のteam初期化経路からboardのrevision/generationを読み込む。完了taskを
-  再実行せず、ready taskも復元だけでは実行しない。stale writerのrevision fenceを維持する。
-- ownership、network access、workspace設定、model、skills、worker limitは現在の
-  呼出元から供給する。旧RunEntryやdescriptorから実行権限を暗黙に引き継がない。
-- `continue_goal` はプロセス再起動後も保存済みrootを検証し、同じgoal run IDで継続できる。
-  `delegate_chat` は新しいrun IDを使う。必要な質問・回答は明示的なconsumer linkを
-  永続化してから引き継ぎ、新しいrootの開始より先に配送先を確定する。
-  継承質問のIDと元requester provenanceは保持する。既存IDへの回答は現在の
-  recipient / ownershipを検証し、正当な継承先threadだけを許可する。
+- Continuing a chat checks the recorded root identifier, role, and parent. A Stopped, Done, or Error root history may be reused while
+  its descendants are still running. A live incarnation of the same root ID, or a pending provider admission, is rejected. A checkpoint
+  is rejected while the original root or any known descendant (including those awaiting admission) is running. The lock order of
+  admissions and runs leaves no gap for registration. Ordinary messages to a running root take a separate path.
+- Several roots with different IDs may run in one thread. The rule prevents only conflicts of the same root ID.
+- A dynamic-team record stores only the team ID and the coordinator run ID. It does not store a database path, writer, permit, lease, or
+  semaphore. The team store is never opened from the record alone.
+- The current caller supplies the team store with the same team ID, the topology, and a non-empty delegation setting. The current board is
+  checked, and any claimed task causes rejection. An expired claim is not treated as safe. Its former owner's side effects are reconciled
+  first, through the existing management means.
+- Board revision and generation are read through the existing team initialization path. A completed task is not run again, and a ready task
+  is not run by the restore alone. The fence against stale writers is kept.
+- Ownership, network access, workspace settings, model, skills, and worker limits come from the current caller. An old entry or descriptor
+  does not carry execution permission forward.
+- `continue_goal` continues a saved root after a process restart with the same goal run ID. `delegate_chat` uses a new run ID. Questions and
+  answers that must carry over are persisted with an explicit consumer link before the new root starts, and the recipient is fixed before
+  that start. The original question ID and requester provenance are kept. An answer to an existing ID checks the current recipient and
+  ownership, and only a legitimate inheriting thread may receive it.
 
-### 4. 入口ごとの権限源
+### 4. Source of permission for each entry point
 
-| 復元入口 | 権限の供給源 | renewable履歴 | blocking / security |
+| entry point | permission source | renewable history | blocking and security |
 |---|---|---|---|
-| `continue_goal` | 呼出元の現在の `RunConfig` | 上記条件を満たす場合のみ許可 | 拒否 |
-| `delegate_chat` | 同上 | 上記条件を満たす場合のみ許可 | 拒否 |
-| `restore_and_deliver` | disk descriptorのみ | **不可** | 拒否 |
+| `continue_goal` | the caller's current run configuration | allowed only when section 3 is satisfied | rejected |
+| `delegate_chat` | same | same | rejected |
+| `restore_and_deliver` | the disk descriptor only | not allowed | rejected |
 
-`restore_and_deliver` は現在のteam/storage authorityを供給できないため、
-`restorable == false` の記録を理由によらず拒否する。単なるメッセージ送信に
-新しい権限を付与する効果を持たせない。拒否は最後のcheckpointを消費しない。
-既存の同期的な `snapshot_consumed` 判定を維持する。このマーカーは消費済み履歴の
-再利用防止というbookkeepingであり、設定フィールドのclassには含めない。
+`restore_and_deliver` cannot supply the current team or storage authority, so any record marked not restorable is rejected whatever the
+reason. A plain message does not gain new permission from it. A rejection does not consume the last checkpoint. The synchronous
+consumed-snapshot check is kept. That marker prevents reuse of consumed history. It is bookkeeping, not a field class.
 
-### 5. 未確認の副作用と終了境界
+### 5. Unconfirmed side effects and the termination boundary
 
-- tool batchをdispatchする前に、protocol上完結した履歴prefixとcall ID/nameを
-  保存する。引数本体はこの診断metadataに保存しない。run storeが設定されている場合、
-  intent保存の失敗後はtoolをdispatchしない。
-- 結果が揃う前のcrash/cancelや、終了結果を未確認のshell jobは
-  `interrupted_tool_calls` として残す。2026-09-24の利用者指示により、
-  `continue_goal` / `delegate_chat` は未取得結果を `ToolExecutionOutcomeUnknown`
-  の通知として履歴末尾に追加し、現在の権限で会話を継続する。結果の成功・無副作用は
-  仮定せず、旧tool/jobを再実行しない。tool call本体を保存していない不完全batchには
-  引数や孤立したToolResultを捏造せず、call ID/nameを含む通知を使う。
-  既存履歴・cancelled結果・cache prefixは書き換えない。
-- `restore_and_deliver` は副作用不明の記録を引き続き拒否する。現在の権限・root識別・
-  team/claim・第3節の実行競合条件・消費済み記録・非対応設定の確認は会話継続でも維持する。
-  cleanup失敗で旧shell processが動作中なら継続を拒否する。新規snapshotは未確認結果と
-  設定の拒否理由を独立に保持し、既存rootの `unresolved_tool_calls` 記録は現在権限で
-  履歴だけを再利用する。escalation先の状態取得・thread間連携はこの変更に含めない。
-- shell回収、最終保存、handle解放、workspace cleanupまたは引継ぎ準備を終えてから
-  元runの終端状態と完了通知を公開する。同一IDで再開したrunに、旧runのdrain、
-  snapshot書込、workspace inspection更新が触れない順序を守る。
-- エスカレーションは質問継承とworkspace引継ぎ準備の後、元run終了通知→新root開始
-  の既存順序を維持する。準備に失敗した場合は新rootを開始しない。
-  継承未回答質問は新Orchestrator threadに表示し、開始時に既存質問への回答を
-  案内する。元threadには引き継ぎ済みの旨と移動先を表示し、新IDで再質問しない。
-  storage再起動復元と複数continuationでも質問と現在の担当の追跡を維持する。
-- 未確認shell結果のhandleは、回収と副作用マーカーの保存を確認してから解放する。
-  回収や必要な保存を確認できなければhandle/workspaceを保持して失敗を報告する。
-  未確認shell副作用がないrunのsnapshot保存失敗は診断に残し、既存の非致命扱いを保つ。
+- Before a tool batch is dispatched, the protocol-complete history prefix and the call IDs and names are saved. Arguments are not saved in
+  this diagnostic metadata. If the run store is configured and saving the intent fails, the tool is not dispatched.
+- A crash or cancel before results are complete, or a shell job whose end result is unconfirmed, is kept as an interrupted tool call.
+  By the user's instruction of 2026-09-24, `continue_goal` and `delegate_chat` append a `ToolExecutionOutcomeUnknown` notice for each missing
+  result to the end of the history, and continue the chat under the current permission. The success or the absence of side effects is not
+  assumed, and old tools or jobs are not re-run. A batch whose call body was not saved gets no invented arguments or orphan results. The notice
+  carries the call ID and name. Existing history, cancelled results, and the cache prefix are not rewritten.
+- `restore_and_deliver` still rejects records with unknown side effects. The current permission, root identity, team and claim checks,
+  the execution-conflict condition of section 3, consumed records, and unsupported settings are checked even when a chat continues. If cleanup
+  fails while an old shell process runs, continuation is rejected. A new snapshot keeps the unconfirmed result and the settings rejection
+  reasons separately. An existing root's unresolved-call record reuses only the history, under the current permission.
+- A run publishes its terminal state and completion notice only after shell collection, the final save, handle release, and workspace cleanup
+  or handover are done. A run resumed under the same ID must not be touched by the old run's drain, snapshot write, or workspace inspection.
+- Escalation keeps the existing order: question inheritance and workspace handover preparation first, then the termination notice of the
+  original run, then the start of the new root. If the preparation fails, the new root does not start. An unanswered inherited question is shown
+  in the new thread, which tells the user how to answer the existing question. The original thread shows that the question has moved, and no new
+  question is asked under a new ID. Tracking of questions and their current owner survives storage restarts and repeated continuation.
+- A handle for an unconfirmed shell result is released only after collection and the side-effect marker are saved. If collection or a required
+  save cannot be confirmed, the handle and workspace are kept and the failure is reported. A failed snapshot save for a run without unconfirmed
+  side effects is logged and is non-fatal, as before.
 
-未確認の副作用を自動承認する経路は設けない。ただし、不明な結果をエラーとして
-引き継ぐことは副作用の承認ではなく、会話の継続を妨げない。結果に依存する追加作業では
-現状確認を促す。全ての追加操作を意味解析で制限する新たな機構は導入しない。
+No path automatically approves unconfirmed side effects. Passing an unknown result on as an error does not approve side effects, and it does
+not block continuing the chat. Work that depends on a result should ask for a status check first. No new mechanism that limits every follow-up
+operation by semantic analysis is added.
 
-### 6. 診断と将来の変更
+### 6. Diagnostics and future changes
 
-`restore_diagnostics` は最後の保存時刻・phase、履歴量、compaction checkpoint数、
-復元可能範囲、拒否理由、durable task/team識別子、未確認callを読み取り専用で返す。
-条件付きで履歴再利用が可能という表示は、現在の権限やclaim照合が確認済みという
-意味ではない。保存なしと破損も区別する。
+`restore_diagnostics` returns, read-only, the last save time and phase, the amount of history, the number of compaction checkpoints, the
+restorable range, rejection reasons, durable task and team identifiers, and unconfirmed calls. A "conditionally restorable" display does not
+mean that the current permission or claim check has been done. Absent saves and corrupt saves are distinguished.
 
-`RunConfig` に新しい復元不可フィールドを加える場合は、merge前に本ADRのclassと
-入口ごとの挙動を定義し、テストで固定する。設定追加だけを根拠に自動的な緩和や
-一律の禁止を増やさない。
-
-## Evidence（実装検証）
-
-- `crates/runtime/tests/restore_expansion.rs`: 現在権限、再起動、team/claim、
-  admission、memory/finding境界。
-- `crates/runtime/tests/restore_tool_intent.rs`: dispatch前保存、未完了tool、取消、保存失敗。
-- `crates/runtime/tests/shell_jobs_integration.rs`: process回収、同一ID即時継続、
-  35回取消後もhandle枯渇しないこと、未確認副作用の保持。
-- `crates/runtime/tests/restore.rs`、`escalation_handoff.rs`、`escalation_questions.rs`:
-  既存の非致命保存失敗、終端通知順序、質問継承失敗時の起動抑止。
-- GUIのgoal復元テスト: 現在のproject/threadの権限、拒否理由、別projectの拒否。
-- 再現手順は `docs/harness-reliability.md` の Repeatable checks と `scripts/check-harness.sh`。2026-09-23 時点の実行結果は git 履歴を参照（commit abf7761b の `docs/`）。
+A new non-restorable field in the run configuration must have its class and its behaviour at each entry point defined before it is merged, and
+tests must fix that behaviour. Adding a setting alone is not a reason to add automatic relaxation or a blanket prohibition.
 
 ## Consequences
 
-run/taskの実行状態と、履歴の復元可否を分離したまま、現在の呼出元が権限を供給する
-rootの継続範囲を広げる。新しい実行engineや旧workerの再開機構は導入しない。
-blocking/securityの複合は引き続き拒否し、履歴から権限や未確認の副作用を復活させない。
-関連する実行状態の契約は [ADR 0026](0026-durable-execution-substrate.md) を参照。
+The continuation of a root history can cover more cases, because the current caller supplies the permission. No new execution engine and no
+mechanism for resuming old workers are introduced. Blocking and security combinations remain rejected. No permission or unconfirmed side effect
+is revived from history. The execution-state contract is [ADR 0026](0026-durable-execution-substrate.md).
 
-## Addendum（2026-10-14、ADR 0031 ③ isolated workspace の削除）
+## Addenda
 
-[ADR 0031](0031-remove-isolated-workspaces.md) で isolated workspace を削除し、`RunConfig` と
-`RunRestoreDescriptor` から `workspace_mode` / `workspace_branch` がなくなった。上の表の
-blocking にある `workspace_branch` は、拒否する対象そのものが存在しなくなったので、
-現在は該当しない。復元記述子は worktree を扱わない。
-
-## Addendum（2026-10-22、親による子の継続と利用者の停止）
-
-過去スレッドの調査で、親の ownership を継承した子のsnapshotがすべてownership-onlyとなり、
-第4節のとおり `restore_and_deliver` が親から終了済みの子へのメッセージを常に拒否していた
-ことを確認した。親は文脈を持つ子を継続できず、新しい子の作り直しを繰り返していた。
-質問回答も Done の子だけを継続し、失敗した子は親が使える復旧手段のない
-「explicit recovery」で拒否していた。利用者の承認（2026-10-22）により次のとおり改める。
-
-- 送信者が直接の親であるとき、`restore_and_deliver` は親の現在のpermitで
-  ownership-only記録を更新して子を継続する。質問回答による継続も同じ判定を使う。
-  親以外の送信者（子から親への送信を含む）はdisk descriptorだけで判定する従来の契約を保つ。
-- 親による子の継続では、第5節の `ToolExecutionOutcomeUnknown` 通知で未取得結果を伝えて
-  継続する。旧tool/jobは再実行しない。
-- 質問回答は Done に加えて、失敗（Error）で終わった子も継続する。
-- 利用者が停止した run は、その thread の root を利用者が再開するまで、親のメッセージや
-  回答で継続しない（`RunRestoreFailure::StoppedByOperator`）。root の再開は停止した木全体の
-  継続を許す。取り消し（cancel）された run は継続しない（`RunRestoreFailure::Cancelled`）。
-- blocking/securityの拒否理由、消費済みsnapshot、識別子の検証は変えない。
-
-検証: `crates/runtime/tests/subagent_continuation.rs`、`subagent_question_resume.rs`。
-
-## Addendum（2026-10-22、終了した親への子の報告）
-
-子の完了通知は、親が終了・停止していると破棄されていた。親より長く動いた子の結果は
-親に届かなかった。利用者の承認（2026-10-22）により、無限ループの防止を条件に親を起こす。
-
-- 終了・停止した親への子の完了通知と子からのメッセージは破棄せず保留する
-  （`DeliveryDisposition::Held`）。取り消された親への通知だけは破棄する。
-- 保留した親は起こす。root は `LifecycleEvent::RootWakeRequested` でホストに依頼し、
-  ホストが現在の権限で `wake_chat` により再開する。非rootの親は、生存している自分の親の
-  現在のpermitで継続する。生存していなければ、親が再開されるまで保留する。
-  保留分は run の再登録時に受信箱へ移す。
-- disk だけで復元できる親への子のメッセージは、従来どおり disk から復元して配送する。
-- 利用者が停止した親は起こさない。利用者が root を再開した時点で保留分を配送する。
-- 利用者の入力なしに起こせる回数は会話ごとに `AUTO_WAKE_LIMIT`（20）回までとする。
-  超えたら `LifecycleEvent::AutoContinuationPaused` を一度だけ出し、以後の保留分は
-  利用者の次の入力まで残す。利用者のメッセージと `/continue` が上限を戻す。
-  ホストが自動で行う再開（`wake_chat`）は利用者の入力として扱わない。
-
-検証: `crates/runtime/tests/held_reports.rs`、`messaging_completion.rs`、
-`crates/gui/tests/headless_conversation/thread_resume_status.rs`。
-
-## Addendum（2026-10-25、子孫を残した Done/Error root の継続）
-
-利用者は「完了またはエラーで終わった親を、子がまだ動いているときに再開してよい」、
-「同じ会話の中で複数の root run が同時に動くことを許してよい」と明示決定した。
-operator Stopped の例外だけでは、Done/Error の親の手動継続や、別の子が動いている
-間の保留報告による自動wakeを拒否していたため、第3節をこの決定に合わせて改訂する。
-
-- Stopped/Done/Error 記録は、生存中またはadmission待ちの子・孫がいても継続できる。
-  同じroot IDの Pending/Running/Waiting incarnationと未完了admissionは引き続き拒否する。
-- `continue_goal` / `resume_chat` / `wake_chat` は同じroot IDで再登録する。
-  生きている子のparent linkは変更せず、その後の報告は新しい親のmailboxへ届く。
-  `list_agents`、`wait`、`run_output` も既存の親子識別を使い、旧delegate/toolを再実行せず
-  子の状態確認・待機・結果回収を行える。
-- 保留メッセージは再登録時に、登録と同じruns lock下でキューから取り除きmailboxへ移す。
-  子の終端報告の一度だけのrelay、operator Stop中の自動wake抑止、
-  `AUTO_WAKE_LIMIT` は変更しない。
-- 自動wakeの受理時にもoperator Stopを検証し、既に発行されたwake要求が後発のStopを
-  越えて再登録しない。Stopとchat復元はrun単位のgateで、Stop確認から同期登録または
-  admission予約までを直列化する。Stopは他のchatのstorage復元gateを待たない。
-  予約後のStopはadmissions→runsのfenceで登録を抑止する。admission成功は登録と同じ
-  fence内で公開し、登録済みrunが結果通知待ちのadmissionとして停止を逃れない。
-  admission待ちのStopも明示resumeまで保持する。拒否・admission取消時はsnapshotと
-  保留報告を残し、利用者の `resume_chat` / `continue_goal` だけが停止を解除できる。
-- `delegate_chat` は従来どおり新しいroot IDで履歴を再利用する。同じthreadの他のlive rootは
-  拒否理由にしない。旧rootの子を新rootへ付け替える変更ではなく、旧parent linkと
-  旧root宛ての報告を維持する。
-- Checkpoint は終端phaseではなく、tool dispatch前や実行途中にも保存される。
-  crash等による中断記録の安全条件をこの依頼で拡張せず、既存の子孫拒否を維持する。
-- 元rootのshell cleanup、ownership・root identity・設定検証、消費済みsnapshotの拒否、
-  未確認結果の `ToolExecutionOutcomeUnknown` 通知と旧tool/jobの非再実行を維持する。
-  拒否はsnapshotを消費しない。DynamicTeamも同一teamの現在権限とclaim照合を維持し、
-  生きているworkerのclaimed task（期限切れを含む）があれば引き続き拒否する。
-
-検証: `crates/runtime/src/runtime/chat_restore/renewal.rs` のphase別競合テスト、
-`crates/runtime/tests/held_reports.rs` のDone/Error再開・子の結果回収・保留分の一度だけの配送。
-関連: [ADR 0026](0026-durable-execution-substrate.md)。
-
-## Addendum（2026-11-11、ADR 0045 / PR #568（06a、merge SHA: `2e3fc8e37dbd9dbaacfa824a5cbe5f828ac041a5`）、core graph recovery の準備契約）
-
-単一コアの予定再起動に向け、run 単体の履歴復元とは別に、実行関係を保存する
-core graph recovery 入口を定義する。06a は永続 graph・revision CAS・dispatch tail
-の drain と診断までを実装する段階であり、自動 activation はまだ有効にしない。
-**06a は、wait を含む稼働中の graph を自動で quiesce・復旧できるとは主張しない。**
-未完了の DurableWait を含む component は専用の構造化理由で保留する。
-wait の park・continuation の再接続は06b、現在 authority の取得と lane 起動への
-統合は06cで行う。exec、CLI の再接続、crash 予算、再起動 UI は本追補の対象外。
-
-### 新入口の authority 条件
-
-公開 adapter は host の bootstrap::recovery 配下に置く。復旧対象は、snapshot と
-intent の対応を検証して commit 済みの manifest の component に限る。manifest に
-属さない active intent、Preparing のみの manifest、未解決 claim は自動実行しない。
-
-- 保存情報は recipe・識別・観測位置であって、実行権限ではない。現在の core host が
-  project/thread の ownership と設定、network/filesystem の許可を取り直す。
-  古い RunEntry、permit、writer、lease、semaphore、process/shell handle は復活させない。
-- resume policy は root から子へ継承する。明示された core 所有だけを自動復旧候補とし、
-  CLI invocation 所有は有効な現在 lease または planned handoff の照合が必要。
-  ownership の記録がないものを core 所有と推定しない。未知・非対応の権限源は保留する。
-- claim は run ID + expected incarnation + expected intent revision の CAS で行う。
-  同じ incarnation への Stop/Cancel 更新も revision を進める。claim の Prepared 状態と
-  新 incarnation は実行前に永続化し、claim 自体は旧 intent の incarnation/payload を
-  書き換えず snapshot を消費しない。消費は06bの登録時の SnapshotReservation が行う。
-- activation 前には DB の revision と、Stop、Cancel、tombstone、消費済み・置換済み
-  snapshot を再照合する。active=false / Terminal の Done root は配送宛先として
-  保持できるが、resume の対象にはしない。停止された実行を自動で再実行しない。
-- Prepared claim 後の crash は実行済みと推定せず PendingClaim として保留する。
-  06b/c が現在 authority と登録・activation の durable ack または未実行の証拠を
-  検証して claim を解決する。Checkpointed 後 commit 前の Stop 競合で capture が
-  拒否された場合の再試行・restart transaction 方針は PR 07 に委ねる。
-
-### team / non-root 設定のフィールド分類
-
-以下は新しい core graph recovery 入口にだけ適用する分類方針である。既存の
-continue_goal / delegate_chat / restore_and_deliver の hard blocker を緩めない。
-
-| class | フィールド・条件 | core graph recovery の契約 |
-|---|---|---|
-| historical identity | run/parent/root/thread/project、goal/team/coordinator/lane の識別、旧 incarnation、モデル/設定の参照 | 関係と現在設定の照合に用いる。保存値から権限を生成しない。 |
-| renewable | ownership、network/filesystem 許可、memory、finding_store（root 限定）、team_store、DynamicTeam topology、delegation_value（team root 限定）、worker limit | 現在 host から同一 project/team の authority と設定を供給する。child の保存済み設定だけで store を開かない。 |
-| execution-bound / blocking | team_task の claim/generation、non-root の team 実行関係、child の memory/finding、未完了 wait/continuation、learning_internal | graph の関係と現在 board/revision/claim の照合ができる段階までは component ごと保留する。期限切れ claim を安全と推定しない。06a では実行を許可しない。child の memory/finding は06cでrootの現在設定から供給するまで保留。 |
-| security/privacy | skip_secret_redaction 等、秘密・権限を広げる設定、未知の設定フィールド | 現在の明示許可なしに緩和しない。recipe に秘密値や権限実体を保存しない。 |
-| durable observation | mailbox/held、消費 receipt、completion/question/answer 世代、入力位置、自動 wake 回数・利用者入力による reset | 再配送・二重消費防止に使う。利用者入力の reset を auto wake 消費に数えない。実行権限として扱わない。 |
-
-provider input・replay・compaction 境界・route pin・affinity は既存05の intent を正本とし、
-manifest member は run/incarnation/revision で参照する。送信済みの provider prefix を
-復旧処理の都合で書き換えない。
-
-### 終了境界・診断
-
-runtime.wait の終端公開は dispatch tail の完了ではない。tail を spawn 前または
-同期 terminal publication 前に登録し、既存 tail から生じる tail も追跡する。
-run task の lifetime は tail に数えない（安全点で park しても drain 可能にする）。
-producer 停止の receipt を根拠とする fence token を渡して close/drain し、追跡数が0で
-必要な永続化も完了してから owner の解放、bridge flush、restart manifest 確定へ進む。
-operator shutdown では request_quiesce を呼ばず、live run と tail がともに無くなるまで
-再列挙・停止・待機してから原子的に close する。close 後の通常の producer は仕事を始める
-前に通常の拒否エラーを返す。開始済みの未登録 tail、panic、必須保存の失敗は sticky
-failure とし、drain 成功にしない。terminal guard は publish_terminal の戻り値として
-run task に返し、entry の有無に依存せず learning/panic 後処理まで保持する。系譜の
-ない learning は診断して skip し、新しい producer にしない。同一 runtime/世代の
-fence token による二回目の close/drain は同じ結果を返す（不正 token は通常の Err）。
-
-破損や復旧不可は component 単位で構造化理由を報告し、正常な別 component は診断・
-計画生成を続ける。識別列が読めず component を特定できない場合は manifest 全体を保留する。
-report は秘密値、message 本文、raw provider request を含めない。未確認の tool/job を
-再実行せず、外部副作用の exactly-once を保証したとは主張しない。
-
-検証: `crates/runtime/src/quiesce/dispatch_06a_tests.rs`、
-`crates/runtime/src/quiesce/recovery_06a_tests.rs`、`crates/storage/tests/recovery_06a.rs`、
-`crates/storage/tests/recovery_06a_io.rs`、
-`crates/workbench-host/src/bootstrap/recovery_06a_tests.rs` に契約テストを追加。
-既存 S2 18関数は共通 helper で admission disabled/enabled の両方を実行する。
-fresh/v60 upgrade/undo/inventory、部分 manifest、revision 競合、claim の再open、
-行破損のcomponent隔離、停止/消費snapshot、200member/4000delivery erasure進行を含む。
-cache の入力由来mockと独立wire-prefix assertionは維持する。
-
-05のquiesce_for_restartは安全点準備のみ維持し、成功後の明示shutdownも可能とする。
-PR07はquiesce_for_restartの後にCheckpointed fenceを取得し、bootstrap::recovery::captureへ渡す。
-captureはNone/別runtime/非restart fenceをErrとし、close/drain→graph commitする。
+- **2026-10-14 ([ADR 0031](0031-remove-isolated-workspaces.md)).** Isolated workspaces were removed. The run configuration and the restore
+  descriptor no longer carry the workspace mode or branch, so the workspace branch row of the table no longer applies.
+- **2026-10-22, continuation by the parent and stopping by the user.** The ownership of a child inherited from its parent produced snapshots that
+  were ownership-only, so the restore entry point always rejected a message from the parent to a finished child. Now: when the sender is the direct
+  parent, the parent's current permit updates the ownership-only record and the child continues. Question answers use the same check. Senders other
+  than the direct parent still rely on the disk descriptor alone. A continuation by the parent reports unknown results through the notice of
+  section 5. Failed (Error) children also accept answers to questions. A run that the user stopped is not continued by a parent's message or answer,
+  until the user resumes the thread's root, which may continue the whole stopped tree (`StoppedByOperator`). A cancelled run is never continued
+  (`Cancelled`). Blocking and security reasons and the consumed-snapshot checks are unchanged.
+- **2026-10-22, reports to a finished parent.** A child's completion notice was discarded when its parent had finished or stopped. Now such notices
+  are held (`Held`). Only a notice for a cancelled parent is discarded. A held parent is woken: a root asks the host through a wake event, and the host
+  resumes it with the current permission. A non-root parent continues under its own living parent's current permit, or waits until that parent resumes.
+  Held items move to the inbox when the run is registered again. Messages that can be restored from disk alone are still delivered from disk. A user-stopped
+  parent is not woken. Automatic wakes without user input are limited to 20 per conversation (`AUTO_WAKE_LIMIT`). When the limit is reached, an
+  `AutoContinuationPaused` event is emitted once, and later held items wait for the user's next input. Only user input and `/continue` reset the count.
+  Automatic wakes do not count as user input.
+- **2026-10-25, descendants and multiple live roots.** Per the user's explicit decision, a Done or Error root may continue while its children or
+  grandchildren are running, and several live roots may exist in one conversation. The earlier exception covered only operator Stopped roots. Stopped,
+  Done, and Error records may continue while their descendants are alive or awaiting admission. The same root ID still rejects an incarnation that is
+  Pending, Running, or Waiting, and an unfinished admission. Re-registration keeps the children's parent link, so later reports go to the new parent's
+  mailbox. Waiting, listing, and output retrieval use the existing parent-child identifiers, and no old delegate or tool is re-run. Held messages are
+  moved to the mailbox under the registration lock. The relay of a child's terminal report, the suppression of automatic wakes during an operator stop,
+  and the wake limit are unchanged. Stop and chat restoration are serialised by a per-run gate. A stop after an admission reservation prevents the
+  registration. A rejected admission keeps the snapshot and the held reports, and only the user's explicit resume releases a stop. A new root ID is used
+  for a `delegate_chat` restore, and other live roots in the same thread are not a rejection reason.
+- **2026-11-11, core graph recovery (preparation contract).** For a planned restart of the single core, a recovery entry point restores the execution
+  relations of a graph, separately from single-run history. Only components recorded as committed in the manifest, and whose snapshot and intent match,
+  are eligible. Saved data gives the recipe and the observed position, never execution permission. The current host re-acquires ownership, settings,
+  and the network and filesystem permissions. Old entries, permits, writers, leases, semaphores, and process handles are not revived. Resume policy is
+  inherited from root to child. Only components with explicit core ownership are eligible for automatic recovery. A claim is a compare-and-swap on run ID,
+  incarnation, and intent revision. A crash after a claim is recorded as pending, not as executed. Waits in progress are held with a structured reason,
+  and an automatic recovery of a graph with waits is not claimed. Stopped runs are never re-executed automatically. Provider input, replay, and compaction
+  boundaries are kept from the intent record, and sent provider prefixes are not rewritten. Dispatch tails are tracked so that a close or drain waits for
+  them, and a sticky failure prevents a successful drain. Reports carry no secret values, message bodies, or raw provider requests. Unconfirmed tools are not
+  re-run, and exactly-once external side effects are not claimed.

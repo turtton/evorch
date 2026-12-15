@@ -1,109 +1,97 @@
-# ADR 0042: shell の poll と Orchestrator の wait を、出来事が起きるまで待つ方式にする
+# ADR 0042: Make shell poll and Orchestrator wait return only when an event occurs
 
 ## Status
 
-Accepted（2026-10-27）。利用者との相談で、poll と wait の待機時間の上限をなくし、出来事が起きたときだけ戻す方式に合意した。poll の `return_on: "output"` は残し、待機時間は実行時間の予算に数えないことも合わせて決めた。
+Accepted (2026-10-27). The limit on waiting time of poll and wait is removed, and a call returns only when an event occurs. The `return_on: "output"`
+option of poll is kept, and waiting time does not count against the execution-time budget.
 
-2026-12-04 追記（#1396）: 実行時間の予算から除く待ちに、`shell start` が結果を待つ時間も加えた。
+Addendum (2026-12-04, #1396): the time a `shell start` spends waiting for its result is also excluded from the execution-time budget.
 
 ## Context
 
-### 計測（2026-10-27、GUI の store から）
+Measurements on 2026-10-27 (read-only, from the GUI store) showed the following:
 
-GUI の store（`run_contexts` / `usage_requests` / diagnostics）を読み取り専用で集計した。対象は直近の Orchestrator と Worker の run である。
-
-- Orchestrator 3 run では `wait` が最も多いツールだった（682/1864、377/996、221/753 呼び出し）。`wait` が戻った理由の多くは inbox の新着で（464/682、171/377、79/221）、そのたびに `wait` → `inbox` の 2 往復が要った。時間切れで戻った `wait` も run ごとに 51〜102 回あった。1 要求の平均入力は 18〜32 万トークン。
-- `IdenticalToolCalls: tool=wait` の停止が 4 回（10/23、10/25 に 2 回、10/26）。最大 10 分の `wait` を同じ引数で繰り返すと、9 回（90 分）で正常に待っている Orchestrator が止まった。Orchestrator の `NoProgress`（max_no_progress_rounds）停止も 8 回あった。`wait` と `inbox` は進捗に数えないため、子のメッセージが続くと上限に達する。
-- 子に未回答の質問があると、答えなくてよい質問でも `wait` が毎回すぐ戻った（level-triggered）。再現テストでは 0.24 秒でモデルを 11 回呼び、`IdenticalToolCalls` で停止した。
-- Worker 3 run では、shell の `poll` の大半が `yield_ms: 1000` だった（81〜109 回）。1 秒の poll でまだ終わっていなかったものが、1 run で 47 回あった。PR4a（#370）で poll の既定を 60 秒の完了待ちにしたが、それでも長いビルドは 1 分ごとに 1 ターンかかる。Worker が実行時間の上限（2 時間）で止まった記録は 9 回あった。shell を待つ時間も上限に数えていた。
-- 長い待機の後に provider が timeout で落ちた記録はなかった。待機後の最初の要求では cache が切れることがある。Anthropic の API key 経由は 5 分を超えると読込率が 2〜5% に落ち、Claude（subscription）と Codex は 30〜60 分まではほぼ保たれる。10 分ごとに起きる今の方式でも同じだけ切れるため、上限をなくしても cache の費用は増えない。
+- For Orchestrators, `wait` was the most frequent tool. Most `wait` calls returned because a new message arrived in the inbox, which forced a `wait` followed
+  by an `inbox` call each time. Calls that returned on timeout were frequent too.
+- Repeating a long `wait` with identical arguments triggered the identical-tool-call stop. The `wait` and `inbox` calls did not count as progress, so a stream of child
+  messages could hit the no-progress limit of the Orchestrator.
+- A pending question that the child had asked, even one that did not need an answer, made `wait` return immediately every time (level-triggered). A reproduction called the
+  model eleven times in a fraction of a second before the identical-call stop.
+- For Workers, most shell `poll` calls used a one-second yield. A build that was still running after one second was polled again many times. A minute-long default still
+  meant one turn per minute for long builds. Waiting time also counted against the two-hour execution limit, and some Workers stopped at that limit.
+- No long wait had ended in a provider timeout. The first request after a long wait may find the prompt cache expired. Some providers keep the cache for 30 to 60 minutes,
+  and others lose it after five minutes. The current ten-minute cycle loses it the same way, so removing the limit adds no cost to the cache.
 
 ## Decision
 
-### shell の poll
+### Shell poll
 
-- `poll` は `yield_ms` を無視し、待機時間の上限を持たない。次のいずれかで戻る: job の終了、run へのホスト入力、親からのメッセージ。新しい出力だけでは戻らない。
-- 入力やメッセージで戻ったときは job を止めず、最新の出力（末尾優先）と戻った理由を返す。
-- 対話的なプロンプトのため、`return_on: "output"` を指定した `poll` は出力でも戻る。
-- `poll` で待った時間（`ToolResult::idle_wait_ms`、runtime 専用）は `max_elapsed` から除く。`start` が子プロセスの結果（または run への入力）を待ってブロックした時間（`yield_ms` 指定の待ち、自動 10 秒の待ち）も同じく除く（#1396）。どちらで待つかで予算の消費が変わらないようにするためで、`yield_ms: 0` の即時の戻りは待ちがないので 0 になる。
-- 終わらないコマンドを放置しないよう、モデルが起動した shell は既定で 1 時間の `timeout_ms` を持つ（`start` の `yield_ms` 指定の有無と自動 yield を問わない）。直接呼び出し（`UntilTerminal`）は既定の制限時間を持たない。待ち時間を `max_elapsed` から除くため、ハングしたコマンドを止めるのはこの `timeout_ms` である（1 回の `start` が待てるのは最大 30 分、`poll` は `max_wait_ms` で区切られ、戻るたびに tool call として数えられる）。
+- `poll` ignores `yield_ms` and has no waiting limit. It returns when the job ends, when the host receives input, or when the parent sends a message. New output alone does
+  not return it.
+- When it returns because of input or a message, the job keeps running. The reply includes the latest output (tail first) and the reason for the return.
+- With `return_on: "output"`, `poll` also returns on output, for interactive prompts.
+- The time a poll waits is excluded from `max_elapsed`. The time `start` waits for a child result (with `yield_ms` or the automatic ten-second wait) is excluded too. A `yield_ms: 0`
+  start returns at once, so it excludes nothing.
+- To avoid leaving a command that never finishes, a shell started by the model has a default `timeout_ms` of one hour. Direct calls have no default limit. Since waiting time is
+  excluded from `max_elapsed`, a hung command is stopped by this `timeout_ms`. A single `start` may wait at most thirty minutes, and each `poll` is bounded by `max_wait_ms`.
 
-### Orchestrator の wait
+### Orchestrator wait
 
-- `wait` は待機時間の上限を持たない。次のいずれかで戻る: 対象の終了（mode に従う）、呼び出し元にまだ伝えていない子の質問、エージェントのメッセージ、ユーザー入力、呼び出し元の cancel。
-- 質問は呼び出し元ごとに「伝え済み」を覚える。`wait` か `subagent_questions` で伝えた質問では、以後の `wait` は戻らない（edge-triggered）。
-- `wait` を終わらせたメッセージは、結果の `messages` に本文を入れて消費する。`inbox` を呼ぶ往復は要らない。自動の完了通知は inbox に残す。同期の `delegate` は子の結果を返す形を保つため、従来どおり `inbox_ready` で知らせるだけにする。
-- 過去の会話に残る `timeout_ms` は、エージェントループが検証前に取り除く。待たずに状態を見るには `run_output` を使う。
+- `wait` has no waiting limit. It returns when the target ends (following its mode), when a child asks a question the caller has not been told about, when an agent sends a message,
+  on user input, or on the caller's cancel.
+- The caller's question state records which questions it has been told about. A question already reported by `wait` or `subagent_questions` does not trigger the next `wait`
+  (edge-triggered).
+- Messages that end a `wait` are returned in the result, so no `inbox` round trip is needed. Automatic completion notices stay in the inbox. A synchronous `delegate` still returns
+  the child's result, with `inbox_ready` as the only signal.
+- Old `timeout_ms` values in past conversations are removed by the agent loop before validation. To look at state without waiting, `run_output` is used.
 
-### ループ検出
+### Loop detection
 
-- `wait` は shell の `poll` と同じく、入力ではなく結果で判定する。初めて観測した子の完了、新しい質問、メッセージ、ユーザー入力のいずれかがあれば進捗とする。何も新しくない即時の戻り（完了済みの子への繰り返しの `wait` など）は停滞として数え、`max_identical_tool_call_repeats` で止める。
-- 新しいメッセージと質問は `max_no_progress_rounds` の進捗にも数える。空でない `inbox` の結果も同じ。
+- Like poll, `wait` is judged by its result, not by its input. A newly observed child completion, a new question, a message, or user input counts as progress. An immediate return with
+  nothing new (for example, repeated waits on a finished child) counts as a stall, and `max_identical_tool_call_repeats` stops it.
+- New messages and questions also count as progress for `max_no_progress_rounds`, and so does a non-empty `inbox` result.
 
 ## Alternatives
 
-- 待機時間の上限を延ばす（例: 30 分）。時間切れの往復は減るが、同一呼び出しの停止と、質問による空回りは残る。
-- `wait` を同一呼び出しの検知から外すだけにする。誤停止は防げるが、完了済みの子への空回りを検出できなくなる。
-- 時間切れのたびに cache を保つための定期的な要求を送る。cache の読込料金と、切れた後の書き直し 1 回とがほぼ同じで、ターン数が増える。
+- Raising the wait limit (for example, to thirty minutes). It would reduce timeout round trips but leave identical-call stops and question loops.
+- Exempting `wait` from identical-call detection. This prevents false stops but stops detecting repeated waits on a finished child.
+- Sending periodic keep-alive requests to hold the cache. The read cost is about the same as one rewrite after expiry, and it adds turns.
 
 ## Validation and limits
 
-- 回帰テスト: `crates/runtime/tests/event_driven_waits.rs`（数時間の待機が 1 回の `wait` で済む、伝え済みの質問で空回りしない、完了済みの子への繰り返しは止まる）、`shell_jobs_integration.rs`（長い job の poll と start の待ちが実行時間の予算に数えられない、start が待たずに過ぎた時間は数えられる、親のメッセージで子の poll が戻る）、`waiting/tests.rs` と `shell/jobs/wait_tests.rs` の単体テスト。
-- ツール説明と schema の変更が、実際のモデルの使い方を変えるかは評価していない。主モデルと fallback モデルでの比較（ツール選択の誤り、ターン数、トークン、cache 利用）は未実施。
-- 長い待機後の最初の要求は、provider の cache 保持時間を超えると cache を書き直す。
-- ADR 0022 の「wait timeout は二重の安全網」は成り立たなくなった。親子ツリー規則で相互 await は構造的に起きない、という主たる根拠は変わらない。
+- Regression tests cover that a multi-hour wait finishes in one call, that answered questions do not cause a loop, and that repeated waits on a finished child stop. Shell job tests
+  cover that long polls and starts are excluded from the budget, that time a start spends on the way is counted, and that a parent message returns a child's poll.
+- The change in tool descriptions and schemas has not been evaluated for how real models use it. A comparison across models (tool choice errors, turns, tokens, cache use) is not done.
+- A first request after a long wait rewrites the cache if it lies beyond the provider's cache retention.
+- The earlier statement in ADR 0022 that the wait timeout was a second safety net no longer holds. The main reason that mutual awaits cannot occur, the parent-child tree rule, is unchanged.
 
-## 補足: 通常 delegation の質問通知と親の wake
+## Supplement: question notices from ordinary delegation and waking the parent
 
-質問保存の commit 後、直接の Orchestrator 親に短い runtime 通知を積み、
-通常の子メッセージと同じ mailbox／held messages 経路で届ける。本文・回答の
-正本は question store とし、通知は質問 ID、子 run、blocking の別だけを参照する。
-通知はユーザー入力・実行許可ではなく、Reply の対象にもならない。親は
-`subagent_questions` で読み、`answer_subagent_question` で回答する。
+After a child's question is saved, a short runtime notice is queued to its direct Orchestrator parent. It is delivered through the same mailbox and held-message
+path as an ordinary child message. The question store is the source of truth for the text and the answer. The notice refers only to the question ID, the child run, and
+whether the question is blocking. A notice is not user input or execution permission, and it is not a valid target for a reply. The parent reads questions with
+`subagent_questions` and answers with `answer_subagent_question`.
 
-- wait 中は質問 attention で戻す。同期 delegate の wait、質問一覧、末尾通知、
-  回答保存が同じ質問 ID の in-memory receipt を共有し、二重報告・wake を防ぐ。
-  wait が消化するのは返した snapshot の質問 ID だけで、後着の質問は消化しない。
-- 実行中は tool をキャンセルしない。ToolUse／ToolResult の間へ割り込まず、
-  tool batch 後、次の provider 要求の直前に末尾へ追記する。idle は開いた
-  mailbox で同一 run の次ターンを起こす。既送信の履歴・設定・tools は変更しない。
-- terminal の親は cleanup／保存が完了してから復元する。単独で wake するのは
-  blocking 質問だけ。非 blocking は次の wake に同乗する。root は既存の
-  RootWakeRequested と host の現行権限を使い、Stop／ownership／復元拒否を迂回しない。
-  配送前・登録時に receipt を再確認し、回答済みだけの空 wake を避ける。
-- 親も subagent で live ancestor の権限がなければ保留する。祖先を再帰 wake
-  せず、祖先の登録・Running への復帰時に保留配送を再評価する。
-- 明示 Stop 中は保存のみ。容量不足・復元失敗・chat 閉鎖・ownership 不在では
-  held を残す。GUI は既存 ChatNotice／diagnostic で示し、明示 Continue で再開する。
-
-### wake 枠とリセット
-
-質問だけの wake batch は直接の子ごとに 20 回まで。idle と terminal の双方に
-適用し、質問 ID の追加、回答、観測、phase 往復、same-ID 復元ではリセットしない。
-実ユーザー入力／明示 resume_chat（reset_auto_wakes と同じ契機）でリセットする。
-21 回目の子は保留し、別の子の枠を妨げない。
-
-held queue に質問以外もあれば既存 AUTO_WAKE 枠を使う。ただし AUTO_WAKE が
-停止中でも質問枠に余裕があれば wake でき、このとき同乗する send は既存枠を
-消費しない。AUTO_WAKE_LIMIT 自体と lane guard は変更・共有しない。
-
-### 保存・再起動の範囲
-
-新 table／migration／durable outbox は追加しない。live mailbox へ投入に成功した
-時点が配送完了で、モデルへの観測は別の typed receipt で記録する。回答 commit
-後にも receipt を消化するため、子の再開失敗は親への再通知の理由にならない。
-runs／held queue／receipt の lock を保持したまま storage を読まない。
-
-自動回収は**同一プロセス内で保留したものだけ**を扱う。再起動後は明示的な
-親の再開で question store の pending()／restore_parent() から通知を導出し直す。
-子は親が再開した後、回答時にその現在の権限で復元する。受領記録と guard は
-in-memory のため、プロセス再起動直後は同じ未回答質問を 1 回再通知し得る。
-再起動後の root 自動探索・自動 wake と、再起動をまたぐ exactly-once は対象外。
-
-lane root→lead は [ADR 0044 §8](0044-lane-threads.md#8-終了済み-lead-への配送wake暴走抑止)
-の専用 durable 配送を維持する。lane 内の通常子→直接親だけが本経路を使い、
-lead へ二重配送しない。通常 send／完了通知の既存上限は変えず、質問 wake にだけ
-別枠を加えるという補足である。親の回答はユーザー許可 evidence にならない。
-
-必須検証は wait／idle／terminal／root host／Stop、重複排除、回答競合、wake 上限、
-input-derived cache と独立 wire-prefix e2e。GUI headless の全状態行列は任意とする。
+- A parent in a wait is woken by the question attention signal. The synchronous `delegate` wait, the question listing, the trailing notice, and answer saving share an
+  in-memory receipt per question ID, which prevents double reports and double wakes. A wait consumes only the question IDs it returned. Later questions are not consumed.
+- A running tool is never cancelled for a question. The notice is appended after the tool batch, before the next provider request, and never between a tool use and its result.
+  An idle run is woken in its own next turn. Sent history, settings, and tools are unchanged.
+- A terminal parent is restored after its cleanup and save are complete. A blocking question alone wakes it by itself. A non-blocking one rides on the next wake. The root uses
+  the existing root-wake request and the host's current permission, and it cannot bypass Stop, ownership, or restore rejection. The receipt is checked again before delivery,
+  which avoids an empty wake for a question already answered.
+- A subagent parent with no live ancestor holding permission is held. Ancestors are not woken recursively. Held deliveries are re-evaluated when an ancestor is registered or
+  returns to running.
+- During an explicit Stop, the notice is only saved. When capacity or restore fails, or the chat is closed, or there is no ownership, the held item remains. The GUI shows it
+  through the existing notice and diagnostic, and an explicit Continue resumes it.
+- Wake quota for question-only batches: at most 20 per direct child, for both idle and terminal wakes. Adding a question ID, answering, observing, phase changes, and same-ID restore
+  do not reset the count. Real user input or an explicit resume resets it, the same triggers as the auto-wake reset. The twenty-first child's wake is held without blocking other children.
+- When the held queue also holds non-question items, the existing auto-wake quota applies. A question wake may still run when the auto-wake quota is exhausted but the question
+  quota has room, and a send riding on that wake uses no auto-wake quota. The auto-wake limit and the lane guard are neither changed nor shared.
+- No new table, migration, or durable outbox is added. Delivery is complete when the live mailbox accepts the item. Model observation is recorded in a separate typed receipt. The
+  receipt is consumed after the answer commit, so a child that fails to resume is not a reason to notify the parent again. The runs, held-queue, and receipt locks are never held while
+  reading storage.
+- Automatic recovery covers only items held in the same process. After a restart, notices are re-derived from the question store when the parent is explicitly resumed. Receipts and
+  guards live in memory, so right after a process restart one unanswered question may be re-notified once. Automatic root discovery after a restart, and exactly-once delivery across
+  restarts, are out of scope.
+- The lane root-to-lead delivery keeps its dedicated durable path ([ADR 0044](0044-lane-threads.md), section 8). Only ordinary child-to-direct-parent delivery inside a lane uses this path,
+  so the lead is not delivered twice. The parent's answer is not evidence of user permission.

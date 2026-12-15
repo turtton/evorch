@@ -1,78 +1,84 @@
-# ADR 0038: 画像生成ツールと画像生成モデルの種別
+# ADR 0038: Image generation tool and image generation model kind
 
 ## Status
 
-Accepted（2026-10-22）。利用者との設計相談で方針に合意した。[ADR 0029](0029-conversation-artifacts.md) の `render_artifact` に、scratch 配下のファイルの受け付けと、HTML が参照する画像の埋め込みを加える。
+Accepted (2026-10-22). It extends the `render_artifact` of [ADR 0029](0029-conversation-artifacts.md): it accepts files under the
+thread's scratch area, and it embeds images that an HTML file references by relative path.
 
 ## Context
 
-デザイン相談で agent が取れる手段を増やしたい。HTML モックだけでは、挿絵・アイコン・背景・質感のような素材を用意できない。素材を画像生成で作り、HTML モックに組み込めれば、モックの表現力が上がる。生成した画像をそのまま採用するか、参考にとどめるかは agent の裁量とする。
+Design discussions needed material such as illustrations, icons, backgrounds, and textures, which an HTML mockup cannot supply by itself.
+Generated images could be used directly or kept only as reference, at the agent's discretion.
 
-調査で分かったこと（2026-10-22 時点）:
+Findings at the time:
 
-- Codex は ChatGPT サブスクリプション（Free 以外）で画像を生成・編集できる。消費は Codex の通常の利用枠に含まれ、画像のターンは通常の 3〜5 倍の速さで枠を減らす（developers.openai.com/codex/pricing）。
-- Codex 本家は Responses の hosted `image_generation` tool をやめ、専用の endpoint を直接呼ぶ。`POST {codex}/images/generations` と `POST {codex}/images/edits` で、JSON の本文は `{prompt, model, size?, quality?, background?, n?}`、編集は `images: [{image_url: "data:..."}]` を加える。応答は非ストリームの JSON で `data[].b64_json` と `usage` を返す（`codex-rs/codex-api/src/endpoint/images.rs`）。
-- 本家はモデルを `const IMAGE_MODEL = "gpt-image-2"` に固定し、品質とサイズは常に `auto` を送る。編集の参照画像は 5 枚まで（`codex-rs/ext/image-generation/src/tool.rs`）。モデル名を送っても無視される、という第三者の報告がある。
-- OpenAI 公開 API は同じ形の `/v1/images/generations` と `/v1/images/edits`（JSON の `images[].image_url` に data URL）を持ち、`output_format` などを追加で受け付ける。画像モデルは `gpt-image-1` / `gpt-image-1-mini` / `gpt-image-1.5` / `gpt-image-2` / `gpt-image-2.5-*` / `chatgpt-image-latest` / `dall-e-*`（退役済み）で、名前は更新されていく。
-- evorch の既存部品: Codex の OAuth セッションと送信ヘッダー（`providers/src/provider/codex/client.rs`）、provider の任意 capability（`HostedWebSearch`、`Compactor`）、agent として起動しないロールのチェーン（`agents.roles.compactor`、[ADR 0030](0030-role-model-chains.md)）、画像を返せる tool 結果（`ToolResultContent::Image`）、`render_artifact` / `present` / `inspect_artifact`。
-- OpenAI API キーで登録した profile は、GUI が `/v1/models` を絞り込まずに取得する。画像モデルが会話用のモデルとして登録され、通常のロールのチェーンに入りうる。
+- Codex can generate and edit images under a ChatGPT subscription other than the free plan. Images count against the usual Codex quota and
+  use it faster than text turns.
+- Codex itself calls a dedicated image endpoint, not the hosted image tool of the Responses API. The request is JSON with a prompt, a model,
+  and optional size, quality, background, and count. An edit adds reference images as data URLs. The reply is a non-streamed JSON with base64 data
+  and usage. Codex fixes the model and always sends automatic size and quality. Some third-party reports say that a sent model name is ignored.
+- The public OpenAI API has the same two endpoints. Image model names change over time, and some are retired.
+- evorch already has the Codex OAuth session and headers, optional provider capabilities, role chains for roles that are not run as agents
+  ([ADR 0030](0030-role-model-chains.md)), tool results that can carry images, and the artifact tools.
+- A profile registered with an OpenAI API key lists all models without filtering, so an image model can enter a normal role chain.
 
 ## Decision
 
-### 画像生成に使うモデルはロールのチェーンで指定する
+### The image model is named in a role chain
 
-- `agents.roles.image_generator` を追加する。`compactor` と同じく、agent としては起動しないロールのバインディングで、`models` に route のチェーンを持つ。ロールプロファイルにも同じ項目を置く。
-- `models` が空なら、画像生成は無効にする。ロール名の route への暗黙のフォールバックはしない。
-- チェーンの解決・フォールバック・クールダウンは ADR 0030 の仕組みをそのまま使う。たとえば Codex サブスクリプションで生成し、利用上限に達したら OpenAI API キーへ移る構成を組める。
+- Add a role `image_generator`. Like the compactor, it is a binding that is not run as an agent, with a chain of routes. The role profile has the same field.
+- If `models` is empty, image generation is disabled. There is no implicit fallback to a route with the role's name.
+- Resolution, fallback, and cooldown use the machinery of [ADR 0030](0030-role-model-chains.md). For example, generation can use a Codex subscription and move to an
+  OpenAI API key when the subscription quota runs out.
 
-### モデルに種別のタグを持たせる
+### Models carry a kind tag
 
-- provider profile のモデル登録（`ModelEntryConfig`）に `kind` を加える。値は `chat`（会話用）と `image_generation`（画像生成用）。
-- 省略時の種別は、モデル名から推定する。推定は固定の一覧で行う（`gpt-image-` / `chatgpt-image-` / `dall-e-` で始まる名前を `image_generation`、それ以外を `chat`）。明示したタグは推定より優先する。
-- GUI でモデルを追加したとき（取得した一覧からの選択と手入力）は、推定した種別を明示のタグとして書き込む。Codex の profile では、カタログに画像モデルが載らないため、固定の一覧の画像モデル（`gpt-image-2`）を追加の候補として示す。
-- route の候補が `model` を省略した場合は profile の `default_model` を使う。`default_model` は `chat` のモデルでなければならない。
+- A provider profile's model entry gains a kind: `chat` or `image_generation`.
+- When omitted, the kind is inferred from the model name by a fixed list of prefixes. An explicit tag takes precedence over inference.
+- When the GUI adds a model (from a fetched list or typed by hand), it writes the inferred kind as an explicit tag. For Codex profiles, which do not list image models, the GUI
+  offers the known image model as an extra candidate.
+- A route candidate without a model uses the profile's default model, which must be a `chat` model.
 
-### 種別の検査は両方向に行う
+### Kinds are checked in both directions
 
-- 通常のロールとカテゴリのチェーンは、すべての候補が `chat` でなければならない。
-- `image_generator` のチェーンは、すべての候補が `image_generation` で、かつ画像生成に対応した provider（`openai-codex` と `openai`）の profile でなければならない。
-- 1 つの route に種別の違う候補を混ぜない。自動グルーピング（ADR 0030）のキーにも種別を加える。
-- 厳格な読み込みではエラー、通常の読み込みでは警告にして、そのロールを使う時点で失敗させる（未定義 route の扱いと同じ）。実行時にも、解決したモデルの種別を確かめる。
-- GUI のロール設定では、ロールに合う種別のモデルだけを候補に出す。
+- Normal role and category chains must contain only `chat` candidates.
+- The `image_generator` chain must contain only `image_generation` candidates, and only profiles of providers that support image generation (Codex and OpenAI).
+- A route must not mix kinds. The automatic grouping of [ADR 0030](0030-role-model-chains.md) also keys on kind.
+- Strict loading reports an error, and normal loading reports a warning. The role fails when it is used, as with an undefined route. The resolved model's kind is checked at run time too.
+- The GUI offers only models of the right kind for each role.
 
-### provider の capability として実装する
+### Provider capability
 
-- `ProviderClient` に任意の capability `image_generation()` を加える。生成と編集の 2 操作で、要求と応答は Codex と公開 API で共通の形にする。
-- Codex（`openai-codex`）は ChatGPT ログインのセッションと既存の送信ヘッダーで `{codex}/images/generations` / `/images/edits` を呼ぶ。
-- OpenAI（`openai`）は API キーで `{base_url}/images/generations` / `/images/edits` を呼ぶ。
-- `openai-compatible` などその他の provider は対応しない。
-- usage は既存の使用量イベントに記録する。
+- `ProviderClient` gains an optional `image_generation` capability with two operations, generate and edit. Requests and replies have the same shape for Codex and the public API.
+- Codex calls its image endpoints with the ChatGPT session and the existing headers. The public OpenAI provider calls its own endpoints with an API key.
+- Other providers, including `openai-compatible`, do not support it.
+- Usage is recorded in the existing usage events.
 
-### `generate_image` ツール
+### The `generate_image` tool
 
-- 付与の条件は `render_artifact` と同じにする（`visual` category の Worker、conversation category の root Worker）。会話の root が Orchestrator のときは、visual Worker に委譲して使う。加えて、run の開始時に `image_generator` のチェーンが設定されていなければ付与しない。
-- 引数は、プロンプト、保存先、編集用の参照画像（最大 5 枚）、透過背景、縮小版の指定、任意の size / quality とする。size と quality は Codex では無視されることがあると説明に書く。
-- 保存先と参照画像は、プロジェクトのワークスペースかその thread の一時領域（`$TMPDIR`）の中に限る。書き込みは `write` と同じ境界と ownership の検査を通す。
-- 縮小版（長辺の上限、JPEG または PNG）を同時に保存できる。HTML モックへ埋め込むサイズに収めるためである。
-- tool 結果には、保存したパスと、縮小したプレビュー画像を返す。agent は出来を見て、採用するか、参考にとどめるか、作り直すかを判断する。
-- 参照画像は、会話中のモデルとは別の送り先（OpenAI）へ送られる。そのことを tool の説明と結果に明記する。設定時の同意の画面は設けない。
+- Grants follow `render_artifact`: visual-category workers and the root worker of a conversation. When the conversation root is the Orchestrator, it delegates to a visual worker to use the tool. The tool is granted only when the run has an `image_generator` chain.
+- Arguments: the prompt, the destination, up to five reference images for editing, a transparent-background option, a thumbnail option, and optional size and quality. The description notes that Codex may ignore size and quality.
+- Destinations and reference images must lie inside the project workspace or the thread's scratch area. Writes pass the same boundary and ownership checks as `write`.
+- A thumbnail (long edge limited, JPEG or PNG) may be saved alongside, sized for embedding in an HTML mockup.
+- The result returns the saved path and a preview. The agent decides whether to use, keep as reference, or regenerate.
+- Reference images are sent to a different destination than the conversation model (OpenAI). The tool description and the result say so. No consent screen is added.
 
-### `render_artifact` の拡張（ADR 0029 の変更）
+### Changes to `render_artifact` (ADR 0029)
 
-- ワークスペースに加えて、その thread の一時領域のファイルも受け付ける。ADR 0029 の「workspaceまたはscratch配下」を実装に合わせる。
-- HTML を取り込むとき、ワークスペースか一時領域の中を指す相対パスの画像参照（`<img src>` と CSS の `url()`）を data URI に置き換える。境界の外、存在しない、形式が合わない参照があれば、どの参照かを示して取り込みを拒否する。`http(s):` と `data:` の参照は変えない。
-- 元の HTML の上限は 2 MiB のままとし、埋め込み後の上限を別に設ける。
+- It accepts files in the thread's scratch area as well as the workspace, which matches the wording "workspace or scratch" of ADR 0029.
+- When an HTML file is imported, relative image references (`<img src>` and CSS `url()`) that point inside the workspace or scratch are replaced by data URIs. A reference outside the boundary, a missing reference, or a reference in an unsupported form causes the import to be rejected, with the reference named. `http(s):` and `data:` references are left unchanged.
+- The original HTML limit stays at 2 MiB, and a separate limit applies after embedding.
 
 ## Consequences
 
-- デザイン相談で、素材を生成して HTML モックに組み込めるようになる。素材がシリーズとして揃うよう、編集で画風を引き継げる。
-- 画像生成は利用枠を速く消費する。どれだけ使ったかは使用量の表示で分かるが、tool 単位の上限は今回設けない。
-- Codex の endpoint は公開仕様ではない。仕様が変わると Codex 経路は動かなくなり、その間は OpenAI API キー経路にフォールバックする構成で補う。
-- モデル登録に `kind` が増える。省略時は名前から推定するので、既存の設定の移行は要らない。
+- In design discussions, generated material can be built into HTML mockups. Editing with reference images keeps a series in one style.
+- Image generation uses the Codex quota quickly. Usage display shows how much was used, but no per-tool limit is set in this decision.
+- The Codex endpoint is not a published specification. If it changes, the Codex route stops working, and the OpenAI API key route serves as the fallback in the chain.
+- The model entry gains a kind. The inference from name means existing configuration needs no migration.
 
 ## Open questions
 
-- Codex 以外のクライアントから ChatGPT ログインで画像 endpoint を使うことの利用規約上の扱いは未確認である。
-- Codex 経路で `model` / `size` / `quality` が実際に反映されるかは未確認である。
-- `openai-compatible` の provider（画像 endpoint を持つもの）への対応は保留する。
-- 生成結果を会話中のモデル以外が評価する仕組み（`MultimodalLooker` への委譲など）は必要になってから検討する。
+- Whether using the image endpoint with a ChatGPT login from clients other than Codex is permitted by the terms of use is not confirmed.
+- Whether `model`, `size`, and `quality` actually take effect on the Codex route is not confirmed.
+- Support for `openai-compatible` providers that have an image endpoint is deferred.
+- Evaluation of generated results by a model other than the conversation model (for example delegation to the multimodal looker) is to be considered when needed.
