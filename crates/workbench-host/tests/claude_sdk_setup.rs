@@ -20,8 +20,8 @@ use mock::Mock;
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use profile::Profile;
 use providers::provider::claude_agent_sdk::{
-    LoopbackUpstream, ManagedProfile, Readiness, redirect_live_launches_to,
-    set_managed_bundle_for_tests,
+    LoopbackUpstream, ManagedProfile, Readiness, managed_root, redirect_live_launches_to,
+    set_managed_bundle_for_tests, sign_in_trees,
 };
 use serde_json::json;
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost};
@@ -79,6 +79,21 @@ credential = { type = 'keyring', service = 'evorch', account = 'claude' }\n\
 models = ['claude-sonnet-4-6']\n\
 default_model = 'claude-sonnet-4-6'\n";
 
+/// The directories of a world: a project, a config directory and the ownership root.
+fn prepare_dirs(root: &std::path::Path, config: &str) {
+    std::fs::create_dir(root.join("project")).unwrap();
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(root.join("config").join("config.toml"), config).unwrap();
+}
+
+fn options_in(root: &std::path::Path, sockets: &std::path::Path) -> BootstrapOptions {
+    BootstrapOptions {
+        project_root: root.join("project").canonicalize().unwrap(),
+        config_dir: root.join("config"),
+        ownership_root: sockets.into(),
+    }
+}
+
 struct World {
     core: Option<BootstrappedHost>,
     options: BootstrapOptions,
@@ -87,7 +102,7 @@ struct World {
     code: String,
     config_dir: PathBuf,
     events: workbench_host::subscriptions::Subscription,
-    _dir: test_socket_dir::SplitDir,
+    _dir: Option<test_socket_dir::SplitDir>,
     _profile_dir: tempfile::TempDir,
 }
 
@@ -132,7 +147,21 @@ impl World {
         self.events = events;
     }
 
+    /// A world over directories of its own.
     async fn boot(config: &str) -> Self {
+        let dir = test_socket_dir::SplitDir::new();
+        prepare_dirs(dir.path(), config);
+        let (root, sockets) = (dir.path().to_owned(), dir.sockets().to_owned());
+        Self::boot_in(&root, &sockets, Some(dir)).await
+    }
+
+    /// A world over directories that exist already (`prepare_dirs`), which another process may
+    /// own and a successor will open again.
+    async fn boot_in(
+        root: &std::path::Path,
+        sockets: &std::path::Path,
+        keep: Option<test_socket_dir::SplitDir>,
+    ) -> Self {
         let bundle = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect(
             "EVORCH_CLAUDE_AGENT_SDK_BUNDLE must name the output of `nix build .#claude-agent-sdk-bridge`; these tests never skip",
         );
@@ -151,17 +180,8 @@ impl World {
         stand_in.oauth_profile(profile.service_profile(json!(false)));
         redirect_live_launches_to(Some(LoopbackUpstream::new(stand_in.addr, ca).unwrap()));
 
-        let dir = test_socket_dir::SplitDir::new();
-        let project = dir.path().join("project");
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir(&project).unwrap();
-        std::fs::create_dir(&config_dir).unwrap();
-        std::fs::write(config_dir.join("config.toml"), config).unwrap();
-        let options = BootstrapOptions {
-            project_root: project.canonicalize().unwrap(),
-            config_dir: config_dir.clone(),
-            ownership_root: dir.sockets().into(),
-        };
+        let options = options_in(root, sockets);
+        let config_dir = options.config_dir.clone();
         let (core, events) = Self::open(&options).await;
         Self {
             core: Some(core),
@@ -171,7 +191,7 @@ impl World {
             code,
             config_dir,
             events,
-            _dir: dir,
+            _dir: keep,
             _profile_dir: profile_dir,
         }
     }
@@ -554,61 +574,16 @@ fn host_prefix_broken(previous: &Recorded, next: &Recorded) -> Option<String> {
     None
 }
 
-/// The cache-relevant input of a request as bytes, with the one thing the SDK owns and varies
-/// between turns left out: how the CLI writes a message's content (a text string, or a list of
-/// text blocks that carries a `cache_control` marker only while the message is the newest). The
-/// system blocks (without the CLI's billing header), the ordered tools and every message are in.
-fn normalized_input(request: &Recorded) -> Vec<u8> {
-    fn strip(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                map.remove("cache_control");
-                map.values_mut().for_each(strip);
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    let mut system = request.body["system"].clone();
-    if let serde_json::Value::Array(blocks) = &mut system {
-        blocks.retain(|block| {
-            !block["text"]
-                .as_str()
-                .is_some_and(|text| text.starts_with("x-anthropic-billing-header"))
-        });
-    }
-    let mut out = Vec::new();
-    for mut part in [system, request.body["tools"].clone()] {
-        strip(&mut part);
-        out.extend(serde_json::to_vec(&part).unwrap());
-        out.push(b'\n');
-    }
-    for message in request.body["messages"].as_array().into_iter().flatten() {
-        let mut message = message.clone();
-        if let serde_json::Value::String(text) = message["content"].clone() {
-            message["content"] = serde_json::json!([{"type": "text", "text": text}]);
-        }
-        strip(&mut message);
-        out.extend(serde_json::to_vec(&message).unwrap());
-        out.push(b'\n');
-    }
-    out
-}
-
-/// The cache a follow-up would get from its own bytes: the shared prefix with the previous
-/// request's input must cover the previous input within the counting tolerance of ADR 0048.
-fn input_derived_cache_broken(previous: &Recorded, next: &Recorded) -> Option<String> {
-    let (before, after) = (normalized_input(previous), normalized_input(next));
-    let shared = before
-        .iter()
-        .zip(&after)
-        .take_while(|(left, right)| left == right)
-        .count();
+/// Whether the cache the mock answered `next` with covers `previous`'s whole input, within the
+/// counting tolerance of ADR 0048. The mock derives it from the bytes of the two requests (its
+/// `count_string_content_as_text_blocks` only makes the CLI's two spellings of one message count as
+/// the same bytes), so a follow-up that does not reuse the input shows as a lower number.
+fn mock_cache_broken(previous: &Recorded, next: &Recorded) -> Option<String> {
     let allowed = 32 * BYTES_PER_TOKEN;
-    (shared + allowed < before.len()).then(|| {
+    (next.cached_bytes + allowed < previous.prompt_bytes).then(|| {
         format!(
-            "the follow-up shares {shared} of the previous input's {} bytes",
-            before.len()
+            "the mock cached {} of the previous input's {} bytes",
+            next.cached_bytes, previous.prompt_bytes
         )
     })
 }
@@ -631,6 +606,7 @@ async fn first_run_fixture() {
 
     // An empty config: the core starts with no provider at all.
     let mut world = World::boot("version = 3\n").await;
+    world.stand_in.count_string_content_as_text_blocks();
     world
         .draft_sign_in("login-1", "claude", &native.uri())
         .await;
@@ -767,9 +743,13 @@ async fn first_run_fixture() {
     let requests = world.stand_in.requests();
     assert_eq!(requests.len(), 3, "the opening turn and two follow-ups");
     for pair in requests.windows(2) {
-        assert_eq!(input_derived_cache_broken(&pair[0], &pair[1]), None);
+        assert_eq!(mock_cache_broken(&pair[0], &pair[1]), None);
         assert_eq!(host_prefix_broken(&pair[0], &pair[1]), None);
     }
+    // The check is not vacuous: a follow-up the mock did not serve from cache is caught.
+    let mut cold = requests[2].clone();
+    cold.cached_bytes = 0;
+    assert!(mock_cache_broken(&requests[1], &cold).is_some());
     // Every request carried the token the sign-in exchanged, and the native side stayed silent.
     assert!(
         world
@@ -781,4 +761,158 @@ async fn first_run_fixture() {
         world.stand_in.bearers()
     );
     assert!(native.received_requests().await.unwrap().is_empty());
+}
+
+// ---- where a kept sign-in ends: the host's shutdown, and a core that is killed ----
+
+fn managed_names(config_dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(managed_root(config_dir))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// A staging area of a sign-in that is not a saved provider's own directory.
+fn staging_areas(config_dir: &std::path::Path) -> Vec<String> {
+    managed_names(config_dir)
+        .into_iter()
+        .filter(|name| name.starts_with("signin-"))
+        .collect()
+}
+
+// Given: a core with a complete draft sign-in kept for a save (its staging area on disk)
+// When: the host shuts down through its own `shutdown`, before any restart
+// Then: the staging area is gone already, the config is as it was, no sign-in process is left,
+//       and nothing is in the spawn ledger
+#[test]
+fn a_kept_sign_in_is_gone_when_the_host_shuts_down() {
+    run_in_a_child("shutdown_fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked with an isolated environment by the parent test"]
+async fn shutdown_fixture() {
+    let mut world = World::boot("version = 3\n").await;
+    let config_path = world.config_dir.join("config.toml");
+    let before = std::fs::read(&config_path).unwrap();
+    world
+        .draft_sign_in("login-1", "claude", "https://api.anthropic.com")
+        .await;
+    assert_eq!(
+        staging_areas(&world.config_dir).len(),
+        1,
+        "{:?}",
+        managed_names(&world.config_dir)
+    );
+
+    let mut core = world.core.take().expect("a running core");
+    core.shutdown().await.unwrap();
+    assert!(
+        managed_names(&world.config_dir).is_empty(),
+        "{:?}",
+        managed_names(&world.config_dir)
+    );
+    assert_eq!(std::fs::read(&config_path).unwrap(), before);
+    assert_eq!(sign_in_trees().0, 0);
+    assert!(
+        core.spawn_ledger.children().is_empty(),
+        "{:?}",
+        core.spawn_ledger.children()
+    );
+}
+
+// Given: a core, in a process of its own, with a complete draft sign-in kept for a save
+// When: that process is killed (SIGKILL) and a core is opened over the same directories
+// Then: the killed core left its staging area, and the successor's bootstrap removes it: the
+//       managed root is empty, the config is as it was, no sign-in process runs and nothing is in
+//       the successor's spawn ledger
+#[test]
+fn a_core_killed_with_a_kept_sign_in_is_cleaned_by_the_next_bootstrap() {
+    run_in_a_child("killed_fixture");
+}
+
+const KILL_ROOT: &str = "EVORCH_TEST_KILLED_ROOT";
+const KILL_SOCKETS: &str = "EVORCH_TEST_KILLED_SOCKETS";
+const KEPT_LINE: &str = "EVORCH-TEST-KEPT";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked with an isolated environment by the parent test"]
+async fn killed_fixture() {
+    use std::io::BufRead;
+    use std::os::unix::process::ExitStatusExt;
+    let dir = test_socket_dir::SplitDir::new();
+    prepare_dirs(dir.path(), "version = 3\n");
+    let options = options_in(dir.path(), dir.sockets());
+    let config_path = options.config_dir.join("config.toml");
+    let before = std::fs::read(&config_path).unwrap();
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "killed_worker", "--ignored", "--nocapture"])
+        .env(KILL_ROOT, dir.path())
+        .env(KILL_SOCKETS, dir.sockets())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    loop {
+        let line = lines
+            .next()
+            .expect("the core exited before it kept the sign-in")
+            .unwrap();
+        if line == KEPT_LINE {
+            break;
+        }
+    }
+    assert_eq!(
+        staging_areas(&options.config_dir).len(),
+        1,
+        "{:?}",
+        managed_names(&options.config_dir)
+    );
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(9), "killed, not ended");
+    assert_eq!(
+        staging_areas(&options.config_dir).len(),
+        1,
+        "the killed core left its staging area"
+    );
+
+    let (core, _events) = World::open(&options).await;
+    assert!(
+        managed_names(&options.config_dir).is_empty(),
+        "{:?}",
+        managed_names(&options.config_dir)
+    );
+    assert_eq!(std::fs::read(&config_path).unwrap(), before);
+    assert_eq!(sign_in_trees().0, 0);
+    assert!(
+        core.spawn_ledger.children().is_empty(),
+        "{:?}",
+        core.spawn_ledger.children()
+    );
+}
+
+/// The core that is killed: it keeps a draft sign-in and waits for the parent's signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked by the killed fixture"]
+async fn killed_worker() {
+    use std::io::Write;
+    let root = PathBuf::from(std::env::var_os(KILL_ROOT).expect("the fixture's directory"));
+    let sockets = PathBuf::from(std::env::var_os(KILL_SOCKETS).expect("the fixture's sockets"));
+    let mut world = World::boot_in(&root, &sockets, None).await;
+    world
+        .draft_sign_in("login-1", "claude", "https://api.anthropic.com")
+        .await;
+    println!("{KEPT_LINE}");
+    std::io::stdout().flush().unwrap();
+    // Kept alive without running any shutdown, until the parent kills this process.
+    std::future::pending::<()>().await;
 }

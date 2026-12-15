@@ -1184,78 +1184,94 @@ async fn a_rename_never_separates_a_provider_from_its_sign_in_or_joins_it_to_ano
 }
 
 // Given: an Add form of a Claude provider whose sign-in is complete and kept for the save
-// When: it ends in each of four ways: the kept sign-in is cancelled, it is discarded after the
-//       code was exchanged (the host ends), a core is killed while it is kept and starts again,
-//       and the form is saved (the normal end)
-// Then: after each, the config is as it was except for the saved provider, the managed root holds
-//       nothing but the saved provider's own directory, no process is in the ledger, the sign-in
-//       slot is free (the next sign-in starts), and no keychain was asked
+// When: the kept sign-in is cancelled, and then another is completed and the form is saved
+// Then: after the cancel the config is as it was, the managed root is empty, no process is in the
+//       ledger and the slot is free (the next sign-in starts); after the save the root holds
+//       only the saved provider's own directory, and no keychain was asked
 #[tokio::test(flavor = "multi_thread")]
-async fn every_end_of_a_kept_sign_in_leaves_no_residue_slot_or_ledger_entry() {
+async fn a_cancelled_and_a_saved_kept_sign_in_leave_no_residue_slot_or_ledger_entry() {
     let mut rig = Rig::new("version = 3\n").await;
     let config_path = rig_config(&rig);
-    let config = || std::fs::read(&config_path).unwrap();
-    let before = config();
+    let before = std::fs::read(&config_path).unwrap();
 
-    // A kept sign-in that is cancelled.
     rig.sign_in_draft("login-1", "claude-personal").await;
     assert!(rig.drafts.models(&op("login-1")).is_some());
+    assert!(
+        !names(&managed_root(rig.dir())).is_empty(),
+        "a kept sign-in holds its staging area until it ends"
+    );
     rig.run(AuthCommand::CancelLogin(CancelLogin {
         login_id: op("login-1"),
     }));
     assert!(rig.drafts.models(&op("login-1")).is_none(), "cancelled");
-    assert_eq!(config(), before);
+    assert_eq!(std::fs::read(&config_path).unwrap(), before);
     assert!(names(&managed_root(rig.dir())).is_empty());
     rig.assert_nothing_left();
 
-    // A kept sign-in that is discarded after its code was exchanged.
     rig.sign_in_draft("login-2", "claude-personal").await;
-    rig.drafts.discard_all();
-    assert!(rig.drafts.models(&op("login-2")).is_none(), "discarded");
-    assert_eq!(config(), before);
-    assert!(names(&managed_root(rig.dir())).is_empty());
-    rig.assert_nothing_left();
-
-    // A core killed while a sign-in is kept: what its managed root holds is what a successor's
-    // bootstrap finds, and it removes all of it.
-    rig.sign_in_draft("login-3", "claude-personal").await;
-    let killed = tempfile::Builder::new()
-        .prefix("sg")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let left = managed_root(killed.path());
-    let copied = std::process::Command::new("cp")
-        .arg("-a")
-        .arg(managed_root(rig.dir()))
-        .arg(&left)
-        .status()
-        .unwrap();
-    assert!(copied.success());
-    assert!(
-        !names(&left).is_empty(),
-        "a kept sign-in leaves its area in the root until it ends"
-    );
-    rig.drafts.discard_all();
-    providers::provider::claude_agent_sdk::clean_leftovers(&left);
-    assert!(names(&left).is_empty(), "{:?}", names(&left));
-    assert_eq!(config(), before);
-    assert!(names(&managed_root(rig.dir())).is_empty());
-    rig.assert_nothing_left();
-
-    // The normal end: the save.
-    rig.sign_in_draft("login-4", "claude-personal").await;
     assert_eq!(
-        rig.save_with_sign_in("save-1", "claude-personal", "login-4")
+        rig.save_with_sign_in("save-1", "claude-personal", "login-2")
             .await,
         OperationState::Ready
     );
-    assert_ne!(config(), before, "the provider is saved");
+    assert_ne!(
+        std::fs::read(&config_path).unwrap(),
+        before,
+        "the provider is saved"
+    );
     assert_eq!(
         names(&managed_root(rig.dir())),
-        vec![managed_root_name(&rig.managed("claude-personal")),]
+        vec![managed_root_name(&rig.managed("claude-personal"))]
     );
     rig.assert_nothing_left();
     assert_eq!(rig.keyring.asked.load(Ordering::SeqCst), 0);
+}
+
+// Given: an Add form's login whose code was accepted and whose account check is held at the
+//        service (the exchange is in Completing)
+// When: a cancel arrives and the check is released
+// Then: the cancel is not taken as a stop (a code in exchange cannot be taken back): the login
+//       still completes as Ready, but the sign-in is not kept for a save (the cancel dropped it
+//       as soon as it was kept), and nothing is left: the config is as it was, the managed root
+//       is empty, no process is in the ledger, and the slot is free (the next sign-in starts)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_while_a_draft_sign_in_completes_keeps_nothing() {
+    let mut rig = Rig::new("version = 3\n").await;
+    let config_path = rig_config(&rig);
+    let before = std::fs::read(&config_path).unwrap();
+    rig.mock.oauth_hold_profile();
+    let url = rig
+        .start(
+            "login-1",
+            "claude-personal",
+            Some(subscription("claude-personal")),
+        )
+        .await;
+    let input = rig.input_of(&url);
+    assert_eq!(rig.paste("login-1", &input), LoginInputOutcome::Accepted);
+    rig.mock.wait_profile_received(1).await;
+    assert!(
+        !names(&managed_root(rig.dir())).is_empty(),
+        "the exchange holds its staging area"
+    );
+    let _ = rig.host.handle_command(
+        Command::Auth(AuthCommand::CancelLogin(CancelLogin {
+            login_id: op("login-1"),
+        })),
+        common::web(),
+    );
+    rig.mock.oauth_release_profile();
+    assert_eq!(
+        rig.settled("login-1").await.operation.state,
+        OperationState::Ready
+    );
+    assert!(rig.drafts.models(&op("login-1")).is_none(), "not kept");
+    assert_eq!(std::fs::read(&config_path).unwrap(), before);
+    assert!(names(&managed_root(rig.dir())).is_empty());
+    rig.assert_nothing_left();
+
+    rig.sign_in_draft("login-2", "claude-personal").await;
+    assert!(rig.drafts.models(&op("login-2")).is_some());
 }
 
 fn rig_config(rig: &Rig) -> PathBuf {
