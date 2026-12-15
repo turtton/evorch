@@ -80,6 +80,7 @@ that are missing belong to removed ADRs.
 
 ## Developing evorch
 
+- [Publication decisions](dev/publication.md): license status, contribution policy, the scope of the English-language change and the distribution plan
 - [Developer documents](dev/README.md): the development environment, compatibility and
   verification records, measurements and design notes
 - [Architecture](dev/architecture.md) and the [design rationale by area](dev/design-rationale.md)
