@@ -1217,9 +1217,13 @@ impl WorkspaceFeature {
             {
                 continue;
             }
-            self.detached_reread.insert(id.clone(), summary.revision);
             self.refetch_details.insert(id.clone());
-            self.stale = true;
+            // With no background sweep, queue this specific reread. If the
+            // detail slots are full, don't consume this revision yet.
+            if self.ask_detail(id, DETAILS_IN_FLIGHT) {
+                self.detached_reread.insert(id.clone(), summary.revision);
+                self.stale = true;
+            }
         }
     }
 
@@ -4820,6 +4824,21 @@ mod tests {
         feature.on_reply(tag, detail_reply(detail("lane", 2, "lead")));
         assert!(lane_detail_tags(&display_reads(&mut feature, &cache)).is_empty());
         cache.threads.get_mut("lane").unwrap().revision = Revision(3);
+        assert_eq!(
+            lane_detail_tags(&display_reads(&mut feature, &cache)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_detached_lane_waits_for_a_free_detail_slot() {
+        let (mut feature, cache) = managed_lane_then_detached();
+        for n in 0..DETAILS_IN_FLIGHT {
+            feature.want_detail(&format!("t{n}"));
+        }
+        let tag = query_kinds(&feature.take_outbox())[0].0;
+        assert!(lane_detail_tags(&display_reads(&mut feature, &cache)).is_empty());
+        feature.on_reply(tag, detail_reply(detail("t0", 1, "t0")));
         assert_eq!(
             lane_detail_tags(&display_reads(&mut feature, &cache)).len(),
             1
