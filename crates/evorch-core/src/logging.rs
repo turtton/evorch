@@ -29,7 +29,8 @@ pub(crate) const RESTART_DIAGNOSTIC_TARGET: &str = "evorch_core::restart_diagnos
 const TOOL_BODY_RETENTION_TARGET: &str = "thread_retention::tool_bodies";
 
 /// One line per archived-thread seed whose online delete hold reason changes (thread ID,
-/// fixed reason code, permanent flag). Only this target is saved, not its parent crate.
+/// fixed reason code, budget flag), and one per exceeded online budget (fixed codes and
+/// numbers). Only this target is saved, not its parent crate.
 const ONLINE_RETENTION_HOLD_TARGET: &str = "thread_retention::online";
 
 static LOGGER: OnceLock<Logger<RotatingLog>> = OnceLock::new();

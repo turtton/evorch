@@ -90,7 +90,9 @@ pub struct AutoArchiveCoordinator {
     delete_after: Option<String>,
     delete_started: bool,
     deleted_attachment_after: Option<String>,
-    permanent_holds: BTreeMap<String, &'static str>,
+    /// The reason and tick time (ns) of each seed held over budget (volatile, bounded by the
+    /// delete candidates). Such a seed is evaluated again once a day.
+    budget_holds: BTreeMap<String, (&'static str, i64)>,
     /// The reason and time last logged per seed (volatile, bounded by the delete candidates).
     logged_holds: BTreeMap<String, (&'static str, std::time::Instant)>,
     send_slot: Arc<Mutex<()>>,
@@ -138,7 +140,7 @@ impl AutoArchiveCoordinator {
             delete_after: None,
             delete_started: false,
             deleted_attachment_after: None,
-            permanent_holds: BTreeMap::new(),
+            budget_holds: BTreeMap::new(),
             logged_holds: BTreeMap::new(),
             send_slot: Arc::new(Mutex::new(())),
             #[cfg(feature = "test-support")]
