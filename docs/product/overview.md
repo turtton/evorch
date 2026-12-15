@@ -23,6 +23,19 @@ evorch は Rust 製の **AI-native Agent Harness / Agent Workbench** である�
 5. Task 境界で compact が行われ、次の task に context を引き継ぐ
 6. 不具合は runtime が検出し、自動で Issue 化される
 
+## Agent 設計の出発点
+
+omo の品質が高い理由は、単に「Agent の数が多い」ことではない。重要なのは、Agent ごとに責任・認知モード・情報源・権限・delegation 可否・出力契約・model family との相性を分離していることである。evorch はこの本質を取り込む（Role の capability boundary は [ADR 0002](../adr/0002-role-capability-boundaries.md)）。
+
+## Orchestrator と delegation
+
+Orchestrator は「何でもできる main agent」ではなく、**何を、誰に、どの順序で、どの程度まで任せるべきかを判断する agent** とする。実作業は Worker に任せる。
+
+delegation の乱用を防ぐため、「複雑だから delegate」ではなく、delegation に具体的価値（DelegationValue: Expertise / Parallelism / ContextIsolation / IndependentReview / DifferentInformationSource / Scale）を要求する。Orchestrator が subagent を起動する場合、なぜこの delegation が必要かを内部的に説明可能であることを求める。
+
+- 例: Explorer（local repository evidence）と Librarian（official docs / upstream evidence）は情報源が独立するため、並列化の価値がある。
+- 一方、同じ context で同じことを2 agent に投げるだけなら原則不要。
+
 ## Non-goals
 
 - **OpenCode の単なる代替ではない**: chat-first の coding agent の再実装は目指さない
@@ -30,6 +43,7 @@ evorch は Rust 製の **AI-native Agent Harness / Agent Workbench** である�
 - **Chat UI**: TUI / 単一ウィンドウのチャットに限定しない
 - **特定ベンダー依存**: 特定モデル・provider・orchestration に依存しない
 - **初版から全機能**: v0.1 は最小構成で始め、段階的に拡張する
+- **prompt injection の根絶**: 既存 harness 同様、injection は「低減するが根除しない」ものと位置づける（[ADR 0008](../adr/0008-threat-model-phased-adoption.md)）
 
 ## 最終イメージ
 
