@@ -2,14 +2,22 @@
 
 Contributions are welcome whether the contributor is human or AI.
 
-## Bug reports and new features
+## Bug reports and bug-fix PRs
 
-- **Bug reports and bug-fix PRs** are welcome.
-- **New features** start with an issue: discuss and agree on the approach in an issue before implementing it.
+- **Bug reports** are welcome. Use the bug report issue template.
+- **Pull requests that fix a bug** are welcome.
 
-## Feature maintenance responsibility
+## New features
 
-If you add a feature that the owner (`@turtton`) does not use, you are responsible for maintaining that feature. This does not make you a repository maintainer, and you will be mentioned on bug reports for that feature; if there is no response for one month, the feature may be removed.
+- **New features start with an issue.** Describe the feature in an issue and agree on the approach there before you implement it.
+
+## Features the owner does not use
+
+If a feature is proposed that the owner (`@turtton`) does not use:
+
+- The proposer opens the pull request for the feature, and is responsible for maintaining it afterwards. This does not make you a repository maintainer.
+- Bug reports for that feature mention the responsible contributor.
+- If the responsible contributor does not respond to such a mention within one month, the feature is removed.
 
 ## Language
 
