@@ -524,15 +524,15 @@ expect ok "test/pr16bov3-observation-restart is pr16bov3" scope_is test/pr16bov3
 expect ok "feat/integration-07b5a-contracts is an integration PR" scope_is feat/integration-07b5a-contracts integration
 expect ok "feat/integration-07b5a-contracts-registration is an integration PR" scope_is feat/integration-07b5a-contracts-registration integration
 
-# 5a-I: the two independent cache binaries of the public restart management, the web
-# placeholder CI selects as an ignored test, and the contract and test registrations.
+# 5a-I: the two independent cache binaries of the public restart management, the wasm
+# browser target CI selects as an ignored test, and the contract and test registrations.
 for cache_binary in public_restart_cache cli_continuity_cache; do
   expect ok "the cache gate names $cache_binary" bash -c "grep -q 'binary(=$cache_binary)' scripts/contract-test-filters.sh"
   expect ok "$cache_binary has its own test target" test -f "$C/tests/$cache_binary.rs"
   expect ok "$cache_binary is a binary no other cache target shares" bash -c "[[ \$(grep -c 'binary(=$cache_binary)' scripts/contract-test-filters.sh) == 1 ]]"
 done
-expect ok "the web public restart browser placeholder is an ignored test" is_ignored_target "$W/tests/public_restart_chromium.rs"
-expect ok "ci.yml selects public_restart_chromium with --run-ignored only --no-tests fail" ci_selects_ignored public_restart_chromium
+expect ok "the wasm browser target is ignored by default" is_ignored_target "$W/tests/web_wasm_chromium.rs"
+expect ok "ci.yml selects web_wasm_chromium with --run-ignored only --no-tests fail" ci_selects_ignored web_wasm_chromium
 expect ok "the web public restart placeholder exists" test -f "$W/tests/public_restart.rs"
 expect ok "the web contract binary exists" test -f "$W/tests/public_restart_contracts.rs"
 expect ok "the core contract binary exists" test -f "$C/tests/public_restart_contracts.rs"

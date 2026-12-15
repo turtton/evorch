@@ -11,7 +11,7 @@ use serde_json::json;
 use std::sync::Arc;
 use workbench_protocol::envelope::{Actor, ReplyEnvelope, ReplyResult, Surface};
 use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
-use workbench_web::{StaticAsset, WebApp, WebServerConfig};
+use workbench_web::{WebApp, WebServerConfig};
 
 fn app_with(config: WebServerConfig, backend: &Arc<FakeBackend>) -> Router {
     WebApp::new(&config, Arc::clone(backend)).unwrap().router()
@@ -629,50 +629,6 @@ async fn health_reports_core_status_or_the_mapped_error() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_json(response).await;
     assert_eq!(error_of(&body)["code"], "draining");
-}
-
-#[tokio::test]
-async fn static_assets_come_from_the_embedded_table() {
-    static ASSETS: &[StaticAsset] = &[
-        StaticAsset {
-            path: "index.html",
-            content_type: "text/html; charset=utf-8",
-            body: b"<p>app</p>",
-        },
-        StaticAsset {
-            path: "app.js",
-            content_type: "text/javascript",
-            body: b"1",
-        },
-    ];
-    let backend = Arc::new(FakeBackend::new());
-    let router = WebApp::with_assets(&WebServerConfig::default(), Arc::clone(&backend), ASSETS)
-        .unwrap()
-        .router();
-
-    let index = send(&router, get("/").body(Body::empty()).unwrap()).await;
-    assert_eq!(index.status(), StatusCode::OK);
-    assert_eq!(
-        index.headers()[header::CONTENT_TYPE],
-        "text/html; charset=utf-8"
-    );
-    assert_eq!(body_bytes(index).await, b"<p>app</p>");
-
-    let script = send(&router, get("/app.js").body(Body::empty()).unwrap()).await;
-    assert_eq!(script.headers()[header::CONTENT_TYPE], "text/javascript");
-
-    for uri in ["/missing", "/app.js/", "/../Cargo.toml", "/api/v1/other"] {
-        let response = send(&router, get(uri).body(Body::empty()).unwrap()).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
-    }
-
-    // Without a table of its own the server serves the web workbench.
-    let default_index = send(&app(&backend), get("/").body(Body::empty()).unwrap()).await;
-    assert_eq!(default_index.status(), StatusCode::OK);
-    assert_eq!(
-        body_bytes(default_index).await,
-        workbench_web::UI_ASSETS[0].body
-    );
 }
 
 #[tokio::test]

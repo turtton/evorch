@@ -23,6 +23,15 @@ pub fn push_hash(hash: &str) {
     }
 }
 
+/// Reload this page without changing its route.
+pub(super) fn reload() {
+    if let Some(window) = web_sys::window()
+        && let Err(error) = window.location().reload()
+    {
+        tracing::warn!(?error, "could not reload the web UI");
+    }
+}
+
 /// Whether the pointer of the device is a finger (`(pointer: coarse)`).
 pub fn coarse_pointer() -> bool {
     web_sys::window()

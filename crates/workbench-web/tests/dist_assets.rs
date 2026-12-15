@@ -1,5 +1,4 @@
-//! The wasm web UI under `/next/` (`dist`): public in production when the build embedded a dist,
-//! and served with the right encoding, caching and policy; `/` stays the old web workbench.
+//! Root wasm delivery, the no-dist page and the retired preview URL.
 
 mod common;
 
@@ -8,7 +7,7 @@ use axum::body::Body;
 use common::*;
 use http::{StatusCode, header};
 use std::sync::Arc;
-use workbench_web::{DistFile, UI_ASSETS, WEB_UI_ROUTE, WebApp, WebServerConfig, dist_files};
+use workbench_web::{DistFile, WebApp, WebServerConfig, dist_files};
 
 static DIST: &[DistFile] = &[
     DistFile {
@@ -48,10 +47,9 @@ fn production() -> Router {
 }
 
 fn with_dist() -> Router {
-    WebApp::with_assets_and_dist(
+    WebApp::with_dist(
         &WebServerConfig::default(),
         Arc::new(FakeBackend::new()),
-        UI_ASSETS,
         DIST,
     )
     .unwrap()
@@ -73,61 +71,75 @@ fn csp(response: &http::Response<Body>) -> String {
         .to_owned()
 }
 
-// Given: the router the core builds, with the files the build embedded (none in a plain build)
-// When: /next/ and the files of the dist are asked for
-// Then: the files are served, each with the bytes the build embedded and the policy of the wasm UI
-//       (a build without a dist serves nothing: every answer is 404); what is not a file of the dist
-//       is 404 either way; and `/` is still the web workbench under the unchanged policy
 #[tokio::test]
-async fn the_production_router_serves_the_embedded_dist_under_next_and_the_old_ui_at_root() {
-    const { assert!(WEB_UI_ROUTE) };
+async fn production_serves_what_the_core_embedded_at_root() {
     let router = production();
-    let embedded = !dist_files().is_empty();
-    // The plain (uncompressed) files, asked for without Accept-Encoding.
-    for file in dist_files()
-        .iter()
-        .filter(|file| !file.path.ends_with(".br") && !file.path.ends_with(".gz"))
-    {
-        let response = send(&router, request(&format!("/next/{}", file.path), None)).await;
-        assert_eq!(response.status(), StatusCode::OK, "{}", file.path);
-        assert!(
-            csp(&response).contains("'wasm-unsafe-eval'"),
-            "{}",
-            file.path
-        );
-        assert_eq!(body_bytes(response).await, file.body, "{}", file.path);
-    }
-    let index = send(&router, request("/next/", Some("br, gzip"))).await;
-    if embedded {
-        assert_eq!(index.status(), StatusCode::OK);
-        assert!(csp(&index).contains("'wasm-unsafe-eval'"));
-    } else {
-        assert_eq!(index.status(), StatusCode::NOT_FOUND);
-    }
-    let mut paths = vec![
-        "/next".to_owned(),
-        "/next/dist-manifest.json".to_owned(),
-        "/next/missing.js".to_owned(),
-        "/dist-manifest.json".to_owned(),
-    ];
-    paths.extend(
-        dist_files()
-            .iter()
-            .filter(|file| !file.path.starts_with("index.html"))
-            .map(|file| format!("/{}", file.path)),
-    );
-    for path in paths {
-        let response = send(&router, request(&path, Some("br, gzip"))).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
-        if !path.starts_with("/next") {
-            assert!(!csp(&response).contains("wasm-unsafe-eval"), "{path}");
-        }
-    }
     let root = send(&router, request("/", None)).await;
-    assert_eq!(root.status(), StatusCode::OK);
-    assert!(!csp(&root).contains("wasm-unsafe-eval"));
-    let body = String::from_utf8(body_bytes(root).await).unwrap();
-    assert!(body.contains("/js/app.js"), "the old web workbench");
+    if let Some(index) = dist_files().iter().find(|file| file.path == "index.html") {
+        assert_eq!(root.status(), StatusCode::OK);
+        assert_eq!(body_bytes(root).await, index.body);
+        for file in dist_files()
+            .iter()
+            .filter(|file| !file.path.ends_with(".br") && !file.path.ends_with(".gz"))
+        {
+            let response = send(&router, request(&format!("/{}", file.path), None)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{}", file.path);
+            assert!(
+                csp(&response).contains("'wasm-unsafe-eval'"),
+                "{}",
+                file.path
+            );
+            assert_eq!(body_bytes(response).await, file.body, "{}", file.path);
+        }
+    } else {
+        assert!(dist_files().is_empty());
+        assert_not_built(root).await;
+    }
+}
+
+async fn assert_not_built(response: http::Response<Body>) {
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    assert!(!csp(&response).contains("wasm-unsafe-eval"));
+    let html = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(html.contains("<h1>Web UI not built</h1>"));
+    assert!(html.contains("development.md#the-gui-for-the-browser-wasm32"));
+}
+
+#[tokio::test]
+async fn an_empty_dist_explains_the_build_instead_of_serving_the_old_ui() {
+    let router = WebApp::with_dist(
+        &WebServerConfig::default(),
+        Arc::new(FakeBackend::new()),
+        &[],
+    )
+    .unwrap()
+    .router();
+    for path in ["/", "/index.html"] {
+        assert_not_built(send(&router, request(path, None)).await).await;
+    }
+    assert_eq!(
+        send(&router, request("/api/v1/health", None))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn only_the_preview_entry_points_redirect_to_root() {
+    let router = with_dist();
+    for path in ["/next", "/next/"] {
+        let response = send(&router, request(path, None)).await;
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(response.headers()[header::LOCATION], "/");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+        assert!(!csp(&response).contains("wasm-unsafe-eval"));
+    }
 }
 
 // Given: a router that serves a dist
@@ -146,7 +158,7 @@ async fn files_are_served_in_the_best_accepted_encoding() {
         (Some("deflate"), "plain js", None),
         (None, "plain js", None),
     ] {
-        let response = send(&router, request("/next/app.0123456789ab.js", accept)).await;
+        let response = send(&router, request("/app.0123456789ab.js", accept)).await;
         assert_eq!(response.status(), StatusCode::OK, "{accept:?}");
         let headers = response.headers().clone();
         assert_eq!(headers[header::VARY], "Accept-Encoding", "{accept:?}");
@@ -174,7 +186,7 @@ async fn files_are_served_in_the_best_accepted_encoding() {
 #[tokio::test]
 async fn the_page_is_revalidated_and_a_file_without_variants_is_plain() {
     let router = with_dist();
-    for uri in ["/next/", "/next/index.html"] {
+    for uri in ["/", "/index.html"] {
         let response = send(&router, request(uri, Some("gzip"))).await;
         assert_eq!(response.status(), StatusCode::OK, "{uri}");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
@@ -186,13 +198,13 @@ async fn the_page_is_revalidated_and_a_file_without_variants_is_plain() {
     }
     let response = send(
         &router,
-        request("/next/only-plain.0123456789ab.css", Some("br, gzip")),
+        request("/only-plain.0123456789ab.css", Some("br, gzip")),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
     assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
-    let response = send(&router, request("/next/x.0123456789ab.wasm", None)).await;
+    let response = send(&router, request("/x.0123456789ab.wasm", None)).await;
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/wasm");
 }
 
@@ -203,14 +215,17 @@ async fn the_page_is_revalidated_and_a_file_without_variants_is_plain() {
 async fn what_is_not_a_file_of_the_dist_is_404() {
     let router = with_dist();
     for uri in [
-        "/next",
-        "/next/missing.js",
-        "/next/app.0123456789ab.js.br",
-        "/next/app.0123456789ab.js.gz",
-        "/next/index.html.gz",
-        "/next/../Cargo.toml",
-        "/next/%2e%2e/Cargo.toml",
-        "/next/dist-manifest.json",
+        "/missing.js",
+        "/next/app.0123456789ab.js",
+        "/js/app.js",
+        "/app.css",
+        "/tests/web/unit.mjs",
+        "/app.0123456789ab.js.br",
+        "/app.0123456789ab.js.gz",
+        "/index.html.gz",
+        "/../Cargo.toml",
+        "/%2e%2e/Cargo.toml",
+        "/dist-manifest.json",
     ] {
         let response = send(&router, request(uri, Some("br, gzip"))).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
@@ -220,7 +235,7 @@ async fn what_is_not_a_file_of_the_dist_is_404() {
             "{uri}"
         );
     }
-    let post = http::Request::post("/next/")
+    let post = http::Request::post("/")
         .header(header::HOST, "127.0.0.1")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{}"))
@@ -228,41 +243,59 @@ async fn what_is_not_a_file_of_the_dist_is_404() {
     assert_eq!(send(&router, post).await.status(), StatusCode::NOT_FOUND);
 }
 
-// Given: the policy of `/` and the policy of `/next/`
-// Then: they differ by `'wasm-unsafe-eval'` in `script-src` and nothing else
 #[tokio::test]
 async fn the_policy_of_the_wasm_ui_only_adds_wasm_unsafe_eval() {
     let router = with_dist();
-    let root = csp(&send(&router, request("/", None)).await);
-    let next = csp(&send(&router, request("/next/", None)).await);
-    assert!(!root.contains("wasm-unsafe-eval"));
+    let api = send(&router, request("/api/v1/health", None)).await;
+    let base = csp(&api);
+    let root = send(&router, request("/", None)).await;
+    let wasm = csp(&root);
+    assert!(!base.contains("wasm-unsafe-eval"));
     assert_eq!(
-        next,
-        root.replace(
+        wasm,
+        base.replace(
             "script-src 'self';",
             "script-src 'self' 'wasm-unsafe-eval';"
         )
     );
-    assert!(next.contains("require-trusted-types-for 'script'"));
-    assert!(next.contains("trusted-types 'none'"));
+    assert!(wasm.contains("require-trusted-types-for 'script'"));
+    assert!(wasm.contains("trusted-types 'none'"));
     for forbidden in ["'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'"] {
-        assert!(!next.contains(forbidden), "{forbidden}");
+        assert!(!wasm.contains(forbidden), "{forbidden}");
     }
-    // The API keeps the policy of `/`, and no cache.
-    let api = send(&router, request("/api/v1/health", None)).await;
-    assert_eq!(csp(&api), root);
     assert_eq!(api.headers()[header::CACHE_CONTROL], "no-store");
-    let old = send(&router, request("/app.css", None)).await;
-    assert_eq!(old.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(root.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(root.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(root.headers()[header::REFERRER_POLICY], "no-referrer");
 }
 
-// Given: a build that embedded no dist
-// Then: the table is empty and there is nothing to serve
 #[test]
-fn a_build_without_a_dist_carries_no_file() {
-    if std::env::var_os("EVORCH_WEB_DIST").is_none() {
-        assert!(dist_files().is_empty());
-    } else {
-        assert!(dist_files().iter().any(|file| file.path == "index.html"));
+fn the_html_shells_use_external_same_origin_code_only() {
+    for html in [
+        include_str!("../../gui/web/index.html"),
+        include_str!("../web-ui-not-built.html"),
+    ] {
+        let lower = html.to_ascii_lowercase();
+        assert_eq!(
+            lower.matches("<script").count(),
+            lower.matches(r#" src="./"#).count()
+        );
+        assert!(!lower.contains("<style"));
+        assert!(!lower.contains(" style="));
+        assert!(!lower.contains("javascript:"));
+        for (index, _) in lower.match_indices(" on") {
+            let attr: String = lower[index + 3..]
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect();
+            assert!(
+                !lower[index + 3 + attr.len()..].starts_with('='),
+                "inline event handler on{attr}"
+            );
+        }
+        assert_eq!(
+            lower.matches(r#"rel="stylesheet""#).count(),
+            lower.matches(r#"rel="stylesheet" href="./"#).count()
+        );
     }
 }

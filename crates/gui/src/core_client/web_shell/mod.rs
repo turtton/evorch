@@ -23,12 +23,43 @@ pub mod viewport;
 use egui::Vec2;
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
+use super::ReloadNotice;
 use super::features::FeatureId;
 use super::shell::CoreTab;
 
 pub use route::Route;
 
 use crate::theme::tokens::{WEB_DOCK_MIN_HEIGHT, WEB_DOCK_MIN_WIDTH};
+
+pub(super) fn reload_banner(ui: &mut egui::Ui, notice: ReloadNotice) {
+    use crate::theme::tokens::{SP_2, SP_3, TOUCH_TARGET, palette};
+
+    let label = match notice {
+        ReloadNotice::CoreChanged => "The core changed.",
+        ReloadNotice::Incompatible { .. } => "This page does not match the core.",
+    };
+    let p = palette();
+    egui::Panel::top("web-reload-banner")
+        .frame(
+            egui::Frame::new()
+                .fill(p.WARNING_SURFACE)
+                .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_2 as i8)),
+        )
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_sized([TOUCH_TARGET, TOUCH_TARGET], egui::Button::new("Reload"))
+                    .clicked()
+                {
+                    #[cfg(target_arch = "wasm32")]
+                    browser::reload();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(label).color(p.WARNING_FG)).wrap());
+                });
+            });
+        });
+}
 
 /// How the Web draws the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

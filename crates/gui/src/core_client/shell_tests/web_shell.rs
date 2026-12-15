@@ -498,6 +498,32 @@ fn the_admin_address_says_management_is_off() {
     }
 }
 
+#[test]
+fn the_web_offers_reload_on_a_changed_core_even_after_it_connects() {
+    for size in [PHONE, DESKTOP] {
+        let mut screen = web_screen_from(size, WebShell::default(), |shared| {
+            shared.connected = true;
+            shared.reload_notice = Some(crate::core_client::ReloadNotice::CoreChanged);
+        });
+        screen.settle();
+        screen.harness.get_by_label("The core changed.");
+        screen.harness.get_by_label("Reload");
+
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.connected = false;
+            shared.reload_notice =
+                Some(crate::core_client::ReloadNotice::Incompatible { core: 1, page: 2 });
+        }
+        screen.settle();
+        screen
+            .harness
+            .get_by_label("This page does not match the core.");
+        screen.harness.get_by_label("Reload");
+        assert!(screen.harness.query_by_label("Reconnect").is_none());
+    }
+}
+
 // Given: the Inbox with two tool approvals and a question waiting in different threads
 // When: Reject is pressed once, and Approve once after the whole input was read
 // Then: each sends its decision at that one press, as the desktop does, with no second step

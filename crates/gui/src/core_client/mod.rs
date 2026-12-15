@@ -1954,6 +1954,11 @@ impl CoreClientScreen {
         let stats = diagnostics.and_then(|diagnostics| diagnostics.system_stats());
         // The one-column Web has a top bar instead of the footer.
         if !compact_layout {
+            if self.web.is_some()
+                && let Some(notice) = shared.reload_notice
+            {
+                web_shell::reload_banner(ui, notice);
+            }
             egui::Panel::bottom("core-footer")
                 .resizable(false)
                 .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
@@ -2213,6 +2218,7 @@ impl CoreClientScreen {
                         selection: &selection,
                         connected: s.connected,
                         status: &s.status,
+                        reload_notice: s.reload_notice,
                         missing,
                     },
                     &mut web.thread_lists,

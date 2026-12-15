@@ -61,7 +61,7 @@ pub(crate) struct Shared {
     pub(crate) shutdown: ShutdownSignal,
     pub(crate) tasks: crate::RestartTasks,
     pub(crate) observer: crate::restart_observer::Observer,
-    /// The wasm UI is served under `/next/` (its answers carry the policy it needs).
+    /// The root serves a wasm UI rather than the build instructions.
     pub(crate) wasm_ui: bool,
 }
 
@@ -187,7 +187,6 @@ pub(crate) async fn guard(
     next: Next,
 ) -> Response {
     let api = request.uri().path().starts_with("/api/");
-    let wasm_ui = shared.wasm_ui && request.uri().path().starts_with(crate::dist::NEXT_PREFIX);
     let mut response = match check_head(&shared, &request) {
         Err(rejection) => {
             let mut rejection = *rejection;
@@ -207,6 +206,7 @@ pub(crate) async fn guard(
             }
         },
     };
+    let wasm_ui = shared.wasm_ui && !api && response.status() == StatusCode::OK;
     add_security_headers(&mut response, api, wasm_ui);
     response
 }

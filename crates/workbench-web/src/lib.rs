@@ -9,7 +9,7 @@
 //! | `POST /api/v1/request` | a `RequestEnvelope` (command or query) in, a `ReplyEnvelope` out |
 //! | `GET /api/v1/events?scope=..&after=..` | SSE: `subscription_started`, then `ui_event` messages |
 //! | `GET /api/v1/health` | adapter version and the core's `ServerHello` (build, protocol version, capabilities, epoch, status) |
-//! | `GET /` and assets | embedded front end: the web workbench ([`UI_ASSETS`]) by default |
+//! | `GET /` and assets | embedded wasm workbench, or build instructions when not embedded |
 //!
 //! # Boundaries
 //!
@@ -35,7 +35,6 @@
 //!   text never reaches the browser.
 
 mod api;
-pub mod assets;
 pub mod backend;
 pub mod config;
 pub mod dist;
@@ -51,9 +50,8 @@ pub mod shutdown;
 pub mod sse;
 mod state;
 
-pub use assets::{StaticAsset, UI_ASSETS};
 pub use backend::{BackendSubscription, WebSession, WorkbenchBackend};
 pub use config::{ConfigError, DEFAULT_PORT, LOOPBACK_HOSTS, WebServerConfig};
-pub use dist::{DistFile, NEXT_PREFIX, WEB_UI_ROUTE, dist_files};
+pub use dist::{DistFile, dist_files};
 pub use server::{WebApp, WebServer, WebServerError};
 pub use shutdown::ShutdownSignal;
