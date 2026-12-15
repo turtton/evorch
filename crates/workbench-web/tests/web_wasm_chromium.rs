@@ -120,6 +120,9 @@ struct World {
     items: Vec<Value>,
     /// A lane detail shown over the conversation in the keyboard resize test.
     lane: Option<Value>,
+    /// The review setting a `/run` inherits from the project.
+    sandbox_review: Option<Value>,
+    thread_detail: Option<Value>,
     /// Every command the backend received, as the request envelope.
     commands: Vec<Value>,
     /// A command waits for its reply while this is set (the reply of a message that is in flight).
@@ -226,7 +229,13 @@ impl WorkbenchBackend for Backend {
             ("query", "get_new_thread_defaults") => query_reply(
                 "workspace",
                 "new_thread_defaults",
-                json!({"project": value["payload"]["payload"]["payload"]["project"]}),
+                json!({"project": value["payload"]["payload"]["payload"]["project"],
+                    "sandbox_review": world.sandbox_review}),
+            ),
+            ("query", "get_thread_detail") if world.thread_detail.is_some() => query_reply(
+                "workspace",
+                "thread_detail",
+                world.thread_detail.clone().unwrap(),
             ),
             ("query", "get_project_layout") => query_reply(
                 "workspace",
@@ -244,6 +253,11 @@ impl WorkbenchBackend for Backend {
             ("query", "read_committed_history") => query_reply(
                 "conversation",
                 "committed_history",
+                json!({"items": [], "snapshot_revision": "1"}),
+            ),
+            ("query", "get_input_receipts") if world.lane.is_some() => query_reply(
+                "conversation",
+                "input_receipts",
                 json!({"items": [], "snapshot_revision": "1"}),
             ),
             _ => refused("unsupported_capability", "never"),
@@ -1662,6 +1676,53 @@ async fn save(page: &Page, name: &str) {
     }
 }
 
+async fn yolo_warning_is_painted(page: &Page, name: &str) -> bool {
+    // DOM bounds and egui shapes can't see an overlapping composited layer. Sample the
+    // browser's combined pixels in two parts of the warning line immediately above Message
+    // (away from the focus stroke, and too far apart for the Blocking chip to cover both).
+    // There is no event for a painted warning; the screenshot itself samples each frame.
+    let mut last = Vec::new();
+    let mut painted = false;
+    for _ in 0..30 {
+        let (left, top, width, dpr): (f64, f64, f64, f64) = js(
+            page,
+            r#"(() => {
+                const r = document.querySelector('[data-evorch-field="composer"]').getBoundingClientRect();
+                return [r.left, r.top, r.width, devicePixelRatio];
+            })()"#,
+        )
+        .await;
+        last = shot(page.clone()).await;
+        let image = image::load_from_memory_with_format(&last, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgb8();
+        let at = |pos: f64| (pos * dpr).round() as u32;
+        let y = at(top - 26.0)..at(top - 6.0).min(image.height());
+        painted = [(2.0, 52.0), (width * 0.2, width * 0.55)]
+            .into_iter()
+            .all(|(from, to)| {
+                let x = at(left + from)..at(left + to).min(image.width());
+                y.clone().any(|y| {
+                    x.clone()
+                        .filter(|&x| {
+                            let [r, g, b] = image.get_pixel(x, y).0;
+                            r > 188 && g > 104 && b < 76
+                        })
+                        .count()
+                        >= 5
+                })
+            });
+        if painted {
+            break;
+        }
+    }
+    if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(dir).join(name), last).unwrap();
+    }
+    painted
+}
+
 /// A tap at a point of the canvas (CSS pixels of the 390 x 844 page). What the canvas draws is not
 /// an element of the page, so its buttons are reached by where the screenshots of this test put
 /// them; the effect is then checked in what the backend and the page's storage saw.
@@ -2088,6 +2149,16 @@ fn with_a_question_in_a_lane(world: &mut World) {
     }));
 }
 
+fn with_a_running_lane(world: &mut World) {
+    with_a_question_in_a_lane(world);
+    world.items.retain(|item| item["type"] != "question");
+    world
+        .items
+        .iter_mut()
+        .find(|item| item["type"] == "run")
+        .unwrap()["payload"]["phase"] = json!("running");
+}
+
 async fn until_hash(page: &Page, hash: &str) {
     until_js(
         page,
@@ -2344,9 +2415,437 @@ async fn the_lane_composer_stays_in_view_during_keyboard_resize() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_full_screen_lane_editor_applies_or_discards_the_same_draft_without_sending() {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::input::{ImeSetCompositionParams, InsertTextParams};
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question_in_a_lane).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document("delete ResizeObserverEntry.prototype.devicePixelContentBoxSize")
+        .await
+        .unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(390, 844, 3.0, true))
+        .await
+        .unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    let editor = field("composer");
+    let sheet = field("edit-sheet");
+    touch(&page, &editor).await;
+    until_js(
+        &page,
+        "composer focus",
+        &format!("document.activeElement.matches('{editor}')"),
+    )
+    .await;
+    page.execute(InsertTextParams::new("Draft")).await.unwrap();
+    until_value(&page, &editor, "Draft").await;
+
+    for (text, done) in [(" discard", false), (" 編集済み", true)] {
+        // The expand control is the first 44pt button to the left of Paste.
+        let (x, y): (f64, f64) = js(&page, r#"(() => {
+            const p = document.querySelector('[data-evorch-button="composer-paste"]').getBoundingClientRect();
+            return [p.left - 30, p.top + 22];
+        })()"#).await;
+        tap(&page, x, y).await;
+        until_value(&page, &sheet, "Draft").await;
+        until_js(
+            &page,
+            "the full-screen textarea takes focus",
+            &format!(
+                r#"
+            document.activeElement.matches('{sheet}') && document.activeElement.clientHeight > 650
+        "#
+            ),
+        )
+        .await;
+        resize_visual_viewport(&page, 420).await;
+        until_js(
+            &page,
+            "the focused full-screen editor fits above the keyboard",
+            &format!(
+                r#"
+            document.activeElement.matches('{sheet}')
+            && document.activeElement.getBoundingClientRect().bottom <= 380
+            && document.activeElement.clientHeight > 250
+        "#
+            ),
+        )
+        .await;
+        js::<bool>(
+            &page,
+            "(document.activeElement.selectionStart = document.activeElement.value.length, true)",
+        )
+        .await;
+        if done {
+            page.execute(ImeSetCompositionParams::new(" へんしゅう", 6, 6))
+                .await
+                .unwrap();
+            until_value(&page, &sheet, "Draft へんしゅう").await;
+            until_stored(&page, DRAFT, Some("Draft")).await;
+        }
+        page.execute(InsertTextParams::new(text)).await.unwrap();
+        let edited = format!("Draft{text}");
+        until_value(&page, &sheet, &edited).await;
+        let x = if done { 350.0 } else { 280.0 };
+        tap(&page, x, 387.0).await;
+        until_js(&page, "the full-screen sheet closes", &format!(r#"
+            !document.querySelector('{sheet}') || getComputedStyle(document.querySelector('{sheet}')).display === 'none'
+        "#)).await;
+        resize_visual_viewport(&page, 844).await;
+        until_value(&page, &editor, if done { &edited } else { "Draft" }).await;
+        until_stored(&page, DRAFT, Some(if done { &edited } else { "Draft" })).await;
+    }
+    assert!(
+        posted_commands(&fixture.http).is_empty(),
+        "editing a draft must not submit it"
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_landscape_composer_stays_in_view_during_keyboard_resize() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_question).await;
     check_composer_through_keyboard_resize(fixture, 844, 390, [205, 155]).await;
+}
+
+async fn open_mobile_lane(fixture: &Fixture, width: i64, height: i64) -> Page {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document("delete ResizeObserverEntry.prototype.devicePixelContentBoxSize")
+        .await
+        .unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(
+        width, height, 3.0, true,
+    ))
+    .await
+    .unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    touch(&page, &field("composer")).await;
+    page
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_first_stop_tap_works_after_the_lane_status_row_is_removed() {
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
+    let page = open_mobile_lane(&fixture, 844, 390).await;
+    resize_visual_viewport(&page, 275).await;
+    page.execute(InsertTextParams::new("hello")).await.unwrap();
+    until_stored(&page, DRAFT, Some("hello")).await;
+    for (i, (from, to)) in [(275, 235), (260, 220)].into_iter().enumerate() {
+        resize_visual_viewport(&page, from).await;
+        until_js(
+            &page,
+            "the preceding layout has room for the status row below Queue",
+            &format!(
+                r#"document.querySelector('[data-evorch-button="composer-send"]').getBoundingClientRect().bottom <= {from} - 44"#
+            ),
+        )
+        .await;
+        // Let the preceding layout finish presenting before changing the viewport.
+        // Otherwise the preceding resize can mask a missing repaint on the shrink.
+        js::<bool>(
+            &page,
+            "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
+        )
+        .await;
+        resize_visual_viewport(&page, to).await;
+        // Stop is painted on the canvas. Wait for its pixels, not a dummy tap that
+        // could repaint a layout missing the button. The pixels have no DOM event.
+        let mut painted = false;
+        for _ in 0..30 {
+            let frame = shot(page.clone()).await;
+            let rgb = image::load_from_memory_with_format(&frame, image::ImageFormat::Png)
+                .unwrap()
+                .to_rgb8();
+            painted = (790 * 3..825 * 3).any(|x| {
+                (60 * 3..93 * 3).any(|y| {
+                    let [r, g, b] = rgb.get_pixel(x, y).0;
+                    r > 175 && g < 130 && b < 130
+                })
+            });
+            if painted {
+                break;
+            }
+        }
+        save(&page, &format!("lane-stop-at-{to}.png")).await;
+        assert!(painted, "Stop did not paint after {from} → {to}");
+        touch_at(&page, 811.0, 73.0).await;
+        fixture
+            .until("the first tap sends one Stop", |backend| {
+                backend.count("command:stop_chat") == i + 1
+            })
+            .await;
+    }
+    assert_eq!(posted_commands(&fixture.http).len(), 2);
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_narrow_lane_keeps_the_text_it_queues_visible() {
+    check_narrow_lane_queue(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_narrow_lane_keeps_queue_and_stop_agents_beside_the_editor() {
+    check_narrow_lane_queue(true).await;
+}
+
+async fn check_narrow_lane_queue(subagents: bool) {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    let fixture = Fixture::start_with(|_| {}, false, |world| {
+        with_a_running_lane(world);
+        if subagents {
+            world.items.iter_mut().find(|item| item["type"] == "run").unwrap()["payload"]["phase"] =
+                json!("cancelled");
+            world.items.push(json!({"type": "run", "payload": {
+                "id": "run-child", "thread": "thr-1", "parent_run": "run-root",
+                "role": "worker", "phase": "running", "revision": "1",
+            }}));
+            world.items.push(json!({"type": "run", "payload": {
+                "id": "run-older-root", "thread": "thr-1",
+                "role": "worker", "phase": "running", "revision": "1",
+            }}));
+        }
+        world.thread_detail = Some(json!({
+            "thread": "thr-1", "project": "proj-1", "title": "Fix the login redirect", "root_run": "run-root",
+            "model_choice": {"type": "role_default"}, "extra_read_dirs": [], "archived": false, "pinned": false,
+            "sandbox_review": {"value": {"mode": "yolo", "escalate_to_user_on_deny": false}, "origin": "inherited"},
+            "revision": "1"
+        }));
+    }).await;
+    let page = open_mobile_lane(&fixture, 320, 844).await;
+    let draft = "続けてください";
+    page.execute(InsertTextParams::new(draft)).await.unwrap();
+    until_stored(&page, DRAFT, Some(draft)).await;
+    for (width, h) in [(320, 220), (360, 200)] {
+        page.execute(SetDeviceMetricsOverrideParams::new(width, 844, 3.0, true))
+            .await
+            .unwrap();
+        resize_visual_viewport(&page, h).await;
+        until_js(
+            &page,
+            "the inline editor and Queue are visible and the warning leaves them room",
+            r#"(() => {
+                const field = document.querySelector('[data-evorch-field="composer"]');
+                const queue = document.querySelector('[data-evorch-button="composer-send"]');
+                const f = field.getBoundingClientRect(), q = queue.getBoundingClientRect();
+                return document.activeElement === field && field.value.length > 0
+                    && f.width >= 96 && f.height >= 32 && f.top > 50
+                    && document.elementFromPoint(f.left + f.width / 2, f.top + f.height / 2) === field
+                    && queue.textContent === 'Queue' && !queue.disabled && q.height >= 44
+                    && q.top < f.bottom && q.bottom <= visualViewport.height;
+            })()"#,
+        )
+        .await;
+        let file = if subagents {
+            "lane-queue-stop-agents"
+        } else {
+            "lane-queue"
+        };
+        if std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR").is_some() {
+            let editor_width: f64 = js(
+                &page,
+                "document.activeElement.getBoundingClientRect().width",
+            )
+            .await;
+            eprintln!("lane editor at {width}×{h}, subagents={subagents}: {editor_width} CSS px");
+        }
+        save(&page, &format!("{file}-at-{width}-{h}.png")).await;
+    }
+    if subagents {
+        page.execute(SetDeviceMetricsOverrideParams::new(280, 844, 3.0, true))
+            .await
+            .unwrap();
+        resize_visual_viewport(&page, 220).await;
+        until_js(
+            &page,
+            "the width safety check disables a visible Queue",
+            r#"(() => {
+                const field = document.querySelector('[data-evorch-field="composer"]');
+                const queue = document.querySelector('[data-evorch-button="composer-send"]');
+                return field.getBoundingClientRect().width < 96 && queue.disabled
+                    && queue.getBoundingClientRect().height >= 44;
+            })()"#,
+        )
+        .await;
+        js::<bool>(
+            &page,
+            r#"(document.querySelector('[data-evorch-button="composer-send"]').click(), true)"#,
+        )
+        .await;
+        chord(&page, "Enter", "Enter", 13, 2).await;
+    }
+    resize_visual_viewport(&page, 105).await;
+    until_js(
+        &page,
+        "Queue is disabled while the draft is clipped",
+        r#"document.querySelector('[data-evorch-button="composer-send"]').disabled"#,
+    )
+    .await;
+    chord(&page, "Enter", "Enter", 13, 0).await;
+    chord(&page, "Enter", "Enter", 13, 2).await;
+    resize_visual_viewport(&page, 200).await;
+    until_value(&page, &field("composer"), draft).await;
+    until_stored(&page, DRAFT, Some(draft)).await;
+    assert!(posted_commands(&fixture.http).is_empty());
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_tight_lane_composer_preserves_the_yolo_warning_and_send() {
+    check_tight_lane_yolo_composer(844, 390, [205, 155], "/run test").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_scrolling_lane_composer_does_not_cover_warnings_above_it() {
+    check_tight_lane_yolo_composer(390, 844, [420, 360], "/run test\na\nb\nc").await;
+}
+
+async fn check_tight_lane_yolo_composer(width: i64, height: i64, heights: [i64; 2], draft: &str) {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    use workbench_protocol::commands::Command;
+    use workbench_protocol::envelope::RequestBody;
+    use workbench_protocol::namespaces::{
+        ConversationCommand,
+        settings::{SandboxEscalationFeature, SandboxEscalationMode},
+        workspace::NewThreadReview,
+    };
+    let yolo = SandboxEscalationFeature {
+        mode: SandboxEscalationMode::Yolo,
+        escalate_to_user_on_deny: false,
+    };
+    let fixture = Fixture::start_with(
+        |_| {},
+        false,
+        |world| {
+            with_a_question_in_a_lane(world);
+            world.sandbox_review = Some(json!(yolo));
+        },
+    )
+    .await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document("delete ResizeObserverEntry.prototype.devicePixelContentBoxSize")
+        .await
+        .unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(
+        width, height, 3.0, true,
+    ))
+    .await
+    .unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    let editor = field("composer");
+    touch(&page, &editor).await;
+    page.execute(InsertTextParams::new(draft)).await.unwrap();
+    until_stored(&page, DRAFT, Some(draft)).await;
+    let mut painted = Vec::new();
+    for h in heights {
+        resize_visual_viewport(&page, h).await;
+        painted.push((
+            h,
+            yolo_warning_is_painted(&page, &format!("lane-yolo-{width}-{h}.png")).await,
+        ));
+        until_js(
+                &page,
+                "the entire Send target and the focused input are visible",
+                r#"(() => {
+                    const field = document.querySelector('[data-evorch-field="composer"]');
+                    const send = document.querySelector('[data-evorch-button="composer-send"]');
+                    const r = send.getBoundingClientRect();
+                    const x = r.left + r.width / 2;
+                    return document.activeElement === field && field.getBoundingClientRect().top >= 0
+                        && r.height >= 44 && r.bottom <= visualViewport.height && !send.disabled
+                        && document.elementFromPoint(x, r.top + 2) === send
+                        && document.elementFromPoint(x, r.bottom - 2) === send;
+                })()"#,
+            ).await;
+    }
+    assert!(
+        painted.iter().all(|&(_, shown)| shown),
+        "Yolo warning paint at width {width}: {painted:?}"
+    );
+    if draft.contains('\n') {
+        until_js(
+                &page,
+                "the capped textarea still scrolls but does not contribute an opaque overlay",
+                r#"(() => {
+                    const field = document.activeElement;
+                    const style = getComputedStyle(field);
+                    const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+                        + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+                    const height = field.getBoundingClientRect().height;
+                    return Math.abs(height - padding - 3 * parseFloat(style.lineHeight)) < 1
+                        && field.scrollHeight > field.clientHeight && parseFloat(style.fontSize) >= 16
+                        && style.backgroundColor === 'rgba(0, 0, 0, 0)';
+                })()"#,
+            ).await;
+        assert!(posted_commands(&fixture.http).is_empty());
+    } else {
+        resize_visual_viewport(&page, 105).await;
+        until_js(
+            &page,
+            "Send is disabled while the landscape editor cannot fit",
+            r#"document.querySelector('[data-evorch-button="composer-send"]').disabled"#,
+        )
+        .await;
+        resize_visual_viewport(&page, heights[1]).await;
+        assert!(yolo_warning_is_painted(&page, "lane-yolo-landscape-restored.png").await);
+        until_js(
+            &page,
+            "Send returns without another input",
+            r#"(() => {
+                const send = document.querySelector('[data-evorch-button="composer-send"]');
+                const r = send.getBoundingClientRect();
+                return !send.disabled && r.bottom <= visualViewport.height && r.height >= 44
+                    && document.elementFromPoint(r.left + r.width / 2, r.bottom - 2) === send;
+            })()"#,
+        )
+        .await;
+        touch(&page, &button("composer-send")).await;
+        fixture
+            .until("the visible Send submits /run", |backend| {
+                backend.count("command:create_execution") == 1
+            })
+            .await;
+        let world = fixture.backend.world.lock().unwrap();
+        let request: RequestEnvelope = serde_json::from_value(world.commands[0].clone()).unwrap();
+        let RequestBody::Command(Command::Conversation(ConversationCommand::CreateExecution(args))) =
+            request.body
+        else {
+            panic!("unexpected request: {request:?}");
+        };
+        assert_eq!(args.text, "test");
+        assert_eq!(
+            args.thread_review,
+            Some(NewThreadReview::Inherit {
+                expected_default: Some(yolo)
+            }),
+        );
+    }
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
 }
 
 async fn check_composer_through_keyboard_resize(
@@ -2429,24 +2928,37 @@ async fn check_composer_through_keyboard_resize(
     page.execute(InsertTextParams::new("いう")).await.unwrap();
     until_value(&page, &selector, "あいう").await;
 
-    // In portrait there is room for every intermediate height. In landscape the
-    // composer may hit the height cap before reaching five lines.
+    // The lane's input grows to three visible rows with the keyboard open, then
+    // scrolls internally. The landscape case exercises the unchanged composer.
     let additions = if lane {
         &["\n二", "\n三", "\n四", "\n五"][..]
     } else {
         &["\n二\n三\n四\n五"][..]
     };
     let mut draft = String::from("あいう");
-    for &addition in additions {
+    for (i, &addition) in additions.iter().enumerate() {
         let before: f64 = js(&page, "__composer.getBoundingClientRect().height").await;
         page.execute(InsertTextParams::new(addition)).await.unwrap();
         draft.push_str(addition);
         until_value(&page, &selector, &draft).await;
-        until_js(
-            &page,
-            "the textarea grows without clipping the input row",
-            &format!("__composerBlurred || (__composer.getBoundingClientRect().height > {before} && __composerRowVisible())"),
-        ).await;
+        if lane && i >= 2 {
+            until_js(
+                &page,
+                "the capped textarea scrolls without clipping the input row",
+                "__composerBlurred || (__composer.scrollHeight > __composer.clientHeight && __composerRowVisible())",
+            ).await;
+            assert!(
+                (js::<f64>(&page, "__composer.getBoundingClientRect().height").await - before)
+                    .abs()
+                    < 1.0
+            );
+        } else {
+            until_js(
+                &page,
+                "the textarea grows without clipping the input row",
+                &format!("__composerBlurred || (__composer.getBoundingClientRect().height > {before} && __composerRowVisible())"),
+            ).await;
+        }
         until_focused_composer_row(&page, short).await;
     }
     assert!(
@@ -2454,7 +2966,35 @@ async fn check_composer_through_keyboard_resize(
         "the focused composer collapsed while measuring its text",
     );
 
-    if !lane {
+    if lane {
+        let check_lane = |rows: u8| {
+            format!(
+                r#"(() => {{
+            const r = __composer.getBoundingClientRect();
+            const c = getComputedStyle(__composer);
+            const h = parseFloat(c.lineHeight);
+            const padding = parseFloat(c.paddingTop) + parseFloat(c.paddingBottom)
+                + parseFloat(c.borderTopWidth) + parseFloat(c.borderBottomWidth);
+            const send = document.querySelector('[data-evorch-button="composer-send"]').getBoundingClientRect();
+            return r.width > 320 && r.bottom <= send.top + 1 && send.height >= 44
+                && Math.abs(r.height - ({rows} * h + padding)) < 1;
+        }})()"#
+            )
+        };
+        assert!(
+            js::<bool>(&page, &check_lane(3)).await,
+            "full-width three-row editor"
+        );
+        resize_visual_viewport(&page, height).await;
+        until_js(
+            &page,
+            "the editor shows four rows after the keyboard closes",
+            &check_lane(4),
+        )
+        .await;
+        until_focused_composer_row(&page, height).await;
+        assert_eq!(value(&page, &selector).await, "あいう\n二\n三\n四\n五");
+    } else {
         // A viewport smaller than the top bar cannot show the row at all. It must come
         // back, on the same focused DOM node, when there is room again.
         resize_visual_viewport(&page, 48).await;
@@ -2634,6 +3174,7 @@ async fn the_composer_stands_over_the_dock_at_a_desktops_width() {
         .type_str("hello from the dock")
         .await
         .unwrap();
+    save(&page, "composer-desktop.png").await;
     ctrl(&page, 'k').await;
     until_js(
         &page,

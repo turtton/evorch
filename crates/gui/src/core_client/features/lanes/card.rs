@@ -31,6 +31,27 @@ pub struct LaneCardView<'a> {
     pub status: &'a str,
 }
 
+#[derive(Default)]
+pub(in crate::core_client) struct CompactMarks {
+    pub needs_you: bool,
+    pub attention: bool,
+    pub held: bool,
+}
+
+impl LaneCardView<'_> {
+    pub(in crate::core_client) fn compact_marks(&self) -> CompactMarks {
+        self.detail
+            .map_or_else(CompactMarks::default, |detail| CompactMarks {
+                needs_you: detail
+                    .latest_report
+                    .as_ref()
+                    .is_some_and(|report| report.needs_human),
+                attention: !detail.attention.is_empty(),
+                held: detail.delivery.held,
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardChoice {
     ResumeNotifications,

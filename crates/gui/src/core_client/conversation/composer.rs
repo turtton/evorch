@@ -10,6 +10,7 @@ use workbench_protocol::namespaces::execution::AskBtw;
 use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 use workbench_protocol::{commands::*, ids::*};
 
+use super::compact_lane::{self, budget};
 use super::skills::{self, SkillSend};
 use super::slash::{self, Ctx, OFFERED, Outcome};
 use super::{Activity, ConversationIo, ConversationPane, stop_action};
@@ -254,6 +255,30 @@ pub(super) struct CompactSpace {
     /// Room for the composer frame and status, independent of the cached panel height.
     pub height: f32,
     pub preferred_question_room: f32,
+    pub lane: bool,
+    pub find_room: f32,
+}
+
+pub(super) struct CompactRoom {
+    pub status: f32,
+    pub lane_summary: bool,
+    pub lane_question_row: bool,
+}
+
+fn readable_lane_input(ui: &Ui, rect: egui::Rect, min_height: f32) -> bool {
+    let shown = rect.intersect(ui.clip_rect());
+    ui.is_visible()
+        && shown.width() >= budget::MIN_INLINE_INPUT
+        && shown.height() + 0.25 >= min_height
+        // Match the page field's visibility: a canvas popup can cover it even
+        // when the rectangle is inside the viewport.
+        && [shown.center(), shown.left_top(), shown.right_bottom()]
+            .into_iter()
+            .all(|point| {
+                ui.ctx().layer_id_at(point).is_none_or(|layer| {
+                    layer == ui.layer_id() || layer.order < ui.layer_id().order
+                })
+            })
 }
 
 /// Returns the vertical space left for status in a compact conversation.
@@ -265,7 +290,7 @@ pub(super) fn composer(
     thread: &ThreadId,
     options: ComposerOptions<'_>,
     effects: &mut Vec<Effect>,
-) -> Option<f32> {
+) -> Option<CompactRoom> {
     let ComposerOptions {
         activity,
         reminders,
@@ -300,6 +325,29 @@ pub(super) fn composer(
             draft.revision += 1;
         }
     }
+    let lane = compact_space.is_some_and(|space| space.lane);
+    let full_editor = if crate::core_client::web_shell::is_web(ui.ctx())
+        && io
+            .cache
+            .threads
+            .get(thread.as_str())
+            .is_some_and(|view| view.lane)
+    {
+        let key = format!("full-composer:{}", thread.as_str());
+        if let Some((closed, crate::core_client::web_shell::sheet::Outcome::Done(value))) =
+            crate::core_client::web_shell::take_closed(ui.ctx(), &key)
+            && closed == key
+        {
+            let draft = io.drafts.entry(thread.to_string()).or_default();
+            if draft.text != value {
+                draft.text = value;
+                web_edit(thread, draft);
+            }
+        }
+        Some(key)
+    } else {
+        None
+    };
     // One id for the input wherever the composer is drawn (a new conversation's screen and
     // a thread's differ in their ui hierarchy), so the focus and the cursor survive the
     // new conversation becoming the thread.
@@ -328,237 +376,411 @@ pub(super) fn composer(
     // The rounding can step over the cap by up to a pixel, so the cap is applied again
     // after it; a draft that long scrolls in the viewport either way.
     let pixel = ui.pixels_per_point();
-    let wanted = ((stored * pixel).ceil() / pixel).min(COMPOSER_MAX_HEIGHT);
+    let cap = if lane {
+        let rows = if super::compact_lane::keyboard_visible() {
+            3.0
+        } else {
+            4.0
+        };
+        web_dom::field_height(rows)
+    } else {
+        COMPOSER_MAX_HEIGHT
+    };
+    let wanted = ((stored * pixel).ceil() / pixel).min(cap);
     let mut measured = stored;
     let frame = surface_frame(palette().SURFACE_RAISED)
         .corner_radius(R_2XL)
         .inner_margin(egui::vec2(SP_3, SP_2));
     let frame_margin = frame.total_margin().sum().y;
     let mut question_room = 0.0;
+    let mut lane_summary = false;
     let frame = frame.show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_1);
-                let ime_id = input_id.with("ime-composing");
-                let ime = ime_composing(ui, ime_id);
-                // Escape clears egui's focus before the frame, so it is matched
-                // against the focus the editor held at the end of the last one.
-                let was_focused = pane.was_focused;
-                let focused = ui.memory(|memory| memory.has_focus(input_id));
-                let items = completions(ui, pane, io, thread, ime, focused);
-                if std::mem::take(&mut pane.skills.refresh_wanted) {
-                    effects.push(Effect::RefreshSkills(project.clone()));
-                }
-                // As in the embedded workbench, open completions hide the working
-                // root's Stop and Queue; Stop subagents stays.
-                let completing = !items.is_empty();
-                let stops_subagents = stop.is_some_and(|stop| stop.expected != ObservedStop::RootOnly);
-                let can_stop = stop.is_some() && (stops_subagents || !completing);
-                let picker = PickerAvailability {
-                    enabled: !pane.model_saving
-                        && !io.sending.contains(thread.as_str())
-                        && io.connected
-                        && !io.sync_shown,
-                    suggest_effort: io.new_conversations.get(project) == Some(thread)
-                        && !io.cache.threads.contains_key(thread.as_str())
-                        && !activity.started,
-                };
-                // The core takes the role when the root run starts and no switch after
-                // it, so the button shows that run's role (the composer's own while
-                // the current root is not known) and waits for a new conversation.
-                let exists = io.cache.threads.contains_key(thread.as_str());
-                let web = crate::core_client::web_shell::is_web(ui.ctx());
-                // The Web has no sandbox review shield: it is the desktop's.
-                let shield = super::review::shield_view(pane, io, thread, exists);
-                let mut shield_pressed = false;
-                let role = activity.role(pane.composer_role);
-                let can_switch_role = !activity.started;
-                let show_yolo_notice = |ui: &mut Ui, pane: &ConversationPane, io: &ConversationIo<'_>| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_1);
+            let ime_id = input_id.with("ime-composing");
+            let ime = ime_composing(ui, ime_id);
+            // Escape clears egui's focus before the frame, so it is matched
+            // against the focus the editor held at the end of the last one.
+            let was_focused = pane.was_focused;
+            let focused = ui.memory(|memory| memory.has_focus(input_id));
+            let items = completions(ui, pane, io, thread, ime, focused);
+            if std::mem::take(&mut pane.skills.refresh_wanted) {
+                effects.push(Effect::RefreshSkills(project.clone()));
+            }
+            // As in the embedded workbench, open completions hide the working
+            // root's Stop and Queue; Stop subagents stays.
+            let completing = !items.is_empty();
+            let stops_subagents = stop.is_some_and(|stop| stop.expected != ObservedStop::RootOnly);
+            let can_stop = stop.is_some() && (stops_subagents || !completing);
+            let picker = PickerAvailability {
+                enabled: !pane.model_saving
+                    && !io.sending.contains(thread.as_str())
+                    && io.connected
+                    && !io.sync_shown,
+                suggest_effort: io.new_conversations.get(project) == Some(thread)
+                    && !io.cache.threads.contains_key(thread.as_str())
+                    && !activity.started,
+            };
+            // The core takes the role when the root run starts and no switch after
+            // it, so the button shows that run's role (the composer's own while
+            // the current root is not known) and waits for a new conversation.
+            let exists = io.cache.threads.contains_key(thread.as_str());
+            let web = crate::core_client::web_shell::is_web(ui.ctx());
+            // The Web has no sandbox review shield: it is the desktop's.
+            let shield = super::review::shield_view(pane, io, thread, exists);
+            let mut shield_pressed = false;
+            let role = activity.role(pane.composer_role);
+            let can_switch_role = !activity.started;
+            let show_yolo_notice =
+                |ui: &mut Ui, pane: &ConversationPane, io: &ConversationIo<'_>| {
                     super::review::carried_yolo_notice(
                         ui,
                         pane,
                         io,
                         thread,
                         exists,
-                        io.drafts.get(thread.as_str()).map_or("", |d| d.text.as_str()),
+                        io.drafts
+                            .get(thread.as_str())
+                            .map_or("", |d| d.text.as_str()),
                     );
                 };
-                // Warnings about what Send will do belong with the input, not with the scrollable
-                // settings. Their full wrapped height takes priority on a very short viewport.
-                let top = ui.cursor().top();
-                if compact_space.is_some() {
+            // Warnings about what Send will do belong with the input, not with the scrollable
+            // settings. Their full wrapped height takes priority on a very short viewport.
+            let top = ui.cursor().top();
+            if compact_space.is_some() {
+                show_yolo_notice(ui, pane, io);
+                super::queue::reattach_hint(ui, io, thread);
+            }
+            if lane {
+                attachments(ui, io, project, thread, effects);
+            }
+            let fixed = ui.cursor().top() - top;
+            let request_model_lists = |pane: &ConversationPane, effects: &mut Vec<Effect>| {
+                let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
+                if !lists.is_empty() {
+                    effects.push(Effect::ModelLists(lists));
+                }
+            };
+            let mut controls = |ui: &mut Ui,
+                                pane: &mut ConversationPane,
+                                io: &ConversationIo<'_>,
+                                effects: &mut Vec<Effect>| {
+                if let Some(choice) = selectors(
+                    ui,
+                    pane,
+                    (role, can_switch_role),
+                    PickerAvailability {
+                        enabled: picker.enabled,
+                        suggest_effort: picker.suggest_effort,
+                    },
+                    |ui, slot| match slot {
+                        Slot::Before => {
+                            if !web {
+                                shield_pressed |= super::review::shield(ui, &shield);
+                            }
+                        }
+                        Slot::After => {
+                            if let Some(model) = reminders {
+                                crate::core_client::reminders::trigger(
+                                    ui, model, project, thread, effects,
+                                );
+                            }
+                        }
+                    },
+                ) {
+                    if io.cache.threads.contains_key(thread.as_str()) {
+                        if io.syncing {
+                            pane.notice(thread, crate::core_client::NOT_SENT_SYNCING.into());
+                        } else {
+                            pane.model_saving = true;
+                            effects.push(Effect::ModelChoice(thread.clone(), choice));
+                        }
+                    } else {
+                        pane.draft_model_choices
+                            .insert(thread.to_string(), choice.clone());
+                        pane.model_choice = choice;
+                    }
+                }
+                if shield_pressed {
+                    pane.review_dialog = Some(thread.clone());
+                }
+                if compact_space.is_none() {
                     show_yolo_notice(ui, pane, io);
+                    super::review::dialog(ui, pane, io, project, thread, exists, effects);
+                    request_model_lists(pane, effects);
+                }
+                if !lane {
+                    attachments(ui, io, project, thread, effects);
+                }
+                if compact_space.is_none() {
                     super::queue::reattach_hint(ui, io, thread);
                 }
-                let fixed = ui.cursor().top() - top;
-                let request_model_lists = |pane: &ConversationPane, effects: &mut Vec<Effect>| {
-                    let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
-                    if !lists.is_empty() {
-                        effects.push(Effect::ModelLists(lists));
-                    }
-                };
-                let controls = |ui: &mut Ui| {
-                    if let Some(choice) =
-                        selectors(ui, pane, (role, can_switch_role), picker, |ui, slot| match slot {
-                            Slot::Before => {
-                                if !web {
-                                    shield_pressed |= super::review::shield(ui, &shield);
-                                }
-                            }
-                            Slot::After => {
-                                if let Some(model) = reminders {
-                                    crate::core_client::reminders::trigger(
-                                        ui, model, project, thread, effects,
-                                    );
-                                }
-                            }
-                        })
-                    {
-                        if io.cache.threads.contains_key(thread.as_str()) {
-                            if io.syncing {
-                                pane.notice(thread, crate::core_client::NOT_SENT_SYNCING.into());
-                            } else {
-                                pane.model_saving = true;
-                                effects.push(Effect::ModelChoice(thread.clone(), choice));
-                            }
-                        } else {
-                            pane.draft_model_choices
-                                .insert(thread.to_string(), choice.clone());
-                            pane.model_choice = choice;
-                        }
-                    }
-                    if shield_pressed {
-                        pane.review_dialog = Some(thread.clone());
-                    }
-                    if compact_space.is_none() {
-                        show_yolo_notice(ui, pane, io);
-                        super::review::dialog(ui, pane, io, project, thread, exists, effects);
-                        request_model_lists(pane, effects);
-                    }
-                    attachments(ui, io, project, thread, effects);
-                    if compact_space.is_none() {
-                        super::queue::reattach_hint(ui, io, thread);
-                    }
-                };
-                let wanted = if let Some(space) = compact_space {
-                    let room = space.height - frame_margin;
-                    let min_row = min_input.max(TOUCH_TARGET);
-                    // Give questions only what is left after the *wrapped* notices
-                    // and the minimum editor/action row, not a fixed estimate.
-                    question_room = space
-                        .preferred_question_room
-                        .min((room - fixed - min_row).max(0.0));
-                    let room = room - question_room;
-                    // Reserve a touch-height row first. Settings and attachments can scroll
-                    // instead of displacing it. Long drafts scroll inside the textarea when
-                    // the keyboard leaves less room than their measured height.
-                    let controls_room = ((room - fixed - min_row - SP_1) * 0.5).max(0.0);
-                    let used = if controls_room > 0.0 {
-                        let scroll = egui::ScrollArea::vertical()
-                            .id_salt("composer-controls")
-                            .min_scrolled_height(0.0)
-                            .max_height(controls_room)
-                            .auto_shrink([false, true])
-                            .show(ui, controls);
-                        scroll.inner_rect.height().min(scroll.content_size.y) + SP_1
-                    } else {
-                        0.0
-                    };
-                    // Keep an open picker's reads alive even if no settings row fits.
-                    request_model_lists(pane, effects);
-                    wanted.min((room - fixed - used).max(min_input))
+            };
+            let mut stacked = false;
+            let mut send_fits = true;
+            let wanted = if let Some(space) = compact_space.filter(|space| space.lane) {
+                let fit = budget::height(
+                    space.height - frame_margin - fixed,
+                    wanted,
+                    min_input,
+                    space.preferred_question_room,
+                    space.find_room,
+                );
+                stacked = fit.stacked;
+                send_fits = fit.send_fits;
+                lane_summary = fit.summary;
+                request_model_lists(pane, effects);
+                fit.input
+            } else if let Some(space) = compact_space {
+                let room = space.height - frame_margin;
+                let min_row = min_input.max(TOUCH_TARGET);
+                // Give questions only what is left after the *wrapped* notices
+                // and the minimum editor/action row, not a fixed estimate.
+                question_room = space
+                    .preferred_question_room
+                    .min((room - fixed - min_row).max(0.0));
+                let room = room - question_room;
+                // Reserve a touch-height row first. Settings and attachments can scroll
+                // instead of displacing it. Long drafts scroll inside the textarea when
+                // the keyboard leaves less room than their measured height.
+                let controls_room = ((room - fixed - min_row - SP_1) * 0.5).max(0.0);
+                let used = if controls_room > 0.0 {
+                    let scroll = egui::ScrollArea::vertical()
+                        .id_salt("composer-controls")
+                        .min_scrolled_height(0.0)
+                        .max_height(controls_room)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| controls(ui, pane, io, effects));
+                    scroll.inner_rect.height().min(scroll.content_size.y) + SP_1
                 } else {
-                    controls(ui);
-                    wanted
+                    0.0
                 };
-                // As tall as the input, so the attach "+" on its left and the buttons on
-                // its right sit at its bottom.
-                let row = egui::vec2(ui.available_width(), wanted);
-                let bottom_up = egui::Layout::left_to_right(egui::Align::BOTTOM);
-                ui.allocate_ui_with_layout(row, bottom_up, |ui| {
-                    if !web {
-                        attach_button(
-                            ui,
-                            pane,
-                            (io.sending, io.sync_shown, io.syncing),
-                            project,
-                            thread,
-                            effects,
-                        );
+                // Keep an open picker's reads alive even if no settings row fits.
+                request_model_lists(pane, effects);
+                wanted.min((room - fixed - used).max(min_input))
+            } else {
+                controls(ui, pane, io, effects);
+                wanted
+            };
+            let slot = stacked.then(|| compact_lane::editor_slot(ui, wanted));
+            let (height, align) = if lane {
+                (
+                    if stacked {
+                        TOUCH_TARGET
+                    } else {
+                        wanted.max(TOUCH_TARGET)
+                    },
+                    egui::Align::Center,
+                )
+            } else {
+                (wanted, egui::Align::BOTTOM)
+            };
+            let row = egui::vec2(ui.available_width(), height);
+            let layout = egui::Layout::left_to_right(align);
+            let side_reclaim = if lane && !stacked {
+                budget::inline_side_reclaim(row.x)
+            } else {
+                0.0
+            };
+            let mut show_actions_and_input = |ui: &mut Ui| {
+                if !web {
+                    attach_button(
+                        ui,
+                        pane,
+                        (io.sending, io.sync_shown, io.syncing),
+                        project,
+                        thread,
+                        effects,
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(align), |ui| {
+                    let draft_text = io
+                        .drafts
+                        .get(thread.as_str())
+                        .map_or("", |d| d.text.as_str());
+                    let has_attachments = io
+                        .attachment_drafts
+                        .get(thread.as_str())
+                        .is_some_and(|files| !files.is_empty());
+                    let queues = activity.root_active
+                        && !completing
+                        && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
+                    let label = if queues { "Queue" } else { "Send" };
+                    let dom = web_dom::available(ui.ctx());
+                    let settings_menu = input_id.with(("lane-settings", thread));
+                    let settings_open = lane && egui::Popup::is_id_open(ui.ctx(), settings_menu);
+                    let inline = (lane && !stacked).then(|| {
+                        if side_reclaim > 0.0 {
+                            ui.spacing_mut().item_spacing.x = SP_1;
+                        }
+                        let send_width = if dom {
+                            web_dom::button_size(ui.ctx(), label).x
+                        } else {
+                            compact_lane::action_width(ui, label)
+                        };
+                        let stop_width = stop.map_or(0.0, |stop| {
+                            compact_lane::action_width(ui, compact_lane::stop_label(stop))
+                        });
+                        let paste = if dom {
+                            web_dom::button_size(ui.ctx(), "Paste").x
+                        } else {
+                            0.0
+                        };
+                        let calc = |ui: &Ui| {
+                            budget::inline(
+                                ui.available_width(),
+                                send_width,
+                                stop_width,
+                                paste,
+                                ui.spacing().item_spacing.x,
+                                settings_open && side_reclaim == 0.0,
+                            )
+                        };
+                        let layout = calc(ui);
+                        if layout.input < budget::MIN_INLINE_INPUT {
+                            ui.spacing_mut().item_spacing.x = SP_1;
+                            calc(ui)
+                        } else {
+                            layout
+                        }
+                    });
+                    let preview = slot.or_else(|| {
+                        inline.map(|layout| {
+                            let row = ui.available_rect_before_wrap();
+                            egui::Rect::from_min_size(
+                                egui::pos2(row.left(), row.center().y - wanted * 0.5),
+                                egui::vec2(layout.input, wanted),
+                            )
+                        })
+                    });
+                    let can_send = send_fits
+                        && preview.is_none_or(|rect| readable_lane_input(ui, rect, min_input))
+                        && !pane.model_saving
+                        && io.can_send(thread.as_str())
+                        && (!draft_text.trim().is_empty() || has_attachments);
+                    // Enter and a click still reach the send and are refused with a word to the
+                    // person; the button only looks off once the replacement is shown.
+                    let send_enabled = can_send && !io.sync_shown;
+                    let mut send = false;
+                    if !lane
+                        && let Some(stop) = stop.filter(|_| can_stop)
+                        && ui
+                            .add_enabled_ui(!io.sync_shown, |ui| {
+                                shared_stop_button(ui, stops_subagents, activity.running_children)
+                            })
+                            .inner
+                            .clicked()
+                    {
+                        effects.push(Effect::send(stop_action(stop)));
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
-                        let draft_text = io
-                            .drafts
-                            .get(thread.as_str())
-                            .map_or("", |d| d.text.as_str());
-                        let has_attachments = io
-                            .attachment_drafts
-                            .get(thread.as_str())
-                            .is_some_and(|files| !files.is_empty());
-                        let can_send = !pane.model_saving && io.can_send(thread.as_str())
-                            && (!draft_text.trim().is_empty() || has_attachments);
-                        // Enter and a click still reach the send and are refused with a word to the
-                        // person; the button only looks off once the replacement is shown.
-                        let send_enabled = can_send && !io.sync_shown;
-                        let mut send = false;
-                        if let Some(stop) = stop.filter(|_| can_stop)
-                            && ui
-                                .add_enabled_ui(!io.sync_shown, |ui| {
-                                    shared_stop_button(ui, stops_subagents, activity.running_children)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            effects.push(Effect::send(stop_action(stop)));
-                        }
-                        // A slash command is carried out at once, even while the root works.
-                        let queues = activity.root_active
-                            && !completing
-                            && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
-                        let dom = crate::core_client::web_shell::dom::available(ui.ctx());
-                        if dom {
-                            // The page's own buttons: a press on them does not take the keyboard
-                            // from the text input, which a button of the canvas would.
-                            let label = if queues { "Queue" } else { "Send" };
-                            send |= web_dom_button(ui, SEND_KEY, label, send_enabled, true, None);
+                    if lane && !lane_summary {
+                        compact_lane::stop(ui, stop, !io.sync_shown, effects);
+                    }
+                    if dom {
+                        // The page's own buttons: a press on them does not take the keyboard
+                        // from the text input, which a button of the canvas would.
+                        send |= web_dom_button(ui, SEND_KEY, label, send_enabled, true, None);
+                        if inline.is_none_or(|layout| layout.paste) {
                             web_dom_button(ui, PASTE_KEY, "Paste", true, false, Some(INPUT_KEY));
-                        } else {
-                            let send_button = if queues {
-                                ui.add_enabled(send_enabled, egui::Button::new("Queue"))
-                                    .on_hover_text("Queue as a follow-up (Enter)")
-                            } else if send_enabled {
-                                primary_icon_button(ui, icons::PAPER_PLANE_RIGHT, "Send")
-                            } else {
-                                ui.add_enabled(
-                                    false,
-                                    ghost(icons::with_icon(icons::PAPER_PLANE_RIGHT, "Send")),
-                                )
-                            };
-                            send |= send_button.clicked();
                         }
-                        // A thin bar takes 6 pt of the text's width once the content is taller
-                        // than the viewport. On the pass where a typed character first makes
-                        // it so, that narrows the width the rows were wrapped at and one more
-                        // wraps, so the input would grow for a frame. The bar floats over the
-                        // input's own margin instead, so the width does not depend on it.
-                        ui.spacing_mut().scroll.floating_allocated_width = 0.0;
-                        let draft = io.drafts.entry(thread.to_string()).or_default();
-                        let mut dom_edit = None;
-                        let input = if dom {
-                            // The page's text input over the space the field takes; the page
-                            // reports how tall the text is, and the pass is redone when it grows.
-                            let focus = std::mem::take(&mut pane.completion.focus_requested);
-                            let size = egui::vec2(ui.available_width(), wanted);
-                            let edit =
-                                web_dom::Field::new(INPUT_KEY, web_dom::Kind::Multiline, "Message")
-                                    .hint(WEB_HINT)
-                                    .focus(focus)
-                                    .measure_content()
-                                    .show(ui, &mut draft.text, size);
-                            let response = edit.response.clone();
-                            dom_edit = Some(edit);
-                            response
+                    } else {
+                        let send_button = if lane {
+                            ui.add_enabled(
+                                send_enabled,
+                                egui::Button::new(if queues { "Queue" } else { "Send" })
+                                    .min_size(egui::Vec2::splat(TOUCH_TARGET)),
+                            )
+                        } else if queues {
+                            ui.add_enabled(send_enabled, egui::Button::new("Queue"))
+                                .on_hover_text("Queue as a follow-up (Enter)")
+                        } else if send_enabled {
+                            primary_icon_button(ui, icons::PAPER_PLANE_RIGHT, "Send")
                         } else {
-                            egui::ScrollArea::vertical()
+                            ui.add_enabled(
+                                false,
+                                ghost(icons::with_icon(icons::PAPER_PLANE_RIGHT, "Send")),
+                            )
+                        };
+                        send |= send_button.clicked();
+                    }
+                    let expand = lane
+                        && inline.is_none_or(|layout| layout.expand)
+                        && compact_lane::control(
+                            ui,
+                            icons::CORNERS_OUT,
+                            "Edit message full screen",
+                        )
+                        .clicked();
+                    if lane && inline.is_none_or(|layout| layout.settings) {
+                        let settings = compact_lane::control(ui, icons::GEAR, "Message settings");
+                        // The settings row owns the model picker's modal. Closing its
+                        // popup on a click inside that modal would also hide the picker.
+                        let close = if ui.memory(|memory| memory.top_modal_layer().is_some()) {
+                            egui::PopupCloseBehavior::IgnoreClicks
+                        } else {
+                            egui::PopupCloseBehavior::CloseOnClickOutside
+                        };
+                        egui::Popup::menu(&settings)
+                            .id(settings_menu)
+                            .close_behavior(close)
+                            .show(|ui| {
+                                ui.spacing_mut().interact_size = egui::Vec2::splat(TOUCH_TARGET);
+                                controls(ui, pane, io, effects);
+                            });
+                    } else if settings_open {
+                        egui::Popup::close_id(ui.ctx(), settings_menu);
+                        pane.model_picker.close();
+                        ui.ctx().request_discard("lane settings no longer fits");
+                        ui.ctx().request_repaint();
+                    }
+                    let mut lane_field;
+                    let ui = if let Some(slot) = slot {
+                        lane_field = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("lane-editor")
+                                .max_rect(slot)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        &mut lane_field
+                    } else {
+                        ui
+                    };
+                    // A thin bar takes 6 pt of the text's width once the content is taller
+                    // than the viewport. On the pass where a typed character first makes
+                    // it so, that narrows the width the rows were wrapped at and one more
+                    // wraps, so the input would grow for a frame. The bar floats over the
+                    // input's own margin instead, so the width does not depend on it.
+                    ui.spacing_mut().scroll.floating_allocated_width = 0.0;
+                    let draft = io.drafts.entry(thread.to_string()).or_default();
+                    let mut dom_edit = None;
+                    let input = if dom {
+                        // The page's text input over the space the field takes; the page
+                        // reports how tall the text is, and the pass is redone when it grows.
+                        let focus = std::mem::take(&mut pane.completion.focus_requested);
+                        let size = egui::vec2(ui.available_width(), wanted);
+                        let mut field =
+                            web_dom::Field::new(INPUT_KEY, web_dom::Kind::Multiline, "Message")
+                                .hint(WEB_HINT)
+                                .focus(focus)
+                                .measure_content();
+                        let edit = if lane {
+                            // A scrolling opaque textarea can cover unrelated WebGL
+                            // pixels above its bounds. Paint its fill on the canvas;
+                            // text, border, focus and scrolling still belong to the DOM.
+                            let (rect, response) =
+                                ui.allocate_exact_size(size, egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(rect, field.look.radius, field.look.fill);
+                            field.look.fill = egui::Color32::TRANSPARENT;
+                            field.show_in(ui, &mut draft.text, rect, response)
+                        } else {
+                            field.show(ui, &mut draft.text, size)
+                        };
+                        let response = edit.response.clone();
+                        dom_edit = Some(edit);
+                        response
+                    } else {
+                        egui::ScrollArea::vertical()
                             .id_salt("composer-scroll")
                             .min_scrolled_width(0.0)
                             .min_scrolled_height(wanted)
@@ -567,109 +789,139 @@ pub(super) fn composer(
                             .show(ui, |ui| {
                                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                                     if let Some(cursor) = pane.completion.pending_cursor.take() {
-                                        let mut state =
-                                            egui::text_edit::TextEditState::load(ui.ctx(), input_id)
-                                                .unwrap_or_default();
+                                        let mut state = egui::text_edit::TextEditState::load(
+                                            ui.ctx(),
+                                            input_id,
+                                        )
+                                        .unwrap_or_default();
                                         state.cursor.set_char_range(Some(
-                                            egui::text::CCursorRange::one(egui::text::CCursor::new(
-                                                cursor,
-                                            )),
+                                            egui::text::CCursorRange::one(
+                                                egui::text::CCursor::new(cursor),
+                                            ),
                                         ));
                                         state.store(ui.ctx(), input_id);
                                     }
                                     ui.add(
-                                        egui::TextEdit::multiline(&mut draft.text)
-                                            .id(input_id)
-                                            .hint_text(
-                                                "Message, /command or @file  (Shift+Enter: newline)",
-                                            )
-                                            // Tab is captured for the completions before
-                                            // egui sees it; a leaked one must not move focus.
-                                            .lock_focus(true)
-                                            .desired_rows(1)
-                                            .desired_width(f32::INFINITY)
-                                            .min_size(egui::vec2(
-                                                0.0,
-                                                COMPOSER_MIN_HEIGHT - 2.0 * SP_2,
-                                            ))
-                                            .return_key(egui::KeyboardShortcut::new(
-                                                egui::Modifiers::SHIFT,
-                                                egui::Key::Enter,
-                                            ))
-                                            .frame(
-                                                egui::Frame::NONE
-                                                    .inner_margin(egui::vec2(SP_3, SP_2)),
-                                            )
-                                            .background_color(palette().INPUT),
-                                    )
+                                    egui::TextEdit::multiline(&mut draft.text)
+                                        .id(input_id)
+                                        .hint_text(
+                                            "Message, /command or @file  (Shift+Enter: newline)",
+                                        )
+                                        // Tab is captured for the completions before
+                                        // egui sees it; a leaked one must not move focus.
+                                        .lock_focus(true)
+                                        .desired_rows(1)
+                                        .desired_width(f32::INFINITY)
+                                        .min_size(egui::vec2(
+                                            0.0,
+                                            COMPOSER_MIN_HEIGHT - 2.0 * SP_2,
+                                        ))
+                                        .return_key(egui::KeyboardShortcut::new(
+                                            egui::Modifiers::SHIFT,
+                                            egui::Key::Enter,
+                                        ))
+                                        .frame(
+                                            egui::Frame::NONE
+                                                .inner_margin(egui::vec2(SP_3, SP_2)),
+                                        )
+                                        .background_color(palette().INPUT),
+                                )
                                 })
                                 .inner
                             })
                             .inner
-                        };
-                        measured = dom_edit
-                            .as_ref()
-                            .map_or_else(|| input.rect.height(), |edit| edit.content_height)
-                            .clamp(min_input, COMPOSER_MAX_HEIGHT);
-                        if dom_edit.is_none() {
-                            input.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Message")
-                            });
+                    };
+                    measured = dom_edit
+                        .as_ref()
+                        .map_or_else(|| input.rect.height(), |edit| edit.content_height)
+                        .clamp(min_input, COMPOSER_MAX_HEIGHT);
+                    if dom_edit.is_none() {
+                        input.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Message")
+                        });
+                    }
+                    let dom_changed = dom_edit.as_ref().is_some_and(|edit| edit.changed);
+                    if dom_changed {
+                        web_edit(thread, draft);
+                    } else if input.changed() {
+                        draft.revision += 1;
+                        // Words that were all deleted take the hint to attach again
+                        // with them; a restored image-only input starts empty without
+                        // any change of the input, so its hint stays.
+                        if draft.text.is_empty() {
+                            draft.reattach = Default::default();
                         }
-                        let dom_changed = dom_edit.as_ref().is_some_and(|edit| edit.changed);
-                        if dom_changed {
-                            web_edit(thread, draft);
-                        } else if input.changed() {
-                            draft.revision += 1;
-                            // Words that were all deleted take the hint to attach again
-                            // with them; a restored image-only input starts empty without
-                            // any change of the input, so its hint stays.
-                            if draft.text.is_empty() {
-                                draft.reattach = Default::default();
-                            }
+                    }
+                    if expand
+                        && !dom_edit.as_ref().is_some_and(|edit| edit.composing)
+                        && let Some(key) = full_editor.as_deref()
+                    {
+                        crate::core_client::web_shell::ask_fullscreen_edit(
+                            ui.ctx(),
+                            key,
+                            "Edit message",
+                            &draft.text,
+                        );
+                    }
+                    let input_focused =
+                        input.has_focus() || dom_edit.as_ref().is_some_and(|edit| edit.focused);
+                    // Words still being converted by an input method are not a message: neither the
+                    // key nor the button sends them.
+                    let converting = dom_edit.as_ref().is_some_and(|edit| edit.composing);
+                    let send = send && !converting;
+                    let enter = match &dom_edit {
+                        Some(edit) => edit.submitted && !converting,
+                        None => {
+                            input.has_focus()
+                                && !ime
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        && !i.modifiers.shift
+                                        && !i.modifiers.command
+                                })
                         }
-                        let input_focused = input.has_focus()
-                            || dom_edit.as_ref().is_some_and(|edit| edit.focused);
-                        // Words still being converted by an input method are not a message: neither the
-                        // key nor the button sends them.
-                        let converting = dom_edit.as_ref().is_some_and(|edit| edit.composing);
-                        let send = send && !converting;
-                        let enter = match &dom_edit {
-                            Some(edit) => edit.submitted && !converting,
-                            None => {
-                                input.has_focus()
-                                    && !ime
-                                    && ui.input(|i| {
-                                        i.key_pressed(egui::Key::Enter)
-                                            && !i.modifiers.shift
-                                            && !i.modifiers.command
-                                    })
-                            }
-                        };
-                        if !dom && std::mem::take(&mut pane.completion.focus_requested) {
-                            input.request_focus();
+                    };
+                    if !dom && std::mem::take(&mut pane.completion.focus_requested) {
+                        input.request_focus();
+                    }
+                    pane.completion.focused = input_focused;
+                    pane.completion.cursor =
+                        egui::text_edit::TextEditState::load(ui.ctx(), input_id)
+                            .and_then(|state| state.cursor.char_range())
+                            .map(|range| range.primary.index.0);
+                    ui.data_mut(|d| d.insert_temp(ime_id, ime && pane.completion.focused));
+                    if was_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        if !items.is_empty() {
+                            pane.completion.dismiss(&draft.text);
+                        } else if let Some(stop) = stop.filter(|_| can_stop) {
+                            effects.push(Effect::send(stop_action(stop)));
                         }
-                        pane.completion.focused = input_focused;
-                        pane.completion.cursor =
-                            egui::text_edit::TextEditState::load(ui.ctx(), input_id)
-                                .and_then(|state| state.cursor.char_range())
-                                .map(|range| range.primary.index.0);
-                        ui.data_mut(|d| d.insert_temp(ime_id, ime && pane.completion.focused));
-                        if was_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            if !items.is_empty() {
-                                pane.completion.dismiss(&draft.text);
-                            } else if let Some(stop) = stop.filter(|_| can_stop) {
-                                effects.push(Effect::send(stop_action(stop)));
-                            }
-                            input.request_focus();
-                        } else if (send || enter) && can_send {
-                            submit(pane, io, project, thread, role, effects);
-                            input.request_focus();
-                        }
-                    });
+                        input.request_focus();
+                    } else if (send || enter)
+                        && can_send
+                        && (!lane || readable_lane_input(ui, input.rect, min_input))
+                    {
+                        submit(pane, io, project, thread, role, effects);
+                        input.request_focus();
+                    }
                 });
-            });
+            };
+            if side_reclaim > 0.0 {
+                // Reclaim the frame's side padding for this row only. Moving the
+                // notices would change their wrapping and the stack threshold.
+                let (_, row) = ui.allocate_space(row);
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("narrow-inline-composer")
+                        .max_rect(row.expand2(egui::vec2(side_reclaim, 0.0)))
+                        .layout(layout),
+                );
+                show_actions_and_input(&mut child);
+            } else {
+                ui.allocate_ui_with_layout(row, layout, show_actions_and_input);
+            }
         });
+    });
     if (measured - stored).abs() > 0.5 {
         ui.data_mut(|data| data.insert_temp(measured_id, measured));
         ui.ctx().request_discard("composer input rows changed");
@@ -696,7 +948,25 @@ pub(super) fn composer(
             ui.ctx().request_repaint();
         }
     }
-    compact_space.map(|space| space.height - question_room - height)
+    compact_space.map(|space| {
+        let summary_and_find = if lane_summary {
+            budget::summary_room(space.find_room)
+        } else if lane {
+            space.find_room
+        } else {
+            0.0
+        };
+        let left = space.height - height - summary_and_find;
+        let lane_question_row = lane && space.preferred_question_room > 0.0 && left >= TOUCH_TARGET;
+        if lane_question_row {
+            question_room = TOUCH_TARGET;
+        }
+        CompactRoom {
+            status: left - question_room,
+            lane_summary,
+            lane_question_row,
+        }
+    })
 }
 
 /// The completion keys and list of the draft; an accepted candidate is applied to

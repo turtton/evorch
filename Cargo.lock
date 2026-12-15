@@ -8900,6 +8900,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "serde",
  "serde_json",
  "tempfile",

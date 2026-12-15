@@ -751,6 +751,39 @@ pub(in crate::core_client) struct DockRoom {
     pub limit: f32,
 }
 
+pub(in crate::core_client) fn lane_disclosure(
+    ui: &mut Ui,
+    groups: &[QuestionGroup<'_>],
+    open: &mut bool,
+) {
+    use crate::core_client::conversation::compact_lane::{disclosure, warning_chip};
+    let (count, blocking) = groups
+        .iter()
+        .flat_map(|group| group.members.iter())
+        .filter(|question| question.is_pending())
+        .fold((0, false), |(count, blocking), question| {
+            (count + 1, blocking || question.blocking)
+        });
+    let title = if count == 1 {
+        "1 question".to_owned()
+    } else {
+        format!("{count} questions")
+    };
+    let label = if *open {
+        "Hide questions"
+    } else {
+        "Open questions"
+    };
+    if disclosure(ui, label, *open, |ui| {
+        ui.label(title);
+        if blocking {
+            warning_chip(ui, "Blocking", "A question blocks progress");
+        }
+    }) {
+        *open = !*open;
+    }
+}
+
 /// How many waiting groups the list above the composer shows before it scrolls.
 const LIST_ROWS: usize = 3;
 

@@ -50,6 +50,7 @@ use crate::theme::widgets::{
 };
 
 mod btw;
+pub(super) mod compact_lane;
 mod composer;
 mod discord_approval;
 mod eval_approval;
@@ -378,6 +379,13 @@ pub fn show(
         ui.add_enabled_ui(io.connected, |ui| {
             let compact = super::web_shell::compact(ui.ctx());
             let lane = lane.filter(|(lane_thread, _)| *lane_thread == &thread);
+            let compact_lane = compact_lane::enabled(ui, io.cache, &thread);
+            let disclosure_id = egui::Id::unique(("compact-lane", thread.as_str()));
+            let mut open = if compact_lane {
+                compact_lane::Open::load(ui, disclosure_id)
+            } else {
+                compact_lane::Open::default()
+            };
             pane.find.leave_other_thread(&thread);
             let show_header = |ui: &mut Ui,
                                pane: &mut ConversationPane,
@@ -430,6 +438,12 @@ pub fn show(
                 composer::CompactSpace {
                     height: (conversation_height - SP_1).max(0.0),
                     preferred_question_room: question_room,
+                    lane: compact_lane,
+                    find_room: if pane.find.is_open_for(&find_target) {
+                        super::find::BAR_HEIGHT
+                    } else {
+                        0.0
+                    },
                 }
             });
             let composer_id = ui.scope_id().with("composer");
@@ -445,12 +459,14 @@ pub fn show(
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(flush(0, SP_1 as i8));
+            let mut lane_summary_shown = false;
+            let mut lane_question_row = false;
             let mut composer_and_status = |ui: &mut Ui| {
                     // The band, or the questions when there is none, sits flush on the
                     // composer, as in the embedded workbench.
                     let vertical_spacing = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let status_room = composer::composer(
+                    let room = composer::composer(
                         ui,
                         pane,
                         io,
@@ -464,6 +480,8 @@ pub fn show(
                         },
                         effects,
                     );
+                    lane_summary_shown = room.as_ref().is_some_and(|room| room.lane_summary);
+                    lane_question_row = room.as_ref().is_some_and(|room| room.lane_question_row);
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
                     let show_status = |ui: &mut Ui| {
                         status_strip(
@@ -479,7 +497,13 @@ pub fn show(
                             },
                         );
                     };
-                    if let Some(room) = status_room {
+                    if compact_lane {
+                        compact_lane::status(
+                            ui, io.cache, &thread, root, activity,
+                            StatusUsage { usage: io.thread_usage, wall: io.thread_wall, now: io.now },
+                            (room.map_or(0.0, |room| room.status), &mut open.status),
+                        );
+                    } else if let Some(composer::CompactRoom { status: room, .. }) = room {
                         if room >= ui.text_style_height(&egui::TextStyle::Small) {
                             // With wrapping, a single-line height check is not sufficient.
                             // An unallocated, invisible child measures the actual rows.
@@ -500,10 +524,25 @@ pub fn show(
                     // editor itself extends below the screen. Otherwise an overflowing
                     // bottom panel moves its reported top down into the composer.
                     let top = ui.cursor().top();
+                    let allocated = ui.max_rect().height();
                     let mut child = ui.new_child(egui::UiBuilder::new().id_salt("compact-composer"));
                     composer_and_status(&mut child);
                     let mut used = child.min_rect();
+                    let natural_height = used.height();
                     used.max.y = used.max.y.min(top + space.height);
+                    if compact_lane {
+                        let key = composer_id.with("compact-lane-panel-height");
+                        let changed = ui.data_mut(|data| {
+                            let prior = data.get_temp::<f32>(key);
+                            data.insert_temp(key, natural_height);
+                            prior.is_none_or(|prior| (prior - natural_height).abs() > 0.5)
+                        });
+                        // Recovering from an extremely short viewport can release
+                        // the previous cap without changing the intrinsic height.
+                        if changed || (used.height() - allocated).abs() > 0.5 {
+                            redraw_compact_lane(ui, "lane composer and status height changed");
+                        }
+                    }
                     ui.advance_cursor_after_rect(used);
                 } else {
                     composer_and_status(ui);
@@ -526,6 +565,23 @@ pub fn show(
                 // must not push the input below the viewport when the keyboard opens.
                 // Give the header at most half of what remains, leaving the questions their
                 // least share of the conversation (and at least a finger's height).
+                if lane_summary_shown {
+                    if ui.available_height() < TOUCH_TARGET {
+                        redraw_compact_lane(ui, "lane summary is waiting for the composer panel");
+                    } else {
+                        let phase = thread_phase(io.cache, &thread, root, activity);
+                        let stalled = io.cache.threads.get(thread.as_str())
+                            .is_some_and(|view| view.lane_delivery_scan_stalled);
+                        compact_lane::lane_summary(
+                            ui,
+                            lane.as_ref().map(|(_, card)| card),
+                            phase,
+                            stalled,
+                            &mut open.header,
+                            |ui| compact_lane::stop(ui, stop.as_ref(), !io.sync_shown, effects),
+                        );
+                    }
+                }
                 let remaining = ui.available_height();
                 let header_room = if questions.is_empty() {
                     remaining * 0.5
@@ -543,7 +599,12 @@ pub fn show(
                         room
                     }
                 };
-                if header_room > 0.0 {
+                let header_room = if lane_question_row {
+                    header_room.min((remaining - TOUCH_TARGET - ui.spacing().item_spacing.y).max(0.0))
+                } else {
+                    header_room
+                };
+                if header_room > 0.0 && (!compact_lane || open.header) {
                     egui::ScrollArea::vertical()
                         .id_salt("conversation-header")
                         .min_scrolled_height(0.0)
@@ -566,6 +627,11 @@ pub fn show(
                 let share = |part: f32| remaining - conversation_height * part;
                 share(questions::card::DOCK_MAX)
                     .max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
+            };
+            let band_room = if lane_question_row {
+                band_room.min(remaining - TOUCH_TARGET)
+            } else {
+                band_room
             };
             if band_shown {
                 egui::Panel::bottom(composer_id.with("progress"))
@@ -595,13 +661,27 @@ pub fn show(
                     });
             }
             if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
-                egui::Panel::bottom(composer_id.with("legacy-questions"))
+                let panel = egui::Panel::bottom(composer_id.with("legacy-questions"))
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(flush(SP_1 as i8, 0))
-                    .show(ui, |ui| questions::card::legacy_notice(ui, io.cache, Some(&thread)));
+                    .frame(flush(SP_1 as i8, 0));
+                let panel = if lane_question_row {
+                    panel.max_size((ui.available_height() - TOUCH_TARGET).max(0.0))
+                } else {
+                    panel
+                };
+                panel.show(ui, |ui| questions::card::legacy_notice(ui, io.cache, Some(&thread)));
             }
-            if !questions.is_empty() {
+            let question_row_ready = lane_question_row && ui.available_height() >= TOUCH_TARGET;
+            if lane_question_row && !question_row_ready {
+                redraw_compact_lane(ui, "lane question row is waiting for the footer panels");
+            }
+            // An already opened dock must still lay out its fields when the keyboard
+            // clips it. A closed dock has no fields: omit it rather than paint part
+            // of a touch target beside the warning and Send.
+            if !questions.is_empty()
+                && (!compact_lane || open.questions || question_row_ready)
+            {
                 // Read once the composer, the band and the notice have their height: inside its
                 // panel the height is the panel's own, from the last frame. The questions never
                 // take more than this, so the composer is never pushed out.
@@ -615,13 +695,28 @@ pub fn show(
                     // A bottom panel clips to its previous size by default. The scroll area
                     // must use the same height as the panel, including when the keyboard
                     // reduces the viewport, or its scroll range stops short of the clipped end.
-                    let room = room.max(TOUCH_TARGET).min(ui.available_height().max(0.0));
+                    let room = if compact_lane && !open.questions {
+                        TOUCH_TARGET.min(limit)
+                    } else {
+                        room.max(TOUCH_TARGET).min(limit)
+                    };
                     panel = panel.exact_size(room);
                     room
                 } else {
                     room
                 };
                 panel.show(ui, |ui| {
+                    if compact_lane {
+                        let was_open = open.questions;
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        questions::card::lane_disclosure(ui, &questions, &mut open.questions);
+                        if was_open != open.questions {
+                            ui.ctx().request_discard("lane question disclosure changed");
+                        }
+                        if !open.questions {
+                            return;
+                        }
+                    }
                     let view = questions::card::CardView {
                         cache: io.cache,
                         connected: io.connected,
@@ -629,8 +724,8 @@ pub fn show(
                         place: "conversation",
                     };
                     let room = questions::card::DockRoom {
-                        height: room,
-                        limit,
+                        height: if compact_lane { (room - TOUCH_TARGET).max(0.0) } else { room },
+                        limit: if compact_lane { (limit - TOUCH_TARGET).max(0.0) } else { limit },
                     };
                     questions::card::dock(ui, &mut pane.questions, &view, &questions, &room, effects);
                 });
@@ -640,6 +735,9 @@ pub fn show(
                 && let Some(choice) = pull_request_widgets::bar(ui, &bar.view, conversation_height)
             {
                 effects.push(Effect::PullRequest(bar.action(choice)));
+            }
+            if compact_lane {
+                open.store(ui, disclosure_id);
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -655,6 +753,11 @@ pub fn show(
                 });
         });
     });
+}
+
+fn redraw_compact_lane(ui: &Ui, reason: &'static str) {
+    ui.ctx().request_discard(reason);
+    ui.ctx().request_repaint();
 }
 
 /// A run tab and the phase its badge follows with whether it is unread.
@@ -992,6 +1095,7 @@ fn header(
     role: ComposerRole,
     effects: &mut Vec<Effect>,
 ) {
+    let compact_lane = compact_lane::enabled(ui, io.cache, thread);
     let title = io
         .cache
         .threads
@@ -1054,7 +1158,7 @@ fn header(
                             thread.clone(),
                         )));
                     }
-                    if let Some(stop) = stop.filter(|stop| stop.expected == ObservedStop::RootOnly) {
+                    if let Some(stop) = stop.filter(|stop| !compact_lane && stop.expected == ObservedStop::RootOnly) {
                         if ui
                             .add_enabled(!io.sync_shown, stop_button())
                             .on_hover_text(
@@ -1083,11 +1187,13 @@ fn header(
                             }),
                         ))));
                     }
-                    let response = fill_label(ui, h3(title), ROW_DENSE, egui::Sense::hover());
-                    let label = format!("Thread: {title}");
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Label, true, &label)
-                    });
+                    if !compact_lane {
+                        let response = fill_label(ui, h3(title), ROW_DENSE, egui::Sense::hover());
+                        let label = format!("Thread: {title}");
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Label, true, &label)
+                        });
+                    }
                 });
             });
             let usage = io.thread_usage.filter(|usage| &usage.thread == thread);
@@ -1552,62 +1658,19 @@ fn status_strip(
     activity: Activity,
     shown: StatusUsage<'_>,
 ) {
-    let StatusUsage { usage, wall, now } = shown;
     let current = current_root(cache, thread, root).filter(|run| &run.thread == thread);
-    let usage = usage.filter(|usage| &usage.thread == thread);
-    let latest = usage
-        .and_then(|usage| usage.current_root_latest.as_ref())
-        .filter(|latest| root.or_else(|| current.map(|run| &run.id)) == Some(&latest.run))
-        .map_or_else(Default::default, |latest| latest.latest);
-    let average = usage.map_or_else(Default::default, |usage| usage.conversation_average);
-    let main_agent = usage.map(|usage| &usage.conversation);
     ui.horizontal_wrapped(|ui| {
         ui.add_space(SP_2);
         let phase = thread_phase(cache, thread, root, activity);
         phase_circle(ui, phase);
         let state = phase.map_or("New", phase_label);
         ui.label(muted(state).size(FONT_SMALL));
-        metric_detailed(
-            ui,
-            &cost_text(main_agent),
-            &cost_hint("Main agent cost (excludes subagents)", main_agent),
-            false,
-        );
-        metric_detailed(ui, &cache_text(&latest), &cache_hint(main_agent), false);
-        if let Some(notice) = root
-            .or_else(|| current.map(|run| &run.id))
-            .and_then(|run| cache.cache_notices.get(run.as_str()))
-        {
-            let (label, hint) = cache_notice(notice);
-            metric_detailed(ui, &label, &hint, true);
-        }
-        metric_detailed(
-            ui,
-            &format!(
-                "{} (avg {})",
-                rate_text(latest.tokens_per_second_x10),
-                rate_text(average.tokens_per_second_x10),
-            ),
-            RATE_HINT,
-            false,
-        );
-        metric_detailed(
-            ui,
-            &format!(
-                "TTFT {} (avg {})",
-                ttft_text(latest.ttft_ms),
-                ttft_text(average.ttft_ms),
-            ),
-            TTFT_HINT,
-            false,
-        );
-        let (label, hint) = context_metric(current.and_then(|run| run.context));
-        metric_detailed(ui, &label, &hint, false);
+        status_metrics(ui, cache, thread, root, current, &shown);
         // A conversation the core has not seen yet has run for no time; a known one the core
         // has not answered for shows a dash.
         let known = cache.threads.contains_key(thread.as_str());
-        let wall_label = if known || wall.is_some() {
-            wall_text(wall.as_ref(), now)
+        let wall_label = if known || shown.wall.is_some() {
+            wall_text(shown.wall.as_ref(), shown.now)
         } else {
             NEW_CONVERSATION_WALL.to_owned()
         };
@@ -1616,10 +1679,63 @@ fn status_strip(
             ui,
             current.and_then(|run| run.idle_compact_due_at),
         );
-        if wall.is_some_and(|wall| wall.running()) {
+        if shown.wall.is_some_and(|wall| wall.running()) {
             ui.ctx().request_repaint_after(WALL_REPAINT);
         }
     });
+}
+
+fn status_metrics(
+    ui: &mut Ui,
+    cache: &Cache,
+    thread: &ThreadId,
+    root: Option<&RunId>,
+    current: Option<&RunSummary>,
+    shown: &StatusUsage<'_>,
+) {
+    let usage = shown.usage.filter(|usage| &usage.thread == thread);
+    let latest = usage
+        .and_then(|usage| usage.current_root_latest.as_ref())
+        .filter(|latest| root.or_else(|| current.map(|run| &run.id)) == Some(&latest.run))
+        .map_or_else(Default::default, |latest| latest.latest);
+    let average = usage.map_or_else(Default::default, |usage| usage.conversation_average);
+    let main_agent = usage.map(|usage| &usage.conversation);
+    metric_detailed(
+        ui,
+        &cost_text(main_agent),
+        &cost_hint("Main agent cost (excludes subagents)", main_agent),
+        false,
+    );
+    metric_detailed(ui, &cache_text(&latest), &cache_hint(main_agent), false);
+    if let Some(notice) = root
+        .or_else(|| current.map(|run| &run.id))
+        .and_then(|run| cache.cache_notices.get(run.as_str()))
+    {
+        let (label, hint) = cache_notice(notice);
+        metric_detailed(ui, &label, &hint, true);
+    }
+    metric_detailed(
+        ui,
+        &format!(
+            "{} (avg {})",
+            rate_text(latest.tokens_per_second_x10),
+            rate_text(average.tokens_per_second_x10),
+        ),
+        RATE_HINT,
+        false,
+    );
+    metric_detailed(
+        ui,
+        &format!(
+            "TTFT {} (avg {})",
+            ttft_text(latest.ttft_ms),
+            ttft_text(average.ttft_ms),
+        ),
+        TTFT_HINT,
+        false,
+    );
+    let (label, hint) = context_metric(current.and_then(|run| run.context));
+    metric_detailed(ui, &label, &hint, false);
 }
 
 #[cfg(test)]
