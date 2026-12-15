@@ -552,6 +552,7 @@
               exit 1
             fi
           '';
+          meta.license = productLicense;
         };
         # What a finished core carries of the dist, read from the very table it would serve
         # (`--print-web-ui-digest`), against the dist it was built from; and that its Web
