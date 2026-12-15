@@ -21,8 +21,8 @@ pub fn render_issue_draft(c: &ImprovementCandidate) -> String {
     )
 }
 
-/// Comment-marked mirror of implementation_issue_packet/acceptance_criteria from
-/// the repository packet shape. This is Markdown review material, NOT packet.yaml.
+/// Comment-marked Markdown review draft with an illustrative implementation-issue
+/// and acceptance-criteria structure. It is not a canonical or approved record.
 pub fn render_packet_draft(c: &ImprovementCandidate) -> String {
     // JSON strings are valid YAML quoted scalars; indent every evidence line so
     // candidate content cannot inject fields or a canonical-packet claim.

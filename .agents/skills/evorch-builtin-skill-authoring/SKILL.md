@@ -126,7 +126,7 @@ scripts/check-cache-contracts.sh
 
 新規の結合テストを作った場合は、そのtargetも実行する。キャッシュに影響するシナリオは `scripts/check-cache-contracts.sh` の対象へ追加し、既存契約を弱めない。
 
-この開発専用skill自体も、frontmatter、repoスコープでの発見・本文読み込み、builtinに混入しないことを `crates/runtime/tests/repo_skill_authoring.rs` で検証する。
+この開発専用skill自体も、frontmatter、repo-agentsスコープ（repo `.agents/skills`）での発見・本文読み込み、builtinに混入しないことを `crates/runtime/tests/repo_skill_authoring.rs` で検証する。
 
 ## 完了条件
 

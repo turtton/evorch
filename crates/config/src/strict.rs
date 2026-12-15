@@ -291,14 +291,14 @@ pub(crate) const CREDENTIAL_MESSAGE: &str = "plaintext credential value must not
 
 /// 廃止済みのセクションが残っていれば、削除が必要なことを示して拒否する。
 ///
-/// `[ownership]` は ADR 0045 のプロセス間所有権の設定で、単一 core 化で
-/// 機構ごと廃止された。黙って無視も自動書き換えもしない。
+/// `[ownership]` は ADR 0024 で導入された旧プロセス間所有権の設定で、
+/// ADR 0045 の単一 core 化で機構ごと廃止された。黙って無視も自動書き換えもしない。
 fn reject_removed_sections(root: &toml::value::Table) -> Result<(), ConfigError> {
     if root.contains_key("ownership") {
         return Err(ConfigError::InvalidField {
             path: "ownership".to_owned(),
-            message: "the [ownership] section was removed together with inter-process thread \
-                      ownership (ADR 0045); delete the whole [ownership] section from the config file"
+            message: "the [ownership] section was removed with the ADR 0024 inter-process thread \
+                      ownership mechanism (removed by ADR 0045); delete the whole [ownership] section from the config file"
                 .to_owned(),
         });
     }
