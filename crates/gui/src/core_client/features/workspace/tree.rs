@@ -4,6 +4,7 @@
 //! What the core does not say is approximated, never invented:
 //! - a thread hangs under its lead when it is a lane (`ThreadSummary::lead_thread`),
 //!   otherwise under `ThreadDetail::parent_thread`;
+//! - a detached lane whose family is itself is displayed as a root;
 //! - a rewind replaces its source, so a version group shows one member: the one no
 //!   other rewind points to (the newest of several);
 //! - a thread whose detail is not read yet is a root titled by its summary.
@@ -229,11 +230,20 @@ pub fn project_tree<'a>(
     // A thread hangs under its version root's parent, shown as that group's version.
     let display_parent = |id: &'a str| -> Option<&'a str> {
         let root = roots[id];
-        let parent = threads[root]
-            .lead_thread
-            .as_ref()
-            .or_else(|| detail(root).and_then(|d| d.parent_thread.as_ref()))?
-            .as_str();
+        let summary = threads[root];
+        let parent = match summary.lead_thread.as_ref() {
+            Some(lead) => lead,
+            // A detached lane is a top-level thread of its own family (ADR 0044 §10).
+            None if summary.lane
+                && detail(root)
+                    .and_then(|d| d.family.as_ref())
+                    .is_some_and(|family| family.as_str() == root) =>
+            {
+                return None;
+            }
+            None => detail(root).and_then(|d| d.parent_thread.as_ref())?,
+        }
+        .as_str();
         Some(match threads.get_key_value(parent) {
             Some((&parent, _)) => shown_version(parent),
             None => parent,
@@ -741,6 +751,67 @@ mod tests {
             ]
         );
         assert!(tree.main[0].0.display_root && !tree.main[1].0.display_root);
+    }
+
+    // Given: a detached lane with a readable self-family detail and a failed run
+    // When: the main sidebar tree is built
+    // Then: it is a root with no running family, so Archive and Pin are available
+    #[test]
+    fn detached_failed_lane_is_a_root_with_archive_and_pin_available() {
+        let mut world = World::new(&[("lane", 1)]);
+        world.cache.threads.get_mut("lane").unwrap().lane = true;
+        let failed = run("lane-run", "lane", RunPhase::Failed);
+        world.cache.runs.insert("lane-run".into(), failed.clone());
+        world.detail(ThreadDetail {
+            root_run: Some(failed.id),
+            ..detail("lane")
+        });
+
+        let tree = world.tree();
+
+        assert_eq!(shape(&tree.main), [("lane", 0)]);
+        let lane = find(&tree.main, "lane");
+        assert!(lane.display_root && lane.detail_known);
+        assert_eq!(lane.status, RowStatus::Failed);
+        assert!(!lane.archived && !lane.family_running);
+    }
+
+    // Given: an archived detached lane with a readable self-family detail
+    // When: the archived sidebar tree is built
+    // Then: the lane is a root, where Restore is available
+    #[test]
+    fn archived_detached_lane_is_a_root_in_the_archived_tree() {
+        let mut world = World::new(&[("lane", 1)]);
+        world.cache.threads.get_mut("lane").unwrap().lane = true;
+        world.detail(ThreadDetail {
+            archived: true,
+            ..detail("lane")
+        });
+
+        let tree = world.tree();
+
+        assert_eq!(shape(&tree.archived), [("lane", 0)]);
+        let lane = find(&tree.archived, "lane");
+        assert!(lane.display_root && lane.detail_known && lane.archived);
+    }
+
+    // Given: a lane-flagged thread whose lead is unknown but whose family is the lead's
+    // When: its detail still reports the origin as parent
+    // Then: the unreadable lead ledger does not make it a top-level detached lane
+    #[test]
+    fn lane_with_lead_family_stays_nested_when_its_lead_ledger_is_unreadable() {
+        let mut world = World::new(&[("lead", 2), ("lane", 1)]);
+        world.cache.threads.get_mut("lane").unwrap().lane = true;
+        world.detail(detail("lead")).detail(ThreadDetail {
+            family: Some(ThreadId::new("lead").unwrap()),
+            parent_thread: Some(ThreadId::new("lead").unwrap()),
+            ..detail("lane")
+        });
+
+        let tree = world.tree();
+
+        assert_eq!(shape(&tree.main), [("lead", 0), ("lane", 1)]);
+        assert!(!find(&tree.main, "lane").display_root);
     }
 
     // Given: a root rewound once, whose rewound-away version has a fork
