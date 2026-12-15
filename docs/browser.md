@@ -263,10 +263,10 @@ This section covers two different things. Keep them apart:
 - **What the user can do.**
   - Input: mouse, wheel, keys and IME are forwarded. A host paste is not
     forwarded: the page never reads the host clipboard (ADR 0034).
-  - Copy: Ctrl+C on a selection in the pane or live card copies to the host
-    clipboard. The GUI receives text from headless CEF and writes it through
-    the same clipboard backend as other GUI panes. The native CEF context menu
-    remains disabled.
+  - Copy: Ctrl+C on a selection in the pane or live card copies that selection
+    to the host clipboard. The GUI asks headless CEF for the selected text only
+    on that explicit shortcut; a script's clipboard write cannot reach the
+    host. The native CEF context menu remains disabled.
   - The page follows the size of the pane.
   - Capture, Notices (the requests the offline policy blocked, and the dialogs
     the page opened), and Inspect (Layout, Accessibility, DOM).

@@ -10,7 +10,7 @@
 //! `EVORCH_CEF_HELPER`).
 //!
 //! ```text
-//! evorch-renderer --cache-dir <absolute dir> [--log-file <file>] [--forward-copies]
+//! evorch-renderer --cache-dir <absolute dir> [--log-file <file>]
 //! ```
 //!
 //! `--cache-dir` is the CEF profile root; give every helper its own. Exit code
@@ -29,13 +29,11 @@ use renderer_ipc::{ExitReason, ServeConfig, serve};
 struct Args {
     cache_dir: PathBuf,
     log_file: Option<PathBuf>,
-    forward_copies: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut cache_dir = None;
     let mut log_file = None;
-    let mut forward_copies = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let mut value = |name: &str| {
@@ -46,7 +44,6 @@ fn parse_args() -> Result<Args, String> {
         match flag.to_str() {
             Some("--cache-dir") => cache_dir = Some(value("--cache-dir")?),
             Some("--log-file") => log_file = Some(value("--log-file")?),
-            Some("--forward-copies") => forward_copies = true,
             _ => return Err(format!("unknown argument {flag:?}")),
         }
     }
@@ -57,7 +54,6 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         cache_dir,
         log_file,
-        forward_copies,
     })
 }
 
@@ -103,7 +99,7 @@ fn main() -> ExitCode {
         channels.control,
         channels.frames,
         ServeConfig::default(),
-        |ctx| backend::CefBackend::start(ctx, config, args.forward_copies),
+        |ctx| backend::CefBackend::start(ctx, config),
     );
     eprintln!("evorch-renderer: stopped: {reason:?}");
     match reason {

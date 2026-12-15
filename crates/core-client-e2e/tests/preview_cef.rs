@@ -384,6 +384,7 @@ async fn drive(window: &mut Window) {
         "the page got through an isolation probe"
     );
     let width = reported_width(window).expect("the page reports its width");
+    let clipboard = window.record_clipboard();
 
     say("drive: click, paste, key, text");
     click_page(window);
@@ -392,7 +393,7 @@ async fn drive(window: &mut Window) {
     window.harness.event(egui::Event::Text("k".into()));
     window.harness.run_steps(4);
     inspect_until(window, |w| {
-        ["click=yes", "key=k", "typed="]
+        ["click=yes", "key=k", "typed=", "clipwrite=ok"]
             .iter()
             .all(|report| shows(w, report))
     })
@@ -400,11 +401,18 @@ async fn drive(window: &mut Window) {
     // The paste came first and was not forwarded: the only text the page got is the typed one.
     assert!(shows(window, "typed=k"));
     assert!(!shows(window, "pasted"));
+    assert!(
+        clipboard.lock().unwrap().is_empty(),
+        "a page script wrote to the OS clipboard"
+    );
 
     say("drive: copy the selected text");
     click_page(window); // The fixture selects the existing input value on click.
     window.harness.event(egui::Event::Copy);
-    assert_eq!(window.clipboard_text().await, "k");
+    window
+        .until(|_| !clipboard.lock().unwrap().is_empty())
+        .await;
+    assert_eq!(clipboard.lock().unwrap().as_slice(), ["k"]);
 
     say("drive: resize");
     window.harness.set_size(egui::vec2(900.0, 1500.0));

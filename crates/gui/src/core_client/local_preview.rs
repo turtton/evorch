@@ -844,12 +844,6 @@ impl Worker {
             }
         }
         for (&id, slot) in &state.tabs {
-            if let Some(text) = client.wait_clipboard(id, Some(Duration::ZERO))
-                && slot.wanted()
-            {
-                slot.output.lock().unwrap().clipboard = Some(text);
-                changed = true;
-            }
             if let Some(frame) = client.wait_frame_for(id, Some(Duration::ZERO))
                 && slot.visible
                 && slot.streaming
@@ -980,9 +974,18 @@ impl Worker {
                 };
                 Ok(Update::Action(result.map_err(Error::from)))
             }
+            Work::Input(Input::CopySelection) => match client.copy_selection(tab, CDP_TIMEOUT_MS) {
+                Ok(text) if !text.is_empty() => Ok(Update::Clipboard(text)),
+                Ok(_) => return false,
+                Err(error) => {
+                    tracing::debug!(%error, "GUI preview copy did not complete");
+                    return false;
+                }
+            },
             Work::Input(input) => {
-                let (method, params) = input.cdp();
-                if let Err(error) = client.cdp(tab, method, params, CDP_TIMEOUT_MS) {
+                if let Some((method, params)) = input.cdp()
+                    && let Err(error) = client.cdp(tab, method, params, CDP_TIMEOUT_MS)
+                {
                     // Never resend input whose effect cannot be known.
                     tracing::debug!(%error, "GUI preview input did not complete");
                 }
@@ -1064,6 +1067,7 @@ enum Update {
     Resized(Viewport),
     Streaming(bool),
     Action(Result<ActionResult, Error>),
+    Clipboard(String),
 }
 
 fn commit_update(shared: &Shared, tab: TabId, update: Update) {
@@ -1081,6 +1085,11 @@ fn commit_update(shared: &Shared, tab: TabId, update: Update) {
             }
             Update::Resized(viewport) => out.status = Status::Ready(viewport),
             Update::Action(result) => out.action = ActionState::Done(result),
+            Update::Clipboard(text) => {
+                if slot.wanted() {
+                    out.clipboard = Some(text);
+                }
+            }
         }
     }
 }
