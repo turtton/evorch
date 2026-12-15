@@ -2723,7 +2723,7 @@ async fn a_wrap_after_the_caret_does_not_shift_the_first_line() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
     let page = open_mobile_lane(&fixture, 390, 844).await;
     resize_visual_viewport(&page, 171).await;
-    let text = "Could you help me with this bug? It is clipp\ntest";
+    let text = "Could you help me with this\ntest";
     page.execute(InsertTextParams::new(text)).await.unwrap();
     until_stored(&page, DRAFT, Some(text)).await;
     until_js(
@@ -2747,7 +2747,7 @@ async fn a_wrap_after_the_caret_does_not_shift_the_first_line() {
     )
     .await;
     // The extra text wraps the far end of the first line, not the caret itself.
-    let prefix = "More words: ";
+    let prefix = "Could you help me with this ";
     page.execute(InsertTextParams::new(prefix)).await.unwrap();
     let draft = format!("{prefix}{text}");
     until_stored(&page, DRAFT, Some(&draft)).await;
