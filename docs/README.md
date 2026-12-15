@@ -70,7 +70,7 @@ that are missing belong to removed ADRs.
 - [0042](adr/0042-event-driven-waits.md) Make shell poll and Orchestrator wait return only when an event occurs
 - [0043](adr/0043-pull-request-integration.md) The harness fetches the state of PRs linked to a thread and uses it for display, notification and review
 - [0044](adr/0044-lane-threads.md) Manage lanes as independent Orchestrator threads
-- [0045](adr/0045-single-core-and-client-protocol.md) One core process, with GUI, Web and CLI as clients of a common protocol
+- [0045](adr/0045-single-core-and-client-protocol.md) One core process, with GUI, Web, and CLI as clients of a common protocol
 - [0046](adr/0046-development-roles-and-review-rounds.md) Self-review plans and implementations, and use an opposing model for the final verdict on implementations
 - [0047](adr/0047-project-discord-integration.md) Notify a dedicated intake of new project Discord messages, limiting reading and replies to dedicated tools
 - [0048](adr/0048-claude-subscription-agent-sdk.md) Move Claude subscription inference to the Claude Agent SDK, and keep tool execution permissions in evorch
