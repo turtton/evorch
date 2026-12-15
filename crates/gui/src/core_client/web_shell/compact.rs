@@ -740,7 +740,15 @@ fn threads(
         *menu_thread = open_menu;
     }
     if let Some(target) = menu_thread.as_ref() {
-        let menu_id = ui.make_persistent_id(("web-thread-menu", project, target));
+        let (pinned, archived) = workspace.map_or((false, false), |w| {
+            let model = w.model();
+            (
+                model.pinned(target.as_str()),
+                model.archived(target.as_str()),
+            )
+        });
+        // A row move keeps the same actions; changing between Pin and Restore does not.
+        let menu_id = ui.make_persistent_id(("web-thread-menu", project, target, archived));
         if let Some(thread) = cache
             .threads
             .get(target.as_str())
@@ -761,13 +769,6 @@ fn threads(
             if let Some(widget) = menu_widget {
                 popup = popup.anchor_widget(widget);
             }
-            let (pinned, archived) = workspace.map_or((false, false), |w| {
-                let model = w.model();
-                (
-                    model.pinned(thread.id.as_str()),
-                    model.archived(thread.id.as_str()),
-                )
-            });
             popup.show(|ui| {
                 thread_menu(
                     ui,

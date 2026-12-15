@@ -2860,6 +2860,64 @@ mod rows_by_identity {
     }
 
     #[test]
+    fn a_row_menu_closes_if_its_thread_becomes_archived_before_release() {
+        let mut screen = web_screen(
+            PHONE,
+            WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+        );
+        screen.settle();
+        open_menu(&mut screen);
+        let pin = screen.harness.get_by_label_contains("Pin").rect().center();
+        screen.harness.hover_at(pin);
+        screen.harness.run();
+        screen.harness.drag_at(pin);
+        screen.harness.run();
+
+        {
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .features
+                .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                    revision: workbench_protocol::wire::Revision(2),
+                }));
+        }
+        let mut sent = screen.settle_with(&|_, reply| {
+            if let WorkspaceReply::ThreadDetail(detail) = reply
+                && detail.thread.as_str() == "thr-1"
+            {
+                detail.archived = true;
+                detail.revision.0 += 1;
+            }
+        });
+        assert!(
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .features
+                .workspace()
+                .unwrap()
+                .model()
+                .archived("thr-1")
+        );
+        assert!(screen.harness.query_by_label_contains("Rename…").is_none());
+        screen.harness.drop_at(pin);
+        screen.harness.run();
+        sent.extend(drain(&mut screen));
+        assert!(!sent.iter().any(|action| matches!(
+            action,
+            Action::Feature(FeatureAction {
+                request: FeatureRequest::Command(Command::Workspace(
+                    WorkspaceCommand::SetFamilyArchived(_)
+                )),
+                ..
+            })
+        )));
+    }
+
+    #[test]
     fn resizing_the_web_dock_keeps_a_rename_without_sending_it() {
         let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
         let wide = egui::vec2(1200.0, 800.0);
