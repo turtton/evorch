@@ -954,6 +954,7 @@ impl BridgeSession {
                 {
                     if let AuthRefusal::NotPlanLogin(auth_kind) = refusal {
                         tracing::warn!(
+                            target: super::AUTH_REFUSAL_LOG_TARGET,
                             auth_kind = ?auth_kind,
                             "the Claude Agent SDK sign-in is not a plan login"
                         );

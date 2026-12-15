@@ -27,6 +27,9 @@ mod signals;
 mod store;
 mod web_search;
 
+/// Stable filter key for the non-secret plan-login refusal diagnostic.
+pub const AUTH_REFUSAL_LOG_TARGET: &str = "providers::claude_agent_sdk::auth_refusal";
+
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 #[cfg(feature = "live-test-endpoints")]
 pub use auxiliary::set_auxiliary_deadline_for_tests;

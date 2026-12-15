@@ -13,6 +13,16 @@ pub(super) enum CompletionRelay {
     RecoveredTerminal,
 }
 
+fn release_reason_kind(reason: Option<&str>) -> &'static str {
+    match reason {
+        None => "none",
+        Some(reason) if reason == event_bus::CANCELLED_REASON => "cancelled",
+        Some(reason) if reason.contains("the sign-in is not a plan login") => "auth_refusal",
+        Some(reason) if reason.contains("panicked:") => "panicked",
+        Some(_) => "other",
+    }
+}
+
 impl CompletionRelay {
     fn automatic(&self) -> bool {
         match self {
@@ -297,8 +307,10 @@ impl AgentRuntime {
         let Some(child) = runs.get_mut(&run_id) else {
             tracing::warn!(%run_id, ?to, "publishing terminal event for run missing from registry");
             tracing::debug!(
+                target: super::RELEASE_RUN_LOG_TARGET,
                 %run_id,
-                reason = ?reason.as_deref(),
+                to = ?to,
+                reason_kind = release_reason_kind(reason.as_deref()),
                 "releasing Claude Agent SDK run"
             );
             providers::provider::release_agent_sdk_run(&run_id.to_string());
@@ -316,8 +328,10 @@ impl AgentRuntime {
         }
         // The run is over: its SDK session, process group and transcript copy go with it.
         tracing::debug!(
+            target: super::RELEASE_RUN_LOG_TARGET,
             %run_id,
-            reason = ?reason.as_deref(),
+            to = ?to,
+            reason_kind = release_reason_kind(reason.as_deref()),
             "releasing Claude Agent SDK run"
         );
         providers::provider::release_agent_sdk_run(&run_id.to_string());
