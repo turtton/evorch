@@ -2188,6 +2188,9 @@ mod tests {
         cache.threads.insert(
             "thr".into(),
             ThreadSummary {
+                archived: false,
+                pinned: false,
+                tree: None,
                 id: ThreadId::new("thr").unwrap(),
                 project: ProjectId::new("p").unwrap(),
                 title: "thr".into(),

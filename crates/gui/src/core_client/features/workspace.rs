@@ -78,6 +78,12 @@ const MAX_BUSY_RETRIES: u8 = 5;
 const THREAD_RENAME_FIELD: &str = "thread-rename";
 const CATEGORY_NAME_FIELD: &str = "category-name";
 
+struct ThreadRename {
+    thread: String,
+    original: String,
+    text: String,
+}
+
 /// What the user asked for on a thread, to be sent once its revision is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
@@ -186,7 +192,6 @@ pub enum Outgoing {
 pub struct SidebarModel {
     pub families: BTreeMap<String, FamilyView>,
     pub details: BTreeMap<String, ThreadDetail>,
-    pub(in crate::core_client) archive_revision: super::super::cache::Revision,
     /// Trust and allowed directories of the projects asked about.
     pub access: BTreeMap<String, ProjectAccessView>,
     /// The projects as last listed; until then the snapshot's are shown.
@@ -200,10 +205,7 @@ impl SidebarModel {
         self.families.get(key.as_str())
     }
 
-    pub fn archived(&self, thread: &str) -> bool {
-        self.details.get(thread).is_some_and(|d| d.archived)
-    }
-
+    #[cfg(test)]
     pub fn pinned(&self, thread: &str) -> bool {
         self.details.get(thread).is_some_and(|d| d.pinned)
     }
@@ -281,6 +283,7 @@ enum Dialog {
 /// What a frame of the sidebar asked for, applied once it is drawn.
 #[derive(Debug, Default)]
 struct Requests {
+    details: Vec<String>,
     navigations: Vec<Navigation>,
     asks: Vec<(String, Intent)>,
     trust: Vec<(String, TrustLevel)>,
@@ -376,7 +379,7 @@ pub struct WorkspaceFeature {
     refreshing: bool,
     notice: Option<String>,
     /// The thread whose title is being edited, and the text typed so far.
-    renaming: Option<(String, String)>,
+    renaming: Option<ThreadRename>,
     /// The rename field takes the keyboard focus when it next appears.
     focus_rename: bool,
     /// The pages of the family list read so far, until the last one arrives.
@@ -395,6 +398,7 @@ pub struct WorkspaceFeature {
     last_state: BTreeMap<String, RunState>,
     /// Threads with a working run at the last pass, to refuse archiving their family.
     working: BTreeSet<String>,
+    working_families: BTreeSet<ThreadId>,
     /// Details and accesses that may be out of date. They stay shown until the fresh
     /// one replaces them, but nothing is decided on them.
     refetch_details: BTreeSet<String>,
@@ -408,10 +412,6 @@ pub struct WorkspaceFeature {
     /// for again until the core reports a change or the snapshot is replaced, so they cannot
     /// keep the detail queries at their cap every pass.
     absent_details: BTreeSet<String>,
-    /// The thread the sidebar last asked a detail for. Each pass goes on from the one after
-    /// it, wrapping round, and a change does not reset it: whatever needs a detail, unread,
-    /// out of date or NotFound before, takes its turn in the same round.
-    detail_cursor: Option<String>,
     refetch_access: BTreeSet<String>,
     /// Projects whose access stayed `Busy` through every retry. Like `absent_details`, they
     /// are not asked for again by a pass of the sidebar until the core reports a change,
@@ -1189,15 +1189,7 @@ impl WorkspaceFeature {
 
     /// Whether `thread` or a member of `family` had a working run at the last pass.
     fn family_works(&self, thread: &str, family: &FamilyView) -> bool {
-        self.working.iter().any(|member| {
-            member == thread
-                || self
-                    .model
-                    .details
-                    .get(member)
-                    .and_then(|detail| detail.family.as_ref())
-                    .is_some_and(|key| *key == family.key)
-        })
+        self.working.contains(thread) || self.working_families.contains(&family.key)
     }
 
     /// Reads the detail and the family list again of a lane that was detached after its detail
@@ -1225,9 +1217,13 @@ impl WorkspaceFeature {
             {
                 continue;
             }
-            self.detached_reread.insert(id.clone(), summary.revision);
             self.refetch_details.insert(id.clone());
-            self.stale = true;
+            // With no background sweep, queue this specific reread. If the
+            // detail slots are full, don't consume this revision yet.
+            if self.ask_detail(id, DETAILS_IN_FLIGHT) {
+                self.detached_reread.insert(id.clone(), summary.revision);
+                self.stale = true;
+            }
         }
     }
 
@@ -1268,8 +1264,13 @@ impl WorkspaceFeature {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        self.working_families = self
+            .working
+            .iter()
+            .filter_map(|id| cache.threads.get(id)?.tree.as_ref()?.family.clone())
+            .collect();
         for id in cache.threads.keys() {
-            let state = tree::run_state(cache, &self.model, id);
+            let state = tree::run_state(cache, id);
             let before = self.last_state.insert(id.clone(), state);
             match state {
                 RunState::Running => {
@@ -1539,9 +1540,6 @@ impl WorkspaceFeature {
                 }
                 self.refetch_details.remove(&thread);
                 self.refetch_model_choices.remove(&thread);
-                if self.model.archived(&thread) != detail.archived {
-                    self.model.archive_revision = super::super::cache::next_view_revision();
-                }
                 self.model.details.insert(thread.clone(), *detail);
                 if self.intents.contains_key(&thread) {
                     self.send_intent(&thread);
@@ -1561,14 +1559,7 @@ impl WorkspaceFeature {
                     Some(CommandResult::Workspace(WorkspaceResult::Rejected(rejection))) => {
                         self.notice = Some(rejection_text(rejection));
                         // Whatever it was decided on is not current any more.
-                        if self
-                            .model
-                            .details
-                            .remove(&thread)
-                            .is_some_and(|detail| detail.archived)
-                        {
-                            self.model.archive_revision = super::super::cache::next_view_revision();
-                        }
+                        self.model.details.remove(&thread);
                         self.refresh_after_thread_command(&thread, model_choice);
                     }
                     _ => self.notice = Some("the core answered something unexpected".into()),
@@ -1959,14 +1950,18 @@ impl Feature for WorkspaceFeature {
         let mut requests = Requests::default();
         self.ensure_role_profile();
         self.ensure_discord_form(ctx.cache());
-        // The compact shell has its own selector. Keep the background reads (including the
-        // archive flags used by that selector) without laying out the invisible desktop tree.
+        // The compact shell has its own selector. Do not lay out the invisible desktop tree.
         if ui.is_visible() || !crate::core_client::web_shell::compact(ui.ctx()) {
             self.draw_sidebar(ui, ctx, &mut requests);
         } else {
             use crate::core_client::web_shell::dom::suspend_line;
-            if let Some((_, text)) = &mut self.renaming {
-                suspend_line(ui.ctx(), THREAD_RENAME_FIELD, text, &mut self.focus_rename);
+            if let Some(edit) = &mut self.renaming {
+                suspend_line(
+                    ui.ctx(),
+                    THREAD_RENAME_FIELD,
+                    &mut edit.text,
+                    &mut self.focus_rename,
+                );
             }
             if let Some(edit) = &mut self.layout.name_edit {
                 suspend_line(
@@ -1987,6 +1982,7 @@ impl Feature for WorkspaceFeature {
             self.draw_dialog(ui.ctx(), &mut requests);
         }
         let Requests {
+            details,
             navigations,
             asks,
             trust,
@@ -2028,6 +2024,9 @@ impl Feature for WorkspaceFeature {
                 self.notice = Some(crate::core_client::NOT_SENT_SYNCING.into());
             }
         } else {
+            for thread in details {
+                self.want_detail(&thread);
+            }
             for (project, intent) in project {
                 self.ask_project(&project, intent);
             }
@@ -2059,15 +2058,9 @@ impl WorkspaceFeature {
         self.reread_detached_lanes(ctx.cache());
         self.refresh_if_stale();
         self.want_selection(ctx.selection(), ctx.cache());
-        let threads: Vec<String> = ctx.cache().threads.keys().cloned().collect();
-        let start = self
-            .detail_cursor
-            .as_ref()
-            .map_or(0, |last| threads.partition_point(|thread| thread <= last));
-        for thread in threads[start..].iter().chain(&threads[..start]) {
-            if self.ask_detail(thread, DETAILS_IN_FLIGHT) {
-                self.detail_cursor = Some(thread.clone());
-            }
+        // An explicit operation can wait for a detail slot. Listing threads never needs one.
+        for thread in self.intents.keys().cloned().collect::<Vec<_>>() {
+            self.want_detail(&thread);
         }
         let projects: Vec<String> = self
             .model
@@ -3394,6 +3387,9 @@ mod tests {
 
     fn summary(id: &str, state: ThreadState) -> workbench_protocol::views::ThreadSummary {
         workbench_protocol::views::ThreadSummary {
+            archived: false,
+            pinned: false,
+            tree: None,
             id: thread(id),
             project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
             title: id.into(),
@@ -3811,57 +3807,93 @@ mod tests {
         assert!(harness.query_by_label("New project").is_some());
     }
 
-    // Given: twenty threads in project p, so the first pass, which asks for p's access,
-    //        leaves the detail queries at their cap
-    // When: the last of the threads is selected
-    // Then: the next pass asks for its detail anyway
     #[test]
-    fn the_selected_thread_is_asked_for_past_the_other_threads() {
+    fn listing_many_threads_does_not_read_their_details() {
+        for invisible in [false, true] {
+            let mut harness = screen(invisible);
+            for n in 0..2000 {
+                let id = format!("t{n:04}");
+                harness
+                    .state_mut()
+                    .cache
+                    .threads
+                    .insert(id.clone(), summary(&id, ThreadState::Idle));
+            }
+            harness.run();
+            assert!(detail_asks(harness.state_mut()).is_empty());
+            harness.state_mut().selection = showing(Some("t1999"));
+            harness.run();
+            let asks = detail_asks(harness.state_mut());
+            assert_eq!(
+                asks.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(),
+                ["t1999"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_selection_has_a_slot_even_with_explicit_details_queued() {
         let mut harness = screen(true);
-        let ids: Vec<String> = (0..20).map(|n| format!("t{n:02}")).collect();
-        for id in &ids {
+        for n in 0..DETAILS_IN_FLIGHT {
+            harness.state_mut().feature.want_detail(&format!("t{n}"));
+        }
+        harness
+            .state_mut()
+            .cache
+            .threads
+            .insert("selected".into(), summary("selected", ThreadState::Idle));
+        harness.state_mut().selection = showing(Some("selected"));
+        harness.run();
+        let asks = detail_asks(harness.state_mut());
+        assert_eq!(asks.len(), DETAILS_IN_FLIGHT + 1);
+        assert!(asks.iter().any(|(_, id)| id == "selected"));
+    }
+
+    #[test]
+    #[ignore = "manual native startup measurement; no performance assertion"]
+    fn measure_native_selector_startup() {
+        use workbench_protocol::handshake::ProtocolVersion;
+        let mut harness = screen(false);
+        let protocol = ProtocolVersion::CURRENT.0;
+        let count = 2000;
+        for n in 0..count {
+            let id = format!("t{n:04}");
+            let mut item = serde_json::to_value(summary(&id, ThreadState::Idle)).unwrap();
+            if protocol >= 56 {
+                item["archived"] = (n % 2 == 1).into();
+                item["tree"] = serde_json::json!({"family": id});
+            }
             harness
                 .state_mut()
                 .cache
                 .threads
-                .insert(id.clone(), summary(id, ThreadState::Idle));
+                .insert(id, serde_json::from_value(item).unwrap());
         }
-        harness.run();
-        let asked = |screen: &Screen| -> Vec<Query> {
-            screen
-                .frame
-                .actions
-                .iter()
-                .filter_map(|action| match &action.request {
-                    super::super::FeatureRequest::Query(query) => Some(query.clone()),
-                    super::super::FeatureRequest::Command(_) => None,
-                })
-                .collect()
-        };
-        let details = |queries: &[Query]| -> Vec<String> {
-            queries
-                .iter()
-                .filter_map(|query| match query {
-                    Query::Workspace(WorkspaceQuery::GetThreadDetail(target)) => {
-                        Some(target.thread.as_str().to_owned())
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let first = asked(harness.state());
-        assert!(first.iter().any(|query| matches!(
-            query,
-            Query::Workspace(WorkspaceQuery::GetProjectAccess(target)) if target.project.as_str() == "p"
-        )));
-        assert_eq!(details(&first).len(), DETAILS_IN_FLIGHT);
-        assert!(!details(&first).contains(&ids[19]));
-
-        harness.state_mut().frame.actions.clear();
-        harness.state_mut().selection = showing(Some(&ids[19]));
-        harness.run();
-
-        assert_eq!(details(&asked(harness.state())), [ids[19].clone()]);
+        let start = std::time::Instant::now();
+        let mut details = 0;
+        let mut passes = 0;
+        loop {
+            harness.run();
+            passes += 1;
+            let asks = detail_asks(harness.state_mut());
+            if asks.is_empty() {
+                break;
+            }
+            details += asks.len();
+            for (tag, id) in asks {
+                let mut reply = detail(&id, 1, &id);
+                reply.archived = id[1..].parse::<usize>().unwrap() % 2 == 1;
+                harness.state_mut().feature.reply(tag, detail_reply(reply));
+            }
+            assert!(
+                passes <= count,
+                "a fixture reply did not settle the workspace read"
+            );
+        }
+        eprintln!(
+            "native selector: PV={protocol}, threads={count}, details={details}, passes={passes}, settle_ms={:.2}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
     }
 
     fn detail_asks(screen: &mut Screen) -> Vec<(u64, String)> {
@@ -3887,35 +3919,6 @@ mod tests {
         }))
     }
 
-    // Given: twenty threads the core does not know (more than the detail cap), sorting
-    //        before one the core knows
-    // When: the sidebar is drawn, each pass answering what it asked
-    // Then: the known thread's detail is read, so its row can offer Archive
-    #[test]
-    fn threads_the_core_does_not_know_do_not_starve_the_detail_of_a_later_one() {
-        let mut harness = screen(true);
-        let unknown: Vec<String> = (0..20).map(|n| format!("a{n:02}")).collect();
-        for id in unknown.iter().map(String::as_str).chain(["z"]) {
-            harness
-                .state_mut()
-                .cache
-                .threads
-                .insert(id.into(), summary(id, ThreadState::Idle));
-        }
-        for _ in 0..6 {
-            harness.run();
-            for (tag, id) in detail_asks(harness.state_mut()) {
-                let reply = if id == "z" {
-                    detail_reply(detail("z", 1, "z"))
-                } else {
-                    not_found()
-                };
-                harness.state_mut().feature.reply(tag, reply);
-            }
-        }
-        assert!(harness.state().feature.model().details.contains_key("z"));
-    }
-
     // Given: a thread the core answered NotFound for
     // When: the sidebar is drawn again and again, then the core reports a change
     // Then: it is not asked for again until the change
@@ -3927,6 +3930,7 @@ mod tests {
             .cache
             .threads
             .insert("gone".into(), summary("gone", ThreadState::Idle));
+        harness.state_mut().selection = showing(Some("gone"));
         harness.run();
         let asked = detail_asks(harness.state_mut());
         let [(tag, id)] = asked.as_slice() else {
@@ -3969,6 +3973,7 @@ mod tests {
             .cache
             .threads
             .insert("gone".into(), summary("gone", ThreadState::Idle));
+        harness.state_mut().selection = showing(Some("gone"));
         harness.state_mut().feature.dialog = Some(Dialog::AddProject);
         harness.run();
         let asked = detail_asks(harness.state_mut());
@@ -4008,128 +4013,6 @@ mod tests {
         assert_eq!(feature.notice(), Some("unknown thread"));
     }
 
-    // Given: unknown threads sorting first, sixteen threads whose details a change always
-    //        makes out of date, one thread the core registers only after a few passes, and
-    //        one it knows, with the core reporting a change after every pass
-    // When: the sidebar is drawn, each pass answering what it asked
-    // Then: the details of the later-registered thread and of the known one are both read,
-    //       as every thread that needs a detail takes its turn in the same round
-    #[test]
-    fn a_run_of_changes_does_not_keep_any_thread_from_its_turn() {
-        let mut harness = screen(true);
-        let ids: Vec<String> = (0..20)
-            .map(|n| format!("a{n:02}"))
-            .chain((0..16).map(|n| format!("k{n:02}")))
-            .chain(["m".into(), "z".into()])
-            .collect();
-        for id in &ids {
-            harness
-                .state_mut()
-                .cache
-                .threads
-                .insert(id.clone(), summary(id, ThreadState::Idle));
-            if id.starts_with('k') {
-                harness
-                    .state_mut()
-                    .feature
-                    .model
-                    .details
-                    .insert(id.clone(), detail(id, 1, id));
-            }
-        }
-        for pass in 2..30 {
-            harness.run();
-            for (tag, id) in detail_asks(harness.state_mut()) {
-                let registered = id.starts_with('k') || id == "z" || (id == "m" && pass > 4);
-                let reply = if registered {
-                    detail_reply(detail(&id, 1, &id))
-                } else {
-                    not_found()
-                };
-                harness.state_mut().feature.reply(tag, reply);
-            }
-            harness.state_mut().feature.event(&UiEvent::Workspace(
-                WorkspaceEvent::WorkspaceChanged {
-                    revision: Revision(pass),
-                },
-            ));
-        }
-        let details = &harness.state().feature.model().details;
-        assert!(details.contains_key("m") && details.contains_key("z"));
-    }
-
-    // Given: unknown threads sorting first, sixteen threads whose details a change always
-    //        makes out of date, one thread the core registers only after a few passes, and
-    //        one it knows, with the core reporting a change in the middle of each pass's
-    //        answers (the answers after it are for an older change and are dropped)
-    // When: the sidebar is drawn, the families are listed again, and the answers are given
-    // Then: the details of the later-registered thread and of the known one are both read,
-    //       as no refetch takes a slot without waiting its turn in the round
-    #[test]
-    fn a_change_between_answers_does_not_keep_any_thread_from_its_turn() {
-        let mut harness = screen(true);
-        let ids: Vec<String> = (0..20)
-            .map(|n| format!("a{n:02}"))
-            .chain((0..16).map(|n| format!("k{n:02}")))
-            .chain(["m".into(), "z".into()])
-            .collect();
-        for id in &ids {
-            harness
-                .state_mut()
-                .cache
-                .threads
-                .insert(id.clone(), summary(id, ThreadState::Idle));
-            if id.starts_with('k') {
-                harness
-                    .state_mut()
-                    .feature
-                    .model
-                    .details
-                    .insert(id.clone(), detail(id, 1, id));
-            }
-        }
-        for pass in 2..80u64 {
-            harness.run();
-            let listings: Vec<u64> = harness
-                .state()
-                .frame
-                .actions
-                .iter()
-                .filter_map(|action| match &action.request {
-                    super::super::FeatureRequest::Query(Query::Workspace(
-                        WorkspaceQuery::ListFamilies(_),
-                    )) => Some(action.tag),
-                    _ => None,
-                })
-                .collect();
-            let asks = detail_asks(harness.state_mut());
-            let before_change = (pass % 3) as usize;
-            for (n, (tag, id)) in asks.into_iter().enumerate() {
-                if n == before_change {
-                    harness.state_mut().feature.event(&UiEvent::Workspace(
-                        WorkspaceEvent::WorkspaceChanged {
-                            revision: Revision(pass),
-                        },
-                    ));
-                }
-                let registered = id.starts_with('k') || id == "z" || (id == "m" && pass > 8);
-                let reply = if registered {
-                    detail_reply(detail(&id, 1, &id))
-                } else {
-                    not_found()
-                };
-                harness.state_mut().feature.reply(tag, reply);
-            }
-            for tag in listings {
-                harness.state_mut().feature.reply(tag, families(Vec::new()));
-            }
-        }
-        let details = &harness.state().feature.model().details;
-        assert!(details.contains_key("m") && details.contains_key("z"));
-    }
-
-    /// Lists the families once and answers with `items`, leaving the project listing
-    /// unanswered.
     fn list_families(feature: &mut WorkspaceFeature, items: Vec<FamilyView>) {
         feature.stale = true;
         feature.refresh_if_stale();
@@ -4202,29 +4085,88 @@ mod tests {
     // When: archiving its root is asked, then again once the run ended
     // Then: the first is ignored and the second is sent
     #[test]
-    fn a_family_with_a_working_run_is_not_archived() {
+    fn a_family_with_a_working_lane_is_not_archived_even_without_its_detail() {
         let mut feature = WorkspaceFeature::default();
         feature
             .model
             .families
             .insert("root".into(), family("root", 5, 7));
-        for id in ["root", "fork"] {
+        feature
+            .model
+            .details
+            .insert("root".into(), detail("root", 1, "root"));
+        let selection = showing(None);
+        let mut cache = cache_with(&[("root", RunPhase::Done), ("lane", RunPhase::Running)]);
+        let lane = cache.threads.get_mut("lane").unwrap();
+        lane.lane = true;
+        lane.lead_thread = Some(thread("root"));
+        lane.tree = Some(Box::new(workbench_protocol::views::ThreadTreeSummary {
+            family: Some(thread("root")),
+            ..Default::default()
+        }));
+        pass(&mut feature, &cache, &selection, true);
+        feature.ask("root", Intent::Archive(true));
+        assert!(!feature.model.details.contains_key("lane"));
+        assert!(feature.take_outbox().is_empty());
+
+        cache.runs.get_mut("lane-root").unwrap().phase = RunPhase::Done;
+        pass(&mut feature, &cache, &selection, false);
+        feature.ask("root", Intent::Archive(true));
+        let (_, command) = only_command(feature.take_outbox());
+        assert!(matches!(command, WorkspaceCommand::SetFamilyArchived(a) if a.archived));
+    }
+
+    #[test]
+    fn detaching_a_running_lane_releases_the_former_lead_even_with_stale_detail() {
+        let mut feature = WorkspaceFeature::default();
+        feature
+            .model
+            .families
+            .insert("root".into(), family("root", 5, 7));
+        for id in ["root", "lane"] {
             feature
                 .model
                 .details
                 .insert(id.into(), detail(id, 1, "root"));
         }
         let selection = showing(None);
-        let mut cache = cache_with(&[("root", RunPhase::Done), ("fork", RunPhase::Running)]);
+        let mut cache = cache_with(&[("root", RunPhase::Done), ("lane", RunPhase::Running)]);
+        let mut lane = cache.threads["lane"].clone();
+        lane.lane = true;
+        lane.lead_thread = Some(thread("root"));
+        lane.tree = Some(Box::new(workbench_protocol::views::ThreadTreeSummary {
+            family: Some(thread("root")),
+            ..Default::default()
+        }));
+        cache.snapshot(workbench_protocol::events::SnapshotItem::Thread(
+            lane.clone(),
+        ));
         pass(&mut feature, &cache, &selection, true);
         feature.ask("root", Intent::Archive(true));
         assert!(feature.take_outbox().is_empty());
 
-        cache.runs.get_mut("fork-root").unwrap().phase = RunPhase::Done;
+        lane.lead_thread = None;
+        lane.tree.as_mut().unwrap().family = Some(thread("lane"));
+        let cursor = workbench_protocol::events::EventCursor {
+            core_epoch: workbench_protocol::wire::InstanceEpoch(1),
+            sequence: workbench_protocol::wire::Sequence(0),
+        };
+        cache.at(cursor);
+        assert!(cache.event(workbench_protocol::events::EventEnvelope {
+            subscription_id: workbench_protocol::ids::SubscriptionId::new("sub").unwrap(),
+            cursor: workbench_protocol::events::EventCursor {
+                sequence: workbench_protocol::wire::Sequence(1),
+                ..cursor
+            },
+            caused_by_request_id: None,
+            event: UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread: lane }),
+        }));
         pass(&mut feature, &cache, &selection, false);
+        assert_eq!(feature.model.details["lane"].family, Some(thread("root")));
         feature.ask("root", Intent::Archive(true));
         let (_, command) = only_command(feature.take_outbox());
-        assert!(matches!(command, WorkspaceCommand::SetFamilyArchived(a) if a.archived));
+        assert!(matches!(command, WorkspaceCommand::SetFamilyArchived(a)
+            if a.archived && a.thread == thread("root")));
     }
 
     // Given: a refresh whose project listing fails
@@ -4882,6 +4824,21 @@ mod tests {
         feature.on_reply(tag, detail_reply(detail("lane", 2, "lead")));
         assert!(lane_detail_tags(&display_reads(&mut feature, &cache)).is_empty());
         cache.threads.get_mut("lane").unwrap().revision = Revision(3);
+        assert_eq!(
+            lane_detail_tags(&display_reads(&mut feature, &cache)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_detached_lane_waits_for_a_free_detail_slot() {
+        let (mut feature, cache) = managed_lane_then_detached();
+        for n in 0..DETAILS_IN_FLIGHT {
+            feature.want_detail(&format!("t{n}"));
+        }
+        let tag = query_kinds(&feature.take_outbox())[0].0;
+        assert!(lane_detail_tags(&display_reads(&mut feature, &cache)).is_empty());
+        feature.on_reply(tag, detail_reply(detail("t0", 1, "t0")));
         assert_eq!(
             lane_detail_tags(&display_reads(&mut feature, &cache)).len(),
             1

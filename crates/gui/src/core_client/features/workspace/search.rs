@@ -52,11 +52,10 @@ impl WorkspaceFeature {
         if self.search.has_pending()
             && let Some(scope) = self.search.view().scope.cloned()
         {
-            let listed: BTreeSet<String> =
-                search_titles(cache, Some(&self.model), Some(&scope.project), &scope.query)
-                    .into_iter()
-                    .map(|row| row.thread.to_string())
-                    .collect();
+            let listed: BTreeSet<String> = search_titles(cache, Some(&scope.project), &scope.query)
+                .into_iter()
+                .map(|row| row.thread.to_string())
+                .collect();
             self.search.settle(
                 |thread| {
                     cache

@@ -835,13 +835,16 @@ fn the_badge_and_the_title_stay_in_a_narrow_window() {
 #[test]
 fn an_archived_lane_threads_row_shows_its_badge_once_the_section_is_open() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
-    screen.settle_with(&|query, reply| {
-        if let (WorkspaceQuery::GetThreadDetail(_), WorkspaceReply::ThreadDetail(detail)) =
-            (query, reply)
-        {
-            detail.archived = detail.thread.as_str() == "thr-4";
-        }
-    });
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .threads
+        .get_mut("thr-4")
+        .unwrap()
+        .archived = true;
+    screen.settle();
     assert!(screen.harness.query_by_label(LANE_TITLE).is_none());
     screen.harness.get_by_label_contains("Archived (").click();
     screen.settle();

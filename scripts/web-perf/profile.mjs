@@ -49,7 +49,8 @@ function instrument(displacement, threadList) {
       const request = JSON.parse(new TextDecoder().decode(options.body));
       const { type } = request.payload.payload;
       // Detail reads are numerous; instrument only the critical path.
-      if (!['read_snapshot', 'list_families', 'read_committed_history', 'get_input_receipts'].includes(type)) {
+      if (!['read_snapshot', 'list_families', 'get_project_access', 'get_project_discord_status',
+        'read_committed_history', 'get_input_receipts'].includes(type)) {
         return fetch.apply(this, arguments);
       }
       const rpc = { type, id: request.request_id, start: performance.now() };
@@ -363,14 +364,14 @@ async function main() {
     base: { type: 'string' }, head: { type: 'string' }, dist: { type: 'string' },
     out: { type: 'string' }, chromium: { type: 'string', default: 'chromium' },
     fixture: { type: 'string', multiple: true }, cpu: { type: 'string', multiple: true },
-    protocol: { type: 'string', default: '51' }, 'no-sandbox': { type: 'boolean' },
+    protocol: { type: 'string', default: '56' }, 'base-protocol': { type: 'string' }, 'no-sandbox': { type: 'boolean' },
     'scroll-input': { type: 'string', default: 'wheel' },
     'cpu-profile': { type: 'boolean' }, screenshots: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (args.help) {
     console.log(`Usage: node scripts/web-perf/profile.mjs (--dist DIR | --base DIR --head DIR) --out NEW_DIR
   [--fixture control50|replay250|replay1000|list500|list2000] [--cpu 4|6] (repeatable)
-  [--scroll-input wheel|touch] [--chromium EXE] [--no-sandbox] [--protocol N] [--cpu-profile] [--screenshots]`);
+  [--scroll-input wheel|touch] [--chromium EXE] [--no-sandbox] [--protocol N] [--base-protocol N] [--cpu-profile] [--screenshots]`);
     return;
   }
   const builds = args.dist ? [['single', args.dist]] : [['base', args.base], ['head', args.head]];
@@ -381,12 +382,13 @@ async function main() {
   const listFixtures = { list500: 500, list2000: 2000 };
   const rates = (args.cpu ?? ['4', '6']).map(Number);
   const protocol = Number(args.protocol);
+  const baseProtocol = Number(args['base-protocol'] ?? args.protocol);
   const scrollInput = args['scroll-input'];
   if (!['wheel', 'touch'].includes(scrollInput)) throw new Error('Invalid --scroll-input: expected wheel or touch');
   if (fixtures.some(name => !Object.hasOwn(rowCounts, name) && !Object.hasOwn(listFixtures, name)) ||
       (scrollInput !== 'wheel' && fixtures.some(name => Object.hasOwn(listFixtures, name))) ||
       rates.some(rate => ![4, 6].includes(rate)) ||
-      !Number.isSafeInteger(protocol) || protocol <= 0 ||
+      ![protocol, baseProtocol].every(v => Number.isSafeInteger(v) && v > 0) ||
       new Set(fixtures).size !== fixtures.length || new Set(rates).size !== rates.length) {
     throw new Error('Invalid or duplicate --fixture/--cpu values, or invalid --protocol (see --help)');
   }
@@ -399,7 +401,7 @@ async function main() {
         for (const [label, dist] of builds) {
           const prefix = join(args.out, `${label}-${name}-${rate}x`);
           console.error(`Measuring ${label} / ${name} / ${rate}x on ${version}`);
-          const fixture = await startFixture(dist, protocol, {
+          const fixture = await startFixture(dist, label === 'base' ? baseProtocol : protocol, {
             includeQuestion: scrollInput === 'touch', threadCount: listFixtures[name],
           });
           try {
@@ -417,7 +419,7 @@ async function main() {
     const transcript = results.filter(r => !r.threads);
     const lists = results.filter(r => r.threads);
     const table = `Chromium: ${version}\n\n${transcript.length ? markdown(transcript) : ''}${lists.length ? threadListMarkdown(lists) : ''}`;
-    await writeFile(join(args.out, 'summary.json'), JSON.stringify({ version, protocol, results }, null, 2) + '\n');
+    await writeFile(join(args.out, 'summary.json'), JSON.stringify({ version, protocol, baseProtocol, results }, null, 2) + '\n');
     await writeFile(join(args.out, 'summary.md'), table);
     console.log(table);
   });

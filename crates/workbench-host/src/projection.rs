@@ -416,6 +416,7 @@ pub struct Projection {
     bodies: Bodies,
     body_cursor: Mutex<BodyCursor>,
     bodies_wake: Arc<tokio::sync::Notify>,
+    models_wake: Arc<tokio::sync::Notify>,
     /// Woken when a subscription of scope `all_with_system_stats` starts, so the system
     /// stats sampler looks at the subscription table again. A wake is never a count.
     system_stats_wake: Arc<tokio::sync::Notify>,
@@ -590,6 +591,7 @@ impl Projection {
         let registry = ApprovalRegistry::for_bus(&bus);
         let mut approvals = registry.subscribe();
         let bodies_wake = Arc::new(tokio::sync::Notify::new());
+        let models_wake = Arc::new(tokio::sync::Notify::new());
         let wake = bodies_wake.clone();
         let observer: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake.notify_one());
         runtime.observe_event_commits(&observer);
@@ -612,6 +614,7 @@ impl Projection {
             bodies: Bodies::default(),
             body_cursor: Mutex::default(),
             bodies_wake: bodies_wake.clone(),
+            models_wake: models_wake.clone(),
             system_stats_wake: Arc::new(tokio::sync::Notify::new()),
             cut_taken: AtomicBool::new(false),
             limits,
@@ -668,6 +671,7 @@ impl Projection {
                     Event(Result<event_bus::Event, RecvError>),
                     Approval(Result<ApprovalSnapshot, tokio::sync::broadcast::error::RecvError>),
                     Refresh,
+                    SidebarChanged,
                     ShellFlush,
                 }
                 // Keep draining fragments/dirty notifications during cooldown.
@@ -683,6 +687,7 @@ impl Projection {
                         tokio::select! {
                             e = events.recv(), if !pending.closed && pending.activities.len() < MAX_REFRESH_WAKEUPS => Change::Event(e),
                             a = approvals.recv(), if !approvals_closed && observed.len() < MAX_REFRESH_WAKEUPS => Change::Approval(a),
+                            _ = models_wake.notified() => Change::SidebarChanged,
                             _ = flush.tick() => Change::ShellFlush,
                         }
                     } => change,
@@ -716,6 +721,7 @@ impl Projection {
                         pending.dirty = true;
                         observed.push(approval.id);
                     }
+                    (_, Change::SidebarChanged) => pending.dirty = true,
                     (this, Change::Approval(Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)))) => {
                         pending.activities.clear();
                         pending.dirty = true;
@@ -2049,6 +2055,12 @@ pub struct ProjectionSource {
 }
 
 impl ProjectionSource {
+    /// Join the existing coalesced model refresh without blocking the edit's reply.
+    pub(crate) fn sidebar_summaries_changed(&self) {
+        if let Some(projection) = self.projection.upgrade() {
+            projection.models_wake.notify_one();
+        }
+    }
     /// Models for the runs already authorized by a detail read. No route is re-resolved.
     pub(crate) fn observed_models(
         &self,

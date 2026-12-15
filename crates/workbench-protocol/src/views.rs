@@ -88,6 +88,14 @@ pub struct ThreadSummary {
     pub project: ProjectId,
     pub title: String,
     pub state: ThreadState,
+    /// Effective sidebar flags, including a lane's close archive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Metadata needed to place the thread in the workspace tree without a detail read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<Box<ThreadTreeSummary>>,
     /// The lead thread when this is a lane (ADR 0044).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_thread: Option<ThreadId>,
@@ -204,6 +212,21 @@ pub struct RunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_compact_due_at: Option<UnixMillis>,
     pub revision: Revision,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadTreeSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<crate::namespaces::workspace::LineageType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_run: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<ThreadId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

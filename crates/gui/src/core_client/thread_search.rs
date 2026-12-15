@@ -11,7 +11,7 @@ use workbench_protocol::{
 };
 
 use super::cache::Cache;
-use super::features::workspace::{SearchScope, SearchState, SearchStop, SearchView, SidebarModel};
+use super::features::workspace::{SearchScope, SearchState, SearchStop, SearchView};
 use super::web_shell::dom as web_dom;
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;
@@ -34,38 +34,30 @@ pub struct Row {
     pub project: ProjectId,
     pub thread: ThreadId,
     pub title: String,
-    /// Known only once the thread's detail is read.
     pub archived: bool,
     /// Redacted text around the first match in the thread, when the core found one.
     pub snippet: Option<String>,
 }
 
 /// The threads of `project` (every project when `None`) whose title holds each word of
-/// `query`, ignoring case, newest first. A blank query matches every thread. A thread
-/// shows its detail's title once read, as the sidebar does.
+/// `query`, ignoring case, newest first. A blank query matches every thread. Use the
+/// same current title and archive state as the sidebar.
 ///
 /// The replacement point for the core's `search_threads`: same inputs, rows out.
-pub fn search_titles(
-    cache: &Cache,
-    model: Option<&SidebarModel>,
-    project: Option<&ProjectId>,
-    query: &str,
-) -> Vec<Row> {
+pub fn search_titles(cache: &Cache, project: Option<&ProjectId>, query: &str) -> Vec<Row> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut found: Vec<(&ThreadSummary, Row)> = cache
         .threads
         .values()
         .filter(|summary| project.is_none_or(|project| &summary.project == project))
         .filter_map(|summary| {
-            let detail = model.and_then(|model| model.details.get(summary.id.as_str()));
-            let title = detail.map_or(summary.title.as_str(), |detail| detail.title.as_str());
-            let lowered = title.to_lowercase();
+            let lowered = summary.title.to_lowercase();
             words.iter().all(|word| lowered.contains(word)).then(|| {
                 let row = Row {
                     project: summary.project.clone(),
                     thread: summary.id.clone(),
-                    title: title.to_owned(),
-                    archived: detail.is_some_and(|detail| detail.archived),
+                    title: summary.title.clone(),
+                    archived: summary.archived,
                     snippet: None,
                 };
                 (summary, row)
@@ -85,18 +77,13 @@ fn merge_rows(
     mut rows: Vec<Row>,
     view: &SearchView<'_>,
     cache: &Cache,
-    model: Option<&SidebarModel>,
     scope: Option<&SearchScope>,
 ) -> Vec<Row> {
     let Some(scope) = scope.filter(|scope| view.scope == Some(*scope)) else {
         return rows;
     };
     for hit in view.hits {
-        let snippet = hit
-            .snippet
-            .as_ref()
-            .filter(|_| hit.snippet_kind.as_deref() != Some("title"))
-            .cloned();
+        let snippet = hit.snippet.clone();
         if let Some(row) = rows.iter_mut().find(|row| row.thread == hit.thread) {
             if row.snippet.is_none() {
                 row.snippet = snippet;
@@ -110,16 +97,28 @@ fn merge_rows(
         else {
             continue;
         };
-        let detail = model.and_then(|model| model.details.get(summary.id.as_str()));
+        if hit.title_only && !title_still_matches(&scope.query, &summary.title) {
+            continue;
+        }
         rows.push(Row {
             project: summary.project.clone(),
             thread: summary.id.clone(),
-            title: detail.map_or(summary.title.clone(), |detail| detail.title.clone()),
-            archived: hit.archived || detail.is_some_and(|detail| detail.archived),
+            title: summary.title.clone(),
+            archived: summary.archived,
             snippet,
         });
     }
     rows
+}
+
+/// Match the acceptance rule of `TitleQuery::score` / `word_score` in
+/// `runtime/src/meta/threads/host.rs`, without re-ranking the core's results.
+fn title_still_matches(query: &str, title: &str) -> bool {
+    let title = title.to_lowercase();
+    query.split_whitespace().all(|word| {
+        let mut rest = title.chars();
+        word.to_lowercase().chars().all(|c| rest.any(|t| t == c))
+    })
 }
 
 /// Keys pressed this frame that act on the search.
@@ -255,7 +254,6 @@ impl ThreadSearch {
         &mut self,
         ctx: &egui::Context,
         cache: &Cache,
-        model: Option<&SidebarModel>,
         search: SearchView<'_>,
     ) -> Option<Outcome> {
         if !self.open {
@@ -267,10 +265,9 @@ impl ThreadSearch {
         let query_before = self.query.clone();
         let scope = self.scope();
         let rows = merge_rows(
-            search_titles(cache, model, self.project.as_ref(), &self.query),
+            search_titles(cache, self.project.as_ref(), &self.query),
             &search,
             cache,
-            model,
             scope.as_ref(),
         );
         let searched = scope
@@ -520,7 +517,7 @@ mod tests {
             ("c", "p2", "Login page copy", 20),
         ]);
         assert_eq!(
-            titles(&search_titles(&cache, None, None, "  ")),
+            titles(&search_titles(&cache, None, "  ")),
             [
                 "Refactor storage writer",
                 "Login page copy",
@@ -528,14 +525,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            titles(&search_titles(&cache, None, None, "LOGIN")),
+            titles(&search_titles(&cache, None, "LOGIN")),
             ["Login page copy", "Fix login redirect"]
         );
         assert_eq!(
-            titles(&search_titles(&cache, None, None, "redirect fix")),
+            titles(&search_titles(&cache, None, "redirect fix")),
             ["Fix login redirect"]
         );
-        assert!(search_titles(&cache, None, None, "login storage").is_empty());
+        assert!(search_titles(&cache, None, "login storage").is_empty());
     }
 
     // Given: the same threads
@@ -548,32 +545,114 @@ mod tests {
             ("c", "p2", "Login page copy", 20),
         ]);
         let p2 = ProjectId::new("p2").unwrap();
-        let rows = search_titles(&cache, None, Some(&p2), "login");
+        let rows = search_titles(&cache, Some(&p2), "login");
         assert_eq!(titles(&rows), ["Login page copy"]);
         assert_eq!(rows[0].project, p2);
         assert_eq!(rows[0].thread.as_str(), "c");
     }
 
-    // Given: a thread whose detail, read later, carries a renamed title and is archived
-    // When: searched by the new title
-    // Then: it matches that title and not the summary's, and is marked archived
     #[test]
-    fn a_read_detail_supplies_the_title_and_the_archived_mark() {
-        let cache = cache_of(&[("a", "p1", "Old name", 10)]);
-        let mut model = SidebarModel::default();
-        model.details.insert(
-            "a".into(),
-            serde_json::from_value(json!({
-                "thread": "a", "project": "p1", "title": "Renamed spike",
-                "extra_read_dirs": [], "archived": true, "pinned": false, "revision": "2",
-                "model_choice": {"type": "role_default"},
-            }))
-            .unwrap(),
-        );
-        let rows = search_titles(&cache, Some(&model), None, "spike");
+    fn an_archived_thread_needs_only_its_summary_to_be_found_and_marked() {
+        let mut cache = cache_of(&[("a", "p1", "Renamed spike", 10)]);
+        cache.threads.get_mut("a").unwrap().archived = true;
+        let rows = search_titles(&cache, None, "spike");
         assert_eq!(titles(&rows), ["Renamed spike"]);
         assert!(rows[0].archived);
-        assert!(search_titles(&cache, Some(&model), None, "old").is_empty());
+    }
+
+    fn title_search_view<'a>(
+        scope: &'a SearchScope,
+        hits: &'a [crate::core_client::features::workspace::BodyHit],
+    ) -> SearchView<'a> {
+        SearchView {
+            scope: Some(scope),
+            hits,
+            state: &SearchState::Done,
+            index: None,
+            title_scan_limited: false,
+        }
+    }
+
+    fn core_title_hit() -> crate::core_client::features::workspace::BodyHit {
+        workbench_protocol::namespaces::workspace::ThreadSearchHit {
+            thread: ThreadId::new("a").unwrap(),
+            title: Some("Payment gateway rewrite".into()),
+            snippet: None,
+            snippet_kind: Some("title".into()),
+            archived: false,
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_late_title_reply_cannot_list_a_thread_under_its_old_name() {
+        let cache = cache_of(&[("a", "p1", "Refactor tests", 10)]);
+        let scope = SearchScope {
+            project: ProjectId::new("p1").unwrap(),
+            query: "PMGW".into(),
+        };
+        let hits = [core_title_hit()];
+        assert!(
+            merge_rows(
+                vec![],
+                &title_search_view(&scope, &hits),
+                &cache,
+                Some(&scope),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn fuzzy_rows_use_the_current_title_for_each_word_and_never_need_a_second_reply() {
+        let hits = [core_title_hit()];
+        let mut cache = Cache::default();
+        let mut scope = SearchScope {
+            project: ProjectId::new("p1").unwrap(),
+            query: "PMGW".into(),
+        };
+        let rows = |cache: &Cache, scope: &SearchScope| {
+            merge_rows(
+                search_titles(cache, Some(&scope.project), &scope.query),
+                &title_search_view(scope, &hits),
+                cache,
+                Some(scope),
+            )
+        };
+        assert!(rows(&cache, &scope).is_empty());
+        cache = cache_of(&[("a", "p1", "Payment gateway rewrite", 10)]);
+        for query in ["PMGW", "pg", "pg rwt"] {
+            scope.query = query.into();
+            let found = rows(&cache, &scope);
+            assert_eq!(titles(&found), ["Payment gateway rewrite"]);
+            assert_eq!(found[0].snippet, None);
+        }
+        scope.query = "pg xyz".into();
+        assert!(rows(&cache, &scope).is_empty());
+
+        scope.query = "PMGW".into();
+        cache.threads.get_mut("a").unwrap().title = "Payment gateway rewrite v2".into();
+        assert_eq!(
+            titles(&rows(&cache, &scope)),
+            ["Payment gateway rewrite v2"]
+        );
+        cache.threads.get_mut("a").unwrap().title = "Refactor tests".into();
+        assert!(rows(&cache, &scope).is_empty());
+
+        let mut search = ThreadSearch::default();
+        search.open(Some(scope.project.clone()));
+        search.query.clone_from(&scope.query);
+        search.settle_query();
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            search.keys.enter = true;
+            assert!(!matches!(
+                search.show(ui.ctx(), &cache, title_search_view(&scope, &hits)),
+                Some(Outcome::Open(_))
+            ));
+        })
+        .drop_without_applying_deltas();
+        assert!(search.is_open());
     }
 
     // Given: sixty title matches and a thread only the core's text search found
@@ -596,10 +675,8 @@ mod tests {
         };
         let hit = crate::core_client::features::workspace::BodyHit {
             thread: ThreadId::new("body").unwrap(),
-            title: None,
-            snippet_kind: Some("user".into()),
             snippet: Some("the text".into()),
-            archived: false,
+            title_only: false,
         };
         let hits = [hit];
         let state = SearchState::Done;
@@ -610,9 +687,9 @@ mod tests {
             index: None,
             title_scan_limited: false,
         };
-        let titles = search_titles(&cache, None, Some(&scope.project), "bulk");
+        let titles = search_titles(&cache, Some(&scope.project), "bulk");
         assert_eq!(titles.len(), 60);
-        let rows = merge_rows(titles, &view, &cache, None, Some(&scope));
+        let rows = merge_rows(titles, &view, &cache, Some(&scope));
         assert_eq!(rows.len(), 61);
         assert_eq!(rows[60].thread.as_str(), "body");
         assert_eq!(rows[60].snippet.as_deref(), Some("the text"));

@@ -204,6 +204,7 @@ impl Service {
             .map_err(|_| "sidebar save failed")?;
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);
+        self.refresh_sidebar_summaries();
         self.publish();
         report.published = 1;
         Ok(())

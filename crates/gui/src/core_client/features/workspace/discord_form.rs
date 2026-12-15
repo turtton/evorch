@@ -1590,9 +1590,7 @@ impl WorkspaceFeature {
         let mut choices: Vec<ThreadChoice> = cache
             .threads
             .values()
-            .filter(|thread| {
-                thread.project.as_str() == project && !self.model.archived(thread.id.as_str())
-            })
+            .filter(|thread| thread.project.as_str() == project && !thread.archived)
             .map(|thread| {
                 let conversation =
                     !thread.lane && thread.lead_thread.is_none() && thread.branch_origin.is_none();

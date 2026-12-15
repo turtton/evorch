@@ -18,6 +18,9 @@ fn cursor(epoch: u64, sequence: u64) -> EventCursor {
 }
 fn thread(title: &str, revision: u64) -> ThreadSummary {
     ThreadSummary {
+        archived: false,
+        pinned: false,
+        tree: None,
         id: ThreadId::new("t").unwrap(),
         project: ProjectId::new("p").unwrap(),
         title: title.into(),

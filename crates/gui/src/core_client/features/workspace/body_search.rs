@@ -42,10 +42,9 @@ pub struct Scope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BodyHit {
     pub thread: ThreadId,
-    pub title: Option<String>,
-    pub snippet_kind: Option<String>,
     pub snippet: Option<String>,
-    pub archived: bool,
+    /// None of the pages found this thread by anything but its title.
+    pub title_only: bool,
 }
 
 /// Why an operation stopped before the core ran out of pages.
@@ -237,7 +236,13 @@ impl BodySearch {
         listed: &BTreeSet<String>,
     ) {
         let mut new_rows = 0;
-        for hit in page.hits.into_iter().filter(|hit| openable(&hit.thread)) {
+        for hit in page.hits.into_iter().map(BodyHit::from) {
+            let can_open = openable(&hit.thread);
+            // A title hit can precede its summary. The modal won't show it until
+            // the current summary can be opened and its title matches.
+            if !can_open && !hit.title_only {
+                continue;
+            }
             match self
                 .hits
                 .iter_mut()
@@ -246,10 +251,10 @@ impl BodySearch {
                 // A repeat: only a snippet it lacked is new, and that is no new row.
                 Some(known) => merge_snippet(known, hit),
                 None => {
-                    if !listed.contains(hit.thread.as_str()) {
+                    if can_open && !listed.contains(hit.thread.as_str()) {
                         new_rows += 1;
                     }
-                    self.hits.push(BodyHit::from(hit));
+                    self.hits.push(hit);
                 }
             }
         }
@@ -285,19 +290,18 @@ impl BodySearch {
 
 impl From<ThreadSearchHit> for BodyHit {
     fn from(hit: ThreadSearchHit) -> Self {
+        let title_only = hit.snippet_kind.as_deref() == Some("title");
         Self {
             thread: hit.thread,
-            title: hit.title,
-            snippet_kind: hit.snippet_kind,
-            snippet: hit.snippet,
-            archived: hit.archived,
+            snippet: if title_only { None } else { hit.snippet },
+            title_only,
         }
     }
 }
 
-fn merge_snippet(known: &mut BodyHit, hit: ThreadSearchHit) {
-    if known.snippet.is_none() && hit.snippet.is_some() {
-        known.snippet_kind = hit.snippet_kind;
+fn merge_snippet(known: &mut BodyHit, hit: BodyHit) {
+    known.title_only &= hit.title_only;
+    if known.snippet.is_none() {
         known.snippet = hit.snippet;
     }
 }
@@ -330,6 +334,74 @@ mod tests {
             index: None,
             title_scan_limited: false,
         }
+    }
+
+    #[test]
+    fn the_cores_fuzzy_title_hit_survives_without_a_snippet() {
+        for query in ["PMGW", "pg"] {
+            let mut search = started(query);
+            let (epoch, request) = search.issue().unwrap();
+            assert_eq!(request.query, query);
+            let mut found = page(&["a"], None);
+            found.hits[0].title = Some("Payment gateway rewrite".into());
+            found.hits[0].snippet_kind = Some("title".into());
+            found.hits[0].snippet = None;
+            search.reply(epoch, Ok(found));
+            search.settle(|_| true, &BTreeSet::new());
+            let [hit] = search.view().hits else {
+                panic!("the title hit should be available to the modal");
+            };
+            assert_eq!(hit.thread.as_str(), "a");
+            assert_eq!(hit.snippet, None);
+            assert!(hit.title_only);
+        }
+    }
+
+    #[test]
+    fn body_evidence_wins_over_a_title_hit_in_either_page_order() {
+        for title_first in [true, false] {
+            let mut search = started("pg");
+            let mut title = page(&["a"], Some("next"));
+            title.hits[0].snippet_kind = Some("title".into());
+            title.hits[0].snippet = Some("an old title".into());
+            let body = page(&["a"], Some("next"));
+            let (first, mut last) = if title_first {
+                (title, body)
+            } else {
+                (body, title)
+            };
+            last.next_cursor = None;
+            answer(&mut search, Ok(first));
+            if title_first {
+                assert_eq!(search.view().hits[0].snippet, None);
+                assert!(search.view().hits[0].title_only);
+            }
+            search.continue_search();
+            answer(&mut search, Ok(last));
+            let [hit] = search.view().hits else {
+                panic!("one merged hit")
+            };
+            assert!(!hit.title_only);
+            assert_eq!(hit.snippet.as_deref(), Some("about a"));
+        }
+    }
+
+    #[test]
+    fn title_hits_ahead_of_summaries_do_not_extend_the_request_budget() {
+        let mut search = started("pg");
+        for n in 0..MAX_REQUESTS {
+            let (epoch, _) = search.issue().expect("the next page is due");
+            let mut found = page(&[&format!("not-yet-{n}")], Some("next"));
+            found.hits[0].snippet_kind = Some("title".into());
+            found.hits[0].snippet = None;
+            search.reply(epoch, Ok(found));
+            search.settle(|_| false, &BTreeSet::new());
+        }
+        assert_eq!(search.view().hits.len(), usize::from(MAX_REQUESTS));
+        assert_eq!(*search.view().state, State::Paused);
+        assert!(search.issue().is_none());
+        search.continue_search();
+        assert_eq!(search.issue().unwrap().1.cursor.unwrap().as_str(), "next");
     }
 
     fn conflict() -> FeatureError {
