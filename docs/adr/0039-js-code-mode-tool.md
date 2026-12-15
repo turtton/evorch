@@ -1,340 +1,232 @@
-# ADR 0039: ツールを呼べる JS 実行環境（code mode）
+# ADR 0039: A JS execution environment that can call tools (code mode)
 
 ## Status
 
-Proposed（2026-10-22、下書き）。利用者との相談で、目的と方向（JS のみ、npm 不要、計測してから採否を決める）に合意した。この ADR で決めるのは設計の方針である。採否は「評価」の節の手順で決める。
+Proposed. The direction was agreed with the user: JS only, no npm, and decide adoption after measurement. This ADR sets the design direction; adoption is decided by the evaluation below.
 
-2026-10-22 追記: 次の 3 つを加えた。コードに返す結果の形、エージェントへの説明、ターン数とトークン効率の検証。
-
-2026-10-28 追記: 利用者との相談で、検証の方式を変えた。まず `run_js` ありで 5 つのモデルの使い方を Worker で観察し、改善の余地がある間は改善を続ける。`run_js` なしとの比較は、ありの費用を見てから行うか決める。あわせて、shell の複雑なワンライナーの進捗が分かりにくいという観点と、`run_js` の中の長い処理の見え方を加えた。
-
-2026-10-28 追記（試作の実装を受けた更新）: 試作（`feat/run-js-prototype`、PR 作成中）で確定・変更した点を反映した。戻り値の形、QuickJS-NG の実測、worker の隔離、子の並行と計上、終了時の扱い、メモリ上限の意味、組み込み skill の見送り、headless 評価の手順、評価に使う正確なモデル ID である。
-
-2026-10-29 追記（試作のその後の変更を受けた更新）: 試作（PR #397、`feat/run-js-prototype`、head `f139cccb`）と評価（課題 v1〜v3、ラウンド r1〜r4）で変わった点を反映した。子の呼び出しの上限と計上、子の結果の形、結果の本文の構成、打ち切られた子 shell の扱い、未観測の shell ジョブの一般的なガード、headless の終了コード、説明の要点、評価の経過、ワンライナーの数え方である。
-
-2026-10-29 追記（評価の完了とマージ）: 試作の PR #397 が `c5950c79` で main にマージされた。設定の既定は無効（off）である。第 1 段階の 3 回の繰り返しと、第 2 段階（`run_js` なしとの比較）を終えた。結果は「評価」の「評価の結果」にまとめた。結論は、ターン数とトークン効率の削減は支持されず、shell のスクリプト的な実行の置き換えには効いた、というものである。既定は無効のまま維持する。GUI の Agent features 設定（PR #401、レビュー中・未マージ）で、`run_js` の有効・無効を切り替えられるようにする予定である。
+A prototype was merged into main with the feature **off by default**. The evaluation has been completed (two stages). Its conclusion is that the feature should **stay off by default** for now. A GUI switch in the Agent features settings is planned, and it is not merged yet.
 
 ## Context
 
-oh-my-pi（`omp`）と senpi は、agent が JS や Python のコードを実行する `eval` ツールを持つ。コードの中から agent 自身のツールを呼べる。
+Some agent tools (oh-my-pi, senpi) provide an `eval` tool that runs JS or Python code which can call the agent's own tools. Similar ideas exist in Cloudflare's Code Mode and Anthropic's "code execution with MCP": tools are exposed as a code API, and intermediate results are processed without returning to the context. Cloudflare runs such code in a sandbox that can reach only the tools passed in.
 
-- oh-my-pi は、状態を保持する Python と JS（常駐の Bun worker）のセルを持ち、セルの中から `tool.read` などを呼べる。`agent()` / `workpool` でサブエージェントも起動できる。JS 側は Bun/Node のファイル・プロセス・ネットワーク API をすべて使え、ドキュメント自身が sandbox ではないとしている（github.com/can1357/oh-my-pi の `docs/python-repl.md`）。
-- senpi は拡張 `senpi-codemode` で、JS / Python / Ruby / Julia の状態を保持するカーネルを持つ。セル内の `wait()` / `handle()` を足すために、打ち切り・再接続・期限の扱いを含む大きな実装になっている（github.com/code-yeongyu/senpi PR #2687）。
-- 同じ考え方は Cloudflare の Code Mode（blog.cloudflare.com/code-mode/）と Anthropic の "Code execution with MCP"（anthropic.com/engineering/code-execution-with-mcp）にもある。ツールをコードの API として渡し、中間結果をコンテキストに戻さずに処理させる。Cloudflare はコードを、渡したツールにしか触れない sandbox で動かす。
+We measured how the current tools are used. The data came from a read-only aggregation of the GUI store on 2026-10-22 (34,464 tool events over 950 runs, and 35,967 successful requests costing $842). Turns were assigned to the last request of the run before each tool started. Read-only status was judged by regular expressions on tool names and shell commands, so these are approximations.
+- 83% of turns that used tools had exactly one call.
+- 38% of those turns used only read-only tools. Read-only turns often run two or more in a row (1,434 such runs; the longest was 94 turns).
+- Merging those runs would remove at most 15.4% of requests, about 20.8% of prompt tokens, and $175 of $842. Some of that exploration depends on reading results before deciding the next step, so the real saving would be smaller.
+- Scripts written inside shell commands were common: 339 Python calls, 157 of which failed with "command not found" in this environment. Node scripts appeared 194 times, with a median command length of 1,144 characters. Scripts often rewrote files directly, bypassing `edit`/`write`. So diffs were not shown, and the post-edit hooks did not run.
+- For the user, long shell scripts are hard to follow. File rewrites are visible only as a result diff. Chained one-line commands (build, test, `sed`, `git grep`) make it unclear which step is running.
 
-### 計測（2026-10-22、GUI の store から）
+The measurement is older than several shell and edit changes (automatic yield and poll for synchronous shell calls, multi-location `edit`, and `apply_patch`). So its numbers are not a current baseline.
 
-GUI の store を読み取り専用で集計した。対象は Tool イベントの 34,464 件（2026-09-09〜10-22、950 run）と、`usage_requests` の成功した 35,967 リクエスト（$842）である。ターンへの割り当ては「ツールの開始時刻より前にある、その run の最後のリクエスト」とした。読み取り専用かどうかは、ツール名と shell コマンドの正規表現で判定した。どちらも近似である。
-
-ターンとトークンについて:
-
-- ツールを使ったターンの 83%（20,775 / 25,071）は、1 ターンにつき 1 回の呼び出しだった。
-- ツールを使ったターンの 38% は、読み取り専用のツールだけのターンだった。
-- 読み取り専用のターンは 2 回以上続くことが多い。そのような区間は 1,434 あり、10 ターン以上の区間が 151、最長は 94 ターンだった。
-- 各区間を 1 ターンにまとめられた場合に減るリクエストは、上限で 5,543 件（全体の 15.4%）になる。その分のプロンプトトークンは全体の 20.8%、費用は $175 / $842 である。内容を読んでから次を決める探索もあるため、実際に減らせる量はこれより小さい。
-
-shell の中で書かれたスクリプトについて:
-
-- python は 339 回呼ばれた。そのうち 157 回は、この環境に python がないため `command not found` で失敗した。
-- node スクリプト（`node -e` やヒアドキュメント）は 194 回で、コマンド長の中央値は 1,144 文字だった。perl は 135 回だった。
-- 用途は、正規表現による置換・集計、JSON の加工、sqlite の読み取り、テストログの集計である。
-- スクリプトがファイルを直接書き換えた呼び出しは、python で 82 回、node で 99 回あった。これらは `edit` / `write` を通らない。そのため diff が表示されず、編集後のフック（`crates/tools/src/post_edit.rs`）も働かない。
-- python または node を含む unsandboxed の呼び出しは 140 回あった。そのうち 52 回は store（sqlite）の読み取りだった。残りの多くは、worktree が sandbox の mount の外にある、ホストの toolchain や gh の認証が要る、といったスクリプト以外の理由によるものだった。
-
-利用者から見ると、shell の中の長いスクリプトは何をしているかが追いにくい。とくにファイルの書き換えは、結果の diff でしか分からない。
-
-2026-10-28 時点で、利用者は次のことにも気づいている（集計はしていない）。shell で複数の手順を 1 回のコマンドにつないだワンライナーを実行し、いまどの手順まで進んだのかが分かりにくいことが目立つ。たとえば、ビルド、テスト、`sed` や `git grep` での確認を `;` や `&&` でつないだものである。
-
-計測の後に、shell と編集のツールが変わった。shell の同期呼び出しの自動の yield と完了までの poll（#370、#377、ADR 0042）、1 回の呼び出しで複数か所を編集できる `edit`（#310）、`apply_patch`（#353）である。そのため、この節の数値は現在の挙動の基準値としては使えない。
-
-### 前提となる既存の部品
-
-- ツールは `ToolExecutor`（`crates/tools/src/executor.rs`）を通して実行する。引数の検証、承認、結果の正規化、`ToolStarted` / `ToolCompleted` イベント（`crates/event-bus/src/event.rs`）はここで行う。
-- ロールごとのツールの許可は `RoleCapabilities`（`crates/agents/src/capability.rs`、ADR 0002）で決まる。
-- shell は bwrap の中でだけ実行する（ADR 0021）。sandbox の外での実行は、呼び出しごとの審査を通す。
-- 書き込みには、パスの境界（ADR 0033）と、編集後のフックが適用される。
-- 同じターン内の `Shared` のツールは並行に実行される（`crates/runtime/src/agent_loop/tool_calls.rs`）。
-- 中断した tool 呼び出しは再実行せず、結果不明として復元する（`crates/runtime/src/restore/recovery.rs`、ADR 0026 / 0027）。
-- thread の再実行による評価がある（`crates/eval`、ADR 0036）。
+Existing parts used: tools run through the common executor (argument validation, approval, result normalisation, and events); per-role tool permissions; shell runs only inside bwrap (ADR 0021), and out-of-sandbox runs go through per-call review; write paths have boundaries (ADR 0033) and post-edit hooks; shared tools within a turn run concurrently; an interrupted tool call is not re-run, but restored as "result unknown" (ADR 0026, 0027); thread replay evaluation (ADR 0036).
 
 ## Decision
 
-### `run_js` ツールを加える
+### A `run_js` tool
 
-- agent が書いた JS を実行し、その結果を返すツール `run_js` を加える。名前に `eval` を使わない。`crates/eval` と Evaluator ロールの「評価」と紛らわしいためである。
-- 対応する言語は JS（ES2023 相当）だけにする。Python などの他の言語には対応しない。npm パッケージと Node / Bun の API は提供しない。
-- 使えるのは ECMAScript 標準の組み込みである。文字列のメソッド、正規表現（名前付きグループ、後読み、`\p{…}`）、`JSON`、`Array` / `Map` / `Set` などが含まれる。
-- 実際に rquickjs 0.14（QuickJS-NG）で動かして確かめた（試作）。
-  - 存在する: `queueMicrotask`、`performance`、`atob` / `btoa`、`WeakRef`、`eval`、`Function`、`Set` の新しいメソッド、Iterator helpers、`Object.groupBy`、正規表現の `v` フラグなど。
-  - 存在しない: `structuredClone`、`setTimeout`、`fetch`、`require`、`TextEncoder`、`URL`、`Intl`、`import()`。
-  - QuickJS-NG は Intl を実装しない。`localeCompare` は NFC に正規化した後のコードポイント順で比較する。ロケールは無視される。
-- 引数は、コード（`code`）と、任意の時間の上限（`timeout_ms`）とする。コードはトップレベルの `await` を使える async 関数の本体として実行する。`return` した値と、`console.log` / `print` の出力を返す。戻り値の文字列はそのまま返し、それ以外は JSON にする（「モデルには結果だけを返す」の節）。
+- A tool `run_js` executes JS written by the agent and returns the result. It is not named `eval`, to avoid confusion with the replay evaluation and the Evaluator role.
+- Only JS (ES2023-level) is supported. No other language. No npm packages and no Node or Bun APIs.
+- The available built-ins are the ECMAScript standard library (strings, regular expressions with named groups, lookbehind, `\p{…}`, `JSON`, `Array`, `Map`, `Set`, and so on). The prototype confirmed the engine's actual support: some modern built-ins exist (for example microtasks, `performance`, `atob`/`btoa`, iterator helpers, `Object.groupBy`). Others do not: `structuredClone`, timers, `fetch`, `require`, `TextEncoder`, `URL`, `Intl`, and dynamic `import()`. The engine has no Intl, so `localeCompare` compares code points after NFC normalisation and ignores the locale.
+- Arguments are the code and an optional timeout. The code runs as the body of an async function, so top-level `await` works. The result is the returned value and printed output. A returned string is passed through as raw text. Other values are JSON.
 
-### エンジンは QuickJS を、sandbox の中の別プロセスで動かす
+### The engine is QuickJS-NG, in a separate sandboxed process
 
-- エンジンには QuickJS-NG（QuickJS のフォーク）を、Rust のバインディングの rquickjs を通して使う。rquickjs は、メモリの上限、スタックの上限、割り込みのハンドラを持つ（`AsyncRuntime::set_memory_limit` / `set_max_stack_size` / `set_interrupt_handler`）。ビルドも軽い。
-- エンジンは evorch のプロセスの中では動かさない。evorch のバイナリを JS worker のモード（例: `evorch js-worker`）で起動し、bwrap の中で動かす。この worker は、shell とは別の専用の `MinimalSandbox` で動かす（試作で確定）。制約は次のとおりである。
-  - 読み取り専用で見せるのは、実行ファイル、検証済みの ELF loader、`ld.so` で列挙したライブラリだけにする。ワークスペースを含むその他のファイルシステムは見せない。
-  - `/tmp` は private な tmpfs、`/dev` を置き、`/proc` は自分の PID namespace のものにする。
-  - ネットワークと IPC を共有しない（`--unshare-net` など）。capability はすべて落とす。
-  - credential を渡さない。環境変数も渡さないが、`LD_LIBRARY_PATH` だけは転送する（dev ビルドの動的ライブラリの探索に必要なため）。
-  - loader は、`/nix/store` または標準のシステムディレクトリにある、root 所有で書き込みできないものに限る。ライブラリの列挙自体も bwrap の中で、期限と出力の上限を付けて行う。
-  - 評価環境は NixOS である。FHS / usr-merge の環境では実機で確かめていない。
-- 別プロセスにするのは、QuickJS のメモリ安全性のバグを、モデルが書いたコードから突かれても、sandbox の外にある evorch 本体に届かないようにするためである。プロセスが落ちた場合は、その呼び出しを失敗として返す。
-- QuickJS の `std` / `os` モジュールは組み込まない。モジュールの読み込み（`import`）も提供しない。
+- The engine is QuickJS-NG via the rquickjs binding, which provides memory, stack, and interrupt limits.
+- It does not run inside the evorch process. evorch starts itself in a JS-worker mode and runs that process in its own minimal sandbox, separate from the shell's. The constraints are:
+  - Only the executable, a verified ELF loader, and the shared libraries it needs are visible, read-only. The workspace and other files are not visible.
+  - `/tmp` is a private tmpfs. `/proc` shows only the worker's own PID namespace. Network and IPC are not shared. All capabilities are dropped.
+  - No credentials or general environment variables are passed. Only the library-path variable is forwarded, for dev builds.
+  - The loader must be root-owned and not writable, under the Nix store or a standard system directory.
+  - The evaluation environment is NixOS. Other layouts (FHS or usr-merge) have not been tested.
+- The reason for a separate process: a memory-safety bug in QuickJS that model-written code exploits should not reach the evorch process outside the sandbox. If the worker dies, the call fails.
+- QuickJS's `std` and `os` modules are not included, and module import is not offered.
 
-### 外の世界にはツールを通してだけ触れる
+### The outside world is reached only through tools
 
-- worker は、`tools.<name>(args)` を呼ぶと、ツール呼び出しの要求を stdio 経由で evorch 本体に送る。本体はその要求を、通常のツール呼び出しと同じ `ToolExecutor` で実行する。ロールの許可、パスの境界、network guard、承認、secret の秘匿、編集後のフックが、そのまま適用される。
-- `tools.<name>` は Promise を返す。結果の形は「コードに返す結果の形」の節で決める。`Promise.all` で並行に呼べる。並行の可否は、ツールの `ToolExecutionMode` に従う。`Shared` のツールは並走し、`edit` / `write` / `shell` は単独で実行し、順序は program の順にする。
-- コードから呼べるツールは、次の 2 つの条件をどちらも満たすものだけにする。
-  1. その run のロールに許可されている。
-  2. コードからの呼び出しを許す一覧に入っている。第 1 段階の一覧は `read`、`grep`、`git_diff`、`edit`、`write`、`shell` とする。
-- コードからは、承認や審査が必要になる呼び出しを行わない。shell の `sandbox_access` は `isolated` だけを受け付け、`network` / `unsandboxed` はエラーで返す。承認が必要と判定された呼び出しもエラーにする。エラーの本文で、通常のツール呼び出しとして直接行うよう案内する。
-- 委譲、ユーザーへの質問、goal、todo、`present` などの meta 操作と、MCP のツールは、第 1 段階ではコードから呼べない。
+- When code calls `tools.<name>(args)`, the worker sends a request over stdio to evorch, which runs it through the same executor as ordinary tool calls. Role permissions, path boundaries, network guard, approval, secret redaction, and post-edit hooks all apply.
+- `tools.<name>` returns a Promise. Concurrency follows each tool's execution mode: shared tools run in parallel, while `edit`, `write`, and `shell` run alone, in program order.
+- A tool is callable from code only if **both** hold: (1) the run's role permits it, and (2) it is on the code-call list. The first-stage list is `read`, `grep`, `git_diff`, `edit`, `write`, and `shell`.
+- Code cannot make calls that need approval or review. Shell from code accepts only `isolated` sandbox access. `network` and `unsandboxed` return an error. An approval-needing call also returns an error, whose message says to make it as a normal tool call.
+- Delegation, questions to the user, goal, todo, presentation, and MCP tools cannot be called from code in the first stage.
 
-### コードに返す結果の形
+### Result shape for code
 
-既存のツールの出力は、モデルが読むことを前提にしている。たとえば `read` は 300 行 / 16 KiB で打ち切り、本文の末尾に `[Output truncated … Continue with read(...)]` という案内を付ける（`crates/tools/src/tools/read.rs`）。コードがこの本文をそのまま扱うと、案内の文が処理対象に混ざる。そこで、コードに返す結果を次のように正規化する。
+Ordinary tool output is written for a model reader. For example, `read` truncates at 300 lines or 16 KiB and appends a continuation hint to the text. Code would process that hint as data. So results for code are normalised to a common shape:
 
-- 結果は `{ ok, text, truncated, next, detail }` の形にする。
-  - `ok`: ツールのエラーで `false` になる。
-  - `text`: 本文だけを入れる。モデル向けの案内の文は付けない。
-  - `truncated` / `next`: 打ち切りの有無と、続きを取るための引数。`read` の `next_offset` / `next_byte_offset` などを、ツールごとに構造化する。
-  - `detail`: ツールが添えるメタデータ。
-- 正規化はツールごとの変換として、本体の側で行う。モデルに返す通常のツールの出力は変えない。
-- 子の結果の本文は、モデルに返す通常のツールの出力と次の点で異なる。
-  - `edit` / `write` / `git_diff` の `text` は要約にする（`edited <path> (+N −M)` など）。全文の diff は `detail.diff` に入れる。コードが `text` を出力して、コンテキストに diff が流れ込まないようにするためである。
-  - 子の `shell` の出力は、1 MiB までは全文を JS に返す。これは runtime 専用の sidecar に持ち、イベントと GUI に出る出力は従来どおり bounded のままにする。NUL も保持する。1 MiB を超えたら `truncated: true` と `next = {tool: "read", path}` を返す。ディスクに退避した出力の読み戻しはしない。
-- 補助の関数を 1 つ用意する。`readText(path)` は、`read` の続きを自動で読み進めて全文を返す。合計の上限（初期値 4 MiB）を超えたらエラーにする。各回の `read` は、通常の子の呼び出しとして記録する。
-- 補助の関数を増やすのは、評価で必要が示されたときに限る。
+- `{ ok, text, truncated, next, detail }`.
+  - `ok` is false on a tool error.
+  - `text` holds only the body, with no model-facing hint.
+  - `truncated` and `next` give truncation and the arguments needed to continue, structured per tool.
+  - `detail` holds metadata the tool supplies.
+- Normalisation is a per-tool conversion in the host. Ordinary tool output for models is unchanged.
+- For sub-calls, some outputs differ. `edit`, `write`, and `git_diff` return a short summary in `text` (for example, `edited <path> (+N −M)`), and the full diff in `detail`, so diffs do not flood the context. A child shell's output up to 1 MiB is returned in full to JS, kept in a runtime-only sidecar. The events and GUI still show bounded output. Beyond 1 MiB, the result is truncated and points to reading the file.
+- A helper `readText(path)` follows continuations and returns a whole file, with a total limit (initially 4 MiB). More helpers are added only when evaluation shows a need.
 
-### エージェントへの説明
+### Explanation to the agent
 
-`run_js` の説明は、一般的なツールより長くなる。使える API と結果の形を示す必要があるためである。毎回のリクエストに載るので、次の方針で分量を抑える。
+- The `run_js` description is longer than an ordinary tool's, because it must show usable APIs and result shape. It is sent on every request, so its size is controlled:
+  - **Type declarations are generated** from the tool schemas that the run's role permits. They are not written by hand, so the description cannot drift from the implementation (ADR 0010, item 6). Because contents vary by role, prompt caching works per run configuration.
+  - **The body is short.** It contains only: when to use and when not to; that only printed or returned output enters the context; the result shape and parallel calls with `Promise.all`; the unavailable APIs and the calls that code cannot make; and the limits.
+  - **Long examples go in a built-in skill** loaded on demand. The prototype did not include such a skill, and the description carried three short examples instead. Fixed cost is measured in evaluation.
+- Other tools' guidance points to `run_js`: the shell guidance says not to process data or edit many places with inline scripts, and the `edit` guidance says to use `run_js` with `tools.edit` for the same edit across many files.
+- Long processes such as builds and long tests stay as normal shell jobs, not inside `run_js`. Compiler output can be written to a file by shell and then read in `run_js`.
+- Points added during prototyping: prefer `run_js` over inline interpreters, `awk`, loops for aggregation, and `xargs sed -i`. Do not use it for a thin wrapper or a single call. Print only essential lines. `truncated: true` means partial text: follow `next` if it exists, otherwise narrow the query. Do not count or conclude from partial output.
+- The estimated fixed cost is about 600 to 800 tokens for the description (about 250 for the body, and 40 to 80 per declared tool). The average prompt in the measured period was about 126K tokens per request, so this is roughly 0.5% to 0.6% per request.
 
-- **API の型宣言は生成する。** その run で使えるツール（ロールの許可とコードからの呼び出しの一覧の積）について、各ツールの JSON schema から TypeScript の型宣言を生成し、説明に埋め込む。手で書かないのは、説明と実装を別々に変えないためである（ADR 0010 の 6）。ロールごとに内容が変わるので、プロンプトのキャッシュは run の構成ごとに効く。
-- **説明の本文は短くする。** 本文に含めるのは次の 5 つだけとする。
-  1. 使う場面と、使わない場面
-  2. 出力または `return` したものだけがコンテキストに入ること
-  3. 結果の形と、`Promise.all` での並行の呼び出し
-  4. 使えない API（fs、require、fetch、timers、Intl）と、コードから行えない呼び出し（承認が必要なもの、`isolated` 以外の shell）
-  5. 上限
-- **長い例は組み込みの skill に分ける。** 説明に載せる例は短いもの 1 つとする。長い使い方の例は組み込みの skill にして、必要なときに `skill_load` で読ませる。たとえば、まとめ読みと要約、複数ファイルの同じ規則での編集、テストログの集計である。この組み込みの skill は、試作では提供していない（後続で扱う）。試作の説明には、まとめ読み、同じ編集の繰り返し、shell 1 回での集計の 3 つの例を載せた。固定費は下の見積りより大きくなるので、評価で測る。
-- **他のツールとの使い分けを書く。** shell のガイダンスには、データの加工や複数か所の編集を shell の中のスクリプトで行わず、`run_js` を使うよう書く。`edit` のガイダンスにも、同じ編集を多くのファイルに行うときは、shell の `sed -i` のループではなく `run_js` と `tools.edit` を使うよう書く。
-- **長い処理は `run_js` に入れない。** ビルドや長いテストのように時間のかかるコマンドは、`run_js` の中ではなく、通常の shell のジョブとして実行するよう書く。`run_js` は時間の上限を持ち、待っている間は 1 つのツールの呼び出しとして見えるためである。cargo などのビルドとテストは、説明の例にも入れない。コンパイラの出力をコードで処理したいときは、通常の shell でファイルに書き出し、`run_js` でそのファイルを読むよう書く。
-- **説明の要点（試作で追加）。**
-  - shell の `python3 - <<EOF`、`cat > script.py <<EOF`、`node -e`、`perl -i -pe`、`awk`、集計や読み取りのための `for` ループ、`xargs sed -i` の代わりに `run_js` を使う。
-  - shell の薄いラッパーや、1 回の呼び出しで済む作業には使わない。
-  - ファイル全体や長いコマンド出力をダンプせず、必要な行や数だけを出力する。
-  - `truncated: true` は `text` が一部だということである。`next` があれば `readText(next.path)` で続きを読み、`next` が null なら範囲を絞って呼び直す。部分的な出力から数えたり、結論を出したりしない。
+### Sub-calls are recorded as tool calls
 
-説明の本文の下書き（他のツールに合わせて英語）:
+- Each sub-call gets its own call ID under the parent's ID, emits the normal started and completed events, and carries an optional `parent_call_id`. Old events lack this field. In tracing, sub-calls are children of the parent `run_js` span.
+- Duplicate-call detection, budgets, and escalation accounting count sub-calls too. Accounting is done by the host, so it is not affected by artifact spill.
+- Accounting is adjusted by cost, so that a program processing many files is not mistaken for a stuck loop:
+  - sub-calls `read`, `grep`, and `git_diff` count as one tool call per ten; `edit`, `write`, and `shell` count one each;
+  - a continuation matching the host's `next` is free, once. Same offset alone is not a continuation;
+  - re-reading a file after a shell or write in the same program does not count against the re-read limit. Reading an artifact does not count either.
+- Beyond the call budget, further requests are cut off after a fixed count, and the error messages returned in that period are size-limited.
 
-```text
-Run JavaScript (ES2023, QuickJS) that calls your tools, and return only what you print or return.
-Use it to batch several reads/searches, filter or aggregate their output, or apply the same edit
-across many places. Do not use it for a single tool call.
-- Tool results stay out of your context unless you print or return them, so print only the essentials.
-- `tools.<name>(args)` returns Promise<{ok, text, truncated, next, detail}>; run independent calls with Promise.all.
-  `readText(path)` returns a whole file.
-- Edits go through tools.edit / tools.write so they show as diffs. There is no fs, require, fetch, timers or Intl.
-- Calls needing approval or non-isolated shell fail here; make them as normal tool calls.
-- Run builds and long tests as normal shell jobs, not here.
-- Limits: 30 s (timeout_ms up to 300000), 64 MiB JS heap, 1000 tool calls (following a `next` once is free).
-Available tools:
-<generated TypeScript declarations for this run>
-Example: const hits = (await tools.grep({pattern: "TODO", path: "crates"})).text.split("\n"); ...
-```
+### Only the result goes back to the model
 
-説明の分量の見積もり: 本文が 250 トークン程度、型宣言がツール 1 つにつき 40〜80 トークン程度で、合計 600〜800 トークンになる。計測の期間の 1 リクエストあたりのプロンプトは平均 12.6 万トークン（入力とキャッシュの合計）なので、その 0.5〜0.6% にあたる。実際の値は評価で測る。
+- Only the returned value and printed text reach the model. Raw sub-call output does not enter the context unless the code prints it. This is the main way tokens are saved.
+- A string is returned as raw text, not as a JSON string. Observed in practice: JSON-encoding a string escaped newlines, hurting readability and increasing size.
+- The shape is: a notice of failures or truncation (if any), then the output, then `=> <value>`, then a final summary line such as `[run_js: N calls, M failed (…); wrote: …; may have changed: …; warnings: …]`.
+- The summary always appears, so side effects are not missed. It lists the number of sub-calls, failed calls with short reasons, files written, and whether an edit hook warned (without the warning text). Failure reasons and warnings are kept by the host and always included, even if the code printed nothing.
+- The summary is bounded, with per-list count and length limits, and a total of about 4.6 KB. Truncated shell jobs are named first.
+- The whole body fits within the capture limit of 8 MiB. If it does not, printed output is cut first, so the summary survives. If still too large, the existing artifact spill applies.
+- The GUI separates the body using byte offsets from structure, so printed lines starting with `=> ` are not mistaken for the result.
+- JS exceptions are returned as stack traces with cell-relative line numbers.
 
-### コード内の呼び出しは子のツール呼び出しとして記録する
+### Showing what the code did in the GUI
 
-- コード内の呼び出しにも、それぞれ `call_id`（`<親の call_id>/<連番>`）を割り当てる。`ToolStarted` / `ToolCompleted` を発行し、親の `run_js` の呼び出しを指す任意の項目 `parent_call_id` を持たせる。旧形式のイベントでは、この項目は欠落する。
-- OTel では、親の `run_js` の span の子として記録する。
-- 重複呼び出しの検出（`IdenticalToolCalls`）、予算、escalation の計上は、コード内の呼び出しも数える。`IdenticalToolCalls` には子の呼び出しも入る。計上は本体側の記録で行い、子の出力が artifact に退避されても影響を受けない。
-- 計上は、コストに応じて次のように調整する。大量のファイルを処理するプログラムを、止まったループと取り違えないためである（`crates/runtime/src/agent_loop/run_js_accounting.rs`）。
-  - 子の `read` / `grep` / `git_diff` は、tool call の予算に 10 回で 1 回分として数える。`edit` / `write` / `shell` は 1 回ずつ数える。
-  - host が返した `next` に一致するページの継続は、1 回だけ無料にする。引数が `offset` だけ同じでも、継続とは見なさない。
-  - 同一プログラムの中で、すでに実行された `shell` / `write` / `edit` の後に同じファイルを読み直すことは、再読（`max_file_rereads`）に数えない。artifact の `read` も再読に数えない。
-- 呼び出しの上限を超えた後の要求は、一定の件数で打ち切る。その間に返すエラーメッセージは、バイト数で制限する。
+- The transcript's tool card shows the highlighted code, the sub-call lines (reusing existing displays: `edit` as a diff, `shell` as command and output), and the output, return value, and errors.
+- During execution, sub-calls appear in the order they start. A child shell's live output (`ShellJobOutput`) streams into the child line inside the `run_js` card, so what a shell inside `run_js` is doing can be followed before it ends.
 
-### モデルには結果だけを返す
+### No state in the first stage
 
-- モデルに返すのは、`return` した値と、出力したテキストだけにする。子の呼び出しの生の出力は、コードが出力しない限りコンテキストに入れない。これがトークンを減らすための要点である。
-- 戻り値は、文字列ならそのまま生のテキストで返し、JSON の文字列にはしない。それ以外の値は JSON にする。実機で観察したところ、JSON の文字列にすると `\n` がエスケープされて読みにくく、サイズも増えたためである。
-- 本文の形は、（失敗または打ち切りがあれば先頭にその通知）、出力、`=> <戻り値>`、最終行の要約の順にする。最終行は `[run_js: N calls, M failed (…); wrote: …; may have changed: …; warnings: …]` とする。
-- 副作用を見落とさないよう、この要約を必ず付ける。要約に含めるのは、子の呼び出しの数、失敗した呼び出し（短い理由を添える）、書き換えたファイルの一覧、編集後のフックの警告があったことである。警告の本文は含めない。失敗の理由と警告の発生は本体側で保持し、コードが出力しなくても必ず要約に入れる。
-- 最終行の要約は bounded にする。各一覧に件数と 1 件の長さの上限を設け、全体で 4.6 KB 程度以下に収める。打ち切られた shell は優先して名指しする。
-- 本文全体は、capture の上限（8 MiB、`crates/tools/src/output.rs`）に収まるようにする。収まらないときは、最終行の要約が残るよう、出力（印字したテキスト）を先に削る。それでも大きい場合は、既存のツール出力と同じ artifact への退避に従う。
-- GUI は、`detail.run_js.layout` のバイトオフセットで本文を区分する。印字した出力や戻り値に `=> ` で始まる行があっても、構造と取り違えないためである。
-- JS の例外は、セル内の行番号を付けたスタックトレースとして返す。
+- Each call runs in a fresh JS context. Values do not persist across calls.
+- An interrupted `run_js` is restored as "result unknown" like other tools, and is not re-run. Completed sub-calls remain as events.
+- A stateful cell is considered for the second stage (Open questions).
 
-### GUI で処理の中身を見せる
+### Limits
 
-- transcript のツールカード（`crates/gui/src/panes/transcript_tool.rs`）に、次のものを表示する。
-  - シンタックスハイライトしたコード
-  - 子の呼び出しの行。既存のツール表示を流用するので、`edit` は diff、`shell` はコマンドと出力として表示される。
-  - 出力と戻り値、エラー
-- 実行中は、子の呼び出しを開始した順に追加して表示する。
-- 子の shell の途中の出力（`ShellJobOutput`）は、通常の shell と同じく、`run_js` のカードの中の子の行に流して表示する。`run_js` の中の shell が何をしているかを、終わるまで待たずに追えるようにするためである。
+- Default time limit is 30 seconds, maximum 300. It includes waiting for sub-calls. When exceeded, JS is interrupted and running sub-calls are cancelled. Stopping a run uses the same path.
+- Heap limit is 64 MiB, which is the QuickJS heap, not the process's resident memory. Sub-calls are limited to 1000 per execution (the configured maximum; the prototype started at 200 and was raised in evaluation). The count is after the accounting adjustment above.
+- On timeout or cancellation, started sub-calls are stopped and collected before the parent `run_js` completes. If a stop cannot be confirmed, the run is halted and the workspace and ownership are kept (fail-closed).
+- Side effects of a shell that was cut off inside `run_js` are treated as **unobserved**. The exception: when `run_js`'s final summary names the job and that line survives into the final body, confirmed by a runtime-only receipt. Only the tool can set the receipt; body text is not trusted. Such a job is treated as observed, like a normal shell response. If there is no receipt (stop, cancel, panic, output error), it stays unobserved. In an environment without a durable snapshot, an unobserved job leads to the run becoming an Error.
+- A general guard, not specific to `run_js`: if a response ends while unobserved shell jobs remain, a reminder names the job IDs and states. Three consecutive reminders, or ten in total, make the run an Error. The consecutive count resets only when the named job is resolved (read, stopped, or confirmed), not by other tool calls. The trigger was an evaluation runaway: a cargo job cut off inside `run_js` left an unobserved job, and the model answered the same nudge 483 times (about $12.6 at the price table).
+- All these values are initial and will be tuned from evaluation results.
 
-### 状態は保持しない（第 1 段階）
+### Scope and defaults
 
-- 第 1 段階では、呼び出しのたびに新しい JS のコンテキストで実行する。呼び出しをまたいで値を残さない。
-- 中断した `run_js` は、他のツールと同じく結果不明として復元し、再実行しない。完了した子の呼び出しは、イベントとして残る。
-- run の間に状態を保持するセルは第 2 段階で検討する（Open questions）。
+- The roles that can be given `run_js` are the ones whose capability includes it: Worker and the read roles (Explorer, Reviewer, Advisor, Planner, WebResearcher). Callable tools are limited to what that role permits. A read role therefore gets read-only tools.
+  - Later change (PR #567): Reviewer gained `shell`, so its permitted tools are `read`, `grep`, `shell`, `git_diff`, and `run_js` (not `write`, `edit`, or `apply_patch`). A Reviewer with `run_js` can also call `shell` from code. Read-only is enforced by instruction, not technically.
+- Not given to Orchestrator (ADR 0002), Evaluator, or MultimodalLooker, even if listed in settings.
+- Given only when enabled in settings. Default: disabled.
+- When enabled, the output is restricted by a scopes setting (user layer only). Each entry is a role, or a role and category. Invalid entries are rejected by strict validation. Default: Worker's `deep` and `high-reasoning` categories.
+  - Reason: in evaluation, a lighter model (luna, used for Explorer, WebResearcher, and quick) got worse with `run_js`. Read roles gain little, because they cannot call shell from code, and were not evaluated. The `high-reasoning` sol was not evaluated either. It was judged that only capable models use it well, so it is limited to Worker's `deep` and `high-reasoning` for now.
+  - Eligibility is decided at run start, by role and category, and does not change during the run (prompt cache). The call-time gate checks the same rule against current settings, and additionally requires that the run had `run_js` at start. Disabling or removing a scope refuses calls in running runs. Added scopes take effect in the next run.
+  - Headless evaluation runs have no category, so the evaluation overlay sets `scopes = ["worker"]`.
+- The explanation's content is set in the section "Explanation to the agent".
 
-### 上限
+### Evaluation
 
-- 時間の上限の既定は 30 秒、最大は 300 秒とする。子の呼び出しを待つ時間も含める。上限を超えたら、割り込みで JS を止め、実行中の子の呼び出しを取り消す。run の停止と取り消しも同じ経路で止める。
-- メモリの上限は 64 MiB、子の呼び出しは 1 回の実行につき 1000 回まで（設定 `max_tool_calls` の既定。試作の初期値 200 から、評価で引き上げた）とする。回数は「子の呼び出しの上限」の計上の調整を適用した後の値である。超えた後の要求は、一定の件数で打ち切る。64 MiB は QuickJS のヒープの上限であり、プロセスの RSS の上限ではない。
-- 時間切れと取り消しでは、開始済みの子を停止して回収する。子の shell の停止を確認してから、親の `run_js` を完了する。停止を確認できない場合は、run を止め、workspace と ownership を保持したままにする（fail-closed）。
-- `run_js` に打ち切られた子の shell の副作用は、原則として未観測として扱う。例外は、`run_js` 自身が最終行の要約でその shell を名指しし、その行が最終的な本文に残ったことを、runtime 専用の receipt で確認できた seq のジョブだけである。これは観測済みとし、通常の shell の応答と同等に扱う。receipt はツールだけが設定でき、本文のテキストは信用しない。stopped / cancelled / panic / 出力処理のエラーでは receipt がないので、未観測のままになる。未観測のままで durable snapshot がない環境では、run は Error になる。
-- 未観測の shell ジョブがあるまま応答を終えたときの reminder は、`run_js` に限らない一般的なガードにする。reminder にはジョブの ID と状態を含める。連続 3 回、累計 10 回で run を Error にする。連続回数をリセットするのは、名指ししたジョブが解消されたとき（読み取り、停止、確認）だけで、他のツール呼び出しではリセットしない。きっかけは評価での暴走である。`run_js` の中の cargo が打ち切られて未観測のジョブが残り、モデルが同じ nudge に 483 回応答し続けた（料金表換算 $12.6）。
-- いずれの値も初期値であり、評価の結果を見て調整する。
+The purpose is to improve turn and token efficiency. A second aim is to make processing that used to happen in shell scripts and one-liners visible and followable. The evaluation has two stages.
 
-### 提供する範囲と既定値
+#### Stage 1: observe models using `run_js` and improve it
 
-- 付与できるロールの上限は、`run_js` を capability に持つロールである。Worker と、読み取りのロール（Explorer、Reviewer、Advisor、Planner、WebResearcher）がこれにあたる。コードから呼べるツールは、そのロールに許可されたものに限られる（`crates/agents/src/role.rs`）。そのため、読み取りのロールでは読み取りだけになる。
-  - 追記（2026-11-12、PR #567）: Reviewer には `shell` が追加され、許可ツールは `read` / `grep` / `shell` / `git_diff` / `run_js` となった（`write` / `edit` / `apply_patch` は持たない）。Reviewer で `run_js` を有効にした場合は `tools.shell` も呼べる。read-only は指示による運用で技術的強制ではない。
-- Orchestrator には付与しない（ADR 0002）。Evaluator と MultimodalLooker にも付与しない。設定の `scopes` に書いても出ない。
-- 設定で有効にしたときだけ付与する。既定は無効とし、評価の結果で既定を見直す。
-- 有効にしても、出す先は `[tools.run_js] scopes` で絞る（user 層のみ）。要素は `"<role>"`（そのロールの全カテゴリとカテゴリ無し）か `"<role>:<category>"` で、表記は `agents.<role>` と `agents.<role>.categories.<name>` に合わせる。不正な要素は strict 検証でエラーにする。既定は `["worker:deep", "worker:high-reasoning"]` である。
-  - 理由: 評価で luna（Explorer / WebResearcher / quick の担当）は `run_js` ありで悪化した。読み取りのロールは `run_js` の中から shell を呼べず利点が小さく、評価もしていない。high-reasoning の sol も未評価である。使いこなせるのは賢いモデルだけと判断し、当面は Worker の deep と high-reasoning だけに出す。
-  - 判定は run の開始時に、ロールとカテゴリで行い、run の間は変わらない（プロンプトキャッシュ）。呼び出し時のゲートは、同じ判定を現在の設定で行い、さらにその run が開始時に `run_js` を持っていたことを要求する。無効化や scope からの除外は実行中の run の呼び出しも拒否し、追加した scope は次の run から効く。
-  - 評価の headless 実行（`evorch run --role worker`）はカテゴリ無しなので、評価の overlay で `scopes = ["worker"]` を指定する（`evals/run-js/README.md`）。GUI の Agent features からも scopes を編集できる。
-- 説明の内容は「エージェントへの説明」の節で決める。
+- Method: Worker runs are executed headless with `run_js` enabled. The model is switched by an overlay configuration directory for each model. The thread replay (ADR 0036) was not used. Running a fixed task under the same conditions for each model was judged lighter.
+- Models: five candidates. Provider `codex-personal`: sol, luna, astra. Provider `claude-personal`: opus, sonnet. Four were evaluated. sol was excluded at the user's decision, because its provider reported "model is not advertised".
+- Material: a specific evorch commit. Each run uses a dedicated clone or worktree of that commit, never the user's working tree.
+- Tasks: about six. Each has a check command that confirms the work finished correctly: (1) investigation and summary across files; (2) log or JSON aggregation; (3) an edit following the same rule in several places; (4) a multi-step task including build and test; (5) a single-call task, as a control where `run_js` should not be used; (6) investigate then fix a mixed task.
+- Repetition: a preliminary pass of each task once per model (to check procedure and cost), then about three repeats per condition to see variance.
+- Metrics per run: turns and tokens (input, cache read, cache write, output), and cost; `run_js` usage (count, sub-calls per execution, output size returned to context, errors and retries, limit stops, attempts to call approval-needing tools inside); fit (use where useful, none where not); shell processing (inline script count, script file rewrites, one-liner complexity measured by programmatic structure); and quality (check results and LLM grading).
+- Improvement: problems found (not using where useful, misuse, misreading of the explanation, awkward result shapes) led to changes in the explanation, result shape, helpers, and limits, then the same tasks were re-run. Changes and their metric effects were recorded.
+- Task history: tasks were revised from v1 to v3. v1 and v2 let the model finish in one script, so there were not enough round trips to measure `run_js`. v3 added varied inputs, facts that need reading to find, fixes driven by compiler output, and multi-crate changes, which made round trips necessary.
+- Rounds r1 to r4. In r3, a cut-off cargo inside `run_js` left an unobserved job, leading to the runaway above. Results up to r3 led to fixes in accounting, result shape, explanation, and unobserved-job handling.
+- r4 (the first complete v3 run with the final design): 22 of 24 pairs passed. Cost by price table was $9.76. In the five non-control tasks, `run_js` was used in: astra 5, luna 5, opus 3, sonnet 3 of the tasks. The two Claude models continued to write shell programs (such as heredocs) even after explanation changes.
+- The 72-run repeat (4 models × 6 tasks × 3) finished with no aborted runs. The results are in the next section.
 
-### 評価
+#### Stage 2: comparison with `run_js` disabled
 
-このツールの目的は、ターン数とトークンの効率を上げることである。あわせて、shell の中のスクリプトやワンライナーでしていた処理を、利用者が追える形にすることも狙う。評価は 2 段階で行う。
+- The plan had been to decide on Stage 2 after seeing Stage 1's cost. The user chose to run it.
+- The same tasks, models, and repeats were run with `run_js` disabled (72 runs). Without this comparison, Stage 1 cannot show whether turns and tokens fell.
+- The 2026-10-22 measurements were from before several shell and edit changes, so they were not used as a comparison.
 
-#### 第 1 段階: `run_js` ありで複数のモデルの使い方を観察し、改善する
+#### Results of the evaluation
 
-- **方式**: Worker の run を、`run_js` を有効にして headless で実行する（`evorch run --role worker --prompt … --user-config <dir>`）。モデルは、モデルごとの設定ディレクトリ（overlay）で切り替える。ADR 0036 の thread の再実行は使わない。決めた課題を、モデルごとに同じ条件で走らせて観察するほうが軽いためである。
-- **対象のモデル**: 5 つを候補とした。
-  - provider `codex-personal`（Codex のサブスクリプション）: sol（`gpt-6.1-sol`）、luna（`gpt-6-luna+fast`）、astra（`gpt-6-astra`）
-  - provider `claude-personal`（Claude のサブスクリプション）: opus（`claude-opus-5-5`）、sonnet（`claude-sonnet-5-5`）
-  - 実際に評価したのは、sol を除く 4 モデルである。sol は provider が `model is not advertised` を返して使えず、利用者の判断で除外した。
-- **headless の実行手順**（試作で確定）: 実行は `evorch run … --run-js-enabled <bool> --db <path>`、結果の確認は `evorch inspect --db <path> run <id> --full` と `events --run <id>` で行う。overlay は、`--user-config` が元の設定にフォールバックしないため、`config.toml` のコピーに `config.d` を重ねて作る。`config.d` で、候補が 1 件だけの評価専用の route を Worker に割り当てる（provider は固定）。headless の run は、blocking な質問で入力待ちになると、run を止めて終了コード 3 で終了する。入力待ちかどうかは、run の phase と永続化された質問の状態で判定する（`crates/evorch/src/headless.rs`）。答える人のいない質問で、評価の run が止まり続けないようにするためである。課題とスクリプトは `evals/run-js`（`feat/run-js-eval` ブランチ）にある。
-- **題材**: evorch リポジトリの特定のコミットを使う。規模が大きく、まとめ読み・集計・複数か所の編集が自然に起きるためである。run ごとに、そのコミットから専用の clone か worktree を作る。利用者の作業ツリーでは実行しない。
-- **課題**: 6 つ程度とする。課題ごとに、作業が正しく終わったかを確かめるコマンドを付ける。
-  1. 複数のファイルにまたがる調査と要約
-  2. ログや JSON の集計
-  3. 複数か所を同じ規則で変える編集
-  4. ビルドやテストを含む、複数の手順の作業
-  5. 1 回のツール呼び出しで済む作業（`run_js` を使わないことが望ましい対照）
-  6. 調査してから直す、混ざった作業
-- **繰り返し**: まず各課題を 1 回ずつ走らせる予備の実行（5 モデル × 6 課題）で、手順と費用を確かめる。その後、ばらつきを見るため、各条件を 3 回程度に増やす。
-- **観察する指標**: run ごとに次を集計する。
-  - ターン数とトークン: リクエスト数、プロンプトトークン（入力、キャッシュの読み取り、キャッシュの書き込みを分ける）、出力トークン、費用
-  - `run_js` の使い方: 使った回数、1 回あたりの子の呼び出しの数、コンテキストに戻した出力の大きさ、エラーと再試行、上限での停止、承認が必要な呼び出しを中で試みた回数
-  - 使い分け: `run_js` が向かない場面（対照の課題、長いビルド）で使ったか、向く場面で使わなかったか
-  - shell の中の処理: ヒアドキュメントのスクリプトの数、スクリプトによるファイルの書き換えの数、ワンライナーの複雑さ（1 回の shell の呼び出しにつないだ手順の数（`;` / `&&` / `||` / パイプで区切った数）とコマンドの長さ）、長いビルドと他の手順を 1 回にまとめた呼び出しの数
-  - 品質: 確かめるコマンドの結果と、LLM による採点
-- **改善の進め方**: 観察で見つかった問題（使うべき場面で使わない、誤った使い方、説明の誤解、結果の形の扱いにくさ）に合わせて、説明・結果の形・補助の関数・上限を直し、同じ課題で走らせ直す。改善の余地がある間は、費用をかけて繰り返す。直した内容と、それによる指標の変化を記録する。
-- **集計の手段**: 上の指標を run ごとに出す集計を用意する。`evorch inspect` のサブコマンドか、store を読み取り専用で読むスクリプトとする（Open questions）。試作では、`evals/run-js/scripts/metrics.mjs` と `classify-shell.mjs` で集計している。
-- **評価の経過**（2026-10-29 時点）:
-  - 課題は v1 → v2 → v3 と改めた（`evals/run-js`、`feat/run-js-eval`）。v1・v2 は、モデルが集計や改名を 1 本のスクリプトで片づけ、往復が増えなかった。そのため `run_js` の効果を測れる規模にならなかった。v3 は、入力の種類、読まないと分からない項目、コンパイラの出力に従う手直し、複数 crate にまたがる変更を加え、往復が増えざるをえない形にした。
-  - ラウンドは r1（予備、v1）、r2（v2）、r3（v3）、r4（v3、`f139cccb`）と進めた。r3 で、`run_js` の中の cargo の打ち切りから未観測のジョブが残る暴走が出た（「上限」の節）。r3 までの結果を受けて、計上、結果の形、説明、未観測のジョブの扱いを直した。
-  - r4（v3、`f139cccb`、1 回目）: 24 組（4 モデル × 6 課題）が完走し、22 / 24 が合格した。料金表換算は $9.76 だった。`run_js` を使った課題数は、t5（対照）を除く 5 課題のうち、astra 5、luna 5、opus 3、sonnet 3 だった。Claude の 2 モデルは、説明を変えても、shell でプログラム（ヒアドキュメントなど）を書き続ける傾向があった。
-  - r4 と同じ条件（v3、`f139cccb`）で、3 回の繰り返しを終えた。全 72 run が完走し、aborted などは 0 だった。結果は「評価の結果」にまとめた。
+Conditions: implementation at the commit of the r4 runs, v3 tasks, four models (luna+fast, astra, opus, sonnet), effort high, three repeats each, 72 runs per side (ON with `run_js`, OFF without).
 
-#### 第 2 段階: `run_js` なしとの比較
-
-- 第 1 段階の費用を見てから、行うかどうかを決める、としていた。利用者の判断で行った。
-- 第 1 段階と同じ課題・モデル・繰り返しで `run_js` を無効にして走らせ、指標を比べた（72 run、ラウンド r5）。第 1 段階だけでは、ターン数とトークンが減ったかは分からない。比べる相手がないためである。
-- 計測の節の数値は、#370 / #377 / #310 / #353 の前の挙動なので、比べる相手には使わなかった。
-
-#### 評価の結果
-
-条件は、実装 `f139cccb`、v3 の課題 6 種、4 モデル（`gpt-6-luna+fast`、`gpt-6-astra`、`claude-opus-5-5`、`claude-sonnet-5-5`）、effort high、各 3 回である。`run_js` あり（ON）と なし（OFF）を 72 run ずつ走らせた。集計は `evals/run-js/results/r4-20261029/aggregate.md`（ON）と `results/r5-nojs-20261029/compare.md`（比較）にある（`feat/run-js-eval`）。
-
-全体（72 run ずつ。比は ON / OFF）:
-
-| 指標 | ON | OFF | 比 |
+| Metric (ON / OFF ratio) | ON | OFF | ratio |
 |---|---|---|---|
-| リクエスト数 | 1,196 | 1,104 | 1.08 |
-| 費用（料金表換算） | $28.41 | $24.80 | 1.15 |
-| 時間 | 9,836 s | 9,028 s | 1.09 |
-| 新規入力（input − cache_read） | 2.29 M | 2.28 M | 1.01 |
-| 出力トークン | 517,549 | 456,830 | 1.13 |
-| top-level のツール呼び出し | 1,315 | 1,242 | 1.06 |
-| shell コマンド | 657 | 791 | 0.83 |
-| shell のプログラム的構造（prog） | 130 | 255 | 0.51 |
-| └ スクリプト（script） | 66 | 183 | 0.36 |
-| 500 字以上の shell コマンド | 49 | 135 | 0.36 |
-| ビルドの連結（build chain） | 60 | 52 | 1.15 |
-| 確かめるコマンドの合格 | 67 / 72 | 69 / 72 | — |
+| Requests | 1,196 | 1,104 | 1.08 |
+| Cost (price table) | $28.41 | $24.80 | 1.15 |
+| Time | 9,836 s | 9,028 s | 1.09 |
+| New input (input − cache read) | 2.29 M | 2.28 M | 1.01 |
+| Output tokens | 517,549 | 456,830 | 1.13 |
+| Top-level tool calls | 1,315 | 1,242 | 1.06 |
+| Shell commands | 657 | 791 | 0.83 |
+| Programmatic shell structures | 130 | 255 | 0.51 |
+| Shell scripts (inline interpreters) | 66 | 183 | 0.36 |
+| Shell commands over 500 characters | 49 | 135 | 0.36 |
+| Chained build commands | 60 | 52 | 1.15 |
+| Check command passes | 67 / 72 | 69 / 72 | — |
 
-- 品質: 合格の差は luna の 2 件で、有意ではない。
-- モデル別:
-  - astra: prog は 0.05、script は 52 → 0 になった。一方で費用は 1.25 倍で、全体の増分の大半を占める。
-  - luna: script は 34 → 9 になった。t1・t2 では、リクエスト数と時間が悪化した。
-  - Claude の 2 モデルは部分的にしか移らなかった（script は opus 35 → 22、sonnet 62 → 35）。費用比は 1.02〜1.06 だった。
-- 課題別（リクエスト数の比）: t1 調査 1.27（費用 1.19。luna で顕著）、t2 集計 1.13（luna 以外は 0.92〜0.96）、t3 改名 1.10（opus 1.51）、t4 ビルド 1.04（費用 1.25。astra は 1.59）。t5（対照）と t6 は差がなかった。
-- ばらつき: 24 組（4 モデル × 6 課題）のうち、リクエスト数の範囲が重ならないのは 2 組（luna の t1、opus の t3）で、どちらも ON が多い。ON が明確に少ない組は 0 だった。同じ条件の繰り返しの間で、リクエスト数の最大 / 最小の中央値は約 1.4 だった。このため、±15% 以内の差は区別できない。
-- 説明の固定費: `run_js` の定義により、最初のリクエストの入力が Claude で約 +2.25K、GPT で約 +1.4K トークン増える。この分は全リクエストに乗る。
-- `run_js` の使われ方: 228 回で、コードの長さは中央値 836 字、p90 は 4,274 字だった。コードが長く、不透明さの一部が JS に移ったとの見方もある。ただし、子の呼び出しは 1 件ずつ記録され（計 8,038 件）、GUI のカードで追える。進捗の見えやすさは改善した。
-- ON のみで出た副作用: reminder が 4 回、打ち切りが 2 回、`run_js` の中の cargo が 4 回（暴走はなし）。
-- 費用: 観察したラウンド全体の合計は、料金表換算で約 $82 だった。実際の請求はサブスクリプションの枠である。
+- Quality: the difference in passes is two luna runs, not significant.
+- By model: astra's programmatic structures dropped to 0.05 of the OFF level, but its cost rose 1.25 times, accounting for most of the increase. luna's scripts dropped (34 to 9), yet its requests and time got worse in t1 and t2. The Claude models moved only partly. Cost ratios were 1.02 to 1.06.
+- By task (request ratio): t1 investigation 1.27 (cost 1.19, notably luna); t2 aggregation 1.13 (0.92 to 0.96 except luna); t3 rename 1.10 (opus 1.51); t4 build 1.04 (cost 1.25, astra 1.59). The control t5 and t6 showed no difference.
+- Variance: of 24 model-task pairs, only two had non-overlapping request ranges (luna t1 and opus t3), and both had more requests with ON. No pair showed ON clearly lower. Within-condition variance was about 1.4 in median max/min ratio, so differences within ±15% cannot be distinguished.
+- Fixed cost: the definition adds about +2.25K input tokens per first request for Claude, and about +1.4K for GPT, on every request.
+- Use: 228 `run_js` calls, median code length 836 characters, p90 4,274. Some judged the opaque part moved into JS. Sub-calls are recorded one by one (8,038 in total), visible in the GUI card, so progress visibility improved.
+- ON-only side effects: four reminders, two cut-offs, and four cargo calls inside `run_js` (no runaway).
+- Total observed cost across all rounds was about $82 at the price table. Real billing is against subscription quotas.
 
-判断:
+Judgment:
+- The aim of improving turn and token efficiency is **not supported**. Requests, cost, and time were higher with ON, and new input was about equal.
+- It **clearly reduced shell script-style execution** (heredocs, inline scripts, long commands), especially with GPT models. No quality difference was observed.
+- The default-on condition below requires that requests do not increase. That is not met, so the default **stays off**.
 
-- ターン数とトークンの効率を上げる、という目的は支持されない。リクエスト数・費用・時間は ON のほうが大きく、新規入力は同等だった。
-- shell のスクリプト的な実行（ヒアドキュメント、インラインスクリプト、長大なコマンド）の置き換えには、明確に効いた。とくに GPT 系である。品質の差は見られなかった。
-- 「既定で有効にする条件」の「リクエスト数が増えない」を満たさないため、既定は無効のままにする。
+#### Conditions for enabling by default
 
-#### 既定で有効にする条件
-
-- 第 2 段階の比較で、次のすべてを満たすこととする。第 2 段階を行うまでは、既定は無効のままにする。
-  - 品質（確かめるコマンドと採点）が下がらない。
-  - 題材の集合で、作業あたりのプロンプトトークンが 10% 以上減る。
-  - リクエスト数が増えない。
-  - `run_js` が役に立たないはずの課題で、トークンの増加が説明の固定費の範囲に収まる。
-- **導入後の確認**: 既定で有効にした後も、同じ集計で本番の thread を定期的に確かめる。集計するのは、ターンあたりの呼び出し数、読み取りの連続、作業あたりのトークン、`run_js` の使用率、ワンライナーの複雑さである。効果が薄れたり、説明の固定費が上回ったりしたら、説明か既定値を見直す。
+- All of these must hold, judged on the Stage 2 comparison. Until then the default stays off:
+  - quality (check commands and grading) does not drop;
+  - over the task set, prompt tokens per task fall by at least 10%;
+  - requests do not increase;
+  - on tasks where `run_js` should not help, the added tokens stay within the fixed-cost range.
+- **After enabling:** keep checking real threads with the same metrics (calls per turn, read runs, tokens per task, `run_js` use rate, one-liner complexity). If the effect fades or the fixed cost exceeds the gain, revise the explanation or the default.
 
 ## Alternatives considered
 
-- **oh-my-pi / senpi と同じ、外部の JS ランタイム（Bun / Node / Deno）の常駐プロセス**: 採らない。ファイル・プロセス・ネットワークの API がそのまま使えるため、ツールの許可、パスの境界、審査を通らない経路が増える。bwrap の中で動かしても、shell との違いはツールを呼べる点だけになる。外部ランタイムへの依存も増える。
-- **evorch のプロセス内で QuickJS を動かす**: 採らない。実装は簡単で速いが、エンジンのバグの影響が sandbox の外に及ぶ。
-- **V8（deno_core）**: 採らない。ビルドの時間とバイナリの大きさに見合う利点がない。性能が必要になったら見直す。
-- **boa（純 Rust の JS エンジン）**: 次点とする。メモリ安全性の面では有利だが、性能と成熟度で QuickJS に劣る。別プロセスの中で動かすなら、メモリ安全性の差は小さい。
-- **Python の実行環境**: 採らない。利用者が確認しやすいことを重視し、言語を 1 つに絞る。
-- **provider がホストする実行環境（Claude API の Programmatic Tool Calling など）**: 採らない。特定の provider でしか使えない。また、コードの実行がその provider の環境に移るため、evorch の sandbox と記録の外になる。
-- **並列のツール呼び出しを促すだけ**: 補完の手段とする。1 ターンに 1 回の呼び出しが 83% なので、効果は見込める。ただし、集計や絞り込みで中間結果をコンテキストに入れずに済ませることはできない。
+- **An external JS runtime resident process (Bun, Node, or Deno), as in oh-my-pi and senpi.** Rejected. Their file, process, and network APIs bypass tool permissions, path boundaries, and review. Even inside bwrap, it would differ from the shell only by being able to call tools, and it adds a runtime dependency.
+- **QuickJS inside the evorch process.** Rejected. Simpler and faster, but an engine bug would reach outside the sandbox.
+- **V8 (deno_core).** Rejected. Build time and binary size outweigh the benefits. Revisit if performance is needed.
+- **boa (a pure-Rust JS engine).** Second choice. Better memory safety, but behind QuickJS in performance and maturity. When it runs in a separate process, the memory-safety difference is small.
+- **A Python environment.** Rejected. Keep one language that users can read easily.
+- **Provider-hosted execution (for example Claude API programmatic tool calling).** Rejected. Works only with one provider, and code would run outside evorch's sandbox and records.
+- **Only encouraging parallel tool calls.** Kept as a complement. About 83% of turns use one call, so the potential is real. But aggregation and filtering in the middle cannot be done without intermediate results entering the context.
 
 ## Consequences
 
-- 読み取りの連続をまとめ、中間結果をコンテキストに入れずに済むので、リクエスト数とトークンが減る見込みである。実際の効果は評価で確かめる。
-- shell の中のスクリプトでしていた処理が `run_js` に移ると、ファイルの書き換えが `edit` / `write` を通るようになる。diff の表示と編集後のフックが効き、GUI で処理の中身を追えるようになる。
-- rquickjs（C のコードを含む）が依存に加わる。JS worker のモードの起動と、stdio のプロトコルの保守が必要になる。
-- `ToolStarted` / `ToolCompleted` に任意の `parent_call_id` が加わる。読む側（storage の投影、GUI、OTel、`crates/eval` の記録）は、子の呼び出しを扱えるようにする必要がある。
-- コードからは承認の必要な操作ができない。そのため、権限の昇格が必要な作業では、従来どおり通常のツール呼び出しを使う。
-- モデルが `run_js` を使いこなせるかは、モデルの系統によって差が出うる。そのため、評価の第 1 段階で Codex と Claude のモデルを観察する（候補は 5 つ、実際は 4 つ）。
-- 評価は、利用者のサブスクリプションの利用枠を使う。評価の実行が、普段の作業の利用枠を減らす。
-- `run_js` の説明は一般的なツールより長く、600〜800 トークン程度の固定費が毎回のリクエストにかかる。この固定費は、評価で効果と並べて測る。
-- コード向けの結果の正規化は、ツールごとの変換として保守する必要がある。ツールの出力の形を変えるときは、変換も合わせて変える。
+- Merging read runs and keeping intermediate results out of the context is expected to reduce requests and tokens. The evaluation found this did not hold in practice, so the expected effect is not claimed.
+- When shell-script work moves into `run_js`, file writes go through `edit`/`write`. Diffs and post-edit hooks apply, and GUI shows what the code did.
+- The `rquickjs` dependency (with C code) is added. The JS-worker mode and its stdio protocol need upkeep.
+- `ToolStarted` and `ToolCompleted` gain an optional `parent_call_id`. Readers (storage projections, GUI, tracing, the replay recorder) must handle sub-calls.
+- Operations needing approval cannot be done from code. Work needing elevated permission uses ordinary tool calls.
+- Whether models can use `run_js` well varies by model family, so Stage 1 observed both Codex and Claude models.
+- Evaluation uses the user's subscription quota, so evaluation runs reduce quota for normal work.
+- The explanation is longer than other tools', and adds a fixed 600 to 800 tokens to each request. The evaluation measured this against the effect.
+- Result normalisation for code is a per-tool conversion that must be maintained. When a tool's output shape changes, its conversion changes too.
 
 ## Open questions
 
-- 状態を保持するセル（run の間だけ値を残す）を第 2 段階で入れるか。入れる場合、停止・再開・compaction のときに状態が失われることを、モデルにどう伝えるか。
-- コードから委譲（サブエージェントの起動と待機）を呼べるようにするか。ADR 0002 と ADR 0022 の境界との整合を検討する必要がある。
-- MCP のツールを `tools.*` として呼べるようにするか。
-- `web_fetch` などネットワークを使うツールを、コードから呼べる一覧に加えるか。
-- `evorch inspect` に、この ADR の計測と同じ集計（ツール別の件数、読み取りの連続、shell の中のスクリプト）を出すサブコマンドを加えるか。今回は store を直接集計した。
-- 時間・メモリ・呼び出し回数の上限の値。
-- 組み込みの実測は、試作で rquickjs 0.14 を使って行った（「使えるのは ECMAScript 標準の組み込みである」の節）。文字列の操作と正規表現の細部は、評価で問題が出た場合に追加で確かめる。
-- FHS / usr-merge の環境で、worker の `MinimalSandbox`（loader とライブラリの読み取り専用 mount）が動くか。評価環境の NixOS でしか確かめていない。
-- ワンライナーの複雑さをどう数えるか。区切りの記号の数だけでは、引用符の中の記号や、パイプでつないだ 1 つの処理も数えてしまう。そこで、「プログラム的構造」を主指標にする案を採用し、評価の中で確かめている。
-  - 数えるのは、ヒアドキュメントやインラインのインタプリタ本体、`for` / `while` / `xargs` によるファイルの反復、3 段以上の text 処理、複数のファイルへの `sed -i` である。
-  - ファイルへの書き込みだけのヒアドキュメントは除く。
-  - ビルドの連結数は別の指標とし、文字数は補助とする。
-- 第 2 段階（`run_js` なしとの比較）は行った。結果は「評価の結果」の節にある。以降は、その結果を受けた検討事項である。
-- `run_js` の位置づけ。既定は無効のまま維持し、効果を「スクリプト的な shell の置き換え」と「進捗の可視化」に置くか。
-- 定義の固定費（1 リクエストあたり 1.4〜2.3K トークン）を減らせるか。
-- luna で t1・t2 が悪化した原因の、個別の調査。
-- `run_js` が想定する、大規模な走査や一括編集を含む課題での再評価。v3 の課題では、効果が出る規模に届いていない可能性がある。
-- 既定で有効にするかどうか。保留する。
+- Whether to add a stateful cell (values kept across calls within a run) in the second stage. If so, how to tell the model that state is lost on stop, resume, or compaction.
+- Whether to allow delegation (spawning and waiting for sub-agents) from code. Its boundary with ADR 0002 and ADR 0022 needs review.
+- Whether to expose MCP tools as `tools.*`.
+- Whether to add network tools such as `web_fetch` to the code-call list.
+- Whether `evorch inspect` should provide the same aggregation as this ADR's measurements (counts per tool, read runs, scripts in shell). The measurements here aggregated the store directly.
+- The values of the time, memory, and call-count limits.
+- The worker sandbox's behaviour on FHS or usr-merge layouts. Only NixOS was tested.
+- How to count one-liner complexity. Counting separators alone would include quoted symbols and pipelines that form one operation. The "programmatic structure" measure is the main indicator, and was checked in evaluation. It counts heredoc and inline interpreter bodies, file iteration with `for`, `while`, or `xargs`, text processing of three or more stages, and `sed -i` on several files. Heredocs that only write a file are excluded. Chained build counts are a separate indicator.
+- Re-evaluation on tasks with large-scale traversal or bulk edits, which `run_js` is meant for. The v3 tasks may not be large enough to show the effect.
+- Whether to make it default on. Held.
+- Position: whether to keep the default off and frame the benefit as replacing scripted shell use and making progress visible.
+- Whether the fixed cost of the definition (1.4 to 2.3K tokens per request) can be reduced.
+- A specific investigation of why luna got worse on t1 and t2.

@@ -1,281 +1,260 @@
-# ADR 0043: スレッドに紐づいた PR の状態をハーネスが取得し、表示・通知・審査に使う
+# ADR 0043: The harness fetches the state of a PR linked to a thread, and uses it for display, notices, and review
 
 ## Status
 
-Accepted（2026-10-28）。利用者との相談で、下の「Decision」の方針（GUI は案 A）に合意した。2026-11-05 に Phase 1 の実装を完了（#481: storage と設定、#485: gh source と checkout 照合、#489: runtime の追跡サービス・ownership・候補・継承・event、#492: 審査の harness_facts と manifest、#493: GUI、#495: 統合 e2e）。2026-11-07 に Phase 2 の実装を完了（#509: PR バーのタイトル表示、#507: CI ログ source、#510: storage と outbox の一般化、#518: harness notice の配送、#517: coordinator・auto の適格判定・帰属、#519: GUI の操作・harness カード・上限の通知）。2026-11-10 に Phase 2 の残課題に対応した（#526、#528、#530、#532、#538）。
+Accepted (2026-10-28). The direction in "Decision" was agreed with the user, including the GUI option A.
+
+Phase 1 (linking, fetching, GUI display, and supplying facts to review) and Phase 2 (CI-failure notices) have been implemented. The later revision in section 6b is recorded below. The implementation history is not kept here.
 
 ## Context
 
-PR を使うスレッドでは、CI の結果、head SHA、マージ状態、レビューコメントがハーネスの外にある。agent は自分で `gh` を実行しない限りそれを知らず、ハーネスと利用者も、スレッドの PR が今どうなっているかを一か所で見られない。
+For a thread that uses a PR, the CI results, head SHA, merge state, and review comments live outside the harness. Unless the agent runs `gh` itself, it does not know them. Neither the harness nor the user can see the PR's state in one place.
 
-- CI が失敗しても、agent は人が伝えるまで気づかない。
-- escalation の自動審査（[ADR 0033](0033-file-tool-path-boundary.md)）は、審査役が PR・CI・git の状態を見られない。auto review の拒否を分類したところ、約 10% が「状態が見えない」ことによる拒否だった。承認自体は認めつつ「状態が確認できない」として拒否した例が 33 件あった（利用者提示の分類。集計の再現手順はこの ADR に含めない）。たとえば「PR がマージ済みで head が一致していること」が前提の `gh pr merge` 後の後片付けでは、前提を審査役が確かめられない。
-- 一方で、PR を使わないスレッドもある。PR の存在を前提にした指示や取得を全スレッドに持ち込むと、不要な負荷と誤った審査入力になる。
+- When CI fails, the agent does not notice until someone tells it.
+- The automatic review of escalations (ADR 0033) cannot see PR, CI, or git state. Classifying automatic-review refusals showed that about 10% were refusals because the state could not be seen. In 33 cases, approval itself was accepted but refused as "state cannot be confirmed". For example, cleanup after `gh pr merge` depends on "the PR is merged and the head matches", which the reviewer could not check. (These counts were provided by the user's classification, and are not re-derived here.)
+- Some threads do not use PRs. Bringing PR-related instructions or fetching into every thread would add load and wrong review input.
 
-既存の部品は次のとおり。
-
-- 内部通知: `AgentRuntime::deliver_notice`（[ADR 0036](0036-thread-replay-evaluation.md) の評価完了通知が使う）。実行中・待機中の run に、ユーザー権限なしで届く。
-- 終了済み run への配送: 保留メッセージの仕組み（`held_messages`）。受信側が再登録されるまで保留し、wake 回数は `AUTO_WAKE_LIMIT` で会話ごとに制限する。operator が止めた run は起こさない。
-- 審査入力: `ReviewContext` と `EvidenceStamp`（`crates/runtime/src/escalation_review.rs`、`escalation_review/gate.rs`）。`ReviewContext` には実ユーザーの依頼、委譲経路、承認済みのプロジェクトルールが入る。
-- 外部入力の扱い: SecretGuard と、未信頼テキストを指示と区別する囲み。
-- キャッシュ契約（[ADR 0003](0003-cache-first-context-engine.md)、`AGENTS.md`）: 通常ターンでは送信済みの system・tools・入力 prefix を変えない。
+Existing parts used:
+- Internal notices: `AgentRuntime::deliver_notice` (used by ADR 0036's completion notice). It reaches running or waiting runs without user authority.
+- Delivery to finished runs: held messages, held until the receiver is registered again, with wakes limited per conversation. A run the operator stopped is not woken.
+- Review input: `ReviewContext` and `EvidenceStamp`. `ReviewContext` holds the real user's request, the delegation path, and approved project rules.
+- External input handling: SecretGuard, and an enclosure that marks untrusted text as data, not instructions.
+- Cache contract (ADR 0003 and AGENTS.md): on normal turns, the sent system, tools, and input prefix do not change.
 
 ## Decision
 
-### 目的と非目的
+### Purpose and non-purpose
 
-スレッドに PR が紐づいたときだけ、ハーネス本体が PR の状態（CI check、head SHA、マージ状態、レビューコメント）を取得して追跡し、次の 3 つに使う。
+Only for a thread that has a PR linked does the harness fetch and track the PR's state (CI checks, head SHA, merge state, review decision). It uses that state for three things:
 
-1. GUI に表示する。
-2. CI の失敗を agent に通知して修正を促す。
-3. 同じ事実を escalation review に「ハーネスが取得した事実」として渡す。
+1. display in the GUI;
+2. notifying the agent of CI failures so that it fixes them;
+3. passing the same facts to escalation review as "facts fetched by the harness".
 
-**PR を使わないスレッドには何も持ち込まない。** 紐づけがなければ、取得も通知も審査入力の項目もなく、審査の指示文も PR を前提にしない。
+**A thread without a PR gets nothing.** With no link, there is no fetching, no notice, and no review input item, and the review instructions do not assume a PR.
 
-### 取得は gh CLI 経由
+### Fetching goes through the gh CLI
 
-- ハーネス本体が sandbox の外で `gh pr view --json …`、`gh api`、`gh run view --log-failed` を実行する。evorch はトークンを保持しない。
-- `PullRequestSource` trait で取得を差し替え可能にし、テストは Fake を使う。
-- 対応ホストは当面 GitHub.com のみ（GitHub Enterprise は非対応）。GitLab などは、保存する行に provider 列だけを持たせる。抽象は今は広げない。
+- The harness runs `gh pr view --json …`, `gh api`, and `gh run view --log-failed` outside the sandbox. evorch holds no token.
+- Fetching is behind a source trait, so tests use a fake.
+- Only GitHub.com is supported for now. GitHub Enterprise is not. A provider column is the only concession to other hosts (for example GitLab). No wider abstraction is built now.
 
-### 紐づけ
+### Linking
 
-- 正は利用者の明示（GUI の Link 操作）である。新規・再 Link はスレッド名の右クリック「Link PR…」と候補チップで行う。
-- `gh pr create` などのツール出力から検出した PR は、**候補として Phase 1 から提示**する。人がワンクリックで確定し、自動では確定しない。
-- agent 専用の紐づけツールは作らない。ToolSpec を途中で追加すると cache 契約に反し、agent の主張は検証が要るためである。
-- 紐づけ時にハーネスが照合する。PR のリポジトリとローカルの remote、PR の head ブランチと worktree のブランチを比べ、不一致なら警告付きで紐づける（拒否はしない）。
-- スレッドあたり active な紐づけは 1 件。再紐づけすると、前のものは superseded になる。
-- **Unlink**: active link を unlinked として終了できる。追跡を停止し、バッジ・PR バーを非表示にし、審査の `harness_facts` も出さない。派生済みの子スレッドの link には影響しない。
-- 保存先は新テーブル（例 `thread_pull_requests`）。互換性は維持しない（AGENTS.md の Compatibility policy）。
+- The source of truth is the user's explicit link in the GUI. New links and relinks are made from the thread's context menu ("Link PR…") and from candidate chips.
+- A PR detected from tool output (for example after `gh pr create`) is **offered as a candidate from Phase 1**. The user confirms it with one click. It is never confirmed automatically.
+- **No agent-facing link tool.** Adding a tool spec mid-run breaks the cache contract, and an agent's claim about a PR needs verification anyway.
+- At link time, the harness checks the PR's repository against the local remote, and the PR's head branch against the worktree's branch. A mismatch is shown as a warning, and the link is still made (not refused).
+- A thread has one active link at a time (this rule is revised in 6b). Relinking supersedes the previous link.
+- **Unlink** ends an active link. Tracking stops, the badge and PR bar disappear, and no `harness_facts` are produced for review. Links of derived child threads are not affected.
+- Stored in a new table. Compatibility with old data is not kept (AGENTS.md compatibility policy).
 
-### 紐づけの引き継ぎ
+### Inheritance of links
 
-- **継承するのは open の PR のみ。Merged・Closed は引き継がない。** マージ済みか確認できないときは引き継ぎを保留する。
-- escalation・fork・rewind などで派生したスレッドに引き継ぐが、Lane（新しい派生種別）には引き継がない。
-- マージ後の派生スレッドに候補は出さない。
+- **Only open PRs are inherited. Merged and closed PRs are not.** When merge state cannot be confirmed, inheritance is held.
+- Derived threads (escalation, fork, rewind) inherit the link. Lanes, a new kind of derivation, do not.
+- Derived threads created after a merge are not offered candidates.
 
-### 事実と未信頼テキストを分ける
+### Facts and untrusted text are kept apart
 
-- ハーネスの事実: API の構造化フィールド（state、head SHA、check の status と conclusion、取得時刻）。
-- 未信頼テキスト: CI ログ、レビューコメント、PR 本文。**審査役には渡さない。** CI ログの抜粋は、agent に、上限付き・SecretGuard 適用・「指示ではなくデータ」と明示した囲みで限定して渡す。PR 本文はこの配送の対象ではなく、agent にも渡さない。本文に許すのは「CI ログと表示専用のテキスト」の表示専用の例外だけである。
-- check 名のように第三者が決められる文字列は、事実の側に入れる場合でも長さ上限を設け、改行を除く。
+- **Harness facts** are structured API fields: state, head SHA, check status and conclusion, and fetch time.
+- **Untrusted text** is CI logs, review comments, and the PR description. **The reviewer never receives it.** An excerpt of a CI log is given to the agent only, bounded, with SecretGuard applied, and wrapped in an enclosure that marks it as data, not instructions. The PR description is not delivered to the agent at all (see the display-only exception below).
+- Check names, which third parties can choose, are length-limited and stripped of line breaks before they go into facts.
 
-### ポーリング
+### Polling
 
-- 対象は、紐づけがあり、未 archive で、PR が終端（Merged / Closed）でないスレッドだけ。
-- check が pending の間は短い間隔（例 30 秒）、安定している間は長い間隔（例 5 分）で取得する。Merged / Closed で止める。失敗時は指数 backoff と Diagnostic。
-- 次の契機でも取得する。GUI の更新操作、審査時のオンデマンド取得、agent の push や `gh pr` 系コマンドの完了直後。
-- テストのため trigger / notify 駆動にし、固定 sleep に依存しない（[ADR 0042](0042-event-driven-waits.md) と同じ方針）。
+- Targets are only threads that have a link, are not archived, and whose PR is not terminal (merged or closed).
+- While checks are pending, poll at a short interval (for example 30 seconds). When stable, poll at a long interval (for example 5 minutes). Stop at merged or closed. On failure, use exponential backoff and a diagnostic.
+- Also fetch on: a GUI refresh, an on-demand fetch at review time, and right after an agent's push or a `gh pr` command finishes.
+- Triggers and notifications drive the loop, not fixed sleeps (ADR 0042).
 
-### CI 失敗時の通知（PR ごとの auto fix）
+### CI failure notices (auto fix per PR)
 
-#### 対象と設定
+#### Targets and settings
 
-- PR ごとに GUI 上の **auto fix トグル**（既定オフ）を持つ。これは Claude Desktop の auto fix の挙動（利用者から聞いたもの）に倣う。
-- 全体スイッチ `[pull_requests] auto_fix_enabled` を持つ（既定 true）。自動通知だけを止め、手動通知は止めない。変更は trusted な層でのみ行える。
-- 設定と上限は PR 全体で共有する。
-- 通知先は、auto fix をオンにした thread とする。変更するときは利用者に確認する。継承によっては変わらない。Unlink・archive・削除されたら停止する。
-- **オンの PR**: CI が失敗するとハーネスが自動で agent に通知する。通知は、agent の push と照合できた head に限る（後述）。
-- **オフの PR**: GUI に表示するだけ。人が「agent に送る」操作で手動通知できる。auto がオフのときは、CI 失敗を検知しただけでは自動のカードを出さない。手動で送信した通知は会話に実際に追加されるため、harness カードとして表示する。auto をオフにしても、過去のカードは消さない。
-- 通知の対象は CI 失敗だけとし、レビューコメントは含めない。
-- 他の check が pending の間、auto は待つ。手動は即時に送れる。このため、GUI が Failing と表示していても、auto fix がまだ動いていない期間がある。この差は仕様である。
+- Each PR has a GUI **auto fix toggle**, default off. This follows the behaviour of Claude Desktop's auto fix as the user described it.
+- A global switch `[pull_requests] auto_fix_enabled` (default true) stops automatic notices only. Manual notices still work. Only a trusted layer can change it.
+- Settings and limits are shared across the PR.
+- Notices go to the thread where auto fix was turned on. Changing that thread requires the user's confirmation. Inheritance does not change it. Unlink, archive, or deletion stops it.
+- **On:** when CI fails, the harness notifies the agent automatically. The notice is only for a head that matches a push the agent made (see push attribution).
+- **Off:** only the GUI shows the failure. The user can notify the agent manually with a "send to agent" action. While auto is off, detecting a failure does not produce an automatic card. A manual notice is added to the conversation as a real message, shown as a harness card. Turning auto off does not remove old cards.
+- Only CI failures trigger notices. Review comments do not.
+- While other checks are pending, auto waits. Manual notices go out at once. So the GUI may show "Failing" for a while before auto fix starts. This gap is intended.
 
-#### 上限と停止
+#### Limits and stops
 
-- 同じ (repo, PR, head SHA) への通知は、手動と自動を合わせて 1 回まで。
-- PR ごとの通知は 3 回まで、cooldown は 10 分。回数は採用時に数え、予約も含める。
-- 上限に達したら auto fix を自動でオフにする。再開は明示的なリセットだけで行い、SHA の履歴は消さない。
-- wake の歯止めは、ADR 0044 の「発生元ごとの、進展のない wake 20 回」を使う。held 側の `AUTO_WAKE_LIMIT` は使わない。source key は PR 単位とする。
-  - guard がリセットされるのは、実ユーザーの入力か、明示的な Resume があったときだけ。head の更新、ACK、poll ではリセットしない。
-- operator が Stop した run は、自動で起こさない。Stop は durable Stop を使う。Stop のあとに手動で送るには、明示的な Resume が必要。
+- One notice per (repository, PR, head SHA) across manual and automatic together.
+- Up to 3 notices per PR, with a 10-minute cooldown. The count includes reservations and is taken at adoption.
+- When the limit is reached, auto fix turns itself off. It is re-enabled only by an explicit reset. The SHA history is kept.
+- The wake guard is the one in ADR 0044: 20 wakes without progress per source. The held-message `AUTO_WAKE_LIMIT` is not used. The source key is per PR.
+  - The guard resets only on real user input or an explicit Resume. A head update, an ACK, or a poll does not reset it.
+- A run the operator stopped is not woken automatically. The stop is durable. A manual send after a stop needs an explicit Resume.
 
-#### push 照合
+#### Push attribution
 
-- 自動通知するのは、agent の push と照合できた head だけ。次の両方を満たすとき、その head を agent 由来とみなす。
-  1. 前回採用した head 以降に、同じ thread で publishing の成功完了を観測している。同期 shell では exit_code == 0 を優先して判定する。
-  2. 採用時の local_head が、新しい PR head と一致する。
-- Link 時の緩和: Link する時点で、同じ thread の publishing の成功がすでに観測されていて、かつ local HEAD が PR の head と一致していれば、その head を agent 由来とみなす。Link 前の push（`gh pr create` の直後に候補から Link する流れなど）で、最初の CI 失敗が自動通知されないことを避けるためである。
-- 上記に当てはまらない head は unknown とし、自動通知しない。unknown の head も GUI の表示と手動送信は使える。
-- 再起動後で、まだ予約していない head は unknown として扱う。
-- これは actor の証明ではなく、安全側に倒した推定である。
+- An automatic notice is only for a head that can be matched to an agent push. A head counts as the agent's when both hold:
+  1. Since the last adopted head, the same thread has observed a successful completion of publishing (a synchronous shell with exit code 0 is the preferred signal).
+  2. The `local_head` recorded at adoption matches the new PR head.
+- **Relaxation at link time:** if a successful publish was already observed in the same thread when the link is made, and the local HEAD matches the PR head, that head counts as the agent's. This avoids missing the first CI failure after a push made just before linking (for example, a flow that creates a PR and then links it from a candidate).
+- Any other head is **unknown**, and is not auto-notified. Manual notices and GUI display still work for an unknown head.
+- After a restart, a head not yet reserved is treated as unknown.
+- This is a conservative inference, not proof of who acted.
 
-#### 配送
+#### Delivery
 
-- Running、Waiting、Done のいずれの run にも、ADR 0044 の durable lane outbox を harness notice 用に一般化したもので配送する。held → wake を拡張する案と、PR 用に `deliver_notice` を流用する案は採らない。
-- 発生源の種別（Lane / PullRequestChecksFailed）を区別する。PR を偽の lane として扱わない。
-- claim は 1 種類の source だけで構成する。
-- notice に安定した ID を持たせる。
-- flush の境界で、snapshot・receipt・PR のカウンタ・guard を 1 つの transaction で採用する。
-- Done の run は、host 側で restore してから起こす。復元できない場合は typed NACK を返す。
-- receipt の provenance は HarnessNotice とし、実ユーザーの証跡には入れない。通知の本文が `real_user_requests` になってはならない。
-- 通知の表記は `[harness-notice kind=pr_checks_failed pr=#… head=…]` に、事実と、未信頼の CI ログ抜粋の囲みを続ける。通知は権限を与えない。
-- キャッシュ契約: 通知は会話の末尾に追記するだけにする。
+- Notices go to Running, Waiting, and Done runs alike. They use a generalised version of ADR 0044's durable lane outbox for harness notices. Two alternatives were rejected: extending held-message wakes, and reusing `deliver_notice` for PRs.
+- The source kind (Lane or PullRequestChecksFailed) is distinguished. A PR is never treated as a fake lane.
+- A claim covers only one kind of source.
+- Each notice has a stable ID.
+- At the flush boundary, the snapshot, the receipt, the PR counters, and the guard are adopted in one transaction.
+- A Done run is restored by the host before it is woken. If restoration fails, a typed NACK is returned.
+- The receipt's provenance is HarnessNotice, and it is never recorded as real user evidence. The notice body must not become `real_user_requests`.
+- Notice format: `[harness-notice kind=pr_checks_failed pr=#… head=…]`, followed by the facts and the enclosed untrusted CI excerpt. The notice grants no permission.
+- Cache contract: a notice only appends at the end of the conversation.
 
-#### CI ログと表示専用のテキスト（タイトルと本文）
+#### CI logs and display-only text
 
-- CI ログは最大 3 run まで取得する。生出力は 1 MiB まで、抜粋は 8 KiB / 200 行まで、通知全体は 16 KiB まで。取得は 20 秒で打ち切る。
-- SecretGuard は切り詰める前に適用する。
-- `<ci-log-data>` の内側はエスケープする。
-- provider_id はそのまま使わない。run と head の対応を確かめたものだけを使う。
-- PR のタイトルは GUI 専用の display 型に入れる。facts や審査には含めない。SecretGuard を適用し、単一行にして上限をかける。
-- PR の本文（description）も、タイトルと同じ表示専用の例外として GUI 専用の display 型（`DisplayBody`）に入れる。CI ログの限定配送とは別の扱いで、本文は表示にだけ使う。次の条件をすべて満たす。
-  - **データ経路**: `gh pr view --json` に足す項目は `body` だけ。facts、審査の payload と manifest、自動・手動の通知、outbox、会話、モデル入力には加えない。GUI へは既存の thread の読み取り reply（`SnapshotView.body`）で届け、本文だけの編集も既存の display 変更の印で再読する。新しい event や query は作らない。
-  - **保存の条件**: SecretGuard を、切り詰める前の全文に適用する。UTF-8 で 16 KiB（wire と同じ上限）に切る。制御文字（タブと改行を除く）と不可視の書式文字は除き、改行は `\n` にそろえる。除いた文字があり、除く前後のどちらかに秘密が見つかる場合は本文だけを捨てる。段落・字下げ・Markdown はそのまま残す（要約、節の抽出、言い換えはしない）。
-  - **描画の条件**: 描画は受動的にする。画像（参照形式、リンクで包んだもの、表・引用・リスト内を含む。宛先が `http(s)`、相対パス、`file:`、`data:`、`evorch-preview://` のいずれでも）と生 HTML は、描く前にパーサのイベントから除き、読み込みも描画もしない。リンクはクリックしたときだけ開き、絶対 `http(s)` の宛先に限る。それ以外の宛先は操作できないテキストにする。会話用のファイル解決・プレビュー・リンクメニューは通さない。
-  - **agent と審査への非供給**: 本文を agent の context に渡さない。
-- UI 上で不要な注意書きは出さない（「外部データ — 信頼しないこと」、「ユーザー発言ではない」など）。
+- Up to 3 runs of CI logs are fetched. Raw output is capped at 1 MiB, the excerpt at 8 KiB and 200 lines, and the whole notice at 16 KiB. Fetching is cut off after 20 seconds.
+- SecretGuard runs before truncation.
+- Content inside the data enclosure is escaped.
+- A provider ID is not used directly. Only one that has been matched to the run and head is used.
+- **The PR title** goes into a GUI-only display type. It is not part of facts or review. SecretGuard applies, it is made single-line, and it is length-limited.
+- **The PR description** is also a display-only exception, in a GUI-only display type. It meets all of these:
+  - **Data path:** the only addition to `gh pr view --json` is `body`. It is not added to facts, review payloads or manifests, notices, outbox, conversation, or model input. It reaches the GUI through the existing thread read reply, and editing only the body uses the existing display-change signal. No new event or query.
+  - **Storage conditions:** SecretGuard runs on the full text before truncation. The body is cut to 16 KiB UTF-8 (the wire limit). Control characters (except tab and newline) and invisible formatting characters are removed, and newlines are normalised. If characters were removed and a secret is found before or after removal, the body alone is discarded. Paragraphs, indentation, and Markdown are kept as they are (no summary, extraction, or rewording).
+  - **Rendering conditions:** rendering is passive. Images in any form (reference style, wrapped in links, inside tables, quotes, or lists, with any destination, including `http(s)`, relative, `file:`, `data:`, and `evorch-preview://`) and raw HTML are removed from the parser events before drawing, and are neither loaded nor drawn. Links open only when clicked, and only for absolute `http(s)` destinations. Other destinations are inert text. Conversation file resolution, preview, and link menus are not used.
+  - **No supply to agent or review:** the body never enters the agent's context.
+- No unnecessary warning labels in the UI (for example "external data — do not trust" or "not a user message"). Untrusted-text distinctions are kept on the input side (enclosures and types).
 
-### 審査への供給
+### Supplying facts to review
 
-- `ReviewContext` に `harness_facts` を追加する（例: `pull_request_state`、`local_worktree_head`）。紐づけがなければ項目自体を出さない。
-- 審査時は、取得から一定時間内なら追跡結果を使う。古ければ短いタイムアウトで再取得し、失敗したら stale の印を付けて渡す。
-- facts の更新で `EvidenceStamp` を変えない。stamp は実ユーザー証跡の同一性だけを表す。
-- 指示文は一般的な語彙で 1 文にする。含める内容は次のとおり。
-  - 事実は承認ではなく、状態の証拠である。
-  - 状態の前提を確かめるのに使う。
-  - 事実がないことは、条件が満たされないことを意味しない。
-  - stale な事実は弱い証拠である。
-- 将来、手順の前提（例: 「merged かつ head が一致」）をコードで判定する余地を残す（[conversation-procedures](../conversation-procedures.md) の procedure_step）。今回は範囲外。
-- 審査入力の manifest（予定）には、`harness_facts` のハッシュを含める。
+- `ReviewContext` gains `harness_facts` (for example `pull_request_state`, `local_worktree_head`). Without a link, these items are absent altogether.
+- At review time, tracked results are used if they are recent enough. If they are old, a short-timeout refetch runs, and if that fails the facts are passed with a stale mark.
+- Updating facts does **not** change `EvidenceStamp`. The stamp identifies real-user evidence only.
+- The review instruction is one sentence in general terms. It says:
+  - facts are evidence of state, not approval;
+  - they can be used to check the preconditions of a state;
+  - absence of a fact does not mean the condition is unmet;
+  - stale facts are weak evidence.
+- A future option is to check procedure preconditions (for example "merged and head matches") in code, through the conversation procedure step. This is out of scope now.
+- The review input manifest (planned) includes a hash of `harness_facts`.
 
-### ローカル worktree の HEAD
+### Local worktree HEAD
 
-- `local_worktree_head` は、ハーネスが git で取得してよい。
-- ただし、許可ディレクトリ（[ADR 0032](0032-project-allowed-directories.md)）や worktree が複数あるとき、PR が root project path 内のリポジトリとは限らない。
-- そこで、PR の head リポジトリとブランチを、スレッドが触れうる各ディレクトリ（project root、worktree、許可ディレクトリ）の remote とブランチと照合し、対応するチェックアウトを特定する。
-- **一意に決まらなければ `local_worktree_head` は出さない。** 推測しない。
-- 照合方法の詳細は未決。
+- The harness may read `local_worktree_head` through git.
+- But a PR is not necessarily in the repository at the project root, since there can be allowed directories (ADR 0032) and several worktrees.
+- So the harness matches the PR's head repository and branch against the remote and branch of each directory the thread can touch (project root, worktrees, allowed directories) to identify the checkout.
+- **If the match is not unique, `local_worktree_head` is not supplied.** The harness does not guess.
+- The detailed matching method is undecided (see open items).
 
-### 設定
+### Settings
 
-- `[pull_requests] enabled = false`（opt-in）。
-- ほかに、ポーリング間隔、ログ抜粋の上限、審査への供給の有無を設定にする。名前と既定値は実装時に決める。
-- auto fix は PR ごとのトグルとする。自動通知だけを止める全体スイッチ `[pull_requests] auto_fix_enabled`（既定 true、trusted な層でのみ変更可）を持つ。
+- `[pull_requests] enabled = false` (opt-in).
+- Also settings: polling intervals, the log-excerpt limits, and whether facts are supplied to review. Names and defaults were fixed during implementation.
+- Auto fix is a per-PR toggle, plus the global switch described above.
 
-### 段階
+### Staging (ordered)
 
-- **Phase 1**: 紐づけ（明示と候補の提示）、取得、GUI 表示、審査への事実の供給。
-- **Phase 2**: CI 失敗の通知。手動送信と、PR ごとの auto fix による自動通知（終了済み run の wake を含む）。旧案の Phase 3（全体設定による自動再開）は Phase 2 に統合した。PR 構成は次のとおり。
-  - **T**: タイトルの取得と GUI 専用の display 型。
-  - **A**: storage と outbox の一般化（ADR 0044 の durable outbox を harness notice 用に一般化し、PR 単位の guard と receipt を含める）。
-  - **B**: ログの source（CI ログの取得、上限、SecretGuard、エスケープ、run と head の対応）。**C**: 配送（Running・Waiting・Done、host の restore、typed NACK、durable Stop）。B と C は並行して進める（B ∥ C）。
-  - **D**: coordinator（push 照合、auto fix の判定、手動送信、回数上限と cooldown、全体スイッチ、Link 時の緩和）。
-  - **E**: GUI（PR バー、CI 失敗時の展開、auto fix トグル、harness カード、Notifications）。
-  - 順序は T → A → (B ∥ C) → D → E とする。
+- **Phase 1:** linking (explicit and candidate offers), fetching, GUI display, and supplying facts to review.
+- **Phase 2:** CI-failure notices, manual send, and per-PR automatic notices (including waking finished runs). An older Phase 3 plan (automatic resumption under a global setting) was merged into Phase 2.
+  - The order is: title display → storage and outbox generalisation → (log source ∥ delivery) → coordinator (push matching, auto fix decisions, manual send, count limits and cooldown, global switch, link-time relaxation) → GUI (PR bar, CI-failure expansion, auto-fix toggle, harness cards, notifications).
 
 ### GUI
 
-最新の情報と操作は画面下部に置く。mock で 3 案を比べ、案 A を採る。
+The status and actions are at the bottom of the screen. Three mock layouts were compared, and option A was chosen.
 
-- **PR バー**: 会話の入力欄（composer）の直上に置く。折りたたみ時は 1 行で、展開すると上方向に伸びる。上限は会話欄の 40% とし、狭い画面は想定しない。CI 失敗時は展開する。check の一覧、head SHA、マージ状態を表示し、操作行には更新と「Unlink」を置く（「Link…」は置かず、新規・再 Link はスレッド名の右クリック「Link PR…」と候補チップで行う）。「agent に送る」操作と auto fix トグルは Phase 2 の機能のため Phase 1 では表示しない（Phase 2 では CI 失敗時に展開し、auto fix 動作中は畳む）。PR バーには番号とタイトルを表示し、branch は詳細に回す。
-  - PR はスレッド単位なので、subagent の transcript を開いている間も PR バーを表示する。
-  - **PR カード（タブ）**: 既存の composer 上のバーを維持し、その展開内容を Overview / Checks / Details のタブにする（バーと Pull requests タブで共通）。Overview（既定）は PR の description を Markdown のまま描き、Checks は check の一覧、Details は branch・head・local HEAD・取得時刻を持つ。リポジトリ、タイトル、review、status と local checkout の不一致はタブの外に常に出す。タブの中身は一定の高さ（約 120 pt、バーの 40% の範囲内）の枠で内側だけスクロールし、狭い幅では折り返す。選択したタブは GUI の中だけの状態で、core には何も送らない。CI が失敗に変わったときは Checks を開く。これは下の「採らなかった案」にある「案 C（Diff タブへの統合）」とは別の決定である（そちらは採らない）。
-- **スレッド一覧**: 行に PR バッジ（#番号と ✓ / ✗ / ● / merged）を出す。
-- **候補 PR**: `gh pr create` の出力の直下にチップ（Link PR / 無視）を出す。手動の「Link PR…」は、スレッド名の右クリックメニューに加える。
-- **ハーネスの通知**: transcript では `harness` タグ付きのカードにし、ユーザーの発言や agent のメッセージと区別する。UI 上で不要な注意書き（「外部データ — 信頼しないこと」、「ユーザー発言ではない」など）は出さない。未信頼テキストの区別は agent / 審査への入力側（囲み・型）で保つ。
-- **Notifications**: CI failed、Merged、auto fix の上限到達を加える。
-- **テーマ**: merged 用の紫は Graphite `#a371f7`、Tokyo Night `#bb9af7` に決定。
-- 細部（ピクセル等）は実装時に決める。
+- **PR bar:** directly above the conversation input (composer). Collapsed, it is one line. Expanded, it grows upward. Its maximum height is 40% of the conversation area. Narrow screens are not considered. It expands when CI fails. It shows the check list, head SHA, and merge state. Its action row has refresh and Unlink. (There is no "Link…" button; new links and relinks use the thread's context menu and candidate chips.) The "send to agent" action and the auto fix toggle are Phase 2, so they are hidden in Phase 1. The bar shows the PR number and title, and the branch goes into the detail view.
+  - Since a PR belongs to a thread, the bar stays visible while a subagent's transcript is open.
+  - **PR card (tabs):** the bar stays, and its expanded content gets three tabs: Overview (default; the PR description rendered as Markdown), Checks, and Details (branch, head, local HEAD, fetch time). The repository, title, review state, and any mismatch between status and local checkout always show outside the tabs. Tab content has a fixed height (about 120 pt, within the bar's 40%) and scrolls inside only. Narrow widths wrap. The selected tab is GUI-only state, and nothing is sent to the core. When CI turns to failing, Checks opens. This is distinct from option C (merging into a Diff tab), which was rejected.
+- **Thread list:** a PR badge on each row (#number and ✓ / ✗ / ● / merged).
+- **Candidate PR:** chips directly under the output of `gh pr create` (Link PR / Ignore). The manual "Link PR…" also goes into the thread name's context menu.
+- **Harness notices:** shown as cards tagged `harness` in the transcript, distinct from user messages and agent messages.
+- **Notifications:** CI failed, merged, and auto-fix limit reached.
+- **Theme:** the merged-state purple is Graphite `#a371f7` and Tokyo Night `#bb9af7`.
+- Pixel-level detail is left to implementation.
 
-採らなかった案:
+Rejected layouts:
+- Option B (a dedicated PR panel): the eye leaves the conversation and cannot see subagents at the same time. A detail panel supplementing the bar could be added later.
+- Option C (merging into a Diff tab): does not fit the default left-column width, and is hidden among the same tabs as notifications.
 
-- 案 B（専用の PR パネル）: 会話から視線が離れ、Subagents と同時に見えない。必要になれば、PR バーを補う詳細パネルとして将来加える余地はある。
-- 案 C（Diff タブへの統合）: 既定の左カラム幅に収まらず、Notifications と同じタブ群に入るため隠れる。
+Behaviour fixed during implementation:
+- Fact adoption is decided by the newer and older `success_seq`.
+- Only the owner process of a thread fetches. A non-owner process only displays. GUI actions go through `chat_permit`.
+- When `gh` returns no checks (null), `checks_complete = false` is used, and this is never treated as success.
+- Failures are reported through a fetch-status change, and no PR-specific diagnostic is emitted.
+- Review information is the review decision only (no review bodies or counts). The PR description is kept separately from facts, for display only.
+- The review anchor is the lifecycle revision.
+- Web and upload reviews use only the snapshot.
+- Phase 2 counts as attributed only on successful completion of `git push` and `gh pr create`. Read-only `gh` calls and dry runs (including abbreviations) are excluded. That is a different class from the refresh triggers of Phase 1.
+- Ready and cancel for a reservation are guarded by compare-and-swap on the reservation revision, to prevent ABA (migration v52).
+- The GUI "External commit" label comes from the coordinator's attribution (Unknown). A match with local HEAD alone never counts as the agent's.
+- When the global switch is off, the GUI shows "Off by settings". Manual sends still work.
+- The limit-reached notice is at-most-once. If the process dies between claim and GUI receipt, the notice is lost. Avoiding duplicates was judged more important.
+- Ownership is decided when the worker adopts the claim. If ownership moves while queued, one item may appear in the old owner's window. This is accepted.
 
-### 実装で確定した仕様
+Alternatives considered and rejected:
+- **Minimal fetch-at-review-only, no tracking:** simpler, but cannot drive the GUI or CI notices, and every review waits for an external call.
+- **Have the agent run `gh` and self-report:** claims cannot be verified, and they cannot be given to the reviewer as facts.
+- **Webhook or GitHub App:** requires a public endpoint and an app install for a locally run evorch, and more token and secret management.
+- **Agent-facing tools (`pr_link`, `pr_status`):** adding tool specs mid-run breaks the cache contract, and linking would become an unverified claim.
+- **Calling the GitHub API directly:** would require evorch to hold a token. Authentication is left to `gh`.
 
-Phase 1 の実装を通じて次の仕様を確定した。
+## 6b (PR-A): revision of automatic linking (#1729)
 
-- 事実の採用は success_seq の新旧で判定する。
-- 取得を行うのは thread の owner プロセスだけ。owner でない側は表示のみ。GUI の操作は chat_permit を経由する。
-- gh が check なし（null）を返した場合は checks_complete=false として扱い、成功とは扱わない。
-- 障害は FetchStatusChanged で伝え、PR 用の Diagnostic は出さない。
-- レビュー情報は reviewDecision のみ（レビューの本文と件数は扱わない）。PR の本文は facts とは別に、表示専用で保持する（「CI ログと表示専用のテキスト」）。
-- 審査の anchor は lifecycle_revision。
-- web/upload の審査は snapshot だけを使う。
-- PR バーには head branch を表示していた（タイトルは取得していなかった）。Phase 2（T）でタイトルを取得し、PR バーは番号とタイトルを表示する。branch は詳細に回す。
+This revision matches the PR-A implementation (merge commit `5dbddce4`). The earlier decisions above stay as history, except where listed here.
 
-### Phase 2 の実装で確定した仕様
-
-Phase 2 の実装を通じて次の仕様を確定した。
-
-- 帰属判定に使う成功シグナルは、`git push` と `gh pr create` の成功完了だけとする。read-only の gh や dry-run（省略形を含む）は対象外。Phase 1 の refresh 契機とは別の分類にする。
-- 予約に対する ready/cancel は、reservation_revision の CAS で ABA を防ぐ（migration v52）。
-- GUI の「External commit」表示は、coordinator の attribution（Unknown）に基づいて出す。local HEAD との一致だけでは agent 由来とみなさない。
-- 全体スイッチがオフのときは、GUI に「Off by settings」と表示する。手動送信は可能。
-- 上限到達の通知は at-most-once とする。claim が成功してから GUI が受け取るまでの間に異常終了すると通知が欠けるが、重複を防ぐことを優先して許容する。
-- owner の判定は、worker が claim を採用した時点で行う。その後、キューで待っている間に所有権が移った場合は、旧 owner の window に 1 件出ることを許容する。
-
-### 6b (PR-A) 自動リンクの改訂（#1729）
-
-PR-A の実装（merge commit `5dbddce4`）に合わせ、次を改訂する。既存の決定は履歴として残す。
-
-1. 「紐づけがなければ取得しない」の例外として、適格な `gh pr create` が提示済み候補を生んだときは、リンク前に PR の由来を一度だけ照会する。これは未リンク PR の継続的な追跡ではない。
-2. 照会には `gh api graphql --hostname github.com` を使い、PR の canonical key、viewer と author、作成時刻、base/head と head repository を確認する。
-3. 自動リンクは確実性を保証するものではなく、コード上の制約を満たす場合だけ行う。受け付けるのは、トップレベルの shell による、正確に定めた `gh pr create` の呼び出し（任意の絶対 `cd`、repository 指定、引数、末尾の `2>&1` を含む）で、`args` が空、interactive でなく、unsandboxed、作業ディレクトリが絶対パス、shell と core の `gh` 認証・環境が共有される場合に限る。出力は欠落・切り詰めのない全文でなければならず、作成時は終了コード 0、「既に存在する」通知時は終了コード 1 のみを認める。時刻判定には shell event の時刻を使い、head branch と repository は呼び出しが実行された directory の checkout と照合する（SHA は照合しない）。提示済み候補が必要で、通知がある場合に限り、GitHub の返答が通知の open PR・base・head と一致すれば作成時刻の下限を外す（上限と viewer/author の照合は維持する）。`automatic` の由来と source run/call ID を記録し、auto-fix の opt-in は行わない。
-4. いずれかの条件を満たさない、または照合が一致しない場合はリンクせず、候補のままにする。中断した照会は再試行しない。
-5. **置き換え:** 上記の「スレッドあたり active な紐づけは 1 件」という既存の決定は、6a 後の仕様としては無効である。1 thread は複数の active link を持てるが、同じ PR の重複リンクは作らない。同じ PR を手動でリンクし直すと、その自動リンクは `relinked` で終了し、ほかの PR への link は残る。Unlink は選択した link だけを終了する。一覧は最大 256 件。
-6. GUI の tool card、chip、tab、hover に `auto` を表示する変更（PR-B）は予定。
-7. 制限: 受け付けない command 形式（実例の `| tail` を含む）は候補のままにする。job 出力は 32,764 bytes を超えると全文とみなさない。shell の実行から照会までに `gh` アカウントが切り替わる場合や、同じアカウント・branch で並行作業する場合は誤帰属を排除できず、branch の照合は SHA の照合ではない。環境確認は実装で列挙した認証・repository 関連変数、`GIT_CONFIG*`、および `PATH` / `HOME` / `XDG_CONFIG_HOME` の条件に限り、すべての `GIT_*` を確認するものではない。
-8. 6b の完了は PR-B の後に記録する。
+1. **Exception to "no fetching without a link":** when an eligible `gh pr create` produces an offered candidate, the PR's provenance is queried **once** before linking. This is not continuous tracking of unlinked PRs.
+2. The query uses `gh api graphql --hostname github.com`, and confirms the PR's canonical key, the viewer and author, the creation time, base and head, and the head repository.
+3. Automatic linking does not guarantee correctness. It happens only when the code's constraints are met. It accepts only one exactly defined top-level shell invocation of `gh pr create` (with an optional absolute `cd`, repository selection, arguments, and a trailing `2>&1`), where `args` is empty, the call is not interactive and is unsandboxed, the working directory is absolute, and the shell and core share the `gh` authentication and environment. The output must be complete, with no missing or truncated parts. Only exit code 0 on creation, or exit code 1 for "already exists", is accepted. Timing uses the shell event's time. The head branch and repository are matched against the checkout of the directory where the call ran (the SHA is not matched). A candidate must already have been offered. If GitHub's response matches the offered open PR, base, and head, the lower bound on creation time is dropped (the upper bound and the viewer/author match remain). Origin is recorded as `automatic`, with the source run and call IDs. Auto fix is not opted in automatically.
+4. If any condition fails, or the match fails, nothing is linked and the candidate remains. An interrupted query is not retried.
+5. **Replacement:** the rule "one active link per thread" is void after 6a. A thread may have several active links, but the same PR is never linked twice. Relinking the same PR manually ends the automatic link as `relinked`, and links to other PRs remain. Unlink ends only the selected link. The list is capped at 256 entries.
+6. A GUI change showing `auto` on tool cards, chips, tabs, and hover is planned (PR-B).
+7. Limits: command forms that are not accepted (including a real case with `| tail`) remain candidates. Job output over 32,764 bytes is not treated as complete. If the `gh` account switches between the shell call and the query, or two parallel workers use the same account and branch, a misattribution cannot be excluded. A branch match is not a SHA match. The environment checks cover only the authentication and repository variables, `GIT_CONFIG*`, and the `PATH`, `HOME`, and `XDG_CONFIG_HOME` conditions. They do not check every `GIT_*` variable.
+8. The completion of 6b is recorded after PR-B.
 
 ## Consequences
 
-- 紐づけがあるスレッドの審査は、PR・CI・ローカル HEAD の状態を根拠にできる。その分、拒否の一部（状態が見えないことによる拒否）が減ると期待する。実際の減少は未計測。
-- `gh` の認証状態に依存する。未認証や失敗は Diagnostic にし、事実は stale または不在として扱う。
-- ポーリングの取得頻度は GitHub API の rate limit に影響する。間隔と backoff で抑える。
-- 新テーブルと、runtime の定期取得、審査入力の項目、GUI の画面が増える。
-- 自動通知は agent の実行を増やす。歯止め（SHA 単位の 1 回、PR ごとの 3 回上限と 10 分の cooldown、発生元ごとの wake guard 20 回）、PR ごとの既定オフ、全体スイッチで抑える。
+- Review of a thread with a link can use PR, CI, and local HEAD state as evidence. Refusals caused by invisible state are expected to fall. The actual reduction has not been measured.
+- The mechanism depends on `gh` authentication. Missing or failed authentication becomes a diagnostic, and facts are treated as stale or absent.
+- Polling frequency affects GitHub API rate limits. Intervals and backoff limit this.
+- The change adds a table, a periodic fetch in the runtime, a review input item, and GUI screens.
+- Automatic notices increase agent work. They are limited by: one notice per SHA; 3 per PR with a 10-minute cooldown; the wake guard of 20 per source; per-PR default off; and the global switch.
 
-## Alternatives
+## Open items
 
-- **審査時だけ都度取得し、追跡しない最小案**: 実装は小さいが、GUI 表示と CI 失敗の通知に使えず、審査のたびに外部呼び出しの待ちが入る。
-- **agent に `gh` を実行させ、自己申告させる**: agent の主張は検証できず、審査役に渡せる事実にならない。
-- **Webhook / GitHub App**: ローカル実行の evorch に公開エンドポイントと App の導入を要求する。トークン・秘密の管理も増える。
-- **agent 専用ツール `pr_link` / `pr_status`**: ToolSpec の途中追加が cache 契約に反する。紐づけは agent の主張になり、検証が要る。
-- **GitHub API を直接呼ぶ**: トークンを evorch が保持する必要がある。`gh` の認証に任せる。
+- The detailed method of matching a PR to a checkout when several directories exist.
 
-## 未決事項
+## Known limits and remaining issues
 
-- 複数ディレクトリがあるときの、PR とチェックアウトの照合方法の詳細。
+- When different owners track the same PR in different threads, fetching is duplicated.
+- Grandchild `gh` processes are not killed.
+- Remote aliases such as `ssh.github.com` are not matched. A checkout whose branch refers to a fork remote is not matched either.
+- No contract test covers the head changing while checks are being fetched.
+- The inherited-pending list has no cursor (only the first 1000 entries).
+- When the same seq is adopted, one fetch is brought forward.
+- No integration test covers actual routing fallback or actual CAS rejection.
+- No test detects a notice delivered to the wrong live run.
+- The effect of the review prompt and facts on the judgments of the primary and fallback models has not been evaluated.
+- The 180-second stop of `pull_request_review_cache` recorded earlier could not be traced in CI records.
 
-## 既知の制限・残課題
+## External references
 
-- 別の thread を別の owner が持っていて、それぞれが同じ PR を追跡している場合、取得が重複する。
-- gh の孫プロセスは kill されない。
-- ssh.github.com などの remote 別名は照合しない。`branch.<name>.remote` で fork を参照している場合も照合しない。
-- checks のページ取得中に head が変わった場合の契約テストがない。
-- pending 継承の一覧に cursor がない（先頭 1000 件のまま）。
-- 同じ seq を採用した場合に、1 回だけ前倒しで取得する。
-- 実際の routing fallback と、実際の CAS 拒否を通す統合テストがない。
-- live run への誤配送を検出するテストがない。
-- 主モデルと fallback モデルでの審査効果の評価は、まだ行っていない。
-- 以前記録された `pull_request_review_cache` の 180 秒停止について、CI 上の記録は特定できていない。
-
-## 外部の参考
-
-- Copilot CLI `/pr fix ci`: 利用者の操作が起点。
-- Cursor Cloud Agents: 自分で作った PR の Actions 失敗に条件付きで対応する。人の push や base でも落ちる check には追従しない。
-- Conductor: Checks ビュー。
-- Devin: CI Error Resolution のテンプレート。
-- Orca（stablyai/orca）: PR を worktree に紐づけて扱う。CI 失敗から agent を起動する案は issue #10131 にあり、opt-in・cooldown・絞り込み付きの提案段階。
-- t3code: CI の監視から agent を再開する issue のみ。
-- Claude Desktop の auto fix: 利用者から聞いた挙動として記録する。公開資料での確認は未了。
+Other tools were surveyed: Copilot CLI's `/pr fix ci` (started by the user), Cursor Cloud Agents (responds to failed Actions on its own PRs under conditions), Conductor's Checks view, Devin's CI Error Resolution template, Orca (links PRs to worktrees; an issue proposes starting an agent from CI failures, at the proposal stage with opt-in, cooldown, and filtering), and t3code (an issue only). Claude Desktop's auto fix is recorded as the behaviour the user described; no public source has been checked.
 
 ## Validation and limits
 
-- 各 PR の cache 契約テストを `scripts/contract-test-filters.sh` の `CACHE_CONTRACT_FILTER` に登録し、回帰テストで検証した。Phase 2 では、通知が末尾追記のみであることを `pull_request_auto_fix_cache` と `harness_notice_delivery_cache` で検証し、同じフィルタに登録した。
-- 審査の指示文と `harness_facts` が、実際のモデルの判断（拒否の減少、誤承認の増加がないこと）に与える影響は未評価。主モデルと fallback モデルで比較する。
-- 「約 10%」「33 件」は利用者から示された分類である。ADR 作成時に store で再集計していない。
+- Each PR's cache contract tests are registered in the cache-contract filter list and run in regression. In Phase 2, the append-only property of notices is verified by the auto-fix and notice-delivery cache tests.
+- The effect of the review instruction and `harness_facts` on actual model judgments (fewer refusals and no increase in wrong approvals) has not been evaluated. A comparison of the primary and fallback models is needed.
+- The "about 10%" and "33 cases" figures were provided by the user's classification. They were not recounted from the store when this ADR was written.
 
 ## Related
 
-- [ADR 0003](0003-cache-first-context-engine.md): 末尾追記のみの cache 契約。
-- [ADR 0011](0011-release-and-diagnostics-ops.md): GitHub Issue 化では送信前に利用者確認を必須にした。外部サービスへの書き込みは行わない本 ADR とは別だが、`gh` を使う運用の前例として参照する。
-- [ADR 0022](0022-parent-child-tree-addressing-and-nested-delegation.md): 親子・派生スレッドの扱い（紐づけの引き継ぎの前提）。
-- [ADR 0032](0032-project-allowed-directories.md)、[ADR 0033](0033-file-tool-path-boundary.md): 許可ディレクトリと escalation 審査。
-- [ADR 0035](0035-advisor-consultation-boundary.md)、[ADR 0040](0040-advisor-stuck-point-triggers.md): 審査役（Reviewer）と相談役（Advisor）の境界。事実は承認ではない。
-- [ADR 0036](0036-thread-replay-evaluation.md): `deliver_notice` による内部通知の前例。
-- [ADR 0041](0041-thread-context-reference.md): スレッド単位の情報を run の名前規約から辿る制約（紐づけの保存先の判断に関係する）。
-- [ADR 0042](0042-event-driven-waits.md): 固定 sleep ではなく出来事で動かす方針。
-- [ADR 0044](0044-lane-threads.md): durable lane outbox と発生元ごとの wake guard。CI 失敗通知の配送と抑止の基盤。
+- [ADR 0003](0003-cache-first-context-engine.md): the append-only cache contract.
+- [ADR 0011](0011-release-and-diagnostics-ops.md): requires user confirmation before creating GitHub issues. That is a different case, since this ADR writes nothing to external services. It is cited as a precedent for operating `gh`.
+- [ADR 0022](0022-parent-child-tree-addressing-and-nested-delegation.md): parent-child and derived threads (the premise for inheritance of links).
+- [ADR 0032](0032-project-allowed-directories.md), [ADR 0033](0033-file-tool-path-boundary.md): allowed directories and escalation review.
+- [ADR 0035](0035-advisor-consultation-boundary.md), [ADR 0040](0040-advisor-stuck-point-triggers.md): the boundary between the reviewer and the advisor. Facts are not approval.
+- [ADR 0036](0036-thread-replay-evaluation.md): precedent for internal notices through `deliver_notice`.
+- [ADR 0041](0041-thread-context-reference.md): a constraint on finding thread-level information from run naming conventions (relevant to where links are stored).
+- [ADR 0042](0042-event-driven-waits.md): the policy of driving work by events, not fixed sleeps.
+- [ADR 0044](0044-lane-threads.md): the durable lane outbox and the per-source wake guard, the basis for delivering and limiting CI-failure notices.

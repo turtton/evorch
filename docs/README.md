@@ -62,19 +62,19 @@ that are missing belong to removed ADRs.
 - [0033](adr/0033-file-tool-path-boundary.md) Give direct file tools the same boundary and escalation path as shell
 - [0034](adr/0034-browser-engine-split.md) Split the browser foundation by purpose: CEF OSR for HTML preview, external Chromium over CDP for agent browsing
 - [0035](adr/0035-advisor-consultation-boundary.md) Rename Oracle to Advisor, a consultation-only role
-- [0036](adr/0036-thread-replay-evaluation.md) Evaluate agent configurations by replaying threads and LLM grading
+- [0036](adr/0036-thread-replay-evaluation.md) Evaluate agent configurations by replaying threads and judging with an LLM
 - [0038](adr/0038-image-generation.md) Image generation tool and image generation model kind
 - [0039](adr/0039-js-code-mode-tool.md) A JS execution environment that can call tools (code mode)
 - [0040](adr/0040-advisor-stuck-point-triggers.md) Define when Advisor is consulted when stuck
-- [0041](adr/0041-thread-context-reference.md) Refer to conversations in other threads (thread_search / thread_grep / thread_read)
+- [0041](adr/0041-thread-context-reference.md) Reading other threads' conversations (thread_search / thread_grep / thread_read)
 - [0042](adr/0042-event-driven-waits.md) Make shell poll and Orchestrator wait return only when an event occurs
-- [0043](adr/0043-pull-request-integration.md) The harness fetches the state of PRs linked to a thread and uses it for display, notification and review
+- [0043](adr/0043-pull-request-integration.md) The harness fetches the state of a PR linked to a thread, and uses it for display, notices, and review
 - [0044](adr/0044-lane-threads.md) Manage lanes as independent Orchestrator threads
 - [0045](adr/0045-single-core-and-client-protocol.md) One core process, with GUI, Web, and CLI as clients of a common protocol
 - [0046](adr/0046-development-roles-and-review-rounds.md) Self-review plans and implementations, and use an opposing model for the final verdict on implementations
 - [0047](adr/0047-project-discord-integration.md) Notify a project's new Discord messages to a dedicated intake, and limit reading and replying to dedicated tools
 - [0048](adr/0048-claude-subscription-agent-sdk.md) Move Claude subscription inference to the Claude Agent SDK, and keep tool execution permissions in evorch
-- [0049](adr/0049-project-discord-multi-source-intake.md) The project's Discord intake handles multiple connections and subscribes to chosen public threads
+- [0049](adr/0049-project-discord-multi-source-intake.md) A project's Discord intake handles several connections and subscribes to chosen public threads
 - [0050](adr/0050-core-federation-for-cluster-lanes.md) Federate a cluster core with the local core to run lanes off the PC
 - [0051](adr/0051-thread-read-only-directories.md) Thread-scoped read-only directories, so that investigation agents can read self-improvement drafts
 
