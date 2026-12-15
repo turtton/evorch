@@ -43,14 +43,11 @@ pub(super) fn sdk_continuation_block(
         return Ok(());
     }
     if !crate::compose::backend::continues_on_sdk(
-        &record.run_id,
         &descriptor.route_pins,
         &descriptor.role,
         descriptor.category.as_deref(),
         preference,
-    )
-    .map_err(|error| error.to_string())?
-    {
+    ) {
         return Ok(());
     }
     if continuation == SdkContinuation::NewRun {
