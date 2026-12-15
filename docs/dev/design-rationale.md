@@ -17,7 +17,7 @@ history. Decisions are in the [ADRs](../adr/), and the overall product direction
 
 ## Orchestration
 
-- workflow は固定しない。Agent の責任・認知モード・権限・実行ポリシーを固定し、Orchestrator が依頼に応じて動的に topology を構築する（[ADR 0001](../adr/0001-no-fixed-workflow.md)）。Orchestrator の役割と delegation の価値の考え方は [product overview](../product/overview.md#orchestrator-と-delegation) を参照。
+- workflow は固定しない。Agent の責任・認知モード・権限・実行ポリシーを固定し、Orchestrator が依頼に応じて動的に topology を構築する（[ADR 0001](../adr/0001-no-fixed-workflow.md)）。Orchestrator の役割と delegation の価値の考え方は [product overview](../product/overview.md#orchestrator-and-delegation) を参照。
 - 通常会話からの PR マージ（2026-10-03）: マージまで依頼された agent は、既存の sandbox と権限昇格審査を使ってマージを実行できる。GUI 専用承認を追加の必須条件にしない。
   - 認可の根拠は実ユーザーの依頼・追加指示・回答である。agent が書いた委譲指示や実行理由、project rules だけでマージ権限を増やしてはならない。
   - agent は依頼された PR の head に対する CI 成功を確認し、その SHA を `--match-head-commit` に指定してマージする。通常 shell の昇格 reviewer 自体が GitHub の CI や PR head を取得・保証する仕様ではない。

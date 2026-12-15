@@ -1,52 +1,52 @@
 # Product Overview
 
-[Mission・Vision・原則](mission.md) / [MVP ロードマップ](roadmap.md)
+[Mission, vision and principles](mission.md) / [MVP roadmap](roadmap.md)
 
-## これは何か
+## What it is
 
-evorch は Rust 製の **AI-native Agent Harness / Agent Workbench** である。OpenCode + oh-my-opencode（omo）で得られる高品質なマルチエージェント体験をベースに、prompt cache、provider routing、sandbox、可観測性、自己改善を一級機能として統合した development environment を目指す。
+evorch is an **AI-native Agent Harness / Agent Workbench** written in Rust. Building on the high-quality multi-agent experience that OpenCode + oh-my-opencode (omo) provides, it aims to be a development environment that integrates prompt cache, provider routing, sandbox, observability and self-improvement as first-class features.
 
-中核は **Headless Agent Kernel** で、GUI はその上に乗る。Agent Runtime と UI は独立しており、GUI は event stream を購読するだけである。
+The core is the **Headless Agent Kernel**, and the GUI sits on top of it. The Agent Runtime and the UI are independent, and the GUI only subscribes to the event stream.
 
-## 目標ユーザー
+## Target users
 
-- 複数の AI agent を並行させながら、その挙動・cache・provider 状態を自分の目で確認したい開発者
-- 単一の chat UI や固定 workflow では物足りず、agent の能力を runtime レベルで制御・拡張したい開発者
-- 複数 provider / 複数 account を使い分け、cache 効率とコストを重視する運用者
+- Developers who run several AI agents in parallel and want to check with their own eyes how each agent behaves and what state its cache and provider are in
+- Developers who find a single chat UI or a fixed workflow insufficient, and want to control and extend agent capabilities at the runtime level
+- Operators who use several providers and several accounts, and care about cache efficiency and cost
 
-## ユーザージャーニー（概要）
+## User journey (overview)
 
-1. ユーザーが依頼を入力する（調査・実装・レビュー・質問など何でも）
-2. Intent Gate が Execution Shape（Direct / Coordinated）を決定する
-3. Coordinated なら Orchestrator が動的に agent topology を構築し、必要に応じて background agent を起動する
-4. ユーザーは GUI 上で全 agent の status / role / model / provider / reasoning / tool execution / transcript / cache / usage を並列して観測する
-5. Task 境界で compact が行われ、次の task に context を引き継ぐ
-6. 不具合は runtime が検出し、自動で Issue 化される
+1. The user enters a request (research, implementation, review, questions, anything)
+2. The Intent Gate decides the Execution Shape (Direct / Coordinated)
+3. For Coordinated, the Orchestrator dynamically builds the agent topology and starts background agents as needed
+4. On the GUI, the user observes the status / role / model / provider / reasoning / tool execution / transcript / cache / usage of all agents in parallel
+5. At task boundaries, compaction runs and carries context over to the next task
+6. Faults are detected by the runtime and automatically turned into issues
 
-## Agent 設計の出発点
+## Starting point of agent design
 
-omo の品質が高い理由は、単に「Agent の数が多い」ことではない。重要なのは、Agent ごとに責任・認知モード・情報源・権限・delegation 可否・出力契約・model family との相性を分離していることである。evorch はこの本質を取り込む（Role の capability boundary は [ADR 0002](../adr/0002-role-capability-boundaries.md)）。
+The reason omo's quality is high is not simply that it has many agents. What matters is that, for each agent, it separates responsibility, cognitive mode, information sources, permissions, whether it may delegate, output contract, and fit with the model family. evorch takes in this essence (for the capability boundary of Roles, see [ADR 0002](../adr/0002-role-capability-boundaries.md)).
 
-## Orchestrator と delegation
+## Orchestrator and delegation
 
-Orchestrator は「何でもできる main agent」ではなく、**何を、誰に、どの順序で、どの程度まで任せるべきかを判断する agent** とする。実作業は Worker に任せる。
+The Orchestrator is not a "main agent that can do everything". It is an agent that decides **what to hand to whom, in what order, and to what extent**. Actual work is left to Workers.
 
-delegation の乱用を防ぐため、「複雑だから delegate」ではなく、delegation に具体的価値（DelegationValue: Expertise / Parallelism / ContextIsolation / IndependentReview / DifferentInformationSource / Scale）を要求する。Orchestrator が subagent を起動する場合、なぜこの delegation が必要かを内部的に説明可能であることを求める。
+To prevent overuse of delegation, delegation must show a concrete value (DelegationValue: Expertise / Parallelism / ContextIsolation / IndependentReview / DifferentInformationSource / Scale), rather than "it is complex, so delegate". When the Orchestrator starts a subagent, it must be able to explain internally why that delegation is needed.
 
-- 例: Explorer（local repository evidence）と Librarian（official docs / upstream evidence）は情報源が独立するため、並列化の価値がある。
-- 一方、同じ context で同じことを2 agent に投げるだけなら原則不要。
+- Example: Explorer (local repository evidence) and Librarian (official docs / upstream evidence) have independent information sources, so parallelizing them has value.
+- On the other hand, sending the same thing to two agents in the same context is in principle unnecessary.
 
 ## Non-goals
 
-- **OpenCode の単なる代替ではない**: chat-first の coding agent の再実装は目指さない
-- **固定 workflow の強制**: Explore→Plan→Execute→Review→Fix のような状態機械を中核にしない
-- **Chat UI**: TUI / 単一ウィンドウのチャットに限定しない
-- **特定ベンダー依存**: 特定モデル・provider・orchestration に依存しない
-- **初版から全機能**: v0.1 は最小構成で始め、段階的に拡張する
-- **prompt injection の根絶**: 既存 harness 同様、injection は「低減するが根除しない」ものと位置づける（[ADR 0008](../adr/0008-threat-model-phased-adoption.md)）
+- **Not merely a replacement for OpenCode**: does not aim to reimplement a chat-first coding agent
+- **No enforced fixed workflow**: does not make a state machine such as Explore → Plan → Execute → Review → Fix its core
+- **Not a chat UI**: not limited to a TUI or a single-window chat
+- **No vendor dependence**: does not depend on a specific model, provider or orchestration
+- **Not every feature from the start**: v0.1 begins with a minimal configuration and extends step by step
+- **Eradicating prompt injection**: as with existing harnesses, injection is positioned as something to "reduce but never eradicate" ([ADR 0008](../adr/0008-threat-model-phased-adoption.md))
 
-## 最終イメージ
+## Final image
 
-> **複数の専門 Agent が並行して活動し、その状態・判断・cache・provider・tool execution を人間が常時観測できる、自己改善可能な Native Agent Workbench**
+> **A self-improving Native Agent Workbench in which multiple specialized agents act in parallel, and humans can observe their state, judgments, cache, provider and tool execution at all times**
 
-詳細は [機能領域別の設計の理由](../dev/design-rationale.md) と [architecture](../dev/architecture.md) を参照。
+For details, see [design rationale by area](../dev/design-rationale.md) and [architecture](../dev/architecture.md).
