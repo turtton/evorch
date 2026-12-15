@@ -439,6 +439,11 @@ pub fn show(
                     height: (conversation_height - SP_1).max(0.0),
                     preferred_question_room: question_room,
                     lane: compact_lane,
+                    find_room: if pane.find.is_open_for(&find_target) {
+                        super::find::BAR_HEIGHT
+                    } else {
+                        0.0
+                    },
                 }
             });
             let composer_id = ui.scope_id().with("composer");
@@ -454,12 +459,13 @@ pub fn show(
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(flush(0, SP_1 as i8));
+            let mut lane_summary_shown = false;
             let mut composer_and_status = |ui: &mut Ui| {
                     // The band, or the questions when there is none, sits flush on the
                     // composer, as in the embedded workbench.
                     let vertical_spacing = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let status_room = composer::composer(
+                    let room = composer::composer(
                         ui,
                         pane,
                         io,
@@ -473,6 +479,7 @@ pub fn show(
                         },
                         effects,
                     );
+                    lane_summary_shown = room.as_ref().is_some_and(|room| room.lane_summary);
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
                     let show_status = |ui: &mut Ui| {
                         status_strip(
@@ -492,9 +499,9 @@ pub fn show(
                         compact_lane::status(
                             ui, io.cache, &thread, root, activity,
                             StatusUsage { usage: io.thread_usage, wall: io.thread_wall, now: io.now },
-                            (status_room.unwrap_or_default(), &mut open.status),
+                            (room.map_or(0.0, |room| room.status), &mut open.status),
                         );
-                    } else if let Some(room) = status_room {
+                    } else if let Some(composer::CompactRoom { status: room, .. }) = room {
                         if room >= ui.text_style_height(&egui::TextStyle::Small) {
                             // With wrapping, a single-line height check is not sufficient.
                             // An unallocated, invisible child measures the actual rows.
@@ -541,7 +548,7 @@ pub fn show(
                 // must not push the input below the viewport when the keyboard opens.
                 // Give the header at most half of what remains, leaving the questions their
                 // least share of the conversation (and at least a finger's height).
-                if compact_lane {
+                if lane_summary_shown && ui.available_height() >= TOUCH_TARGET {
                     let phase = thread_phase(io.cache, &thread, root, activity);
                     let stalled = io.cache.threads.get(thread.as_str())
                         .is_some_and(|view| view.lane_delivery_scan_stalled);
@@ -551,22 +558,7 @@ pub fn show(
                         phase,
                         stalled,
                         &mut open.header,
-                        |ui| {
-                            if let Some(stop) = stop.as_ref() {
-                                let label = match stop.expected {
-                                    ObservedStop::RootOnly => "Stop",
-                                    _ => "Stop agents",
-                                };
-                                let button = egui::Button::new(RichText::new(label)
-                                    .color(palette().ERROR_FG))
-                                    .fill(palette().ERROR_SURFACE)
-                                    .min_size(egui::Vec2::splat(TOUCH_TARGET));
-                                if ui.add_enabled(!io.sync_shown, button).clicked()
-                                {
-                                    effects.push(Effect::send(stop_action(stop)));
-                                }
-                            }
-                        },
+                        |ui| compact_lane::stop(ui, stop.as_ref(), !io.sync_shown, effects),
                     );
                 }
                 let remaining = ui.available_height();
@@ -644,7 +636,12 @@ pub fn show(
                     .frame(flush(SP_1 as i8, 0))
                     .show(ui, |ui| questions::card::legacy_notice(ui, io.cache, Some(&thread)));
             }
-            if !questions.is_empty() {
+            // An already opened dock must still lay out its fields when the keyboard
+            // clips it. A closed dock has no fields: omit it rather than paint part
+            // of a touch target beside the warning and Send.
+            if !questions.is_empty()
+                && (!compact_lane || open.questions || ui.available_height() >= TOUCH_TARGET)
+            {
                 // Read once the composer, the band and the notice have their height: inside its
                 // panel the height is the panel's own, from the last frame. The questions never
                 // take more than this, so the composer is never pushed out.

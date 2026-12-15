@@ -1,11 +1,13 @@
 //! The one-column lane's disclosures. Viewport changes can clip or scroll the
 //! expanded content, but only a tap changes what is expanded.
-use egui::{Align, Id, Layout, Rect, Response, Sense, Ui, UiBuilder, vec2};
+use egui::{Align, Id, Layout, Rect, Response, RichText, Sense, Ui, UiBuilder, vec2};
+use workbench_protocol::commands::ObservedStop;
 use workbench_protocol::ids::ThreadId;
 
-use super::{Activity, StatusUsage, thread_phase, wall_text};
+use super::{Activity, StatusUsage, StopChat, stop_action, thread_phase, wall_text};
 use crate::core_client::cache::Cache;
 use crate::core_client::features::lanes::LaneCardView;
+use crate::core_client::shell::Effect;
 use crate::panes::phase_indicator::phase_circle;
 use crate::theme::widgets::{accessible, badge, ghost, icon_text};
 use crate::theme::{icons, text::muted, tokens::*};
@@ -86,6 +88,21 @@ pub(in crate::core_client) fn disclosure(
 pub(in crate::core_client) fn warning_chip(ui: &mut Ui, label: &str, meaning: &str) {
     let p = palette();
     badge(ui, label, p.WARNING_FG, p.WARNING_SURFACE).on_hover_text(meaning);
+}
+
+pub(super) fn stop(ui: &mut Ui, stop: Option<&StopChat>, enabled: bool, effects: &mut Vec<Effect>) {
+    if let Some(stop) = stop {
+        let label = match stop.expected {
+            ObservedStop::RootOnly => "Stop",
+            _ => "Stop agents",
+        };
+        let button = egui::Button::new(RichText::new(label).color(palette().ERROR_FG))
+            .fill(palette().ERROR_SURFACE)
+            .min_size(egui::Vec2::splat(TOUCH_TARGET));
+        if ui.add_enabled(enabled, button).clicked() {
+            effects.push(Effect::send(stop_action(stop)));
+        }
+    }
 }
 
 pub(super) fn lane_summary(

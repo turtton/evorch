@@ -1490,6 +1490,16 @@ fn a_short_touch_view_can_reach_the_end_of_a_long_question_above_the_composer() 
 
 #[test]
 fn the_yolo_warning_is_painted_above_the_composer_in_a_short_touch_view() {
+    check_yolo_warning_in_a_short_touch_view(false);
+}
+
+#[test]
+fn the_lane_yolo_warning_and_send_fit_above_a_landscape_keyboard() {
+    check_yolo_warning_in_a_short_touch_view(true);
+}
+
+fn check_yolo_warning_in_a_short_touch_view(lane: bool) {
+    use crate::theme::tokens::TOUCH_TARGET;
     use workbench_protocol::namespaces::{
         ConversationCommand, settings::SandboxEscalationMode, workspace::NewThreadReview,
     };
@@ -1501,6 +1511,14 @@ fn the_yolo_warning_is_painted_above_the_composer_in_a_short_touch_view() {
         .with_route(Route::Conversation(thread.clone()));
     let mut screen = web_screen_from(egui::vec2(844.0, 390.0), web, |shared| {
         shared.cache.approvals.clear();
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = lane;
+        if lane {
+            shared
+                .cache
+                .questions
+                .values_mut()
+                .for_each(|q| q.blocking = true);
+        }
     });
     screen.settle_with(&|_, reply| {
         if let WorkspaceReply::NewThreadDefaults(defaults) = reply {
@@ -1515,13 +1533,18 @@ fn the_yolo_warning_is_painted_above_the_composer_in_a_short_touch_view() {
 
     // Accessibility bounds alone include labels under a ScrollArea's clip. Inspect the
     // renderer's real clip together with the warning glyphs before sending anything.
-    for (width, height) in [
-        (844.0, 230.0),
-        (844.0, 220.0),
-        (844.0, 150.0),
-        (740.0, 120.0),
-        (740.0, 110.0),
-    ] {
+    let sizes: &[(f32, f32)] = if lane {
+        &[(844.0, 205.0), (844.0, 155.0)]
+    } else {
+        &[
+            (844.0, 230.0),
+            (844.0, 220.0),
+            (844.0, 150.0),
+            (740.0, 120.0),
+            (740.0, 110.0),
+        ]
+    };
+    for &(width, height) in sizes {
         screen.harness.set_size(egui::vec2(width, height));
         screen.harness.run_steps(6);
         let warning = painted_text_bounds(&screen, "Starts in Yolo.");
@@ -1547,9 +1570,40 @@ fn the_yolo_warning_is_painted_above_the_composer_in_a_short_touch_view() {
                 "question viewport {question_clip:?} overlaps the warning at {height}: {rect:?}"
             );
         }
+        if lane {
+            let send = screen.harness.get_by_label("Send").rect();
+            assert!(
+                send.height() >= TOUCH_TARGET && send.bottom() <= height,
+                "Send at {height}: {send:?}"
+            );
+            if let Some(summary) = screen.harness.query_by_label("Show lane details") {
+                assert!(
+                    summary.rect().bottom() <= rect.top(),
+                    "lane summary overlaps the warning at {height}"
+                );
+            }
+            if let Some((blocking, clip)) = painted_text_bounds(&screen, "Blocking") {
+                assert!(
+                    clip.contains_rect(blocking) && blocking.bottom() <= rect.top(),
+                    "blocking question overlaps the warning at {height}: {blocking:?}"
+                );
+            }
+            screen.harness.get_by_label("Stop");
+        }
     }
 
-    screen.harness.set_size(egui::vec2(844.0, 220.0));
+    if lane {
+        // If even the one-row fallback cannot fit next to the full warning,
+        // a focused editor must not bypass the disabled Send via Enter.
+        screen.harness.set_size(egui::vec2(844.0, 105.0));
+        screen.harness.run_steps(6);
+        screen.press(egui::Key::Enter);
+        assert!(commands(&screen.settle()).is_empty());
+        assert_eq!(screen.shared.lock().unwrap().drafts["thr-1"].text, draft);
+    }
+    screen
+        .harness
+        .set_size(egui::vec2(844.0, if lane { 155.0 } else { 220.0 }));
     screen.harness.run_steps(6);
     let send = screen.harness.get_by_label("Send").rect().center();
     screen.harness.hover_at(send);

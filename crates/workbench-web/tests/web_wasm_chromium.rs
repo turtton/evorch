@@ -120,6 +120,8 @@ struct World {
     items: Vec<Value>,
     /// A lane detail shown over the conversation in the keyboard resize test.
     lane: Option<Value>,
+    /// The review setting a `/run` inherits from the project.
+    sandbox_review: Option<Value>,
     /// Every command the backend received, as the request envelope.
     commands: Vec<Value>,
     /// A command waits for its reply while this is set (the reply of a message that is in flight).
@@ -226,7 +228,8 @@ impl WorkbenchBackend for Backend {
             ("query", "get_new_thread_defaults") => query_reply(
                 "workspace",
                 "new_thread_defaults",
-                json!({"project": value["payload"]["payload"]["payload"]["project"]}),
+                json!({"project": value["payload"]["payload"]["payload"]["project"],
+                    "sandbox_review": world.sandbox_review}),
             ),
             ("query", "get_project_layout") => query_reply(
                 "workspace",
@@ -1662,6 +1665,53 @@ async fn save(page: &Page, name: &str) {
     }
 }
 
+async fn yolo_warning_is_painted(page: &Page, name: &str) -> bool {
+    // DOM bounds and egui shapes can't see an overlapping composited layer. Sample the
+    // browser's combined pixels in two parts of the warning line immediately above Message
+    // (away from the focus stroke, and too far apart for the Blocking chip to cover both).
+    // There is no event for a painted warning; the screenshot itself samples each frame.
+    let mut last = Vec::new();
+    let mut painted = false;
+    for _ in 0..30 {
+        let (left, top, width, dpr): (f64, f64, f64, f64) = js(
+            page,
+            r#"(() => {
+                const r = document.querySelector('[data-evorch-field="composer"]').getBoundingClientRect();
+                return [r.left, r.top, r.width, devicePixelRatio];
+            })()"#,
+        )
+        .await;
+        last = shot(page.clone()).await;
+        let image = image::load_from_memory_with_format(&last, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgb8();
+        let at = |pos: f64| (pos * dpr).round() as u32;
+        let y = at(top - 26.0)..at(top - 6.0).min(image.height());
+        painted = [(2.0, 52.0), (width * 0.2, width * 0.55)]
+            .into_iter()
+            .all(|(from, to)| {
+                let x = at(left + from)..at(left + to).min(image.width());
+                y.clone().any(|y| {
+                    x.clone()
+                        .filter(|&x| {
+                            let [r, g, b] = image.get_pixel(x, y).0;
+                            r > 188 && g > 104 && b < 76
+                        })
+                        .count()
+                        >= 5
+                })
+            });
+        if painted {
+            break;
+        }
+    }
+    if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(dir).join(name), last).unwrap();
+    }
+    painted
+}
+
 /// A tap at a point of the canvas (CSS pixels of the 390 x 844 page). What the canvas draws is not
 /// an element of the page, so its buttons are reached by where the screenshots of this test put
 /// them; the effect is then checked in what the backend and the page's storage saw.
@@ -2442,6 +2492,127 @@ async fn the_landscape_composer_stays_in_view_during_keyboard_resize() {
     check_composer_through_keyboard_resize(fixture, 844, 390, [205, 155]).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_tight_lane_composer_preserves_the_yolo_warning_and_send() {
+    check_tight_lane_yolo_composer(844, 390, [205, 155], "/run test").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_scrolling_lane_composer_does_not_cover_warnings_above_it() {
+    check_tight_lane_yolo_composer(390, 844, [420, 360], "/run test\na\nb\nc").await;
+}
+
+async fn check_tight_lane_yolo_composer(width: i64, height: i64, heights: [i64; 2], draft: &str) {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    use workbench_protocol::commands::Command;
+    use workbench_protocol::envelope::RequestBody;
+    use workbench_protocol::namespaces::{
+        ConversationCommand,
+        settings::{SandboxEscalationFeature, SandboxEscalationMode},
+        workspace::NewThreadReview,
+    };
+    let yolo = SandboxEscalationFeature {
+        mode: SandboxEscalationMode::Yolo,
+        escalate_to_user_on_deny: false,
+    };
+    let fixture = Fixture::start_with(
+        |_| {},
+        false,
+        |world| {
+            with_a_question_in_a_lane(world);
+            world.sandbox_review = Some(json!(yolo));
+        },
+    )
+    .await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document("delete ResizeObserverEntry.prototype.devicePixelContentBoxSize")
+        .await
+        .unwrap();
+    page.execute(SetDeviceMetricsOverrideParams::new(
+        width, height, 3.0, true,
+    ))
+    .await
+    .unwrap();
+    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    until_composer(&page).await;
+    let editor = field("composer");
+    touch(&page, &editor).await;
+    page.execute(InsertTextParams::new(draft)).await.unwrap();
+    until_stored(&page, DRAFT, Some(draft)).await;
+    let mut painted = Vec::new();
+    for h in heights {
+        resize_visual_viewport(&page, h).await;
+        painted.push((
+            h,
+            yolo_warning_is_painted(&page, &format!("lane-yolo-{width}-{h}.png")).await,
+        ));
+        until_js(
+                &page,
+                "the entire Send target and the focused input are visible",
+                r#"(() => {
+                    const field = document.querySelector('[data-evorch-field="composer"]');
+                    const send = document.querySelector('[data-evorch-button="composer-send"]');
+                    const r = send.getBoundingClientRect();
+                    const x = r.left + r.width / 2;
+                    return document.activeElement === field && field.getBoundingClientRect().top >= 0
+                        && r.height >= 44 && r.bottom <= visualViewport.height && !send.disabled
+                        && document.elementFromPoint(x, r.top + 2) === send
+                        && document.elementFromPoint(x, r.bottom - 2) === send;
+                })()"#,
+            ).await;
+    }
+    assert!(
+        painted.iter().all(|&(_, shown)| shown),
+        "Yolo warning paint at width {width}: {painted:?}"
+    );
+    if draft.contains('\n') {
+        until_js(
+                &page,
+                "the capped textarea still scrolls but does not contribute an opaque overlay",
+                r#"(() => {
+                    const field = document.activeElement;
+                    const style = getComputedStyle(field);
+                    const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+                        + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+                    const height = field.getBoundingClientRect().height;
+                    return Math.abs(height - padding - 3 * parseFloat(style.lineHeight)) < 1
+                        && field.scrollHeight > field.clientHeight && parseFloat(style.fontSize) >= 16
+                        && style.backgroundColor === 'rgba(0, 0, 0, 0)';
+                })()"#,
+            ).await;
+        assert!(posted_commands(&fixture.http).is_empty());
+    } else {
+        touch(&page, &button("composer-send")).await;
+        fixture
+            .until("the visible Send submits /run", |backend| {
+                backend.count("command:create_execution") == 1
+            })
+            .await;
+        let world = fixture.backend.world.lock().unwrap();
+        let request: RequestEnvelope = serde_json::from_value(world.commands[0].clone()).unwrap();
+        let RequestBody::Command(Command::Conversation(ConversationCommand::CreateExecution(args))) =
+            request.body
+        else {
+            panic!("unexpected request: {request:?}");
+        };
+        assert_eq!(args.text, "test");
+        assert_eq!(
+            args.thread_review,
+            Some(NewThreadReview::Inherit {
+                expected_default: Some(yolo)
+            }),
+        );
+    }
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
 async fn check_composer_through_keyboard_resize(
     fixture: Fixture,
     width: i64,
@@ -2768,6 +2939,7 @@ async fn the_composer_stands_over_the_dock_at_a_desktops_width() {
         .type_str("hello from the dock")
         .await
         .unwrap();
+    save(&page, "composer-desktop.png").await;
     ctrl(&page, 'k').await;
     until_js(
         &page,

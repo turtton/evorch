@@ -34,4 +34,5 @@ tower = { workspace = true, features = ["util"] }
 # Browser end-to-end test of the embedded front end (tests/web_ui_chromium.rs).
 chromiumoxide = { version = "0.9", default-features = false }
 futures-util = { workspace = true }
+image = { workspace = true }
 tempfile = { workspace = true }
