@@ -153,6 +153,122 @@ mod tests {
         assert!(!after.contains("before-token"));
     }
 
+    fn approved_source(root: &Path) -> RulesSource {
+        RulesSource::new(
+            ProjectTrust::Approved,
+            settings(),
+            None,
+            Some(root.to_path_buf()),
+            None,
+        )
+    }
+
+    // Given: AGENTS.local.md だけがある root / When: startup / Then: 専用見出しで本文を含み、同じ入力なら同一文字列
+    #[test]
+    fn startup_reads_agents_local_md_under_its_own_heading() {
+        let tmp = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        write(&tmp.path().join("AGENTS.local.md"), "local-only-token");
+        let source = approved_source(tmp.path());
+
+        let first = startup_snapshot(&source, Some(tmp.path()), None, 0).expect("local 規則");
+        let second = startup_snapshot(&source, Some(tmp.path()), None, 0).expect("local 規則");
+
+        assert!(first.contains("## rules: AGENTS.local.md\nlocal-only-token"));
+        assert_eq!(first, second);
+    }
+
+    // Given: AGENTS.local.md が無い root / When: startup / Then: 従来どおり AGENTS.md だけで marker も出ない
+    #[test]
+    fn startup_without_agents_local_md_is_unchanged() {
+        let tmp = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        write(&tmp.path().join("AGENTS.md"), "shared-token");
+        let source = approved_source(tmp.path());
+
+        let snapshot = startup_snapshot(&source, Some(tmp.path()), None, 0).expect("共有規則");
+
+        assert_eq!(
+            snapshot,
+            "[project-rules]\n## rules: AGENTS.md\nshared-token"
+        );
+    }
+
+    // Given: 両方ある root / When: startup / Then: AGENTS.md の後に AGENTS.local.md が続く
+    #[test]
+    fn startup_orders_agents_local_md_after_agents_md() {
+        let tmp = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        write(&tmp.path().join("AGENTS.md"), "shared-token");
+        write(&tmp.path().join("AGENTS.local.md"), "local-token");
+        let source = approved_source(tmp.path());
+
+        let snapshot = startup_snapshot(&source, Some(tmp.path()), None, 0).expect("規則がある");
+
+        assert_eq!(
+            snapshot,
+            "[project-rules]\n## rules: AGENTS.md\nshared-token\n\n## rules: AGENTS.local.md\nlocal-token"
+        );
+    }
+
+    // Given: root 外を指す AGENTS.local.md symlink / When: startup / Then: 本文を出さず disabled marker、AGENTS.md は残る
+    #[cfg(unix)]
+    #[test]
+    fn startup_rejects_agents_local_md_symlink_outside_root() {
+        let tmp = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let root = tmp.path().join("project");
+        write(&root.join("AGENTS.md"), "shared-token");
+        let outside = tmp.path().join("outside.md");
+        write(&outside, "outside-secret");
+        std::os::unix::fs::symlink(&outside, root.join("AGENTS.local.md")).expect("symlink");
+        let source = approved_source(&root);
+
+        let snapshot = startup_snapshot(&source, Some(&root), None, 0).expect("規則がある");
+
+        assert!(snapshot.contains("shared-token"));
+        assert!(snapshot.contains("[rules disabled:"));
+        assert!(!snapshot.contains("outside-secret"));
+    }
+
+    // Given: 未承認 project の AGENTS.local.md / When: startup と tool 後 / Then: どちらにも出ない
+    #[test]
+    fn unapproved_project_never_injects_agents_local_md() {
+        let tmp = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        write(&tmp.path().join("AGENTS.local.md"), "local-secret");
+        let source = Arc::new(RulesSource::new(
+            ProjectTrust::Unapproved,
+            settings(),
+            None,
+            Some(tmp.path().to_path_buf()),
+            None,
+        ));
+        let mut session = RulesSession::new(Arc::clone(&source), Some(tmp.path().to_path_buf()));
+
+        let startup = startup_snapshot(&source, Some(tmp.path()), None, 0);
+        let after = after_successful_tools(&mut session, &[tmp.path().join("x.rs")]);
+
+        assert_eq!(startup, None);
+        assert_eq!(after, None);
+    }
+
+    // Given: 読み込み済みの AGENTS.local.md / When: 内容を変更して tool 後 snapshot / Then: AGENTS.md と同様に新しい内容を読む
+    #[test]
+    fn tool_snapshot_rereads_modified_agents_local_md() {
+        let tmp = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let local = tmp.path().join("AGENTS.local.md");
+        write(&tmp.path().join("AGENTS.md"), "shared-token");
+        write(&local, "before-token");
+        let source = Arc::new(approved_source(tmp.path()));
+        let mut session = RulesSession::new(source, Some(tmp.path().to_path_buf()));
+        let targets = [tmp.path().join("src/new.rs")];
+        let before = after_successful_tools(&mut session, &targets).expect("最初の規則");
+        write(&local, "after-token");
+
+        let after = after_successful_tools(&mut session, &targets).expect("更新後の規則");
+
+        assert_eq!(before.matches("shared-token").count(), 1);
+        assert!(before.contains("before-token"));
+        assert!(after.contains("after-token"));
+        assert!(!after.contains("before-token"));
+    }
+
     // Given: alwaysApply と glob-only の user 規則 / When: startup snapshot / Then: alwaysApply だけを含む
     #[test]
     fn startup_includes_only_always_apply_user_rules() {
