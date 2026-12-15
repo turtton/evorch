@@ -23,6 +23,8 @@ pub use cold_restart::{ColdRestartAdoptionError, ColdRestartBoot};
 mod completion_relay;
 use completion_relay::CompletionRelay;
 pub(crate) use completion_relay::ForegroundCompletion;
+/// Stable filter key for release diagnostics with fixed reason categories.
+pub const RELEASE_RUN_LOG_TARGET: &str = "runtime::completion_relay::release_run";
 mod disposal_authority;
 mod disposal_support;
 mod follow_up_recovery;

@@ -2,6 +2,26 @@ use super::*;
 #[path = "terminal_tail_tests.rs"]
 mod terminal_tail;
 
+#[test]
+fn release_reason_kind_is_a_fixed_diagnostic_category() {
+    assert_eq!(release_reason_kind(None), "none");
+    assert_eq!(
+        release_reason_kind(Some(event_bus::CANCELLED_REASON)),
+        "cancelled"
+    );
+    assert_eq!(
+        release_reason_kind(Some(
+            "the credential check refused the session: the sign-in is not a plan login"
+        )),
+        "auth_refusal"
+    );
+    assert_eq!(
+        release_reason_kind(Some("panicked: secret diagnostic")),
+        "panicked"
+    );
+    assert_eq!(release_reason_kind(Some("secret diagnostic")), "other");
+}
+
 struct PendingModel;
 
 #[async_trait::async_trait]

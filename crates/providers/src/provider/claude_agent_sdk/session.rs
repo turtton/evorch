@@ -949,8 +949,17 @@ impl BridgeSession {
                 }
                 // The account and the kind of sign-in are matched before the host can hand
                 // the session any input: a refusal here has sent nothing.
-                if let AuthLaunch::Live(profile) = &config.launch {
-                    profile.verify(&account, proof.as_ref())?;
+                if let AuthLaunch::Live(profile) = &config.launch
+                    && let Err(refusal) = profile.verify(&account, proof.as_ref())
+                {
+                    if let AuthRefusal::NotPlanLogin(auth_kind) = refusal {
+                        tracing::warn!(
+                            target: super::AUTH_REFUSAL_LOG_TARGET,
+                            auth_kind = ?auth_kind,
+                            "the Claude Agent SDK sign-in is not a plan login"
+                        );
+                    }
+                    return Err(refusal.into());
                 }
                 self.ready = ReadyInfo {
                     cli_pid,

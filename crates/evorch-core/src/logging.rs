@@ -59,6 +59,13 @@ pub fn saved_targets() -> Targets {
         .with_target(RESTART_DIAGNOSTIC_TARGET, Level::WARN)
         // Why a delivery wake of a lane root failed: ids and fixed kinds only.
         .with_target(runtime::lane_delivery::WAKE_FAILURE_LOG_TARGET, Level::WARN)
+        // Keep auth diagnostics while excluding credential material.
+        .with_target(
+            providers::provider::claude_agent_sdk::AUTH_REFUSAL_LOG_TARGET,
+            Level::WARN,
+        )
+        // Retain release metadata without saving arbitrary error text.
+        .with_target(runtime::runtime::RELEASE_RUN_LOG_TARGET, Level::DEBUG)
         .with_target(TOOL_BODY_RETENTION_TARGET, Level::INFO)
         .with_target(ONLINE_RETENTION_HOLD_TARGET, Level::INFO)
 }
@@ -178,5 +185,35 @@ mod tests {
             "{saved}"
         );
         assert!(!saved.contains("free text of another line"), "{saved}");
+    }
+
+    #[test]
+    fn the_saved_log_keeps_sdk_auth_refusal_and_release_diagnostics() {
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(super::file_layer(move || writer.clone())),
+        );
+        tracing::warn!(
+            target: providers::provider::claude_agent_sdk::AUTH_REFUSAL_LOG_TARGET,
+            auth_kind = ?providers::provider::claude_agent_sdk::AuthKind::NoUsableLogin,
+            "the Claude Agent SDK sign-in is not a plan login"
+        );
+        tracing::debug!(
+            target: runtime::runtime::RELEASE_RUN_LOG_TARGET,
+            run_id = "run-1",
+            to = ?event_bus::AgentRunPhase::Done,
+            reason_kind = "none",
+            "releasing Claude Agent SDK run"
+        );
+        let saved = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            saved.contains("auth_kind=NoUsableLogin")
+                && saved.contains("the Claude Agent SDK sign-in is not a plan login")
+                && saved.contains("run_id=\"run-1\"")
+                && saved.contains("to=Done")
+                && saved.contains("reason_kind=\"none\""),
+            "{saved}"
+        );
     }
 }
