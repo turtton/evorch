@@ -3681,6 +3681,11 @@ const MARKDOWN_PROBE: &str = r#"
         window.__spoken.push(utterance.text);
         window.dispatchEvent(new Event('evorch-test-state'));
     };
+    window.addEventListener('pointerup', event => {
+        if (event.button === 2 && event.target.id === 'evorch-canvas') {
+            window.__paintCountAtContextRelease = window.__paints;
+        }
+    }, true);
 })()
 "#;
 
@@ -3775,7 +3780,17 @@ async fn markdown_links_open_openerless_tabs_without_replacing_the_conversation(
     )
     .await;
 
-    let before: u64 = js(&page, "window.__paints").await;
+    page.move_mouse(chromiumoxide::layout::Point::new(
+        ordinary_at.0,
+        ordinary_at.1,
+    ))
+    .await
+    .unwrap();
+    wait_for_web_state(
+        &page,
+        "document.getElementById('evorch-canvas').style.cursor === 'pointer'",
+    )
+    .await;
     for event in [
         DispatchMouseEventType::MousePressed,
         DispatchMouseEventType::MouseReleased,
@@ -3793,7 +3808,13 @@ async fn markdown_links_open_openerless_tabs_without_replacing_the_conversation(
         .await
         .unwrap();
     }
-    wait_for_web_state(&page, &format!("window.__paints > {before}")).await;
+    // An unrelated frame (including the one handling the button down) is not
+    // enough: the menu opens on secondary click, when the button is released.
+    wait_for_web_state(
+        &page,
+        "window.__paints > window.__paintCountAtContextRelease",
+    )
+    .await;
     save(&page, "r1-markdown-menu.png").await;
     open_markdown_tab(&fixture, &page, &ordinary, (111.0, 165.0)).await;
     open_markdown_tab(&fixture, &page, &bare, (75.0, 186.0)).await;
