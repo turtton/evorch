@@ -59,8 +59,8 @@ let
     build-users-group =
     experimental-features = nix-command flakes
     build-dir = /nix/var/nix/builds
-    substituters = https://cache.nixos.org https://attic.taile2777.ts.net/home https://attic.taile2777.ts.net/evorch
-    trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= home:00byWMpTTw/3xTntv8EF6LQmlWlR9RU5Tl0GVG5Vwn8= evorch:3SVh1bZasXKr2msvXipPMDhIMbfWHCncCRLK1ovZwyQ=
+    substituters = https://cache.nixos.org https://attic.taile2777.ts.net/evorch
+    trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= evorch:3SVh1bZasXKr2msvXipPMDhIMbfWHCncCRLK1ovZwyQ=
   '';
 
   # Names the store paths that belong to the image but that no program in /bin
