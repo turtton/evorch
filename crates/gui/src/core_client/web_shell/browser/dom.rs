@@ -75,11 +75,7 @@ struct EditorGeometry {
 
 impl EditorGeometry {
     fn shrank_since(self, previous: Self) -> bool {
-        self.size.x < previous.size.x
-            || self.size.y < previous.size.y
-            // Restoring the padding after a wrap shrinks the space for text
-            // even if the composer has already reached its height limit.
-            || self.size.y - 2.0 * self.pad_y < previous.size.y - 2.0 * previous.pad_y
+        self.size.x < previous.size.x || self.size.y < previous.size.y
     }
 }
 
@@ -480,6 +476,7 @@ fn apply(element: &Element, declarations: &[(String, String)]) {
 fn place_field(element: &Element, spec: &FieldSpec<'_>, compact: bool) {
     let mut look = spec.look;
     let mut follow_end = None;
+    let mut adjust_scroll = None;
     if compact
         && spec.measure_content
         && let Some(area) = element.node.dyn_ref::<HtmlTextAreaElement>()
@@ -496,18 +493,25 @@ fn place_field(element: &Element, spec: &FieldSpec<'_>, compact: bool) {
             pad_y: look.pad_y,
         };
         let previous = element.editor_geometry.replace(Some(geometry));
-        if previous.is_some_and(|previous| geometry.shrank_since(previous))
+        if let Some(previous) = previous
             && element.events.focused.get()
-            && !element.events.composing.get()
-            && let (Ok(Some(start)), Ok(Some(end))) = (area.selection_start(), area.selection_end())
-            && start == end
-            && end == area.text_length()
-            && area.scroll_top() + area.client_height() >= area.scroll_height() - 1
         {
-            // A resize or restored padding can leave the selection below the
-            // viewport of the focused textarea. Preserve a previously
-            // visible end without moving selection or overriding a manual scroll.
-            follow_end = Some(area);
+            if geometry.shrank_since(previous)
+                && !element.events.composing.get()
+                && let (Ok(Some(start)), Ok(Some(end))) =
+                    (area.selection_start(), area.selection_end())
+                && start == end
+                && end == area.text_length()
+                && area.scroll_top() + area.client_height() >= area.scroll_height() - 1
+            {
+                // A resize can leave the selection below the viewport. Preserve
+                // a previously visible end without overriding a manual scroll.
+                follow_end = Some(area);
+            }
+            let delta = geometry.pad_y - previous.pad_y;
+            if delta != 0.0 {
+                adjust_scroll = Some((area, delta));
+            }
         }
     } else {
         element.editor_geometry.set(None);
@@ -515,6 +519,11 @@ fn place_field(element: &Element, spec: &FieldSpec<'_>, compact: bool) {
     apply(element, &declarations(spec.rect, spec.shown, &look));
     if let Some(area) = follow_end {
         area.set_scroll_top(area.scroll_height());
+    } else if let Some((area, delta)) = adjust_scroll {
+        // Restoring top padding moves the text even though the browser has
+        // already scrolled the caret into view. Offset that movement only
+        // once the new scroll range is available.
+        area.set_scroll_top(area.scroll_top() + delta.ceil() as i32);
     }
 }
 

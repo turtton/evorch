@@ -2630,62 +2630,151 @@ async fn typing_a_wrapped_third_line_keeps_the_caret_visible_without_resizing() 
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
     let page = open_mobile_lane(&fixture, 390, 844).await;
-    resize_visual_viewport(&page, 169).await;
-    let mut draft = "test\nCould you help me with this".to_owned();
-    page.execute(InsertTextParams::new(draft.clone()))
-        .await
-        .unwrap();
-    until_stored(&page, DRAFT, Some(&draft)).await;
-    assert!(
-        js::<bool>(
-            &page,
-            "document.activeElement.scrollHeight === document.activeElement.clientHeight"
-        )
-        .await,
-        "the initial two lines should fit"
-    );
-    let size: (f64, f64) = js(
-        &page,
-        r#"(() => {
-            const field = document.activeElement;
-            const {width, height} = field.getBoundingClientRect();
-            return [width, height];
-        })()"#,
-    )
-    .await;
-    let mut wrapped = false;
-    // Check the first wrap, not the final paragraph: later keystrokes can
-    // scroll to the caret again and hide a failure on the wrap itself.
-    for ch in " bug? It is clipping. Another few words.".chars() {
-        draft.push(ch);
-        page.execute(InsertTextParams::new(ch.to_string()))
+    for height in [169, 171, 173, 181] {
+        resize_visual_viewport(&page, height).await;
+        js::<bool>(&page, "(document.activeElement.select(), true)").await;
+        let mut draft = "test\nCould you help me with this".to_owned();
+        page.execute(InsertTextParams::new(draft.clone()))
             .await
             .unwrap();
         until_stored(&page, DRAFT, Some(&draft)).await;
-        let (overflow, at_end, caret_at_end, width, height): (bool, bool, bool, f64, f64) = js(
+        until_js(
             &page,
+            "the initial two lines fit with reduced padding",
             r#"(() => {
                 const field = document.activeElement;
-                const {width, height} = field.getBoundingClientRect();
-                return [field.scrollHeight > field.clientHeight,
-                    field.scrollTop + field.clientHeight >= field.scrollHeight - 1,
-                    field.dataset.evorchField === 'composer'
-                        && field.selectionStart === field.value.length && field.selectionEnd === field.value.length,
-                    width, height];
+                return field.dataset.evorchField === 'composer'
+                    && field.scrollHeight === field.clientHeight
+                    && parseFloat(getComputedStyle(field).paddingBottom) < 8;
             })()"#,
         )
         .await;
-        if overflow {
-            assert_eq!((width, height), size, "the textarea should not resize");
+        let size: (f64, f64) = js(
+            &page,
+            r#"(() => {
+                const {width, height} = document.activeElement.getBoundingClientRect();
+                return [width, height];
+            })()"#,
+        )
+        .await;
+        let mut wrapped = false;
+        // Later keystrokes can scroll to the caret again, masking the first wrap.
+        for ch in " bug? It is clipping. Another few words.".chars() {
+            draft.push(ch);
+            page.execute(InsertTextParams::new(ch.to_string()))
+                .await
+                .unwrap();
+            until_stored(&page, DRAFT, Some(&draft)).await;
+            js::<bool>(
+                &page,
+                "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
+            )
+            .await;
+            if !js::<bool>(
+                &page,
+                "document.activeElement.scrollHeight > document.activeElement.clientHeight",
+            )
+            .await
+            {
+                continue;
+            }
+            until_js(
+                &page,
+                "padding returns when the third line no longer fits",
+                "getComputedStyle(document.activeElement).paddingBottom === '8px'",
+            )
+            .await;
+            let (width, editor_height, bottom_gap, caret_at_end): (f64, f64, f64, bool) = js(
+                &page,
+                r#"(() => {
+                    const field = document.activeElement;
+                    const {width, height} = field.getBoundingClientRect();
+                    const padding = parseFloat(getComputedStyle(field).paddingBottom);
+                    return [width, height,
+                        field.scrollHeight - padding - (field.scrollTop + field.clientHeight),
+                        field.dataset.evorchField === 'composer'
+                            && field.selectionStart === field.value.length && field.selectionEnd === field.value.length];
+                })()"#,
+            )
+            .await;
+            assert_eq!(
+                (width, editor_height),
+                size,
+                "the textarea should not resize"
+            );
+            // The caret need not reveal the bottom padding or line leading.
             assert!(
-                at_end && caret_at_end,
-                "the end must remain visible after wrapping {draft:?}"
+                caret_at_end && bottom_gap <= 4.0,
+                "the end must remain visible after wrapping {draft:?} at {height}px (gap {bottom_gap}px)"
             );
             wrapped = true;
             break;
         }
+        assert!(wrapped, "the next line must wrap at {height}px");
     }
-    assert!(wrapped, "the next line must wrap and require scrolling");
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_wrap_after_the_caret_does_not_shift_the_first_line() {
+    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
+    let page = open_mobile_lane(&fixture, 390, 844).await;
+    resize_visual_viewport(&page, 171).await;
+    let text = "Could you help me with this bug? It is clipp\ntest";
+    page.execute(InsertTextParams::new(text)).await.unwrap();
+    until_stored(&page, DRAFT, Some(text)).await;
+    until_js(
+        &page,
+        "both lines fit with reduced padding",
+        r#"(() => {
+            const field = document.activeElement;
+            return field.scrollHeight === field.clientHeight
+                && parseFloat(getComputedStyle(field).paddingTop) < 8;
+        })()"#,
+    )
+    .await;
+    let line_position = r#"(() => {
+        const field = document.activeElement;
+        return parseFloat(getComputedStyle(field).paddingTop) - field.scrollTop;
+    })()"#;
+    let before = js::<f64>(&page, line_position).await;
+    js::<bool>(
+        &page,
+        "(document.activeElement.setSelectionRange(0, 0), true)",
+    )
+    .await;
+    // The extra text wraps the far end of the first line, not the caret itself.
+    let prefix = "More words: ";
+    page.execute(InsertTextParams::new(prefix)).await.unwrap();
+    let draft = format!("{prefix}{text}");
+    until_stored(&page, DRAFT, Some(&draft)).await;
+    until_js(
+        &page,
+        "the third line overflows with normal padding",
+        r#"(() => {
+            const field = document.activeElement;
+            return field.scrollHeight > field.clientHeight
+                && getComputedStyle(field).paddingTop === '8px';
+        })()"#,
+    )
+    .await;
+    let after = js::<f64>(&page, line_position).await;
+    assert!(
+        (before - after).abs() <= 1.0,
+        "the first line moved when padding returned: {before}px -> {after}px"
+    );
+    assert_eq!(
+        js::<(usize, usize)>(
+            &page,
+            "[document.activeElement.selectionStart, document.activeElement.selectionEnd]"
+        )
+        .await,
+        (prefix.len(), prefix.len()),
+        "the caret stays where the browser put it"
+    );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }
