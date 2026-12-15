@@ -6,24 +6,78 @@
 //! through the production composition (the startup project's model is the test seam); the held
 //! run is in the other project, whose model the settings save replaces.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use workbench_host::areas::diagnostics::quota::test_support::{Fetched, QuotaBasis, with_fetch};
+use workbench_protocol::namespaces::diagnostics::{
+    DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetProviderQuotas, QuotaRoutingState,
+};
 
-const RULE_PERCENT: u8 = 90;
+const BALANCE_THRESHOLD_USD: u32 = 5;
 
 fn config_text(base_url: &str) -> String {
     format!(
         "version = {}\n\
          [providers.fixture]\n\
-         type = 'openai-compatible'\n\
+         type = 'neuralwatt'\n\
          base_url = '{base_url}'\n\
          api_key_env = '{KEY_VARIABLE}'\n\
          models = ['{model}']\n\
          default_model = '{model}'\n\
-         stop_at_quota_used_percent = {RULE_PERCENT}\n\
+         stop_below_balance_usd = {BALANCE_THRESHOLD_USD}\n\
          [routing.routes]\n\
          worker = [{{ profile = 'fixture' }}]\n",
         config::CURRENT_VERSION,
         model = cache::MODEL,
     )
+}
+
+async fn wait_for_published_stop(core: &BootstrappedHost, waiting: u32) {
+    // Subscribe first so a concurrent publication cannot fall between the two.
+    let mut notices = core
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+    let session = SessionId::new("quota-hold-test").unwrap();
+    let query = Query::Diagnostics(DiagnosticsQuery::GetProviderQuotas(GetProviderQuotas {}));
+    loop {
+        let reply = core
+            .host
+            .lock()
+            .unwrap()
+            .handle_query(&session, &query, &local_desktop())
+            .unwrap();
+        let QueryReply::Diagnostics(DiagnosticsReply::ProviderQuotas(quotas)) = reply else {
+            panic!("expected provider quotas, got {reply:?}");
+        };
+        if quotas.profiles.iter().any(|profile| {
+            profile.profile == "fixture"
+                && profile.routing.as_ref().is_some_and(|routing| {
+                    routing.state == QuotaRoutingState::Stopped && routing.waiting == waiting
+                })
+        }) {
+            return;
+        }
+        loop {
+            let event = notices
+                .recv()
+                .await
+                .expect("quota subscription ended")
+                .event;
+            assert!(!event.ends_subscription(), "{event:?}");
+            if matches!(
+                event,
+                UiEvent::Diagnostics(DiagnosticsEvent::ProviderQuotasChanged {})
+            ) {
+                break;
+            }
+        }
+    }
 }
 
 // Given: a run in project q held back because its only profile is stopped, with the profile's
@@ -67,7 +121,7 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         let lock = store.lock().unwrap();
         store.write(&lock, &document).unwrap();
     }
-    let mut core = BootstrappedHost::open_with_test_seams(
+    let boot = BootstrappedHost::open_with_test_seams(
         BootstrapOptions {
             config_dir: user.clone(),
             project_root: root.clone(),
@@ -77,6 +131,28 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
             model: Arc::new(Idle),
             sandbox: Arc::new(Unisolated),
         },
+    );
+    // Let the production quota supervisor own the verdict. A direct capacity write
+    // races with its republish when the first waiter registers. Keep subsequent
+    // readings (including the new source's) pending so only the reload lifts the stop.
+    let first_read = AtomicBool::new(true);
+    let mut core = with_fetch(
+        Arc::new(move |profile, _| {
+            assert_eq!(profile, "fixture");
+            if first_read.swap(false, Ordering::Relaxed) {
+                Box::pin(std::future::ready(Ok(Fetched {
+                    basis: QuotaBasis {
+                        used_bp: None,
+                        used_unknown: true,
+                        balance_cents: Some(499),
+                    },
+                    ..Default::default()
+                })))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }),
+        boot,
     )
     .await
     .unwrap();
@@ -88,12 +164,7 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         .runtime
         .provider_capacity()
         .expect("the core owns a registry");
-    let (version, applied) = capacity.applied_stop_profiles();
-    assert!(applied.contains_key("fixture"), "the rule is applied");
-    assert!(capacity.replace_quota_stops(
-        version,
-        [("fixture".to_owned(), "quota 92% ≥ 90%".to_owned())].into()
-    ));
+    wait_for_published_stop(&core, 0).await;
 
     first.enqueue(vec![cache::answer()]);
     second.enqueue(vec![cache::answer()]);
@@ -125,15 +196,19 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         .parse()
         .unwrap()
     };
-    let mut changes = capacity.subscribe_quota_waiting();
-    while !capacity.is_quota_waiting(&run.to_string()) {
-        changes.changed().await.unwrap();
+    let run_id = run.to_string();
+    tokio::select! {
+        () = wait_for_published_stop(&core, 1) => {}
+        _ = cache::through(&mut h.receiver, run, AgentRunPhase::Waiting) => {
+            panic!("the run answered before reload");
+        }
     }
+    assert!(capacity.is_quota_waiting(&run_id));
     assert!(first.requests().is_empty() && second.requests().is_empty());
 
     std::fs::write(user.join("config.toml"), config_text(&second_url)).unwrap();
     assert!(
-        capacity.is_quota_waiting(&run.to_string()),
+        capacity.is_quota_waiting(&run_id),
         "a saved file changes nothing until the models are reloaded"
     );
     assert!(first.requests().is_empty() && second.requests().is_empty());
@@ -160,7 +235,7 @@ async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited(
         1,
         "one request, to the new endpoint"
     );
-    assert!(!capacity.is_quota_waiting(&run.to_string()));
+    assert!(!capacity.is_quota_waiting(&run_id));
     second.assert_drained();
     core.runtime
         .stop(run, runtime::StopScope::SelfOnly)
