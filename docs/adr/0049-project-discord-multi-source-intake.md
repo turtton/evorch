@@ -63,6 +63,8 @@ A role observed at detection time is not a later proof of permission. A quaranti
   - Reads never subscribe or send.
 - **Subscription** saves an idempotent delivery preference in evorch. It is not a Discord join, invitation, or creation. Unsubscribed threads are reachable only through discovery and explicit reads. Subscribed threads receive normal arrivals and are the targets of replies and moderation. Arrivals start from the newest position at subscription time; earlier posts are visible only through an explicit read. Unsubscribing stops further delivery and writes.
 
+Before a title is published, the creator and, when there is an original post, its author, the parent, and view permission are checked together to establish the origin. If a `blocked` origin cannot be excluded, the thread is not shown.
+
 Titles and role names are masked, stripped of control characters, and size-limited after escaping. A thread whose origin is `blocked` is hidden everywhere, including discovery, titles, child posts, and subscription candidates. A thread whose origin is `ignore` can be pulled with a reference already obtained, but gives no discovery notice, count, or wake.
 Detection uses the existing REST tick, not the Gateway. The first pass sets a baseline, so a thread seen later is not treated as proof of creation. Restart, rescan, and unarchive do not cause rediscovery notices. Archived threads are not unarchived implicitly for a write. Complete detection of threads created between two ticks is not guaranteed.
 

@@ -85,7 +85,7 @@ Reports follow a policy: attached, summary, or detached.
 
 **Question destination and answer authority.** Each question from a lane records the responder (user or lead), the management revision and routing revision, the original requester (run, thread, and root run), and the kind of answerer (human or agent). The answerer kind is an extensible enumeration, because desktop and web answerers are to be distinguished later.
 
-- A question from an attached or summary lane goes first to its lead. Only questions the lead cannot resolve go to the user. A question from a detached lane goes to the user.
+- A question asked by the lane root of an attached or summary lane goes first to its lead. Only questions the lead cannot resolve go to the user. A question from a child run inside such a lane is handled first by the lane root, and only the questions the lane root cannot resolve are forwarded to the lead. A question from a detached lane goes to the user.
 - A question routed to the lead is not shown in the Questions pane or the answer UI, and the user cannot answer it, until the lead forwards it with `route_to_user`. Host answers to it are rejected by storage. Agent-facing reads (tool cards, tool results, generated previews, `thread_read`) may still show its text.
 - A lane with no valid lead relation (detached, Unbound, or no lead) sends its questions to the user.
 - A lead's answer right is checked against the current management relation, revision, and ownership. An agent answer is not a real user's execution permission.

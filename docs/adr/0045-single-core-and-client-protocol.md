@@ -123,7 +123,7 @@ The ownership model of ADR 0024 (since removed) is replaced by this single-core 
 
 The CLI (for example `evorch run`) is a thin client.
 
-- **No standalone mode.** The CLI never runs outside the core. It connects, starting the core if needed. `run --db` is removed; configuration is given with `--user-config`.
+- **No standalone mode for ordinary runs.** `evorch run` never runs outside the core. It connects, starting the core if needed. `run --db` is removed; configuration is given with `--user-config`. Exceptions: `maintenance` commands other than `backfill-events` are offline administrative tools for use while the core is stopped; `inspect --db` is a read-only diagnostic that keeps `--db`; and `benchmark` is a development tool with its own storage that does not open the configuration database.
 - **Threads.** Each run creates a new thread, shown in the GUI sidebar. `--thread <id>` continues an existing thread.
 - **Stop scope.** On Ctrl-C, disconnection, or exit, the CLI stops only the run incarnation its invocation started, and that run's subtree. Input sent to another run is cancelled if it is still queued, or detached (with a notice) if already delivered, and that run is not stopped.
 - **Questions and approvals** wait by default. Answers can come from the terminal, the GUI, or the Web. With `--no-wait`, a run that reaches input waiting exits with code 3.
@@ -231,7 +231,7 @@ New mechanisms required:
 
 ## Related
 
-- Mission principle 6 (the GUI sits on the headless agent kernel). `mission.md` is not in this repository.
+- [Mission principle 6](../product/mission.md): the GUI sits on the headless agent kernel.
 - [ADR 0003](0003-cache-first-context-engine.md): cache-first context engine (stability within a run).
 - [ADR 0005](0005-headless-kernel-and-gui-separation.md): headless agent kernel and GUI separation.
 - [ADR 0008](0008-threat-model-phased-adoption.md): threat model (credential isolation and leak prevention).
