@@ -21,14 +21,15 @@ survival strategies. This ADR made them official features of the orchestration k
 
 ## Decision
 
-Do not create a separate isolation substrate. Extend the existing goal supervisor, orchestration events,
-event replay, and GUI event pump.
+Do not create a separate isolation substrate. Extend the existing orchestration events, event replay, and GUI
+event pump. (The goal supervisor these were first built on was removed later; see the 2026-10-14 addendum.)
 
-1. **Durable task and run state** is stored in the database with parent-child links and cursor, progress,
-   artifact, and failure records. It supports resume, retry, cancel, heartbeat-based stale detection, and
-   generation and terminal fences that reject late updates.
-2. **Budget and circuit breaker.** Tool, token, and checkpoint accounting. Checkpoints happen at regular
-   call counts. A remaining-budget warning fires once when the remaining budget crosses 20% of the hard limit.
+1. **Durable task and run state** is stored in the database with progress, artifact, and failure records, and
+   with generation and terminal fences that reject late updates. Resumption uses run checkpoints. (Retry, cancel,
+   heartbeat-based stale detection, and parent-child links were removed with the supervisor; see the addendum.)
+2. **Budget and circuit breaker.** Tool, token, and checkpoint accounting. A durable checkpoint is written every
+   50 tool calls, and budget diagnostics are emitted at budget checks. A remaining-budget warning fires once when
+   the remaining budget crosses 20% of the hard limit.
    The order checkpoint, warning, exhaustion is fixed by tests. Diagnostics cover budget exhaustion, no
    progress, and provider unavailability. A hard breach stops the run cooperatively.
 3. **Durable task state vocabulary** (pending, queued, blocked, retrying, running, completed, failed,
@@ -45,10 +46,15 @@ admission (decision 5) were removed with the PR delivery supervisor ([ADR 0031](
 
 ## Addendum (2026-10-14): supervisor removed
 
-The orchestration code was deleted under ADR 0031. The durable paths that remain do not depend on the supervisor:
-the run emits progress and checkpoint events and budget diagnostics; storage projects them with the fences; the
-GUI shows them. Old databases open without a migration layer, because the storage reader skips rows it cannot
-restore and logs a warning.
+The orchestration code was deleted under ADR 0031. The supervisor held the durable task processing: durable ledger handling, task resume, retry and cancel, heartbeat-based stale detection, task admission, and goal-level budget
+aggregation. Only the supervisor created the goal ledger, so these were removed with it and not moved elsewhere.
+Decision 3 (the evidence-first review gate and `submit_review`) and decision 5 (retry scheduling and generation
+admission) were removed as well.
+
+The durable paths that remain do not depend on the supervisor: the run emits progress and checkpoint events and
+budget diagnostics; storage projects them with the fences; the GUI shows them. A run's parent link is always empty,
+because the supervisor's attachment event no longer exists. Old databases open without a migration layer, because
+the storage reader skips rows it cannot restore and logs a warning.
 
 ## Addendum (2026-10-20): progress write volume
 
@@ -56,8 +62,9 @@ The full conversation had been serialized into every progress event at each budg
 conversation and exceeded the daily write limit. Therefore:
 
 - Continuation cursors are no longer stored. Resumption uses run checkpoints only.
-- Progress events are emitted only at state changes and at completion. Checkpoints and budget diagnostics are
-  still emitted at each budget check.
+- Progress events are emitted only at state changes and at completion. Checkpoints (every 50 tool calls) and
+  budget diagnostics are still emitted; the progress event is not emitted at budget checks. In-memory updates that
+  keep the last valid artifact on failure are kept.
 - The prompt input is recorded only in the first progress event of each run.
 
 Conversation history is not duplicated in progress events. Progress payloads hold display data only.

@@ -31,6 +31,7 @@ The user holds one binding per project in their own settings. Each channel carri
 New defaults:
 - A connection is off until the user enables it. Discovery is off.
 - Automatic replies are on for an enabled parent and for subscribed public threads only. Discovery and subscription are never implied by a reply permission.
+- Public-thread discovery is off by default. It is enabled only after the user confirms that the participants of the child threads have been told. Reading a parent does not discover its children.
 - No quarantine role is set by default. When one is set, it applies only in the binding where it is chosen, as an `ignore` rule, combined with other rules by `blocked > ignore > normal`.
 
 The new default of "on" is not applied to old approvals. The single-channel form from Phase 1 is not read as the Phase 2 form, and no migration layer or fallback is created. An old binding stays closed, with the reason and the steps to reconfigure shown to the user. An explicit `false` set by the user is kept through saves and reloads.
@@ -60,7 +61,7 @@ A role observed at detection time is not a later proof of permission. A quaranti
 - An **explicit read** takes a host-issued reference. `overview` returns the visible opening posts of a thread, limited to about 200 Unicode scalars. `messages` returns bounded message text. `sources` returns only the reference of a registered parent.
   - **No listing of child threads is offered.** A paged listing could reveal that a blocked thread exists. This was the user's decision (question-f8e5f4ff5b0ba8e361f0172e5cd53d30-0). Threads that existed before discovery was enabled cannot be subscribed to. A visible index may be a later, separate task.
   - Reads never subscribe or send.
-- **Subscription** saves an idempotent delivery preference in evorch. It is not a Discord join, invitation, or creation. Unsubscribed threads are reachable only through discovery and explicit reads. Subscribed threads receive normal arrivals and are the targets of replies and moderation. Unsubscribing stops further delivery and writes.
+- **Subscription** saves an idempotent delivery preference in evorch. It is not a Discord join, invitation, or creation. Unsubscribed threads are reachable only through discovery and explicit reads. Subscribed threads receive normal arrivals and are the targets of replies and moderation. Arrivals start from the newest position at subscription time; earlier posts are visible only through an explicit read. Unsubscribing stops further delivery and writes.
 
 Titles and role names are masked, stripped of control characters, and size-limited after escaping. A thread whose origin is `blocked` is hidden everywhere, including discovery, titles, child posts, and subscription candidates. A thread whose origin is `ignore` can be pulled with a reference already obtained, but gives no discovery notice, count, or wake.
 Detection uses the existing REST tick, not the Gateway. The first pass sets a baseline, so a thread seen later is not treated as proof of creation. Restart, rescan, and unarchive do not cause rediscovery notices. Archived threads are not unarchived implicitly for a write. Complete detection of threads created between two ticks is not guaranteed.
@@ -188,7 +189,7 @@ In P6, the description of `send` in ordinary conversational roots outside lanes 
 **Wakes.**
 - A live lead receives the candidate at a safe boundary, in the same root. No separate run is created.
 - A lead waiting for input is woken. Even when `wait` returns, the candidate is not disguised as a lane instruction or as user input, and it is not injected twice. Approval and question waits are not resolved.
-- A finished or recoverably errored lead is restored once through the automatic root path, only when the same core has the user's input or an explicit resume for the same root, with no later stop or handover. Otherwise it is held.
+- A finished or recoverably errored lead is restored once through the automatic root path, only when the same core has the user's input or an explicit resume for the same root, with no later stop or handover. A `ChatResumeRequired` state, an unknown side effect, or an unrecoverable error keeps it held. For an intake, Done and Error wake nothing. Results are held, and nothing is cold-restored or created as a new root.
 - A stopped, archived, not-yet-started, or just-restarted lead is not woken. Stop is not lifted and nothing is unarchived. Resuming the intake alone does not wake the lead.
 - The result to the intake is delivered the same way, as a live append or a held item until the user's next input.
 
@@ -265,7 +266,7 @@ Display names for guilds, channels, threads, roles, and posters are shown to the
 For the two items in 7.8, this records what the implementation of P5 to P6b-2b actually has. It does not decide new values. Where the code has no value, this says so.
 
 - **HTTP request count for rechecks.** There is no cap specific to rechecks. A recheck of a post in a thread uses the thread-standing judgment, which gets a fresh budget per call (150 requests and 50 member lookups, the same as an explicit read). The fetch of the post itself and the author's member lookup are not counted. The number of calls is fixed by structure: at most two requests for a post in a parent channel. Exhausting the budget, a `429`, or a communication failure gives `Undecided`. The candidate is left unchanged and retried later.
-- **Expiry of held candidates and unsent results.** There is no time-based expiry. A candidate ends only through a state transition: the lead's route changes, the author becomes inactive, the recheck returns gone, or the row cannot be read. An unsent result stays until the intake takes it.
+- **Expiry of held candidates and unsent results.** There is no time-based expiry. A candidate ends only through a state transition: the lead's route changes, the author's notices are suppressed (the author becomes quiet under the isolation or suppression rules in section 4), the recheck returns gone, or the row cannot be read. An unsent result stays until the intake takes it.
 - **Retention of delivered deduplication rows.** No retention period is defined. Candidates, receipts, and outcomes are kept with the candidate. The post mapping and source rows are removed when the candidate is retired. At most one live candidate exists per post.
 
 The time a post remains on the user's screen after its last confirmed visibility check is a display-only value, not a candidate expiry (section 8.3). **Whether to set an expiry for held candidates and results, and when to remove delivered rows, remains undecided.** When it is decided, this section must be updated.

@@ -40,6 +40,11 @@ prefix and discard the thread's prompt cache.
   are loaded when a tool first touches a path inside a trusted allowed directory. Their rules are appended to the history,
   once per run, under the instruction budget. Repository skills in such a directory are listed, and `skill_load` can read
   them in that run. Shell command arguments are not inspected for paths; only the working directory counts.
+  Each rule from an allowed directory is injected once per run within the instruction budget. The project-root rules
+  have no such record yet and are re-injected on each tool round-trip that touches their path; whether to change that is
+  not decided here.
+- Exception: after a compaction or fork that replaces history, the next touch of an allowed-directory path injects its
+  rules once more, because the summary dropped their text (2026-10-15).
 
 ## Consequences
 

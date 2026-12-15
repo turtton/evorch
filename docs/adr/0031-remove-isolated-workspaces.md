@@ -17,7 +17,7 @@ The durable task progress and checkpoints of [ADR 0026](0026-durable-execution-s
 An isolated workspace created a git worktree per delegated run and ran the run inside it. Its effect was narrow:
 
 - The main orchestrator always worked in the shared checkout. Only the delegate tool's optional argument chose isolation,
-  and the default was shared.
+  and the default was shared. The runtime itself chose isolation only for the old supervisor's Reviewer.
 - File tools ran outside the sandbox, so an absolute path reached the original checkout. Children of an isolated run were
   bound to the project root, not to the parent's worktree.
 - The mode touched about forty runtime files and about ten GUI files (restore, escalation, cancellation, merge, display).
@@ -43,9 +43,12 @@ Isolated workspace mode is removed.
 - Workspace snapshots, the project-wide lock, undo and redo, and the lock holder and wait events are removed. Recovery is by git
   (commit, branch, discarding worktrees). The whole-workspace capture and restore used by the benchmark record and replay stays.
 - The old PR delivery supervisor is removed, including the path that launched an isolated Reviewer. Thread goals
-  ([ADR 0028](0028-thread-goals-and-completion-checks.md)) replace it. Durable task progress and checkpoint records that do not
-  depend on the supervisor remain ([ADR 0026](0026-durable-execution-substrate.md)). The reviewer result tool of the old path
-  is removed with the reviewer privilege. The review round limit remains, because thread goals use it too.
+  ([ADR 0028](0028-thread-goals-and-completion-checks.md)) replace it. The durable task handling inside the supervisor
+  (stale detection, task admission and retry, and goal-level budget aggregation) went with it. It only walked the goal
+  ledger, which only the supervisor created, so it was not moved elsewhere. Durable task progress and checkpoint records
+  that do not depend on the supervisor remain ([ADR 0026](0026-durable-execution-substrate.md)). The reviewer result tool of
+  the old path (`submit_review`, `ReviewResult`) is removed with the reviewer privilege; thread goals use `submit_goal_review`.
+  The review round limit remains, because thread goals use it too.
 - Naming: the shell argument `sandbox_access: "isolated"` means "inside the sandbox boundary". It is not related to isolated
   workspaces and must not be removed with them.
 - No migration layer. Old databases open by skipping rows the storage cannot restore, with a warning.
