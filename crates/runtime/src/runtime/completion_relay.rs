@@ -296,6 +296,11 @@ impl AgentRuntime {
         let mut runs = lock_runs(&self.shared.runs);
         let Some(child) = runs.get_mut(&run_id) else {
             tracing::warn!(%run_id, ?to, "publishing terminal event for run missing from registry");
+            tracing::debug!(
+                %run_id,
+                reason = ?reason.as_deref(),
+                "releasing Claude Agent SDK run"
+            );
             providers::provider::release_agent_sdk_run(&run_id.to_string());
             // Preserve the normal bus mutation fence and same-ID registration lock.
             self.shared.bus.emit(Event::new(event));
@@ -310,6 +315,11 @@ impl AgentRuntime {
             child.archived_waiting = None;
         }
         // The run is over: its SDK session, process group and transcript copy go with it.
+        tracing::debug!(
+            %run_id,
+            reason = ?reason.as_deref(),
+            "releasing Claude Agent SDK run"
+        );
         providers::provider::release_agent_sdk_run(&run_id.to_string());
         let relay = child.completion_relay.automatic();
         let content =
