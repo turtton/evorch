@@ -12,6 +12,7 @@ history. Decisions are in the [ADRs](../adr/), and the overall product direction
 - Session より下に Task 境界を持ち、1 conversation = 1 task に固定しない長寿命 workspace とする。
 - メッセージングは oh-my-pi（can1357/oh-my-pi、commit 51f0380 調査）の設計をベースに、evorch の event sourcing・親子ツリー topology・Linux-first sandbox（ADR 0021/0009）へ合わせて改修して取り込む。宛先規則は [ADR 0022](../adr/0022-parent-child-tree-addressing-and-nested-delegation.md)。
 - SQLite event sourcing 上に置くため、oh-my-pi の cap 100 非 durable mailbox と異なり、メッセージの durable 化・監査・再送制御が構造的に可能。
+- Project rules: an uncommitted `AGENTS.local.md` in the project root is read right after `AGENTS.md` (heading `## rules: AGENTS.local.md`) under the same trust gate, root-escape/symlink checks and injection budget; a missing file changes nothing (`crates/runtime/src/rules/api.rs`).
 
 関連: [ADR 0001](../adr/0001-no-fixed-workflow.md)、[ADR 0005](../adr/0005-headless-kernel-and-gui-separation.md)、[ADR 0022](../adr/0022-parent-child-tree-addressing-and-nested-delegation.md)、[ADR 0028](../adr/0028-thread-goals-and-completion-checks.md)、[ADR 0042](../adr/0042-event-driven-waits.md)
 

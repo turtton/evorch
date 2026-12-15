@@ -460,3 +460,79 @@ async fn a_worktree_copy_of_the_root_rule_is_pointed_to_not_repeated_on_all_thre
         verify_trace(&h, run, &events, 0);
     }
 }
+
+const LOCAL_A: &str = "PROJECT-RULE-CACHE-LOCAL-A";
+const LOCAL_B: &str = "PROJECT-RULE-CACHE-LOCAL-B";
+const LOCAL_HEADING: &str = "## rules: AGENTS.local.md";
+
+/// The conversation of a request: the chat messages or the Responses/Codex input items.
+fn history(request: &Value) -> Vec<Value> {
+    request
+        .get("messages")
+        .or_else(|| request.get("input"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_unchanged_local_rule_is_not_repeated_and_an_edit_appends_only_its_new_version_on_all_three_wires()
+ {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        let (mut h, root_dir, _project_db) = make(wire, |root| {
+            vec![
+                read("first", &root.join("x.rs")),
+                text_response("first turn"),
+                read("unchanged", &root.join("x.rs")),
+                text_response("second turn"),
+                read("changed", &root.join("x.rs")),
+                read("after", &root.join("x.rs")),
+                text_response("done"),
+            ]
+        });
+        let root = root_dir.path();
+        std::fs::write(root.join("AGENTS.local.md"), LOCAL_A).unwrap();
+        let run = h.runtime.delegate_background(
+            Role::Worker,
+            "Inspect".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        );
+        let mut events = Vec::new();
+        waiting(&mut h, run, &mut events).await;
+        h.runtime.send_message(run, "Again".into()).unwrap();
+        waiting(&mut h, run, &mut events).await;
+        std::fs::write(root.join("AGENTS.local.md"), LOCAL_B).unwrap();
+        h.runtime.send_message(run, "Changed".into()).unwrap();
+        waiting(&mut h, run, &mut events).await;
+        finish(&mut h, run).await;
+        let requests = requests(&h);
+        assert_eq!(requests.len(), 7);
+        for (i, request) in requests.iter().enumerate() {
+            // The startup text is the only place that tells the root AGENTS.md and the
+            // first version of the local file; a read of the same file adds nothing.
+            assert_eq!(count(request, ROOT_A), 1, "request {i}");
+            assert_eq!(count(request, LOCAL_A), 1, "request {i}");
+            // The edit is told after the read that saw it, so only the last two
+            // requests carry the new version, and it is told once.
+            assert_eq!(count(request, LOCAL_B), usize::from(i >= 5), "request {i}");
+            assert_eq!(
+                count(request, LOCAL_HEADING),
+                1 + usize::from(i >= 5),
+                "request {i}"
+            );
+        }
+        // The prefix a request sent is kept by the next one, whatever the cache saw.
+        for pair in requests.windows(2) {
+            let (before, after) = (history(&pair[0]), history(&pair[1]));
+            assert_eq!(after[..before.len()], before[..]);
+        }
+        let (before, after) = (history(&requests[4]), history(&requests[5]));
+        let appended = Value::Array(after[before.len()..].to_vec()).to_string();
+        assert!(!appended.contains(LOCAL_A) && !appended.contains(ROOT_A));
+        verify_trace(&h, run, &events, 0);
+    }
+}

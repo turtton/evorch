@@ -17,6 +17,11 @@ use super::types::{
     ProjectTrust, ResolvedRule, RuleKind, RuleMeta, RuleScope, RuleSourceFile, RulesError,
 };
 
+/// Rule files read from the project root at startup, in injection order. A later file
+/// keeps its place under a tight budget before an earlier one (see `render_items`).
+/// `AGENTS.local.md` is the uncommitted, per-checkout companion of `AGENTS.md`.
+const PROJECT_ROOT_RULE_FILES: [&str; 2] = ["AGENTS.md", "AGENTS.local.md"];
+
 /// run 開始時に常時適用ルールのスナップショットを生成する。
 pub fn startup_snapshot(
     source: &RulesSource,
@@ -37,9 +42,8 @@ pub(crate) fn prepare_startup(
     let mut rules = user_startup_rules(source, &mut markers);
     if source.trust == ProjectTrust::Approved
         && let Some(root) = active_root
-        && let Some(rule) = project_root_rule(root, &mut markers)
     {
-        rules.push(rule);
+        rules.extend(project_root_rules(root, &mut markers));
     }
     if let Some(rule) = user_agents_rule(source, &mut markers) {
         rules.push(rule);
@@ -89,13 +93,15 @@ pub fn startup_rule_files(
         );
     }
     if let Some(root) = active_root {
-        let path = root.join("AGENTS.md");
-        if path.is_file() {
-            files.push(StartupRuleFile {
-                path,
-                excluded: (source.trust != ProjectTrust::Approved)
-                    .then_some(StartupRuleExclusion::ProjectUntrusted),
-            });
+        for name in PROJECT_ROOT_RULE_FILES {
+            let path = root.join(name);
+            if path.is_file() {
+                files.push(StartupRuleFile {
+                    path,
+                    excluded: (source.trust != ProjectTrust::Approved)
+                        .then_some(StartupRuleExclusion::ProjectUntrusted),
+                });
+            }
         }
     }
     if let Some(path) = source.user_agents_md.as_deref()
@@ -136,7 +142,25 @@ pub(crate) fn prepare_after_successful_tools(
             target_paths.push(relative);
         }
     }
-    let sources = union_targets(chains);
+    // The root files read at startup are re-read as well, so an edit reaches the run like
+    // an edit of `AGENTS.md` does. They keep their startup place right after the root
+    // `AGENTS.md`, so deeper rules still win a tight budget.
+    let root_sources = if chains.is_empty() {
+        Vec::new()
+    } else {
+        project_root_sources(root, &mut markers)
+    };
+    let mut sources = union_targets(chains);
+    let mut at = sources.partition_point(|known| known.depth == 0);
+    for source in root_sources {
+        if !sources
+            .iter()
+            .any(|known| known.canonical_path == source.canonical_path)
+        {
+            sources.insert(at, source);
+            at += 1;
+        }
+    }
     let mut resolved = Vec::new();
     for source in sources {
         match resolve_for_targets(source, &target_paths) {
@@ -266,20 +290,37 @@ fn user_agents_rule(source: &RulesSource, markers: &mut Vec<String>) -> Option<R
     }
 }
 
-fn project_root_rule(root: &Path, markers: &mut Vec<String>) -> Option<ResolvedRule> {
-    let path = root.join("AGENTS.md");
-    if !path.is_file() {
-        return None;
-    }
-    match source_for_path(root, &path, RuleKind::AgentsMd, RuleScope::Project, 0)
-        .and_then(resolve_agents)
-    {
-        Ok(rule) => Some(rule),
-        Err(error) => {
-            disable(&error, markers);
-            None
-        }
-    }
+fn project_root_rules(root: &Path, markers: &mut Vec<String>) -> Vec<ResolvedRule> {
+    project_root_sources(root, markers)
+        .into_iter()
+        .filter_map(|source| match resolve_agents(source) {
+            Ok(rule) => Some(rule),
+            Err(error) => {
+                disable(&error, markers);
+                None
+            }
+        })
+        .collect()
+}
+
+/// The existing files of [`PROJECT_ROOT_RULE_FILES`], each checked to stay inside `root`.
+fn project_root_sources(root: &Path, markers: &mut Vec<String>) -> Vec<RuleSourceFile> {
+    PROJECT_ROOT_RULE_FILES
+        .into_iter()
+        .filter_map(|name| {
+            let path = root.join(name);
+            if !path.is_file() {
+                return None;
+            }
+            match source_for_path(root, &path, RuleKind::AgentsMd, RuleScope::Project, 0) {
+                Ok(source) => Some(source),
+                Err(error) => {
+                    disable(&error, markers);
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 fn resolve_user_rule(directory: &Path, path: &Path) -> Result<Option<ResolvedRule>, RulesError> {
