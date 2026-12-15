@@ -11,7 +11,7 @@ Accepted（2026-10-04）。利用者との設計相談で合意し、実装・PR
 調査、設計、文書作成、PRを作らないローカル修正にも、依頼を完遂するためのgoalが必要である。
 通常会話のrunはターン終了後も入力待ちとして存続するため、run終了だけを継続の契機にできない。
 
-関連feature: [Orchestration](../features/orchestration/overview.md)、[GUI Workbench](../features/gui-workbench/overview.md)、[Agent Runtime Kernel](../features/agent-runtime-kernel/overview.md)。
+関連feature: [Orchestration](../dev/design-rationale.md#orchestration)、[GUI Workbench](../dev/design-rationale.md#gui-workbench)、[Agent Runtime Kernel](../dev/design-rationale.md#agent-runtime-kernel)。
 
 ## Decision
 

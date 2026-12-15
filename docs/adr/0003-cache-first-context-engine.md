@@ -25,7 +25,7 @@ Prompt cache hit rate は後付け optimization として扱われることが�
 
 ## Related
 
-- [features/context-engine](../features/context-engine/overview.md)
-- [features/storage-memory](../features/storage-memory/overview.md)
-- [features/provider-routing](../features/provider-routing/overview.md)
-- [features/diagnostics-self-improvement](../features/diagnostics-self-improvement/overview.md)
+- [design-rationale: Context engine](../dev/design-rationale.md#context-engine)
+- [design-rationale: Storage and memory](../dev/design-rationale.md#storage-and-memory)
+- [design-rationale: Provider routing](../dev/design-rationale.md#provider-routing)
+- [design-rationale: Diagnostics and self-improvement](../dev/design-rationale.md#diagnostics-and-self-improvement)

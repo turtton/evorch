@@ -37,6 +37,6 @@ fallback は current provider profile → same model / another profile → alter
 
 ## Related
 
-- [features/provider-routing](../features/provider-routing/overview.md)
-- [features/context-engine](../features/context-engine/overview.md)
-- [features/agent-runtime-kernel](../features/agent-runtime-kernel/overview.md)
+- [design-rationale: Provider routing](../dev/design-rationale.md#provider-routing)
+- [design-rationale: Context engine](../dev/design-rationale.md#context-engine)
+- [design-rationale: Agent runtime kernel](../dev/design-rationale.md#agent-runtime-kernel)

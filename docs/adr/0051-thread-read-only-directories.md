@@ -82,5 +82,5 @@ Self-improvement ペインに「Create triage thread (reads drafts)」ボタン�
 ## Related
 
 - [ADR 0002](0002-role-capability-boundaries.md)、[ADR 0006](0006-self-improvement-and-diagnostics.md)、[ADR 0011](0011-release-and-diagnostics-ops.md)、[ADR 0027](0027-restore-contract.md)、[ADR 0032](0032-project-allowed-directories.md)、[ADR 0033](0033-file-tool-path-boundary.md)
-- [features/tools-sandbox](../features/tools-sandbox/overview.md)
-- [features/diagnostics-self-improvement](../features/diagnostics-self-improvement/overview.md)
+- [design-rationale: Tools and sandbox](../dev/design-rationale.md#tools-and-sandbox)
+- [design-rationale: Diagnostics and self-improvement](../dev/design-rationale.md#diagnostics-and-self-improvement)

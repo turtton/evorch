@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（2026-10-13）。利用者との設計相談で方針に合意した。[features/agent-runtime-kernel](../features/agent-runtime-kernel/overview.md) の `RunConfig.workspace_mode` と git worktree backend、[features/orchestration](../features/orchestration/overview.md) の「isolated workspace の正式運用」、[features/gui-workbench](../features/gui-workbench/overview.md) の Git snapshot undo/redo を置き換える。[ADR 0025](0025-agent-experience-evaluation.md) が残した論点「並列書き込み時の Shared/Isolated 既定ポリシー」は、この ADR で閉じる。
+Accepted（2026-10-13）。利用者との設計相談で方針に合意した。features/agent-runtime-kernel の `RunConfig.workspace_mode` と git worktree backend、features/orchestration の「isolated workspace の正式運用」、features/gui-workbench の Git snapshot undo/redo を置き換える。[ADR 0025](0025-agent-experience-evaluation.md) が残した論点「並列書き込み時の Shared/Isolated 既定ポリシー」は、この ADR で閉じる。
 
 > **PR #1346 後の注記**: 本文の「team task の進捗と checkpoint を残す」は Team task 廃止により失効した。[ADR 0026](0026-durable-execution-substrate.md) の汎用 durable task の進捗・checkpoint は残る。
 
@@ -69,7 +69,7 @@ isolated workspace は「委譲した run ごとに runtime が git worktree を
 ## Related
 
 - [ADR 0021](0021-bwrap-linux-sandbox.md)、[ADR 0025](0025-agent-experience-evaluation.md)、[ADR 0026](0026-durable-execution-substrate.md)、[ADR 0027](0027-restore-contract.md)、[ADR 0028](0028-thread-goals-and-completion-checks.md)、[ADR 0032](0032-project-allowed-directories.md)、[ADR 0033](0033-file-tool-path-boundary.md)
-- [features/agent-runtime-kernel](../features/agent-runtime-kernel/overview.md)
-- [features/orchestration](../features/orchestration/overview.md)
-- [features/gui-workbench](../features/gui-workbench/overview.md)
-- [features/tools-sandbox](../features/tools-sandbox/overview.md)
+- [design-rationale: Agent runtime kernel](../dev/design-rationale.md#agent-runtime-kernel)
+- [design-rationale: Orchestration](../dev/design-rationale.md#orchestration)
+- [design-rationale: GUI workbench](../dev/design-rationale.md#gui-workbench)
+- [design-rationale: Tools and sandbox](../dev/design-rationale.md#tools-and-sandbox)

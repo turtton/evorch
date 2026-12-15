@@ -12,7 +12,7 @@ Accepted（2026-08-29、grill による全体構想レビューから確定）
 - pi / senpi の credential 保存は平文 JSON + `0600`（keychain 不使用）。既定 permission は `full-access`
 - Codex CLI だけが OS-level sandbox（Seatbelt/Landlock）+ approval の二層構造を持つ
 
-詳細は調査時の比較表（本 ADR の根拠）を features/tools-sandbox/overview.md と併せて参照。
+詳細は調査時の比較表（本 ADR の根拠）を [design-rationale: Tools and sandbox](../dev/design-rationale.md#tools-and-sandbox) と併せて参照。
 
 ## Decision
 

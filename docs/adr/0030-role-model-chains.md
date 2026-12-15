@@ -110,8 +110,8 @@ models = [
 ## Related
 
 - [ADR 0003](0003-cache-first-context-engine.md)、[ADR 0004](0004-provider-routing-separation.md)、[ADR 0013](0013-model-catalog.md)、[ADR 0014](0014-config-architecture.md)、[ADR 0027](0027-restore-contract.md)
-- [features/provider-routing](../features/provider-routing/overview.md)
-- [features/context-engine](../features/context-engine/overview.md)
+- [design-rationale: Provider routing](../dev/design-rationale.md#provider-routing)
+- [design-rationale: Context engine](../dev/design-rationale.md#context-engine)
 
 > [ADR 0046](0046-development-roles-and-review-rounds.md) により一部改訂: 最終レビューのモデル候補は Reviewer 自身でなく、対象 Worker の binding にある対抗候補列から解決する。
 

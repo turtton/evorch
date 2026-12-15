@@ -25,7 +25,7 @@ Harness 自身の不具合を外部に気づくまで放置すると、継続的
 
 ## Related
 
-- [features/diagnostics-self-improvement](../features/diagnostics-self-improvement/overview.md)
-- [features/gui-workbench](../features/gui-workbench/overview.md)
-- [features/agent-runtime-kernel](../features/agent-runtime-kernel/overview.md)
-- [features/tools-sandbox](../features/tools-sandbox/overview.md)
+- [design-rationale: Diagnostics and self-improvement](../dev/design-rationale.md#diagnostics-and-self-improvement)
+- [design-rationale: GUI workbench](../dev/design-rationale.md#gui-workbench)
+- [design-rationale: Agent runtime kernel](../dev/design-rationale.md#agent-runtime-kernel)
+- [design-rationale: Tools and sandbox](../dev/design-rationale.md#tools-and-sandbox)

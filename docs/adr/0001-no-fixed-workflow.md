@@ -37,6 +37,6 @@ Dynamic Agent Topology
 
 ## Related
 
-- [features/orchestration](../features/orchestration/overview.md)
-- [features/agent-runtime-kernel](../features/agent-runtime-kernel/overview.md)
+- [design-rationale: Orchestration](../dev/design-rationale.md#orchestration)
+- [design-rationale: Agent runtime kernel](../dev/design-rationale.md#agent-runtime-kernel)
 - [product/overview](../product/overview.md)

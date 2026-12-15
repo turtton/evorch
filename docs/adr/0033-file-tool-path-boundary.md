@@ -12,7 +12,7 @@ Accepted（2026-10-13）。利用者との設計相談で方針に合意した�
 - 相対パスは cwd を基準に解決されるが（`scoped_args`）、絶対パスならどこにでも届く。`~/.ssh` を読むことも、プロジェクトの外へ書き込むこともできる。
 - パスを閉じ込める仕組み（`crates/tools/src/executor/workspace_boundary.rs`）はあるが、benchmark のときだけの opt-in である。
 
-[features/tools-sandbox](../features/tools-sandbox/overview.md) の「Worker = outside denied」は shell では守られているが、ファイルツールでは守られていない。ADR 0031 で isolated workspace をやめると、守るべき境界はプロジェクトルートと許可ディレクトリになるので、ファイルツールの穴がそのまま境界の穴になる。
+features/tools-sandbox の「Worker = outside denied」は shell では守られているが、ファイルツールでは守られていない。ADR 0031 で isolated workspace をやめると、守るべき境界はプロジェクトルートと許可ディレクトリになるので、ファイルツールの穴がそのまま境界の穴になる。
 
 shell には、呼び出しごとに sandbox を外してもらう経路がすでにある（`crates/tools/src/tools/shell.rs`、`crates/tools/src/tools/shell_escalation.rs`）。
 
@@ -98,4 +98,4 @@ PR #1327 で GUI の入力欄に戻した盾ボタンは、全 project・thread 
 ## Related
 
 - [ADR 0002](0002-role-capability-boundaries.md)、[ADR 0008](0008-threat-model-phased-adoption.md)、[ADR 0021](0021-bwrap-linux-sandbox.md)、ADR 0024、[ADR 0031](0031-remove-isolated-workspaces.md)、[ADR 0032](0032-project-allowed-directories.md)
-- [features/tools-sandbox](../features/tools-sandbox/overview.md)
+- [design-rationale: Tools and sandbox](../dev/design-rationale.md#tools-and-sandbox)

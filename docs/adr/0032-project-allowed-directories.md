@@ -72,6 +72,6 @@ Accepted（2026-10-13）。利用者との設計相談で方針に合意した�
 ## Related
 
 - [ADR 0002](0002-role-capability-boundaries.md)、[ADR 0003](0003-cache-first-context-engine.md)、[ADR 0021](0021-bwrap-linux-sandbox.md)、[ADR 0027](0027-restore-contract.md)、[ADR 0031](0031-remove-isolated-workspaces.md)、[ADR 0033](0033-file-tool-path-boundary.md)
-- [features/gui-workbench](../features/gui-workbench/overview.md)
-- [features/tools-sandbox](../features/tools-sandbox/overview.md)
-- [features/context-engine](../features/context-engine/overview.md)
+- [design-rationale: GUI workbench](../dev/design-rationale.md#gui-workbench)
+- [design-rationale: Tools and sandbox](../dev/design-rationale.md#tools-and-sandbox)
+- [design-rationale: Context engine](../dev/design-rationale.md#context-engine)

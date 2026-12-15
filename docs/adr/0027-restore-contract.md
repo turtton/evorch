@@ -151,7 +151,7 @@ run-29ではGUIが現在のownership permitを再発行するにもかかわら�
 run/taskの実行状態と、履歴の復元可否を分離したまま、現在の呼出元が権限を供給する
 rootの継続範囲を広げる。新しい実行engineや旧workerの再開機構は導入しない。
 blocking/securityの複合は引き続き拒否し、履歴から権限や未確認の副作用を復活させない。
-関連する実行状態の契約は `features/orchestration/durable-execution-states.md` を参照。
+関連する実行状態の契約は [ADR 0026](0026-durable-execution-substrate.md) を参照。
 
 ## Addendum（2026-10-14、ADR 0031 ③ isolated workspace の削除）
 
@@ -237,7 +237,7 @@ operator Stopped の例外だけでは、Done/Error の親の手動継続や、�
 
 検証: `crates/runtime/src/runtime/chat_restore/renewal.rs` のphase別競合テスト、
 `crates/runtime/tests/held_reports.rs` のDone/Error再開・子の結果回収・保留分の一度だけの配送。
-関連feature: [durable execution states](../features/orchestration/durable-execution-states.md)。
+関連: [ADR 0026](0026-durable-execution-substrate.md)。
 
 ## Addendum（2026-11-11、ADR 0045 / PR #568（06a、merge SHA: `2e3fc8e37dbd9dbaacfa824a5cbe5f828ac041a5`）、core graph recovery の準備契約）
 

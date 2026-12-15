@@ -12,7 +12,7 @@ UIの相談では、文章だけでなくモック画像やHTMLを見せなが�
 
 [ADR 0002](0002-role-capability-boundaries.md)はroleを権限の境界として定義する。新しいroleを作らず、`ExecutionPolicy::for_run_config`がruntime由来のcategoryとroot判定で追加toolを付与する既存の仕組み（conversationの`web_search`、`todo_write`）に載せる。
 
-関連feature: [GUI Workbench](../features/gui-workbench/overview.md)、[Orchestration](../features/orchestration/overview.md)、[Tools & Sandbox](../features/tools-sandbox/overview.md)。
+関連feature: [GUI Workbench](../dev/design-rationale.md#gui-workbench)、[Orchestration](../dev/design-rationale.md#orchestration)、[Tools & Sandbox](../dev/design-rationale.md#tools-and-sandbox)。
 
 ## Decision
 

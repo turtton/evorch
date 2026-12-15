@@ -44,7 +44,7 @@ oh-my-pi 型 flat peer DM（registry 上の running/idle peer への任意 DM）
   - 2026-11-16 追記: PR #630 で `wait_reply` を廃止し、一般ロール向けにイベント駆動の `wait` へ一本化した。返信専用待機はなくなり、通常 send・返信・lane・親・shell を同一の `wait` で観測する。
 - herdr-opencode-loop で「worker からの再委譲は未検証」とされていた運用上の未解決が、evorch 内では構造として解決する。
 - 影響先: `crates/agents/src/capability.rs`（`RoleCapabilities.can_delegate` の意味拡張。現行は Orchestrator のみ true）、`policy.rs` の tool filtering（delegate 系 meta-op を capability を持つ Role に可視化）、`crates/runtime/src/meta.rs` の宛先検証（sender → target が親子関係であること）。
-- メッセージング op 構成・配送语义・workspace 绑定の詳細設計（grill Q3/Q4）は本 ADR ではなく feature overview の v0.2 計画に記す。[agent-runtime-kernel](../features/agent-runtime-kernel/overview.md)、[orchestration](../features/orchestration/overview.md) を参照。
+- メッセージング op 構成・配送语义・workspace 绑定の詳細設計（grill Q3/Q4）は本 ADR ではなく feature overview の v0.2 計画に記す。agent-runtime-kernel、orchestration を参照。
 
 ## Related
 
