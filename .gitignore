@@ -1,11 +1,7 @@
 .intent-cli/supervision/**/cycles.jsonl
 .intent-cli/supervision/**/stalls.jsonl
 
-# project skills (trackable)
-.opencode/*
-!.opencode/skill/
-# worker delegation contracts (herdr-opencode-loop)
-!.opencode/*-contract.md
+.opencode/
 
 /target
 # nix build output symlinks
