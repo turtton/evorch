@@ -8,8 +8,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 // CDP has no notification for the combined startup/settling predicates in profile.mjs.
 // The deadline diagnoses a broken fixture or browser; it is not a performance threshold.
-export async function until(probe, reason) {
-  const deadline = performance.now() + 60_000;
+export async function until(probe, reason, watchdogMs = 60_000) {
+  const deadline = performance.now() + watchdogMs;
   while (performance.now() < deadline) {
     const result = await probe();
     if (result) return result;

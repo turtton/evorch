@@ -19,7 +19,9 @@ export async function measureThreadList(page, fixture, state, options, prefix, d
     }
     return s?.firstDraw != null &&
       new Set(fixture.requests.filter(r => r.kind === 'get_thread_detail' && r.responseBytes).map(r => r.thread)).size === threads;
-  }, 'Thread list did not load all details');
+    // The pre-fix 2,000-thread build processes the details over many heavily throttled
+    // frames. This watchdog catches a stalled fixture, not a performance regression.
+  }, 'Thread list did not load all details', 8 * 60_000);
   // The request count is a server-side signal. Wait for the last replies to be applied.
   const afterReplies = (await state()).now;
   const wheel = deltaY => page.call('Input.dispatchMouseEvent', {
