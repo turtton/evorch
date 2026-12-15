@@ -36,6 +36,14 @@ fn opening_the_lead_from_a_lane_is_navigation_not_continuation() {
         },
     );
     screen.settle();
+    assert!(
+        screen
+            .harness
+            .query_by_label("Open lead conversation")
+            .is_none()
+    );
+    screen.harness.get_by_label("Show lane details").click();
+    screen.harness.run();
     screen
         .harness
         .get_by_label("Open lead conversation")
