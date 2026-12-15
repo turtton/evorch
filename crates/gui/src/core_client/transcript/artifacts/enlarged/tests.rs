@@ -341,6 +341,59 @@ fn closing_the_modal_is_settled_in_the_next_frame_and_once() {
     assert_eq!(shrinks(&next), 1);
 }
 
+#[test]
+fn an_enlarged_page_is_still_interactive_when_its_card_is_far_above_the_window() {
+    use crate::core_client::transcript::{tests::committed, window_metrics};
+
+    let mut rows = report();
+    rows.extend((8..260).map(|index| committed("r", index, "assistant", "A later reply.")));
+    let mut harness = live_harness(rows.clone(), SIZE);
+    {
+        let still = texture(&harness, "report");
+        let state = harness.state_mut();
+        state.state.cache.seed_history("thr", rows);
+        state.live = Some(Live {
+            card: key(7, 0),
+            stage: LiveStage::Live,
+            frame: None,
+            still: Some(still),
+        });
+    }
+    harness.run_steps(6);
+    let report_position = harness.get_by_label("Report").rect();
+    assert!(report_position.max.y < -3.0 * SIZE.y);
+    assert!(window_metrics(&harness.ctx).skipped > 180);
+
+    harness.state_mut().enlarged = true;
+    harness.run_steps(4);
+    assert!(
+        harness
+            .ctx
+            .memory(|memory| memory.areas().visible_last_frame(&modal_layer()))
+    );
+    assert!(
+        harness
+            .query_all_by_role(egui::accesskit::Role::Dialog)
+            .count()
+            > 0
+    );
+    harness.get_by_label("Report (enlarged)");
+    let center = page_center(&harness);
+    let (seen, next) = tap(&mut harness, center);
+    assert_eq!(presses(&seen) + presses(&next), 1);
+    assert!(inline_page_has_focus(&harness.ctx));
+    escape(&harness);
+    let seen = frame(&mut harness);
+    let next = frame(&mut harness);
+    assert_eq!(escapes(&seen) + escapes(&next), 1);
+    let close = harness.get_by_label("Close enlarged view").rect().center();
+    let (seen, next) = tap(&mut harness, close);
+    assert_eq!(shrinks(&seen) + shrinks(&next), 1);
+    harness.state_mut().enlarged = false;
+    harness.run_steps(4);
+    assert_eq!(harness.get_by_label("Report").rect(), report_position);
+}
+
 // Given: the page has the keyboard
 // When: Escape is pressed
 // Then: it goes to the page, and the modal stays

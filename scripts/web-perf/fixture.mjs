@@ -49,12 +49,13 @@ function packet(event, id, data) {
   return `event: ${event}\nid: ${id}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-export async function startFixture(dist, protocolVersion) {
+export async function startFixture(dist, protocolVersion, { includeQuestion = true } = {}) {
   const manifest = JSON.parse(readFileSync(join(dist, 'dist-manifest.json')));
   const assets = new Set(manifest.files.map(({ path }) => path));
   const requests = [], transfers = [];
   const streams = new Set();
   let sequence = 1, lastRequestAt = performance.now();
+  const snapshotItems = includeQuestion ? items : items.filter(item => item.type !== 'question');
   const failures = [];
   const hello = {
     status: 'ok', adapter: { name: 'workbench-web', version: '0.1.0' },
@@ -91,7 +92,7 @@ export async function startFixture(dist, protocolVersion) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
       const snapshot = packet('subscription_started', '7:1', {
         subscription_id: 'sub-0', snapshot_id: 'snap-0', high_water: { core_epoch: '7', sequence: '1' },
-        initial_page: { items, snapshot_revision: '1' },
+        initial_page: { items: snapshotItems, snapshot_revision: '1' },
       });
       transfers.push({ kind: 'snapshot', bytes: Buffer.byteLength(snapshot) });
       res.write(snapshot);

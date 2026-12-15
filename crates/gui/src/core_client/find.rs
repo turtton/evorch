@@ -615,6 +615,27 @@ pub(super) struct Drawn {
 }
 
 impl FindFrame {
+    #[cfg(test)]
+    pub(super) fn with_mark(message: String, chars: Range<usize>, reveal: bool) -> Self {
+        Self {
+            needle: vec!['a'],
+            marks: [(
+                message,
+                vec![MarkRange {
+                    chars,
+                    current: reveal,
+                }],
+            )]
+            .into(),
+            reveal,
+            seek: false,
+            collected: RefCell::new(Vec::new()),
+            revealed: Cell::new(false),
+            scope: Cell::new(Scope::default()),
+            drawn: RefCell::new(Vec::new()),
+        }
+    }
+
     /// The frame is to read the next older page, if one can be read now.
     pub(super) fn seeking(&self) -> bool {
         self.seek

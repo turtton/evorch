@@ -20,18 +20,22 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/evorch-web-perf.XXXXXXXX")
 node scripts/web-perf/profile.mjs --dist "$dist" --out "$scratch/baseline"
 ```
 
-Defaults: 412×915 CSS px, DPR 2.6, coarse pointer and touch input, 4× and 6× CDP
-CPU throttling, `control50` and `replay250`. Expected backing store is about
-1071×2378 px; the harness invokes eframe's DPR fallback if Chromium returns
+Defaults: 412×915 CSS px, DPR 2.6, coarse pointer emulation with a wheel
+stimulus, 4× and 6× CDP CPU throttling, `control50` and `replay250`. Expected
+backing store is about 1071×2378 px; the harness invokes eframe's DPR fallback if Chromium returns
 CSS pixels in `devicePixelContentBoxSize`. Set `--chromium /path/to/chromium`
 if needed. To run a single case, pass `--cpu 6 --fixture replay250`; use
 `--fixture replay1000` for the long case. Both options can be repeated.
 
 The fixtures load the same first 50 messages via history, then apply 0, 200,
 or 950 synthetic commits over SSE **before** interacting. They mix Japanese
-and English, multiline Markdown/code, tool entries, a lane report, and a
-question. A mismatched fixture handshake or missing history is an error. The
-fixture targets protocol 51 by default (`--protocol N` overrides the
+and English, multiline Markdown/code, tool entries, and a lane report. The
+legacy `--scroll-input touch` workload also opens a question dock. The dock
+and the lane header can take up the transcript viewport in this mobile layout;
+touch events received by the canvas then do not prove the transcript moved.
+Use legacy mode to compare against the old touch-only baseline, not as a
+scroll benchmark. A mismatched fixture handshake or missing history is an
+error. The fixture targets protocol 51 by default (`--protocol N` overrides the
 advertised version only; update the fixture if the schemas change). The
 quantities are scripted workloads, not real users' request mix.
 
@@ -62,8 +66,18 @@ context removes HTTP cache effects, not all warmup or OS effects.
 ## What the metrics mean
 
 - **Scroll:** wall time inside each RAF callback that issued a canvas WebGL
-  draw, p50/p95 (nearest rank); `summary.json` also has cadence and touch
-  targets. Eight alternating swipes use actual CDP touch events.
+  draw during eight alternating CDP wheel bursts, p50/p95 (nearest rank).
+  Before timing, the same bursts run from the same end position, with a
+  transcript canvas strip sampled after each drawing RAF. Vertical pixel
+  matching records a signed displacement, zero for identical samples or
+  `null` when no reliable translation is found. The run fails if fewer
+  than three frame pairs in either direction match or if matched travel
+  is below 48 CSS px in either direction. The raw JSON includes the motion
+  samples and `summary.json` includes the totals, painted RAF cadence and
+  the stimulus mode. Timing restarts at the end of the transcript without
+  pixel readback so GPU synchronization is not charged to the metric.
+  Legacy touch mode keeps the original swipe positions and does not claim
+  verified scrolling.
 - **Input:** types 15 separate ASCII keys into the composer. Counts painted
   RAFs between each key and the next. Latencies start at renderer keydown and
   stop at the first Blink `Paint` end on the same renderer thread or at the

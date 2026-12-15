@@ -6,21 +6,44 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { until, withChromium } from './chromium.mjs';
 import { rowCounts, startFixture } from './fixture.mjs';
 import { markdown, summarize } from './report.mjs';
+import { scrollDisplacement, verifyScroll } from './scroll.mjs';
 
 const width = 412, height = 915, dpr = 2.6, keyCount = 15, commitCount = 15;
 const composer = '[data-evorch-field=composer]';
 
 // Runs before the application script in the fixture page. No product code is patched.
-function instrument() {
+function instrument(displacement) {
   const sample = window.webPerf = {
     frames: [], keys: [], touches: [], errors: [], wasm: [], firstDraw: null,
-    resizeFallback: false, phase: null,
+    resizeFallback: false, phase: null, scrollMotion: [],
   };
   window.addEventListener('error', event => sample.errors.push(event.message));
   window.addEventListener('unhandledrejection', event => sample.errors.push(String(event.reason)));
   window.addEventListener('securitypolicyviolation', event => sample.errors.push(event.violatedDirective));
 
-  let frame, probes = [];
+  let frame, probes = [], canvasContext, previousStrip;
+  const measureMotion = () => {
+    // Read the same interior strip after each draw. readPixels synchronizes
+    // with the GPU, so do this only in the untimed motion verification phase.
+    const gl = canvasContext;
+    const columns = 6, columnWidth = 32, width = columns * columnWidth;
+    const height = Math.floor(gl.drawingBufferHeight * 0.25);
+    const x = Math.floor(gl.drawingBufferWidth * 0.18);
+    const y = Math.floor(gl.drawingBufferHeight * 0.24);
+    const pixels = new Uint8Array(width * height * 4);
+    gl.readPixels(x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const strip = new Uint8Array(height * columns);
+    for (let row = 0; row < height; row++) {
+      for (let col = 0; col < columns; col++) {
+        let sum = 0;
+        for (let i = 0; i < columnWidth; i += 2) sum += pixels[(row * width + col * columnWidth + i) * 4];
+        strip[row * columns + col] = sum / (columnWidth / 2);
+      }
+    }
+    const px = previousStrip ? displacement(previousStrip, strip, columns) : null;
+    previousStrip = strip;
+    sample.scrollMotion.push({ t: performance.now(), px });
+  };
   const counters = () => probes.map(([, global]) => global.value);
   const raf = window.requestAnimationFrame;
   window.requestAnimationFrame = function (callback) {
@@ -34,6 +57,7 @@ function instrument() {
         current.end = performance.now();
         if (before) current.counters = Object.fromEntries(probes.map(([name, global], i) => [name, global.value - before[i]]));
         sample.frames.push(current);
+        if (current.draws && current.phase === 'verify-scroll') measureMotion();
         frame = null;
       }
     });
@@ -43,6 +67,7 @@ function instrument() {
   HTMLCanvasElement.prototype.getContext = function (type, ...args) {
     const context = get.call(this, type, ...args);
     if (this.id === 'evorch-canvas' && /^webgl2?$/.test(type) && context && !wrapped.has(context)) {
+      canvasContext = context;
       wrapped.add(context);
       const draw = context.drawElements;
       context.drawElements = function (...args) {
@@ -109,7 +134,7 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     await page.call('Emulation.setDeviceMetricsOverride', { mobile: true, width, height, deviceScaleFactor: dpr });
     await page.call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await page.call('Emulation.setCPUThrottlingRate', { rate });
-    await page.call('Page.addScriptToEvaluateOnNewDocument', { source: `(${instrument.toString()})()` });
+    await page.call('Page.addScriptToEvaluateOnNewDocument', { source: `(${instrument.toString()})(${scrollDisplacement.toString()})` });
     await page.call('Page.navigate', { url: fixture.url });
 
     const state = () => page.js(`(() => {
@@ -152,15 +177,55 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
         return status.lastDraw > replayStart;
       }, `Replay did not settle after ${rows - 50} commits`);
     }
-    const wheelToEnd = () => page.call('Input.dispatchMouseEvent', {
-      type: 'mouseWheel', x: 80, y: 550, deltaY: 90_000, deltaX: 0,
+    const wheelPoint = { x: 156, y: 550 };
+    const wheel = deltaY => page.call('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', ...wheelPoint, deltaY, deltaX: 0,
     });
+    const wheelToEnd = async () => {
+      if (options.scrollInput === 'touch') {
+        return page.call('Input.dispatchMouseEvent', {
+          type: 'mouseWheel', x: 80, y: 550, deltaY: 90_000, deltaX: 0,
+        });
+      }
+      // eframe's wheel handler forwards the delta, not its pointer position.
+      await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...wheelPoint });
+      await wheel(1_000_000);
+    };
     await wheelToEnd();
     // Deliberate warmup/activity spacing, not a pass/fail timing assertion.
     await sleep(900);
     if (options.screenshots) {
       const { data } = await page.call('Page.captureScreenshot', { format: 'png' });
       await writeFile(`${prefix}.png`, Buffer.from(data, 'base64'));
+    }
+    const scrollStimulus = async () => {
+      for (let i = 0; i < 8; i++) {
+        const from = i % 2 ? 695 : 550;
+        const delta = i % 2 ? -145 : 145;
+        const touch = (type, y) => page.call('Input.dispatchTouchEvent', {
+          type, touchPoints: y === undefined ? [] : [{ x: 156, y, id: 1 }],
+        });
+        if (options.scrollInput === 'touch') await touch('touchStart', from);
+        for (let step = 1; step <= 12; step++) {
+          if (options.scrollInput === 'touch') await touch('touchMove', Math.round(from + delta * step / 12));
+          else await wheel(i % 2 ? 34 : -34);
+          await sleep(12);
+        }
+        if (options.scrollInput === 'touch') await touch('touchEnd');
+        await sleep(140);
+      }
+    };
+    let scrollProof = null;
+    if (options.scrollInput === 'wheel') {
+      await page.js("webPerf.phase = 'verify-scroll'");
+      try {
+        await scrollStimulus();
+        scrollProof = verifyScroll(await page.js('webPerf.scrollMotion'), dpr);
+      } finally {
+        await page.js('webPerf.phase = null');
+      }
+      await wheelToEnd();
+      await sleep(900);
     }
 
     const onTrace = ({ value }) => traceEvents.push(...value);
@@ -181,22 +246,7 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
       windows[name] = [start, end];
     }
     await phase('idle', () => sleep(1900));
-    await phase('scroll', async () => {
-      for (let i = 0; i < 8; i++) {
-        const from = i % 2 ? 695 : 550;
-        const delta = i % 2 ? -145 : 145;
-        const touch = (type, y) => page.call('Input.dispatchTouchEvent', {
-          type, touchPoints: y === undefined ? [] : [{ x: 156, y, id: 1 }],
-        });
-        await touch('touchStart', from);
-        for (let step = 1; step <= 12; step++) {
-          await touch('touchMove', Math.round(from + delta * step / 12));
-          await sleep(12);
-        }
-        await touch('touchEnd');
-        await sleep(140);
-      }
-    });
+    await phase('scroll', scrollStimulus);
     await wheelToEnd();
     await sleep(730);
     await page.js(`document.querySelector(${JSON.stringify(composer)}).focus()`);
@@ -229,13 +279,13 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     if (browser.keys.filter(e => e.type === 'keydown').length !== keyCount ||
         browser.keys.filter(e => e.type === 'input').length !== keyCount ||
         browser.keys.at(-1)?.length !== keyCount ||
-        browser.touches.filter(e => e.type === 'touchstart').length !== 8) {
+        (options.scrollInput === 'touch' && browser.touches.filter(e => e.type === 'touchstart').length !== 8)) {
       throw new Error('Not all synthetic key/touch events reached the measured page');
     }
     const raw = {
       digest: fixture.digest, diagnostic: fixture.diagnostic, rows, rate, viewport: start.viewport, canvas: start.canvas,
       startup, afterStartupRequests: fixture.requests.slice(startup.requests.length),
-      keyCount, commitCount, windows, browser, profiles,
+      keyCount, commitCount, scrollInput: options.scrollInput, scrollProof, windows, browser, profiles,
     };
     await writeFile(`${prefix}.json`, JSON.stringify(raw));
     await writeFile(`${prefix}.trace.json`, JSON.stringify({ traceEvents }));
@@ -255,12 +305,13 @@ async function main() {
     out: { type: 'string' }, chromium: { type: 'string', default: 'chromium' },
     fixture: { type: 'string', multiple: true }, cpu: { type: 'string', multiple: true },
     protocol: { type: 'string', default: '51' }, 'no-sandbox': { type: 'boolean' },
+    'scroll-input': { type: 'string', default: 'wheel' },
     'cpu-profile': { type: 'boolean' }, screenshots: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (args.help) {
     console.log(`Usage: node scripts/web-perf/profile.mjs (--dist DIR | --base DIR --head DIR) --out NEW_DIR
   [--fixture control50|replay250|replay1000] [--cpu 4|6] (repeatable)
-  [--chromium EXE] [--no-sandbox] [--protocol N] [--cpu-profile] [--screenshots]`);
+  [--scroll-input wheel|touch] [--chromium EXE] [--no-sandbox] [--protocol N] [--cpu-profile] [--screenshots]`);
     return;
   }
   const builds = args.dist ? [['single', args.dist]] : [['base', args.base], ['head', args.head]];
@@ -270,6 +321,8 @@ async function main() {
   const fixtures = args.fixture ?? ['control50', 'replay250'];
   const rates = (args.cpu ?? ['4', '6']).map(Number);
   const protocol = Number(args.protocol);
+  const scrollInput = args['scroll-input'];
+  if (!['wheel', 'touch'].includes(scrollInput)) throw new Error('Invalid --scroll-input: expected wheel or touch');
   if (fixtures.some(name => !Object.hasOwn(rowCounts, name)) || rates.some(rate => ![4, 6].includes(rate)) ||
       !Number.isSafeInteger(protocol) || protocol <= 0 ||
       new Set(fixtures).size !== fixtures.length || new Set(rates).size !== rates.length) {
@@ -284,11 +337,11 @@ async function main() {
         for (const [label, dist] of builds) {
           const prefix = join(args.out, `${label}-${name}-${rate}x`);
           console.error(`Measuring ${label} / ${name} / ${rate}x on ${version}`);
-          const fixture = await startFixture(dist, protocol);
+          const fixture = await startFixture(dist, protocol, { includeQuestion: scrollInput === 'touch' });
           try {
             if (fixture.diagnostic && builds.length !== 1) throw new Error('Cannot compare a diagnostic dist');
             const result = await measure(cdp, fixture, rate, rowCounts[name], {
-              cpuProfile: args['cpu-profile'], screenshots: args.screenshots,
+              cpuProfile: args['cpu-profile'], screenshots: args.screenshots, scrollInput,
             }, prefix);
             results.push({ label, fixture: name, ...result });
           } finally {

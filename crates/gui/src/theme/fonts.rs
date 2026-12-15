@@ -23,6 +23,14 @@ pub const ICON_FILL_FONT_NAME: &str = "phosphor-fill";
 
 const INTER: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
 
+fn generation_id() -> egui::Id {
+    egui::Id::unique("evorch.theme.fonts.generation")
+}
+
+pub(crate) fn generation(ctx: &egui::Context) -> u64 {
+    ctx.data(|data| data.get_temp(generation_id()).unwrap_or_default())
+}
+
 pub fn install(ctx: &egui::Context) {
     // All presets share a font stack. Reloading a preset (or a harness frame)
     // must not rerun fontconfig, reread CJK data, or compare entire TTF buffers.
@@ -43,7 +51,10 @@ pub fn install(ctx: &egui::Context) {
         definitions(cjk)
     });
     ctx.set_fonts(fonts.clone());
-    ctx.data_mut(|data| data.insert_temp(installed, true));
+    ctx.data_mut(|data| {
+        data.insert_temp(installed, true);
+        *data.get_temp_mut_or_default::<u64>(generation_id()) += 1;
+    });
 }
 
 fn definitions(cjk: Option<Vec<u8>>) -> FontDefinitions {

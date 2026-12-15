@@ -35,6 +35,8 @@ pub(super) mod explain;
 pub(super) mod read_image;
 mod shell_output;
 mod window;
+#[cfg(test)]
+pub(super) use window::{Metrics as WindowMetrics, metrics as window_metrics};
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
@@ -387,12 +389,16 @@ pub(super) fn render_transcript(
     let live = live_rows(cache, scope, messages.iter().copied());
     let polls = shell_output::Polls::of(cache, &live, cache.live_tools.now());
     let compactions = live_compaction_rows(cache, scope, messages.iter().copied());
+    let revisions = match scope {
+        Scope::Thread(thread) => cache.thread_revisions(thread.as_str()),
+        Scope::Run { run, .. } => cache.run_revisions(run.as_str()),
+    };
     // The whole of the area, where the scroll bar is too.
     let area = ui.available_rect_before_wrap();
     let shown = data_fingerprint(
         cache,
         &polls,
-        &messages,
+        (&messages, revisions),
         &live,
         &compactions,
         (older.is_some_and(Option::is_some), older_failed),
@@ -474,11 +480,33 @@ pub(super) fn render_transcript(
             scroll.stick_to_bottom(false).vertical_scroll_offset(0.0)
         };
     }
-    let mut units = window::Layout::new(ui, transcript_id, find.is_none(), &mut view);
-    let output = scroll.show_viewport(ui, |ui, _viewport| {
+    let mut units = window::Layout::new(ui, transcript_id, &mut view);
+    let find_mode = transcript_id.with("window-find-mode");
+    let mode_changed = ui.data_mut(|data| {
+        let previous = data.get_temp::<bool>(find_mode);
+        data.insert_temp(find_mode, find.is_some());
+        previous.is_some_and(|was| was != find.is_some())
+    });
+    let output = scroll.show_viewport(ui, |ui, viewport| {
         view.origin = ui.cursor().min.y;
         view.top = ui.clip_rect().min.y;
+        #[cfg(test)]
+        {
+            view.bottom = ui.clip_rect().max.y;
+        }
+        let visible = viewport.translate(egui::vec2(0.0, view.origin)).y_range();
         let rows = |ui: &mut Ui| {
+            units.start_window(
+                ui,
+                window::WindowInputs {
+                    transcript_id,
+                    cache,
+                    scope,
+                    visible,
+                    workspace: base,
+                    forced_all: find.is_some(),
+                },
+            );
             let shown_in = match scope {
                 Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
             };
@@ -542,9 +570,13 @@ pub(super) fn render_transcript(
                 let id = item.unit_id(transcript_id);
                 match item {
                     Item::Message(message) => {
+                        // Inherited rows come from a different history projection.
+                        let version = (&message.thread == shown_in)
+                            .then(|| window::Version::of(cache, revisions, message))
+                            .flatten();
                         // Use the message's existing scope instead of adding
                         // another container to every message's AccessKit tree.
-                        units.measure(ui, id, &mut view, |ui, view, scope| {
+                        units.message(ui, id, version, &mut view, |ui, view, scope| {
                             let top = ui.cursor().min.y;
                             let marked = Row {
                                 transcript_id,
@@ -634,19 +666,29 @@ pub(super) fn render_transcript(
             ui.add_space(SP_2);
         });
     });
-    units.store(ui, &mut view, output.content_size.y);
+    let relaid = units.store(ui, &mut view, output.content_size.y) || mode_changed;
     if ticking && !read_only {
         let time = ui.input(|input| input.time);
         ui.ctx()
             .request_repaint_after(live_tick_delay(web_layout.is_some(), time));
     }
+    let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    let laid_out_at = output.inner_rect.min.y - view.origin;
+    let can_retry = ui.ctx().current_pass_index() + 1 < ui.ctx().options(|o| o.max_passes.get());
+    let realign_window =
+        relaid && can_retry && was_above_end && !find.is_some_and(FindFrame::revealed);
+    let mut window_shift = false;
     let shift = match (&view.previous, view.moved_to) {
         (Some((_, was)), Some(now)) if data_changed && (now - was).abs() > 0.5 => now - was,
+        (Some((_, was)), Some(now))
+            if realign_window && (now - was).abs() > 0.5 / ui.pixels_per_point() =>
+        {
+            window_shift = true;
+            now - was
+        }
         _ => 0.0,
     };
     let shifted = shift != 0.0;
-    let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
-    let laid_out_at = output.inner_rect.min.y - view.origin;
     // A held-to-the-end view that this pass laid out away from the end is laid out again now (the
     // content came or went in this frame), instead of one frame later. A first or an offset-moving
     // pass is already redone, and a held display is not followed.
@@ -667,7 +709,13 @@ pub(super) fn render_transcript(
         } else {
             state_offset
         };
-        let new_offset = (from + shift).max(0.0);
+        // A reuse-only correction must not render a pass beyond the content
+        // just measured. The existing data-change route remains unchanged.
+        let new_offset = if window_shift {
+            (from + shift).clamp(0.0, max_offset)
+        } else {
+            (from + shift).max(0.0)
+        };
         ui.data_mut(|data| data.insert_temp(offset_memory, new_offset));
         // A view that was following the end keeps following it: only one the person had left
         // above the end is kept off it.
@@ -785,7 +833,7 @@ impl Item<'_> {
 fn data_fingerprint(
     cache: &Cache,
     polls: &shell_output::Polls,
-    messages: &[&CommittedMessage],
+    (messages, revisions): (&[&CommittedMessage], Option<&super::cache::RowRevisions>),
     live: &[&LiveTool],
     compactions: &[&LiveCompaction],
     older_row: (bool, bool),
@@ -819,6 +867,9 @@ fn data_fingerprint(
         message.run.as_str().hash(&mut hasher);
 
         message.index.get().hash(&mut hasher);
+        revisions
+            .and_then(|rows| rows.get(message))
+            .hash(&mut hasher);
         shell_output::row_presence(cache, polls, message).hash(&mut hasher);
         if let Some(presentation) = &message.presentation {
             artifacts::fingerprint(presentation, &mut hasher);
@@ -834,9 +885,13 @@ fn data_fingerprint(
             match content {
                 MessageContent::Inline { text } => text.len().hash(&mut hasher),
                 MessageContent::Body(body) => cache
-                    .bodies
-                    .get(body.body_id.as_str())
-                    .map(String::len)
+                    .body_revision(body.body_id.as_str())
+                    .or_else(|| {
+                        cache
+                            .bodies
+                            .get(body.body_id.as_str())
+                            .map(|body| body.len() as u64)
+                    })
                     .hash(&mut hasher),
             }
         }
@@ -866,6 +921,8 @@ struct ViewAnchor {
     /// The content's top, and the top of the view, in screen coordinates.
     origin: f32,
     top: f32,
+    #[cfg(test)]
+    bottom: f32,
     previous: Option<(String, f32)>,
     moved_to: Option<f32>,
     first: Option<(String, f32)>,
@@ -2398,7 +2455,7 @@ mod tests {
             data_fingerprint(
                 cache,
                 &shell_output::Polls::default(),
-                &[&row],
+                (&[&row], None),
                 &[],
                 &[],
                 (false, false),

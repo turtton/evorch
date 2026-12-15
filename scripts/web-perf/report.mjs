@@ -33,6 +33,7 @@ export function summarize(raw, trace) {
   return {
     digest: raw.digest, diagnostic: raw.diagnostic, rows: raw.rows, rate: raw.rate, canvas: raw.canvas,
     scroll: {
+      stimulus: raw.scrollInput, motionProof: raw.scrollProof,
       paintedRafs: scroll.length,
       paintedRafMs: percentile(scroll.map(frame => frame.end - frame.start)),
       gapMs: percentile(scroll.slice(1).map((frame, i) => frame.timestamp - scroll[i].timestamp)),
@@ -60,7 +61,7 @@ export function markdown(results) {
   const p = ({ n, p50, p95 }, expected = n) => n ? `${p50} / ${p95}${n < expected ? ` (${n}/${expected})` : ''}` : '—';
   const n = value => value.toLocaleString('en-US');
   const headings = [
-    'Build', 'Fixture', 'CPU', 'Scroll RAF ms p50/p95', 'Paints/key p50/p95',
+    'Build', 'Fixture', 'CPU', 'Stimulus RAF ms p50/p95', 'Motion check (up/down frames)', 'Paints/key p50/p95',
     'Key→Blink ms p50/p95', 'Key→canvas ms p50/p95', 'Paints / 15 commits',
     'Idle paints', 'Startup POSTs', 'POST req / resp B', 'Asset / snapshot B',
   ];
@@ -69,7 +70,8 @@ export function markdown(results) {
     line(headings),
     line(headings.map(() => '---')),
     ...results.map(r => line([
-      r.label + (r.diagnostic ? ' (diagnostic)' : ''), r.fixture, `${r.rate}×`, p(r.scroll.paintedRafMs), p(r.input.paints),
+      r.label + (r.diagnostic ? ' (diagnostic)' : ''), r.fixture, `${r.rate}×`, p(r.scroll.paintedRafMs),
+      r.scroll.motionProof ? `${r.scroll.motionProof.up} / ${r.scroll.motionProof.down}` : 'Unverified touch', p(r.input.paints),
       p(r.input.keyToBlinkMs, r.input.keys), p(r.input.keyToCanvasMs, r.input.keys),
       r.commits.paints, r.idle.paints, r.startup.posts,
       `${n(r.startup.postRequestBytes)} / ${n(r.startup.postResponseBytes)}`,
