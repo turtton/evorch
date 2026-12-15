@@ -56,6 +56,7 @@ struct Fixture {
     cache: Cache,
     requested: BTreeSet<String>,
     size: egui::Vec2,
+    time: Option<f64>,
     web: Option<(WebShell, WebLayout)>,
     marked: Option<String>,
     reveal: bool,
@@ -74,6 +75,7 @@ impl Fixture {
             cache,
             requested: BTreeSet::new(),
             size: vec2(370.0, 410.0),
+            time: None,
             web: None,
             marked: None,
             reveal: false,
@@ -112,6 +114,7 @@ impl Fixture {
     ) -> (Measurements, egui::FullOutput) {
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: self.time,
             events,
             ..Default::default()
         };
