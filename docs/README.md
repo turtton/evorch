@@ -52,20 +52,20 @@ that are missing belong to removed ADRs.
 - [0022](adr/0022-parent-child-tree-addressing-and-nested-delegation.md) Parent-child tree addressing and opening can_delegate to other roles
 - [0023](adr/0023-otel-attribute-conventions.md) OTel attribute conventions: partial gen-ai semantic conventions, evorch.* extensions, mapping layer
 - [0025](adr/0025-agent-experience-evaluation.md) Feature direction based on experience evaluation of the agent environment (2026-09-12)
-- [0026](adr/0026-durable-execution-substrate.md) Durable execution substrate
+- [0026](adr/0026-durable-execution-substrate.md) Durable execution substrate for interruptible, resumable, verifiable long-running agent work
 - [0027](adr/0027-restore-contract.md) Restore contract and separation of execution state
 - [0028](adr/0028-thread-goals-and-completion-checks.md) General thread goals and completion checks
-- [0029](adr/0029-conversation-artifacts.md) Presenting artifacts in a conversation (images, HTML mockups)
-- [0030](adr/0030-role-model-chains.md) Model chains per role and a route pool for the same model
+- [0029](adr/0029-conversation-artifacts.md) Presenting artifacts in a conversation (images and HTML mockups)
+- [0030](adr/0030-role-model-chains.md) Per-role model chains and a pool of routes for the same model
 - [0031](adr/0031-remove-isolated-workspaces.md) Remove isolated workspaces and workspace snapshots
-- [0032](adr/0032-project-allowed-directories.md) Deliver project allowed directories to the runtime and agents
+- [0032](adr/0032-project-allowed-directories.md) Deliver project allowed directories to the runtime and to agents
 - [0033](adr/0033-file-tool-path-boundary.md) Give direct file tools the same boundary and escalation path as shell
 - [0034](adr/0034-browser-engine-split.md) Split the browser foundation by purpose
 - [0035](adr/0035-advisor-consultation-boundary.md) Rename Oracle to Advisor, a consultation-only role
 - [0036](adr/0036-thread-replay-evaluation.md) Evaluate agent configurations by replaying threads and LLM grading
 - [0038](adr/0038-image-generation.md) Image generation tool and image generation model types
 - [0039](adr/0039-js-code-mode-tool.md) A JS execution environment that can call tools (code mode)
-- [0040](adr/0040-advisor-stuck-point-triggers.md) Set the conditions for using Advisor as a consultant when stuck
+- [0040](adr/0040-advisor-stuck-point-triggers.md) Define when Advisor is consulted when stuck
 - [0041](adr/0041-thread-context-reference.md) Refer to conversations in other threads (thread_search / thread_grep / thread_read)
 - [0042](adr/0042-event-driven-waits.md) Make shell poll and Orchestrator wait block until an event occurs
 - [0043](adr/0043-pull-request-integration.md) The harness fetches the state of PRs linked to a thread and uses it for display, notification and review
@@ -76,7 +76,7 @@ that are missing belong to removed ADRs.
 - [0048](adr/0048-claude-subscription-agent-sdk.md) Move Claude subscription inference to the Claude Agent SDK, and keep tool execution permissions in evorch
 - [0049](adr/0049-project-discord-multi-source-intake.md) The project's Discord intake handles multiple connections and subscribes to chosen public threads
 - [0050](adr/0050-core-federation-for-cluster-lanes.md) Federate a cluster core with the local core to run lanes off the PC
-- [0051](adr/0051-thread-read-only-directories.md) Per-thread read-only directories let an investigation agent read self-improvement drafts
+- [0051](adr/0051-thread-read-only-directories.md) Thread-scoped read-only directories, so that investigation agents can read self-improvement drafts
 
 ## Developing evorch
 

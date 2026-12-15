@@ -1,64 +1,90 @@
-# ADR 0028: 汎用thread goalと完了チェック
+# ADR 0028: General thread goals and completion checks
 
 ## Status
 
-Accepted（2026-10-04）。利用者との設計相談で合意し、実装・PR・マージまで依頼された。
+Accepted (2026-10-04).
 
 ## Context
 
-既存のgoal supervisorはPR作成・CI・Reviewer承認・merge・closeoutを前提とする。
-一方、[ADR 0001](0001-no-fixed-workflow.md) は仕事の種類に応じた動的な実行を求めている。
-調査、設計、文書作成、PRを作らないローカル修正にも、依頼を完遂するためのgoalが必要である。
-通常会話のrunはターン終了後も入力待ちとして存続するため、run終了だけを継続の契機にできない。
-
-関連feature: [Orchestration](../dev/design-rationale.md#orchestration)、[GUI Workbench](../dev/design-rationale.md#gui-workbench)、[Agent Runtime Kernel](../dev/design-rationale.md#agent-runtime-kernel)。
+The existing goal supervisor assumed a PR, CI, reviewer approval, merge, and closeout. The dynamic workflow of
+[ADR 0001](0001-no-fixed-workflow.md) also needs goals for research, design, documentation, and local fixes
+that produce no PR. A normal conversational run waits for input after each turn, so the end of a run cannot be
+the only trigger for continuation.
 
 ## Decision
 
-### Goalの作成と範囲
+### Creating and scoping a goal
 
-- 会話のroot agentは、依頼の完遂に必要だと判断したときにgoalを設定できる。利用者の明示的な`/goal`投入も同じ汎用goalを使う。
-- Goalはそのthreadで完遂したい仕事を表す。PR、commit、CI、mergeを一律の完了条件にしない。必要性は元の依頼に従う。
-- 元の依頼と完了条件を記録し、agentがgoal化を理由に依頼範囲や操作権限を広げない。子agentが別threadのgoalを設定・完了させることはできない。
-- 1 threadの未完了goalは1つ。完了したgoalは次のgoalまで確認可能にする。会話途中のgoal設定でrunを作り直さず、履歴と消費済み予算を維持する。
+- The root agent of a conversation may set a goal when it judges that the request needs one. A user's explicit
+  `/goal` uses the same general goal.
+- A goal records the work the thread should complete. PR, commit, CI, and merge are not required completion
+  conditions by default. The original request decides what is needed.
+- The original request and the completion criteria are recorded. Creating a goal does not widen the request or
+  the operation permissions. A child agent cannot set or complete a goal on another thread.
+- A thread has at most one unfinished goal. A finished goal remains visible until the next goal. Setting a goal in
+  the middle of a conversation does not restart the run, so history and spent budget are kept.
 
-### 完了確認
+### Completion checks
 
-- 自然なターン終了と明示的な`finish`の両方で、runtimeが未完了goalの自己確認を促す。agentは元の依頼、各完了条件、成果・検証の証拠を照合する。
-- 未達なら同じ作業agentが継続し、達成を確認できた場合だけ完了とする。質問への回答待ちや外部の障害を無意味な反復で解消しようとしない。
-- 独立reviewはgoalごとの任意設定で、既定は無効。利用者がUIから有効化した場合、自己確認後に別contextのread-only reviewerが依頼と実際の成果を確認する。
-- Reviewで未達・不具合・証拠不足が見つかった場合、元の作業agentが修正・自己確認・再reviewを行う。依頼に不要な改善提案だけで完了を妨げない。
-- 自己確認とreviewは累積予算・反復上限の内側で実行する。上限や確認不能は未完了理由として表示し、成功扱いにしない。
-- 上限到達でBlockedになったgoalは、利用者が明示的に`/goal <objective>`を送った場合だけ新しいgoalと予算で置き換えられる。agentの`create_goal`や通常の継続・Resumeでは上限をリセットしない。進行中・Pause中のgoalの無断置換も認めない。
-- 停止、Pause、追加依頼、成果変更によって古くなった判定は完了や自動再開の根拠にしない。
+- When a turn ends naturally or with `finish`, the runtime asks the agent to verify the unfinished goal against the
+  original request, each criterion, and the evidence. This is a self-check.
+- If the check fails, the same worker continues. The goal is complete only when the check succeeds. Waiting for an
+  answer to a question, or for an external fault, is not resolved by repeated attempts.
+- An independent review is optional per goal, and it is off by default. When the user enables it, a separate
+  read-only reviewer in a different context checks the request and the actual result after the self-check.
+- If a review finds gaps, faults, or missing evidence, the same worker fixes them, self-checks, and is reviewed
+  again. Improvement suggestions that the request does not need do not block completion.
+- Self-checks and reviews run within the cumulative budget and the iteration limit. An exceeded limit or an
+  unverifiable check is shown as an unfinished reason. It is never shown as success.
+- A goal that became blocked by the limit can be replaced only by an explicit user `/goal <objective>`, which
+  starts a new goal and budget. The agent's own goal creation, normal continuation, and resume do not reset the
+  limit. An unsanctioned replacement of an active or paused goal is not allowed.
+- A verdict made stale by a stop, a pause, a new request, or a changed result is never used as the basis for
+  completion or automatic restart.
 
-### Stopとchecks Pause
+### Stop and checks pause
 
-- ChatboxのStopは作業を停止し、自動継続も抑止する。既存の子agent停止の操作を維持する。
-- GoalのPauseはターン終了時の反復・自己確認・独立reviewを一時的に無効化する。実行中の作業agentは止めない。進行中のreviewerは中止し、遅延結果を無効化する。
-- Checks Pauseは明示的なResumeまで保持する。追加メッセージ、作業の再開、アプリ再起動で勝手に解除しない。
-- Checks Resumeは最新の依頼・成果に対して再開する。作業中なら次の終了境界で、入力待ちなら重複起動なしに確認を始める。作業Stop後は作業再開の操作も必要とする。
+- The chat Stop control stops the work and also suppresses automatic continuation. Stopping child agents keeps its
+  existing behaviour.
+- Pausing the goal disables checks, iteration, and review at turn ends. A running worker is not stopped. A running
+  reviewer is cancelled, and late results are discarded.
+- A checks pause stays until an explicit resume. A new message, resumed work, or an app restart does not clear it.
+- A checks resume uses the latest request and results. If work is running, the check runs at the next turn end. If
+  the run is waiting for input, the check starts without a duplicate launch. After a work stop, resuming the work is
+  a separate action.
 
 ### Conversation UI
 
-- Chatbox直上に、chatboxにつながる一段狭い丸角のgoal表示を置く。
-- 通常は1行にgoal本文、review切替、checks Pause/Resume、詳細展開を並べる。ボタンはアイコンとtooltip・アクセシブル名を持つ。
-- 「作業中」という常時ラベルや、chatboxと重複するStopボタンは設けない。長い本文は省略し、詳細から全文を読める。
-- Review有効は選択状態で表し、review合格済みの表示とは区別する。Pause、確認中、Blocked、完了の状態を必要に応じて判別できるようにする。
-- 詳細には元の依頼、完了条件、証拠、review指摘、未完了理由を表示する。別threadのgoalを混ぜない。
+- A goal bar sits directly above the chat box, attached to it. It is one line with the goal text, the review toggle,
+  the checks pause or resume control, and a detail expansion. Buttons have icons, tooltips, and accessible names.
+- No permanent "working" label and no second Stop button. The detail shows the original request, the criteria,
+  evidence, review findings, and unfinished reasons, without mixing in goals from other threads.
+- The review toggle shows whether review is enabled. It is distinct from a passed review.
 
-### 永続化と既存機構
+### Persistence and existing mechanisms
 
-- Goal状態、明示Pause、review設定、条件・証拠・指摘、反復・予算上限などの意味的状態は`ThreadGoalUpdated`のsnapshotで保持する。累積usage（要求数・入出力token）はgoalごと1行の絶対累積値（項目別`max`でUPSERT、commit ACK待ち）で保持し、復元時はsnapshotと行の項目別`max`で合成する（復元時はusage行へ書き込まない）。usage-onlyのsnapshot発行は16要求または8,000,000 tokensごととする（run storeなしでは従来頻度）。保存内容だけで旧runや旧権限を自動復活させない（[ADR 0027](0027-restore-contract.md)）。
-- クラッシュ時の損失上限は、commit ACK済みtokenの追加損失0（プロセスクラッシュ限定、OSクラッシュ・電源断は対象外）、要求数はgoal全体で最大15とする。ACK待ち中の応答分（実行中agentごとに1応答またはhosted search wave）は上限保証外とする。保存・読取り失敗時は`phase`/`reason`を変えずruntime latchとrunエラー終了で拒否し、再保存ACKまたは再読取り成功で解除する。
-- 既存のWorkerからOrchestratorへの引き継ぎでは、goal・Pause・累積予算・現在のownership・会話の継続性を保持する。旧root配下に残った子agentも、使用量と完了待ちの対象から外さない。
-- 汎用goalを旧PR delivery supervisorと分離する。旧PR経路のmerge承認・closeoutや過去のpacket/interviewは履歴として保持する。
-- Goal toolのschemaはrun開始時から安定させる。自己確認・修正指示は履歴末尾に追加し、送信済みprefixやsystem/toolsをgoal状態に応じて書き換えない。
+- Semantic state (goal state, explicit pause, review setting, criteria, evidence, findings, iteration and budget
+  limits) is kept in goal snapshots. Cumulative usage is kept as absolute per-goal values, merged at restore by taking
+  the maximum of each field. Restore does not write usage back.
+- On a process crash, the loss is bounded: no loss of tokens already acknowledged by commit, and at most 15 requests
+  per goal. Responses still awaiting acknowledgement are outside that guarantee. On a save or read failure the goal
+  is latched and the run ends with an error until a later save or read succeeds. OS crashes and power loss are out of
+  scope.
+- When a Worker hands over to an Orchestrator, the goal, pause, cumulative budget, current ownership, and conversation
+  continuity are kept. Child agents that remained under the old root stay counted in usage and in completion waits.
+- The general goal is separate from the old PR delivery supervisor. The old merge approvals and closeout remain as
+  history.
+- The goal tool schema is stable from run start. Self-checks and correction instructions are appended to the end of
+  the history. The sent prefix, system prompt, and tools are not rewritten by goal state, which keeps the cache valid.
+
+## Rejected alternatives
+
+- Using the run end as the only trigger for continuation. Conversational runs stay alive waiting for input.
+- Making PR, CI, and merge universal completion conditions.
+- Making independent review mandatory. It adds cost and waiting time, so the user chooses it.
 
 ## Consequences
 
-仕事の種類を固定せず、完了条件を満たすまでの継続を支援できる。Reviewには追加の費用と待ち時間があるため、常時強制せず利用者が選択する。作業の停止状態と完了チェックの停止状態を別々に管理する必要がある。
-
-## Validation
-
-PRなしの完了、自然終了とfinishの確認、review差し戻し後の完了、Pause中の作業継続、Stop/Pause/追加依頼後の遅延review拒否、再起動・複数threadの分離、累積予算、provider wireのprefix保持を契約テストで確認する。
+- Goals are not tied to a fixed kind of work. Continuation until the criteria are met is supported.
+- Reviews cost time and money, so they are opt-in.
+- The stop state of the work and the stop state of the completion checks are managed separately.
