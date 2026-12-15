@@ -525,7 +525,7 @@ async fn input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_t
 
 // Given: a signed-in managed profile (no `backend`, no `sdk_live`), served by the Agent SDK in the
 //        product sandbox against the input-derived mock
-// When: a chat asks two follow-ups
+// When: a chat asks two follow-ups, each a long input of its own
 // Then: each follow-up reuses the whole previous turn's input within the tolerance (the mock's
 //       cache is derived from the bytes it receives, not from a fixed fixture), the ordered tool
 //       catalog is the same bytes every turn and the conversation only grows
@@ -556,16 +556,20 @@ async fn a_followup_on_a_managed_profile_reuses_the_whole_previous_input() {
     sdk::redirect_live_launches_to(Some(LoopbackUpstream::new(rig.mock.addr, ca).unwrap()));
 
     let mut events = rig.bus.subscribe();
-    let run = rig.chat("sdk-cache-managed", "first question");
+    let run = rig.chat("sdk-cache-managed", &opening("managed-a", "first"));
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    for follow_up in ["second question", "third question"] {
-        rig.runtime.send_message(run, follow_up.into()).unwrap();
+    for follow_up in [
+        opening("managed-b", "second"),
+        opening("managed-c", "third"),
+    ] {
+        rig.runtime.send_message(run, follow_up).unwrap();
         until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     }
     let requests = rig.mock.requests();
     assert_eq!(requests.len(), 3);
     for pair in requests.windows(2) {
         assert_eq!(broken_continuation(&pair[0], &pair[1]), None);
+        assert_eq!(host_continuity_broken(&pair[0], &pair[1]), None);
         assert_eq!(tools_of(&pair[0]), tools_of(&pair[1]));
         assert!(pair[1].message_count > pair[0].message_count);
     }

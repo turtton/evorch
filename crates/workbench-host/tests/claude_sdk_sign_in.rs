@@ -984,3 +984,190 @@ async fn a_tree_that_cannot_be_confirmed_gone_keeps_the_slot_and_the_next_login_
     );
     assert!(!rig.managed("claude-personal").dir().exists());
 }
+
+const MIXED: &str = "version = 3\n\
+[providers.claude-personal]\n\
+type = 'anthropic-subscription'\n\
+credential = { type = 'keyring', service = 'evorch', account = 'claude-personal' }\n\
+models = ['claude-sonnet-4-6']\n\
+default_model = 'claude-sonnet-4-6'\n\
+[providers.other]\n\
+type = 'openai-compatible'\n\
+base_url = 'https://llm.example.invalid/v1'\n\
+credential = { type = 'keyring', service = 'evorch', account = 'other-acct' }\n\
+models = ['m']\n\
+default_model = 'm'\n";
+
+impl Rig {
+    /// Returns once the core has finished everything it does after a login settled (it holds a
+    /// restart permit until then).
+    async fn drained(&self) {
+        self.host.service().restart_gate().drained().await;
+    }
+
+    fn explicit_refresh(&mut self, id: &str) {
+        self.run(AuthCommand::RefreshCredentials(RefreshCredentials {
+            operation_id: op(id),
+        }));
+    }
+}
+
+// Given: a core with a Claude provider and another provider that uses the keychain
+// When: a saved Claude provider signs in, and an Add form signs in as a draft, and only then the
+//       status is refreshed by a command
+// Then: nothing asked the keychain until the refresh command did; the saved provider's own slot
+//       became Present by the sign-in itself
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_of_the_sdk_never_reads_another_providers_keychain_entry() {
+    let mut rig = Rig::new(MIXED).await;
+    assert_eq!(rig.keyring.asked.load(Ordering::SeqCst), 0);
+    rig.sign_in("login-1", "claude-personal").await;
+    rig.drained().await;
+    assert_eq!(
+        rig.keyring.asked.load(Ordering::SeqCst),
+        0,
+        "a saved provider's sign-in"
+    );
+    assert!(
+        matches!(
+            rig.slot("claude-personal").state,
+            CredentialState::Present { .. }
+        ),
+        "its own slot is refreshed without a command"
+    );
+
+    let url = rig
+        .start(
+            "login-2",
+            "claude-draft",
+            Some(subscription("claude-draft")),
+        )
+        .await;
+    let input = rig.input_of(&url);
+    assert_eq!(rig.paste("login-2", &input), LoginInputOutcome::Accepted);
+    assert_eq!(
+        rig.settled("login-2").await.operation.state,
+        OperationState::Ready
+    );
+    rig.drained().await;
+    assert_eq!(
+        rig.keyring.asked.load(Ordering::SeqCst),
+        0,
+        "a draft's sign-in"
+    );
+
+    rig.explicit_refresh("refresh-1");
+    rig.settled("refresh-1").await;
+    assert!(
+        rig.keyring.asked.load(Ordering::SeqCst) > 0,
+        "the refresh command does read it"
+    );
+}
+
+const TWO: &str = "version = 3\n\
+[providers.claude-personal]\n\
+type = 'anthropic-subscription'\n\
+credential = { type = 'keyring', service = 'evorch', account = 'claude-personal' }\n\
+models = ['claude-sonnet-4-6']\n\
+default_model = 'claude-sonnet-4-6'\n\
+[providers.claude-work]\n\
+type = 'anthropic-subscription'\n\
+credential = { type = 'keyring', service = 'evorch', account = 'claude-work' }\n\
+models = ['claude-sonnet-4-6']\n\
+default_model = 'claude-sonnet-4-6'\n";
+
+impl Rig {
+    async fn settings_op(
+        &mut self,
+        id: &str,
+        command: SettingsCommand,
+    ) -> (OperationState, Option<String>) {
+        self.host
+            .handle_command(Command::Settings(command), common::web())
+            .unwrap();
+        let view = self.settings.wait_operation(&op(id)).await.unwrap();
+        (view.operation.state, view.message)
+    }
+
+    async fn rename(&mut self, id: &str, from: &str, to: &str) -> (OperationState, Option<String>) {
+        let mut provider = subscription(to);
+        if let ProviderInput::Subscription { account, .. } = &mut provider {
+            *account = from.to_string();
+        }
+        let command = SettingsCommand::SaveProvider(Box::new(SaveProvider {
+            sign_in: None,
+            api_key: None,
+            operation_id: op(id),
+            expected_revision: self.revision(),
+            original_name: Some(from.to_owned()),
+            provider,
+            management_key: None,
+        }));
+        self.settings_op(id, command).await
+    }
+}
+
+// Given: a provider signed in as one account, and another provider whose own sign-in was deleted
+//        with it (its directory stays)
+// When: the signed-in provider is renamed, a provider is renamed onto the name that still holds a
+//       sign-in, and a provider with no sign-in is renamed to a free name
+// Then: the first two are refused before anything is written, with the reason; the third is saved
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_never_separates_a_provider_from_its_sign_in_or_joins_it_to_another() {
+    let mut rig = Rig::new(TWO).await;
+    rig.sign_in("login-1", "claude-personal").await;
+    let before = rig.stored_credential("claude-personal").unwrap();
+    let text = std::fs::read_to_string(rig.dir().join("config.toml")).unwrap();
+
+    let (state, message) = rig
+        .rename("rename-1", "claude-personal", "claude-renamed")
+        .await;
+    assert_eq!(state, failed(ErrorCode::Conflict));
+    assert_eq!(
+        message.as_deref(),
+        Some(
+            "A Claude sign-in stays with the provider's name. To use another name, add a new provider."
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(rig.dir().join("config.toml")).unwrap(),
+        text
+    );
+
+    // claude-personal's sign-in stays in its directory when the provider is deleted; another
+    // provider must not be renamed onto that name.
+    let revision = rig.revision();
+    let (state, _) = rig
+        .settings_op(
+            "delete-1",
+            SettingsCommand::DeleteProvider(
+                workbench_protocol::namespaces::settings::DeleteProvider {
+                    operation_id: op("delete-1"),
+                    expected_revision: revision,
+                    name: "claude-personal".into(),
+                },
+            ),
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready);
+    let after_delete = std::fs::read_to_string(rig.dir().join("config.toml")).unwrap();
+    let (state, message) = rig
+        .rename("rename-2", "claude-work", "claude-personal")
+        .await;
+    assert_eq!(state, failed(ErrorCode::Conflict));
+    assert!(message.is_some());
+    assert_eq!(
+        std::fs::read_to_string(rig.dir().join("config.toml")).unwrap(),
+        after_delete
+    );
+    assert_eq!(rig.stored_credential("claude-personal").unwrap(), before);
+    assert!(!rig.managed("claude-work").dir().exists());
+
+    let (state, _) = rig.rename("rename-3", "claude-work", "claude-free").await;
+    assert_eq!(state, OperationState::Ready);
+    assert!(
+        std::fs::read_to_string(rig.dir().join("config.toml"))
+            .unwrap()
+            .contains("[providers.claude-free]")
+    );
+}

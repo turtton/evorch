@@ -98,6 +98,10 @@ const SIGN_IN_NOT_KEPT: &str = "The sign-in is no longer kept. Sign in again.";
 /// What the person is told when the name already holds the sign-in of another account.
 const SIGN_IN_OTHER_ACCOUNT: &str =
     "A sign-in for another account is kept under this name. Choose another name.";
+/// What the person is told when a rename would separate a Claude provider from its sign-in, or
+/// join it to the sign-in a name already holds.
+const RENAME_KEEPS_SIGN_IN: &str =
+    "A Claude sign-in stays with the provider's name. To use another name, add a new provider.";
 /// What a saved provider says when the sign-in made for it could not be kept.
 const SIGN_IN_NOT_SAVED: &str = "Saved. The sign-in could not be kept; sign in again.";
 
@@ -797,6 +801,7 @@ impl Inner {
                     // empty is the name.
                     save.provider = with_empty_account_named(save.provider, &name);
                 }
+                self.check_rename_keeps_the_sign_in(&save).await?;
                 if let Some(login_id) = &sign_in {
                     self.check_sign_in(&save, login_id).await?;
                 }
@@ -1292,6 +1297,39 @@ impl Inner {
             }
         })
         .await?
+    }
+
+    /// A Claude provider's sign-in belongs to its name: the directory that holds it is named by the
+    /// name. A rename whose old name holds a sign-in would sign the provider out (or, onto a name
+    /// that holds one, into another account), so it is refused before anything is written.
+    async fn check_rename_keeps_the_sign_in(
+        &self,
+        save: &workbench_protocol::namespaces::settings::SaveProvider,
+    ) -> Result<(), Failure> {
+        let Some(original) = save.original_name.clone() else {
+            return Ok(());
+        };
+        let name = save.provider.name().to_owned();
+        if original == name || !save.provider.is_draft_sign_in_kind() {
+            return Ok(());
+        }
+        let dir = self.store.dir().to_path_buf();
+        let held = Self::blocking(move || {
+            [original, name].iter().any(|name| {
+                std::fs::symlink_metadata(
+                    providers::provider::claude_agent_sdk::ManagedProfile::locate(&dir, name).dir(),
+                )
+                .is_ok()
+            })
+        })
+        .await?;
+        if held {
+            return Err(Failure {
+                code: ErrorCode::Conflict,
+                message: RENAME_KEEPS_SIGN_IN.into(),
+            });
+        }
+        Ok(())
     }
 
     /// A sign-in kept for a provider that is not saved yet, before the save writes anything: it

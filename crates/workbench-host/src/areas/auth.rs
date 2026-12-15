@@ -1043,6 +1043,42 @@ impl Inner {
         Ok(fresh)
     }
 
+    /// Reads the slot of the saved Agent SDK profile `name` again from its own directory, and
+    /// announces a change. Nothing else of the status is read, and no credential store is asked;
+    /// a name that is not a saved SDK profile (a draft) changes nothing.
+    async fn refresh_sdk_slot(&self, name: &str) {
+        let Some(profile) = lock(&self.state)
+            .profiles
+            .iter()
+            .find(|profile| profile.name == name && profile.uses_sdk())
+            .map(Profile::copy)
+        else {
+            return;
+        };
+        let sdk = self.claude_sdk.clone();
+        let Ok(slot) = Self::blocking(move || sdk_slot(&profile, &sdk)).await else {
+            return;
+        };
+        let changed = {
+            let mut state = lock(&self.state);
+            let Some(current) = state
+                .status
+                .slots
+                .iter_mut()
+                .find(|current| current.profile == slot.profile)
+            else {
+                return;
+            };
+            if *current == slot {
+                return;
+            }
+            *current = slot;
+            state.status.revision = Revision(state.status.revision.0 + 1);
+            state.status.revision
+        };
+        self.publish(AuthEvent::CredentialStatusChanged { revision: changed });
+    }
+
     /// Read the profiles and the credential store again into the status, and
     /// announce a change.
     async fn reread(&self) -> Result<(), Failure> {
@@ -1465,7 +1501,13 @@ impl Inner {
             );
         }
         if result.is_ok() {
-            let _ = self.reread().await;
+            // A sign-in of the Agent SDK touches no keychain: neither its status refresh nor a
+            // draft (a provider that is not saved) reads the other providers' credentials.
+            if session.method == LoginMethod::ClaudeAgentSdk {
+                self.refresh_sdk_slot(&session.profile).await;
+            } else {
+                let _ = self.reread().await;
+            }
         }
         drop(permit);
         false
