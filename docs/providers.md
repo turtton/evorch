@@ -13,10 +13,11 @@ supports a user API key. Use **Refresh
 models** after signing in, select the models to enable, choose a default, and
 save the profile. Routing settings can then select the profile.
 
-The browser sign-in below is for profiles whose new runs use the native client
-(`backend = { type = "native" }`); a profile that leaves `backend` out uses a
-dedicated login instead, see
+A Claude subscription profile runs on the Agent SDK by default and you sign it in
+from the settings (**Add** › Claude subscription › **Sign in**); see
 [Claude subscription on the Agent SDK](#claude-subscription-on-the-agent-sdk-the-default-for-new-runs).
+The browser sign-in below is for profiles whose new runs use the native client
+(`backend = { type = "native" }`), which is deprecated and not for new setups.
 
 Claude subscription sign-in uses a local callback. If the browser cannot reach
 this machine, paste the final redirect URL or authorization code into the login
@@ -363,7 +364,8 @@ the value changes.
 A `anthropic-subscription` profile that leaves `backend` out starts its **new**
 runs on the Agent SDK backend ([ADR 0048](../intents/evorch/decisions/0048-claude-subscription-agent-sdk.md)):
 evorch runs the pinned Claude Code in its sandbox, as a child of the core, on a
-dedicated login, and the run's inference goes through it. The browser sign-in
+dedicated login that you make once in the settings (see
+[Signing in](#signing-in)), and the run's inference goes through it. The browser sign-in
 and the credential-store token of the native client are not used for those runs.
 A run keeps the backend it started on: runs that began before this default
 existed, or on an explicit native profile, stay native; runs already on the SDK
@@ -374,18 +376,66 @@ process guard and bubblewrap sandbox. The Claude subscription's Extra Usage
 (paid overflow) must be **off** for the account; see
 [Billing](#billing-and-extra-usage) below.
 
-### Setting it up
+### Signing in
+
+A Claude subscription provider that leaves `backend` and `sdk_live` out needs no
+other setup: you sign it in from the settings, once, and evorch keeps the sign-in
+itself.
+
+1. Open **Provider settings** and choose **Add** › Claude subscription. Give the
+   provider a name.
+2. Click **Sign in**. evorch shows the Claude login page: open it (or copy the
+   link) and log in as the account you want to use.
+3. Paste the code the page shows after login into evorch. evorch checks that the
+   account is on a plan with **Extra Usage off** and that the sign-in works
+   before it keeps anything.
+4. The form lists the models the account offers. Select the models to enable,
+   choose a default, and **Save**. The sign-in is made the provider's own at that
+   save, not before.
+5. In a new setup (the running core has no provider yet), the settings ask for one
+   **Restart** after the save, as they do for any first provider; do it once.
+
+Each provider's sign-in is stored under
+`<config dir>/claude-agent-sdk/p-<hash>/`: an `account` file that names the
+account the provider is bound to, and a `store/` directory that holds the
+login. Only the pinned Claude Code reads the login; evorch never reads it and the
+native credential store is not used. The bundled Claude Code comes with the Nix
+build of evorch; a build that carries none shows why the provider cannot sign in
+(see [What the SDK backend does not do](#what-the-sdk-backend-does-not-do)).
+
+- **Signing in again.** If the login expires, open the provider's account card and
+  **Sign in** again, as **the same account**. The provider is bound to the account
+  of its first sign-in; a different account is refused and nothing is changed.
+- **A different account.** To use another account, add a **new provider**. Adding
+  a provider again under a name that was used before keeps the earlier binding
+  (the directory is named by the provider's name), so use a different name.
+- **A lost or unreadable record.** If the `account` file of a provider is gone or
+  unreadable, signing in is refused for that provider; add a new provider.
+- **A rename** of a signed-in Claude provider is refused: the sign-in belongs to
+  the name.
+- **Extra Usage** must stay **off**; see [Billing](#billing-and-extra-usage).
+
+Only one sign-in runs at a time in a core. It runs the same Claude Code, in the
+same sandbox and behind the same restricted network access as a run, and it has a
+place of its own besides the sessions counted in
+[the resident limit](#limiting-resident-agent-sdk-sessions).
+
+### Manual setup (advanced)
+
+`sdk_live` makes the same backend start from a login you made yourself. A profile
+that sets it is not offered the sign-in above, and the settings say that it is set
+up in `config.toml`. Use it when you want to choose the store and the bundle
+yourself.
 
 1. Build the pinned bundle: `nix build .#claude-agent-sdk-bridge` in the evorch
    source tree. `bundle` is the resulting store path. It is never downloaded or
    found on `PATH`. The Nix builds of `evorch` and `evorch-core` carry the bundle of
    the same source tree (it is in their closure, so garbage collection keeps it,
    and `evorch-core --print-claude-agent-sdk-bundle` prints its path, or `none` on a
-   build that carries none). Until a profile can be signed in from the settings,
-   the SDK backend still starts from the `bundle` you set in `sdk_live`; the
-   bundled path is the value to put there. A build that is not a Nix build (the CI
-   artifact included) carries no bundle and is not a way to distribute the SDK
-   backend.
+   build that carries none). A signed-in provider uses that bundled path by
+   itself; the `bundle` of `sdk_live` is the one you set here. A build that is not
+   a Nix build (the CI artifact included) carries no bundle and is not a way to
+   distribute the SDK backend.
 2. Make a **dedicated login** with the official Claude CLI for the account you
    choose, in a new directory only you can read (mode `0700`), for example
    `/var/lib/evorch/claude-profile`. The store may hold only the CLI's own
@@ -427,18 +477,43 @@ process guard and bubblewrap sandbox. The Claude subscription's Extra Usage
    directory and replace the store's `.credentials.json`; a different account is
    refused.
 
-A profile without `sdk_live` (an old profile that only has the keychain
-reference) cannot start a new run: the run ends with an error that names what
-is missing. Nothing falls back to the native client, to an API key, or to the old
-keychain token.
+A profile that is neither signed in nor set up with `sdk_live` (an old profile
+that only has the keychain reference) cannot start a new run: the run is refused
+before it starts, with a reason that names what is missing. Nothing falls back to
+the native client, to an API key, or to the old keychain token.
 
 If a build older than this one still reads your configuration, it does not know
 `sdk_live` and refuses the file. Before updating, add the explicit native
 backend below, and add `sdk_live` after the update.
 
+### Moving from native
+
+A profile that has `backend = { type = "native" }` (for example `claude-personal`
+and `claude-work`) keeps starting its new runs on the native client until you
+move it. To move each such profile to the SDK:
+
+1. Update to an evorch that has the sign-in (the Nix build).
+2. Pick a time when no lane is about to start: a lane that starts on a profile
+   that is not signed in yet is held (see
+   [What the SDK backend does not do](#what-the-sdk-backend-does-not-do)).
+3. In `config.toml`, remove `backend = { type = "native" }` from the profile and
+   reload the settings.
+4. In the Providers tab, **Sign in** for each profile. Each profile is bound to
+   one account, so sign `claude-personal` and `claude-work` in as their own
+   accounts.
+5. Start a new thread and check the run: `evorch inspect run <id>` shows
+   `@backend agent-sdk` in `route_pins`.
+6. Leave the native keychain token in place until the runs that are pinned to
+   native have ended. The SDK never reads it.
+
+Runs that are already on native stay on native, and runs already on the SDK stay
+on the SDK; only new runs change.
+
 ### Going back to native
 
-Set the backend explicitly:
+The native client is deprecated and is planned to be removed (stage 4 of ADR
+0048); do not use it for a new setup. A profile that still needs it can set the
+backend explicitly:
 
 ```toml
 [providers.claude]
@@ -457,10 +532,14 @@ other.
 
 ### Updating evorch
 
-The core and its bundle are one pinned unit: the bridge protocol version is
-part of what a core expects, and a core refuses a bundle of another version
-before anything is sent (the error names the setting to correct). When you
-update evorch:
+A provider that you signed in from the settings needs nothing here: the new
+evorch carries its own bundle, the sign-in under the config directory is kept, and
+the provider goes on running.
+
+For a profile with `sdk_live`, the core and its bundle are one pinned unit: the
+bridge protocol version is part of what a core expects, and a core refuses a
+bundle of another version before anything is sent (the error names the setting
+to correct). When you update evorch:
 
 1. Get the bundle of the **new** source tree: `nix build .#claude-agent-sdk-bridge`,
    or, with a Nix build of the new evorch, the path that
@@ -486,16 +565,19 @@ The SDK backend serves a run's own inference and a few single-answer requests
 (below). Two consequences follow, and they are why some profiles should stay
 native.
 
-- **A new run needs the setup above.** On a profile without `sdk_live`, a new run,
-  including a child run that a running lane starts, is refused before it starts,
-  with `<profile> is not set up for the Claude Agent SDK backend (see
-  docs/providers.md). Nothing was sent.` Nothing is sent and no other member of
-  the role chain is tried, and the refusal is not retried automatically. A lane
-  that was refused stays held (a lane that had already started is suppressed
-  after one failure and reported as needing a person) until you set `sdk_live` or
-  choose `backend = { type = "native" }`; a lane that had already started then
+- **A new run needs the sign-in above.** On a profile that is not signed in (and
+  has no `sdk_live`), a new run, including a child run that a running lane
+  starts, is refused before it starts, with `<profile> needs a Claude sign-in:
+  Settings › Model Settings › Providers › <profile> › Sign in.` Nothing is sent
+  and no other member of the role chain is tried, and the refusal is not retried
+  automatically. When the profile cannot sign in at all, the reason says why: the
+  build carries no Claude Code (use the Nix build on Linux x86_64), or its saved
+  sign-in cannot be used (add a new provider). A lane that was refused stays held
+  (a lane that had already started is suppressed after one failure and reported
+  as needing a person) until you sign in; a lane that had already started then
   resumes when you continue it from the lane chat. A lane that has not started
-  has to be opened again.
+  has to be opened again. The Settings assistant shows the same reason instead of
+  starting.
 - **Other requests of the profile stop.** Requests that are not a run's own
   inference or one of the requests below, and requests that ask for a structured
   output (other than a review's) or a forced tool
@@ -672,6 +754,11 @@ are configuration errors, and so is the key on any backend other than
   running session's store has one slot of its own for the whole core: checks run
   one at a time, the others wait for it, and it is neither refused by a full
   table nor counted in the limit, so it never takes the place of the next session.
+- **The sign-in slot.** A [sign-in](#signing-in) runs the Claude Code login, and then
+  one short account check, in a slot of its own for the whole core: one sign-in at
+  a time, neither refused by a full table nor counted in the limit. If the process
+  guard cannot confirm that its processes are gone, the slot stays taken until the
+  core restarts, and further sign-ins say so.
 
 
 ## Failures and cooldowns
