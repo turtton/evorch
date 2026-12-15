@@ -423,6 +423,19 @@ impl AuthFeature {
             .and_then(|status| status.slots.iter().find(|slot| slot.profile == profile))
     }
 
+    /// Whether `profile` is an Agent SDK provider set up in the config file whose slot the core
+    /// has read since it read the providers: nothing of a keychain stands in its way.
+    pub(super) fn sdk_config_file_settled(&self, profile: &str) -> bool {
+        self.trusted
+            && !self.status_stale
+            && !self.status_in_flight
+            && self.slot(profile).is_some_and(|slot| {
+                slot.sdk.is_some_and(|sdk| {
+                    sdk.source == SdkSlotSource::ConfigFile && sdk.problem.is_none()
+                })
+            })
+    }
+
     /// Whether `profile` is a managed Agent SDK provider that is not signed in (and can be).
     pub(super) fn needs_sdk_sign_in(&self, profile: &str) -> bool {
         self.slot(profile).is_some_and(|slot| {

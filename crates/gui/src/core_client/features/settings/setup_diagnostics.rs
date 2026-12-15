@@ -515,35 +515,103 @@ mod tests {
         wire::Revision,
     };
 
+    use workbench_protocol::namespaces::auth::{LoginMethod, SdkSlotSource, SdkSlotView};
+    use workbench_protocol::namespaces::settings::{ProviderKind, SettingsReply, SettingsSnapshot};
+
+    /// What the credential status and the settings of a test say of the providers.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Providers {
+        /// One provider, `local`, with a stored credential.
+        Plain,
+        /// `local` is a managed Agent SDK provider that is not signed in.
+        LocalSignedOut,
+        /// `local` is an Agent SDK provider set up in the config file.
+        LocalInConfigFile,
+        /// `local` with a stored credential, and `claude`, a managed provider not signed in.
+        WithClaudeSignedOut,
+    }
+
     thread_local! {
-        /// The credential status says the provider is a managed Agent SDK one that is signed out.
-        static SDK_SIGNED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static PROVIDERS: std::cell::Cell<Providers> = const { std::cell::Cell::new(Providers::Plain) };
+    }
+
+    fn providers_are(providers: Providers) {
+        PROVIDERS.with(|cell| cell.set(providers));
+    }
+
+    fn claude() -> workbench_protocol::namespaces::settings::ProviderView {
+        workbench_protocol::namespaces::settings::ProviderView {
+            kind: ProviderKind::AnthropicSubscription,
+            ..provider("claude")
+        }
+    }
+
+    fn settings_snapshot() -> FeatureReply {
+        if PROVIDERS.with(std::cell::Cell::get) != Providers::WithClaudeSignedOut {
+            return snapshot('a', 'a');
+        }
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+            SettingsSnapshot {
+                include_notices: Vec::new(),
+                revision: revision('a'),
+                applied_revision: Some(revision('a')),
+                apply_failure: None,
+                document: "version = 3\n".into(),
+                providers: vec![provider("local"), claude()],
+                problem: None,
+                provider_templates:
+                    crate::core_client::features::settings::tests::provider_templates(),
+            },
+        )))))
     }
 
     fn credential_status() -> FeatureReply {
+        let mode = PROVIDERS.with(std::cell::Cell::get);
         let model = provider("local");
-        let signed_out = SDK_SIGNED_OUT.with(std::cell::Cell::get);
-        FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
-            revision: Revision(1),
-            slots: vec![CredentialSlot {
-                sdk: signed_out.then_some(workbench_protocol::namespaces::auth::SdkSlotView {
-                    source: workbench_protocol::namespaces::auth::SdkSlotSource::Managed,
+        let local = CredentialSlot {
+            sdk: match mode {
+                Providers::LocalSignedOut => Some(SdkSlotView {
+                    source: SdkSlotSource::Managed,
                     problem: None,
                 }),
-                profile: model.name,
-                kind: model.kind,
-                storage: model.credential,
-                state: if signed_out {
-                    CredentialState::Missing
-                } else {
-                    CredentialState::Present {
-                        expires_at_unix: None,
-                    }
+                Providers::LocalInConfigFile => Some(SdkSlotView {
+                    source: SdkSlotSource::ConfigFile,
+                    problem: None,
+                }),
+                Providers::Plain | Providers::WithClaudeSignedOut => None,
+            },
+            profile: model.name,
+            kind: model.kind,
+            storage: model.credential,
+            state: match mode {
+                Providers::LocalSignedOut => CredentialState::Missing,
+                Providers::LocalInConfigFile => CredentialState::Unknown,
+                Providers::Plain | Providers::WithClaudeSignedOut => CredentialState::Present {
+                    expires_at_unix: None,
                 },
-                login: signed_out
-                    .then_some(workbench_protocol::namespaces::auth::LoginMethod::ClaudeAgentSdk),
-                fingerprint: Some(CredentialFingerprint(7)),
-            }],
+            },
+            login: (mode == Providers::LocalSignedOut).then_some(LoginMethod::ClaudeAgentSdk),
+            fingerprint: Some(CredentialFingerprint(7)),
+        };
+        let mut slots = vec![local];
+        if mode == Providers::WithClaudeSignedOut {
+            let claude = claude();
+            slots.push(CredentialSlot {
+                sdk: Some(SdkSlotView {
+                    source: SdkSlotSource::Managed,
+                    problem: None,
+                }),
+                profile: claude.name,
+                kind: claude.kind,
+                storage: claude.credential,
+                state: CredentialState::Missing,
+                login: Some(LoginMethod::ClaudeAgentSdk),
+                fingerprint: None,
+            });
+        }
+        FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
+            revision: Revision(1),
+            slots,
         }))))
     }
 
@@ -562,7 +630,7 @@ mod tests {
                     )))
                 }
                 FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {})) => {
-                    snapshot('a', 'a')
+                    settings_snapshot()
                 }
                 FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})) => {
                     feature_view('a', true)
@@ -702,7 +770,7 @@ mod tests {
     //       Providers with that provider selected, sending nothing
     #[test]
     fn a_provider_that_is_not_signed_in_offers_sign_in_in_the_assistant() {
-        SDK_SIGNED_OUT.with(|flag| flag.set(true));
+        providers_are(Providers::LocalSignedOut);
         let mut feature = SettingsFeature::default();
         feature.open_setup();
         let mut screen = screen_with_capabilities(
@@ -741,6 +809,80 @@ mod tests {
                 Command::Conversation(_) | Command::Auth(AuthCommand::StartLogin(_))
             )
         )));
+    }
+
+    // Given: the Settings assistant offering a signed-out Claude provider while the form of
+    //        another provider is open
+    // When: Sign in is pressed
+    // Then: the card of the provider the assistant named is open (the same switch as the list
+    //       makes); with unsaved edits in the open form nothing is dropped and it says why
+    #[test]
+    fn sign_in_in_the_assistant_opens_the_card_of_the_provider_it_names() {
+        for dirty in [false, true] {
+            providers_are(Providers::WithClaudeSignedOut);
+            let (mut screen, view) = open_assistant();
+            settle(&mut screen, &view);
+            let feature = screen.state_mut().feature.as_settings_mut().unwrap();
+            assert_eq!(feature.selected.as_deref(), Some("local"));
+            feature.setup.chosen = Some(("claude".into(), "m".into()));
+            if dirty {
+                feature.form.as_mut().unwrap().name.push('x');
+            }
+            screen.run_steps(2);
+            screen.get_by_label("Sign in to claude to start the Settings assistant");
+            screen
+                .get_by_label("Sign in to start the Settings assistant")
+                .click_accesskit();
+            screen.run_steps(4);
+            let feature = screen.state_mut().feature.as_settings_mut().unwrap();
+            if dirty {
+                assert_eq!(feature.form.as_ref().unwrap().name, "localx");
+                assert!(feature.setup.open, "the assistant stays where it is");
+                assert!(feature.status.contains("Save or discard"));
+                assert!(screen.query_by_label("Sign in to Claude").is_none());
+            } else {
+                assert_eq!(feature.selected.as_deref(), Some("claude"));
+                assert!(!feature.setup.open);
+                screen.get_by_label("Sign in to Claude");
+            }
+        }
+    }
+
+    // Given: the Settings assistant over a provider set up in the config file (sdk_live)
+    // When: the core has read its slot
+    // Then: Start is available and sends the start; the host judges whether it can run
+    #[test]
+    fn a_config_file_provider_can_start_the_assistant_without_a_keychain() {
+        providers_are(Providers::LocalInConfigFile);
+        let (mut screen, view) = open_assistant();
+        settle(&mut screen, &view);
+        assert!(
+            !screen
+                .get_by_label("Start with this model")
+                .accesskit_node()
+                .is_disabled()
+        );
+        let (_, cmd) = click_start(&mut screen);
+        assert_eq!(cmd.provider, "local");
+    }
+
+    /// The assistant open over the providers `providers_are` names, with its first reads answered.
+    fn open_assistant() -> (TestScreen, SetupSummaryView) {
+        let mut feature = SettingsFeature::default();
+        feature.open_setup();
+        let mut screen = screen_with_capabilities(
+            Box::new(feature),
+            None,
+            &[
+                Capability::Commands,
+                Capability::Queries,
+                Capability::SetupAssistant,
+            ],
+        );
+        let view = sample();
+        let sent = asked(&mut screen);
+        answer_reads(&mut screen, sent, &view);
+        (screen, view)
     }
 
     #[test]
