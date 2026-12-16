@@ -208,7 +208,7 @@ backend = { type = "agent-sdk" }
     )
     .unwrap();
     let profile = ProviderProfile::try_from(("bare", &bare)).unwrap();
-    assert!(profile.backend_explicit && profile.sdk_setup.is_none());
+    assert!(!profile.backend_explicit && profile.sdk_setup.is_none());
     assert_eq!(
         profile.new_run_backend,
         Some(config::SubscriptionBackend::AgentSdk)

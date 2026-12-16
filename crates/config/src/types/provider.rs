@@ -728,9 +728,19 @@ impl ProviderProfileConfig {
         })
     }
 
-    /// `backend` が明示されているか (`native` も含む)。
+    /// `backend` が backend の選択として明示されているか (`native` も含む)。起動材料を持たない
+    /// `agent-sdk` (`max_resident_sessions` だけを書いたもの) は上限の置き場であって選択ではなく、
+    /// 省略時と同じく明示とは数えない: 既存 run の backend 判定を変えてはならない。
     pub fn backend_is_explicit(&self) -> bool {
-        self.backend.is_some()
+        match &self.backend {
+            None => false,
+            Some(super::ProviderBackendConfig::AgentSdk {
+                offline_mock: None,
+                live: None,
+                ..
+            }) => false,
+            Some(_) => true,
+        }
     }
 
     /// この profile が `agent-sdk` を起動するための材料。明示の `backend = agent-sdk` の

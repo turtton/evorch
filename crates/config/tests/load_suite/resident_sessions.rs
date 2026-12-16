@@ -49,6 +49,10 @@ fn a_backend_with_only_the_limit_takes_its_launch_from_the_default_path() {
         Some(config::SubscriptionBackend::AgentSdk)
     );
     assert!(profile.sdk_setup().is_none());
+    assert!(
+        !profile.backend_is_explicit(),
+        "a limit-only backend is not a backend choice"
+    );
 
     let bare = subscription("backend = { type = \"agent-sdk\" }").unwrap();
     assert_eq!(
@@ -66,6 +70,18 @@ fn a_backend_with_only_the_limit_takes_its_launch_from_the_default_path() {
         profile.sdk_setup(),
         Some(config::AgentSdkSetup::Live(_))
     ));
+    assert!(!profile.backend_is_explicit());
+
+    for choice in [
+        "backend = { type = \"native\" }".to_owned(),
+        format!("backend = {{ type = \"agent-sdk\", live = {LIVE} }}"),
+        format!("backend = {{ type = \"agent-sdk\", offline_mock = {MOCK} }}"),
+    ] {
+        assert!(
+            subscription(&choice).unwrap().providers["claude"].backend_is_explicit(),
+            "{choice}"
+        );
+    }
 }
 
 // Given: the combinations the limit-only form must not loosen

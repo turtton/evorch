@@ -469,8 +469,7 @@ yourself.
 
    `sdk_live` is accepted only on `anthropic-subscription`, and not together with
    an explicit `backend = { type = "agent-sdk", live = … }` or `offline_mock = …`
-   (that form carries the same three values in its own `live` table, so the
-   launch would be given twice). `sdk_live` itself has no limit setting; to set
+   (both carry a launch of their own, so the launch would be given twice). `sdk_live` itself has no limit setting; to set
    [`max_resident_sessions`](#limiting-resident-agent-sdk-sessions), add
    `backend = { type = "agent-sdk", max_resident_sessions = 4 }` next to it, with
    no `live` and no `offline_mock`: the launch still comes from `sdk_live`. The
