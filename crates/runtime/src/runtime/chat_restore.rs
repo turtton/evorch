@@ -706,6 +706,32 @@ impl AgentRuntime {
             }
             authority.category.clone_from(&descriptor.category);
         }
+        // Before anything is written: the continuation is judged with the role, category, model
+        // choice and project the send below will use (the input's own choice, else the saved one).
+        {
+            let preference = update
+                .selection()
+                .unwrap_or_else(|| descriptor.model_preference.clone());
+            let project_root = if _reminder_archive.is_some() {
+                authority.project_root.clone()
+            } else {
+                descriptor
+                    .project_root
+                    .clone()
+                    .or_else(|| authority.project_root.clone())
+            };
+            self.refuse_finished_sdk_run(
+                &record,
+                &descriptor,
+                &super::child_renewal::SdkRoute {
+                    category: authority.category.as_deref(),
+                    preference: preference.as_ref(),
+                    review_basis: authority.review_basis.as_ref(),
+                    project_root: project_root.as_deref(),
+                },
+                super::child_renewal::SdkContinuation::InPlace,
+            )?;
+        }
         let mut restored = if archived {
             RestoredState::from_recovery_bundle(&bundle, &descriptor.recovery_waits)?
         } else if abort_waits {
@@ -1373,6 +1399,22 @@ impl AgentRuntime {
                                 fail(RunRestoreFailure::from_descriptor_decode(error))
                             })?;
                         self.validate_history_restore(&record, &descriptor, &config)?;
+                        // A new run ID holds no SDK session: its history cannot start one. Judged
+                        // before any evidence is written or an ID is registered.
+                        self.refuse_finished_sdk_run(
+                            &record,
+                            &descriptor,
+                            &super::child_renewal::SdkRoute {
+                                category: config.category.as_deref(),
+                                preference: config.model_preference.as_ref(),
+                                review_basis: config.review_basis.as_ref(),
+                                project_root: descriptor
+                                    .project_root
+                                    .as_deref()
+                                    .or(config.project_root.as_deref()),
+                            },
+                            super::child_renewal::SdkContinuation::NewRun,
+                        )?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                         config.spawn_credits = descriptor.spawn_credits.clone();
                         if Role::from_name(&record.role) != Ok(role)

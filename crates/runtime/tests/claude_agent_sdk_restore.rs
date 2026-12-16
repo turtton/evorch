@@ -1028,10 +1028,10 @@ fn assert_copy_released(copy: &std::path::Path, session: &Value) {
 
 // Given: a finished child whose record is then lost
 // When: it is asked again
-// Then: the child ends in error with the reason and a way out, nothing reached the model and no
-//       process was started for it, and its copy is ended with the run
+// Then: the ask is refused before anything is registered, with the reason and a way out (#1761:
+//       no session is left to continue), nothing reached the model and no process was started
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_child_whose_record_is_lost_is_refused_and_its_copy_goes() {
+async fn a_finished_child_whose_record_is_lost_is_refused_before_it_is_asked() {
     const CHILD: &str = "CCCC-7002";
     let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
@@ -1041,22 +1041,28 @@ async fn a_finished_child_whose_record_is_lost_is_refused_and_its_copy_goes() {
     let sent = requests_of(&rig, CHILD).len();
     let launched_before = launched(&rig);
 
-    let mut reasons = rig.bus.subscribe();
-    let mut later = rig.bus.subscribe();
-    rig.runtime
-        .send_agent_message(
-            parent,
-            child,
-            event_bus::AgentMessageKind::Send,
-            FOLLOW_UP_READ_B,
-            None,
-        )
-        .unwrap();
-    until_phase(&mut later, child, AgentRunPhase::Error).await;
-    let reason = error_reason(&reasons.drain_pending_snapshot());
+    let result = rig.runtime.send_agent_message(
+        parent,
+        child,
+        event_bus::AgentMessageKind::Send,
+        FOLLOW_UP_READ_B,
+        None,
+    );
+    let Err(runtime::RuntimeError::RunRestoreFailed {
+        reason: runtime::RunRestoreFailure::UnsupportedConfig(refusal),
+        ..
+    }) = result
+    else {
+        panic!("the ask is refused before it is registered: {result:?}");
+    };
     assert!(
-        reason.contains("are missing, but the run has history"),
-        "{reason:?}"
+        refusal.contains("has finished") && refusal.contains("new run or thread"),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        rig.runtime.inspect_agent(child).unwrap().phase,
+        AgentRunPhase::Done,
+        "the child was not restarted"
     );
     assert_eq!(
         requests_of(&rig, CHILD).len(),
@@ -1064,13 +1070,10 @@ async fn a_finished_child_whose_record_is_lost_is_refused_and_its_copy_goes() {
         "nothing reached the model"
     );
     assert_eq!(launched(&rig), launched_before, "no process was started");
-    sdk::wait_retired().await;
-    assert_eq!(rig.copy_dirs().len(), 1, "only the parent's copy is left");
     assert_eq!(rig.executed.count(), 1);
 
     stop(&rig, &mut events, parent).await;
     rig.settle().await;
-    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
 }
 
 // Given: runs that end naturally but cannot be asked again: a root run, and a child without a

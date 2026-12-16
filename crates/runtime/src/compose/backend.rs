@@ -11,7 +11,7 @@ use std::sync::Arc;
 use config::SubscriptionBackend;
 use event_bus::RequestPurpose;
 use providers::ProviderClient;
-use routing::ComposedProvider;
+use routing::{ComposedProvider, SessionAffinity};
 
 use super::{RoutedModel, RuntimeError};
 use crate::RoutePinRecord;
@@ -72,14 +72,25 @@ impl RoutedModel {
         purpose: RequestPurpose,
         provider: &ComposedProvider,
     ) -> Result<Option<SubscriptionBackend>, RuntimeError> {
-        let profile = &provider.profile;
-        let Some(new_run) = profile.new_run_backend else {
-            return Ok(None);
-        };
         let mut affinity = self
             .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::backend_in(&mut affinity, run_id, purpose, provider)
+    }
+
+    /// [`Self::effective_backend`] on the given affinity, which it pins into: the real one for a
+    /// request, a scratch copy for a read that must not change what the run's requests do later.
+    pub(super) fn backend_in(
+        affinity: &mut SessionAffinity,
+        run_id: &str,
+        purpose: RequestPurpose,
+        provider: &ComposedProvider,
+    ) -> Result<Option<SubscriptionBackend>, RuntimeError> {
+        let profile = &provider.profile;
+        let Some(new_run) = profile.new_run_backend else {
+            return Ok(None);
+        };
         if let Some(saved) = affinity.backend(run_id, &profile.name) {
             return Ok(Some(saved));
         }
@@ -188,13 +199,13 @@ impl RoutedModel {
             .remove(run_id)
     }
 
-    /// Restores the backend choices among `pins`. A saved choice never replaces one the run
-    /// already holds in this model.
-    pub(super) fn restore_backend_pins(&self, run_id: &str, pins: &[RoutePinRecord]) {
-        let mut affinity = self
-            .affinity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Restores the backend choices among `pins` into `affinity`. A saved choice never replaces
+    /// one the run already holds there.
+    pub(super) fn restore_backend_pins_into(
+        affinity: &mut SessionAffinity,
+        run_id: &str,
+        pins: &[RoutePinRecord],
+    ) {
         for pin in pins {
             if pin.chain == BACKEND_PIN_CHAIN {
                 if let Some(backend) = SubscriptionBackend::parse(&pin.model) {
@@ -205,6 +216,67 @@ impl RoutedModel {
             }
         }
     }
+}
+
+impl RoutedModel {
+    /// Restores `pins` (the backend choices and the chain pins of a saved run) into `affinity`.
+    pub(super) fn restore_pins_into(
+        affinity: &mut SessionAffinity,
+        run_id: &str,
+        pins: &[RoutePinRecord],
+    ) {
+        Self::restore_backend_pins_into(affinity, run_id, pins);
+        for pin in pins.iter().filter(|pin| !is_backend_metadata(pin)) {
+            affinity.pin(
+                run_id,
+                &super::normalize_chain_key(&pin.chain),
+                routing::RoutePin {
+                    position: pin.position,
+                    profile: pin.profile.clone(),
+                    model: pin.model.clone(),
+                    attributes: pin.attributes,
+                },
+            );
+        }
+    }
+
+    /// Whether the request `invocation` would carry, were the saved run continued with it, is
+    /// served by the SDK backend. It resolves the target as the real send does (the explicit
+    /// model selection, else the member of the run's chain, from the pins the run saved), then
+    /// takes that profile's backend from the run's saved choice. All of it happens on a scratch
+    /// affinity that holds only `pins` under the invocation's run ID: nothing is pinned, no run
+    /// is registered, and the model's own state is read for the configuration only.
+    pub(super) fn continuation_uses_sdk(
+        &self,
+        invocation: &crate::AgentInvocationContext,
+        role: crate::Role,
+        pins: &[RoutePinRecord],
+    ) -> Result<bool, RuntimeError> {
+        let mut scratch = SessionAffinity::default();
+        Self::restore_pins_into(&mut scratch, &invocation.run_id, pins);
+        let router = self.existing_run_router(&invocation.run_id, true);
+        let resolved = self.resolve_invocation_in(invocation, role, &router, &mut scratch)?;
+        let provider =
+            self.providers
+                .get(&resolved.route.profile)
+                .ok_or_else(|| RuntimeError::Model {
+                    reason: "resolved provider profile is unavailable".to_string(),
+                })?;
+        let backend = Self::backend_in(
+            &mut scratch,
+            &invocation.run_id,
+            invocation.purpose,
+            provider,
+        )?;
+        Ok(backend == Some(SubscriptionBackend::AgentSdk))
+    }
+}
+
+/// Whether the history of a saved run holds an answer of the SDK backend: the saved record of
+/// where it first answered. It says where the conversation was, never where it goes next, and a
+/// run saved without it is not judged.
+pub(crate) fn answered_on_sdk(pins: &[RoutePinRecord]) -> bool {
+    pins.iter().any(|pin| pin.chain == FIRST_SDK_END_PIN_CHAIN)
 }
 
 /// The subscription profile whose SDK backend answered in the history of the saved run `run_id`

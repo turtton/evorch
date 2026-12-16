@@ -20,6 +20,7 @@ mod category;
 mod chains;
 mod checkpoint;
 mod compaction_window;
+mod continuation_sdk;
 mod edit_tools;
 mod fallback;
 mod hosted_search;

@@ -246,9 +246,12 @@ async fn continue_chat(
 }
 
 // Given: a new chat run admitted while new runs use the SDK, saved by a runtime that then stops
+//        (its session record is the one a stopped core keeps)
 // When: a runtime whose configuration has been rolled back to explicit native continues the chat
+//       under the same run ID, after a new run on the thread was tried
 // Then: the saved run record carries the choice made at admission (before anything was sent),
-//       and the continuation is sent through the SDK client, not the native one
+//       and the continuation is sent through the SDK client, not the native one; the new run,
+//       which would hold the history without a session, is refused and sends nothing
 #[tokio::test]
 async fn a_new_run_saves_its_backend_at_admission_and_a_restart_continues_on_it() {
     let directory = tempfile::tempdir().unwrap();
@@ -275,7 +278,43 @@ async fn a_new_run_saves_its_backend_at_admission_and_a_restart_continues_on_it(
     drop(runtime);
 
     let (rolled_back, native, sdk) = model(Native, true);
-    continue_chat(&config, &storage, Arc::new(rolled_back)).await;
+    let bus = Arc::new(EventBus::new(128));
+    let runtime = crate::AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus.clone())),
+        Arc::new(rolled_back),
+    )
+    .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+    let new_run = runtime.delegate_chat(
+        "thread",
+        Role::Worker,
+        "followup".into(),
+        crate::RunConfig::default(),
+    );
+    assert!(new_run.is_err(), "{new_run:?}");
+    assert_eq!((sent(&native), sent(&sdk)), (0, 0));
+    let base = tempfile::tempdir().unwrap();
+    providers::provider::claude_agent_sdk::install_host_services(
+        sandbox::SpawnLedger::new(),
+        base.path(),
+    )
+    .unwrap();
+    write_record_of(&run.to_string(), "local");
+    let mut events = bus.subscribe();
+    runtime
+        .continue_goal(run, "followup".into(), crate::RunConfig::default())
+        .unwrap();
+    loop {
+        let event = events.recv().await.unwrap();
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted {
+            run_id,
+            ..
+        }) = event.kind
+            && run_id == run.to_string()
+        {
+            break;
+        }
+    }
     assert_eq!((sent(&native), sent(&sdk)), (0, 1));
 }
 

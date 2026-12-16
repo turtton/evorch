@@ -12,6 +12,7 @@ mod resume;
 mod resume_races;
 mod review_authority;
 mod saved_compaction;
+mod sdk_finished;
 mod shell_handles;
 mod skill_mention_paths;
 mod skill_mentions;
