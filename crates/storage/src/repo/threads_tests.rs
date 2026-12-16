@@ -978,3 +978,68 @@ fn listing_a_thread_does_not_follow_the_number_of_ledger_requests() {
         "200x requests per run changed the VM steps from {few} to {many}"
     );
 }
+
+#[test]
+fn the_unbudgeted_walk_keeps_reading_the_ledger_the_way_it_always_did() {
+    use crate::repo::threads::{CanonicalThread, canonical_thread};
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    context(conn, "root", "chat:Orchestrator:t", None, "{}", 1);
+    // A chain of ledger-only runs; rows without a parent come first, and a run with
+    // several different parents is not an error: one of them is followed.
+    request(conn, "a0", "l1", None);
+    request(conn, "a1", "l1", None);
+    request(conn, "a2", "l1", Some("l2"));
+    request(conn, "b", "l2", Some("root"));
+    request(conn, "m1", "multi", Some("root"));
+    request(conn, "m2", "multi", Some("l2"));
+    // A loop and a chain beyond the link limit.
+    request(conn, "c1", "cyc-a", Some("cyc-b"));
+    request(conn, "c2", "cyc-b", Some("cyc-a"));
+    request(conn, "d0", "deep-0", Some("root"));
+    let links = crate::threads::MAX_RUN_LINKS as usize;
+    for index in 1..links + 3 {
+        request(
+            conn,
+            &format!("d{index}"),
+            &format!("deep-{index}"),
+            Some(&format!("deep-{}", index - 1)),
+        );
+    }
+    let thread_of = |run: &str| {
+        database
+            .thread_of_run(run)
+            .unwrap()
+            .map(|row| (row.thread_id, row.depth))
+    };
+    assert_eq!(thread_of("l1"), Some(("t".into(), 2)));
+    assert_eq!(
+        thread_of("multi").map(|(thread, _)| thread),
+        Some("t".into())
+    );
+    assert!(database.thread_of_run("cyc-a").is_err());
+    assert!(
+        database
+            .thread_of_run(&format!("deep-{}", links + 2))
+            .is_err()
+    );
+    for (run, thread) in [("l1", true), ("multi", true), ("unknown", false)] {
+        let mut steps = 0;
+        let found = matches!(
+            canonical_thread(conn, run, &mut steps).unwrap(),
+            CanonicalThread::Thread(_)
+        );
+        assert_eq!(found, thread, "{run}");
+        assert!(steps > 0, "{run}");
+    }
+    let mut steps = 0;
+    assert!(matches!(
+        canonical_thread(conn, "cyc-a", &mut steps).unwrap(),
+        CanonicalThread::Broken
+    ));
+    let mut steps = 0;
+    assert!(matches!(
+        canonical_thread(conn, &format!("deep-{}", links + 2), &mut steps).unwrap(),
+        CanonicalThread::Broken
+    ));
+}

@@ -761,7 +761,21 @@ pub(crate) fn canonical_thread(
     run_id: &str,
     steps: &mut u64,
 ) -> Result<CanonicalThread, StorageError> {
-    Ok(match walk_counted(conn, run_id, steps, true)? {
+    canonical_thread_via(conn, run_id, steps, &mut |run| ledger_parent_any(conn, run))
+}
+
+/// [`canonical_thread`] with the ledger fallback of the walk supplied by the caller
+/// (the online retention closure resolves it under a budget).
+pub(crate) fn canonical_thread_via<E>(
+    conn: &Connection,
+    run_id: &str,
+    steps: &mut u64,
+    ledger_parent: &mut dyn FnMut(&str) -> Result<Option<String>, E>,
+) -> Result<CanonicalThread, E>
+where
+    E: From<StorageError> + From<rusqlite::Error>,
+{
+    Ok(match walk_via(conn, run_id, steps, true, ledger_parent)? {
         Walk::Thread(row) => CanonicalThread::Thread(row.thread_id),
         Walk::Top { .. } => CanonicalThread::None,
         Walk::Broken => CanonicalThread::Broken,
@@ -774,6 +788,21 @@ fn walk_counted(
     steps: &mut u64,
     validate_ancestry: bool,
 ) -> Result<Walk, StorageError> {
+    walk_via(conn, run_id, steps, validate_ancestry, &mut |run| {
+        ledger_parent_any(conn, run)
+    })
+}
+
+fn walk_via<E>(
+    conn: &Connection,
+    run_id: &str,
+    steps: &mut u64,
+    validate_ancestry: bool,
+    ledger_parent: &mut dyn FnMut(&str) -> Result<Option<String>, E>,
+) -> Result<Walk, E>
+where
+    E: From<StorageError> + From<rusqlite::Error>,
+{
     let mut current = run_id.to_owned();
     let mut seen = HashSet::new();
     // The first binding wins; with `validate_ancestry` the walk goes on to the top.
@@ -805,7 +834,7 @@ fn walk_counted(
                 found = Some(row);
             }
         }
-        let (name, parent) = identity(conn, &current)?;
+        let (name, parent) = identity_via(conn, &current, ledger_parent)?;
         let Some(parent) = parent else {
             if let Some(row) = found {
                 return Ok(Walk::Thread(row));
@@ -842,11 +871,18 @@ fn walk_counted(
     Ok(Walk::Broken)
 }
 
-/// A run's saved name and parent; an unsaved run's parent comes from the usage ledger.
-fn identity(
+/// A run's saved name and parent; an unsaved run's parent comes from the usage ledger
+/// through `ledger_parent`.
+type Identity = (Option<String>, Option<String>);
+
+fn identity_via<E>(
     conn: &Connection,
     run_id: &str,
-) -> Result<(Option<String>, Option<String>), StorageError> {
+    ledger_parent: &mut dyn FnMut(&str) -> Result<Option<String>, E>,
+) -> Result<Identity, E>
+where
+    E: From<rusqlite::Error>,
+{
     let saved = conn
         .prepare_cached("SELECT name, parent_run_id FROM run_contexts WHERE run_id = ?1")?
         .query_row([run_id], |row| {
@@ -856,14 +892,19 @@ fn identity(
     if let Some((name, Some(parent))) = saved {
         return Ok((Some(name), Some(parent)));
     }
-    let ledger_parent = conn
+    let ledger_parent = ledger_parent(run_id)?;
+    Ok((saved.map(|(name, _)| name), ledger_parent))
+}
+
+/// The ledger parent of an unsaved run, unbudgeted: the parent of any one row that has one.
+fn ledger_parent_any(conn: &Connection, run_id: &str) -> Result<Option<String>, StorageError> {
+    Ok(conn
         .prepare_cached(
             "SELECT parent_run_id FROM usage_requests \
              WHERE run_id = ?1 AND parent_run_id IS NOT NULL LIMIT 1",
         )?
         .query_row([run_id], |row| row.get(0))
-        .optional()?;
-    Ok((saved.map(|(name, _)| name), ledger_parent))
+        .optional()?)
 }
 
 fn distinct_json(run_ids: &[String]) -> Result<String, StorageError> {

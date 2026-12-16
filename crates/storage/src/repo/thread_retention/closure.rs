@@ -14,6 +14,7 @@
 //! bounded by 65 rows per call (a walk starts only while budget is left).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -165,7 +166,14 @@ const RUN_STEPS: &[Step] = &[
     ),
 ];
 
-fn thread_neighbor(conn: &Connection, thread_id: String) -> Result<Neighbor, StorageError> {
+/// The two usage-ledger steps of a run: the children it is the ledger parent of, and its
+/// own ledger parent. The online closure resolves them under a budget (`online_ledger`).
+pub(super) const RUN_LEDGER_STEPS: Range<usize> = 6..8;
+
+pub(super) fn thread_neighbor(
+    conn: &Connection,
+    thread_id: String,
+) -> Result<Neighbor, StorageError> {
     let gone: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM thread_tombstones WHERE thread_id = ?1)",
         [&thread_id],
@@ -178,7 +186,7 @@ fn thread_neighbor(conn: &Connection, thread_id: String) -> Result<Neighbor, Sto
     })
 }
 
-fn run_neighbor(conn: &Connection, run_id: String) -> Result<Neighbor, StorageError> {
+pub(super) fn run_neighbor(conn: &Connection, run_id: String) -> Result<Neighbor, StorageError> {
     let gone: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id = ?1)",
         [&run_id],
@@ -236,12 +244,27 @@ pub(super) fn expand_node(
     max_edges: u64,
     sink: &mut Sink<'_>,
 ) -> Result<Expansion, StorageError> {
+    expand_node_range(conn, kind, id, start, usize::MAX, edges, max_edges, sink)
+}
+
+/// [`expand_node`] limited to the steps before `end`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expand_node_range(
+    conn: &Connection,
+    kind: NodeKind,
+    id: &str,
+    start: Position,
+    end: usize,
+    edges: &mut u64,
+    max_edges: u64,
+    sink: &mut Sink<'_>,
+) -> Result<Expansion, StorageError> {
     let steps = match kind {
         NodeKind::Thread => THREAD_STEPS,
         NodeKind::Run => RUN_STEPS,
     };
     let mut after = start.after;
-    for (index, step) in steps.iter().enumerate().skip(start.step as usize) {
+    for (index, step) in steps.iter().enumerate().take(end).skip(start.step as usize) {
         let here = |after| Position {
             step: u32::try_from(index).unwrap_or(u32::MAX),
             after,
@@ -296,11 +319,7 @@ pub(super) fn expand_node(
                 let mut links = 0;
                 let resolved = canonical_thread(conn, id, &mut links)?;
                 *edges += links.max(1);
-                let neighbor = match resolved {
-                    CanonicalThread::Thread(thread) => Some(thread_neighbor(conn, thread)?),
-                    CanonicalThread::None => None,
-                    CanonicalThread::Broken => Some(Neighbor::Gone(id.to_owned())),
-                };
+                let neighbor = walk_neighbor(conn, id, resolved)?;
                 if let Some(neighbor) = neighbor
                     && !sink(neighbor)?
                 {
@@ -341,6 +360,19 @@ pub(super) fn expand_node(
         after = 0;
     }
     Ok(Expansion::Done)
+}
+
+/// What the canonical-thread walk of run `id` contributes to its family.
+pub(super) fn walk_neighbor(
+    conn: &Connection,
+    id: &str,
+    resolved: CanonicalThread,
+) -> Result<Option<Neighbor>, StorageError> {
+    Ok(match resolved {
+        CanonicalThread::Thread(thread) => Some(thread_neighbor(conn, thread)?),
+        CanonicalThread::None => None,
+        CanonicalThread::Broken => Some(Neighbor::Gone(id.to_owned())),
+    })
 }
 
 /// Adds a member to a family's staging and its worklist. When the member already
@@ -698,3 +730,7 @@ mod usage_tests;
 #[cfg(test)]
 #[path = "closure_recovery_tests.rs"]
 mod recovery_tests;
+
+#[cfg(test)]
+#[path = "closure_steps_tests.rs"]
+mod steps_tests;

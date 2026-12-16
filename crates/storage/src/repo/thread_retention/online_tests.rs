@@ -1,4 +1,6 @@
 use super::*;
+#[path = "online_ledger_tests.rs"]
+mod ledger_tests;
 use crate::thread_retention::{BindingInput, RetentionInput, SidebarThread, ThreadRetentionPolicy};
 use std::sync::{
     Arc,
@@ -9,6 +11,9 @@ use std::sync::{
 struct Fence {
     seals: Arc<AtomicUsize>,
     published: Arc<AtomicUsize>,
+    /// Every `try_seal`, whether or not its seal is still held: a hold decided before the
+    /// seal must never have asked for one.
+    attempts: Arc<AtomicUsize>,
 }
 struct Token {
     seals: Arc<AtomicUsize>,
@@ -16,6 +21,7 @@ struct Token {
 }
 impl CommitFence for Fence {
     fn try_seal(&self) -> Option<Box<dyn crate::thread_retention::online::SealedCommit>> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         self.seals.fetch_add(1, Ordering::SeqCst);
         Some(Box::new(Token {
             seals: self.seals.clone(),
@@ -78,6 +84,7 @@ fn assert_hold(db: &Database, req: &OnlineRequest, budget: OnlineBudget, reason:
     assert!(db.tombstones().unwrap().is_empty());
     assert_eq!(fence.published.load(Ordering::SeqCst), 0);
     assert_eq!(fence.seals.load(Ordering::SeqCst), 0);
+    assert_eq!(fence.attempts.load(Ordering::SeqCst), 0);
 }
 #[test]
 fn deadline_boundaries_zero_legacy_and_overflow_are_safe() {
@@ -594,6 +601,7 @@ fn over_at(
             assert!(db.tombstones().unwrap().is_empty());
             assert_eq!(fence.published.load(Ordering::SeqCst), 0);
             assert_eq!(fence.seals.load(Ordering::SeqCst), 0);
+            assert_eq!(fence.attempts.load(Ordering::SeqCst), 0);
             outcome
         }
     });

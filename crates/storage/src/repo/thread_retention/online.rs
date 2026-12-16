@@ -1,14 +1,22 @@
 //! Online retention: one seed, no staging/merging, no history estimate or owners.db.
 //! Both preflight and confirmation call check() on their own consistent snapshot.
-use super::closure::{Expansion, Neighbor, NodeKind, Position, expand_node};
+use super::closure::{
+    Expansion, Neighbor, NodeKind, Position, RUN_LEDGER_STEPS, expand_node, expand_node_range,
+    run_neighbor, walk_neighbor,
+};
+use crate::repo::threads::canonical_thread_via;
 use crate::thread_retention::{
     ConfirmedFamily, LegacyArchivedPolicy, NANOS_PER_DAY,
     decision::{self, DecisionBudget, DecisionStats, FamilyMember, Verdict},
     online::{CommitFence, OnlineBudget, OnlineClosure, OnlineOutcome, OnlineRequest},
 };
 use crate::{Database, StorageError};
+use online_ledger::{Ledger, Sink};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[path = "online_ledger.rs"]
+mod online_ledger;
 
 #[cfg(test)]
 #[path = "online_tests.rs"]
@@ -214,6 +222,7 @@ fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineC
     let mut queue = VecDeque::from([(NodeKind::Thread, seed.to_owned())]);
     let mut edges = 0;
     let mut support = Meter::new(conn, budget);
+    let mut ledger = Ledger::new(&budget);
     let mut manifests = BTreeSet::new();
     while let Some((kind, id)) = queue.pop_front() {
         // These source sets appear under filters/joins in expand_node. Bounding
@@ -221,8 +230,6 @@ fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineC
         if matches!(kind, NodeKind::Run) {
             for (table, key) in [
                 ("recovery_members", "run_id"),
-                ("usage_requests", "run_id"),
-                ("usage_requests", "parent_run_id"),
                 ("threads", "root_run_id"),
                 ("threads", "escalation_source_run_id"),
             ] {
@@ -246,14 +253,8 @@ fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineC
             }
         }
         let mut hold: Option<Stop> = None;
-        let outcome = expand_node(
-            conn,
-            kind,
-            &id,
-            Position::default(),
-            &mut edges,
-            budget.edges,
-            &mut |neighbor| {
+        let mut sink = |neighbor: Neighbor| -> Result<bool, StorageError> {
+            {
                 let (kind, id, inserted) = match neighbor {
                     Neighbor::Gone(_) => {
                         hold = Some(Stop::Unresolved);
@@ -284,8 +285,28 @@ fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineC
                     queue.push_back((kind, id));
                 }
                 Ok(true)
-            },
-        )?;
+            }
+        };
+        let outcome = match kind {
+            NodeKind::Thread => expand_node(
+                conn,
+                kind,
+                &id,
+                Position::default(),
+                &mut edges,
+                budget.edges,
+                &mut sink,
+            )?,
+            NodeKind::Run => expand_run(
+                conn,
+                &id,
+                &mut edges,
+                budget.edges,
+                &mut ledger,
+                &mut support,
+                &mut sink,
+            )?,
+        };
         match hold {
             Some(Stop::Unresolved) => return held("FamilyUnresolved"),
             Some(Stop::Over {
@@ -322,6 +343,78 @@ fn closure(conn: &Connection, seed: &str, budget: OnlineBudget) -> Check<OnlineC
         threads: threads.into_iter().collect(),
         runs: runs.into_iter().collect(),
     })
+}
+
+/// A run's relations in the order of `RUN_STEPS`, with the canonical-thread walk and the
+/// usage-ledger steps resolved by the budgeted `Ledger` instead of unbounded statements.
+fn expand_run(
+    conn: &Connection,
+    id: &str,
+    edges: &mut u64,
+    max_edges: u64,
+    ledger: &mut Ledger,
+    support: &mut Meter<'_>,
+    sink: &mut Sink<'_>,
+) -> Check<Expansion> {
+    if *edges >= max_edges {
+        return Ok(Expansion::Budget(Position::default()));
+    }
+    #[cfg(test)]
+    Ledger::note_walk(id);
+    let mut links = 0;
+    let resolved = canonical_thread_via(conn, id, &mut links, &mut |run| {
+        ledger.parent(conn, support, run)
+    })?;
+    *edges += links.max(1);
+    if let Some(neighbor) = walk_neighbor(conn, id, resolved)?
+        && !sink(neighbor)?
+    {
+        return Ok(Expansion::Stopped);
+    }
+    let before_ledger = Position { step: 1, after: 0 };
+    let outcome = expand_node_range(
+        conn,
+        NodeKind::Run,
+        id,
+        before_ledger,
+        RUN_LEDGER_STEPS.start,
+        edges,
+        max_edges,
+        sink,
+    )?;
+    if outcome != Expansion::Done {
+        return Ok(outcome);
+    }
+    let outcome = ledger.children(conn, support, id, edges, max_edges, sink)?;
+    if outcome != Expansion::Done {
+        return Ok(outcome);
+    }
+    if *edges >= max_edges {
+        return Ok(Expansion::Budget(Position {
+            step: u32::try_from(RUN_LEDGER_STEPS.end - 1).unwrap_or(u32::MAX),
+            after: 0,
+        }));
+    }
+    *edges += 1;
+    if let Some(parent) = ledger.parent_edge(conn, support, id, edges)?
+        && !sink(run_neighbor(conn, parent)?)?
+    {
+        return Ok(Expansion::Stopped);
+    }
+    let after_ledger = Position {
+        step: u32::try_from(RUN_LEDGER_STEPS.end).unwrap_or(u32::MAX),
+        after: 0,
+    };
+    Ok(expand_node_range(
+        conn,
+        NodeKind::Run,
+        id,
+        after_ledger,
+        usize::MAX,
+        edges,
+        max_edges,
+        sink,
+    )?)
 }
 
 /// The closure discovery can be run before taking the host's canonical snapshot.

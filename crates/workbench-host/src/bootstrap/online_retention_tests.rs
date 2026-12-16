@@ -59,6 +59,135 @@ impl runtime::SandboxFactory for FixtureSandbox {
     }
 }
 
+/// A synthetic load added to the family before its deletion starts: the largest side-effect
+/// fixture (256 tasks, 500 trigger targets, 56 notices of 15 KB) and usage-ledger rows over
+/// a family of `budget.members` members, the extra ones known to the ledger only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HostLoad {
+    /// One ledger row per member.
+    A1,
+    /// The ledger rows sum to exactly L.
+    B,
+    /// The ledger rows sum to L + 1.
+    BPlus,
+}
+impl HostLoad {
+    /// The hold the closure stage answers, or `None` when the family is confirmed.
+    fn expected_hold(self, new_build: bool) -> Option<&'static str> {
+        match (self, new_build) {
+            (Self::A1, _) | (Self::B, true) => None,
+            (Self::B | Self::BPlus, false) => Some("SideEffectRowBudget"),
+            (Self::BPlus, true) => Some("LedgerScanBudget"),
+        }
+    }
+}
+/// Whether this tree has the ledger budget, and the L the loads are sized for. A tree that
+/// has it must carry that L as its default.
+fn build_info() -> (bool, u64) {
+    let budget = storage::thread_retention::online::OnlineBudget::default();
+    let new_build = format!("{budget:?}").contains("ledger_scan_rows");
+    let default_l = format!("{budget:?}")
+        .split("ledger_scan_rows: ")
+        .nth(1)
+        .and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        });
+    let ledger_l: u64 = std::env::var("RETENTION_LEDGER_L")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .or(default_l)
+        .unwrap_or(8_192);
+    if new_build {
+        assert!(
+            format!("{budget:?}").contains(&format!("ledger_scan_rows: {ledger_l}")),
+            "RETENTION_LEDGER_L={ledger_l} does not match the default {budget:?}"
+        );
+    }
+    (new_build, ledger_l)
+}
+fn ledger_rows(tx: &rusqlite::Transaction<'_>, run: &str, parent: Option<&str>, rows: u64) {
+    tx.execute(
+        "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<?3) \
+         INSERT INTO usage_requests(request_id,at_ns,provider,model,run_id,parent_run_id,status) \
+         SELECT hex(randomblob(16)),0,'p','m',?1,?2,'ok' FROM s",
+        rusqlite::params![run, parent, rows],
+    )
+    .unwrap();
+}
+/// Adds the load to the core's database and returns the ledger-only runs it created.
+fn inject_load(db_path: &std::path::Path, load: HostLoad, run: &str, thread: &str) -> Vec<String> {
+    let (_, ledger_l) = build_info();
+    let budget = storage::thread_retention::online::OnlineBudget::default();
+    let inspect = storage::Database::open_for_inspection(db_path).unwrap();
+    let size = match inspect.retention_online_closure(thread, budget).unwrap() {
+        storage::thread_retention::online::OnlineOutcome::Ready(c) => {
+            c.threads.len() + c.runs.len()
+        }
+        other => panic!("the family is not ready before the load: {other:?}"),
+    };
+    let write = rusqlite::Connection::open(db_path).unwrap();
+    write
+        .busy_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    let tx = write.unchecked_transaction().unwrap();
+    let existing: u64 = tx
+        .query_row(
+            "SELECT count(*) FROM usage_requests WHERE run_id = ?1",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for i in 0..256 {
+        tx.execute(
+            "INSERT INTO tasks(id,status,created_at_ns,updated_at_ns,parent_run_id) VALUES(?1,'completed',0,0,?2)",
+            rusqlite::params![format!("load-task-{i}"), run],
+        )
+        .unwrap();
+    }
+    for i in 0..500 {
+        tx.execute(
+            "INSERT INTO pr_auto_fix_state(pr_key,destination_thread_id) VALUES(?1,?2)",
+            rusqlite::params![format!("load-pr-{i}"), thread],
+        )
+        .unwrap();
+    }
+    for i in 0..56 {
+        tx.execute("INSERT INTO pr_notices(notice_id,pr_key,head_sha,mode,destination_thread_id,link_revision,policy_revision,budget_epoch,success_seq,phase,payload) VALUES(?1,?2,'sha','auto',?3,1,1,0,0,'ready',?4)",
+            rusqlite::params![format!("load-notice-{i}"), format!("load-pr-{i}"), thread, "x".repeat(15_000)]).unwrap();
+    }
+    let children = 64u64.saturating_sub(size as u64);
+    let (root_rows, per_child) = match load {
+        HostLoad::A1 => (1, 1),
+        HostLoad::B | HostLoad::BPlus => {
+            let root_rows = 1_500u64;
+            let per_child = (ledger_l - existing - root_rows) / children;
+            let delta = ledger_l - (existing + root_rows + children * per_child);
+            let extra = if load == HostLoad::BPlus {
+                delta + 1
+            } else {
+                0
+            };
+            println!(
+                "ledger E={existing} R={root_rows} n={children} K={per_child} delta={delta} total={}",
+                existing + root_rows + extra + children * per_child
+            );
+            (root_rows + extra, per_child)
+        }
+    };
+    ledger_rows(&tx, run, None, root_rows);
+    let ids: Vec<String> = (0..children)
+        .map(|i| format!("run-9000000{i:02}"))
+        .collect();
+    for id in &ids {
+        ledger_rows(&tx, id, Some(run), per_child);
+    }
+    tx.commit().unwrap();
+    ids
+}
+
 #[derive(Debug, Default)]
 struct Measurements {
     host_ns: u64,
@@ -69,6 +198,8 @@ struct Measurements {
     foreground_concurrent_ns: u64,
     foreground_extra_ns: u64,
     holds: usize,
+    /// Every hold reason seen, to tell an expected budget hold from any other.
+    reasons: std::collections::BTreeSet<&'static str>,
 }
 impl Measurements {
     fn observe(&mut self, r: &crate::thread_retention::RetentionReport) {
@@ -77,6 +208,7 @@ impl Measurements {
         self.stop_ns = self.stop_ns.max(r.idle_stop_ns);
         self.writer_ns = self.writer_ns.max(r.writer_roundtrip_ns);
         self.holds += r.holds.values().sum::<usize>();
+        self.reasons.extend(r.holds.keys().copied());
     }
     fn query(host: &Arc<std::sync::Mutex<crate::CommandHost>>) {
         use workbench_protocol::{
@@ -100,7 +232,9 @@ impl Measurements {
         measure: bool,
     ) -> crate::thread_retention::RetentionReport {
         if !measure {
-            return core.tick_retention_for_test(now).unwrap();
+            let report = core.tick_retention_for_test(now).unwrap();
+            self.reasons.extend(report.holds.keys().copied());
+            return report;
         }
         let host = core.host.clone();
         let ns = |start: std::time::Instant| {
@@ -141,7 +275,12 @@ impl Measurements {
     }
 }
 
-async fn lifecycle(interactive: bool, unrelated: usize, pin_after_stop: bool) -> Measurements {
+async fn lifecycle(
+    interactive: bool,
+    unrelated: usize,
+    pin_after_stop: bool,
+    load: Option<HostLoad>,
+) -> Measurements {
     let mut measurements = Measurements::default();
     let root = test_socket_dir::SplitDir::new();
     let config = root.path().join("config");
@@ -314,6 +453,17 @@ async fn lifecycle(interactive: bool, unrelated: usize, pin_after_stop: bool) ->
             ) * DAY_NS,
         )
         .unwrap();
+    let expected_hold = load.and_then(|load| load.expected_hold(build_info().0));
+    let ledger_runs = load
+        .map(|load| {
+            inject_load(
+                &core.storage_config().db_path,
+                load,
+                &run.to_string(),
+                "online-family",
+            )
+        })
+        .unwrap_or_default();
     // An attachment left behind by a failed archive cleanup. Register before
     // publishing the fixture file, just like the production attachment writer.
     let attachments = core.runtime.attachment_root().unwrap();
@@ -343,6 +493,27 @@ async fn lifecycle(interactive: bool, unrelated: usize, pin_after_stop: bool) ->
     };
     let mut stopped = 0;
     let mut confirmed = 0;
+    if let Some(reason) = expected_hold {
+        // The closure stage holds the family: the writer is never reached, nothing is
+        // stopped or sealed, and nothing is tombstoned.
+        for _ in 0..12 {
+            let report = measurements.tick(&core, due, unrelated > 0);
+            stopped += report.stopped_runs;
+            confirmed += report.confirmed;
+        }
+        assert_eq!((confirmed, stopped), (0, 0));
+        assert!(
+            measurements.reasons.contains(reason),
+            "{reason} not in {:?}",
+            measurements.reasons
+        );
+        assert_eq!((measurements.writer_ns, measurements.seal_ns), (0, 0));
+        let tombstones = db.tombstones().unwrap();
+        assert!(!tombstones.threads.contains("online-family"));
+        assert!(!tombstones.runs.contains(&run.to_string()));
+        core.shutdown().await.unwrap();
+        return measurements;
+    }
     for _ in 0..12 {
         let report = measurements.tick(&core, due, unrelated > 0);
         stopped += report.stopped_runs;
@@ -410,6 +581,10 @@ async fn lifecycle(interactive: bool, unrelated: usize, pin_after_stop: bool) ->
     let tombstones: TombstoneSet = db.tombstones().unwrap();
     assert!(tombstones.threads.contains("online-family"));
     assert!(tombstones.runs.contains(&run.to_string()));
+    assert!(ledger_runs.iter().all(|id| tombstones.runs.contains(id)));
+    if load.is_some() {
+        assert!(measurements.seal_ns > 0 || unrelated == 0);
+    }
     #[cfg(target_os = "linux")]
     assert!(
         !sdk_copy.exists(),
@@ -548,16 +723,16 @@ async fn lifecycle(interactive: bool, unrelated: usize, pin_after_stop: bool) ->
 
 #[tokio::test]
 async fn online_retention_bootstrap_terminal_family() {
-    lifecycle(false, 0, false).await;
+    lifecycle(false, 0, false, None).await;
 }
 #[tokio::test]
 async fn online_retention_bootstrap_idle_waiting_family() {
-    lifecycle(true, 0, false).await;
+    lifecycle(true, 0, false, None).await;
 }
 
 #[tokio::test]
 async fn online_retention_pin_after_idle_stop_never_auto_resumes() {
-    lifecycle(true, 0, true).await;
+    lifecycle(true, 0, true, None).await;
 }
 
 /// Synthetic, warm-cache workbench-host measurement; deliberately no wall-clock
@@ -565,10 +740,34 @@ async fn online_retention_pin_after_idle_stop_never_auto_resumes() {
 #[tokio::test]
 #[ignore = "manual host/foreground performance measurement"]
 async fn online_retention_host_measurement() {
+    let (new_build, ledger_l) = build_info();
+    eprintln!(
+        "retention_host build={} ledger_l={ledger_l}",
+        if new_build { "new" } else { "main" }
+    );
     for threads in [1_000, 2_000] {
-        for repetition in 0..6 {
-            let m = lifecycle(true, threads - 1, false).await;
-            eprintln!("retention_host threads={threads} repetition={repetition} {m:?}");
+        // The first is a0: no extra load, no ledger rows.
+        for load in [
+            None,
+            Some(HostLoad::A1),
+            Some(HostLoad::B),
+            Some(HostLoad::BPlus),
+        ] {
+            for repetition in 0..6 {
+                let m = lifecycle(true, threads - 1, false, load).await;
+                eprintln!(
+                    "retention_host load={load:?} threads={threads} repetition={repetition} {m:?}"
+                );
+                eprintln!(
+                    "RESULT host load={load:?} build={} threads={threads} repetition={repetition} host_ns={} seal_ns={} writer_ns={} foreground_extra_ns={} stop_ns={}",
+                    if new_build { "new" } else { "main" },
+                    m.host_ns,
+                    m.seal_ns,
+                    m.writer_ns,
+                    m.foreground_extra_ns,
+                    m.stop_ns
+                );
+            }
         }
     }
 }
