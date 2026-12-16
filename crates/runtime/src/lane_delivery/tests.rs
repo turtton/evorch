@@ -274,6 +274,41 @@ impl Fixture {
     async fn lead(&mut self) -> (RunId, Arc<Host>) {
         self.lead_with_memory(None).await
     }
+    /// A root conversation Worker on the lead's thread, with the authority the host gives a
+    /// plain chat root.
+    async fn worker_root(&mut self) -> (RunId, Arc<Host>) {
+        let authority = RunConfig {
+            interactive: true,
+            keep_alive: true,
+            conversation: true,
+            category: Some(config::agent_categories::CategoryId::Conversation.to_string()),
+            ..Default::default()
+        };
+        let root = self
+            .runtime
+            .delegate_chat(
+                "delivery-lead",
+                Role::Worker,
+                "work".into(),
+                authority.clone(),
+            )
+            .unwrap();
+        self.phase(root, AgentRunPhase::Waiting).await;
+        let host = Arc::new(Host {
+            target: LaneDeliveryTarget {
+                root_run_id: root,
+                generation: 1,
+                authority,
+            },
+            now: AtomicI64::new(100),
+            restores: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            deny: Mutex::new(None),
+        });
+        *self.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+        (root, host)
+    }
     async fn lead_with_memory(
         &mut self,
         memory: Option<crate::memory::MemoryBoundary>,

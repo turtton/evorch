@@ -27,6 +27,12 @@ pub(super) fn legacy_call() -> ScriptedResponse {
     call(CALL_ID, "lane_list", json!({}))
 }
 
+/// The same, for a root Worker, which has no lane tools: a call and result that every build
+/// before this one could make with an empty argument string.
+pub(super) fn worker_legacy_call() -> ScriptedResponse {
+    call(CALL_ID, "get_goal", json!({}))
+}
+
 /// The independent wire view of the boundary: each side carries its own build's
 /// definitions, the new side has the three tools added in one fixed run, and everything that
 /// was sent stays as sent.
@@ -135,6 +141,14 @@ pub(super) fn assert_transition(
 async fn non_handoff_reminder_tools_addition_keeps_history_and_reuses_prefix() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         non_handoff_restart(wire, Case::ReminderTools).await;
+    }
+}
+
+/// A root conversation Worker gains the same three tools in the same one boundary.
+#[tokio::test]
+async fn non_handoff_reminder_tools_addition_for_a_root_worker_keeps_history_and_reuses_prefix() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        non_handoff_restart(wire, Case::ReminderToolsWorker).await;
     }
 }
 

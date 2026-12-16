@@ -55,10 +55,21 @@ impl Run {
         Self::with_project_memory(false).await
     }
     async fn with_project_memory(with_memory: bool) -> Self {
+        Self::build(with_memory, false).await
+    }
+    /// A root conversation Worker, the root the desktop opens for a plain chat.
+    async fn worker() -> Self {
+        Self::build(false, true).await
+    }
+    async fn build(with_memory: bool, worker: bool) -> Self {
         let mut f = Fixture::new();
         let memory = with_memory
             .then(|| crate::memory::MemoryBoundary::capture(&f.config, "project").unwrap());
-        let (run, lead) = f.lead_with_memory(memory).await;
+        let (run, lead) = if worker {
+            f.worker_root().await
+        } else {
+            f.lead_with_memory(memory).await
+        };
         f.sql("INSERT OR IGNORE INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('delivery-lead',0,1,1,'runtime')");
         let host = Arc::new(ToolHost {
             owner: Mutex::new(lead.target.owner()),
@@ -263,6 +274,96 @@ async fn a_live_root_with_project_memory_can_manage_reminders() {
         "cancelled"
     );
     assert_eq!(r.read(id).state, ReminderState::Cancelled);
+}
+
+#[tokio::test]
+async fn a_root_conversation_worker_registers_lists_and_cancels_its_own_reminders() {
+    let mut r = Run::worker().await;
+    let tools =
+        r.f.model
+            .tool_names
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(run, _)| *run == r.run.to_string())
+            .unwrap()
+            .1
+            .clone();
+    let at = tools.iter().position(|name| name == SCHEDULE).unwrap();
+    assert_eq!(&tools[at..at + 3], [SCHEDULE, LIST, CANCEL]);
+
+    let scheduled = r
+        .ok(SCHEDULE, json!({"body": "check the build", "after": "30m"}))
+        .await;
+    let id = &scheduled["id"];
+    assert_eq!(scheduled["state"], "scheduled");
+    assert_eq!(
+        r.read(id).creator,
+        ReminderCreator::Agent {
+            run_id: r.run.to_string(),
+            role: "Worker".into()
+        }
+    );
+    let human = r.human("by-a-person", START + 2 * MIN);
+    let list = r.ok(LIST, json!({})).await;
+    assert_eq!(list["reminders"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        r.refused(CANCEL, json!({"reminder_id": human.id})).await["code"],
+        "unknown_reminder"
+    );
+    assert_eq!(r.read(id).state, ReminderState::Scheduled);
+    assert_eq!(
+        r.ok(CANCEL, json!({"reminder_id": id})).await,
+        json!({"id": id, "state": "cancelled"})
+    );
+    assert_eq!(r.read(id).state, ReminderState::Cancelled);
+}
+
+#[tokio::test]
+async fn a_reminder_a_root_worker_registered_reaches_it_and_it_can_still_manage_reminders() {
+    let mut r = Run::worker().await;
+    let scheduled = r
+        .ok(
+            SCHEDULE,
+            json!({"body": "look at the build", "after": "5m"}),
+        )
+        .await;
+    let due = START + MIN + 10;
+    r.host.now.store(due, Ordering::SeqCst);
+    assert_eq!(
+        r.writer().promote_due_reminders_page(due, false).unwrap(),
+        1
+    );
+    assert_eq!(
+        r.f.runtime.drive_lane_deliveries(THREAD).await.unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    r.f.phase(r.run, AgentRunPhase::Waiting).await;
+    assert_eq!(r.read(&scheduled["id"]).state, ReminderState::Delivered);
+    let record =
+        r.f.runtime
+            .delivery_store()
+            .unwrap()
+            .restore_record(r.run)
+            .unwrap()
+            .unwrap();
+    let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    let received = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[Scheduled agent reminder:")))
+        .count();
+    assert_eq!(received, 1);
+    // A delivered reminder is no longer listed, and the Worker can register another.
+    assert_eq!(
+        r.ok(LIST, json!({})).await["reminders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    r.ok(SCHEDULE, json!({"body": "next", "after": "10m"}))
+        .await;
 }
 
 #[tokio::test]
@@ -520,7 +621,7 @@ async fn an_archived_thread_takes_no_new_reminder_but_can_still_be_read_and_clea
 }
 
 #[tokio::test]
-async fn a_worker_root_neither_sees_nor_can_call_the_tools() {
+async fn a_worker_root_without_the_conversation_category_neither_sees_nor_can_call_the_tools() {
     let mut f = Fixture::new();
     f.sql("INSERT OR IGNORE INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('worker-thread',0,1,1,'runtime')");
     let worker = f
@@ -582,7 +683,15 @@ async fn a_worker_root_neither_sees_nor_can_call_the_tools() {
 
 #[tokio::test]
 async fn a_child_cannot_cancel_its_roots_reminder() {
-    let mut r = Run::new().await;
+    child_cannot_cancel(Run::new().await).await;
+}
+
+#[tokio::test]
+async fn a_child_cannot_cancel_its_root_workers_reminder() {
+    child_cannot_cancel(Run::worker().await).await;
+}
+
+async fn child_cannot_cancel(mut r: Run) {
     let reminder = r
         .ok(SCHEDULE, json!({"body": "agent", "after": "10m"}))
         .await;

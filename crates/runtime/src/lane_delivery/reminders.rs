@@ -39,16 +39,17 @@ impl AgentRuntime {
             .handle
             .recovery_reminder(thread.to_owned(), owner.root_run_id)?)
     }
-    pub(super) fn reminder_role(
+    /// Whether the saved root has a role a reminder may be delivered to: an Orchestrator, or a
+    /// conversation Worker that is not a lane's (the root `schedule_reminder` is offered to).
+    pub(super) fn reminder_delivery_role(
         &self,
         thread: &str,
         owner: &LaneDeliveryOwner,
-    ) -> Result<crate::Role, Refusal> {
+    ) -> Result<bool, Refusal> {
         let descriptor = self.reminder_root_descriptor(thread, owner)?;
-        Ok(
-            crate::Role::from_name(&descriptor.role)
-                .map_err(|_| LaneDeliveryNack::UnknownThread)?,
-        )
+        let role = crate::Role::from_name(&descriptor.role)
+            .map_err(|_| LaneDeliveryNack::UnknownThread)?;
+        Ok(delivery_role(role, &descriptor))
     }
 
     fn reminder_root_descriptor(
@@ -92,10 +93,27 @@ impl AgentRuntime {
         thread: &str,
         owner: &LaneDeliveryOwner,
     ) -> Result<bool, Refusal> {
+        self.reminder_root_classified(thread, owner, false)
+    }
+    /// [`Self::reminder_general_root_classified`] for delivery, which also accepts the
+    /// conversation Worker root an agent registered a reminder from.
+    pub(super) fn reminder_delivery_root_classified(
+        &self,
+        thread: &str,
+        owner: &LaneDeliveryOwner,
+    ) -> Result<bool, Refusal> {
+        self.reminder_root_classified(thread, owner, true)
+    }
+    fn reminder_root_classified(
+        &self,
+        thread: &str,
+        owner: &LaneDeliveryOwner,
+        workers: bool,
+    ) -> Result<bool, Refusal> {
         let descriptor = self.reminder_root_descriptor(thread, owner)?;
-        if crate::Role::from_name(&descriptor.role).map_err(|_| LaneDeliveryNack::UnknownThread)?
-            != crate::Role::Orchestrator
-        {
+        let role = crate::Role::from_name(&descriptor.role)
+            .map_err(|_| LaneDeliveryNack::UnknownThread)?;
+        if role != crate::Role::Orchestrator && !(workers && delivery_role(role, &descriptor)) {
             return Ok(false);
         }
         Ok(descriptor.restorable
@@ -203,7 +221,7 @@ impl AgentRuntime {
             .map_err(|_| LaneDeliveryNack::StorageFailed)?;
         let failure = if observed.project_id != r.project_id {
             Some(ReminderFailure::ProjectChanged)
-        } else if self.reminder_role(thread, &claim.owner)? != crate::Role::Orchestrator {
+        } else if !self.reminder_delivery_role(thread, &claim.owner)? {
             Some(ReminderFailure::IneligibleRootRole)
         } else if matches!(r.series, Some(ReminderSeries::Invalid { .. }))
             || r.series_aggregate(host.now_ns())
@@ -242,7 +260,7 @@ impl AgentRuntime {
             );
             return Err(LaneDeliveryNack::BindingConflict.into());
         }
-        if !self.reminder_general_root_classified(thread, &claim.owner)? {
+        if !self.reminder_delivery_root_classified(thread, &claim.owner)? {
             return Err(LaneDeliveryNack::UnknownThread.into());
         }
         store
@@ -250,6 +268,18 @@ impl AgentRuntime {
             .validate_reminder_claim(claim.clone(), host.now_ns())
             .map_err(reminder_storage_nack)?;
         Ok((observed, r))
+    }
+}
+
+fn delivery_role(role: crate::Role, descriptor: &crate::restore::RunRestoreDescriptor) -> bool {
+    match role {
+        crate::Role::Orchestrator => true,
+        crate::Role::Worker => {
+            descriptor.category.as_deref()
+                == Some(config::agent_categories::CategoryId::Conversation.as_str())
+                && descriptor.lane_scope.is_none()
+        }
+        _ => false,
     }
 }
 
@@ -339,9 +369,11 @@ impl crate::agent_loop::LoopState {
         // ordinary checkpoint may itself perform a host receipt write.
         crate::restore::persist_checkpoint(self).map_err(|_| LaneDeliveryNack::StorageFailed)?;
         let (observed, r) = runtime.with_reminder_claim_authority(host.as_ref(), claim, true)?;
-        if self.run_config().purpose != crate::RunPurpose::General
-            || self.run_role() != crate::Role::Orchestrator
-        {
+        if !crate::policy::reminder_root_shape(
+            self.run_role().name(),
+            self.run_config(),
+            self.task.parent.is_none(),
+        ) {
             return Err(LaneDeliveryNack::UnknownThread);
         }
         let now = host.now_ns();

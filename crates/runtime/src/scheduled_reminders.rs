@@ -9,14 +9,14 @@
 //! The model-facing schema carries no thread, project, creator, role, run or permission.
 //! The thread comes from the runtime's trusted binding of the calling root, and every
 //! call re-checks through the host that this run is still the thread's current General
-//! Orchestrator root, under the same retention admission and sidebar lease a human
+//! root (an Orchestrator, or a conversation Worker), under the same retention admission and sidebar lease a human
 //! registration takes. The clock is never part of a schema or a description: `now` is
 //! reported only in a result.
 
 use crate::agent_loop::LoopState;
 use crate::lane_delivery::{LaneDeliveryHost, ReminderThread};
 use crate::meta::DispatchResult;
-use crate::{AgentRuntime, Role, RunId};
+use crate::{AgentRuntime, RunId};
 use chrono::{DateTime, SecondsFormat, Utc};
 use providers::ToolSpec;
 use serde::Deserialize;
@@ -130,13 +130,14 @@ fn authorize(
     let denied = || {
         refuse(
             "not_authorized",
-            "Only the conversation's current root Orchestrator can manage its reminders.",
+            "Only the conversation's current root agent can manage its reminders.",
         )
     };
-    if state.task.parent.is_some()
-        || state.run_config().purpose != crate::RunPurpose::General
-        || state.run_role() != Role::Orchestrator
-    {
+    if !crate::policy::reminder_root_shape(
+        state.run_role().name(),
+        state.run_config(),
+        state.task.parent.is_none(),
+    ) {
         return Err(denied());
     }
     let run: RunId = state.caller_run_id();

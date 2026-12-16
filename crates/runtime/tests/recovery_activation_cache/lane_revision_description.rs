@@ -196,16 +196,41 @@ pub(super) enum Case {
     Revisions,
     ListClosed,
     ReminderTools,
+    /// The same three tools, joining a root conversation Worker's catalog.
+    ReminderToolsWorker,
     ReminderRecurrence,
 }
 
 /// Send under the predecessor catalog, stop, resume the same database under the current
 /// build and send again: the changed catalog is a one-request tools-only boundary.
 pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
+    let worker = matches!(case, Case::ReminderToolsWorker);
+    let (role, authority) = if worker {
+        (
+            Role::Worker,
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                category: Some(config::agent_categories::CategoryId::Conversation.to_string()),
+                ..Default::default()
+            },
+        )
+    } else {
+        (
+            Role::Orchestrator,
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+    };
     let legacy = match case {
         Case::Revisions => legacy_call(),
         Case::ListClosed => super::lane_list_closed_schema::legacy_call(),
         Case::ReminderTools => super::reminder_tools_schema::legacy_call(),
+        Case::ReminderToolsWorker => super::reminder_tools_schema::worker_legacy_call(),
         Case::ReminderRecurrence => super::reminder_recurrence_schema::legacy_call(),
     };
     let mut h = harness_with_wire(
@@ -233,7 +258,7 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
     let predecessor = Arc::new(wait_schema::PredecessorCatalog {
         lane_revisions: matches!(case, Case::Revisions),
         lane_list_closed: matches!(case, Case::ListClosed),
-        reminder_tools: matches!(case, Case::ReminderTools),
+        reminder_tools: matches!(case, Case::ReminderTools | Case::ReminderToolsWorker),
         reminder_recurrence: matches!(case, Case::ReminderRecurrence),
         ..Default::default()
     });
@@ -248,13 +273,9 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
     let run = old
         .delegate_chat(
             "wire-recovery-thread",
-            Role::Orchestrator,
+            role,
             "Original task".into(),
-            RunConfig {
-                interactive: true,
-                keep_alive: true,
-                ..Default::default()
-            },
+            authority.clone(),
         )
         .unwrap();
     let mut events = through_phase(&mut receiver, run, AgentRunPhase::Waiting).await;
@@ -265,20 +286,14 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
     let old_catalog = super::nullable_oracle::predecessor(match case {
         Case::Revisions => old_tools(&successor),
         Case::ListClosed => super::lane_list_closed_schema::old_tools(&successor),
-        Case::ReminderTools => super::reminder_tools_schema::old_tools(&successor),
+        Case::ReminderTools | Case::ReminderToolsWorker => {
+            super::reminder_tools_schema::old_tools(&successor)
+        }
         Case::ReminderRecurrence => super::reminder_recurrence_schema::old_tools(&successor),
     });
     let (new, _model, mut receiver) =
         process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
-    new.resume_chat(
-        run,
-        RunConfig {
-            interactive: true,
-            keep_alive: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    new.resume_chat(run, authority).unwrap();
     events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
     new.send_message(run, "Resume with current build".into())
         .unwrap();
@@ -302,13 +317,15 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
             &old_catalog,
             &successor,
         ),
-        Case::ReminderTools => super::reminder_tools_schema::assert_transition(
-            wire,
-            &requests,
-            3,
-            &old_catalog,
-            &successor,
-        ),
+        Case::ReminderTools | Case::ReminderToolsWorker => {
+            super::reminder_tools_schema::assert_transition(
+                wire,
+                &requests,
+                3,
+                &old_catalog,
+                &successor,
+            )
+        }
         Case::ReminderRecurrence => super::reminder_recurrence_schema::assert_transition(
             wire,
             &requests,

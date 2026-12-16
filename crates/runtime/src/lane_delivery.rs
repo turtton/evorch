@@ -1693,7 +1693,9 @@ impl AgentRuntime {
                 let authority =
                     self.check_reminder_thread(host.as_ref(), &scope.thread, &scope.owner, true)?;
                 if authority.project_id != project
-                    || !self.reminder_general_root(&scope.thread, &scope.owner)?
+                    || !self
+                        .reminder_delivery_root_classified(&scope.thread, &scope.owner)
+                        .map_err(Refusal::nack)?
                 {
                     return Err(LaneDeliveryNack::BindingConflict);
                 }

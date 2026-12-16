@@ -55,6 +55,15 @@ fn due(
     project: &'static str,
     operation: &str,
 ) -> (Arc<ReminderHost>, Reminder) {
+    due_by(f, target, project, operation, ReminderCreator::Human)
+}
+fn due_by(
+    f: &Fixture,
+    target: LaneDeliveryTarget,
+    project: &'static str,
+    operation: &str,
+    creator: ReminderCreator,
+) -> (Arc<ReminderHost>, Reminder) {
     f.sql("INSERT OR IGNORE INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('delivery-lead',0,1,1,'runtime')");
     let writer = f.storage.handle();
     let deadline = 100 + REMINDER_MIN_DELAY_NS;
@@ -63,7 +72,7 @@ fn due(
             NewReminder {
                 project_id: "project".into(),
                 thread_id: THREAD.into(),
-                creator: ReminderCreator::Human,
+                creator,
                 creation_key: operation.into(),
                 time: ReminderTime::Absolute(deadline),
                 body: "inspect the saved result".into(),
@@ -248,6 +257,77 @@ async fn scheduled_reminder_resumes_accepted_input_after_ack_only_when_unarchive
         .unwrap();
     let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
     assert_eq!(messages.iter().flat_map(|m|&m.content).filter(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[Scheduled reminder:"))).count(),1);
+}
+
+#[tokio::test]
+async fn a_conversation_worker_root_receives_an_agent_reminder_waiting_or_done() {
+    for done in [false, true] {
+        let mut f = Fixture::new();
+        let authority = RunConfig {
+            conversation: true,
+            interactive: !done,
+            keep_alive: !done,
+            category: Some(config::agent_categories::CategoryId::Conversation.to_string()),
+            ..Default::default()
+        };
+        let root = f
+            .runtime
+            .delegate_chat(THREAD, Role::Worker, "hello".into(), authority.clone())
+            .unwrap();
+        f.phase(
+            root,
+            if done {
+                AgentRunPhase::Done
+            } else {
+                AgentRunPhase::Waiting
+            },
+        )
+        .await;
+        let (host, r) = due_by(
+            &f,
+            LaneDeliveryTarget {
+                root_run_id: root,
+                generation: 0,
+                authority,
+            },
+            "project",
+            "worker-root",
+            ReminderCreator::Agent {
+                run_id: root.to_string(),
+                role: "Worker".into(),
+            },
+        );
+        let before = requests(&f);
+        delivered(&f).await;
+        assert_eq!(read(&host, &r).state, ReminderState::Delivered);
+        if done {
+            // The wake resumes the finished root, which then waits for its next input.
+            f.phase(root, AgentRunPhase::Waiting).await;
+            assert!(requests(&f) > before);
+        }
+        let record = f
+            .runtime
+            .delivery_store()
+            .unwrap()
+            .restore_record(root)
+            .unwrap()
+            .unwrap();
+        let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+        let received = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[Scheduled agent reminder:")))
+            .count();
+        assert_eq!(received, 1, "done={done}");
+        let tools = f.model.tool_names.lock().unwrap().clone();
+        let (_, last) = tools
+            .iter()
+            .rfind(|(run, _)| *run == root.to_string())
+            .unwrap();
+        for tool in ["schedule_reminder", "list_reminders", "cancel_reminder"] {
+            assert!(last.iter().any(|name| name == tool), "done={done} {tool}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
