@@ -191,9 +191,11 @@ impl LoopState {
         // keeps its SDK session's copy (see `publish_terminal_relay`).
         let followup = match (&snapshot, self.runtime()) {
             (crate::checkpoint::SnapshotReference::RunContext { receipt }, Some(runtime))
-                if self.run_state.phase() == event_bus::AgentRunPhase::Done =>
+                if self.task.parent.is_some()
+                    && self.run_state.phase() == event_bus::AgentRunPhase::Done =>
             {
-                runtime.sdk_followup_eligible(self.task.run_id, receipt)
+                !crate::restore::saved_history_is_redacted(&self.context.messages)
+                    && runtime.sdk_followup_eligible(self.task.run_id, receipt)
             }
             _ => false,
         };

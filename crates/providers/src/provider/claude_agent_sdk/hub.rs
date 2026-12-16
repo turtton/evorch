@@ -673,6 +673,55 @@ impl Drop for WorkDir {
     }
 }
 
+/// Whether nothing under a transcript copy's `config` directory looks like a credential. The
+/// SDK's copy holds what the model and the tools said before the host saved its own history with
+/// credentials redacted, so a copy that is kept for a later request must hold none. Nothing is
+/// rewritten: a copy that shows one, or that cannot be read whole (a link, an unreadable or
+/// oversized file), is not kept.
+async fn copy_holds_no_secret(config: PathBuf) -> bool {
+    /// The most that is read in all: a copy this large is not inspected, and so not kept.
+    const INSPECTION_LIMIT: u64 = 256 * 1024 * 1024;
+    fn inspect(dir: &Path, read: &mut u64, redactor: &secret_guard::SecretRedactor) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if meta.is_dir() {
+                if !inspect(&path, read, redactor) {
+                    return false;
+                }
+            } else if meta.is_file() {
+                *read += meta.len();
+                if *read > INSPECTION_LIMIT {
+                    return false;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return false;
+                };
+                if redactor.detect(&String::from_utf8_lossy(&bytes)).is_some() {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    tokio::task::spawn_blocking(move || {
+        let redactor = secret_guard::SecretRedactor::from_env();
+        inspect(&config, &mut 0, &redactor)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Ends a run's directory like [`RunDir::reclaim`], trying again a few times for the same
 /// reason as [`remove_with_retries`]. A directory that cannot be read ends nothing.
 async fn reclaim_with_retries(dir: &RunDir, end: End) {
@@ -1135,6 +1184,8 @@ impl Drop for RunSession {
                                         record_dir.read(),
                                         Ok(Some(on_disk)) if on_disk == expected
                                     )
+                                    && copy_holds_no_secret(record_dir.home_of(&expected).config_dir())
+                                        .await
                                     && record_dir.write(&released).is_ok()
                             }
                             None => false,

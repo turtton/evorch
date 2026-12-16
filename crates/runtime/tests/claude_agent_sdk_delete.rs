@@ -559,3 +559,69 @@ async fn a_request_that_waits_for_a_finished_run_finds_its_slot_and_scratch_free
     forget_run(RUN);
     wait_retired().await;
 }
+
+// Given: a finished run whose transcript copy holds a credential-shaped value (assembled here,
+//        never a real one), or a link, or cannot be read
+// When: the run is finished
+// Then: the copy is not kept, though the record and the stop are as a kept copy needs: the copy
+//       was written before the host redacted its own saved history
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_whose_copy_shows_a_credential_or_cannot_be_inspected_keeps_nothing() {
+    let rig = Rig::new().await;
+    let credential = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    for (run, plant) in [
+        ("finish-secret", 0),
+        ("finish-link", 1),
+        ("finish-clean", 2),
+    ] {
+        rig.client
+            .send(&rig.auth, &Rig::request(run, "hello"))
+            .await
+            .unwrap();
+        let run_dir = run_copy_dir(run).unwrap();
+        let config = run_dir.join("config");
+        match plant {
+            0 => std::fs::write(config.join("planted.txt"), format!("said {credential}")).unwrap(),
+            1 => std::os::unix::fs::symlink("planted.txt", config.join("planted-link")).unwrap(),
+            _ => {}
+        }
+        finish_run(run);
+        wait_retired().await;
+        assert_eq!(
+            run_dir.exists(),
+            plant == 2,
+            "{run}: only a copy that shows nothing and can be read whole is kept"
+        );
+        forget_run(run);
+        wait_retired().await;
+        assert!(!run_dir.exists());
+    }
+}
+
+// Given: a finished run whose copy was kept (its retirement is done)
+// When: its thread is deleted from a thread that is on no runtime
+// Then: the kept copy goes with the deletion, whichever way the runs' end marks were left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_deleted_on_no_runtime_after_a_run_kept_its_copy_removes_it() {
+    const RUN: &str = "finish-keep-delete-outside";
+    let rig = Rig::new().await;
+    rig.client
+        .send(&rig.auth, &Rig::request(RUN, "hello"))
+        .await
+        .unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    finish_run(RUN);
+    wait_retired().await;
+    assert_eq!(binding_json(&run_dir)["holder"], 0, "the copy was kept");
+
+    let (done, deleted) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        forget_run(RUN);
+        let _ = done.send(());
+    });
+    deleted.await.unwrap();
+    assert!(!run_dir.exists(), "the kept copy is gone");
+    assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+    assert_eq!(resident_trees(), 0);
+    wait_retired().await;
+}

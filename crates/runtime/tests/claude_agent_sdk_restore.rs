@@ -786,18 +786,68 @@ async fn ask_again(rig: &Rig, parent: RunId, child: RunId, text: &str) {
     sdk::wait_retired().await;
 }
 
-fn tool_ids(request: &Recorded) -> (Vec<String>, Vec<String>) {
-    let ids = claude_agent_sdk_support::continuity::message_ids(request);
-    let of = |kind: &str| {
-        let mut found: Vec<String> = ids
-            .iter()
-            .filter(|(seen, _)| seen == kind)
-            .map(|(_, id)| id.clone())
-            .collect();
-        found.sort();
-        found
-    };
-    (of("assistant:tool_use"), of("user:tool_result"))
+/// One tool call of a request and the result that answers it: the call's ID, the path it read,
+/// the ID the result names and the result's text.
+#[derive(Debug, PartialEq, Eq)]
+struct CallPair {
+    call_id: String,
+    path: String,
+    result_id: String,
+    result: String,
+}
+
+/// Every tool call of the request in order, each with the result that names its ID (the pairs
+/// are made by ID, so a swapped answer shows as a mismatch of content).
+fn call_pairs(request: &Recorded) -> Vec<CallPair> {
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for message in request.body["messages"].as_array().unwrap() {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => calls.push((
+                    block["id"].as_str().unwrap().to_owned(),
+                    block["input"]["path"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )),
+                Some("tool_result") => {
+                    let text = match &block["content"] {
+                        Value::String(text) => text.clone(),
+                        other => other
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect(),
+                    };
+                    results.push((block["tool_use_id"].as_str().unwrap().to_owned(), text));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        calls.len(),
+        results.len(),
+        "every call has exactly one result"
+    );
+    calls
+        .into_iter()
+        .map(|(call_id, path)| {
+            let mut answers = results.iter().filter(|(id, _)| *id == call_id);
+            let (result_id, text) = answers.next().expect("the call is answered").clone();
+            // The CLI appends its own reminder to a result; only the tool's text is the host's.
+            let result = text.split("\n<").next().unwrap_or_default().to_owned();
+            assert!(answers.next().is_none(), "{call_id} is answered once");
+            CallPair {
+                call_id,
+                path,
+                result_id,
+                result,
+            }
+        })
+        .collect()
 }
 
 fn read_paths(rig: &Rig) -> Vec<String> {
@@ -878,13 +928,21 @@ async fn a_finished_child_asked_again_resumes_its_session_and_the_next_turn_reus
         host_continuity_broken_with(resume, next, &instructions),
         None
     );
-    let (uses, results) = tool_ids(next);
+    let old_pairs = call_pairs(&question);
+    assert_eq!(old_pairs.len(), 1);
+    assert_eq!(old_pairs[0].path, "a.txt");
+    assert_eq!(old_pairs[0].result_id, old_pairs[0].call_id);
+    assert_eq!(old_pairs[0].result, "contents of a.txt");
+    let new_pairs = call_pairs(next);
+    assert_eq!(new_pairs.len(), 2, "a.txt once and b.txt once, in order");
     assert_eq!(
-        uses, results,
-        "every tool call is answered by its own result"
+        new_pairs[0], old_pairs[0],
+        "the earlier call keeps its ID and its own result"
     );
-    assert_eq!(uses.len(), 2, "a.txt once and b.txt once");
-    assert!(uses.windows(2).all(|pair| pair[0] != pair[1]));
+    assert_ne!(new_pairs[1].call_id, new_pairs[0].call_id);
+    assert_eq!(new_pairs[1].path, "b.txt");
+    assert_eq!(new_pairs[1].result_id, new_pairs[1].call_id);
+    assert_eq!(new_pairs[1].result, "contents of b.txt");
     assert_eq!(question.body["tools"], resume.body["tools"]);
     assert_eq!(resume.body["tools"], next.body["tools"]);
     assert!(
@@ -1381,6 +1439,58 @@ async fn a_child_stopped_during_a_follow_up_ends_its_copy_and_spares_its_parent(
 
     turn(&rig, &mut events, parent, "still here").await;
     assert_eq!(sdk::live_sessions(), 1);
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+/// A credential-shaped value, assembled here and never a real one.
+fn dummy_credential() -> String {
+    format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8")
+}
+
+// Given: a child whose SDK transcript copy comes to hold a credential-shaped value while it runs
+//        (the host stops a run whose response shows one, so the value is planted in the copy: what
+//        a copy that outlives the host's redaction of its own saved history would hold)
+// When: the child finishes naturally, everything else being as for a child that is kept
+// Then: its copy is not kept (the host's redacted history and the copy no longer agree): nothing of
+//       the child stays on disk and it cannot be asked again; the parent's own copy is untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_child_whose_copy_holds_a_credential_keeps_no_copy() {
+    const CHILD: &str = "CCCC-7011";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat("sdk-follow-7011", &opening("PPPP-7011"));
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let hold = rig.executed.hold_at(1);
+    let child = rig
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            child_prompt(CHILD),
+            child_config(),
+        )
+        .unwrap();
+    hold.reached().await;
+    let copy = sdk::run_copy_dir(&child.to_string()).unwrap();
+    std::fs::write(
+        copy.join("config/planted.txt"),
+        format!("the key is {}", dummy_credential()),
+    )
+    .unwrap();
+    hold.release();
+    assert_eq!(rig.finish(child).await, AgentRunPhase::Done);
+    sdk::wait_retired().await;
+
+    assert!(rig.copy_of(child).is_none(), "the SDK's copy was not kept");
+    assert!(!copy.exists(), "nothing of the child stays: {copy:?}");
+    assert_eq!(
+        rig.copy_dirs().len(),
+        1,
+        "only the parent's copy: {:?}",
+        rig.copy_dirs()
+    );
     stop(&rig, &mut events, parent).await;
     rig.settle().await;
     assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());

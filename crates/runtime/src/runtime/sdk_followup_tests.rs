@@ -229,3 +229,23 @@ async fn a_child_is_eligible_only_with_its_own_saved_snapshot_and_a_restorable_h
     unrestorable.non_restorable_reason = Some(OWNERSHIP_ONLY_UNRESTORABLE_REASON.into());
     assert_eq!(saved_child_history_restorable(false, &unrestorable), Ok(()));
 }
+
+// Given: a conversation that holds a credential-shaped value (assembled here, never a real one)
+//        and one that does not
+// When: the saved history is asked whether saving it redacts anything
+// Then: the first is, anywhere in a message, and the second is not
+#[test]
+fn a_history_that_saving_would_redact_does_not_match_its_sdk_copy() {
+    let message = |text: &str| providers::Message {
+        role: providers::Role::Assistant,
+        content: vec![providers::ContentBlock::Text { text: text.into() }],
+    };
+    let credential = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    assert!(!crate::restore::saved_history_is_redacted(&[message(
+        "an ordinary answer"
+    )]));
+    assert!(crate::restore::saved_history_is_redacted(&[
+        message("an ordinary answer"),
+        message(&format!("the key is {credential}")),
+    ]));
+}
