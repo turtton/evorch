@@ -382,23 +382,22 @@ fn usage_and_help_show_in_the_transcript_without_sending() {
 
 // Given: thr-1, whose run waits on the person, with "/" typed
 // When: Esc is pressed, then pressed again
-// Then: while the completions are open the composer offers neither Stop nor Queue;
-//       the first Esc hides them without stopping and brings both back; the second
-//       stops the run
+// Then: while the completions are open the button is Send, neither Stop nor Queue; the
+//       first Esc hides them without stopping and the button is Queue again (the draft is
+//       not empty, so it is never Stop); the second stops the run
 #[test]
 fn esc_hides_the_completions_before_it_stops_the_run() {
     let mut screen = composer();
-    let stops = |screen: &Screen| screen.harness.query_all_by_label("Stop").count();
     screen.type_message("/");
     screen.harness.get_by_label("/help");
-    let header_stops = stops(&screen);
     assert!(screen.harness.query_by_label("Queue").is_none());
+    assert!(screen.harness.query_by_label("Stop").is_none());
 
     screen.press(Key::Escape);
     screen.harness.run_steps(2);
     assert!(screen.harness.query_by_label("/help").is_none());
     assert!(screen.commands().is_empty());
-    assert_eq!(stops(&screen), header_stops + 1);
+    assert!(screen.harness.query_by_label("Stop").is_none());
     screen.harness.get_by_label("Queue");
 
     screen.press(Key::Escape);
@@ -1205,41 +1204,34 @@ fn is_disabled(screen: &Screen, label: &str) -> bool {
 
 // Given: thr-1 whose root waits on the person, then the same thread with its root done
 // When: the draft is empty, blank and a message
-// Then: a working root offers Stop and a Queue that follows the draft, with the hover words
-//       of both; a finished root offers a Send that follows the draft and no Stop or Queue
+// Then: a working root offers the one button as Stop while the draft is empty or blank and as
+//       Queue once it has words, each with its hover words; a finished root offers a Send that
+//       follows the draft and neither Stop nor Queue
 #[test]
 fn send_and_queue_follow_the_draft_and_the_run() {
     let mut screen = composer();
-    let stops = |screen: &Screen| screen.harness.query_all_by_label("Stop").count();
-    let working = stops(&screen);
-    assert!(working >= 1);
-    assert!(is_disabled(&screen, "Queue"));
+    assert_eq!(screen.harness.query_all_by_label("Stop").count(), 1);
+    assert!(!is_disabled(&screen, "Stop"));
+    assert!(screen.harness.query_by_label("Queue").is_none());
     assert!(screen.harness.query_by_label("Send").is_none());
-    screen.type_message("   ");
-    assert!(is_disabled(&screen, "Queue"));
-    screen.shared.lock().unwrap().drafts.clear();
-    screen.type_message("follow-up");
-    assert!(!is_disabled(&screen, "Queue"));
-    screen.harness.get_by_label("Queue").hover();
-    screen.harness.run_steps(6);
-    screen.harness.get_by_label("Queue as a follow-up (Enter)");
-    screen
-        .harness
-        .query_all_by_label("Stop")
-        .next_back()
-        .unwrap()
-        .hover();
+    screen.harness.get_by_label("Stop").hover();
     screen.harness.run_steps(6);
     screen
         .harness
         .get_by_label("Stop the run (Esc). Its subagents keep running until stopped separately.");
+    screen.type_message("   ");
+    assert_eq!(screen.harness.query_all_by_label("Stop").count(), 1);
+    screen.shared.lock().unwrap().drafts.clear();
+    screen.type_message("follow-up");
+    assert!(screen.harness.query_by_label("Stop").is_none());
+    assert!(!is_disabled(&screen, "Queue"));
+    screen.harness.get_by_label("Queue").hover();
+    screen.harness.run_steps(6);
+    screen.harness.get_by_label("Queue as a follow-up (Enter)");
 
     set_root_phase(&mut screen, RunPhase::Done);
     assert!(screen.harness.query_by_label("Queue").is_none());
-    assert!(
-        stops(&screen) < working,
-        "the composer's Stop goes with the root"
-    );
+    assert!(screen.harness.query_by_label("Stop").is_none());
     assert!(!is_disabled(&screen, "Send"));
     screen.shared.lock().unwrap().drafts.clear();
     screen.harness.run_steps(2);
@@ -1903,7 +1895,7 @@ fn follow_is_enabled(screen: &Screen) -> bool {
 // When: its shield is read and its dialog opened
 // Then: each state says where its value comes from, "Follow the global setting" is reachable and
 //       enabled only when the thread holds a setting, nothing is sent by looking, the shield never
-//       carries a "Carried over" tag, and the carried Yolo is warned about with the dialog closed
+//       carries a "Carried over" tag, and a carried Yolo is not warned of above the input
 #[test]
 fn the_shield_dialog_tells_following_own_and_carried_over_apart() {
     use SandboxEscalationMode::{Auto, Off, Yolo};
@@ -1958,7 +1950,13 @@ fn the_shield_dialog_tells_following_own_and_carried_over_apart() {
         assert!(review_sets(&mut screen).is_empty());
 
         let mut screen = review_screen(size, Auto, Some((Yolo, Inherited)));
-        screen.harness.get_by_label_contains(YOLO_NOTICE);
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains(YOLO_NOTICE)
+                .is_none(),
+            "the warning is the shield's and the dialog's, not a line above the input"
+        );
         assert!(
             screen
                 .harness
@@ -2070,36 +2068,6 @@ fn a_choice_in_the_dialog_pins_or_releases_this_thread_only() {
     assert_eq!(set.value, None);
 }
 
-// Given: thr-1 following a global Yolo, and thr-1 holding its own Yolo
-// When: each is drawn with the dialog closed
-// Then: neither warns of a carried Yolo (nobody was handed it); only the carried copy does
-#[test]
-fn a_yolo_that_was_not_carried_over_has_no_carried_over_warning() {
-    use SandboxEscalationMode::Yolo;
-    let size = egui::vec2(1440.0, 900.0);
-    let screen = review_screen(size, Yolo, None);
-    screen
-        .harness
-        .get_by_label("Sandbox review: Yolo, follows the global setting");
-    assert!(
-        screen
-            .harness
-            .query_by_label_contains(YOLO_NOTICE)
-            .is_none()
-    );
-    let screen = review_screen(
-        size,
-        SandboxEscalationMode::Auto,
-        Some((Yolo, ThreadReviewOrigin::Explicit)),
-    );
-    assert!(
-        screen
-            .harness
-            .query_by_label_contains(YOLO_NOTICE)
-            .is_none()
-    );
-}
-
 // Given: the focused composer, with the cut on screen being replaced and not
 // When: a file is dropped on it
 // Then: while it is replaced the file is not taken to be read and uploaded later: nothing is
@@ -2200,4 +2168,59 @@ fn a_key_is_drawn_in_the_first_frame_while_a_live_repaint_is_scheduled() {
     screen.harness.step();
     assert_eq!(screen.draft("thr-1"), "x");
     screen.harness.get_by_label_contains(SO_FAR);
+}
+
+// Given: thr-1 whose run works, and a follow-up queued with Enter
+// When: the core accepts it, so that the draft is empty and Queue has turned into Stop
+// Then: Stop is off for a moment, so that the second press of a double tap cannot stop the run;
+//       once the moment has passed it is on, and a press sends one StopChat
+#[test]
+fn the_button_stays_off_for_a_moment_after_a_send() {
+    let mut screen = composer();
+    screen.type_message("follow-up");
+    screen.harness.get_by_label("Queue");
+    screen.press(Key::Enter);
+    screen.accept("thr-1");
+    assert!(screen.harness.query_by_label("Queue").is_none());
+    assert!(is_disabled(&screen, "Stop"));
+
+    // The frames of the harness advance egui's time without waiting for it.
+    screen.harness.run_steps(8);
+    assert!(!is_disabled(&screen, "Stop"));
+    screen.harness.get_by_label("Stop").click();
+    let sent = screen.commands();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [
+                Command::Conversation(ConversationCommand::SendChat(_)),
+                Command::Execution(ExecutionCommand::StopChat(_))
+            ]
+        ),
+        "{sent:?}"
+    );
+}
+
+// Given: thr-1 whose run works, with words typed in the composer
+// When: Stop run is chosen in the conversation's More menu
+// Then: one StopChat for the run reaches the core and the draft is as it was
+#[test]
+fn the_more_menu_stops_the_run_and_keeps_the_draft() {
+    let mut screen = composer();
+    screen.type_message("keep these words");
+    screen.harness.get_by_label("More").click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Stop run").click();
+    let commands = screen.commands();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [Command::Execution(ExecutionCommand::StopChat(target))]
+                if target.thread.as_str() == "thr-1"
+                    && target.expected_root.as_str() == "run-1"
+                    && target.expected == workbench_protocol::commands::ObservedStop::RootOnly
+        ),
+        "{commands:?}"
+    );
+    assert_eq!(screen.draft("thr-1"), "keep these words");
 }

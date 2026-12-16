@@ -55,12 +55,11 @@ pub(in crate::core_client::conversation) struct Inline {
 pub(in crate::core_client::conversation) fn inline(
     width: f32,
     send: f32,
-    stop: f32,
     paste: f32,
     gap: f32,
     settings_open: bool,
 ) -> Inline {
-    let mut input = (width - send - gap - if stop > 0.0 { stop + gap } else { 0.0 }).max(0.0);
+    let mut input = (width - send - gap).max(0.0);
     let mut offer = |width: f32, reserve: f32| {
         if width <= 0.0 || input - width - gap < reserve {
             return false;
@@ -125,24 +124,20 @@ mod tests {
         for width_px in 280..=900 {
             let inner = width_px as f32 - 58.0;
             let width = inner + 2.0 * inline_side_reclaim(inner);
-            for send in [63.0, 74.0] {
-                for stop in [0.0, 48.0, 94.0] {
-                    for open in [false, true] {
-                        let row = inline(width, send, stop, 66.0, SP_1, open);
-                        let mandatory = send + SP_1 + if stop > 0.0 { stop + SP_1 } else { 0.0 };
-                        let optional = [row.settings, row.expand, row.paste]
-                            .into_iter()
-                            .zip([TOUCH_TARGET, TOUCH_TARGET, 66.0])
-                            .filter_map(|(on, w)| on.then_some(w + SP_1))
-                            .sum::<f32>();
-                        assert_eq!(row.input + mandatory + optional, width);
-                        if width - mandatory >= MIN_INLINE_INPUT {
-                            assert!(row.input >= MIN_INLINE_INPUT);
-                        }
-                        if row.expand || row.paste || row.settings && !open {
-                            assert!(row.input >= COMFORTABLE_INPUT);
-                        }
-                    }
+            let send = TOUCH_TARGET;
+            for open in [false, true] {
+                let row = inline(width, send, TOUCH_TARGET, SP_1, open);
+                let mandatory = send + SP_1;
+                let optional = [row.settings, row.expand, row.paste]
+                    .into_iter()
+                    .map(|on| if on { TOUCH_TARGET + SP_1 } else { 0.0 })
+                    .sum::<f32>();
+                assert_eq!(row.input + mandatory + optional, width);
+                if width - mandatory >= MIN_INLINE_INPUT {
+                    assert!(row.input >= MIN_INLINE_INPUT);
+                }
+                if row.expand || row.paste || row.settings && !open {
+                    assert!(row.input >= COMFORTABLE_INPUT);
                 }
             }
         }

@@ -2205,7 +2205,7 @@ async fn the_conversation_controls_stay_in_view_beside_a_screenful_of_features()
     };
     desktop.until(|d| in_window(d, "Stop")).await;
     assert!(in_window(&desktop, "Message"));
-    // The header and the composer both offer it; either sends the same command.
+    // With nothing typed, the composer's one button is the Stop.
     desktop
         .harness
         .get_all_by_label("Stop")
@@ -2892,7 +2892,7 @@ async fn a_stop_for_a_root_another_client_stopped_is_refused_and_the_next_press_
     let reason = gui::core_client::connection::STOP_TARGET_CHANGED;
     desktop.until(|d| status_is(d, reason)).await;
     // The window reads the session again, so it offers the Stop of what is left.
-    desktop.until(|d| d.shows("Stop subagents")).await;
+    desktop.until(|d| d.shows("Stop agents")).await;
     assert_eq!(desktop.commands, ["stop"], "no Stop is sent by itself");
     assert!(desktop.held_stops.is_empty());
     for run in [tree.child, tree.grandchild, tree.other] {
@@ -2901,7 +2901,7 @@ async fn a_stop_for_a_root_another_client_stopped_is_refused_and_the_next_press_
 
     // The person presses again, on what is shown now: it matches and takes the subtree.
     desktop.forward_stops = true;
-    press_stop(&mut desktop, "Stop subagents").await;
+    press_stop(&mut desktop, "Stop agents").await;
     for run in [tree.child, tree.grandchild] {
         assert_eq!(
             world.boot.runtime.wait(run).await.unwrap(),
@@ -2933,11 +2933,11 @@ async fn the_windows_stop_stops_the_root_and_then_the_subagents_it_then_shows() 
         world.boot.runtime.wait(world.lead).await.unwrap(),
         AgentRunPhase::Stopped
     );
-    desktop.until(|d| d.shows("Stop subagents")).await;
+    desktop.until(|d| d.shows("Stop agents")).await;
     for run in [tree.child, tree.grandchild, tree.other] {
         assert_eq!(phase_of(&world, run), AgentRunPhase::Running, "{run}");
     }
-    press_stop(&mut desktop, "Stop subagents").await;
+    press_stop(&mut desktop, "Stop agents").await;
     for run in [tree.child, tree.grandchild] {
         assert_eq!(
             world.boot.runtime.wait(run).await.unwrap(),

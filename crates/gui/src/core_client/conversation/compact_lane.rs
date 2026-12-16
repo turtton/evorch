@@ -1,15 +1,13 @@
 //! The one-column lane's disclosures. Viewport changes can clip or scroll the
 //! expanded content, but only a tap changes what is expanded.
-use egui::{Align, Id, Layout, Rect, Response, RichText, Sense, Ui, UiBuilder, vec2};
-use workbench_protocol::commands::ObservedStop;
+use egui::{Align, Id, Layout, Rect, Response, Sense, Ui, UiBuilder, vec2};
 use workbench_protocol::ids::ThreadId;
 
 pub(super) mod budget;
 
-use super::{Activity, StatusUsage, StopChat, stop_action, thread_phase, wall_text};
+use super::{Activity, StatusUsage, thread_phase, wall_text};
 use crate::core_client::cache::Cache;
 use crate::core_client::features::lanes::LaneCardView;
-use crate::core_client::shell::Effect;
 use crate::panes::phase_indicator::phase_circle;
 use crate::theme::widgets::{accessible, badge, ghost, icon_text};
 use crate::theme::{icons, text::muted, tokens::*};
@@ -40,8 +38,7 @@ pub(super) fn enabled(ui: &Ui, cache: &Cache, thread: &ThreadId) -> bool {
             .is_some_and(|view| view.lane)
 }
 
-/// A single touch target with passive chips. An adjacent action (such as Stop)
-/// is its own target, so it cannot also toggle the disclosure.
+/// A single touch target with passive chips.
 pub(in crate::core_client) fn disclosure(
     ui: &mut Ui,
     label: &str,
@@ -92,57 +89,17 @@ pub(in crate::core_client) fn warning_chip(ui: &mut Ui, label: &str, meaning: &s
     badge(ui, label, p.WARNING_FG, p.WARNING_SURFACE).on_hover_text(meaning);
 }
 
-pub(super) fn stop_label(stop: &StopChat) -> &'static str {
-    match stop.expected {
-        ObservedStop::RootOnly => "Stop",
-        _ => "Stop agents",
-    }
-}
-
-pub(super) fn action_width(ui: &Ui, label: &str) -> f32 {
-    let text = egui::WidgetText::from(label).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Button,
-    );
-    (text.size().x + 2.0 * ui.spacing().button_padding.x).max(TOUCH_TARGET)
-}
-
-pub(super) fn stop(ui: &mut Ui, stop: Option<&StopChat>, enabled: bool, effects: &mut Vec<Effect>) {
-    if let Some(stop) = stop {
-        let button = egui::Button::new(RichText::new(stop_label(stop)).color(palette().ERROR_FG))
-            .fill(palette().ERROR_SURFACE)
-            .min_size(egui::Vec2::splat(TOUCH_TARGET));
-        let key = Id::unique(("compact-lane-stop", &stop.thread));
-        let frame = ui.ctx().cumulative_frame_nr();
-        if ui.add_enabled(enabled, button).clicked()
-            && ui.data_mut(|data| {
-                if data.get_temp::<u64>(key) == Some(frame) {
-                    return false;
-                }
-                data.insert_temp(key, frame);
-                true
-            })
-        {
-            effects.push(Effect::send(stop_action(stop)));
-        }
-    }
-}
-
 pub(super) fn lane_summary(
     ui: &mut Ui,
     card: Option<&LaneCardView<'_>>,
     phase: Option<ThreadRunPhase>,
     stalled: bool,
     open: &mut bool,
-    trailing: impl FnOnce(&mut Ui),
 ) {
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), TOUCH_TARGET),
         Layout::right_to_left(Align::Center),
         |ui| {
-            trailing(ui);
             let label = if *open {
                 "Hide lane details"
             } else {

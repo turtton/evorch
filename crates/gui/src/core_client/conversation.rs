@@ -56,6 +56,7 @@ mod discord_approval;
 mod eval_approval;
 mod mentions;
 mod new_chat;
+mod primary_action;
 mod queue;
 mod review;
 mod skills;
@@ -578,7 +579,6 @@ pub fn show(
                             phase,
                             stalled,
                             &mut open.header,
-                            |ui| compact_lane::stop(ui, stop.as_ref(), !io.sync_shown, effects),
                         );
                     }
                 }
@@ -1112,8 +1112,22 @@ fn header(
                 phase_circle(ui, thread_phase(io.cache, thread, root, activity));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let more = ui.menu_button(icons::DOTS_THREE, |ui| {
+                        // Stops the run and leaves the draft as it is.
+                        if let Some(stop) = stop {
+                            let label = stop_run_label(stop);
+                            let item = ui.add_enabled(
+                                !io.sync_shown,
+                                egui::Button::new(icons::with_icon(icons::STOP, label)),
+                            );
+                            accessible(&item, label);
+                            if item.clicked() {
+                                effects.push(Effect::send(stop_action(stop)));
+                                ui.close();
+                            }
+                        }
                         if !room_for_context {
-                            let context = ui.button(icons::with_icon(icons::STACK, "Agent context"));
+                            let context =
+                                ui.button(icons::with_icon(icons::STACK, "Agent context"));
                             accessible(&context, "Agent context");
                             if context.clicked() {
                                 effects.push(Effect::OpenContext(ContextTarget::LatestOf(
@@ -1122,7 +1136,8 @@ fn header(
                                 ui.close();
                             }
                         }
-                        let sooner = ui.button(icons::with_icon(icons::QUEUE, "Send queued sooner"));
+                        let sooner =
+                            ui.button(icons::with_icon(icons::QUEUE, "Send queued sooner"));
                         accessible(&sooner, "Send queued sooner");
                         // The name stays short; the description is for assistive technology, and
                         // is set every frame, not only while the item is hovered.
@@ -1154,21 +1169,9 @@ fn header(
                             .on_hover_text("Context this thread's run received")
                             .clicked()
                     {
-                        effects.push(Effect::OpenContext(ContextTarget::LatestOf(
-                            thread.clone(),
-                        )));
+                        effects.push(Effect::OpenContext(ContextTarget::LatestOf(thread.clone())));
                     }
-                    if let Some(stop) = stop.filter(|stop| !compact_lane && stop.expected == ObservedStop::RootOnly) {
-                        if ui
-                            .add_enabled(!io.sync_shown, stop_button())
-                            .on_hover_text(
-                                "Stop the run. Its subagents keep running until stopped separately.",
-                            )
-                            .clicked()
-                        {
-                            effects.push(Effect::send(stop_action(stop)));
-                        }
-                    } else if !activity.root_active
+                    if !activity.root_active
                         && io.cache.threads.contains_key(thread.as_str())
                         && ui
                             .add_enabled(
@@ -1291,8 +1294,12 @@ fn lane_card(
     }
 }
 
-fn stop_button() -> egui::Button<'static> {
-    egui::Button::new(RichText::new("Stop").color(palette().ERROR_FG)).fill(palette().ERROR_SURFACE)
+/// The name of the More menu's item that stops what `stop` stops.
+pub(super) fn stop_run_label(stop: &StopChat) -> &'static str {
+    match stop.expected {
+        ObservedStop::RootOnly => "Stop run",
+        ObservedStop::Subagents { .. } => "Stop agents",
+    }
 }
 
 /// The click carries what was shown, built in the frame the button was drawn.
@@ -2126,10 +2133,9 @@ mod tests {
     }
 
     // Given: a thread whose current root was stopped while two subagents still run
-    // Then: the status line no longer counts them, while Stop subagents is still offered and
-    //       enabled, which the same count drives
+    // Then: the status line no longer counts them (the composer's Stop agents carries the count)
     #[test]
-    fn running_subagents_have_no_count_label_but_still_enable_stop() {
+    fn running_subagents_have_no_count_label_in_the_status_line() {
         let now = Instant::now();
         let cache = cache(&[("current", None, "cancelled")]);
         for running_children in [1, 2] {
@@ -2141,18 +2147,6 @@ mod tests {
             let harness = strip(&cache, 600.0, activity, None, now);
             assert!(harness.query_by_label_contains("subagent").is_none());
             assert!(harness.query_by_label_contains("running").is_none());
-            let mut stop = Harness::builder()
-                .allow_missing_glyphs()
-                .build_ui(move |ui| {
-                    crate::panes::transcript_widgets::stop_button(ui, true, running_children);
-                });
-            stop.run();
-            assert!(
-                !stop
-                    .get_by_label("Stop subagents")
-                    .accesskit_node()
-                    .is_disabled()
-            );
         }
     }
 

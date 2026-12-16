@@ -109,6 +109,16 @@ pub struct FieldReport {
     pub content_height: f32,
 }
 
+/// The picture of a round button of the page. The page draws it as an SVG made with DOM calls
+/// (no style attribute, no inline markup), so the page's policy is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Send,
+    Queue,
+    Stop,
+    Paste,
+}
+
 /// A button of the page that does not take the keyboard from the field that has it (its
 /// `pointerdown` is cancelled, as the focus moves on `mousedown`).
 #[derive(Debug, Clone)]
@@ -116,12 +126,19 @@ pub struct ButtonSpec<'a> {
     pub key: &'a str,
     pub rect: Rect,
     pub shown: Rect,
+    /// The accessible name and the tooltip; with an `icon` it is also the whole of the text.
     pub label: &'a str,
     pub enabled: bool,
     pub primary: bool,
     pub look: Look,
     /// Pressing it reads the clipboard into this field, at the caret.
     pub paste_into: Option<&'a str>,
+    /// A round button of this picture instead of the label's text.
+    pub icon: Option<Icon>,
+    /// Drawn in the colours of a stop.
+    pub danger: bool,
+    /// A count on the corner of the button.
+    pub badge: Option<usize>,
 }
 
 /// A key of an element that a pane asks for.
@@ -469,6 +486,13 @@ pub fn composing(ctx: &egui::Context, key: &str) -> bool {
 pub fn button(ui: &mut Ui, spec: Button<'_>, size: egui::Vec2) -> bool {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let host = host().expect("a button is drawn only where the page's elements exist");
+    let mut look = Look::field();
+    if spec.danger {
+        let p = tokens::palette();
+        look.fill = p.ERROR_SURFACE;
+        look.text = p.ERROR_FG;
+        look.border = p.ERROR_FG;
+    }
     host.button(&ButtonSpec {
         key: spec.key,
         rect,
@@ -476,8 +500,11 @@ pub fn button(ui: &mut Ui, spec: Button<'_>, size: egui::Vec2) -> bool {
         label: spec.label,
         enabled: spec.enabled,
         primary: spec.primary,
-        look: Look::field(),
+        look,
         paste_into: spec.paste_into,
+        icon: spec.icon,
+        danger: spec.danger,
+        badge: spec.badge,
     })
 }
 
@@ -488,6 +515,9 @@ pub struct Button<'a> {
     pub enabled: bool,
     pub primary: bool,
     pub paste_into: Option<&'a str>,
+    pub icon: Option<Icon>,
+    pub danger: bool,
+    pub badge: Option<usize>,
 }
 
 /// The line height of the page's inputs, as a multiple of their font size.
@@ -496,6 +526,11 @@ pub const LINE_HEIGHT: f32 = 1.4;
 /// The height of a field of `rows` lines of text with the padding of [`Look::field`].
 pub fn field_height(rows: f32) -> f32 {
     rows * WEB_INPUT_FONT * LINE_HEIGHT + 2.0 * (SP_2 + STATUS_STROKE)
+}
+
+/// The size of the page's round, icon-only button: a touch target on both sides.
+pub fn round_button_size() -> egui::Vec2 {
+    vec2(TOUCH_TARGET, TOUCH_TARGET)
 }
 
 /// The size of the page's button for `label`: its text and the padding of a touch target.

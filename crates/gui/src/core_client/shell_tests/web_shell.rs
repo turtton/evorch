@@ -1171,7 +1171,8 @@ fn compact_lane_keeps_send_warnings_outside_the_disclosures() {
         let send = dom.button("composer-send").expect("Send");
         assert_eq!(input.shown, input.rect);
         assert_eq!(send.shown, send.rect);
-        for notice in ["Starts in Yolo.", "Re-attach 1 image", "Re-attach 1 file"] {
+        assert!(painted_text_bounds(&screen, "Starts in Yolo.").is_none());
+        for notice in ["Re-attach 1 image", "Re-attach 1 file"] {
             let (rect, clip) = painted_text_bounds(&screen, notice).unwrap();
             assert!(
                 clip.contains_rect(rect) && rect.bottom() <= input.rect.top(),
@@ -1489,13 +1490,13 @@ fn a_short_touch_view_can_reach_the_end_of_a_long_question_above_the_composer() 
 }
 
 #[test]
-fn the_yolo_warning_is_painted_above_the_composer_in_a_short_touch_view() {
-    check_yolo_warning_in_a_short_touch_view(false);
+fn the_composer_and_its_one_button_stay_usable_in_a_short_touch_view() {
+    check_composer_in_a_short_touch_view(false);
 }
 
 #[test]
-fn the_lane_yolo_warning_and_send_fit_above_a_landscape_keyboard() {
-    check_yolo_warning_in_a_short_touch_view(true);
+fn the_lane_composer_and_send_fit_above_a_landscape_keyboard() {
+    check_composer_in_a_short_touch_view(true);
 }
 
 #[test]
@@ -1513,7 +1514,6 @@ fn the_first_stop_tap_works_after_the_lane_status_row_loses_room() {
         shared.cache.runs.get_mut("run-1").unwrap().phase = RunPhase::Running;
     });
     screen.settle();
-    dom.type_text("composer", "hello");
     for (before, after) in [(275.0, 235.0), (260.0, 220.0)] {
         screen.harness.set_size(egui::vec2(844.0, before));
         screen.harness.run();
@@ -1530,14 +1530,16 @@ fn the_first_stop_tap_works_after_the_lane_status_row_loses_room() {
                     .is_none()
             );
         }
-        let button = screen.harness.get_by_label("Stop").rect();
-        assert_eq!(screen.harness.query_all_by_label("Stop").count(), 1);
-        assert!(button.height() >= 44.0 && button.width() >= 44.0 && button.bottom() <= after);
-        let at = button.center();
-        screen.harness.hover_at(at);
-        screen.harness.drag_at(at);
-        screen.harness.run();
-        screen.harness.drop_at(at);
+        // The one button of an empty draft is Stop, in the page, whatever the room left.
+        let button = dom.button("composer-send").unwrap();
+        assert_eq!(button.label, "Stop");
+        assert!(button.enabled && button.danger && button.rect == button.shown);
+        assert!(
+            button.rect.height() >= 44.0
+                && button.rect.width() >= 44.0
+                && button.rect.bottom() <= after
+        );
+        dom.press_button("composer-send");
         let sent = screen.settle();
         assert_eq!(
             commands(&sent)
@@ -1558,7 +1560,7 @@ fn the_lane_inline_composer_keeps_its_editor_and_essential_actions() {
 }
 
 #[test]
-fn the_lane_inline_composer_fits_queue_and_stop_agents_together() {
+fn the_lane_inline_composer_keeps_stop_agents_in_its_one_button() {
     check_lane_inline_composer(true);
 }
 
@@ -1610,38 +1612,40 @@ fn check_lane_inline_composer(subagents: bool) {
     });
     dom.type_text("composer", "続けてください");
     screen.harness.run();
-    screen.harness.get_by_label("Message settings").click();
-    screen.harness.run();
-    screen.harness.get_by_label_contains("Role:");
     let label = if subagents { "Stop agents" } else { "Stop" };
-    for (width, height) in [(320.0, 220.0), (360.0, 200.0), (320.0, 220.0)] {
+    for (width, height) in [(320.0, 170.0), (360.0, 160.0), (320.0, 170.0)] {
         screen.harness.set_size(egui::vec2(width, height));
         screen.harness.run();
         let message = dom.field("composer").unwrap();
         let send = dom.button("composer-send").unwrap();
-        let stop = screen.harness.get_by_label(label).rect();
         assert_eq!(message.rect, message.shown);
         assert!(
             message.shown.width() >= 96.0,
             "Message at {width}×{height}: {message:?}"
         );
         assert_eq!(send.rect, send.shown);
-        assert!(send.enabled && send.label == "Queue");
-        assert!(send.rect.top() < message.rect.bottom());
-        assert_eq!(screen.harness.query_all_by_label(label).count(), 1);
-        assert!(stop.height() >= 44.0 && stop.width() >= 44.0 && stop.bottom() <= height);
-        let (warning, clip) = painted_text_bounds(&screen, "Starts in Yolo.").unwrap();
-        assert!(clip.contains_rect(warning) && warning.bottom() <= message.rect.top());
+        assert!(send.enabled && send.label == "Queue" && !send.danger);
+        assert!(send.rect.width() >= 44.0 && send.rect.height() >= 44.0);
+        assert!(send.rect.top() < message.rect.bottom() && send.rect.bottom() <= height);
+        assert!(painted_text_bounds(&screen, "Starts in Yolo.").is_none());
         screen.harness.run_steps(2);
         assert_eq!(dom.field("composer").unwrap().shown, message.shown);
         assert_eq!(dom.button("composer-send").unwrap().shown, send.shown);
-        assert_eq!(screen.harness.get_by_label(label).rect(), stop);
-        if subagents && width == 320.0 {
-            assert!(screen.harness.query_by_label_contains("Role:").is_none());
-        }
+        // With nothing typed the same place is the Stop of the run (or of its agents, with
+        // their count), as large and as far inside the window.
+        dom.set_value("composer", "");
+        screen.harness.run_steps(2);
+        let stop = dom.button("composer-send").unwrap();
+        assert_eq!(stop.label, label);
+        assert!(stop.enabled && stop.danger && stop.rect == stop.shown);
+        assert_eq!(stop.badge, subagents.then_some(1));
+        assert!(stop.rect.width() >= 44.0 && stop.rect.height() >= 44.0);
+        assert!(stop.rect.bottom() <= height, "{width}×{height}: {stop:?}");
+        dom.set_value("composer", "続けてください");
+        screen.harness.run_steps(2);
     }
     if subagents {
-        screen.harness.set_size(egui::vec2(280.0, 220.0));
+        screen.harness.set_size(egui::vec2(180.0, 180.0));
         screen.harness.run();
         assert!(dom.field("composer").unwrap().shown.width() < 96.0);
         let queue = dom.button("composer-send").unwrap();
@@ -1761,10 +1765,7 @@ fn the_compact_lane_settles_after_keyboard_height_changes_without_another_input(
             (
                 dom.field("composer").unwrap().shown,
                 dom.button("composer-send").map(|b| (b.shown, b.enabled)),
-                screen
-                    .harness
-                    .query_by_label("Stop")
-                    .map(|stop| stop.rect()),
+                dom.button("composer-send").map(|button| button.label),
                 painted_text_bounds(screen, "Blocking"),
             )
         };
@@ -1794,40 +1795,45 @@ fn the_compact_lane_settles_after_keyboard_height_changes_without_another_input(
                     send.height() >= 44.0 && send.bottom() <= h,
                     "{width}×{h}: {send:?}"
                 );
-                if yolo {
-                    let (warning, clip) = painted_text_bounds(&screen, "Starts in Yolo.").unwrap();
-                    assert!(clip.contains_rect(warning) && warning.bottom() <= state.0.top());
-                }
+                assert!(painted_text_bounds(&screen, "Starts in Yolo.").is_none());
             }
-            if restored {
-                assert!(state.2.is_none(), "a stopped lane does not have Stop");
-            } else if h >= 155.0 {
-                let stop = state
-                    .2
-                    .unwrap_or_else(|| panic!("missing Stop at {width}×{h}, open={open}"));
-                assert_eq!(screen.harness.query_all_by_label("Stop").count(), 1);
-                assert!(stop.width() >= 44.0 && stop.height() >= 44.0 && stop.bottom() <= h);
-                screen.harness.hover_at(stop.center());
-                screen.harness.drag_at(stop.center());
-                screen.harness.run();
-                screen.harness.drop_at(stop.center());
-                let sent = screen.settle();
-                assert_eq!(
-                    commands(&sent)
-                        .iter()
-                        .filter(|command| {
-                            matches!(command, Command::Execution(ExecutionCommand::StopChat(_)))
-                        })
-                        .count(),
-                    1,
-                    "first Stop tap at {width}×{h}, open={open}",
-                );
+            if h >= 155.0 {
+                let label = state.2.as_deref();
+                if restored {
+                    assert_eq!(label, Some("Send"), "a stopped lane has no Stop");
+                } else if !draft.trim().is_empty() {
+                    assert_ne!(label, Some("Stop"), "a draft with words is never Stop");
+                } else {
+                    let stop = dom
+                        .button("composer-send")
+                        .unwrap_or_else(|| panic!("missing Stop at {width}×{h}, open={open}"));
+                    assert_eq!(stop.label, "Stop");
+                    assert!(stop.enabled && stop.danger && stop.rect == stop.shown);
+                    assert!(
+                        stop.rect.width() >= 44.0
+                            && stop.rect.height() >= 44.0
+                            && stop.rect.bottom() <= h,
+                        "{width}×{h}: {stop:?}"
+                    );
+                    dom.press_button("composer-send");
+                    let sent = screen.settle();
+                    assert_eq!(
+                        commands(&sent)
+                            .iter()
+                            .filter(|command| {
+                                matches!(command, Command::Execution(ExecutionCommand::StopChat(_)))
+                            })
+                            .count(),
+                        1,
+                        "first Stop tap at {width}×{h}, open={open}",
+                    );
+                }
             }
         }
     }
 }
 
-fn check_yolo_warning_in_a_short_touch_view(lane: bool) {
+fn check_composer_in_a_short_touch_view(lane: bool) {
     use crate::theme::tokens::TOUCH_TARGET;
     use workbench_protocol::namespaces::{
         ConversationCommand, settings::SandboxEscalationMode, workspace::NewThreadReview,
@@ -1861,7 +1867,7 @@ fn check_yolo_warning_in_a_short_touch_view(lane: bool) {
     screen.harness.run_steps(4);
 
     // Accessibility bounds alone include labels under a ScrollArea's clip. Inspect the
-    // renderer's real clip together with the warning glyphs before sending anything.
+    // renderer's real clip together with the painted glyphs before sending anything.
     let sizes: &[(f32, f32)] = if lane {
         &[(844.0, 205.0), (844.0, 155.0)]
     } else {
@@ -1876,15 +1882,14 @@ fn check_yolo_warning_in_a_short_touch_view(lane: bool) {
     for &(width, height) in sizes {
         screen.harness.set_size(egui::vec2(width, height));
         screen.harness.run_steps(6);
-        let warning = painted_text_bounds(&screen, "Starts in Yolo.");
-        let (rect, clip) = warning.unwrap_or_else(|| panic!("no warning painted at {height}"));
+        assert!(
+            painted_text_bounds(&screen, "Starts in Yolo.").is_none(),
+            "the Yolo warning is the shield's, not a line above the input"
+        );
         let input = screen.harness.get_by_label("Message").rect();
         assert!(
-            clip.contains_rect(rect)
-                && rect.top() >= 0.0
-                && rect.bottom() <= height
-                && rect.bottom() <= input.top(),
-            "warning at {height}: {rect:?}, clip={clip:?}, input={input:?}"
+            input.top() >= 0.0 && input.bottom() <= height + 1.0,
+            "input at {height}: {input:?}"
         );
         let question = painted_text_bounds(&screen, "Question for you");
         if height >= 220.0 {
@@ -1895,8 +1900,8 @@ fn check_yolo_warning_in_a_short_touch_view(lane: bool) {
         }
         if let Some((_, question_clip)) = question {
             assert!(
-                !question_clip.is_positive() || question_clip.bottom() <= rect.top(),
-                "question viewport {question_clip:?} overlaps the warning at {height}: {rect:?}"
+                !question_clip.is_positive() || question_clip.bottom() <= input.top(),
+                "question viewport {question_clip:?} overlaps the input at {height}: {input:?}"
             );
         }
         if lane {
@@ -1907,22 +1912,21 @@ fn check_yolo_warning_in_a_short_touch_view(lane: bool) {
             );
             if let Some(summary) = screen.harness.query_by_label("Show lane details") {
                 assert!(
-                    summary.rect().bottom() <= rect.top(),
-                    "lane summary overlaps the warning at {height}"
+                    summary.rect().bottom() <= input.top(),
+                    "lane summary overlaps the input at {height}"
                 );
             }
             if let Some((blocking, clip)) = painted_text_bounds(&screen, "Blocking") {
                 assert!(
-                    clip.contains_rect(blocking) && blocking.bottom() <= rect.top(),
-                    "blocking question overlaps the warning at {height}: {blocking:?}"
+                    clip.contains_rect(blocking) && blocking.bottom() <= input.top(),
+                    "blocking question overlaps the input at {height}: {blocking:?}"
                 );
             }
-            screen.harness.get_by_label("Stop");
         }
     }
 
     if lane {
-        // If even the one-row fallback cannot fit next to the full warning,
+        // If even the one-row fallback cannot fit the editor,
         // a focused editor must not bypass the disabled Send via Enter.
         screen.harness.set_size(egui::vec2(844.0, 105.0));
         screen.harness.run_steps(6);
@@ -1937,7 +1941,8 @@ fn check_yolo_warning_in_a_short_touch_view(lane: bool) {
     let send = screen.harness.get_by_label("Send").rect().center();
     screen.harness.hover_at(send);
     screen.harness.drag_at(send);
-    screen.harness.run();
+    // A tooltip's fade keeps frames coming; the press must not outlast a click.
+    screen.harness.run_steps(1);
     screen.harness.drop_at(send);
     let sent = screen.settle();
     assert!(commands(&sent).iter().any(|command| matches!(command,
@@ -1989,7 +1994,7 @@ fn a_restored_inputs_missing_attachments_are_visible_in_a_short_touch_view() {
 }
 
 #[test]
-fn question_and_queue_leave_room_for_both_composer_notices_and_send() {
+fn question_and_queue_leave_room_for_the_composer_notice_and_send() {
     use workbench_protocol::namespaces::{
         ConversationCommand, settings::SandboxEscalationMode, workspace::NewThreadReview,
     };
@@ -2042,7 +2047,8 @@ fn question_and_queue_leave_room_for_both_composer_notices_and_send() {
         assert_eq!(input.shown, input.rect, "textarea clipped at {height}");
         assert_eq!(send.shown, send.rect, "Send clipped at {height}");
         assert!(viewport.contains_rect(input.rect) && viewport.contains_rect(send.rect));
-        for notice in ["Starts in Yolo.", "Re-attach 1 image"] {
+        assert!(painted_text_bounds(&screen, "Starts in Yolo.").is_none());
+        for notice in ["Re-attach 1 image"] {
             let (rect, clip) = painted_text_bounds(&screen, notice)
                 .unwrap_or_else(|| panic!("no {notice} painted at {height}"));
             for label in ["Question for you", "Restore", preview] {
@@ -3252,3 +3258,38 @@ mod link_pr {
 }
 mod input;
 mod live;
+
+// Given: a lane on a phone, its details folded so that the conversation's own More row is out of
+//        sight, a run that works and words typed in the composer
+// When: Stop run is chosen in the top bar's More list
+// Then: one StopChat reaches the core and the draft is as it was
+#[test]
+fn the_top_bars_more_list_stops_the_run_and_keeps_the_draft() {
+    use workbench_protocol::namespaces::ExecutionCommand;
+
+    let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+    let mut screen = web_screen_from(PHONE, web, |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+        shared.cache.questions.clear();
+        shared.cache.approvals.clear();
+        shared.cache.runs.get_mut("run-1").unwrap().phase = RunPhase::Running;
+    });
+    screen.settle();
+    dom.type_text("composer", "keep these words");
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("More").click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Stop run").click();
+    let sent = screen.settle();
+    assert_eq!(
+        commands(&sent)
+            .iter()
+            .filter(|command| matches!(command, Command::Execution(ExecutionCommand::StopChat(_))))
+            .count(),
+        1
+    );
+    assert_eq!(dom.value("composer"), "keep these words");
+}

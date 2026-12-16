@@ -592,18 +592,21 @@ fn creation_of(commands: &[Command]) -> Option<NewThreadReview> {
 // Given: a project whose next thread starts in Yolo, and its new-conversation screen, at a usual
 //        and at a narrow width
 // When: the screen is opened, the shield is looked at, and the first message is sent untouched
-// Then: the warning is shown with no dialog open and before anything is sent, the shield has no
+// Then: no warning line is drawn above the input (the shield shows the Yolo), the shield has no
 //       "Carried over" tag, looking sends nothing, and the creation carries the default that was
 //       shown as a precondition, not as a value chosen
 #[test]
-fn a_carried_yolo_is_warned_of_before_the_first_message_and_sent_as_the_default_shown() {
+fn a_carried_yolo_is_sent_as_the_default_shown_without_a_line_above_the_input() {
     for (width, tag) in [(1440.0, "wide"), (520.0, "narrow")] {
         let mut screen = review_window(egui::vec2(width, 900.0), Some(Yolo));
         let opened = screen.open_new_conversation("evorch");
         assert!(commands_of(opened).is_empty(), "opening creates nothing");
-        screen
-            .harness
-            .get_by_label_contains("Warning: starts in Yolo");
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("Warning: starts in Yolo")
+                .is_none()
+        );
         screen
             .harness
             .get_by_label("Sandbox review: Yolo, own setting for this thread");
@@ -870,7 +873,7 @@ fn a_message_edited_while_the_default_was_read_is_not_sent() {
 
 // Given: a first message sent before the project's default was known
 // When: the answer says the project's next thread starts in Yolo
-// Then: nothing is sent, the Yolo warning and the draft stay, and sending it again goes out
+// Then: nothing is sent, the draft stays and the person is told, and sending it again goes out
 //       against the Yolo default that was shown
 #[test]
 fn a_yolo_default_that_turns_up_after_sending_is_shown_before_anything_starts() {
@@ -886,9 +889,6 @@ fn a_yolo_default_that_turns_up_after_sending_is_shown_before_anything_starts() 
     assert_eq!(screen.draft_of(&thread), "hello");
     screen
         .harness
-        .get_by_label_contains("Warning: starts in Yolo");
-    screen
-        .harness
         .get_by_label_contains("The project's default is Yolo");
     screen.press(Key::Enter);
     let sent = commands_of(screen.settle());
@@ -902,16 +902,13 @@ fn a_yolo_default_that_turns_up_after_sending_is_shown_before_anything_starts() 
 
 // Given: a project whose next thread starts in Yolo, on its new-conversation screen
 // When: "/run fix it" is typed and sent
-// Then: the Yolo warning is shown while it is typed, and the Worker thread is created against
+// Then: the Worker thread is created against
 //       the default that was shown; without a known default nothing is started
 #[test]
-fn run_warns_of_the_yolo_it_inherits_and_creates_against_the_default_shown() {
+fn run_creates_against_the_yolo_default_shown() {
     let mut screen = review_window(egui::vec2(1440.0, 900.0), Some(Yolo));
     screen.open_new_conversation("evorch");
     screen.type_in_composer("/run fix it");
-    screen
-        .harness
-        .get_by_label_contains("Warning: starts in Yolo");
     screen.press(Key::Enter);
     let sent = commands_of(screen.settle());
     let [Command::Conversation(ConversationCommand::CreateExecution(chat))] = sent.as_slice()

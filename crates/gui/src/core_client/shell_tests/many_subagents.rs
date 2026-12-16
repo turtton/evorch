@@ -200,7 +200,7 @@ impl Screen {
 //       history is kept, its title counts them and every one comes to be named, the
 //       client's queue never fills nor refuses a request, the goal's criteria show,
 //       Working note comes forward from the clipped tab, and the
-//       conversation's Stop, Message and Queue stay in the window
+//       conversation's Stop (its one button while the draft is empty) and Message stay in the window
 #[test]
 fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas_usable() {
     let local = crate::core_client::local::LocalPanes::new(
@@ -298,7 +298,7 @@ fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas
     screen.flush_until("Working note is in front", |s| {
         s.front_of_leaf(note) == note
     });
-    for control in ["Stop", "Message", "Queue"] {
+    for control in ["Stop", "Message"] {
         assert!(screen.in_window(control), "{control} is out of the window");
     }
     screen.capture("many-subagents");

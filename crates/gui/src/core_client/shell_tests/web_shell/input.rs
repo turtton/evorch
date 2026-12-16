@@ -44,6 +44,24 @@ impl Screen {
             .collect()
     }
 
+    fn stops_sent(&mut self) -> usize {
+        let mut stops = 0;
+        while let Ok(action) = self.actions.try_recv() {
+            if matches!(
+                action,
+                Action::Command {
+                    command: Command::Execution(
+                        workbench_protocol::namespaces::ExecutionCommand::StopChat(_)
+                    ),
+                    ..
+                }
+            ) {
+                stops += 1;
+            }
+        }
+        stops
+    }
+
     fn sent_chats(&mut self) -> Vec<String> {
         let mut sent = Vec::new();
         while let Ok(action) = self.actions.try_recv() {
@@ -128,8 +146,12 @@ fn history_navigation_keeps_both_drafts_when_the_last_edit_has_not_painted() {
     assert_eq!(dom.value(COMPOSER), "draft Bx");
 }
 
+// Given: an empty composer on a conversation whose run works
+// When: the first word is typed, and then all of it is deleted
+// Then: the one button is Stop, then Queue in the very paint of the edit, then Stop again, none of
+//       them asking for a second paint
 #[test]
-fn the_first_composer_edit_enables_send_without_another_paint() {
+fn the_first_composer_edit_turns_stop_into_queue_without_another_paint() {
     let (mut screen, dom, drafts) = typing(PHONE);
     screen.harness.step();
     let delay = |screen: &Screen| {
@@ -138,17 +160,19 @@ fn the_first_composer_edit_enables_send_without_another_paint() {
     // The screen can have a periodic wake. Only a request for the next RAF is a second paint.
     let next_raf = std::time::Duration::from_millis(16);
     assert!(delay(&screen) > next_raf);
-    assert!(!dom.button("composer-send").unwrap().enabled);
+    let button = dom.button("composer-send").unwrap();
+    assert!(button.enabled && button.danger && button.label == "Stop");
 
     dom.type_text(COMPOSER, "x");
     screen.harness.step();
-    assert!(dom.button("composer-send").unwrap().enabled);
+    let button = dom.button("composer-send").unwrap();
+    assert!(button.enabled && !button.danger && button.label == "Queue");
     assert!(delay(&screen) > next_raf);
     assert_eq!(drafts.text("thr-1").as_deref(), Some("x"));
 
     dom.set_value(COMPOSER, "");
     screen.harness.step();
-    assert!(!dom.button("composer-send").unwrap().enabled);
+    assert_eq!(dom.button("composer-send").unwrap().label, "Stop");
     assert!(delay(&screen) > next_raf);
     assert_eq!(drafts.text("thr-1"), None);
 }
@@ -248,13 +272,30 @@ fn a_full_web_queue_returns_the_unsent_message_to_the_composer() {
     assert!(!screen.shared.lock().unwrap().sending.contains("thr-1"));
 }
 
-// Given: nothing typed
-// Then: Send is off in the page, and pressing it sends nothing
+// Given: nothing typed, on a conversation whose run works, then on one that is done
+// Then: the button of the page is Stop and pressing it stops the run and sends no message; once
+//       the run is done it is a Send that is off, and pressing it sends nothing
 #[test]
-fn send_is_off_while_the_composer_is_empty() {
+fn the_button_is_stop_or_an_off_send_while_the_composer_is_empty() {
     let (mut screen, dom, _) = typing(DESKTOP);
+    let stop = dom.button("composer-send").unwrap();
+    assert!(stop.enabled && stop.danger && stop.label == "Stop");
+    dom.press_button("composer-send");
+    screen.harness.run_steps(3);
+    assert!(screen.sent_chats().is_empty());
+
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .get_mut("run-1")
+        .unwrap()
+        .phase = workbench_protocol::views::RunPhase::Done;
+    screen.harness.run_steps(3);
     let send = dom.button("composer-send").unwrap();
-    assert!(!send.enabled);
+    assert!(!send.enabled && send.label == "Send");
     dom.press_button("composer-send");
     screen.harness.run_steps(3);
     assert!(screen.sent_chats().is_empty());
@@ -962,4 +1003,28 @@ fn an_answer_typed_in_the_sheet_reaches_the_inbox_card_after_the_window_grows() 
         .collect();
     assert_eq!(inbox_answers.len(), 1, "{:?}", dom.visible());
     assert_eq!(dom.value(&inbox_answers[0]), "SQLite");
+}
+
+// Given: a message sent from the page's composer on a conversation whose run works
+// When: the composer is empty again, so that the button is Stop
+// Then: the page's button is off for a moment and then on, and pressing it in the moment sends no
+//       stop
+#[test]
+fn the_page_button_is_off_for_a_moment_after_a_send() {
+    let (mut screen, dom, _) = typing(PHONE);
+    dom.type_text(COMPOSER, "queued");
+    dom.press_submit(COMPOSER);
+    screen.harness.step();
+    assert_eq!(screen.sent_chats(), ["queued"]);
+    screen.harness.step();
+    let button = dom.button("composer-send").unwrap();
+    assert_eq!(button.label, "Stop");
+    assert!(!button.enabled, "off right after the send");
+    dom.press_button("composer-send");
+    screen.harness.step();
+    assert_eq!(screen.stops_sent(), 0, "a stop was sent in the moment");
+
+    // The frames of the harness advance egui's time without waiting for it.
+    screen.harness.run_steps(8);
+    assert!(dom.button("composer-send").unwrap().enabled);
 }
