@@ -738,6 +738,20 @@ are configuration errors, and so is the key on any backend other than
   not confirm stays counted until the core restarts, so the count never offers a
   place to a process that may still run. A session that ended its run, or whose
   launch failed, returns its place.
+- **When a run ends.** Its process tree is retired; once the stop is confirmed,
+  its resident slot is released even if an eligible transcript copy remains. If
+  the stop cannot be confirmed, the copy is not kept and the slot remains held
+  under the rule above. A copy is kept only for a non-cancelled child that
+  finished naturally as `Done`, has a matching saved terminal snapshot, and
+  passes the existing child-continuation checks. It is kept only after the
+  process stop is confirmed, the on-disk record exactly matches the session's
+  record, no write intent remains, earlier copies are removed, secret checks
+  pass, and the released binding is written. A later request from its parent
+  can then resume the same SDK session; the copy is not a resident process.
+  Parent termination or `Stop` alone does not delete it. Cancelling the child,
+  any other terminal case, or deleting its thread reclaims it.
+  Follow-up still performs the existing ownership, profile/account, version,
+  and confirmed-position checks; none are relaxed.
 - **What happens when it is full.** Only a *new* session is refused, before
   anything of it is created: the run ends with an error that names the numbers,
   and says how to go on. No session that exists is stopped, evicted or treated
@@ -749,7 +763,8 @@ are configuration errors, and so is the key on any backend other than
 - **What is not refused.** A session that replaces its own run's session at a
   summary boundary takes over the count of the one it replaces, so a full table
   cannot make a run lose the session it already has. There is no pool and no
-  idle release: an idle session keeps its place until its run ends.
+  idle release while a run is live: an idle session keeps its place until its
+  run ends.
 - **The check slot.** The short process that re-checks a rotated credential over a
   running session's store has one slot of its own for the whole core: checks run
   one at a time, the others wait for it, and it is neither refused by a full
