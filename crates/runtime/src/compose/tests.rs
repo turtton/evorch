@@ -416,3 +416,46 @@ async fn preflight_chain_preserves_live_affinity_without_inference() {
     assert_eq!(*model.affinity.lock().unwrap(), before);
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn sdk_rejection_release_wraps_control_errors_without_exposing_their_text() {
+    let causes = [
+        RuntimeError::ModelSwitch {
+            selected: "private-model".to_owned(),
+            resummarize: false,
+            member: None,
+            last_failure: Some("private upstream detail".to_owned()),
+        },
+        RuntimeError::ResponsesScopeChanged {
+            actual: None,
+            selected: "private-scope".to_owned(),
+        },
+    ];
+
+    for cause in causes {
+        let error = sdk_rejection_release_error(cause.clone());
+        assert!(matches!(
+            &error,
+            RuntimeError::SdkRejectionReleaseFailed { .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the rejected SDK tool batch could not be safely released"
+        );
+        assert!(!error.to_string().contains("private"));
+        let source = std::error::Error::source(&error).expect("control result stays typed");
+        let source = source
+            .downcast_ref::<Box<RuntimeError>>()
+            .expect("boxed RuntimeError is the source");
+        assert_eq!(source.as_ref(), &cause);
+    }
+
+    let model = RuntimeError::Model {
+        reason: "ordinary model failure".to_owned(),
+    };
+    assert_eq!(
+        sdk_rejection_release_error(model.clone()),
+        model,
+        "Model errors retain their existing behavior"
+    );
+}

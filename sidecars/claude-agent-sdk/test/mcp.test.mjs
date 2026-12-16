@@ -70,3 +70,23 @@ test("unrepresentable catalogs are rejected at start", () => {
   assert.throws(() => validateCatalog([{ ...entry, description: undefined }]), CatalogError);
   validateCatalog([entry]);
 });
+
+test("every tools/call is reported to onReceive first, valid or not, and an invalid one is never called", async () => {
+  const received = [];
+  const sent = [];
+  const transport = { send: (message) => sent.push(message), start: async () => {} };
+  const server = createEvorchServer({
+    catalog,
+    onCall: async () => assert.fail("an invalid call must not reach onCall"),
+    onReceive: (call) => received.push(call),
+  });
+  await server.connect(transport);
+  transport.onmessage({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "nothere", arguments: {}, _meta: { "claudecode/toolUseId": "toolu_1" } } });
+  transport.onmessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "read_file", arguments: {} } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(received, [
+    { name: "nothere", toolUseId: "toolu_1" },
+    { name: "read_file", toolUseId: undefined },
+  ]);
+  assert.deepEqual(sent.map((message) => message.error?.code), [-32602, -32602]);
+});

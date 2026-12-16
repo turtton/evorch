@@ -1325,6 +1325,42 @@ fn plan_reply(request: &Recorded) -> Reply {
             serde_json::from_str::<Value>(&rest[..end]).ok()?,
         ))
     };
+    // `[then-foreign]` anywhere in the conversation: after the results of a tool call, the model
+    // calls a tool the session does not have (once; the CLI's rejection text ends it).
+    if request.last_is_tool_result
+        && request.body["messages"]
+            .to_string()
+            .contains("[then-foreign]")
+        && request
+            .tool_results
+            .last()
+            .is_some_and(|result| !result.text.starts_with("<tool_use_error>"))
+    {
+        return Reply::Tools(vec![("!GetTask".into(), json!({"id": "2"}))]);
+    }
+    // `[after-rejection:<tool>]` (or `[after-rejection-two:<tool>]`, two calls): the answer to the
+    // CLI's rejection of a batch is a call of that host tool (paths `a`, `b`) instead of text.
+    if request.last_is_tool_result
+        && request
+            .tool_results
+            .last()
+            .is_some_and(|result| result.text.starts_with("<tool_use_error>"))
+    {
+        let messages = request.body["messages"].to_string();
+        let tool_after = |tag: &str| {
+            let rest = &messages[messages.find(tag)? + tag.len()..];
+            Some(rest[..rest.find(']')?].to_owned())
+        };
+        if let Some(name) = tool_after("[after-rejection-two:") {
+            return Reply::Tools(vec![
+                (name.clone(), json!({"path": "a"})),
+                (name, json!({"path": "b"})),
+            ]);
+        }
+        if let Some(name) = tool_after("[after-rejection:") {
+            return Reply::Tools(vec![(name, json!({"path": "a"}))]);
+        }
+    }
     if !request.last_is_tool_result {
         if request.message_count > 1
             && let Some(calls) = many_marker(&request.last_user_text)
@@ -1385,13 +1421,20 @@ fn sse(body: &Value, ordinal: usize, reply: &Reply, usage: (u64, u64, u64)) -> S
         Reply::Tools(calls) => {
             for (index, (name, input)) in calls.iter().enumerate() {
                 let id = format!("toolu_mock{ordinal}{}", (b'a' + index as u8) as char);
+                // A name that starts with `!` is the model's own, with no host namespace in front
+                // of it (a tool the session does not have).
+                let full = name
+                    .strip_prefix('!')
+                    .map_or_else(|| format!("mcp__evorch__{name}"), str::to_owned);
                 send(
                     "content_block_start",
-                    json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":format!("mcp__evorch__{name}"),"input":{}}}),
+                    json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":full,"input":{}}}),
                 );
                 send(
                     "content_block_delta",
-                    json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
+                    // `@@key@@` in a call's input becomes a credential-shaped text the user never typed
+                    // (the model's answer is the only place it can come from).
+                    json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input.to_string().replace("@@key@@", &format!("sk-{}", "Ab3dE5gH7jK9mN1pQ3sT5vX7zB9dF1hJ"))}}),
                 );
                 send(
                     "content_block_stop",

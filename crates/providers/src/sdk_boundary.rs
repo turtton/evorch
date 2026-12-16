@@ -546,6 +546,47 @@ impl ClaimedBoundary {
     }
 }
 
+/// The runtime's permission, evaluated once, to send the one request that releases a tool batch
+/// the Claude Code CLI rejected (ADR 0048, "Calls outside the catalog"). The provider calls
+/// [`Self::reserve`] after it has verified everything it can verify itself and before it writes
+/// the release; a `false` writes nothing. Providers never see runtime types: the closure is the
+/// whole interface.
+///
+/// Like [`SdkBoundary`] it is a side channel, not part of what a request says: it never makes two
+/// requests differ.
+#[derive(Clone)]
+pub struct ReleaseFence {
+    reserve: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ReleaseFence {
+    pub fn new(reserve: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            reserve: Arc::new(reserve),
+        }
+    }
+
+    /// Whether the release may be written now. The one place the fence is evaluated.
+    #[must_use]
+    pub fn reserve(&self) -> bool {
+        (self.reserve)()
+    }
+}
+
+impl fmt::Debug for ReleaseFence {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ReleaseFence")
+    }
+}
+
+impl PartialEq for ReleaseFence {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ReleaseFence {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

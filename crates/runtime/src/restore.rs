@@ -556,7 +556,7 @@ pub(crate) fn conversation_end(messages: &[providers::Message], len: usize) -> O
 
 /// A pending batch is omitted as a whole, so restored history never asks a provider
 /// to accept tool calls whose results were lost when the run was interrupted.
-fn safe_context_end(messages: &[providers::Message]) -> usize {
+pub(crate) fn safe_context_end(messages: &[providers::Message]) -> usize {
     let mut pending = std::collections::HashSet::new();
     let mut end = 0;
     for (index, message) in messages.iter().enumerate() {

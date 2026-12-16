@@ -432,6 +432,21 @@ async fn complete_as(
     run_id: &str,
     purpose: event_bus::RequestPurpose,
 ) -> Result<ChatResponse, RuntimeError> {
+    let work = [Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "work".to_string(),
+        }],
+    }];
+    complete_with(model, run_id, purpose, &work).await
+}
+
+async fn complete_with(
+    model: &RoutedModel,
+    run_id: &str,
+    purpose: event_bus::RequestPurpose,
+    messages: &[Message],
+) -> Result<ChatResponse, RuntimeError> {
     model
         .complete(
             &AgentInvocationContext {
@@ -449,12 +464,7 @@ async fn complete_as(
                 summary_stage: Default::default(),
             },
             Role::Worker,
-            &[Message {
-                role: MessageRole::User,
-                content: vec![ContentBlock::Text {
-                    text: "work".to_string(),
-                }],
-            }],
+            messages,
             &[],
         )
         .await
@@ -527,4 +537,62 @@ async fn a_failed_sdk_attempt_hands_nothing_to_the_loop() {
     model.pin_new_run_backends("failing");
     complete(&model, "failing").await.unwrap_err();
     assert_eq!(model.take_sdk_answer("failing"), None);
+}
+
+// Given: a history that ends in the pair of an SDK rejection nobody continued, and a run whose
+//        session holds no rejection
+// When: it is sent as an agent request or as any other kind of request
+// Then: it is refused before any client is chosen, so that neither backend is asked; the same
+//       history without the pair is sent as usual
+#[tokio::test]
+async fn a_history_that_ends_in_an_sdk_rejection_reaches_no_backend_without_a_held_session() {
+    let (model, native, sdk) = model(AgentSdk, false);
+    model.pin_new_run_backends("pair-run");
+    let mut pair = vec![
+        Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "work".to_string(),
+            }],
+        },
+        Message {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "toolu_rejected".into(),
+                name: providers::SDK_UNAVAILABLE_TOOL.into(),
+                input: serde_json::json!({"id": "1"}),
+            }],
+        },
+    ];
+    pair.extend(providers::provider::claude_agent_sdk::result_messages(&[
+        providers::provider::claude_agent_sdk::HeldCall {
+            call_id: "toolu_rejected".into(),
+            content: "<tool_use_error>Error: No such tool available: GetTask</tool_use_error>"
+                .into(),
+            is_error: true,
+        },
+    ]));
+    for purpose in [
+        event_bus::RequestPurpose::Agent,
+        event_bus::RequestPurpose::Compaction,
+    ] {
+        let refused = complete_with(&model, "pair-run", purpose, &pair)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, RuntimeError::Model { reason }
+                if reason == crate::sdk_rejection::CONTINUATION_REFUSED),
+            "{purpose:?}: {refused:?}"
+        );
+    }
+    assert_eq!((sent(&native), sent(&sdk)), (0, 0));
+    complete_with(
+        &model,
+        "pair-run",
+        event_bus::RequestPurpose::Agent,
+        &pair[..1],
+    )
+    .await
+    .unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (0, 1));
 }

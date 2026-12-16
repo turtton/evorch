@@ -217,6 +217,7 @@ fn fixture_for_runtime(
         plan_notice: Default::default(),
         plan_reminder: Default::default(),
         boundary_context_deferred: false,
+        release_next: false,
         model_switches: 0,
         last_switch_failure: None,
         current_activity: std::sync::Mutex::new(event_bus::RunActivity::Idle),

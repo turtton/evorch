@@ -75,6 +75,18 @@ pub(crate) fn redact(record: &RunContextRecord) -> Result<Option<RedactedSnapsho
     }))
 }
 
+/// How many credential spans storing `message` (one message of a run context, as its JSON) would
+/// redact: the same rule the snapshot applies, run on a copy. Zero means the saved message is
+/// byte-for-byte the one given. Used by a caller that must not record a message the store would
+/// have to rewrite (a message the provider's session echo must equal).
+///
+/// # Errors
+/// The message holds a secret the store refuses to rewrite (signed or replayed provider content).
+pub fn run_context_redactions(message: &serde_json::Value) -> Result<usize, StorageError> {
+    let mut copy = message.clone();
+    redact_message(&secret_guard::SecretRedactor::from_env(), &mut copy)
+}
+
 /// Writes the header and the changed messages of the snapshot; the bundle API owns
 /// binding, sidecar and state. The caller holds the write transaction.
 pub(crate) fn write(

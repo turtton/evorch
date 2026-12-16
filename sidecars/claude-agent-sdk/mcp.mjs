@@ -40,7 +40,9 @@ export function validateCatalog(catalog) {
 // `onCall({ toolUseId, name, input })` resolves to `{ content, isError }`.
 // It must reject for anything it cannot answer; the rejection is reported to the
 // CLI as a JSON-RPC error, never as a tool result.
-export function createEvorchServer({ catalog, onCall }) {
+// `onReceive({ name, toolUseId })` is told of every `tools/call` request first, valid or not
+// (the rejected-batch gate counts them; it answers nothing).
+export function createEvorchServer({ catalog, onCall, onReceive }) {
   validateCatalog(catalog);
   const tools = catalog.map((entry) => ({
     name: entry.name,
@@ -72,6 +74,7 @@ export function createEvorchServer({ catalog, onCall }) {
         case "tools/call": {
           const name = params?.name;
           const toolUseId = params?._meta?.[TOOL_USE_ID_META];
+          onReceive?.({ name, toolUseId });
           if (!known.has(name)) return fail(id, -32602, `unknown tool ${JSON.stringify(name)}`);
           if (typeof toolUseId !== "string" || toolUseId === "") {
             return fail(id, -32602, "tool call carries no Claude tool-use ID");

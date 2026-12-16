@@ -1,0 +1,497 @@
+//! The agent loop around a rejected SDK batch, with a model that plays the provider's part: it
+//! answers with the reserved-name batch, holds it, takes the one fence the runtime arms and
+//! answers the release. Nothing here starts a process.
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
+use providers::provider::claude_agent_sdk::{HeldCall, HeldTarget, HeldView};
+use providers::sdk_boundary::ReleaseFence;
+use providers::{ChatResponse, ContentBlock, FinishReason, Message, Role as MessageRole, Usage};
+use tokio::sync::Notify;
+use tools::ToolExecutor;
+
+use super::*;
+use crate::{AgentModel, AgentRuntime, Role, RunConfig, RunId, RuntimeError};
+
+const REJECTION: &str = "<tool_use_error>Error: No such tool available: GetTask</tool_use_error>";
+
+fn reply(content: Vec<ContentBlock>, finish_reason: FinishReason, tokens: u64) -> ChatResponse {
+    ChatResponse {
+        usage_reported: true,
+        message: Message {
+            role: MessageRole::Assistant,
+            content,
+        },
+        finish_reason,
+        usage: Usage {
+            input_tokens: tokens,
+            ..Usage::default()
+        },
+    }
+}
+
+fn text(answer: &str) -> ChatResponse {
+    reply(
+        vec![ContentBlock::Text {
+            text: answer.into(),
+        }],
+        FinishReason::Stop,
+        0,
+    )
+}
+
+fn call(id: &str, name: &str) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input: serde_json::json!({"id": "1"}),
+    }
+}
+
+fn batch(ids: &[&str], tokens: u64) -> ChatResponse {
+    reply(
+        ids.iter()
+            .map(|id| call(id, providers::SDK_UNAVAILABLE_TOOL))
+            .collect(),
+        FinishReason::ToolUse,
+        tokens,
+    )
+}
+
+fn held(ids: &[&str]) -> HeldView {
+    HeldView {
+        target: HeldTarget {
+            profile: "local".into(),
+            model: "model".into(),
+        },
+        calls: ids
+            .iter()
+            .map(|id| HeldCall {
+                call_id: (*id).into(),
+                content: REJECTION.into(),
+                is_error: true,
+            })
+            .collect(),
+    }
+}
+
+/// The provider, as far as the runtime can tell: answers from a script, holds a rejection after
+/// the first answer until the second request, and records what it was asked and armed with.
+struct Provider {
+    script: Mutex<VecDeque<ChatResponse>>,
+    held: Mutex<Option<HeldView>>,
+    answered: bool,
+    arm_succeeds: bool,
+    /// The second request waits here, announced on `in_flight`, until the test lets it go.
+    hold_release: bool,
+    in_flight: Notify,
+    proceed: Notify,
+    asked: Mutex<Vec<Vec<Message>>>,
+    fence: Mutex<Option<ReleaseFence>>,
+    rejection_reads: AtomicUsize,
+}
+
+impl Provider {
+    fn new(script: Vec<ChatResponse>, held: Option<HeldView>) -> Self {
+        Self {
+            script: Mutex::new(script.into()),
+            held: Mutex::new(held),
+            answered: true,
+            arm_succeeds: true,
+            hold_release: false,
+            in_flight: Notify::new(),
+            proceed: Notify::new(),
+            asked: Mutex::default(),
+            fence: Mutex::default(),
+            rejection_reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn asked(&self) -> Vec<Vec<Message>> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn fence(&self) -> Option<ReleaseFence> {
+        self.fence.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentModel for Provider {
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "model".into()
+    }
+
+    async fn complete(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+        messages: &[Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<ChatResponse, RuntimeError> {
+        let request = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(messages.to_vec());
+            asked.len()
+        };
+        if request >= 2 {
+            self.held.lock().unwrap().take();
+            if self.hold_release {
+                self.in_flight.notify_one();
+                self.proceed.notified().await;
+            }
+        }
+        Ok(self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a scripted answer"))
+    }
+
+    fn take_sdk_answer(&self, _: &str) -> Option<String> {
+        self.answered.then(|| "local".to_owned())
+    }
+
+    fn take_sdk_rejection(&self, _: &str) -> Option<HeldView> {
+        self.rejection_reads.fetch_add(1, Ordering::SeqCst);
+        self.held.lock().unwrap().clone()
+    }
+
+    fn arm_sdk_release(&self, _: &str, fence: ReleaseFence) -> bool {
+        *self.fence.lock().unwrap() = Some(fence);
+        self.arm_succeeds
+    }
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    _storage: storage::Storage,
+    runtime: AgentRuntime,
+    events: event_bus::EventReceiver,
+    provider: Arc<Provider>,
+}
+
+impl World {
+    fn new(provider: Provider, with_store: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("rejection.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let bus = Arc::new(EventBus::new(1024));
+        let events = bus.subscribe();
+        let provider = Arc::new(provider);
+        let mut runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(ToolExecutor::new(bus)),
+            provider.clone(),
+        );
+        if with_store {
+            runtime =
+                runtime.with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+        }
+        Self {
+            _dir: dir,
+            _storage: storage,
+            runtime,
+            events,
+            provider,
+        }
+    }
+
+    fn chat(&self, config: RunConfig) -> RunId {
+        self.runtime
+            .delegate_chat(
+                "rejection",
+                Role::Worker,
+                "go".into(),
+                RunConfig {
+                    conversation: true,
+                    interactive: true,
+                    keep_alive: true,
+                    ..config
+                },
+            )
+            .unwrap()
+    }
+
+    /// Waits for `run` to reach `phase` and returns the reason it gave.
+    async fn until(&mut self, run: RunId, phase: AgentRunPhase) -> String {
+        loop {
+            let event = self.events.recv().await.expect("the bus stays open");
+            if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to,
+                reason,
+                ..
+            }) = event.kind
+                && run_id == run.to_string()
+            {
+                if to == phase {
+                    return reason.unwrap_or_default();
+                }
+                assert!(
+                    !matches!(
+                        to,
+                        AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                    ),
+                    "ended as {to:?} while waiting for {phase:?}: {reason:?}"
+                );
+            }
+        }
+    }
+
+    /// The history the run saved last.
+    fn saved(&self, run: RunId) -> Vec<Message> {
+        let record = self
+            .runtime
+            .shared
+            .run_store
+            .get()
+            .unwrap()
+            .restore_record(run)
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&record.messages_json).unwrap()
+    }
+}
+
+// Given: a model whose first answer is a batch of the reserved name that the provider holds
+// When: the run commits it and the provider is released
+// Then: the history is the user's input, the pair and the answer to the release; the release
+//       request carried exactly the committed history; the fence was armed once and the batch was
+//       read from the provider once for each answer; nothing of it is pending any more
+#[tokio::test]
+async fn a_held_batch_is_committed_saved_and_released_once() {
+    let provider = Provider::new(
+        vec![batch(&["toolu_a", "toolu_b"], 0), text("done")],
+        Some(held(&["toolu_a", "toolu_b"])),
+    );
+    let mut world = World::new(provider, true);
+    let run = world.chat(RunConfig::default());
+    world.until(run, AgentRunPhase::Waiting).await;
+    let asked = world.provider.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1].len(),
+        4,
+        "the input, the batch and a result for each of its calls"
+    );
+    let saved = world.saved(run);
+    assert_eq!(saved.len(), 5);
+    assert_eq!(
+        saved[..4],
+        asked[1][..],
+        "the release carried what was saved"
+    );
+    assert!(
+        !pending(&saved, Extent::Whole),
+        "the answer ended the window"
+    );
+    assert!(world.provider.fence().is_some());
+    assert_eq!(world.provider.rejection_reads.load(Ordering::SeqCst), 2);
+    world.runtime.stop(run, crate::StopScope::SelfOnly).unwrap();
+    world.until(run, AgentRunPhase::Stopped).await;
+}
+
+// Given: an answer that is not the SDK's
+// When: it is handled
+// Then: the provider's hold is never read
+#[tokio::test]
+async fn only_an_sdk_answer_can_carry_a_held_batch() {
+    let mut provider = Provider::new(vec![text("plain")], Some(held(&["toolu_a"])));
+    provider.answered = false;
+    let mut world = World::new(provider, true);
+    let run = world.chat(RunConfig::default());
+    world.until(run, AgentRunPhase::Waiting).await;
+    assert_eq!(world.provider.rejection_reads.load(Ordering::SeqCst), 0);
+    assert!(world.provider.fence().is_none());
+    world.runtime.stop(run, crate::StopScope::SelfOnly).unwrap();
+    world.until(run, AgentRunPhase::Stopped).await;
+}
+
+// Given: an SDK answer that uses the reserved name while the provider holds nothing, and one whose
+//        calls are not the held ones
+// When: it is handled
+// Then: the run ends in an error, nothing of it enters the history and nothing is released
+#[tokio::test]
+async fn an_answer_that_does_not_match_the_held_batch_is_not_committed() {
+    for (script, held) in [
+        (batch(&["toolu_a"], 0), None),
+        (batch(&["toolu_x"], 0), Some(held(&["toolu_a"]))),
+        (
+            reply(
+                vec![
+                    call("toolu_a", providers::SDK_UNAVAILABLE_TOOL),
+                    call("toolu_b", "read"),
+                ],
+                FinishReason::ToolUse,
+                0,
+            ),
+            Some(held(&["toolu_a"])),
+        ),
+    ] {
+        let mut world = World::new(Provider::new(vec![script], held), true);
+        let run = world.chat(RunConfig::default());
+        let reason = world.until(run, AgentRunPhase::Error).await;
+        assert!(reason.contains("has not been released"), "{reason}");
+        assert_eq!(world.provider.asked().len(), 1);
+        assert!(world.provider.fence().is_none());
+        assert!(
+            world
+                .saved(run)
+                .iter()
+                .all(|message| message.content.iter().all(|block| !matches!(
+                    block,
+                    ContentBlock::ToolUse { name, .. } if name == providers::SDK_UNAVAILABLE_TOOL
+                ))),
+            "no pair in the saved history"
+        );
+    }
+}
+
+// Given: a run that has no store to save the pair in
+// When: the provider's answer is a held batch
+// Then: the pair is not confirmed saved, so it is not released: one request, nothing armed
+#[tokio::test]
+async fn a_pair_that_cannot_be_saved_is_not_released() {
+    let mut world = World::new(
+        Provider::new(vec![batch(&["toolu_a"], 0)], Some(held(&["toolu_a"]))),
+        false,
+    );
+    let run = world
+        .runtime
+        .delegate_background(Role::Worker, "go".into(), RunConfig::default());
+    let reason = world.until(run, AgentRunPhase::Error).await;
+    assert!(reason.contains("not confirmed saved"), "{reason}");
+    assert_eq!(world.provider.asked().len(), 1);
+    assert!(world.provider.fence().is_none());
+}
+
+// Given: a provider that no longer holds the batch when the release is armed
+// When: the run is about to release
+// Then: it ends in an error and sends nothing
+#[tokio::test]
+async fn a_release_that_cannot_be_armed_is_not_sent() {
+    let mut provider = Provider::new(
+        vec![batch(&["toolu_a"], 0), text("never")],
+        Some(held(&["toolu_a"])),
+    );
+    provider.arm_succeeds = false;
+    let mut world = World::new(provider, true);
+    let run = world.chat(RunConfig::default());
+    let reason = world.until(run, AgentRunPhase::Error).await;
+    assert!(reason.contains("has not been released"), "{reason}");
+    assert_eq!(world.provider.asked().len(), 1);
+    assert!(
+        pending(&world.saved(run), Extent::Whole),
+        "the pair stays the end of the saved history"
+    );
+}
+
+// Given: a release request that is in flight, its fence read the way the provider reads it
+// When: the fence is evaluated before and after a Stop, a Cancel, or a clean retirement
+// Then: it allows the release until then and never afterwards, whichever of them came, and the run
+//       ends with the saved history still ending in the pair
+#[tokio::test]
+async fn the_fence_follows_stop_cancel_and_clean_retirement() {
+    enum Stop {
+        Operator,
+        Cancel,
+        Retire,
+    }
+    for how in [Stop::Operator, Stop::Cancel, Stop::Retire] {
+        let mut provider = Provider::new(
+            vec![batch(&["toolu_a"], 0), text("never answered")],
+            Some(held(&["toolu_a"])),
+        );
+        provider.hold_release = true;
+        let world = World::new(provider, true);
+        let run = world.chat(RunConfig::default());
+        world.provider.in_flight.notified().await;
+        let fence = world.provider.fence().expect("armed");
+        assert!(fence.reserve(), "nothing stopped yet");
+        match how {
+            Stop::Operator => world.runtime.stop(run, crate::StopScope::SelfOnly).unwrap(),
+            Stop::Cancel => world.runtime.cancel(run).unwrap(),
+            Stop::Retire => {
+                let attempt = world.runtime.begin_clean_stop().unwrap();
+                world.runtime.retire_clean_stop(&attempt).unwrap();
+            }
+        }
+        assert!(!fence.reserve(), "stopped: the release must not be written");
+        world.provider.proceed.notify_one();
+        if matches!(how, Stop::Retire) {
+            world.runtime.join_clean_stop_runs().await.unwrap();
+        } else {
+            world.runtime.wait(run).await.unwrap();
+        }
+        assert!(
+            pending(&world.saved(run), Extent::Whole),
+            "the saved history ends in the pair"
+        );
+        assert_eq!(
+            world.provider.asked().len(),
+            2,
+            "no request after the one in flight"
+        );
+    }
+}
+
+// Given: a run whose token budget is spent by the answer that carried the batch
+// When: the answer is handled
+// Then: the run ends before the pair is committed: nothing is armed or asked again, and the saved
+//       history holds no pair, so it is continued as any run that stopped on its budget
+#[tokio::test]
+async fn a_budget_spent_by_the_batch_answer_ends_the_run_before_the_pair_is_committed() {
+    let mut world = World::new(
+        Provider::new(
+            vec![batch(&["toolu_a"], 1_000), text("never")],
+            Some(held(&["toolu_a"])),
+        ),
+        true,
+    );
+    let run = world.chat(RunConfig {
+        budget: crate::budget_tracker::BudgetSettings {
+            max_tokens: crate::budget_tracker::ResourceLimit::Bounded(5),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    world.until(run, AgentRunPhase::Error).await;
+    assert_eq!(world.provider.asked().len(), 1);
+    assert!(world.provider.fence().is_none());
+    let saved = world.saved(run);
+    assert!(!pending(&saved, Extent::Whole), "{saved:?}");
+}
+
+// Given: an answer to the release that repeats a tool call ID
+// When: it is handled
+// Then: nothing of it is added to the history or dispatched, the run ends in an error and the saved
+//       history still ends in the pair
+#[tokio::test]
+async fn an_answer_to_the_release_that_repeats_an_id_is_not_committed() {
+    let repeated = reply(
+        vec![call("toolu_dup", "read"), call("toolu_dup", "read")],
+        FinishReason::ToolUse,
+        0,
+    );
+    let mut world = World::new(
+        Provider::new(
+            vec![batch(&["toolu_a"], 0), repeated],
+            Some(held(&["toolu_a"])),
+        ),
+        true,
+    );
+    let run = world.chat(RunConfig::default());
+    let reason = world.until(run, AgentRunPhase::Error).await;
+    assert!(reason.contains("repeats a tool call ID"), "{reason}");
+    assert_eq!(world.provider.asked().len(), 2);
+    let saved = world.saved(run);
+    assert!(pending(&saved, Extent::Whole), "{saved:?}");
+    assert_eq!(saved.len(), 3, "the input and the pair, nothing more");
+}

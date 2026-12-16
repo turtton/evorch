@@ -597,6 +597,13 @@ pub(crate) async fn compact_candidate(
     events: &mut Vec<Event>,
     operation: &mut progress::Operation,
 ) -> Result<CompactionOutcome, CompactionError> {
+    // K: a summary of a history that ends in an SDK rejection nobody continued would be answered
+    // by a model that never saw the batch. Nothing is sent.
+    if crate::sdk_rejection::pending(&context.messages, crate::sdk_rejection::Extent::Safe) {
+        return Err(CompactionError::PrepareFailed(
+            crate::sdk_rejection::CONTINUATION_REFUSED.into(),
+        ));
+    }
     let settings = state.shared.compaction.clone();
     let visible = context.visible_messages();
     let estimated_before = if selected.is_some() {
@@ -2014,6 +2021,12 @@ fn install_prepared_context_with(
     if state.interrupted().is_some() {
         return Err(CompactionError::PrepareFailed(
             "context preparation interrupted".into(),
+        ));
+    }
+    // X: no replacement while the history ends in an SDK rejection that was not continued.
+    if crate::sdk_rejection::pending(&state.context.messages, crate::sdk_rejection::Extent::Safe) {
+        return Err(CompactionError::PrepareFailed(
+            crate::sdk_rejection::CONTINUATION_REFUSED.into(),
         ));
     }
     if fence.is_some_and(|fence| fence.is_cancelled()) {

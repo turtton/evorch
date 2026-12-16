@@ -725,6 +725,13 @@ impl AgentRuntime {
                 Err(error) => return Err(error),
             }
         };
+        // E-in1: a saved history that ends in an SDK rejection that was not continued is refused
+        // before anything is written for the new input.
+        if crate::sdk_rejection::pending(&restored.messages, crate::sdk_rejection::Extent::Whole) {
+            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                crate::sdk_rejection::CONTINUATION_REFUSED.into(),
+            )));
+        }
         if let Some(recovery) = &recovery_continue
             && let Some(wake) = &recovery.fence.archived_waiting
         {
@@ -1426,6 +1433,16 @@ impl AgentRuntime {
                             }
                         }
                         restored.retain_lifecycle_receipts(receipts);
+                        // E-in3: no new run, evidence or receipt for a history that ends in an SDK
+                        // rejection that was not continued.
+                        if crate::sdk_rejection::pending(
+                            &restored.messages,
+                            crate::sdk_rejection::Extent::Whole,
+                        ) {
+                            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                                crate::sdk_rejection::CONTINUATION_REFUSED.into(),
+                            )));
+                        }
                         Some(restored)
                     }
                 }
