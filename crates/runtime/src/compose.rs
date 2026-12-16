@@ -1298,12 +1298,7 @@ impl RoutedModel {
         if release.is_none() {
             return result;
         }
-        result.map_err(|error| match error {
-            RuntimeError::Model { reason } => RuntimeError::Model { reason },
-            other => RuntimeError::Model {
-                reason: other.to_string(),
-            },
-        })
+        result.map_err(sdk_rejection_release_error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3023,6 +3018,15 @@ const fn role_key(role: Role) -> &'static str {
         Role::Advisor => "advisor",
         Role::MultimodalLooker => "multimodal_looker",
         Role::Evaluator => "evaluator",
+    }
+}
+
+fn sdk_rejection_release_error(error: RuntimeError) -> RuntimeError {
+    match error {
+        RuntimeError::Model { reason } => RuntimeError::Model { reason },
+        cause => RuntimeError::SdkRejectionReleaseFailed {
+            cause: Box::new(cause),
+        },
     }
 }
 
