@@ -1962,6 +1962,7 @@ async fn a_draft_is_kept_in_the_shared_key_and_a_send_removes_it_only_when_it_is
         .unwrap();
     until_stored(&other, DRAFT, Some("written by another tab")).await;
     page.bring_to_front().await.unwrap();
+    until_send_is_on(&page).await;
     click(&page, &button("composer-send")).await;
     fixture
         .until("the second message arrives", |backend| {
