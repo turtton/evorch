@@ -3681,6 +3681,15 @@ const MARKDOWN_PROBE: &str = r#"
         window.__spoken.push(utterance.text);
         window.dispatchEvent(new Event('evorch-test-state'));
     };
+    window.__tabKeydowns = 0;
+    window.__paintCountAtLastTab = 0;
+    window.addEventListener('keydown', event => {
+        if (event.key === 'Tab') {
+            window.__tabKeydowns++;
+            window.__paintCountAtLastTab = window.__paints ?? 0;
+            window.dispatchEvent(new Event('evorch-test-state'));
+        }
+    }, true);
     window.addEventListener('pointerup', event => {
         if (event.button === 2 && event.target.id === 'evorch-canvas') {
             window.__paintCountAtContextRelease = window.__paints;
@@ -3736,7 +3745,7 @@ async fn open_markdown_tab(fixture: &Fixture, page: &Page, destination: &str, po
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
-async fn markdown_links_open_openerless_tabs_without_replacing_the_conversation() {
+async fn web_speaks_nothing_for_markdown_links_buttons_and_tab_navigation() {
     use chromiumoxide::cdp::browser_protocol::input::{
         DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
     };
@@ -3774,11 +3783,6 @@ async fn markdown_links_open_openerless_tabs_without_replacing_the_conversation(
     );
     let ordinary_at = (60.0, 152.0);
     open_markdown_tab(&fixture, &page, &ordinary, ordinary_at).await;
-    wait_for_web_state(
-        &page,
-        "window.__spoken.some(text => text.includes('Ordinary link'))",
-    )
-    .await;
 
     page.move_mouse(chromiumoxide::layout::Point::new(
         ordinary_at.0,
@@ -3819,6 +3823,43 @@ async fn markdown_links_open_openerless_tabs_without_replacing_the_conversation(
     open_markdown_tab(&fixture, &page, &ordinary, (111.0, 165.0)).await;
     open_markdown_tab(&fixture, &page, &bare, (75.0, 186.0)).await;
     open_markdown_tab(&fixture, &page, &image, (70.0, 220.0)).await;
+
+    // The link targets above prove that link clicks were handled. Change to the project screen
+    // without reloading so the speech probe still covers those clicks, then click its button.
+    let paints_before_project = js::<usize>(&page, "window.__paints").await;
+    page.evaluate("location.hash = '#/p/proj-1'").await.unwrap();
+    wait_for_web_state(
+        &page,
+        &format!("location.hash === '#/p/proj-1' && window.__paints > {paints_before_project}"),
+    )
+    .await;
+    let paints_before_button = js::<usize>(&page, "window.__paints").await;
+    tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
+    wait_for_web_state(
+        &page,
+        &format!(
+            "location.hash.startsWith('#/t/') && location.hash !== '#/t/thr-1' && \
+             document.querySelector('{}')?.getClientRects().length > 0 && \
+             window.__paints > {paints_before_button}",
+            field("composer")
+        ),
+    )
+    .await;
+
+    // Wait until all three Tab keydowns and the subsequent canvas frame have been observed.
+    for _ in 0..3 {
+        chord(&page, "Tab", "Tab", 9, 0).await;
+    }
+    wait_for_web_state(
+        &page,
+        "window.__tabKeydowns >= 3 && window.__paints > window.__paintCountAtLastTab",
+    )
+    .await;
+    assert_eq!(
+        js::<usize>(&page, "window.__spoken.length").await,
+        0,
+        "links, a button click and Tab navigation must not trigger speech"
+    );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }

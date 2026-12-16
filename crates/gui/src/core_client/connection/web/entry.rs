@@ -174,7 +174,6 @@ pub async fn run() -> Result<(), String> {
             eframe::WebOptions::default(),
             Box::new(move |creation| {
                 let ctx = creation.egui_ctx.clone();
-                ctx.options_mut(|options| options.screen_reader = true);
                 let preset = theme_store::browser_saved().unwrap_or(ThemePreset::Graphite);
                 crate::theme::style::install_preset(&ctx, preset);
                 web_shell::browser::dom::BrowserDom::install(&ctx, stage);

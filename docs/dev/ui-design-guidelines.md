@@ -328,7 +328,7 @@ Browser-specific values live in `crates/gui/src/theme/tokens.rs`. `WEB_DOCK_MIN_
 
 ## 10. Native and Web differences
 
-The design tokens are shared. Window, local preview, Terminal, and other desktop-only panes are not available in the browser. The browser manages the keyboard, text composition, clipboard, and system font fallback; keep these behaviors native to the browser rather than emulating them in the canvas. Web speech output uses the browser's speech synthesis; it is not the previous DOM workbench's accessibility tree.
+The design tokens are shared. Window, local preview, Terminal, and other desktop-only panes are not available in the browser. The browser manages the keyboard, text composition, clipboard, and system font fallback; keep these behaviors native to the browser rather than emulating them in the canvas. By user decision, the new Web UI does not include speech output (SpeechSynthesis).
 
 ## 11. 修正候補
 
