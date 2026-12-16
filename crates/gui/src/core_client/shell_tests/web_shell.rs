@@ -1611,7 +1611,6 @@ fn check_lane_inline_composer(subagents: bool) {
         }
     });
     dom.type_text("composer", "続けてください");
-    screen.harness.run();
     let label = if subagents { "Stop agents" } else { "Stop" };
     for (width, height) in [(320.0, 170.0), (360.0, 160.0), (320.0, 170.0)] {
         screen.harness.set_size(egui::vec2(width, height));
@@ -1644,6 +1643,19 @@ fn check_lane_inline_composer(subagents: bool) {
         dom.set_value("composer", "続けてください");
         screen.harness.run_steps(2);
     }
+    // Settings open in a window with room are closed once the window is too narrow for them
+    // beside the input and the one button, instead of being left over the input.
+    screen.harness.set_size(egui::vec2(320.0, 420.0));
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Message settings").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label_contains("Role:");
+    screen.harness.set_size(egui::vec2(220.0, 170.0));
+    screen.harness.run_steps(4);
+    assert!(screen.harness.query_by_label_contains("Role:").is_none());
+    let message = dom.field("composer").unwrap();
+    assert_eq!(message.rect, message.shown);
+    assert!(message.shown.width() >= 96.0, "{message:?}");
     if subagents {
         screen.harness.set_size(egui::vec2(180.0, 180.0));
         screen.harness.run();
@@ -3292,4 +3304,33 @@ fn the_top_bars_more_list_stops_the_run_and_keeps_the_draft() {
         1
     );
     assert_eq!(dom.value("composer"), "keep these words");
+}
+
+// Given: a phone on the Inbox, which keeps the thread selected on an earlier screen, whose run works
+// When: the top bar's More list is opened
+// Then: it has no Stop run: the thread is not on the screen
+#[test]
+fn the_inboxs_more_list_does_not_stop_the_thread_kept_from_before() {
+    let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
+    let mut screen = web_screen_from(
+        PHONE,
+        WebShell::default().with_route(Route::Inbox),
+        |shared| {
+            shared.cache.runs.get_mut("run-1").unwrap().phase = RunPhase::Running;
+        },
+    );
+    screen.settle();
+    screen.harness.state_mut().selected = Some(ThreadId::new("thr-1").unwrap());
+    screen.settle();
+    assert!(
+        dom.visible_buttons()
+            .iter()
+            .all(|key| key != "composer-send")
+    );
+    screen.harness.get_by_label("More").click();
+    screen.harness.run_steps(3);
+    // The kept thread's panes are still offered, which is why a Stop run could have been.
+    screen.harness.get_by_label_contains("Agent context");
+    assert!(screen.harness.query_by_label("Stop run").is_none());
+    assert!(commands(&screen.settle()).is_empty());
 }

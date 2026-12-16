@@ -39,6 +39,9 @@ struct Events {
     focused: Cell<bool>,
     submitted: Cell<bool>,
     pressed: Cell<bool>,
+    /// The name the button showed when it was pressed: a press that is read after the button
+    /// changed (Queue turned into Stop) is not a press of the button now shown.
+    pressed_as: RefCell<Option<String>>,
     live: Cell<bool>,
     mount: Cell<u64>,
     deferred_paste: RefCell<Vec<String>>,
@@ -382,9 +385,11 @@ impl BrowserDom {
             }));
         }
         let (pressed, slot, ctx) = (events.clone(), target_slot.clone(), self.ctx.clone());
+        let shown_as = node.clone();
         let fields = Rc::downgrade(&self.fields);
         listeners.push(listen(target, "click", move |_| {
             pressed.pressed.set(true);
+            *pressed.pressed_as.borrow_mut() = shown_as.get_attribute("aria-label");
             let target = slot.borrow().as_ref().and_then(|key| {
                 let fields = fields.upgrade()?;
                 let fields = fields.try_borrow().ok()?;
@@ -939,7 +944,9 @@ impl DomHost for BrowserDom {
         if target.as_deref() != spec.paste_into {
             *target = spec.paste_into.map(str::to_owned);
         }
-        element.events.pressed.replace(false) && spec.enabled
+        let pressed = element.events.pressed.replace(false);
+        let pressed_as = element.events.pressed_as.take();
+        pressed && spec.enabled && pressed_as.is_none_or(|name| name == spec.label)
     }
 
     fn take_keys(&self) -> Vec<Key> {

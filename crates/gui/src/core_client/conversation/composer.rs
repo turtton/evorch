@@ -883,8 +883,9 @@ pub(super) fn composer(
                         && can_send
                         && (!lane || readable_lane_input(ui, input.rect, min_input))
                     {
-                        submit(pane, io, project, thread, role, effects);
-                        primary_action::lock(ui, thread);
+                        if submit(pane, io, project, thread, role, effects) {
+                            primary_action::lock(ui, thread);
+                        }
                         input.request_focus();
                     }
                 });
@@ -910,14 +911,16 @@ pub(super) fn composer(
         ui.ctx().request_discard("composer input rows changed");
         ui.ctx().request_repaint();
     }
-    release_waiting_send(
+    if release_waiting_send(
         pane,
         io,
         project,
         thread,
         activity.role(pane.composer_role),
         effects,
-    );
+    ) {
+        primary_action::lock(ui, thread);
+    }
     // The panel below the transcript is sized from the last pass, so a list of
     // completions or files that appears or goes is laid out again at once instead of
     // spilling under the panels beneath it for a frame.
@@ -1202,13 +1205,13 @@ fn release_waiting_send(
     thread: &ThreadId,
     role: ComposerRole,
     effects: &mut Vec<Effect>,
-) {
+) -> bool {
     let Some(waiting) = pane.review_send_waiting.as_ref() else {
-        return;
+        return false;
     };
     if waiting.thread != *thread || io.cache.threads.contains_key(thread.as_str()) {
         pane.review_send_waiting = None;
-        return;
+        return false;
     }
     let draft = io.drafts.get(thread.as_str());
     let attached: Vec<_> = io
@@ -1224,21 +1227,21 @@ fn release_waiting_send(
     {
         pane.review_send_waiting = None;
         pane.notice(thread, super::review::DRAFT_CHANGED_WHILE_WAITING.into());
-        return;
+        return false;
     }
     if !super::review::default_known(pane, thread, waiting.inherits) {
-        return;
+        return false;
     }
     if super::review::unseen_yolo(pane, thread, waiting.inherits) {
         pane.review_send_waiting = None;
         pane.notice(thread, super::review::YOLO_DEFAULT_APPEARED.into());
-        return;
+        return false;
     }
     if pane.model_saving || !io.can_send(thread.as_str()) {
-        return;
+        return false;
     }
     pane.review_send_waiting = None;
-    submit(pane, io, project, thread, role, effects);
+    submit(pane, io, project, thread, role, effects)
 }
 
 /// Carries out a slash command, or sends the draft as a message.

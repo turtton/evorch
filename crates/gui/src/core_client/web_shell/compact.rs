@@ -265,9 +265,13 @@ fn more_menu(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, input: &Input<'_>, out: &
     egui::Popup::menu(&button).show(|ui| {
         ui.set_min_width(220.0);
         if let Some(thread) = &thread {
-            // Stops the run and leaves the draft as it is.
-            let root = crate::core_client::shell::selected_root(viewer.pass, viewer.selection);
-            if let Some(stop) = conversation::stop_chat(viewer.io.cache, thread, root.as_ref()) {
+            // Stops the run and leaves the draft as it is. Only the thread the screen's route
+            // names: the retained selection (the Inbox keeps it) is not on screen.
+            let stop = input.route.thread().and_then(|routed| {
+                let root = crate::core_client::shell::root_of(viewer.pass, routed);
+                conversation::stop_chat(viewer.io.cache, routed, root.as_ref())
+            });
+            if let Some(stop) = stop {
                 let label = conversation::stop_run_label(&stop);
                 let item = ui.add_enabled(
                     !viewer.io.sync_shown,

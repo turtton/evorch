@@ -11,6 +11,7 @@ use crate::core_client::web_shell::{
 };
 
 const COMPOSER: &str = "composer";
+const COMPOSER_SEND: &str = "composer-send";
 
 /// A Web window on `thr-1`, with the page's elements and the browser's draft storage faked.
 fn typing(size: egui::Vec2) -> (Screen, FakeDom, MemoryDrafts) {
@@ -1027,4 +1028,49 @@ fn the_page_button_is_off_for_a_moment_after_a_send() {
     // The frames of the harness advance egui's time without waiting for it.
     screen.harness.run_steps(8);
     assert!(dom.button("composer-send").unwrap().enabled);
+}
+
+// Given: words in the composer of a conversation whose run works, so that the page's button is
+//        Queue
+// When: the button is pressed, and then pressed again at once and again after the moment
+// Then: the first press sends the words and no stop; the second takes nothing, as the button is
+//       off; the third, on the Stop it has become, sends exactly one stop
+#[test]
+fn the_page_button_sends_then_stops_only_after_its_moment() {
+    let (mut screen, dom, _) = typing(PHONE);
+    dom.type_text(COMPOSER, "queued");
+    screen.harness.run_steps(2);
+    assert_eq!(dom.button("composer-send").unwrap().label, "Queue");
+    dom.press_button(COMPOSER_SEND);
+    screen.harness.step();
+    assert_eq!(screen.sent_chats(), ["queued"]);
+    screen.harness.step();
+    let button = dom.button(COMPOSER_SEND).unwrap();
+    assert!(button.label == "Stop" && !button.enabled);
+    dom.press_button(COMPOSER_SEND);
+    screen.harness.step();
+    assert_eq!(screen.stops_sent(), 0);
+
+    screen.harness.run_steps(8);
+    assert!(dom.button(COMPOSER_SEND).unwrap().enabled);
+    dom.press_button(COMPOSER_SEND);
+    screen.harness.step();
+    assert_eq!(screen.stops_sent(), 1);
+}
+
+// Given: words in the composer, so that the page's button is Queue, and a press on it
+// When: the words go before the press is read, so that the button is Stop in that frame
+// Then: the press is dropped: it was a press on Queue, not on the Stop shown now
+#[test]
+fn a_press_on_queue_is_not_read_as_a_press_on_stop() {
+    let (mut screen, dom, _) = typing(PHONE);
+    dom.type_text(COMPOSER, "queued");
+    screen.harness.run_steps(2);
+    assert_eq!(dom.button(COMPOSER_SEND).unwrap().label, "Queue");
+    dom.press_button(COMPOSER_SEND);
+    dom.set_value(COMPOSER, "");
+    screen.harness.run_steps(2);
+    assert_eq!(dom.button(COMPOSER_SEND).unwrap().label, "Stop");
+    assert_eq!(screen.stops_sent(), 0);
+    assert!(screen.sent_chats().is_empty());
 }
