@@ -722,6 +722,34 @@ async fn copy_holds_no_secret(config: PathBuf) -> bool {
     .unwrap_or(false)
 }
 
+/// Removes the transcript copies of the run that its binding no longer names, before the run's
+/// copy is kept: after a summary boundary the run's own `config/` and the stages of earlier
+/// sessions still hold what the first sessions said, and only the copy the binding names is
+/// inspected for credentials. A copy that is absent is gone; one that cannot be removed (or a
+/// `stage/` that is not a plain directory, which is not followed) means the run is not kept.
+async fn remove_earlier_copies(record_dir: &RunDir, expected: &super::store::Binding) -> bool {
+    let record_dir = record_dir.clone();
+    let home = expected.home.clone();
+    tokio::task::spawn_blocking(move || {
+        if home.is_some() {
+            match std::fs::remove_dir_all(record_dir.config_dir()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+        }
+        match std::fs::symlink_metadata(record_dir.stage_root()) {
+            Ok(meta) if !meta.is_dir() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+        super::client::clear_stage_root(&record_dir, home.as_deref()).is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Ends a run's directory like [`RunDir::reclaim`], trying again a few times for the same
 /// reason as [`remove_with_retries`]. A directory that cannot be read ends nothing.
 async fn reclaim_with_retries(dir: &RunDir, end: End) {
@@ -1184,6 +1212,7 @@ impl Drop for RunSession {
                                         record_dir.read(),
                                         Ok(Some(on_disk)) if on_disk == expected
                                     )
+                                    && remove_earlier_copies(&record_dir, &expected).await
                                     && copy_holds_no_secret(record_dir.home_of(&expected).config_dir())
                                         .await
                                     && record_dir.write(&released).is_ok()

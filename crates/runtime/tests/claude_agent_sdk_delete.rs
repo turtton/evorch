@@ -625,3 +625,103 @@ async fn a_thread_deleted_on_no_runtime_after_a_run_kept_its_copy_removes_it() {
     assert_eq!(resident_trees(), 0);
     wait_retired().await;
 }
+
+/// Opens `run`, takes it over at a summary boundary (its copy then lives in `stage/<home>` and
+/// the first session's `config/` stays behind) and answers the first request of the new session.
+/// Returns the new session's directory name and the answer.
+async fn run_after_a_summary_boundary(rig: &Rig, run: &str) -> (String, Message) {
+    rig.client
+        .send(&rig.auth, &Rig::request(run, "hello"))
+        .await
+        .unwrap();
+    let request = Rig::request(run, "a summary stands here");
+    let staged = rig.client.stage_candidate(&request).await.unwrap();
+    let home = staged.session_id().to_owned();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    let answered = rig.client.send(&rig.auth, &request).await.unwrap();
+    (home, answered.message)
+}
+
+// Given: a run that was taken over at a summary boundary and whose first session's `config/`
+//        (the only place a credential-shaped value, assembled here, is planted) is still there
+//        with the new session's clean copy in `stage/`
+// When: the run is finished and its retirement is done, and then it is asked again
+// Then: the earlier copy is gone though the new one is kept (released, `holder` 0), and the same
+//       new session resumes
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_after_a_summary_boundary_keeps_only_the_copy_its_record_names() {
+    const RUN: &str = "finish-after-boundary";
+    let rig = Rig::new().await;
+    let (home, answer) = run_after_a_summary_boundary(&rig, RUN).await;
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let earlier = run_dir.join("config");
+    assert!(earlier.is_dir(), "the first session's copy is still there");
+    let credential = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    std::fs::write(earlier.join("planted.txt"), format!("said {credential}")).unwrap();
+    std::fs::create_dir_all(run_dir.join("stage").join("old-stage/config")).unwrap();
+    std::fs::write(
+        run_dir.join("stage/old-stage/config/planted.txt"),
+        format!("said {credential}"),
+    )
+    .unwrap();
+
+    finish_run(RUN);
+    wait_retired().await;
+
+    let record = binding_json(&run_dir);
+    assert_eq!(record["holder"], 0, "the copy was kept");
+    assert_eq!(record["home"], home.as_str());
+    assert!(!earlier.exists(), "the earlier copy was removed");
+    assert!(run_dir.join("stage").join(&home).join("config").is_dir());
+    let staged: Vec<_> = std::fs::read_dir(run_dir.join("stage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(staged, std::slice::from_ref(&home));
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(resident_trees(), 0);
+
+    let mut next = Rig::request(RUN, "a summary stands here");
+    next.messages.push(answer);
+    next.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "and again".into(),
+        }],
+    });
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    assert_eq!(binding_json(&run_dir)["session_id"], record["session_id"]);
+    forget_run(RUN);
+    wait_retired().await;
+    assert!(!run_dir.exists());
+}
+
+// Given: a run taken over at a summary boundary whose `stage/` is a link (the earlier sessions'
+//        copies cannot be told apart from what lies behind it, and a link is not followed)
+// When: the run is finished
+// Then: it is ended as a release does: nothing of it stays, and what the link points at is
+//       untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_after_a_summary_boundary_whose_stage_is_a_link_keeps_nothing() {
+    const RUN: &str = "finish-after-boundary-link";
+    let rig = Rig::new().await;
+    run_after_a_summary_boundary(&rig, RUN).await;
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::create_dir(elsewhere.path().join("other")).unwrap();
+    // Moved aside rather than removed: the live session is still writing into it.
+    std::fs::rename(run_dir.join("stage"), run_dir.join("stage-aside")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), run_dir.join("stage")).unwrap();
+
+    finish_run(RUN);
+    wait_retired().await;
+
+    assert!(!run_dir.exists(), "nothing of the run stays");
+    assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+    assert!(
+        elsewhere.path().join("other").is_dir(),
+        "the link was not followed"
+    );
+    forget_run(RUN);
+    wait_retired().await;
+}
