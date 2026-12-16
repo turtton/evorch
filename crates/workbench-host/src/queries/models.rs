@@ -101,7 +101,7 @@ pub(crate) fn collect(
     // Each query finishes its own read. Do not wrap the full collection in a
     // transaction: an old WAL snapshot can block the writer's FULL checkpoint.
     let mut read = |db: &storage::Database| {
-        let archived = reminder_archive.and_then(|reader| reader.reminder_held(db).ok());
+        let sidebar = reminder_archive.and_then(|reader| reader.effective_thread_views(db).ok());
         for (project, root) in projects {
             let mut cursor = None;
             loop {
@@ -151,6 +151,12 @@ pub(crate) fn collect(
                         Lookup::Unreadable => (true, None),
                     };
                     let is_lane = crate::lane::belongs_to_lane(in_ledger, row.lineage_kind);
+                    // The sidebar owns these flags. Without it (or for a thread it
+                    // cannot resolve), keep the GUI's old no-detail defaults.
+                    let effective = sidebar.as_ref().and_then(|states| states.get(thread_key));
+                    let archived = effective.as_ref().is_some_and(|view| view.archived);
+                    let pinned = effective.as_ref().is_some_and(|view| view.pinned);
+                    let root_run = row.root_run_id.as_ref().and_then(|id| RunId::new(id).ok());
                     let branch_origin = (|| {
                         if row.lineage_kind != Some(storage::threads::ThreadLineageKind::Fork)
                             || is_lane
@@ -175,6 +181,9 @@ pub(crate) fn collect(
                         // reaches the browser history, outside the owner's own display.
                         title: protected_text(row.title.as_deref().unwrap_or("Untitled"), 1024),
                         state: ThreadState::Idle,
+                        archived,
+                        pinned,
+                        tree: effective.map(|view| Box::new(view.tree.clone())),
                         lead_thread,
                         branch_origin,
                         lane: is_lane,
@@ -192,11 +201,7 @@ pub(crate) fn collect(
                             .map(|counts| {
                                 super::reminders::summary(
                                     counts,
-                                    archived
-                                        .as_ref()
-                                        .and_then(|states| states.get(&row.thread_id))
-                                        .copied()
-                                        .unwrap_or(false),
+                                    effective.is_some_and(|view| view.reminders_held),
                                     false,
                                 )
                             })
@@ -204,7 +209,6 @@ pub(crate) fn collect(
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };
-                    let root_run = row.root_run_id.as_ref().and_then(|id| RunId::new(id).ok());
                     m.threads.insert(
                         row.thread_id.clone(),
                         ThreadView {
@@ -621,6 +625,136 @@ mod tests {
         fn selected_model(&self, _: Role, _: Option<&str>) -> String {
             "idle".into()
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_unlisted_lane_does_not_hide_healthy_sidebar_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let writer = storage.handle();
+        let project = workspace_state::ProjectId::new("p1");
+        let lead = workspace_state::ThreadId::new("lead");
+        let archived = workspace_state::ThreadId::new("old");
+        let store = workspace_state::SidebarStore::new(dir.path().join("sidebar.json"));
+        let mut document = workspace_state::SidebarDocument::default();
+        document
+            .sidebar
+            .add_project(project.clone(), "repo", &root)
+            .unwrap();
+        for id in [&lead, &archived] {
+            document
+                .sidebar
+                .create_thread(id.clone(), project.clone(), id.to_string())
+                .unwrap();
+            writer
+                .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                    thread_id: id.to_string(),
+                    project_id: Some("p1".into()),
+                    project_root: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }])
+                .unwrap();
+        }
+        document.sidebar.set_family_pinned(&lead, true).unwrap();
+        document
+            .sidebar
+            .set_family_archived(&archived, true, 10)
+            .unwrap();
+        store.write(&store.lock().unwrap(), &document).unwrap();
+
+        for (id, thread) in [("broken", "broken-thread"), ("healthy", "healthy-thread")] {
+            writer
+                .create_lane(NewLane {
+                    lane_id: id.into(),
+                    thread_id: thread.into(),
+                    origin_thread_id: lead.to_string(),
+                    origin_run_id: "run-1".into(),
+                    creation_key: id.into(),
+                    brief: LaneBrief {
+                        verification_requirements: Default::default(),
+                        objective: "Review the fixture".into(),
+                        inputs: vec![],
+                        deliverables: vec![],
+                        acceptance_criteria: vec!["Verify membership".into()],
+                        constraints: vec![],
+                        workspace: Default::default(),
+                        report_policy: LanePolicy::Attached,
+                    },
+                    start_seed: "seed".into(),
+                    project_id: Some("p1".into()),
+                    project_root: Some(root.to_string_lossy().into_owned()),
+                    title: Some("Review".into()),
+                    at_ns: 1,
+                })
+                .unwrap();
+        }
+        let sql = rusqlite::Connection::open(&config.db_path).unwrap();
+        assert_eq!(
+            sql.execute(
+                "UPDATE lanes SET brief_json='[invalid' WHERE lane_id='broken'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            writer
+                .unlisted_lane_threads(vec![])
+                .unwrap_err()
+                .is_data_decode_error(),
+            "the writer must still reject a damaged lane"
+        );
+
+        let bus = Arc::new(event_bus::EventBus::new(16));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(Idle),
+        );
+        let db = storage::Database::open(&config).unwrap();
+        let reader = SidebarArchiveReader::at_path(store.path());
+        let (models, skips) = collect(
+            &runtime,
+            Some(&db),
+            &[(ProjectId::new("p1").unwrap(), root)],
+            &BTreeMap::new(),
+            Some(&reader),
+        )
+        .unwrap();
+
+        let lead = &models.threads["lead"].summary;
+        let old = &models.threads["old"].summary;
+        let lane = &models.threads["healthy-thread"].summary;
+        assert!(lead.pinned);
+        assert!(old.archived);
+        assert!(old.tree.is_some());
+        assert_eq!(
+            lane.tree.as_ref().unwrap().family,
+            lead.tree.as_ref().unwrap().family
+        );
+        assert_eq!(
+            lane.tree
+                .as_ref()
+                .unwrap()
+                .family
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "lead"
+        );
+        assert!(models.threads["broken-thread"].summary.tree.is_none());
+        let announcements = skips.announcements_after(&ReadSkips::default());
+        let [skip] = announcements.as_slice() else {
+            panic!("{announcements:?}")
+        };
+        assert_eq!(skip.detail, "kind=lane count=1");
+        assert_eq!(skip.thread_id.as_deref(), Some("broken-thread"));
+        storage.close();
     }
 
     // Given: an open lead and an attached lane that carries a scheduled reminder each, then the

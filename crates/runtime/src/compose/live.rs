@@ -550,6 +550,17 @@ impl AgentModel for SwitchableModel {
         self.current().take_sdk_answer(run_id)
     }
 
+    fn take_sdk_rejection(
+        &self,
+        run_id: &str,
+    ) -> Option<providers::provider::claude_agent_sdk::HeldView> {
+        self.current().take_sdk_rejection(run_id)
+    }
+
+    fn arm_sdk_release(&self, run_id: &str, fence: providers::sdk_boundary::ReleaseFence) -> bool {
+        self.current().arm_sdk_release(run_id, fence)
+    }
+
     fn restore_route_pins(&self, run_id: &str, pins: &[crate::RoutePinRecord]) {
         self.current().restore_route_pins(run_id, pins);
     }

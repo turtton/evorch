@@ -8,14 +8,16 @@ mod claude_agent_sdk_support;
 
 use std::sync::{Arc, Mutex};
 
+use claude_agent_sdk_support::held::Held;
 use claude_agent_sdk_support::mock::Mock;
 use claude_agent_sdk_support::{observed_bundle_dir, tree};
 use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, LinuxProc, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkLaunch,
-        SdkSettings, end_pending_for_tests, forget_run, install_host_services, live_sessions,
-        release_run, retire_with_proc_source_for_tests, run_copy_dir, wait_retired,
+        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkLaunch, SdkSettings,
+        end_pending_for_tests, finish_run, forget_run, install_host_services, live_sessions,
+        max_resident_sessions, release_run, resident_trees, retire_with_proc_source_for_tests,
+        run_copy_dir, set_max_resident_sessions, suspend_all, wait_retired,
     },
 };
 use sandbox::SpawnLedger;
@@ -191,38 +193,6 @@ async fn a_thread_deleted_on_no_runtime_leaves_nothing_and_nothing_starts_after(
     wait_retired().await;
 }
 
-/// The process table of the run's retiring session, held at its first look until released.
-struct Held {
-    reached: Arc<tokio::sync::Notify>,
-    release: Mutex<std::sync::mpsc::Receiver<()>>,
-}
-
-impl Held {
-    fn hold(&self) {
-        self.reached.notify_one();
-        let _ = self.release.lock().unwrap().recv();
-    }
-}
-
-impl ProcSource for Held {
-    fn pids(&self) -> Result<Vec<u32>, String> {
-        self.hold();
-        LinuxProc.pids()
-    }
-    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
-        self.hold();
-        LinuxProc.stat(pid)
-    }
-    fn stat_recorded(&self, pid: u32) -> Result<Option<ProcStat>, String> {
-        self.hold();
-        LinuxProc.stat_recorded(pid)
-    }
-    fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
-        self.hold();
-        LinuxProc.ns_pids(pid)
-    }
-}
-
 // Given: a run that holds an idle SDK session, ended as a terminal run while its session's
 //        retirement is held (the drop task that purges the run's copy has not finished)
 // When: the run is continued before the purge is done, and the purge is then let go
@@ -272,4 +242,486 @@ async fn a_run_continued_while_its_session_is_being_purged_is_served_after_the_p
     forget_run(RUN);
     wait_retired().await;
     assert!(!run_dir.exists());
+}
+
+fn binding_json(run_dir: &std::path::Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(run_dir.join("binding.json")).unwrap()).unwrap()
+}
+
+impl Rig {
+    /// The request that continues `RUN` after `answer`, the answer to `Rig::request(run, first)`.
+    fn continuation(run: &str, first: &str, answer: Message, next: &str) -> ChatRequest {
+        let mut request = Self::request(run, first);
+        request.messages.push(answer);
+        request.messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: next.into() }],
+        });
+        request
+    }
+
+    /// The scratch directories of the live core's sessions (not the runs' copies).
+    fn scratch_dirs(&self) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(self.base.join(std::process::id().to_string()))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect()
+    }
+}
+
+/// A process table that cannot be read: the stop of a session is never confirmed.
+struct Blind;
+
+impl ProcSource for Blind {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        Err("the process table cannot be read".into())
+    }
+    fn stat(&self, _: u32) -> Result<Option<ProcStat>, String> {
+        Err("the process table cannot be read".into())
+    }
+    fn ns_pids(&self, _: u32) -> Result<Option<Vec<u32>>, String> {
+        Err("the process table cannot be read".into())
+    }
+}
+
+// Given: a run whose idle session finished naturally (`finish_run`)
+// When: its retirement is done, and then the run is asked again
+// Then: only the transcript copy and the record that releases it stay (the record is the one the
+//       session wrote, but for its holder), with no process, resident slot or scratch directory;
+//       the next request resumes the same SDK session; and a later deletion leaves nothing
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_keeps_only_its_copy_and_the_next_request_resumes_the_same_session() {
+    const RUN: &str = "finish-keep";
+    let rig = Rig::new().await;
+    let answered = rig
+        .client
+        .send(&rig.auth, &Rig::request(RUN, "hello"))
+        .await
+        .unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let mut expected = binding_json(&run_dir);
+    assert_eq!(expected["holder"], std::process::id());
+
+    finish_run(RUN);
+    wait_retired().await;
+
+    expected["holder"] = 0.into();
+    assert_eq!(
+        binding_json(&run_dir),
+        expected,
+        "released, and otherwise as written"
+    );
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(resident_trees(), 0);
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+    assert!(rig.scratch_dirs().is_empty(), "{:?}", rig.scratch_dirs());
+    assert!(
+        rig.leftovers()
+            .iter()
+            .all(|path| path.starts_with(&run_dir)),
+        "{:?}",
+        rig.leftovers()
+    );
+
+    let spawned = rig.ledger.child_stats().registered;
+    rig.client
+        .send(
+            &rig.auth,
+            &Rig::continuation(RUN, "hello", answered.message, "and again"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rig.mock.requests().len(), 2);
+    assert!(
+        rig.ledger.child_stats().registered > spawned,
+        "a new session was started to resume it"
+    );
+    let resumed = binding_json(&run_dir);
+    assert_eq!(
+        resumed["session_id"], expected["session_id"],
+        "the same SDK session"
+    );
+    assert_eq!(resumed["holder"], std::process::id());
+
+    forget_run(RUN);
+    wait_retired().await;
+    assert!(!run_dir.exists());
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(resident_trees(), 0);
+    assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+}
+
+// Given: a finished run whose retirement is held (the keep decision has not been made)
+// When: its thread is deleted, from the runtime or from a thread that is on no runtime, and the
+//       retirement is let go
+// Then: nothing of the run stays whichever came first, and nothing is started for it again
+async fn delete_a_finished_run_while_it_is_retiring(outside_runtime: bool, run: &'static str) {
+    let rig = Rig::new().await;
+    rig.client
+        .send(&rig.auth, &Rig::request(run, "hello"))
+        .await
+        .unwrap();
+    let run_dir = run_copy_dir(run).unwrap();
+    let spawned = rig.ledger.child_stats().registered;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let (release, released) = std::sync::mpsc::channel();
+    retire_with_proc_source_for_tests(Some((
+        run.into(),
+        Arc::new(Held {
+            reached: Arc::clone(&reached),
+            release: Mutex::new(released),
+        }),
+    )));
+
+    finish_run(run);
+    reached.notified().await;
+    assert!(
+        end_pending_for_tests(run),
+        "the keep decision is a pending end of the run"
+    );
+    let deleted = outside_runtime.then(|| {
+        let (done, deleted) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            forget_run(run);
+            let _ = done.send(());
+        });
+        deleted
+    });
+    if deleted.is_none() {
+        forget_run(run);
+    }
+    drop(release);
+    if let Some(deleted) = deleted {
+        deleted.await.unwrap();
+    }
+    wait_retired().await;
+    retire_with_proc_source_for_tests(None);
+
+    assert!(!run_dir.exists(), "the run's copy is gone");
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(resident_trees(), 0);
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+    assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+    let refused = rig
+        .client
+        .send(&rig.auth, &Rig::request(run, "after the deletion"))
+        .await
+        .expect_err("a deleted run is not sent for");
+    assert!(refused.to_string().contains("was deleted"), "{refused}");
+    assert_eq!(rig.mock.requests().len(), 1, "nothing reached the model");
+    assert_eq!(
+        rig.ledger.child_stats().registered,
+        spawned,
+        "nothing was spawned"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_deleted_while_a_finished_run_retires_leaves_nothing() {
+    delete_a_finished_run_while_it_is_retiring(false, "finish-delete").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_deleted_on_no_runtime_while_a_finished_run_retires_leaves_nothing() {
+    delete_a_finished_run_while_it_is_retiring(true, "finish-delete-outside").await;
+}
+
+// Given: a finished run whose session cannot be confirmed stopped / has no session left / whose
+//        record on disk is not the one the session wrote
+// When: the run is finished
+// Then: it is ended as a release does: nothing of its copy stays
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_whose_stop_is_not_confirmed_keeps_nothing() {
+    const RUN: &str = "finish-blind";
+    let rig = Rig::new().await;
+    rig.client
+        .send(&rig.auth, &Rig::request(RUN, "hello"))
+        .await
+        .unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    retire_with_proc_source_for_tests(Some((RUN.into(), Arc::new(Blind))));
+    finish_run(RUN);
+    wait_retired().await;
+    retire_with_proc_source_for_tests(None);
+    assert!(!run_dir.exists(), "an unconfirmed stop keeps no copy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_without_a_session_keeps_nothing() {
+    const RUN: &str = "finish-no-session";
+    let rig = Rig::new().await;
+    rig.client
+        .send(&rig.auth, &Rig::request(RUN, "hello"))
+        .await
+        .unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    suspend_all().await;
+    assert_eq!(
+        binding_json(&run_dir)["holder"],
+        0,
+        "a planned stop keeps the copy"
+    );
+    finish_run(RUN);
+    wait_retired().await;
+    assert!(
+        !run_dir.exists(),
+        "no session of the run was there to keep it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_whose_record_is_not_the_sessions_keeps_nothing() {
+    const RUN: &str = "finish-changed";
+    let rig = Rig::new().await;
+    rig.client
+        .send(&rig.auth, &Rig::request(RUN, "hello"))
+        .await
+        .unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let mut binding = binding_json(&run_dir);
+    binding["turns"] = 99.into();
+    std::fs::write(
+        run_dir.join("binding.json"),
+        serde_json::to_vec_pretty(&binding).unwrap(),
+    )
+    .unwrap();
+    finish_run(RUN);
+    wait_retired().await;
+    assert!(
+        !run_dir.exists(),
+        "a record the session did not write is not kept"
+    );
+}
+
+// Given: the resident limit is 1 and a finished run's retirement is held, so its end is pending
+// When: the run is asked again
+// Then: the request waits for the end (it is not refused, and nothing is spawned or sent while
+//       it waits); after the end, the old session's resident slot, relay socket and scratch
+//       directory are free: the request resumes the same session within the limit of 1, and
+//       leaves one scratch directory, the new session's
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_waits_for_a_finished_run_finds_its_slot_and_scratch_free() {
+    const RUN: &str = "finish-order";
+    let rig = Rig::new().await;
+    let limit = max_resident_sessions();
+    set_max_resident_sessions(1);
+    let answered = rig
+        .client
+        .send(&rig.auth, &Rig::request(RUN, "hello"))
+        .await
+        .unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let session = binding_json(&run_dir)["session_id"].clone();
+    let spawned = rig.ledger.child_stats().registered;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let (release, released) = std::sync::mpsc::channel();
+    retire_with_proc_source_for_tests(Some((
+        RUN.into(),
+        Arc::new(Held {
+            reached: Arc::clone(&reached),
+            release: Mutex::new(released),
+        }),
+    )));
+    finish_run(RUN);
+    reached.notified().await;
+    assert!(end_pending_for_tests(RUN));
+
+    let request = Rig::continuation(RUN, "hello", answered.message, "and again");
+    let mut pending = std::pin::pin!(rig.client.stream(&rig.auth, &request));
+    assert!(
+        futures_util::poll!(pending.as_mut()).is_pending(),
+        "the request waits for the end of the run"
+    );
+    assert_eq!(rig.mock.requests().len(), 1);
+    assert_eq!(rig.ledger.child_stats().registered, spawned);
+
+    drop(release);
+    let mut stream = pending.await.expect("the request is served, not refused");
+    while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
+        if matches!(event.unwrap(), providers::StreamEvent::Completed { .. }) {
+            break;
+        }
+    }
+    retire_with_proc_source_for_tests(None);
+    assert_eq!(rig.mock.requests().len(), 2);
+    assert_eq!(
+        binding_json(&run_dir)["session_id"],
+        session,
+        "the same session"
+    );
+    assert_eq!(live_sessions(), 1);
+    assert_eq!(resident_trees(), 1);
+    assert_eq!(rig.scratch_dirs().len(), 1, "{:?}", rig.scratch_dirs());
+
+    set_max_resident_sessions(limit);
+    forget_run(RUN);
+    wait_retired().await;
+}
+
+// Given: a finished run whose transcript copy holds a credential-shaped value (assembled here,
+//        never a real one), or a link, or cannot be read
+// When: the run is finished
+// Then: the copy is not kept, though the record and the stop are as a kept copy needs: the copy
+//       was written before the host redacted its own saved history
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_whose_copy_shows_a_credential_or_cannot_be_inspected_keeps_nothing() {
+    let rig = Rig::new().await;
+    let credential = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    for (run, plant) in [
+        ("finish-secret", 0),
+        ("finish-link", 1),
+        ("finish-clean", 2),
+    ] {
+        rig.client
+            .send(&rig.auth, &Rig::request(run, "hello"))
+            .await
+            .unwrap();
+        let run_dir = run_copy_dir(run).unwrap();
+        let config = run_dir.join("config");
+        match plant {
+            0 => std::fs::write(config.join("planted.txt"), format!("said {credential}")).unwrap(),
+            1 => std::os::unix::fs::symlink("planted.txt", config.join("planted-link")).unwrap(),
+            _ => {}
+        }
+        finish_run(run);
+        wait_retired().await;
+        assert_eq!(
+            run_dir.exists(),
+            plant == 2,
+            "{run}: only a copy that shows nothing and can be read whole is kept"
+        );
+        forget_run(run);
+        wait_retired().await;
+        assert!(!run_dir.exists());
+    }
+}
+
+// Given: a finished run whose copy was kept (its retirement is done)
+// When: its thread is deleted from a thread that is on no runtime
+// Then: the kept copy goes with the deletion, whichever way the runs' end marks were left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_deleted_on_no_runtime_after_a_run_kept_its_copy_removes_it() {
+    const RUN: &str = "finish-keep-delete-outside";
+    let rig = Rig::new().await;
+    rig.client
+        .send(&rig.auth, &Rig::request(RUN, "hello"))
+        .await
+        .unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    finish_run(RUN);
+    wait_retired().await;
+    assert_eq!(binding_json(&run_dir)["holder"], 0, "the copy was kept");
+
+    let (done, deleted) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        forget_run(RUN);
+        let _ = done.send(());
+    });
+    deleted.await.unwrap();
+    assert!(!run_dir.exists(), "the kept copy is gone");
+    assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+    assert_eq!(resident_trees(), 0);
+    wait_retired().await;
+}
+
+/// Opens `run`, takes it over at a summary boundary (its copy then lives in `stage/<home>` and
+/// the first session's `config/` stays behind) and answers the first request of the new session.
+/// Returns the new session's directory name and the answer.
+async fn run_after_a_summary_boundary(rig: &Rig, run: &str) -> (String, Message) {
+    rig.client
+        .send(&rig.auth, &Rig::request(run, "hello"))
+        .await
+        .unwrap();
+    let request = Rig::request(run, "a summary stands here");
+    let staged = rig.client.stage_candidate(&request).await.unwrap();
+    let home = staged.session_id().to_owned();
+    staged.adopt("boundary-1", "ckpt-1").unwrap();
+    let answered = rig.client.send(&rig.auth, &request).await.unwrap();
+    (home, answered.message)
+}
+
+// Given: a run that was taken over at a summary boundary and whose first session's `config/`
+//        (the only place a credential-shaped value, assembled here, is planted) is still there
+//        with the new session's clean copy in `stage/`
+// When: the run is finished and its retirement is done, and then it is asked again
+// Then: the earlier copy is gone though the new one is kept (released, `holder` 0), and the same
+//       new session resumes
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_after_a_summary_boundary_keeps_only_the_copy_its_record_names() {
+    const RUN: &str = "finish-after-boundary";
+    let rig = Rig::new().await;
+    let (home, answer) = run_after_a_summary_boundary(&rig, RUN).await;
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let earlier = run_dir.join("config");
+    assert!(earlier.is_dir(), "the first session's copy is still there");
+    let credential = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    std::fs::write(earlier.join("planted.txt"), format!("said {credential}")).unwrap();
+    std::fs::create_dir_all(run_dir.join("stage").join("old-stage/config")).unwrap();
+    std::fs::write(
+        run_dir.join("stage/old-stage/config/planted.txt"),
+        format!("said {credential}"),
+    )
+    .unwrap();
+
+    finish_run(RUN);
+    wait_retired().await;
+
+    let record = binding_json(&run_dir);
+    assert_eq!(record["holder"], 0, "the copy was kept");
+    assert_eq!(record["home"], home.as_str());
+    assert!(!earlier.exists(), "the earlier copy was removed");
+    assert!(run_dir.join("stage").join(&home).join("config").is_dir());
+    let staged: Vec<_> = std::fs::read_dir(run_dir.join("stage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(staged, std::slice::from_ref(&home));
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(resident_trees(), 0);
+
+    let mut next = Rig::request(RUN, "a summary stands here");
+    next.messages.push(answer);
+    next.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "and again".into(),
+        }],
+    });
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    assert_eq!(binding_json(&run_dir)["session_id"], record["session_id"]);
+    forget_run(RUN);
+    wait_retired().await;
+    assert!(!run_dir.exists());
+}
+
+// Given: a run taken over at a summary boundary whose `stage/` is a link (the earlier sessions'
+//        copies cannot be told apart from what lies behind it, and a link is not followed)
+// When: the run is finished
+// Then: it is ended as a release does: nothing of it stays, and what the link points at is
+//       untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_after_a_summary_boundary_whose_stage_is_a_link_keeps_nothing() {
+    const RUN: &str = "finish-after-boundary-link";
+    let rig = Rig::new().await;
+    run_after_a_summary_boundary(&rig, RUN).await;
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::create_dir(elsewhere.path().join("other")).unwrap();
+    // Moved aside rather than removed: the live session is still writing into it.
+    std::fs::rename(run_dir.join("stage"), run_dir.join("stage-aside")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), run_dir.join("stage")).unwrap();
+
+    finish_run(RUN);
+    wait_retired().await;
+
+    assert!(!run_dir.exists(), "nothing of the run stays");
+    assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+    assert!(
+        elsewhere.path().join("other").is_dir(),
+        "the link was not followed"
+    );
+    forget_run(RUN);
+    wait_retired().await;
 }

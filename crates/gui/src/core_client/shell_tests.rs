@@ -338,6 +338,9 @@ fn populated() -> Shared {
         let thread: ThreadSummary = view(json!({
             "id": fixture.id, "project": fixture.project, "title": fixture.title,
             "state": fixture.state, "lead_thread": fixture.lead,
+            "archived": fixture.archived, "pinned": fixture.pinned,
+            "tree": {"family": detail(&fixture).family, "parent_thread": detail(&fixture).parent_thread,
+                "lineage": detail(&fixture).lineage, "root_run": fixture.root_run},
             "revision": "3", "updated_at": fixture.updated.to_string(),
         }));
         cache.threads.insert(fixture.id.into(), thread);
@@ -3485,6 +3488,9 @@ mod local_panes {
         /// panes for the new selection, which a click applies only at its frame's end.
         fn select(&mut self, title: &str, patch: &dyn Fn(&WorkspaceQuery, &mut WorkspaceReply)) {
             self.harness.get_by_label(title).click();
+            // Selection is applied at frame end. Run its next pass so settling
+            // waits for the new selection's on-demand read, not the old one.
+            self.harness.run();
             self.settle_with(patch);
             self.harness.run_steps(2);
         }
@@ -3527,6 +3533,11 @@ mod local_panes {
         }
 
         screen.select("Refactor storage writer", &patch);
+        assert_eq!(
+            screen.harness.state().local.workspace(),
+            Some(worktree.path()),
+            "selecting the thread loads its detail before the diff is requested"
+        );
         // A refresh of proj-1's root may be due before the new root is read.
         let root = fetched
             .iter()

@@ -698,6 +698,83 @@ impl Drop for WorkDir {
     }
 }
 
+/// Whether nothing under a transcript copy's `config` directory looks like a credential. The
+/// SDK's copy holds what the model and the tools said before the host saved its own history with
+/// credentials redacted, so a copy that is kept for a later request must hold none. Nothing is
+/// rewritten: a copy that shows one, or that cannot be read whole (a link, an unreadable or
+/// oversized file), is not kept.
+async fn copy_holds_no_secret(config: PathBuf) -> bool {
+    /// The most that is read in all: a copy this large is not inspected, and so not kept.
+    const INSPECTION_LIMIT: u64 = 256 * 1024 * 1024;
+    fn inspect(dir: &Path, read: &mut u64, redactor: &secret_guard::SecretRedactor) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if meta.is_dir() {
+                if !inspect(&path, read, redactor) {
+                    return false;
+                }
+            } else if meta.is_file() {
+                *read += meta.len();
+                if *read > INSPECTION_LIMIT {
+                    return false;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return false;
+                };
+                if redactor.detect(&String::from_utf8_lossy(&bytes)).is_some() {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    tokio::task::spawn_blocking(move || {
+        let redactor = secret_guard::SecretRedactor::from_env();
+        inspect(&config, &mut 0, &redactor)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Removes the transcript copies of the run that its binding no longer names, before the run's
+/// copy is kept: after a summary boundary the run's own `config/` and the stages of earlier
+/// sessions still hold what the first sessions said, and only the copy the binding names is
+/// inspected for credentials. A copy that is absent is gone; one that cannot be removed (or a
+/// `stage/` that is not a plain directory, which is not followed) means the run is not kept.
+async fn remove_earlier_copies(record_dir: &RunDir, expected: &super::store::Binding) -> bool {
+    let record_dir = record_dir.clone();
+    let home = expected.home.clone();
+    tokio::task::spawn_blocking(move || {
+        if home.is_some() {
+            match std::fs::remove_dir_all(record_dir.config_dir()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+        }
+        match std::fs::symlink_metadata(record_dir.stage_root()) {
+            Ok(meta) if !meta.is_dir() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+        super::client::clear_stage_root(&record_dir, home.as_deref()).is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Ends a run's directory like [`RunDir::reclaim`], trying again a few times for the same
 /// reason as [`remove_with_retries`]. A directory that cannot be read ends nothing.
 async fn reclaim_with_retries(dir: &RunDir, end: End) {
@@ -792,6 +869,15 @@ pub(super) struct RunSession {
     /// The same record once B's send was started (durably recorded, see
     /// [`Self::begin_first_request`]), until its answer is confirmed in the host snapshot.
     pub started: Option<intent::Awaiting>,
+    /// A tool batch the CLI rejected, held by the bridge until the one request that releases it
+    /// (see `rejection.rs`). In memory only, created and consumed inside a step of the run (its
+    /// slot is busy then) and gone with the session.
+    pub held: Option<super::rejection::HeldRejection>,
+    /// Set by [`finish_run`] on the session taken from the slot of a run that finished
+    /// naturally and can be asked again: its drop task keeps the transcript copy and a binding
+    /// that releases it, when the session's own stop is confirmed and the record on disk is
+    /// the one this session wrote last (see the `Drop` impl).
+    keep_copy: bool,
 }
 
 impl RunSession {
@@ -830,6 +916,8 @@ impl RunSession {
             transition: None,
             unsent: None,
             started: None,
+            held: None,
+            keep_copy: false,
         }
     }
 
@@ -1068,7 +1156,7 @@ impl RunSession {
 
 impl Drop for RunSession {
     fn drop(&mut self) {
-        let (Some(mut bridge), work) = (self.bridge.take(), self.work.take()) else {
+        let (Some(bridge), work) = (self.bridge.take(), self.work.take()) else {
             return;
         };
         let run_id = self.identity.run_id.clone();
@@ -1090,6 +1178,24 @@ impl Drop for RunSession {
         // A purge is an end of the run: a request of the run waits for it (see `take`), so that
         // it cannot overtake the purge and have what it writes removed. Its mark was begun with the
         // end taken above.
+        // A run that finished naturally keeps its copy when this session is the one that
+        // wrote the record, idle and with nothing open: the record on disk is then compared
+        // with what this session would write, and released, once its stop is confirmed.
+        let keep = (self.keep_copy
+            && run_ended == Some(End::Terminal)
+            && (self.staged_for.is_none() || self.adopted)
+            && self.sdk.is_some()
+            && self.pending.is_empty()
+            && self.unsent.is_none()
+            && self.started.is_none()
+            && self.confirmed.is_none())
+        .then(|| {
+            (
+                self.record_dir().clone(),
+                self.binding(std::process::id()),
+                self.binding(0),
+            )
+        });
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 // Held from before the task exists, so that an end of the run that looks for
@@ -1097,7 +1203,7 @@ impl Drop for RunSession {
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
                 let retired_run = run_id.clone();
                 let task = handle.spawn(async move {
-                    let _purging = purging;
+                    let mut bridge = bridge;
                     // The same retirement as at a boundary, so that a session whose earlier
                     // retirement failed is killed again and its tree looked at again. Its
                     // outcome is kept by run for whoever ended the run and asks (see
@@ -1111,18 +1217,46 @@ impl Drop for RunSession {
                     }
                     retirements()
                         .get_or_insert_with(HashMap::new)
-                        .entry(retired_run)
+                        .entry(retired_run.clone())
                         .or_default()
-                        .push(outcome.map(|_| ()).map_err(|e| e.to_string()));
-                    if let Some(work) = &work {
+                        .push(outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
+                    // Everything this session held is let go before the run's end is marked
+                    // done (`purging`), so that a request that waited for it finds the
+                    // resident slot, the relay socket and the scratch directory free.
+                    drop(bridge);
+                    if let Some(work) = work {
                         remove_with_retries(&work.0).await;
+                        drop(work);
                     }
                     if let Some(discard) = discard {
                         remove_with_retries(&discard.0).await;
                     }
-                    if let Some((run_dir, end)) = purge {
-                        reclaim_with_retries(&run_dir, end).await;
+                    if let Some((run_dir, mut end)) = purge {
+                        let kept = match keep {
+                            // The thread was deleted while this task ran: nothing stays.
+                            Some(_) if is_deleted(&retired_run) => {
+                                end = End::Deleted;
+                                false
+                            }
+                            Some((record_dir, expected, released)) => {
+                                outcome.is_ok()
+                                    && matches!(record_dir.read_intent(), Ok(None))
+                                    && matches!(
+                                        record_dir.read(),
+                                        Ok(Some(on_disk)) if on_disk == expected
+                                    )
+                                    && remove_earlier_copies(&record_dir, &expected).await
+                                    && copy_holds_no_secret(record_dir.home_of(&expected).config_dir())
+                                        .await
+                                    && record_dir.write(&released).is_ok()
+                            }
+                            None => false,
+                        };
+                        if !kept {
+                            reclaim_with_retries(&run_dir, end).await;
+                        }
                     }
+                    drop(purging);
                 });
                 retiring.retain(|(_, task)| !task.is_finished());
                 retiring.push((run_id, task));
@@ -1671,7 +1805,18 @@ fn end_run_dir(run_id: &str, end: End, mark: EndingMark) {
 /// Safe for a run that never used the SDK. For a run that only stopped for a restart, nothing
 /// calls this: its copy stays so that it can be resumed.
 pub fn release_run(run_id: &str) {
-    end_run(run_id, End::Terminal);
+    end_run(run_id, End::Terminal, false);
+}
+
+/// The run reached a terminal phase that its parent may ask about again (a child that finished
+/// naturally): as [`release_run`], except that the idle session's own transcript copy and a
+/// binding that releases it stay, so that the next request of the run resumes the same SDK
+/// session as after a restart. Its processes, resident slot and scratch directories always go.
+/// The copy is kept only when the session's stop is confirmed and the record on disk is the one
+/// the session wrote; otherwise, and for a run with no idle session, this is [`release_run`].
+/// A later [`release_run`] or [`forget_run`] ends the copy as usual.
+pub fn finish_run(run_id: &str) {
+    end_run(run_id, End::Terminal, true);
 }
 
 /// Acknowledge B only after the host committed a snapshot that includes the SDK
@@ -1720,10 +1865,10 @@ pub fn forget_run(run_id: &str) {
             .insert(run_id.to_owned());
         drop(registered);
     }
-    end_run(run_id, End::Deleted);
+    end_run(run_id, End::Deleted, false);
 }
 
-fn end_run(run_id: &str, end: End) {
+fn end_run(run_id: &str, end: End, keep: bool) {
     // Outside any runtime (the thread retention worker deletes threads there), the run's own
     // runtime carries out the stops, and this call waits for them: the end is then done when it
     // returns, and not left for a task nobody on this thread can wait for.
@@ -1763,7 +1908,13 @@ fn end_run(run_id: &str, end: End) {
         {
             (None, true)
         } else {
-            (slots.and_then(|slots| slots.remove(run_id)), false)
+            let mut slot = slots.and_then(|slots| slots.remove(run_id));
+            // Only an idle session can keep its copy; a busy one is not here, and the
+            // request that holds it ends the run as `release_run` does.
+            if keep && let Some(Slot::Idle(session)) = slot.as_mut() {
+                session.keep_copy = true;
+            }
+            (slot, false)
         }
     };
     withdraw_auxiliary(run_id);
@@ -1843,6 +1994,78 @@ fn wait_run_stopped(run_id: &str) {
     {
         tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
     }
+}
+
+/// Where a run's held rejection may be released: the profile and the model its session runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldTarget {
+    pub profile: String,
+    pub model: String,
+}
+
+/// The tool batch the run's session holds (see `rejection.rs`), as the runtime records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldView {
+    pub target: HeldTarget,
+    pub calls: Vec<super::rejection::HeldCall>,
+}
+
+impl HeldView {
+    /// The messages the host records for the rejected calls: the only ones the release accepts.
+    #[must_use]
+    pub fn result_messages(&self) -> Vec<crate::Message> {
+        super::rejection::result_messages(&self.calls)
+    }
+}
+
+/// Runs `look` on the session of `run_id` while it is idle (no request of the run works on it).
+fn with_idle_session<T>(run_id: &str, look: impl FnOnce(&mut RunSession) -> T) -> Option<T> {
+    match table().as_mut()?.get_mut(run_id)? {
+        Slot::Idle(session) => Some(look(session)),
+        Slot::Busy | Slot::Stopping => None,
+    }
+}
+
+/// The destination a release of the run's held rejection is for, when its session holds one.
+#[must_use]
+pub fn held_target(run_id: &str) -> Option<HeldTarget> {
+    with_idle_session(run_id, |session| {
+        session.held.as_ref().map(|_| HeldTarget {
+            profile: session.identity.profile.clone(),
+            model: session.identity.model.clone(),
+        })
+    })
+    .flatten()
+}
+
+/// The tool batch the run's session holds, taken from nothing but the session itself.
+#[must_use]
+pub fn held_rejection(run_id: &str) -> Option<HeldView> {
+    with_idle_session(run_id, |session| {
+        let held = session.held.as_ref()?;
+        Some(HeldView {
+            target: HeldTarget {
+                profile: session.identity.profile.clone(),
+                model: session.identity.model.clone(),
+            },
+            calls: held.calls.clone(),
+        })
+    })
+    .flatten()
+}
+
+/// Arms the release of the run's held rejection with the runtime's `fence`, once: `true` only
+/// when the session is idle, holds a rejection and has no fence yet.
+#[must_use]
+pub fn arm_release(run_id: &str, fence: crate::sdk_boundary::ReleaseFence) -> bool {
+    with_idle_session(run_id, |session| match session.held.as_mut() {
+        Some(held) if held.fence.is_none() => {
+            held.fence = Some(fence);
+            true
+        }
+        _ => false,
+    })
+    .unwrap_or(false)
 }
 
 /// What [`close_unsent_boundary`] closed.
@@ -2067,7 +2290,7 @@ mod tests {
                 open_batch: Vec::new(),
             },
         );
-        end_run(run, End::Terminal);
+        end_run(run, End::Terminal, false);
         assert_eq!(refused_attempt(run), None);
     }
 

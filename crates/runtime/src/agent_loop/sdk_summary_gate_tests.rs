@@ -995,3 +995,52 @@ fn long_target_then_long_result(state: &mut LoopState) {
     state.context.push_user("the second instruction");
     heavy_batch(state, 10, Some(3_000));
 }
+
+// Given: a history that ends in the pair of an SDK rejection that was not continued
+// When: any reason asks for a compaction
+// Then: nothing is prepared, summarised or committed, and the history is as it was: a summary
+//       would be answered by a model that never saw the batch
+#[tokio::test]
+async fn a_history_that_ends_in_an_sdk_rejection_is_never_compacted() {
+    let model = Destination::new(true);
+    let (_dir, _storage, _runtime, mut state) = fixture(&model, &[]).await;
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "toolu_rejected".into(),
+            name: providers::SDK_UNAVAILABLE_TOOL.into(),
+            input: serde_json::json!({"id": "1"}),
+        }],
+    });
+    state
+        .context
+        .push_sdk_rejection(providers::provider::claude_agent_sdk::result_messages(&[
+            providers::provider::claude_agent_sdk::HeldCall {
+                call_id: "toolu_rejected".into(),
+                content: "<tool_use_error>Error: No such tool available: GetTask</tool_use_error>"
+                    .into(),
+                is_error: true,
+            },
+        ]));
+    assert!(crate::sdk_rejection::pending(
+        &state.context.messages,
+        crate::sdk_rejection::Extent::Safe
+    ));
+    let raw = state.context.messages.clone();
+    for reason in [
+        CompactionReason::Manual,
+        CompactionReason::Automatic,
+        CompactionReason::Agent,
+    ] {
+        let error = crate::compaction::compact_now(&mut state, reason)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot be continued"),
+            "{reason:?}: {error}"
+        );
+        assert!(state.context.checkpoints().is_empty());
+        assert_eq!(state.context.messages, raw);
+    }
+    assert!(model.prepared.lock().unwrap().is_empty());
+}

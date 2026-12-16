@@ -525,6 +525,13 @@ impl AgentContext {
         });
     }
 
+    /// The CLI's own results for a batch it rejected, exactly as the provider holds them. They
+    /// are the provider's text and are not prepared, bounded or redacted here: a release is only
+    /// sent for results that need none of that.
+    pub(crate) fn push_sdk_rejection(&mut self, results: Vec<Message>) {
+        self.messages.extend(results);
+    }
+
     /// 圧縮チェックポイントを追加する。
     ///
     /// # Panics

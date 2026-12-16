@@ -12,7 +12,7 @@
 // and the CLI then issues one more inference (sidecars/claude-agent-sdk/GATE.md).
 
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -23,6 +23,7 @@ import { checkAuthorizeUrl, checkCode, classifyLoginEnd, findUrl } from "./login
 import { apiRetryFrame, modelUsageEntries, rateLimitFrame, searchResultFrame } from "./signals.mjs";
 import { accountProof, accountReport, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
+import { checkLaunch, decideBatch } from "./rejection.mjs";
 import {
   InputAssembler,
   ToolResultAssembler,
@@ -40,6 +41,10 @@ const PROOF_WAIT_MS = 15_000;
 // The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
 // ambient environment variable can change it. The host may lower it for tests.
 const DEFAULT_MCP_TIMEOUT_MS = 100_000_000;
+// The PostToolBatch hook of a rejected batch waits for the host's release for as long as an MCP
+// call waits for its result. The unit is seconds (the same 1e8 ms). It is a safety valve only:
+// the verdict never depends on it (a timeout would end the turn with no further request).
+const BATCH_HOOK_TIMEOUT_SECONDS = 100_000;
 const READY_TIMEOUT_MS = 60_000;
 const QUEUE_TIMEOUT_MS = 10_000;
 const STDERR_RING_BYTES = 8192;
@@ -100,8 +105,11 @@ async function main() {
   }
   const sdkDir = join(here, "node_modules", "@anthropic-ai", "claude-agent-sdk");
   const sdkPackage = JSON.parse(readFileSync(join(sdkDir, "package.json"), "utf8"));
-  const { query } = await import(pathToFileURL(join(sdkDir, "sdk.mjs")).href);
-  sdkInfo = { sdk: sdkPackage.version, claude_code: sdkPackage.claudeCodeVersion };
+  // The hash is of the very bytes that are imported: the host judges the pin by it.
+  const sdkMjs = join(sdkDir, "sdk.mjs");
+  const sdkSha256 = createHash("sha256").update(readFileSync(sdkMjs)).digest("hex");
+  const { query } = await import(pathToFileURL(sdkMjs).href);
+  sdkInfo = { sdk: sdkPackage.version, claude_code: sdkPackage.claudeCodeVersion, sdk_sha256: sdkSha256 };
   send({
     type: "hello",
     protocol: PROTOCOL_VERSION,
@@ -350,6 +358,70 @@ async function startSession(query, start) {
 
   const sameInput = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+  // ---- the rejected-batch gate (a run session only; see rejection.mjs) --------------
+  // What the CLI did since the last assistant message began. A batch whose calls are all outside
+  // the catalog is rejected by the CLI itself, with no MCP request and no failure hook; it is held
+  // at the PostToolBatch hook until the host releases it. Any other unusual batch stops the session.
+  const gated = aux === null;
+  const catalogNames = new Set((start.catalog ?? []).map((entry) => entry.name));
+  let initTools = null;
+  let lastBatch = null; // { stop_reason, uses } of the last assistant message that asked for tools
+  let batchWindow = { received: 0, failureSeen: new Set(), results: new Map() };
+  let holding = null; // { message_id, resolve } while a rejected batch waits for the host
+  let deciding = false;
+  const resetWindow = () => {
+    batchWindow = { received: 0, failureSeen: new Set(), results: new Map() };
+  };
+  const hostName = (name) => typeof name === "string" && name.startsWith(TOOL_PREFIX) && catalogNames.has(name.slice(TOOL_PREFIX.length));
+  // A non-replay tool_result of the CLI: the content only of a call outside the catalog.
+  function observeToolResults(message) {
+    for (const block of Array.isArray(message?.message?.content) ? message.message.content : []) {
+      if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
+      const outside = !hostName(finalized.get(block.tool_use_id)?.name);
+      const seen = batchWindow.results.get(block.tool_use_id) ?? [];
+      seen.push(outside ? { content: block.content, is_error: block.is_error === true, tool_use_result: message.tool_use_result } : {});
+      batchWindow.results.set(block.tool_use_id, seen);
+    }
+  }
+
+  async function gate(hook) {
+    try {
+      deciding = true;
+      // The CLI wrote its result messages before it asked for this hook; let the stream loop take them.
+      await new Promise((resolve) => setImmediate(resolve));
+      const hookCalls = Array.isArray(hook.tool_calls) ? hook.tool_calls : [];
+      const verdict = decideBatch({
+        initTools,
+        catalogNames,
+        finalized: lastBatch,
+        hookCalls,
+        results: batchWindow.results,
+        received: batchWindow.received,
+        failureSeen: batchWindow.failureSeen,
+      });
+      // One decision per batch.
+      lastBatch = null;
+      resetWindow();
+      if (verdict.kind === "pass") return {};
+      if (verdict.kind === "die") {
+        await die("rejection_gate", `a tool batch was not continued (${verdict.code})`);
+        return never();
+      }
+      const messageId = lastBatchMessageId;
+      await new Promise((resolve) => {
+        holding = { message_id: messageId, resolve };
+        send({ type: "foreign_rejected", turn_id: turn?.id ?? null, message_id: messageId, calls: verdict.calls });
+      });
+      return {};
+    } catch (error) {
+      await die("rejection_gate", `the batch gate failed: ${String(error?.message ?? error)}`);
+      return never();
+    } finally {
+      deciding = false;
+    }
+  }
+  let lastBatchMessageId = null;
+
   async function onCall({ toolUseId, name, input }) {
     if (auxFork !== null) {
       // A fork answers no tool call: kill first, report second.
@@ -377,6 +449,10 @@ async function startSession(query, start) {
     switch (event.type) {
       case "message_start":
         message = { id: event.message.id, usage: { ...event.message.usage }, stop_reason: null, blocks: [] };
+        if (gated) {
+          lastBatch = null;
+          resetWindow();
+        }
         break;
       case "content_block_start":
         message.blocks[event.index] = { ...event.content_block, ...(event.content_block.type === "tool_use" ? { json: "" } : {}) };
@@ -409,6 +485,10 @@ async function startSession(query, start) {
     });
     const uses = content.filter((block) => block.type === "tool_use");
     for (const use of uses) finalized.set(use.id, { name: use.name, input: use.input });
+    if (gated && message.stop_reason === "tool_use") {
+      lastBatch = { stop_reason: message.stop_reason, uses: uses.map((use) => ({ id: use.id, name: use.name, input: use.input })) };
+      lastBatchMessageId = message.id;
+    }
     send({
       type: "completed",
       turn_id: turn?.id ?? null,
@@ -480,13 +560,25 @@ async function startSession(query, start) {
   };
 
   const catalog = start.catalog;
-  const server = aux === null || (auxFork !== null && catalog.length > 0) ? createEvorchServer({ catalog, onCall }) : null;
+  const onReceive = () => {
+    batchWindow.received += 1;
+  };
+  const server = aux === null || (auxFork !== null && catalog.length > 0) ? createEvorchServer({ catalog, onCall, onReceive }) : null;
   const stderrRing = [];
   let stderrBytes = 0;
 
   const hooks = {
+    ...(gated
+      ? {
+          // Every batch passes the gate. `onFailure: "block"`: a hook that fails ends the turn with no
+          // further request (without it the CLI would send the next one). The callback never rejects
+          // by itself; an internal failure stops the session first.
+          PostToolBatch: [{ hooks: [gate], onFailure: "block", timeout: BATCH_HOOK_TIMEOUT_SECONDS }],
+        }
+      : {}),
     PostToolUseFailure: [{
       hooks: [async (hook) => {
+        batchWindow.failureSeen.add(hook.tool_use_id);
         if (typeof hook.tool_name === "string" && hook.tool_name.startsWith(TOOL_PREFIX) && !hostAnswered.has(hook.tool_use_id)) {
           // A result the host never provided (timeout, interrupt, CLI error) is
           // about to become model input. Do not reply: kill the CLI first.
@@ -534,6 +626,14 @@ async function startSession(query, start) {
       hooks,
       spawnClaudeCodeProcess: ({ command, args, cwd, env: spawnEnv }) => {
         if (command !== cliConfig.path) throw new Error("SDK asked for an unexpected executable");
+        if (gated) {
+          // The effective launch must not change how a rejected batch is treated.
+          const refused = checkLaunch(spawnEnv, args);
+          if (refused !== null) {
+            void die("rejection_gate", `the CLI launch was refused (${refused.code})`);
+            throw new Error("the CLI launch was refused");
+          }
+        }
         cli = spawn(command, args, { cwd, env: spawnEnv, stdio: ["pipe", "pipe", "pipe"] });
         cli.stderr.on("data", (chunk) => {
           stderrRing.push(chunk);
@@ -557,6 +657,7 @@ async function startSession(query, start) {
       for await (const m of q) {
         if (m.type === "system" && m.subtype === "init" && !initSent) {
           initSent = true;
+          initTools = Array.isArray(m.tools) ? m.tools : null;
           send({ type: "session_init", session_id: m.session_id, model: m.model, tools: m.tools, mcp_servers: m.mcp_servers });
         } else if (m.type === "stream_event") {
           onStreamEvent(m.event);
@@ -574,6 +675,8 @@ async function startSession(query, start) {
             send({ type: "input_consumed", input_id: queued.get(m.uuid) });
             queued.delete(m.uuid);
           }
+        } else if (gated && m.type === "user" && m.isReplay !== true) {
+          observeToolResults(m);
         } else if (auxSearch && m.type === "user" && m.isReplay !== true && m.tool_use_result !== undefined) {
           // What the CLI's WebSearch found, as the model is about to be given it (title and URL only).
           send(searchResultFrame(m.tool_use_result));
@@ -746,9 +849,18 @@ async function startSession(query, start) {
           resolve({ content: result.content, isError: result.isError });
           return;
         }
+        case "release_batch": {
+          if (!holding || frame.message_id !== holding.message_id) throw new ProtocolError("release_batch does not name the held batch");
+          const { resolve } = holding;
+          holding = null;
+          resolve();
+          return;
+        }
         case "shutdown": {
           stopping = true;
           forwarder.close();
+          // Held or deciding: the CLI may not see EOF (it would infer once more), so kill it first.
+          if (holding || deciding) killCli();
           if (cli && cli.exitCode === null && cli.signalCode === null) {
             cli.kill("SIGTERM");
             await Promise.race([new Promise((resolve) => cli.once("exit", resolve)), new Promise((resolve) => setTimeout(resolve, 3000))]);

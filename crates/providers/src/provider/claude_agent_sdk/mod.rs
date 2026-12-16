@@ -19,6 +19,7 @@ mod limits;
 mod managed;
 pub mod measure;
 mod protocol;
+mod rejection;
 mod relay_area;
 mod resident;
 mod session;
@@ -43,11 +44,12 @@ pub use client::{
 pub use hub::{
     AdoptError, CloseError, ClosedBoundary, LaunchFailure, LaunchFailureNote, RecordProbeError,
     RunEnd, SessionRecord, StagedCandidate, UnsentBoundary, UnsentError,
-    acknowledge_first_response, begin_restart_stop, close_unsent_boundary, forget_run,
+    acknowledge_first_response, begin_restart_stop, close_unsent_boundary, finish_run, forget_run,
     holds_session_record, install_host_services, live_sessions, release_run,
     release_runs_confirmed, run_copy_dir, run_end_pending, session_record_of, suspend_all,
     take_launch_failure, unconfirmed_children, unsent_boundary, wait_retired,
 };
+pub use hub::{HeldTarget, HeldView, arm_release, held_rejection, held_target};
 pub use hub::{RestartStop, RestartStopping};
 #[cfg(feature = "live-test-endpoints")]
 pub use hub::{end_pending_for_tests, retire_with_proc_source_for_tests};
@@ -62,8 +64,10 @@ pub use managed::{
 pub use managed::{Step as CommitStep, fail_commit_at_for_tests};
 pub use protocol::{
     AccountProof, AccountReport, BridgeFrame, CatalogTool, FrameReader, HostFrame, Isolation,
-    MAX_FRAME_BYTES, McpServerStatus, ModelUsageSeen, PROTOCOL_VERSION, ProtocolError, ToolContent,
+    MAX_FRAME_BYTES, McpServerStatus, ModelUsageSeen, PROTOCOL_VERSION, ProtocolError,
+    RejectedCall, ToolContent,
 };
+pub use rejection::{HeldCall, result_messages};
 pub use resident::{
     AUXILIARY_SLOTS, ResidentFull, ResidentPermit, SignInSlotRefused, auxiliary_trees,
     auxiliary_waiting, credential_check_peak, max_resident_sessions, resident_trees,

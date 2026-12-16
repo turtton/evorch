@@ -422,3 +422,31 @@ pin した Claude Code 2.1.329 の `auth login --claudeai` を、製品と同じ
 | G8 model 一覧 | 確認の起動の `ready.models` は `claude-opus-5-5`、`claude-fable-5-2`、`claude-sonnet-5-5`、`claude-haiku-5-5`（認証なしの scratch の測定と同じ 4 行）。launch の model には CLI が自分で一覧に出す別名（`sonnet`）を使う。host が選んだ model 名を渡すと、CLI がそれを一覧に足す。**参考値（合否には使わない）:** stand-in の `GET /api/claude_code/settings` に `availableModels` を返させても、この確認の起動はその要求を出さず（要求 0）、一覧は変わらなかった。オンラインの組織方針による絞り込みは、この方法では確かめられない（実 account の確認 §7 でも一覧は記録するだけで、絞り込みの有無は主張しない） |
 
 未検証: 実サービスでの交換の応答の形（stand-in は CLI が読む項目だけを返す）、実 account の plan 判定、pin を更新したときの URL と出力の形。pin を更新するたびに G1〜G8 を取り直す。
+
+# Calls outside the catalog (offline, pinned Claude Code 2.1.329, no real account)
+
+What was read and measured for the rejected-batch release of ADR 0048 ("Calls outside the catalog"). Artifacts: CLI SHA-256 `30e2724e…378d6d`, `sdk.mjs` `faae08e9…ade9933`, Node 24.19.0.
+
+**G1 (reading).** The `PostToolBatch` hook has one caller, in the CLI's main loop, after the batch's tool results are written and before the next inference. Paths that end a batch earlier (abort, deferred, `preventContinuation`, a tool that requested the end of the turn, a wakeup with nothing queued) make no inference. A side request before the gate happens only with `CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES`. The SDK's `handleHookCallbacks` has no timeout of its own.
+
+**Gate behaviour.**
+
+| # | Observation |
+|---|---|
+| S1 | `settingsHooksOff` is never set (34 reads). |
+| S2 | Hooks registered at SDK initialize go to the SDK host's registered hooks, so they run regardless of policy settings. |
+| S3 | A spare session (`--await-claim`) is the only other launch mode; neither the SDK args nor the bridge use it. |
+| S4 | The SDK launches non-interactively, so the interactive-only paths are not taken. |
+| S5 | Bare mode (`CLAUDE_CODE_SIMPLE`, `--bare`) drops the SDK host's hooks and the next inference runs. The bridge refuses both (fixed env allowlist, fixed args, `checkLaunch` on the effective values). |
+| S6 | stdin EOF cancels the callback and the next inference runs (6/6). A held batch is therefore never released by closing the CLI's input; retirement during a hold kills first. |
+| S7 | A callback that fails with `onFailure: "block"` ends the turn with no further inference (6/6); without it the next inference runs. |
+| S8 | A hook timeout ends the turn with an error and no later request (a safety valve, never part of the verdict). |
+| S9 | `{}` continues; `{continue:false}` stops. |
+
+**Conditions kept by the bridge (C1–C4).** C1: the matcher sets `onFailure: "block"` and a timeout well above any hold; the callback never rejects by itself (an internal failure kills the session). C2: while holding, the CLI's stdin is never closed. C3: fixed env allowlist and SDK args; every pin bump redoes G1 and the tests below. C4: the decision is made at hook entry from the finalized batch plus the CLI's results, never from a turn result subtype.
+
+**Tests (this PR).** Node: `test/rejection.test.mjs`, `test/mcp.test.mjs` (invalid requests still reach the observer; the decision table accepts only the fixture shapes and rejects each broken check, a mixed batch, a non-object input, an oversized text and a second hook on one batch). Bridge integration, in the product bwrap with the observing bundle (`nix build .#claude-agent-sdk-bridge-mcp-observed`): `crates/providers/tests/claude_agent_sdk_bridge/rejection.rs` — five kinds of outside calls (a bare name with a hint, `Bash`, `Read`, an `mcp__evorch__` name outside the catalog, a two-call batch) are reported equal to the finalized batch with no MCP request and no `ToolCall`; one release gives exactly one more request; input queued during the hold rides on that one request; retire and shutdown during a hold send nothing more; a mixed batch and a failing hook end the session with no further request; host batches pass with one request each; the hello hash names the pinned `sdk.mjs`. Runtime E2E, through the real routing factory and loop: `crates/runtime/tests/claude_agent_sdk_rejection.rs`.
+
+**Pin bump.** Redo the G1 reading, rerun these tests, then update the verified build in `crates/providers/src/provider/claude_agent_sdk/rejection.rs` (`VERIFIED`; a test compares it with `pin.json`).
+
+**Not covered here.** Managed settings delivered by the server (same residual risk as the existing `PostToolUseFailure` gate); the CLI's own transcript copy; bun bytecode is assumed to behave like the bundled source.

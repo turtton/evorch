@@ -1,12 +1,12 @@
 //! The thread tree of a project as the sidebar shows it, built from the core's
-//! projection and the details the workspace feature read. Pure: nothing here draws.
+//! projection. Pure: nothing here draws.
 //!
 //! What the core does not say is approximated, never invented:
 //! - a thread hangs under its lead when it is a lane (`ThreadSummary::lead_thread`),
-//!   otherwise under `ThreadDetail::parent_thread`;
+//!   otherwise under its projected parent;
 //! - a rewind replaces its source, so a version group shows one member: the one no
 //!   other rewind points to (the newest of several);
-//! - a thread whose detail is not read yet is a root titled by its summary.
+//! - a thread with no projected tree is a root.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use workbench_protocol::{
@@ -15,7 +15,6 @@ use workbench_protocol::{
     views::{ApprovalState, QuestionTarget, RunPhase, RunSummary, ThreadState, ThreadSummary},
 };
 
-use super::SidebarModel;
 use super::learning::Learning;
 use crate::core_client::cache::Cache;
 use crate::panes::sidebar_widgets::{Attention, BranchKind, Hidden, RowStatus, nest};
@@ -26,7 +25,7 @@ use crate::theme::tokens::ThreadRunPhase;
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadRow<'a> {
     pub summary: &'a ThreadSummary,
-    /// The detail's title once read, the summary's until then.
+    /// Always use the summary in the list: a cached detail can outlive a rename.
     pub title: &'a str,
     /// Hangs under no displayed parent: only roots pin and archive.
     pub display_root: bool,
@@ -42,9 +41,8 @@ pub struct ThreadRow<'a> {
     pub archived: bool,
     /// A member of its family has a working run, so it cannot be archived.
     pub family_running: bool,
-    /// Its detail is read. Until then whether it is pinned, archived or part of a
-    /// running family is not known, so it is not offered for archiving.
-    pub detail_known: bool,
+    /// The projection knows its sidebar record; unknown rows cannot be archived.
+    pub has_sidebar_record: bool,
     /// The working directory the thread runs in, when the core reported one.
     pub active_root: Option<&'a str>,
 }
@@ -99,11 +97,14 @@ pub(crate) enum RunState {
     Settled,
 }
 
-/// The run of `thread` whose phase is the thread's: the detail's root run, or before
-/// the detail is read, the thread's only run without a parent.
-fn root_run<'a>(cache: &'a Cache, model: &SidebarModel, thread: &str) -> Option<&'a RunSummary> {
-    if let Some(detail) = model.details.get(thread) {
-        return cache.runs.get(detail.root_run.as_ref()?.as_str());
+/// Use the observed sidebar root or, without a sidebar record, an unambiguous root.
+fn root_run<'a>(cache: &'a Cache, thread: &str) -> Option<&'a RunSummary> {
+    if let Some(tree) = cache
+        .threads
+        .get(thread)
+        .and_then(|thread| thread.tree.as_deref())
+    {
+        return cache.runs.get(tree.root_run.as_ref()?.as_str());
     }
     let mut roots = cache
         .runs
@@ -129,8 +130,8 @@ fn settled_status(root: Option<&RunSummary>) -> RowStatus {
 }
 
 /// How `thread`'s runs leave it (see [`RunState`]).
-pub(super) fn run_state(cache: &Cache, model: &SidebarModel, thread: &str) -> RunState {
-    run_state_of(cache, thread, root_run(cache, model, thread))
+pub(super) fn run_state(cache: &Cache, thread: &str) -> RunState {
+    run_state_of(cache, thread, root_run(cache, thread))
 }
 
 /// [`run_state`] for a `root` the caller already resolved, which the conversation view does
@@ -172,7 +173,6 @@ pub(super) fn working_threads(cache: &Cache) -> HashSet<&str> {
 /// was not opened yet.
 pub fn project_tree<'a>(
     cache: &'a Cache,
-    model: &'a SidebarModel,
     project: &str,
     unread: &BTreeSet<String>,
     learning: &Learning,
@@ -183,13 +183,13 @@ pub fn project_tree<'a>(
         .filter(|thread| thread.project.as_str() == project)
         .map(|thread| (thread.id.as_str(), thread))
         .collect();
-    let detail = |id: &str| model.details.get(id);
+    let tree = |id: &str| cache.threads.get(id)?.tree.as_deref();
 
     // Version groups: a rewind's root is found by walking its sources.
     let version_root = |id: &'a str| -> &'a str {
         let mut current = id;
         let mut seen = HashSet::from([id]);
-        while let Some(detail) = detail(current)
+        while let Some(detail) = tree(current)
             && detail.lineage == Some(LineageType::Rewind)
             && let Some(parent) = detail.parent_thread.as_ref()
             && let Some((&parent, _)) = threads.get_key_value(parent.as_str())
@@ -205,7 +205,7 @@ pub fn project_tree<'a>(
     let sources: HashSet<&str> = threads
         .keys()
         .filter_map(|&id| {
-            let detail = detail(id)?;
+            let detail = tree(id)?;
             (detail.lineage == Some(LineageType::Rewind))
                 .then(|| detail.parent_thread.as_ref().map(|p| p.as_str()))
                 .flatten()
@@ -232,7 +232,7 @@ pub fn project_tree<'a>(
         let parent = threads[root]
             .lead_thread
             .as_ref()
-            .or_else(|| detail(root).and_then(|d| d.parent_thread.as_ref()))?
+            .or_else(|| tree(root).and_then(|d| d.parent_thread.as_ref()))?
             .as_str();
         Some(match threads.get_key_value(parent) {
             Some((&parent, _)) => shown_version(parent),
@@ -244,7 +244,7 @@ pub fn project_tree<'a>(
         if threads[root].lead_thread.is_some() {
             return Some(BranchKind::Lane);
         }
-        match detail(root)?.lineage? {
+        match tree(root)?.lineage? {
             LineageType::Escalation => Some(BranchKind::Escalation),
             LineageType::Fork => Some(BranchKind::Fork),
             LineageType::Rewind => None,
@@ -267,15 +267,15 @@ pub fn project_tree<'a>(
     let running_threads = working_threads(cache);
     let running_families: HashSet<&str> = running_threads
         .iter()
-        .filter_map(|id| Some(detail(id)?.family.as_ref()?.as_str()))
+        .filter_map(|id| Some(tree(id)?.family.as_ref()?.as_str()))
         .collect();
 
     let row = |id: &'a str| -> ThreadRow<'a> {
         let summary = threads[id];
-        let detail = detail(id);
+        let tree = tree(id);
         let parent = display_parent(id);
-        let state = run_state(cache, model, id);
-        let root = root_run(cache, model, id);
+        let root = root_run(cache, id);
+        let state = run_state_of(cache, id, root);
         let running = state == RunState::Running;
         let status = if state == RunState::Failed || summary.state == ThreadState::Failed {
             RowStatus::Failed
@@ -292,13 +292,13 @@ pub fn project_tree<'a>(
                 settled => settled,
             }
         };
-        let family_running = match detail.and_then(|d| d.family.as_ref()) {
+        let family_running = match tree.and_then(|d| d.family.as_ref()) {
             Some(family) => running_families.contains(family.as_str()),
             None => running_threads.contains(id),
         };
         ThreadRow {
             summary,
-            title: detail.map_or(summary.title.as_str(), |d| d.title.as_str()),
+            title: summary.title.as_str(),
             display_root: parent.is_none(),
             kind: kind(id).filter(|_| parent.is_some()),
             status,
@@ -310,11 +310,11 @@ pub fn project_tree<'a>(
                 unread: unread.contains(id),
                 external: false,
             },
-            pinned: detail.is_some_and(|d| d.pinned),
-            archived: detail.is_some_and(|d| d.archived),
+            pinned: summary.pinned,
+            archived: summary.archived,
             family_running,
-            detail_known: detail.is_some(),
-            active_root: detail.and_then(|d| d.active_root.as_deref()),
+            has_sidebar_record: tree.is_some(),
+            active_root: tree.and_then(|d| d.active_root.as_deref()),
         }
     };
 
@@ -566,13 +566,12 @@ pub fn limit_lanes<'a>(
     }
 }
 
-/// The project's threads that are not archived; a thread whose detail is not read
-/// yet counts as live. Hidden rewound versions count, as in the embedded workbench.
-pub fn live_count(cache: &Cache, model: &SidebarModel, project: &str) -> usize {
+/// Count live threads, including hidden rewound versions.
+pub fn live_count(cache: &Cache, project: &str) -> usize {
     cache
         .threads
         .values()
-        .filter(|thread| thread.project.as_str() == project && !model.archived(thread.id.as_str()))
+        .filter(|thread| thread.project.as_str() == project && !thread.archived)
         .count()
 }
 
@@ -593,6 +592,9 @@ mod tests {
 
     fn summary(id: &str, project: &str, updated: u64) -> ThreadSummary {
         ThreadSummary {
+            archived: false,
+            pinned: false,
+            tree: None,
             id: ThreadId::new(id).unwrap(),
             project: ProjectId::new(project).unwrap(),
             title: format!("summary {id}"),
@@ -667,7 +669,6 @@ mod tests {
 
     struct World {
         cache: Cache,
-        model: SidebarModel,
         learning: Learning,
         next_tag: u64,
     }
@@ -680,27 +681,28 @@ mod tests {
             }
             Self {
                 cache,
-                model: SidebarModel::default(),
                 learning: Learning::default(),
                 next_tag: 0,
             }
         }
 
         fn detail(&mut self, detail: ThreadDetail) -> &mut Self {
-            self.model
-                .details
-                .insert(detail.thread.as_str().to_owned(), detail);
+            let summary = self.cache.threads.get_mut(detail.thread.as_str()).unwrap();
+            summary.title = detail.title;
+            summary.archived = detail.archived;
+            summary.pinned = detail.pinned;
+            summary.tree = Some(Box::new(workbench_protocol::views::ThreadTreeSummary {
+                family: detail.family,
+                parent_thread: detail.parent_thread,
+                lineage: detail.lineage,
+                root_run: detail.root_run,
+                active_root: detail.active_root,
+            }));
             self
         }
 
         fn tree(&self) -> ProjectTree<'_> {
-            project_tree(
-                &self.cache,
-                &self.model,
-                "p",
-                &BTreeSet::new(),
-                &self.learning,
-            )
+            project_tree(&self.cache, "p", &BTreeSet::new(), &self.learning)
         }
     }
 
@@ -767,7 +769,7 @@ mod tests {
         assert_eq!(shape(&tree.main), [("t", 0)]);
         let row = tree.main[0].0;
         assert_eq!(row.title, "summary t");
-        assert!(row.display_root && !row.pinned && !row.archived && !row.detail_known);
+        assert!(row.display_root && !row.pinned && !row.archived && !row.has_sidebar_record);
     }
 
     // Given: an old pinned root, a running root, two idle roots and two archived ones
@@ -1075,7 +1077,7 @@ mod tests {
             archived: true,
             ..detail("gone")
         });
-        assert_eq!(live_count(&world.cache, &world.model, "p"), 2);
+        assert_eq!(live_count(&world.cache, "p"), 2);
     }
 
     /// "lead" with a fork and lanes `l1..` (a higher number is newer); the lanes in
@@ -1337,13 +1339,7 @@ mod tests {
             learned(&mut world, id, &roots[id], &[(&roots[id], Failed)]);
         }
         let tree = world.tree();
-        let without = project_tree(
-            &world.cache,
-            &world.model,
-            "p",
-            &BTreeSet::new(),
-            &Learning::default(),
-        );
+        let without = project_tree(&world.cache, "p", &BTreeSet::new(), &Learning::default());
         let status = |id: &str| find(&tree.main, id).status;
         assert_eq!(status("failed"), RowStatus::DoneLearningFailed);
         assert_eq!(status("newer"), RowStatus::DoneLearningFailed);

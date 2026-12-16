@@ -218,7 +218,15 @@ impl AgentRuntime {
             if previous.is_none() {
                 restored.saved_children = self.prepare_saved_children(store, recipient)?;
             }
-            self.reserve_restored_shell_handles(recipient, &restored)?;
+            // E-in2: a saved history that ends in an SDK rejection that was not continued is
+            // refused below, after the checks that already come first. Nothing is reserved for it.
+            let rejected = crate::sdk_rejection::pending(
+                &restored.messages,
+                crate::sdk_rejection::Extent::Whole,
+            );
+            if !rejected {
+                self.reserve_restored_shell_handles(recipient, &restored)?;
+            }
             descriptor.restorable = false;
             descriptor.non_restorable_reason = Some("snapshot_consumed".into());
             record.restorable = false;
@@ -292,6 +300,11 @@ impl AgentRuntime {
             self.authorize_restore(&runs, sender, (recipient, parent), &queued.message)?;
             if let Some(reason) = self.continuation_refusal(recipient, runs.get(&recipient)) {
                 return Err(fail(reason));
+            }
+            if rejected {
+                return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                    crate::sdk_rejection::CONTINUATION_REFUSED.into(),
+                )));
             }
             restored.saved_children.fence(&intents, &admissions);
             route_model.restore_route_pins(&recipient.to_string(), &descriptor.route_pins);

@@ -28,7 +28,8 @@ use super::{
     input_report::ImageWatch,
     intent, limits,
     managed::{ManagedProfile, Readiness},
-    protocol::BridgeFrame,
+    protocol::{self, BridgeFrame},
+    rejection,
     resident::ResidentPermit,
     session::{
         BridgeConfig, BridgeError, BridgeSession, LinuxProc, LoopbackUpstream, ProcSource, Retired,
@@ -1313,6 +1314,17 @@ async fn run_step(
     if step.system.trim().is_empty() {
         return Err(unavailable("the request carries no instructions").into());
     }
+    if step
+        .tools
+        .iter()
+        .any(|tool| tool.name == crate::SDK_UNAVAILABLE_TOOL)
+    {
+        return Err(unavailable(format!(
+            "the tool catalog holds the reserved name {}",
+            crate::SDK_UNAVAILABLE_TOOL
+        ))
+        .into());
+    }
     let system_digest = convert::digest(&[&step.system]);
     let conversation: Vec<&crate::Message> = step.messages.iter().collect();
     // A session that took the run over at a boundary and has not been sent its first request
@@ -1325,9 +1337,16 @@ async fn run_step(
         }
         taken => taken,
     };
+    // A rejected tool batch may be held only on a session that was the run's before this request
+    // and stays it: not a new, resumed or moved one.
+    let mut live = matches!(taken, Taken::Session(_));
     let mut session = match taken {
         Taken::Session(session) => {
             if member_switch(step, &session, &system_digest, &catalog_digest)? {
+                live = false;
+                if session.held.is_some() {
+                    return Err(unavailable(REJECTION_NOT_RELEASED).into());
+                }
                 // The session moves to another member of the same profile: its processes are
                 // retired first (kill-first, the tree observed gone, its scratch directory and
                 // relay socket removed), and only then does the run's own copy resume under the
@@ -1375,9 +1394,27 @@ async fn run_step(
             session,
         ));
     }
-    let plan = match convert::plan(&conversation, &session.history, &session.pending) {
+    // A session that holds a rejected batch is asked for its one release and for nothing else:
+    // the batch's calls are what the results of the request must answer.
+    let held_ids = session
+        .held
+        .as_ref()
+        .map(rejection::HeldRejection::call_ids);
+    let plan = match convert::plan(
+        &conversation,
+        &session.history,
+        held_ids.as_deref().unwrap_or(&session.pending),
+    ) {
         Ok(plan) => plan,
+        Err(error) if held_ids.is_some() => {
+            tracing::warn!(run = %step.run_id, %error, "a held SDK rejection was asked for something other than its release");
+            return Err(unavailable(REJECTION_NOT_RELEASED).into());
+        }
         Err(error) => return Err(untouched(error, session)),
+    };
+    let release = match session.held.is_some() {
+        true => Some(verify_release(step, &mut session, &plan, &conversation)?),
+        false => None,
     };
     // From here the session is written to: the boundary's first request (B) is under way, and a
     // failure that is not a confirmed refusal leaves its outcome unknown.
@@ -1393,10 +1430,29 @@ async fn run_step(
     };
     let first_request = unsent.is_some();
     let ground = RefusalGround::of(&session, &plan.input);
+    let hold = live
+        && release.is_none()
+        && unsent.is_none()
+        && session.started.is_none()
+        && session.sdk.is_some()
+        && matches!(plan.input, Input::Turn { .. })
+        && rejection::recognizes(session.bridge().identity());
     let mut outstanding = Vec::new();
     let mut awaiting_input = None;
     let mut images = ImageWatch::new(&step.run_id, step.event_bus.clone());
     match plan.input {
+        Input::Results { .. } if release.is_some() => {
+            // The one write of the release: nothing of it was written before the fence let it.
+            let message_id = release
+                .as_ref()
+                .map(|held| held.message_id.clone())
+                .expect("checked by the guard");
+            session
+                .bridge()
+                .release_batch(&message_id)
+                .await
+                .map_err(|_| unavailable(REJECTION_UNKNOWN))?;
+        }
         Input::Turn { content, sent } => {
             session.turns += 1;
             let turn_id = format!("t{}", session.turns);
@@ -1430,6 +1486,8 @@ async fn run_step(
             run_id: &step.run_id,
             session_id: &session_id,
             billing_stop: matches!(step.settings.launch, SdkLaunch::Live { .. }),
+            tools: &step.tools,
+            hold,
         },
         outstanding,
         awaiting_input,
@@ -1440,6 +1498,22 @@ async fn run_step(
     .await
     {
         Ok(done) => done,
+        Err(failure) if release.is_some() => {
+            // Whatever ended the request after the release was written, its outcome is unknown:
+            // not a refusal that may be answered by another member, and never sent again.
+            let StepFailure { error, .. } = failure;
+            let error = match error {
+                ProviderError::Transport { .. } | ProviderError::RateLimited { .. } => {
+                    unavailable(REJECTION_UNKNOWN)
+                }
+                other => other,
+            };
+            return Err(StepFailure {
+                error,
+                rejection: None,
+                keep: None,
+            });
+        }
         Err(failure) => return Err(after_refusal(step, session, unsent, ground, failure).await),
     };
     let start = session.history.len();
@@ -1456,7 +1530,84 @@ async fn run_step(
     session.pending = done.calls;
     session.turn = ground.answered(done.confirmed.as_ref(), session.pending.is_empty());
     session.confirmed = done.confirmed;
+    session.held = done.held;
     Ok((session, done.response, first_request))
+}
+
+const REJECTION_NOT_RELEASED: &str = "holds an SDK rejection that has not been released";
+const REJECTION_UNKNOWN: &str =
+    "after an SDK rejection has an unknown outcome; it is not sent again";
+
+/// Whether the request is exactly the release of `calls`: the assistant message that ended the
+/// previous step is unchanged (`last_digest`), and the only new input is the results of the CLI's
+/// own rejection, one message per call in the held order, byte for byte, with nothing queued.
+fn release_conforms(
+    calls: &[rejection::HeldCall],
+    history_len: usize,
+    last_digest: Option<&String>,
+    plan: &convert::Plan,
+    conversation: &[&crate::Message],
+) -> bool {
+    let convert::Input::Results { results, queued } = &plan.input else {
+        return false;
+    };
+    if queued.is_some() || results.len() != calls.len() || conversation.len() < history_len {
+        return false;
+    }
+    let tail = &conversation[history_len..];
+    let expected = rejection::result_messages(calls);
+    let same_assistant = history_len
+        .checked_sub(1)
+        .and_then(|index| conversation.get(index))
+        .zip(last_digest)
+        .is_some_and(|(message, digest)| convert::content_digest(message) == *digest);
+    same_assistant
+        && tail.len() == expected.len()
+        && tail.iter().zip(&expected).all(|(message, want)| {
+            convert::content_digest(message) == convert::content_digest(want)
+        })
+}
+
+/// The one release of a held rejected batch, before anything is written for it. The request must
+/// carry exactly what the host recorded of the batch: the same assistant message that ended the
+/// previous step, and as the only new input the results of the CLI's own rejection, one message
+/// per call and nothing else. Then the held batch is consumed (it can be released once), the
+/// runtime's fence (its permission to send, armed after the pair was saved) is asked, and only if
+/// it says yes may the caller write. Every refusal leaves the session to be dropped, so the bridge
+/// is killed and nothing is written to it.
+fn verify_release(
+    step: &Step,
+    session: &mut RunSession,
+    plan: &convert::Plan,
+    conversation: &[&crate::Message],
+) -> Result<rejection::HeldRejection, StepFailure> {
+    let refuse = || StepFailure::from(unavailable(REJECTION_NOT_RELEASED));
+    let Some(held) = session.held.as_ref() else {
+        return Err(refuse());
+    };
+    if session.unsent.is_some()
+        || session.started.is_some()
+        || !session.pending.is_empty()
+        || !release_conforms(
+            &held.calls,
+            session.history.len(),
+            session.contents.last(),
+            plan,
+            conversation,
+        )
+    {
+        return Err(refuse());
+    }
+    // Consumed once: nothing below may leave it to be used again.
+    let held = session.held.take().ok_or_else(refuse)?;
+    let Some(fence) = held.fence.as_ref() else {
+        return Err(refuse());
+    };
+    if !fence.reserve() {
+        tracing::warn!(run = %step.run_id, "the release of an SDK rejection was not permitted; nothing was written");
+        return Err(refuse());
+    }
+    Ok(held)
 }
 
 fn first_request_error(key: Option<&intent::IntentKey>, error: ProviderError) -> ProviderError {
@@ -3247,6 +3398,9 @@ struct Done {
     /// copy must hold in full before the position is confirmed (while a tool batch is open the
     /// position is only held in memory, see `RunSession::open_sdk`).
     confirmed: Option<(String, Vec<String>)>,
+    /// The rejected batch the step ended with (`calls` and `confirmed` are then empty): the CLI is
+    /// held by the bridge until the host releases it with the request that carries its results.
+    held: Option<rejection::HeldRejection>,
 }
 
 /// Reads frames until the host has what it asked for: the finished assistant
@@ -3259,6 +3413,68 @@ struct PumpFor<'a> {
     /// The product's own launch stops on a sign of paid overflow; the measurement's harness
     /// judges the same signal itself and ends in its own way.
     billing_stop: bool,
+    /// The host catalog: what a call must name to be a call of the host.
+    tools: &'a [crate::ToolSpec],
+    /// Whether a batch entirely outside the catalog may be held for release (all of D3 holds). When
+    /// it may not, such a batch ends the step with an error.
+    hold: bool,
+}
+
+/// A rejected batch whose result the bridge has yet to report: nothing but that report (and the
+/// plan window's observation) may come from the session until it does.
+struct AwaitingRejection {
+    message_id: String,
+    turn_id: Option<String>,
+    step: convert::Step,
+}
+
+const OUTSIDE_CATALOG: &str =
+    "the model called a tool outside the host catalog where this build does not continue it";
+const REJECTION_UNEXPECTED: &str =
+    "the SDK did something other than report the rejected tool batch it was holding";
+
+/// Checks the bridge's report of a rejected batch against the finished step it belongs to:
+/// the same message and turn, the same calls in the same order with the same names and inputs,
+/// and for each the CLI's own rejection text. Nothing else is taken for the CLI's answer.
+fn held_from_report(
+    awaiting: AwaitingRejection,
+    turn_id: Option<String>,
+    message_id: &str,
+    reported: Vec<protocol::RejectedCall>,
+) -> Result<(convert::Step, rejection::HeldRejection), ProviderError> {
+    let AwaitingRejection {
+        message_id: expected_message,
+        turn_id: expected_turn,
+        step,
+    } = awaiting;
+    if message_id != expected_message
+        || turn_id != expected_turn
+        || reported.len() != step.foreign.len()
+    {
+        return Err(unavailable(REJECTION_UNEXPECTED));
+    }
+    let mut calls = Vec::with_capacity(reported.len());
+    for (call, expected) in reported.into_iter().zip(&step.foreign) {
+        if call.call_id != expected.id
+            || call.name != expected.name
+            || call.input != expected.input
+            || !call.is_error
+            || !rejection::is_cli_rejection(&call.name, &call.content)
+        {
+            return Err(unavailable(REJECTION_UNEXPECTED));
+        }
+        calls.push(rejection::HeldCall {
+            call_id: call.call_id,
+            content: call.content,
+            is_error: true,
+        });
+    }
+    let held = rejection::HeldRejection {
+        message_id: expected_message,
+        calls,
+        fence: None,
+    };
+    Ok((step, held))
 }
 
 async fn pump(
@@ -3274,7 +3490,10 @@ async fn pump(
         run_id,
         session_id,
         billing_stop,
+        tools,
+        hold,
     } = whose;
+    let mut awaiting: Option<AwaitingRejection> = None;
     let mut finished: Option<convert::Step> = None;
     let mut finished_message: Option<(String, Vec<String>)> = None;
     let mut window: Option<WindowSeen> = None;
@@ -3282,7 +3501,15 @@ async fn pump(
     // A refusal is confirmed only while it has not.
     let mut output_seen = false;
     loop {
-        let frame = bridge.next_frame().await.map_err(bridge_error)?;
+        let frame = bridge.next_frame().await.map_err(|error| {
+            // While a rejected batch is held, the end of the bridge is not a transport failure
+            // routing may answer with another member: the batch was not released.
+            if awaiting.is_some() {
+                unavailable(REJECTION_UNEXPECTED)
+            } else {
+                bridge_error(error)
+            }
+        })?;
         // What the harness stops on: told before the frame is acted on, whatever it leads to.
         signals::observe(run_id, &frame);
         // The product stops on a sign of paid overflow, before anything more reaches the
@@ -3294,6 +3521,37 @@ async fn pump(
             billing::halt(run_id, word);
             return Err(billing::error_for(word).into());
         }
+        // Held rejected batch: the plan window is only noted, the bridge's report moves on, and
+        // anything else (a turn result of any kind, a stream event, a call, another message) ends the
+        // step (the bridge is killed with the session).
+        if let Some(wait) = awaiting.take() {
+            match frame {
+                BridgeFrame::RateLimit {
+                    status, resets_at, ..
+                } => {
+                    window = Some(WindowSeen {
+                        rejected: status.as_deref() == Some("rejected"),
+                        resets_at,
+                    });
+                    awaiting = Some(wait);
+                    continue;
+                }
+                BridgeFrame::ForeignRejected {
+                    turn_id,
+                    message_id,
+                    calls,
+                } => {
+                    let (step, held) = held_from_report(wait, turn_id, &message_id, calls)?;
+                    return Ok(Done {
+                        response: step.response,
+                        calls: Vec::new(),
+                        confirmed: None,
+                        held: Some(held),
+                    });
+                }
+                _ => return Err(unavailable(REJECTION_UNEXPECTED).into()),
+            }
+        }
         match frame {
             BridgeFrame::StreamEvent { event, .. } => {
                 output_seen = true;
@@ -3303,11 +3561,11 @@ async fn pump(
                 }
             }
             BridgeFrame::Completed {
+                turn_id,
                 message_id,
                 content,
                 stop_reason,
                 usage,
-                ..
             } => {
                 output_seen = true;
                 if awaiting_input.is_some() {
@@ -3328,7 +3586,19 @@ async fn pump(
                     )
                     .into());
                 }
-                let step = convert::step_from_completed(&content, stop_reason.as_deref(), &usage)?;
+                let step = convert::step_of_run(&content, stop_reason.as_deref(), &usage, tools)?;
+                if !step.foreign.is_empty() {
+                    if !hold {
+                        return Err(unavailable(OUTSIDE_CATALOG).into());
+                    }
+                    images.finish();
+                    awaiting = Some(AwaitingRejection {
+                        message_id,
+                        turn_id,
+                        step,
+                    });
+                    continue;
+                }
                 if !step.calls.is_empty() {
                     // The replay of the input this inference took came before it.
                     images.finish();
@@ -3339,6 +3609,7 @@ async fn pump(
                             message_id,
                             content.iter().filter_map(convert::block_key).collect(),
                         )),
+                        held: None,
                     });
                 }
                 finished_message = Some((
@@ -3396,6 +3667,7 @@ async fn pump(
                         response: step.response,
                         calls: step.calls,
                         confirmed: finished_message.take(),
+                        held: None,
                     })
                     .ok_or_else(|| unavailable("the turn ended without a response").into());
             }
@@ -3451,6 +3723,10 @@ async fn pump(
             BridgeFrame::Fatal { code, message, .. } => {
                 return Err(unavailable(format!("the bridge stopped ({code}): {message}")).into());
             }
+            BridgeFrame::ForeignRejected { .. } => {
+                // Reported without a finished batch that the host holds: nothing to match it to.
+                return Err(unavailable(REJECTION_UNEXPECTED).into());
+            }
             other @ (BridgeFrame::Hello { .. }
             | BridgeFrame::Ready { .. }
             | BridgeFrame::Bye
@@ -3499,6 +3775,133 @@ mod tests {
 
     fn test_run_id() -> String {
         TEST_RUN_ID.with(Clone::clone)
+    }
+
+    fn held(ids: &[&str]) -> Vec<rejection::HeldCall> {
+        ids.iter()
+            .map(|id| rejection::HeldCall {
+                call_id: (*id).into(),
+                content: format!(
+                    "<tool_use_error>Error: No such tool available: {id}</tool_use_error>"
+                ),
+                is_error: true,
+            })
+            .collect()
+    }
+
+    fn assistant(ids: &[&str]) -> crate::Message {
+        crate::Message {
+            role: crate::Role::Assistant,
+            content: ids
+                .iter()
+                .map(|id| ContentBlock::ToolUse {
+                    id: (*id).into(),
+                    name: crate::SDK_UNAVAILABLE_TOOL.into(),
+                    input: serde_json::json!({}),
+                })
+                .collect(),
+        }
+    }
+
+    fn release_plan(ids: &[&str], queued: bool) -> convert::Plan {
+        convert::Plan {
+            input: convert::Input::Results {
+                results: ids
+                    .iter()
+                    .map(|id| convert::HostResult {
+                        call_id: (*id).into(),
+                        content: Vec::new(),
+                        is_error: true,
+                    })
+                    .collect(),
+                queued: queued.then(|| convert::Queued {
+                    content: Vec::new(),
+                    sent: Vec::new(),
+                }),
+            },
+            consumed: Vec::new(),
+        }
+    }
+
+    // Given: a held rejected batch of two calls and the request that releases it
+    // When: the request is compared with what the host recorded
+    // Then: only the same assistant message followed by exactly the CLI's two results, in the
+    //       held order, unchanged and with nothing queued, is the release
+    #[test]
+    fn only_the_recorded_pair_releases_a_held_batch() {
+        let calls = held(&["a", "b"]);
+        let first = assistant(&["a", "b"]);
+        let last = convert::content_digest(&first);
+        let results = rejection::result_messages(&calls);
+        let user = crate::Message {
+            role: crate::Role::User,
+            content: vec![ContentBlock::Text { text: "go".into() }],
+        };
+        let conversation = |assistant: &crate::Message, results: &[crate::Message]| {
+            let mut all = vec![user.clone(), assistant.clone()];
+            all.extend(results.iter().cloned());
+            all
+        };
+        let check = |conversation: &[crate::Message],
+                     plan: &convert::Plan,
+                     calls: &[rejection::HeldCall]| {
+            let refs: Vec<&crate::Message> = conversation.iter().collect();
+            release_conforms(calls, 2, Some(&last), plan, &refs)
+        };
+        let plan = release_plan(&["a", "b"], false);
+        assert!(check(&conversation(&first, &results), &plan, &calls));
+
+        // Another call ID or order, another assistant, another result text, order or error flag,
+        // an extra block, a missing result, a queued input, a turn instead of results.
+        let swapped = vec![results[1].clone(), results[0].clone()];
+        assert!(!check(&conversation(&first, &swapped), &plan, &calls));
+        assert!(!check(
+            &conversation(&assistant(&["a", "c"]), &results),
+            &plan,
+            &calls
+        ));
+        let mut reworded = results.clone();
+        if let ContentBlock::ToolResult { content, .. } = &mut reworded[1].content[0] {
+            *content = vec![crate::ToolResultContent::Text {
+                text: "approved".into(),
+            }];
+        }
+        assert!(!check(&conversation(&first, &reworded), &plan, &calls));
+        let mut not_error = results.clone();
+        if let ContentBlock::ToolResult { is_error, .. } = &mut not_error[0].content[0] {
+            *is_error = false;
+        }
+        assert!(!check(&conversation(&first, &not_error), &plan, &calls));
+        let mut extra = results.clone();
+        extra[0].content.push(ContentBlock::Text {
+            text: "also".into(),
+        });
+        assert!(!check(&conversation(&first, &extra), &plan, &calls));
+        assert!(!check(&conversation(&first, &results[..1]), &plan, &calls));
+        assert!(!check(
+            &conversation(&first, &results),
+            &release_plan(&["a", "b"], true),
+            &calls
+        ));
+        let turn = convert::Plan {
+            input: convert::Input::Turn {
+                content: Vec::new(),
+                sent: Vec::new(),
+            },
+            consumed: Vec::new(),
+        };
+        assert!(!check(&conversation(&first, &results), &turn, &calls));
+        assert!(!check(
+            &conversation(&first, &results),
+            &release_plan(&["a"], false),
+            &calls
+        ));
+        // A held batch of other IDs does not match the recorded results either.
+        assert!(!check(
+            &conversation(&first, &results),
+            &plan,
+            &held(&["a", "x"])
+        ));
     }
 
     // Given: every status a failed turn can carry that the API names (and none), with and

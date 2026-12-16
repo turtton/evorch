@@ -452,6 +452,9 @@ pub fn controls() -> Vec<Control> {
 
 pub fn thread_summary() -> ThreadSummary {
     ThreadSummary {
+        archived: false,
+        pinned: false,
+        tree: None,
         id: thread(),
         project: project(),
         title: "Fix login".into(),
@@ -476,6 +479,9 @@ pub fn fork_point() -> ForkSeed {
 
 pub fn branched_thread() -> ThreadSummary {
     ThreadSummary {
+        archived: false,
+        pinned: false,
+        tree: None,
         id: ThreadId::new("thr-fork").unwrap(),
         lead_thread: None,
         branch_origin: Some(BranchOrigin {
@@ -1029,6 +1035,9 @@ pub fn shell_job() -> workbench_protocol::namespaces::execution::shell::ShellJob
 /// A thread whose plan has 3 of 7 tasks without subtasks completed.
 pub fn planned_thread() -> ThreadSummary {
     ThreadSummary {
+        archived: false,
+        pinned: false,
+        tree: None,
         id: ThreadId::new("thr-planned").unwrap(),
         plan_progress: Some(ThreadPlanProgress {
             completed: 3,

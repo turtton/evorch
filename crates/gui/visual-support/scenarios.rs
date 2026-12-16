@@ -295,6 +295,9 @@ fn populated(attention: bool) -> Shared {
         let summary: ThreadSummary = view(json!({
             "id": fixture.id, "project": fixture.project, "title": fixture.title,
             "state": fixture.state, "lead_thread": null,
+            "archived": false, "pinned": fixture.pinned,
+            "tree": {"family": detail(&fixture).family, "parent_thread": detail(&fixture).parent_thread,
+                "lineage": detail(&fixture).lineage, "root_run": fixture.root_run},
             "revision": "3", "updated_at": fixture.updated.to_string(),
         }));
         cache.threads.insert(fixture.id.into(), summary);
@@ -759,9 +762,13 @@ impl Built {
                     "context_len": len.map(|len| len.to_string()),
                 }))
             };
-        let fork = |id: &str, title: &str| -> ThreadSummary {
+        let fork = |fixture: &Fixture| -> ThreadSummary {
+            let record = detail(fixture);
             view(json!({
-                "id": id, "project": "proj-1", "title": title, "state": "idle",
+                "id": fixture.id, "project": fixture.project, "title": fixture.title,
+                "state": fixture.state, "archived": record.archived, "pinned": record.pinned,
+                "tree": {"family": record.family, "parent_thread": record.parent_thread,
+                    "lineage": record.lineage, "root_run": record.root_run, "active_root": record.active_root},
                 "branch_origin": {"parent_thread": "thr-1",
                     "point": {"source_run_id": "run-1", "context_len": "2"}},
                 "revision": "3", "updated_at": "1793799140000",
@@ -807,9 +814,7 @@ impl Built {
         ];
         cache.history_page("thr-1", page(parent), false);
         for fixture in branch_fixtures() {
-            cache
-                .threads
-                .insert(fixture.id.into(), fork(fixture.id, fixture.title));
+            cache.threads.insert(fixture.id.into(), fork(&fixture));
             cache.history_page(fixture.id, page(Vec::new()), false);
         }
         cache.runs.insert(

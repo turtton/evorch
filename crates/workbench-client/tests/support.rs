@@ -190,6 +190,9 @@ pub fn thread_changed(id: &str, cursor: EventCursor, title: &str) -> EventEnvelo
         cursor,
         UiEvent::Workspace(WorkspaceEvent::ThreadChanged {
             thread: ThreadSummary {
+                archived: false,
+                pinned: false,
+                tree: None,
                 id: thread(),
                 project: ProjectId::new("proj-1").unwrap(),
                 title: title.into(),

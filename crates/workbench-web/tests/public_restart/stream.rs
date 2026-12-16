@@ -55,6 +55,9 @@ fn admin_changed(sequence: u64) -> workbench_protocol::events::EventEnvelope {
 
 fn thread_summary() -> ThreadSummary {
     ThreadSummary {
+        archived: false,
+        pinned: false,
+        tree: None,
         id: crate::common::thread(),
         project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
         title: "t".to_owned(),

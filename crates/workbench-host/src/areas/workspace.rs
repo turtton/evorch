@@ -615,6 +615,15 @@ impl WorkspaceArea {
         let service = self.inner.as_ref().ok_or_else(unwired)?;
         let result = match service.run(&command, provenance, saved) {
             Ok(done) => {
+                if done.applied.changed
+                    && matches!(
+                        &command,
+                        WorkspaceCommand::SetFamilyArchived(_)
+                            | WorkspaceCommand::SetFamilyPinned(_)
+                    )
+                {
+                    service.refresh_sidebar_summaries();
+                }
                 if matches!(&command, WorkspaceCommand::RenameThread(_))
                     && done.applied.changed
                     && let Some(source) = &service.source
@@ -628,6 +637,9 @@ impl WorkspaceArea {
             Err(rejection) => {
                 // An archive may have been saved before a later step failed.
                 service.notify_archive_changed();
+                if saved.is_some() {
+                    service.refresh_sidebar_summaries();
+                }
                 WorkspaceResult::Rejected(rejection)
             }
         };
@@ -1793,6 +1805,12 @@ impl Service {
         self.archive_changes.send_modify(|tick| *tick += 1);
     }
 
+    fn refresh_sidebar_summaries(&self) {
+        if let Some(source) = &self.source {
+            source.sidebar_summaries_changed();
+        }
+    }
+
     fn publish(&self) {
         self.notify_archive_changed();
         let Some(source) = &self.source else {
@@ -1891,14 +1909,7 @@ impl Service {
                 .and_then(|s| s.family.as_ref().ok())
                 .and_then(wire_thread),
             parent_thread: record.parent_thread_id.as_ref().and_then(wire_thread),
-            lineage: if record.escalation_source_run_id.is_some() {
-                Some(LineageType::Escalation)
-            } else {
-                record.lineage.as_ref().map(|l| match l.kind {
-                    LineageKind::Fork => LineageType::Fork,
-                    LineageKind::Rewind => LineageType::Rewind,
-                })
-            },
+            lineage: thread_lineage(record),
             root_run: record
                 .root_run_id
                 .as_deref()
@@ -1935,6 +1946,17 @@ impl Service {
             pinned: state.is_some_and(|s| s.pinned),
             sandbox_review: record.sandbox_review.map(review::review_to_wire),
             revision: thread_revision(record),
+        })
+    }
+}
+
+fn thread_lineage(record: &workspace_state::ThreadRecord) -> Option<LineageType> {
+    if record.escalation_source_run_id.is_some() {
+        Some(LineageType::Escalation)
+    } else {
+        record.lineage.as_ref().map(|l| match l.kind {
+            LineageKind::Fork => LineageType::Fork,
+            LineageKind::Rewind => LineageType::Rewind,
         })
     }
 }

@@ -4,6 +4,13 @@ use super::*;
 #[derive(Clone, Debug)]
 pub struct SidebarArchiveReader(SidebarStore);
 
+pub(crate) struct EffectiveThreadView {
+    pub archived: bool,
+    pub pinned: bool,
+    pub reminders_held: bool,
+    pub tree: workbench_protocol::views::ThreadTreeSummary,
+}
+
 pub struct SidebarArchiveLease {
     pub(super) lock: workspace_state::SidebarLock,
 }
@@ -75,7 +82,7 @@ impl SidebarArchiveReader {
     /// The project and the effective archive flag of one thread, and whether the thread is a lane
     /// whose close stands. Idle compaction asks for the archive alone.
     fn archive_thread(&self, db: &storage::Database, thread: &str) -> Option<(String, bool, bool)> {
-        let (sidebar, closed) = self.effective_sidebar(db).ok()?;
+        let (sidebar, closed) = self.effective_sidebar(db, false).ok()?;
         let record = sidebar
             .threads
             .iter()
@@ -92,21 +99,42 @@ impl SidebarArchiveReader {
         ))
     }
 
-    /// Whether the reminders of every resolved thread are held, from one sidebar observation: the
-    /// state `reminder_thread` reports, in bulk.
-    pub(crate) fn reminder_held(
+    /// In one sidebar observation, read the list's flags and tree and the hold
+    /// reported by `reminder_thread`. A closed lane in its grace can hold
+    /// reminders without being archived.
+    pub(crate) fn effective_thread_views(
         &self,
         db: &storage::Database,
-    ) -> Result<BTreeMap<String, bool>, String> {
-        let (sidebar, closed) = self.effective_sidebar(db)?;
+    ) -> Result<BTreeMap<String, EffectiveThreadView>, String> {
+        let (sidebar, closed) = self.effective_sidebar(db, true)?;
+        let states = sidebar.resolve_effective_states();
         Ok(sidebar
-            .resolve_effective_states()
+            .threads
             .into_iter()
-            .filter(|(_, state)| state.is_resolved())
-            .map(|(id, state)| {
-                let id = id.to_string();
-                let held = state.archived || closed.contains(&id);
-                (id, held)
+            .map(|record| {
+                let id = record.id.to_string();
+                let state = states.get(&record.id);
+                let wire_thread = |id: &ThreadId| WireThread::new(id.to_string()).ok();
+                let view = EffectiveThreadView {
+                    archived: state.is_some_and(|state| state.archived),
+                    pinned: state.is_some_and(|state| state.pinned),
+                    reminders_held: state.is_some_and(|state| {
+                        state.is_resolved() && (state.archived || closed.contains(&id))
+                    }),
+                    tree: workbench_protocol::views::ThreadTreeSummary {
+                        family: state
+                            .and_then(|s| s.family.as_ref().ok())
+                            .and_then(wire_thread),
+                        parent_thread: record.parent_thread_id.as_ref().and_then(wire_thread),
+                        lineage: thread_lineage(&record),
+                        root_run: record
+                            .root_run_id
+                            .as_deref()
+                            .and_then(|id| workbench_protocol::ids::RunId::new(id).ok()),
+                        active_root: record.active_root.as_deref().map(path_text),
+                    },
+                };
+                (id, view)
             })
             .collect())
     }
@@ -115,6 +143,7 @@ impl SidebarArchiveReader {
     fn effective_sidebar(
         &self,
         db: &storage::Database,
+        adopt_lanes: bool,
     ) -> Result<
         (
             workspace_state::SidebarState,
@@ -125,6 +154,25 @@ impl SidebarArchiveReader {
         let mut document = self.0.read_unlocked().map_err(|e| e.to_string())?;
         let deleted = db.tombstones().map_err(|e| e.to_string())?;
         document.prune_threads(&|id| deleted.contains_thread(id));
+        // The runtime can open a lane in the ledger before any query has saved a
+        // sidebar entry. Resolve it like a detail read, but only in this copy.
+        if adopt_lanes {
+            let listed = document
+                .sidebar
+                .threads
+                .iter()
+                .map(|t| t.id.to_string())
+                .collect();
+            for (lane, thread) in db
+                .unlisted_lane_threads_lenient(listed)
+                .map_err(|e| e.to_string())?
+                .value
+            {
+                Service::materialize_lane(&mut document.sidebar, &lane, thread.as_ref(), &|id| {
+                    deleted.contains_thread(id)
+                })?;
+            }
+        }
         let projection = db
             .sidebar_projection_snapshot(
                 document
@@ -278,6 +326,102 @@ impl SidebarArchiveReader {
 mod tests {
     use super::*;
     use workspace_state::ProjectId;
+
+    #[test]
+    fn thread_views_adopt_a_ledger_lane_like_detail_without_saving_it() {
+        use storage::lanes::{LaneBrief, LanePolicy, NewLane};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let writer = storage.handle();
+        let root = dir.path().to_string_lossy().into_owned();
+        writer
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "lead".into(),
+                project_id: Some("p".into()),
+                project_root: Some(root.clone()),
+                ..Default::default()
+            }])
+            .unwrap();
+        writer
+            .create_lane(NewLane {
+                lane_id: "lane-1".into(),
+                thread_id: "lane-thread".into(),
+                origin_thread_id: "lead".into(),
+                origin_run_id: "lead-root".into(),
+                creation_key: "open-1".into(),
+                brief: LaneBrief {
+                    objective: "Review the change".into(),
+                    acceptance_criteria: vec!["The change was reviewed".into()],
+                    inputs: vec![],
+                    deliverables: vec![],
+                    constraints: vec![],
+                    verification_requirements: Default::default(),
+                    workspace: Default::default(),
+                    report_policy: LanePolicy::Attached,
+                },
+                start_seed: "seed".into(),
+                project_id: Some("p".into()),
+                project_root: Some(root),
+                title: Some("Review".into()),
+                at_ns: 1,
+            })
+            .unwrap();
+        let store = SidebarStore::new(dir.path().join("sidebar.json"));
+        let mut document = SidebarDocument::default();
+        let project = ProjectId::new("p");
+        document
+            .sidebar
+            .add_project(project.clone(), "p", dir.path())
+            .unwrap();
+        document
+            .sidebar
+            .create_thread(ThreadId::new("lead"), project, "Lead")
+            .unwrap();
+        store.write(&store.lock().unwrap(), &document).unwrap();
+        let area = WorkspaceArea::with_store(store.clone(), None, vec![], None, |_| false)
+            .with_mirror(writer);
+
+        let db = storage::Database::open(&config).unwrap();
+        let lock = store.lock().unwrap();
+        let views = area
+            .archive_reader()
+            .unwrap()
+            .effective_thread_views(&db)
+            .unwrap();
+        let lane = &views["lane-thread"];
+        assert_eq!(
+            lane.tree.family.as_ref(),
+            Some(&WireThread::new("lead").unwrap())
+        );
+        assert_eq!(lane.tree.family, views["lead"].tree.family);
+        assert_eq!(
+            store.read(&lock).unwrap(),
+            document,
+            "projection must not save the lane"
+        );
+        drop(lock);
+
+        let detail = area
+            .query(&WorkspaceQuery::GetThreadDetail(
+                workbench_protocol::commands::ThreadTarget {
+                    thread: WireThread::new("lane-thread").unwrap(),
+                },
+            ))
+            .unwrap();
+        let WorkspaceReply::ThreadDetail(detail) = detail else {
+            panic!("{detail:?}")
+        };
+        assert_eq!(lane.tree.family, detail.family);
+        assert_eq!(
+            (lane.archived, lane.pinned),
+            (detail.archived, detail.pinned)
+        );
+    }
 
     #[test]
     fn archive_authority_read_matches_workspace_normalization_without_writing() {
@@ -621,9 +765,10 @@ mod tests {
             ThreadArchive::Active,
             "idle compaction sees no archive before the grace ends"
         );
-        let bulk = w.reader.reminder_held(&w.db()).unwrap();
-        assert!(bulk["lane-thread"]);
-        assert!(!bulk["fork"]);
+        let bulk = w.reader.effective_thread_views(&w.db()).unwrap();
+        assert!(bulk["lane-thread"].reminders_held);
+        assert!(!bulk["lane-thread"].archived);
+        assert!(!bulk["fork"].reminders_held);
 
         w.clear("lane");
         assert_eq!(w.held("lane-thread"), Some(false));

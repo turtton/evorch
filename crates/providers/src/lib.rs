@@ -38,7 +38,8 @@ pub use image_generation::{
 pub use message::{
     AttemptLog, AttemptOutcome, AttemptRecord, ChatRequest, ChatResponse, ContentBlock,
     FinishReason, JsonSchema, Message, ObservationContext, ProviderCapabilities,
-    RequestTurnContext, Role, ServiceTier, ToolChoice, ToolResultContent, ToolSpec, Usage,
+    RequestTurnContext, Role, SDK_UNAVAILABLE_TOOL, ServiceTier, ToolChoice, ToolResultContent,
+    ToolSpec, Usage,
 };
 pub use models::{
     AdvertisedValues, CatalogSupport, CodexCatalogCache, CodexModelCapabilities, CodexModelInfo,

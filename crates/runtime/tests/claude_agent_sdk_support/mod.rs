@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod continuity;
+pub mod held;
 #[path = "../../../providers/tests/claude_agent_sdk_bridge/mock.rs"]
 pub mod mock;
 pub mod no_boundary;
@@ -157,6 +158,8 @@ pub fn bundle_dir() -> PathBuf {
 pub struct Executed {
     calls: Mutex<Vec<(String, Value)>>,
     hold: Mutex<Option<Arc<Hold>>>,
+    /// Set by a test that needs the host tools to run one at a time (each in a wave of its own).
+    alone: std::sync::atomic::AtomicBool,
 }
 
 /// A pause of the host tool that makes the `at`-th call (counting from 1), once it is recorded:
@@ -185,6 +188,11 @@ impl Executed {
 
     pub fn count(&self) -> usize {
         self.calls.lock().unwrap().len()
+    }
+
+    /// From now on every host tool runs alone, in a wave of its own.
+    pub fn run_alone(&self) {
+        self.alone.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn hold_at(&self, at: usize) -> Arc<Hold> {
@@ -233,6 +241,18 @@ impl Tool for HostTool {
 
     fn permissions(&self) -> Permissions {
         Permissions::read_only()
+    }
+
+    fn execution_mode(&self) -> tools::ToolExecutionMode {
+        if self
+            .executed
+            .alone
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tools::ToolExecutionMode::Exclusive
+        } else {
+            tools::ToolExecutionMode::Shared
+        }
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {

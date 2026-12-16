@@ -6,6 +6,12 @@ use crate::responses_replay::CompactionOrigin;
 
 pub mod video;
 
+/// The reserved name under which the Claude Agent SDK backend records a tool call that is outside
+/// the host catalog and that the Claude Code CLI itself rejected (ADR 0048, "Calls outside the
+/// catalog"). It is no tool of the host and no alias of one: nothing dispatches it, and no host
+/// catalog may contain it.
+pub const SDK_UNAVAILABLE_TOOL: &str = "sdk_unavailable_tool";
+
 /// 会話における発話者の役割。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

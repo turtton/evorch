@@ -408,12 +408,26 @@ fn tool_content(content: &[ToolResultContent]) -> Vec<ToolContent> {
     }
 }
 
+/// One call of a batch that is entirely outside the host catalog, as the model made it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ForeignCall {
+    pub id: String,
+    /// The name the model used (not the host's: nothing of the host has it).
+    pub name: String,
+    pub input: Value,
+}
+
 /// One finished inference step as the host records it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Step {
     pub response: ChatResponse,
     /// Call IDs of the batch the host now has to answer, in order.
     pub calls: Vec<String>,
+    /// The calls of a batch that is entirely outside the host catalog, in order (empty for any
+    /// other step). The response records each of them under [`crate::SDK_UNAVAILABLE_TOOL`] with
+    /// the input the model gave, and `calls` still names them: no host tool is behind any of
+    /// them, and only the Claude Code CLI's rejection of the batch answers them.
+    pub foreign: Vec<ForeignCall>,
 }
 
 pub(super) fn step_from_completed(
@@ -421,8 +435,31 @@ pub(super) fn step_from_completed(
     stop_reason: Option<&str>,
     usage: &Value,
 ) -> Result<Step, ProviderError> {
+    build_step(content, stop_reason, usage, None)
+}
+
+/// [`step_from_completed`] for a run's step: a call whose name is not a tool of `tools` under
+/// the host namespace is a call outside the catalog. A batch of such calls only is carried (as
+/// [`Step::foreign`]); a batch that mixes them with host calls is refused.
+pub(super) fn step_of_run(
+    content: &[Value],
+    stop_reason: Option<&str>,
+    usage: &Value,
+    tools: &[ToolSpec],
+) -> Result<Step, ProviderError> {
+    build_step(content, stop_reason, usage, Some(tools))
+}
+
+fn build_step(
+    content: &[Value],
+    stop_reason: Option<&str>,
+    usage: &Value,
+    catalog: Option<&[ToolSpec]>,
+) -> Result<Step, ProviderError> {
     let mut blocks = Vec::new();
     let mut calls = Vec::new();
+    let mut foreign: Vec<ForeignCall> = Vec::new();
+    let mut hosted = 0_usize;
     for block in content {
         match block["type"].as_str() {
             Some("text") => blocks.push(ContentBlock::Text {
@@ -437,22 +474,62 @@ pub(super) fn step_from_completed(
                 let id = block["id"]
                     .as_str()
                     .ok_or_else(|| refuse("a tool call has no ID"))?;
-                let name = block["name"]
+                let raw = block["name"]
                     .as_str()
-                    .and_then(|name| name.strip_prefix(TOOL_PREFIX))
-                    .ok_or_else(|| refuse("a tool call is outside the host catalog namespace"))?;
+                    .ok_or_else(|| refuse("a tool call has no name"))?;
                 calls.push(id.to_owned());
-                blocks.push(ContentBlock::ToolUse {
-                    id: id.to_owned(),
-                    name: name.to_owned(),
-                    input: block["input"].clone(),
-                });
+                let host = raw.strip_prefix(TOOL_PREFIX);
+                match (catalog, host) {
+                    (None, None) => {
+                        return Err(refuse("a tool call is outside the host catalog namespace"));
+                    }
+                    (Some(tools), host)
+                        if !host.is_some_and(|name| tools.iter().any(|tool| tool.name == name)) =>
+                    {
+                        foreign.push(ForeignCall {
+                            id: id.to_owned(),
+                            name: raw.to_owned(),
+                            input: block["input"].clone(),
+                        });
+                        blocks.push(ContentBlock::ToolUse {
+                            id: id.to_owned(),
+                            name: crate::SDK_UNAVAILABLE_TOOL.to_owned(),
+                            input: block["input"].clone(),
+                        });
+                    }
+                    (_, host) => {
+                        hosted += 1;
+                        blocks.push(ContentBlock::ToolUse {
+                            id: id.to_owned(),
+                            name: host.unwrap_or_default().to_owned(),
+                            input: block["input"].clone(),
+                        });
+                    }
+                }
             }
             other => {
                 return Err(refuse(format!(
                     "the model produced a {other:?} block this backend cannot carry"
                 )));
             }
+        }
+    }
+    if !foreign.is_empty() {
+        if hosted > 0 {
+            return Err(refuse(
+                "a tool batch mixes calls of the host catalog with calls outside it",
+            ));
+        }
+        let mut ids: Vec<&str> = foreign.iter().map(|call| call.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() != foreign.len()
+            || stop_reason != Some("tool_use")
+            || foreign.iter().any(|call| !call.input.is_object())
+        {
+            return Err(refuse(
+                "a tool batch outside the host catalog is not of the shape this build continues",
+            ));
         }
     }
     let (usage, usage_reported) = usage_of(usage);
@@ -467,6 +544,7 @@ pub(super) fn step_from_completed(
             finish_reason: finish_reason(stop_reason),
         },
         calls,
+        foreign,
     })
 }
 

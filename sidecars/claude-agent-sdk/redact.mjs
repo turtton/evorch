@@ -15,6 +15,7 @@ export const SAFE_MESSAGES = {
   isolation_failed: "network namespace is not loopback-only",
   auth_store_changed: "the credential store that is mounted is not the one that was checked",
   login_url_invalid: "the sign-in page address was not the official one",
+  rejection_gate: "a tool batch outside the host catalog was not continued",
 };
 const SAFE_FALLBACK = "the bridge stopped";
 

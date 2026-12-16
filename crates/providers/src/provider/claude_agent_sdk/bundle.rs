@@ -258,6 +258,11 @@ impl BridgeBundle {
     pub fn node_version(&self) -> &str {
         &self.node_version
     }
+
+    /// The SHA-256 the bundle pins the Claude Code executable to.
+    pub fn cli_sha256(&self) -> &str {
+        &self.cli_sha256
+    }
 }
 
 #[cfg(test)]

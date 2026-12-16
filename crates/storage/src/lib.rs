@@ -107,6 +107,7 @@ pub mod reminders;
 mod replay_secrets;
 pub use replay_secrets::scan_tool_input;
 mod repo;
+pub use repo::run_context::run_context_redactions;
 pub mod resume_intent;
 mod review;
 mod run;

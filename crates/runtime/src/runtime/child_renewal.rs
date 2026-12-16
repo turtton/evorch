@@ -53,6 +53,37 @@ pub(super) enum SdkProject {
     IfResolved,
 }
 
+/// Whether a run was cancelled, as far as its signal and published reason say.
+pub(super) fn continuation_cancelled(entry: &RunEntry) -> bool {
+    matches!(
+        *entry.execution.cancel_tx.borrow(),
+        crate::state::RunInterrupt::Cancel
+    ) || entry.terminal_reason.as_deref() == Some(event_bus::CANCELLED_REASON)
+}
+
+/// [`continuation_cancelled`], or a cancellation whose signal a later `Stop` overwrote: the
+/// execution's publication flag, which a `Stop` never clears, still says it.
+pub(super) fn followup_cancelled(entry: &RunEntry) -> bool {
+    continuation_cancelled(entry) || entry.execution.cancelled()
+}
+
+/// Whether the saved history of a finished child lets its parent continue it. One rule for
+/// the renewal itself, its read-only availability checks and the decision to keep an SDK
+/// session's copy for it.
+pub(super) fn saved_child_history_restorable(
+    record_restorable: bool,
+    descriptor: &RunRestoreDescriptor,
+) -> Result<(), String> {
+    let history = descriptor.conversation_descriptor();
+    if (record_restorable && history.restorable) || descriptor.renewable_ownership_only() {
+        Ok(())
+    } else {
+        Err(history
+            .non_restorable_reason
+            .unwrap_or_else(|| "実行設定".into()))
+    }
+}
+
 impl AgentRuntime {
     fn continuation_model(
         &self,
@@ -166,13 +197,34 @@ impl AgentRuntime {
             return Some(RunRestoreFailure::StoppedByOperator);
         }
         entry
-            .is_some_and(|entry| {
-                matches!(
-                    *entry.execution.cancel_tx.borrow(),
-                    crate::state::RunInterrupt::Cancel
-                ) || entry.terminal_reason.as_deref() == Some(event_bus::CANCELLED_REASON)
-            })
+            .is_some_and(continuation_cancelled)
             .then_some(RunRestoreFailure::Cancelled)
+    }
+
+    /// Whether `run`, a direct child that has just finished naturally with a terminal
+    /// snapshot (`receipt`) saved, can be asked again: the same saved-history conditions
+    /// that let its parent continue it (see [`Self::continuation_availability`]). Reads saved
+    /// state only and takes no runtime lock.
+    pub(crate) fn sdk_followup_eligible(
+        &self,
+        run: RunId,
+        receipt: &storage::RunContextReceipt,
+    ) -> bool {
+        let Some(store) = self.shared.run_store.get() else {
+            return false;
+        };
+        let Ok(Some(record)) = store.restore_record(run) else {
+            return false;
+        };
+        if !receipt.matches(&record) || record.terminal_phase != "Done" {
+            return false;
+        }
+        let Ok(descriptor) = serde_json::from_str::<RunRestoreDescriptor>(&record.config_json)
+        else {
+            return false;
+        };
+        descriptor.parent_run_id.is_some()
+            && saved_child_history_restorable(record.restorable, &descriptor).is_ok()
     }
 
     /// Restore a child's saved history for its live parent. Ownership-only
@@ -207,17 +259,12 @@ impl AgentRuntime {
             &SdkRoute::saved(descriptor),
             SdkContinuation::InPlace,
         )?;
-        let history = descriptor.conversation_descriptor();
-        if !(record.restorable && history.restorable) && !descriptor.renewable_ownership_only() {
-            return Err(RuntimeError::RunRestoreFailed {
+        saved_child_history_restorable(record.restorable, descriptor).map_err(|reason| {
+            RuntimeError::RunRestoreFailed {
                 run_id: record.run_id.clone(),
-                reason: RunRestoreFailure::UnsupportedConfig(
-                    history
-                        .non_restorable_reason
-                        .unwrap_or_else(|| "実行設定".into()),
-                ),
-            });
-        }
+                reason: RunRestoreFailure::UnsupportedConfig(reason),
+            }
+        })?;
         RestoredState::for_conversation_bundle(bundle)
     }
 
@@ -260,14 +307,7 @@ impl AgentRuntime {
             SdkContinuation::InPlace,
             SdkProject::IfResolved,
         )?;
-        let history = descriptor.conversation_descriptor();
-        if (record.restorable && history.restorable) || descriptor.renewable_ownership_only() {
-            Ok(())
-        } else {
-            Err(history
-                .non_restorable_reason
-                .unwrap_or_else(|| "実行設定".into()))
-        }
+        saved_child_history_restorable(record.restorable, &descriptor)
     }
 }
 
@@ -346,12 +386,7 @@ impl AgentRuntime {
             SdkContinuation::InPlace,
             SdkProject::IfResolved,
         )?;
-        let history = descriptor.conversation_descriptor();
-        if !(record.restorable && history.restorable) && !descriptor.renewable_ownership_only() {
-            return Err(history
-                .non_restorable_reason
-                .unwrap_or_else(|| "実行設定".into()));
-        }
+        saved_child_history_restorable(record.restorable, &descriptor)?;
         RestoredState::for_conversation_bundle(&bundle)
             .map(|_| ())
             .map_err(|_| "保存された子の履歴を復元できません".into())

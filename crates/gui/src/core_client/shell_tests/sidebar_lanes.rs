@@ -297,6 +297,7 @@ fn lanes_run_newest_first_with_the_closed_ones_last_and_the_oldest_left_out() {
 fn add_lane(shared: &mut Shared, id: &str, title: &str, lead: &str, updated: u64) {
     let thread: ThreadSummary = view(json!({
         "id": id, "project": "proj-1", "title": title, "state": "idle",
+        "archived": shared.cache.threads[lead].archived, "tree": {"family": lead},
         "lead_thread": lead, "revision": "3", "updated_at": updated.to_string(),
     }));
     shared.cache.threads.insert(id.into(), thread);
@@ -467,6 +468,7 @@ fn lane_controls_stay_when_a_child_below_the_last_row_is_folded() {
             }
             let sub: ThreadSummary = view(json!({
                 "id": "thr-sub-1", "project": "proj-1", "title": "Sub thread", "state": "idle",
+                "tree": {"parent_thread": "thr-3", "lineage": "fork", "family": "thr-1"},
                 "revision": "3", "updated_at": "1793799000000",
             }));
             shared.cache.threads.insert("thr-sub-1".into(), sub);

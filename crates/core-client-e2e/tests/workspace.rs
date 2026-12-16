@@ -96,13 +96,20 @@ fn draw(ui: &mut egui::Ui, screen: &mut Screen) {
 
 type Window = Harness<'static, Screen>;
 
-/// The sidebar has read everything it shows: no request is outstanding, the
-/// threads' details and the project's access are known. A click made before
-/// that would act on a model the core is about to replace.
+/// The sidebar has the projected rows and project access, with no request
+/// outstanding. It does not wait for a detail to show either row.
 fn ready(window: &Window) -> bool {
     let shared = window.state().shared.lock().unwrap();
     let feature = shared.features.workspace().unwrap();
-    feature.settled() && feature.model().details.len() == 2 && feature.model().access.len() == 1
+    feature.settled()
+        && ["t1", "t2"].iter().all(|id| {
+            shared
+                .cache
+                .threads
+                .get(*id)
+                .is_some_and(|thread| thread.tree.is_some())
+        })
+        && feature.model().access.len() == 1
 }
 
 fn click_nth(window: &mut Window, label: &str, nth: usize) {
@@ -134,7 +141,11 @@ fn trust(window: &Window) -> Option<TrustLevel> {
 
 fn pinned(window: &Window, thread: &str) -> bool {
     let shared = window.state().shared.lock().unwrap();
-    shared.features.workspace().unwrap().model().pinned(thread)
+    shared
+        .cache
+        .threads
+        .get(thread)
+        .is_some_and(|thread| thread.pinned)
 }
 
 async fn until(window: &mut Window, shown: impl Fn(&Window) -> bool) {
@@ -387,9 +398,27 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
 
     eprintln!("STAGE initial");
     both(&mut a, &mut b, |w| {
-        shows(w, "first") && shows(w, "second") && trust(w) == Some(TrustLevel::Unapproved)
+        ready(w)
+            && shows(w, "first")
+            && shows(w, "second")
+            && trust(w) == Some(TrustLevel::Unapproved)
     })
     .await;
+    for window in [&a, &b] {
+        assert!(
+            window
+                .state()
+                .shared
+                .lock()
+                .unwrap()
+                .features
+                .workspace()
+                .unwrap()
+                .model()
+                .details
+                .is_empty()
+        );
+    }
 
     eprintln!("STAGE Rename in A");
     // Rename in A from the title's menu: the title the core holds shows in both windows.

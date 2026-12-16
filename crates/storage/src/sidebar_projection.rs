@@ -3,6 +3,7 @@
 use crate::{
     StorageError,
     lanes::LaneRecord,
+    lenient::{Lenient, Skipped},
     threads::{ThreadUpsert, ThreadWriter},
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -56,20 +57,7 @@ impl crate::StorageHandle {
         &self,
         listed: Vec<String>,
     ) -> Result<Vec<(LaneRecord, Option<crate::threads::ThreadRow>)>, StorageError> {
-        self.lane_job(false, move |conn| {
-            let listed: std::collections::BTreeSet<_> = listed.into_iter().collect();
-            let mut unlisted = Vec::new();
-            for id in crate::repo::lanes::live_thread_ids(conn)? {
-                if listed.contains(&id) {
-                    continue;
-                }
-                if let Some(lane) = crate::repo::lanes::get_by_thread(conn, &id)? {
-                    let row = crate::repo::threads::get(conn, &id)?;
-                    unlisted.push((lane, row));
-                }
-            }
-            Ok(unlisted)
-        })
+        self.lane_job(false, move |conn| unlisted_lane_threads(conn, listed))
     }
 
     /// Mirror only a file checked against this exact membership, then ACK the
@@ -144,6 +132,31 @@ impl crate::StorageHandle {
 }
 
 impl crate::Database {
+    /// Like [`crate::StorageHandle::unlisted_lane_threads`], omitting unlisted
+    /// lanes whose lane or thread row no longer decodes.
+    pub fn unlisted_lane_threads_lenient(
+        &self,
+        listed: Vec<String>,
+    ) -> Result<Lenient<Vec<UnlistedLane>>, StorageError> {
+        let listed: std::collections::BTreeSet<_> = listed.into_iter().collect();
+        let mut unlisted = Vec::new();
+        let mut skipped = Skipped::default();
+        for id in crate::repo::lanes::live_thread_ids(&self.conn)? {
+            if listed.contains(&id) {
+                continue;
+            }
+            let Some(Some(lane)) =
+                skipped.row(crate::repo::lanes::get_by_thread(&self.conn, &id))?
+            else {
+                continue;
+            };
+            if let Some(row) = skipped.row(crate::repo::threads::get(&self.conn, &id))? {
+                unlisted.push((lane, row));
+            }
+        }
+        Ok(skipped.finish(unlisted))
+    }
+
     /// One short, consistent observation of the live lane links on a saved
     /// sidebar path. No read transaction spans a filesystem operation.
     pub fn close_path_projection(
@@ -195,6 +208,26 @@ impl crate::Database {
     ) -> Result<SidebarProjectionSnapshot, StorageError> {
         membership_snapshot(&self.conn, thread_ids)
     }
+}
+
+type UnlistedLane = (LaneRecord, Option<crate::threads::ThreadRow>);
+
+fn unlisted_lane_threads(
+    conn: &rusqlite::Connection,
+    listed: Vec<String>,
+) -> Result<Vec<(LaneRecord, Option<crate::threads::ThreadRow>)>, StorageError> {
+    let listed: std::collections::BTreeSet<_> = listed.into_iter().collect();
+    let mut unlisted = Vec::new();
+    for id in crate::repo::lanes::live_thread_ids(conn)? {
+        if listed.contains(&id) {
+            continue;
+        }
+        if let Some(lane) = crate::repo::lanes::get_by_thread(conn, &id)? {
+            let row = crate::repo::threads::get(conn, &id)?;
+            unlisted.push((lane, row));
+        }
+    }
+    Ok(unlisted)
 }
 
 const CLOSE_SELECT: &str = "SELECT l.lane_id,l.thread_id,l.current_close_id,COALESCE(c.archive_at_ns,l.close_archived_at_ns),l.request_revision,l.management_revision

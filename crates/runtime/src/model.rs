@@ -781,6 +781,29 @@ pub trait AgentModel: Send + Sync {
         None
     }
 
+    /// The tool batch outside the host catalog that the run's SDK session holds after the request
+    /// that was just answered (the Claude Code CLI rejected it; the session waits for the one
+    /// request that releases it). Read, not consumed: the provider consumes it when it releases.
+    #[doc(hidden)]
+    fn take_sdk_rejection(
+        &self,
+        _run_id: &str,
+    ) -> Option<providers::provider::claude_agent_sdk::HeldView> {
+        None
+    }
+
+    /// Arms the release of the run's held rejection with `fence`: the runtime's permission to send
+    /// the one request that releases it, which the provider asks once before it writes. `false`
+    /// when the session holds none (nothing was armed).
+    #[doc(hidden)]
+    fn arm_sdk_release(
+        &self,
+        _run_id: &str,
+        _fence: providers::sdk_boundary::ReleaseFence,
+    ) -> bool {
+        false
+    }
+
     /// Seeds a restored run's chain pins; the next resolution checks them as usual.
     fn restore_route_pins(&self, _run_id: &str, _pins: &[RoutePinRecord]) {}
 

@@ -213,6 +213,14 @@ impl AgentRuntime {
         if Self::answer_is_in_history(&history.messages, question) {
             return Ok(None);
         }
+        // E-in4: the answer is saved as it always is; a child whose history ends in an SDK
+        // rejection that was not continued is not continued with it.
+        if crate::sdk_rejection::pending(&history.messages, crate::sdk_rejection::Extent::Whole) {
+            return Err(ChildResumeError::Refused(format!(
+                "answer saved, but the child cannot be continued: {}",
+                crate::sdk_rejection::CONTINUATION_REFUSED
+            )));
+        }
         let mut restored = self
             .renewed_child_state(&bundle, &descriptor)
             .map_err(|error| {

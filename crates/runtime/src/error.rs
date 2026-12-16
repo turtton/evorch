@@ -143,6 +143,12 @@ pub enum RuntimeError {
         reason: String,
     },
 
+    #[error("the rejected SDK tool batch could not be safely released")]
+    SdkRejectionReleaseFailed {
+        #[source]
+        cause: Box<RuntimeError>,
+    },
+
     /// A run was refused before it started: the provider it would use is not set up and only the
     /// user can change that. Not a transient failure: never retried, and never moved to another
     /// member of a chain. `reason` is what the user is told.
@@ -429,5 +435,38 @@ impl RunRestoreFailureKind {
             Self::Cancelled => "cancelled",
             Self::ThreadDeleted => "thread_deleted",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::RuntimeError;
+
+    #[test]
+    fn sdk_rejection_release_error_hides_display_but_retains_typed_source() {
+        let cause = RuntimeError::Model {
+            reason: "sensitive upstream detail".to_owned(),
+        };
+        let error = RuntimeError::SdkRejectionReleaseFailed {
+            cause: Box::new(cause.clone()),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "the rejected SDK tool batch could not be safely released"
+        );
+        assert!(
+            !error.to_string().contains("sensitive upstream detail"),
+            "source text is never part of the fixed refusal message"
+        );
+        let source = error
+            .source()
+            .expect("the typed cause is exposed as source");
+        let source = source
+            .downcast_ref::<Box<RuntimeError>>()
+            .expect("thiserror retains the boxed runtime error as the source type");
+        assert_eq!(source.as_ref(), &cause);
     }
 }

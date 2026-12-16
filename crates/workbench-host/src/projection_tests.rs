@@ -57,6 +57,141 @@ fn event(n: u32) -> UiEvent {
         },
     })
 }
+
+#[tokio::test]
+async fn saved_archive_and_pin_reach_existing_subscribers_without_the_sqlite_mirror() {
+    use crate::areas::workspace::WorkspaceArea;
+    use workbench_protocol::commands::CommandResult;
+    use workbench_protocol::namespaces::workspace::{
+        FamilyIdentity, SetFamilyArchived, SetFamilyPinned, WorkspaceCommand, WorkspaceQuery,
+        WorkspaceReply, WorkspaceResult,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("host.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    storage
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "thread".into(),
+            project_id: Some("p".into()),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }])
+        .unwrap();
+    let bus = Arc::new(EventBus::new(64));
+    let runtime = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        Arc::new(NoModel),
+    )
+    .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+    let projection = Projection::new(
+        runtime,
+        &tokio::runtime::Handle::current(),
+        Default::default(),
+    );
+    let sidebar = workspace_state::SidebarStore::new(dir.path().join("sidebar.json"));
+    let mut doc = workspace_state::SidebarDocument::default();
+    let project = workspace_state::ProjectId::new("p");
+    doc.sidebar
+        .add_project(project.clone(), "repo", dir.path())
+        .unwrap();
+    doc.sidebar.threads.push(workspace_state::ThreadRecord::new(
+        workspace_state::ThreadId::new("thread"),
+        project,
+        "Thread",
+    ));
+    sidebar.write(&sidebar.lock().unwrap(), &doc).unwrap();
+    // No mirror on this area: the view must follow the saved sidebar, even
+    // when the async projection never updates the SQLite archive/pin columns.
+    let area = WorkspaceArea::with_store(
+        sidebar,
+        None,
+        vec![],
+        Some(projection.source("workspace").unwrap()),
+        |_| false,
+    );
+    projection.set_reminder_archive(area.archive_reader());
+    projection
+        .configure_projects(
+            vec![(ProjectId::new("p").unwrap(), dir.path().into())],
+            Default::default(),
+        )
+        .unwrap();
+    let mut sub = projection.subscribe_with_snapshot(&all(None)).unwrap();
+    let first = sub
+        .started
+        .initial_page
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .find_map(|item| match item {
+            SnapshotItem::Thread(thread) => Some(thread.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!first.archived && !first.pinned);
+    let mut last_revision = first.revision;
+    for (archived, pinned) in [(true, false), (false, true)] {
+        let WorkspaceReply::Families(page) = area
+            .query(&WorkspaceQuery::ListFamilies(Default::default()))
+            .unwrap()
+        else {
+            panic!("expected the family view");
+        };
+        let family = &page.items[0];
+        let expected_family = FamilyIdentity {
+            key: family.key.clone(),
+            membership_epoch: family.membership_epoch,
+        };
+        let command = if archived {
+            WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+                thread: first.id.clone(),
+                archived,
+                expected_family,
+                expected_revision: family.archive_revision,
+            })
+        } else {
+            WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
+                thread: first.id.clone(),
+                pinned,
+                expected_family,
+                expected_revision: family.pin_revision,
+            })
+        };
+        let reply = area
+            .command(command, &crate::provenance::local_desktop())
+            .unwrap();
+        assert!(
+            matches!(reply.result.as_deref(), Some(CommandResult::Workspace(WorkspaceResult::Applied(applied))) if applied.changed)
+        );
+        loop {
+            match sub.recv().await.unwrap().event {
+                UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) => {
+                    assert_eq!((thread.archived, thread.pinned), (archived, pinned));
+                    assert_ne!(thread.revision, last_revision);
+                    last_revision = thread.revision;
+                    break;
+                }
+                UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. }) => {}
+                event => panic!("unexpected event: {event:?}"),
+            }
+        }
+    }
+    let db = storage::Database::open(&config).unwrap();
+    let row = db.thread("thread").unwrap().unwrap();
+    assert!(!row.archived && !row.pinned);
+    projection.set_reminder_archive(None);
+    projection.refresh_models().unwrap();
+    let cut = projection.subscribe_with_snapshot(&all(None)).unwrap();
+    assert!(cut.started.initial_page.unwrap().items.iter().any(|item|
+        matches!(item, SnapshotItem::Thread(thread) if !thread.archived && !thread.pinned && thread.tree.is_none())));
+}
 #[tokio::test]
 async fn replay_in_range_repeats_exactly_the_suffix_and_ids_never_recur() {
     let (p, _) = make(&tokio::runtime::Handle::current(), 64, Default::default());

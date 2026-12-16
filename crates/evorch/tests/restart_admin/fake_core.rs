@@ -71,6 +71,9 @@ pub fn snapshot_thread(
         wire::UnixMillis,
     };
     ThreadSummary {
+        archived: false,
+        pinned: false,
+        tree: None,
         id: ThreadId::new(format!("{snapshot}-p{page}-i{item}")).unwrap(),
         project: ProjectId::new("p").unwrap(),
         title: "t".into(),
