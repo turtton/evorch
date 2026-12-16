@@ -807,6 +807,83 @@ async fn cursor_restart_keeps_affinity_history_and_next_turn_prefix() {
 }
 
 #[tokio::test]
+async fn cursor_restart_with_a_changed_catalog_resumes_the_same_conversation() {
+    let harness = Harness::start().await;
+    let mut request = cache_request();
+    // The old process sent a tool result under the old catalog.
+    play_tool_round_trip(&new_client(&harness), &mut request).await;
+    // The process restarts with an empty checkpoint and a revised catalog.
+    harness
+        .state
+        .restarted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    request.tools = lookup_catalog("Second tool, revised");
+    let restarted = new_client(&harness);
+    let auth = ProviderAuth::new("");
+    let resumed = restarted.send(&auth, &request).await.unwrap();
+    request.messages.push(resumed.message);
+    request.messages.push(text_turn("Fourth turn"));
+    restarted.send(&auth, &request).await.unwrap();
+
+    let wire_requests = harness.state.wire_requests.lock().await;
+    assert_eq!(wire_requests.len(), 4);
+    let conversations: Vec<_> = wire_requests
+        .iter()
+        .map(|wire| wire.conversation.as_str())
+        .collect();
+    assert!(
+        conversations.iter().all(|id| *id == conversations[0]),
+        "same conversation across restart and catalog change: {conversations:?}"
+    );
+    assert_eq!(wire_requests[2].checkpoint_tokens, None);
+    // Only the second tool's description changes at the resume; order and schemas are kept.
+    let catalogs: Vec<_> = wire_requests.iter().map(|wire| &wire.tools).collect();
+    assert_eq!(catalogs[2], catalogs[3]);
+    assert_ne!(catalogs[1], catalogs[2]);
+    assert_eq!(catalogs[1][0], catalogs[2][0]);
+    assert_eq!(catalogs[1][1].0, catalogs[2][1].0);
+    assert_eq!(catalogs[1][1].2, catalogs[2][1].2);
+    assert_eq!(catalogs[1][1].1, "Second tool");
+    assert_eq!(catalogs[2][1].1, "Second tool, revised");
+
+    let inputs = harness.state.inputs.lock().await;
+    assert!(
+        inputs[2].1.starts_with(&inputs[1].1),
+        "history and the old-catalog ToolResult are replayed on resume"
+    );
+    let replayed: Vec<Value> = inputs[2]
+        .1
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes).unwrap())
+        .collect();
+    assert_eq!(replayed[2]["content"][0]["toolCallId"], "cache_call");
+    assert_eq!(replayed[3]["content"][0]["result"], "cache result");
+    // The next normal turn reuses the full input of the resume request.
+    assert!(inputs[3].1.starts_with(&inputs[2].1));
+    assert_eq!(inputs[3].2, total_len(&inputs[2].1));
+}
+
+#[tokio::test]
+async fn cursor_requests_without_a_run_do_not_share_a_conversation_id() {
+    let harness = Harness::start().await;
+    harness
+        .state
+        .restarted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut request = cache_request();
+    request.observation = None;
+    let auth = ProviderAuth::new("");
+    let client = new_client(&harness);
+    client.send(&auth, &request).await.unwrap();
+    // The same client keeps its own anonymous conversation stable.
+    client.send(&auth, &request).await.unwrap();
+    new_client(&harness).send(&auth, &request).await.unwrap();
+    let wire_requests = harness.state.wire_requests.lock().await;
+    assert_eq!(wire_requests[0].conversation, wire_requests[1].conversation);
+    assert_ne!(wire_requests[0].conversation, wire_requests[2].conversation);
+}
+
+#[tokio::test]
 async fn cursor_conversation_id_is_per_run_and_independent_of_the_catalog() {
     let harness = Harness::start().await;
     // A different run starts with an empty server checkpoint by design.

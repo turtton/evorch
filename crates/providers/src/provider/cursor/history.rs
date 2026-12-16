@@ -15,12 +15,18 @@ pub(super) struct Conversation {
     blob_bytes: usize,
 }
 impl Conversation {
-    /// The conversation ID is a UUIDv5 over `key` (see [`conversation_key`]): the same run
-    /// identity gets the same ID in every request and after a process restart, with no
-    /// stored state. The server checkpoint is not derived and starts empty.
-    pub fn new(key: &str) -> Self {
+    /// With a run identity, the conversation ID is a UUIDv5 over `run_key` (see
+    /// [`conversation_key`]): the same run gets the same ID in every request and after a
+    /// process restart, with no stored state. A request without a run identity is not tied
+    /// to any run, so it gets a fresh random ID that no other client can reproduce. The
+    /// server checkpoint is not derived and starts empty.
+    pub fn new(run_key: Option<&str>) -> Self {
+        let id = match run_key {
+            Some(key) => uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()),
+            None => uuid::Uuid::new_v4(),
+        };
         Self {
-            id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()).to_string(),
+            id: id.to_string(),
             ..Self::default()
         }
     }

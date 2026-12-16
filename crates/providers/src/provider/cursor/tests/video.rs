@@ -35,7 +35,7 @@ fn mixed_history() -> Vec<Message> {
 fn replayed(messages: Vec<Message>) -> (Vec<Value>, String) {
     let mut request = request();
     request.messages.extend(messages);
-    let mut state = history::Conversation::new("test");
+    let mut state = history::Conversation::new(Some("test"));
     history::build_run(
         &request,
         &mut state,
