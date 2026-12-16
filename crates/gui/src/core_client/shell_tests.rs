@@ -880,7 +880,8 @@ fn the_composer_input_has_a_minimum_height_and_stops_growing_at_the_cap() {
         let send = harness
             .query_by_label("Queue")
             .or_else(|| harness.query_by_label("Send"))
-            .expect("Queue or Send is drawn")
+            .or_else(|| harness.query_by_label("Stop"))
+            .expect("Queue, Send or Stop is drawn")
             .rect();
         (input, send)
     };
@@ -1893,9 +1894,9 @@ mod run_tabs {
             }
             assert_eq!(harness.get_all_by_label("Copy run ID").count(), 3);
             assert_eq!(harness.get_all_by_label("Open pane").count(), 3);
-            // The finished subagent offers no Stop; the other two are the
-            // conversation's, in its header and its composer.
-            assert_eq!(harness.get_all_by_label("Stop").count(), 2 + 2);
+            // The finished subagent offers no Stop; the other two are Execution's, and the
+            // conversation's is the composer's one button (the draft is empty).
+            assert_eq!(harness.get_all_by_label("Stop").count(), 2 + 1);
         }
     }
 
@@ -3002,11 +3003,11 @@ mod run_tabs {
     }
 
     // Given: thr-1's root was stopped while run-1a still runs
-    // When: Stop subagents is pressed, then the root is done instead
+    // When: Stop agents is pressed, then the root is done instead
     // Then: the thread shows Stopped and one StopChat for thr-1 is sent; a finished
-    //       root offers neither Stop nor Stop subagents
+    //       root offers neither Stop nor Stop agents
     #[test]
-    fn a_stopped_root_with_running_subagents_offers_stop_subagents() {
+    fn a_stopped_root_with_running_subagents_offers_stop_agents() {
         let mut screen = with_subagent();
         // Execution's per-run Stop is not the conversation's: keep its cards out of sight.
         shell::focus(&mut screen.harness.state_mut().dock, CoreTab::ShellJobs);
@@ -3020,7 +3021,7 @@ mod run_tabs {
         screen.capture("stopped");
         screen.harness.get_by_label("Stopped");
         assert!(screen.harness.query_by_label("Stop").is_none());
-        screen.harness.get_by_label("Stop subagents").click();
+        screen.harness.get_by_label("Stop agents").click();
         let sent = screen.settle_runs();
         let commands: Vec<_> = sent
             .iter()
@@ -3045,7 +3046,7 @@ mod run_tabs {
         set_root(&mut screen, RunPhase::Done);
         screen.settle_runs();
         assert!(screen.harness.query_by_label("Stop").is_none());
-        assert!(screen.harness.query_by_label("Stop subagents").is_none());
+        assert!(screen.harness.query_by_label("Stop agents").is_none());
         assert!(screen.harness.query_by_label("Stopped").is_none());
     }
 
@@ -3811,7 +3812,7 @@ index 1111111..2222222 100644
 
     // Given: a 1024×768 window on thr-1, whose root run is running
     // When: the Terminal is folded, as by default, and then opened
-    // Then: the conversation's Stop, Message and Queue stay inside the window
+    // Then: the conversation's Stop (Queue once a draft is typed), Message stay inside the window
     #[test]
     fn the_conversation_controls_stay_in_view_with_the_terminal_open() {
         let size = egui::vec2(1024.0, 768.0);
@@ -3823,7 +3824,7 @@ index 1111111..2222222 100644
             if open {
                 screen.open_panel("Terminal");
             }
-            for control in ["Stop", "Message", "Queue"] {
+            for control in ["Stop", "Message"] {
                 let mut nodes = screen.harness.query_all_by_label(control).peekable();
                 assert!(nodes.peek().is_some(), "{control}");
                 for node in nodes {

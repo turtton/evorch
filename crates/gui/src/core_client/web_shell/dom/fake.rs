@@ -66,7 +66,12 @@ pub struct ButtonState {
     pub enabled: bool,
     pub primary: bool,
     pub paste_into: Option<String>,
+    pub icon: Option<super::Icon>,
+    pub danger: bool,
+    pub badge: Option<usize>,
     pressed: bool,
+    /// The name the button showed when it was pressed (see the page's `Events::pressed_as`).
+    pressed_as: String,
     drawn: bool,
 }
 
@@ -194,6 +199,7 @@ impl FakeDom {
             let button = inner.buttons.get_mut(key).expect("the button was drawn");
             if button.enabled && !button.shown.is_negative() {
                 button.pressed = true;
+                button.pressed_as.clone_from(&button.label);
                 if let Some(target) = &button.paste_into
                     && let Some(field) = inner.fields.get_mut(target)
                     && field.live
@@ -303,7 +309,11 @@ impl DomHost for FakeDom {
                     enabled: spec.enabled,
                     primary: spec.primary,
                     paste_into: None,
+                    icon: None,
+                    danger: false,
+                    badge: None,
                     pressed: false,
+                    pressed_as: String::new(),
                     drawn: true,
                 });
             button.rect = spec.rect;
@@ -312,9 +322,12 @@ impl DomHost for FakeDom {
             button.enabled = spec.enabled;
             button.primary = spec.primary;
             button.paste_into = spec.paste_into.map(str::to_owned);
+            button.icon = spec.icon;
+            button.danger = spec.danger;
+            button.badge = spec.badge;
             button.drawn = true;
             let pressed = std::mem::take(&mut button.pressed);
-            pressed && spec.paste_into.is_none()
+            pressed && spec.paste_into.is_none() && button.pressed_as == spec.label
         })
     }
 

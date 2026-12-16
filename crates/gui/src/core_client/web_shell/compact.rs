@@ -12,6 +12,7 @@ use super::Route;
 use super::inbox::{self, Counts};
 use crate::core_client::cache::{Cache, Revision};
 use crate::core_client::connection::Action;
+use crate::core_client::conversation;
 use crate::core_client::features::pull_requests::PullRequestIntent;
 use crate::core_client::features::workspace::Intent;
 use crate::core_client::features::{FeatureId, Navigation, Selection};
@@ -264,6 +265,27 @@ fn more_menu(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, input: &Input<'_>, out: &
     egui::Popup::menu(&button).show(|ui| {
         ui.set_min_width(220.0);
         if let Some(thread) = &thread {
+            // Stops the run and leaves the draft as it is. Only the thread the screen's route
+            // names: the retained selection (the Inbox keeps it) is not on screen.
+            let stop = input.route.thread().and_then(|routed| {
+                let root = crate::core_client::shell::root_of(viewer.pass, routed);
+                conversation::stop_chat(viewer.io.cache, routed, root.as_ref())
+            });
+            if let Some(stop) = stop {
+                let label = conversation::stop_run_label(&stop);
+                let item = ui.add_enabled(
+                    !viewer.io.sync_shown,
+                    egui::Button::new(icons::with_icon(icons::STOP, label))
+                        .min_size(vec2(ui.available_width(), TOUCH_TARGET)),
+                );
+                accessible(&item, label);
+                if item.clicked() {
+                    viewer
+                        .effects
+                        .push(Effect::send(conversation::stop_action(&stop)));
+                    ui.close();
+                }
+            }
             ui.label(muted("This thread"));
             for tab in [
                 CoreTab::Plan,

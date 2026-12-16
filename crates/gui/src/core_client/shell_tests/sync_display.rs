@@ -250,12 +250,13 @@ fn the_band_does_not_take_the_navigation() {
 
 // Given: a running conversation with an approval waiting, and a replacement that is shown
 // When: the conversation is drawn
-// Then: Stop, Attach, Queue and Reject are off while the replacement is shown, and on before
+// Then: Attach, Queue and Reject are off while the replacement is shown, and on before; so is
+//       Stop, the one button of an empty draft
 #[test]
 fn a_shown_replacement_turns_the_change_controls_off() {
     use egui::accesskit::Role;
     let controls = |screen: &Screen| -> Vec<(String, bool)> {
-        ["Stop", "Attach files", "Queue", "Reject"]
+        ["Attach files", "Queue", "Reject"]
             .into_iter()
             .flat_map(|label| {
                 screen
@@ -270,7 +271,7 @@ fn a_shown_replacement_turns_the_change_controls_off() {
     screen.settle();
     type_message(&mut screen, "hello there");
     let before = controls(&screen);
-    assert!(before.len() >= 4, "{before:?}");
+    assert!(before.len() >= 3, "{before:?}");
     assert!(before.iter().all(|(_, off)| !off), "{before:?}");
 
     syncing_at(
@@ -289,6 +290,17 @@ fn a_shown_replacement_turns_the_change_controls_off() {
     let during = controls(&screen);
     assert_eq!(during.len(), before.len());
     assert!(during.iter().all(|(_, off)| *off), "{during:?}");
+    screen.shared.lock().unwrap().drafts.clear();
+    screen.harness.run_steps(3);
+    let stops: Vec<_> = screen
+        .harness
+        .get_all_by_role_and_label(Role::Button, "Stop")
+        .map(|node| node.accesskit_node().is_disabled())
+        .collect();
+    assert!(
+        !stops.is_empty() && stops.iter().all(|off| *off),
+        "{stops:?}"
+    );
 }
 
 fn workspace_commands(actions: &[Action]) -> Vec<&WorkspaceCommand> {

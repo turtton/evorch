@@ -1,5 +1,5 @@
 //! The sandbox review of one conversation: the shield in the composer's row, the dialog it
-//! opens, the notice of a Yolo that was carried over, and what the first message of a new
+//! opens, and what the first message of a new
 //! conversation asks the core for.
 //!
 //! The global setting is edited in Features. Here a thread is given its own setting or
@@ -113,7 +113,8 @@ pub(super) fn creation(pane: &ConversationPane, thread: &ThreadId) -> Option<New
 pub(super) const WAITING_FOR_DEFAULT: &str =
     "Reading the project's sandbox review default. The message is sent as soon as it is known.";
 pub(super) const DRAFT_CHANGED_WHILE_WAITING: &str = "The message changed while the project's sandbox review default was read, so it was not sent. Send it again.";
-pub(super) const YOLO_DEFAULT_APPEARED: &str = "The project's default is Yolo, so this starts in Yolo (see the warning). Send it again to start it.";
+pub(super) const YOLO_DEFAULT_APPEARED: &str =
+    "The project's default is Yolo, so this starts in Yolo. Send it again to start it.";
 
 /// A message sent before the project's default was known, as it was when it was sent: the
 /// draft's revision, its files and its role. It is released only while all three are
@@ -259,46 +260,6 @@ pub(super) fn shield(ui: &mut Ui, view: &ShieldView) -> bool {
         );
     }
     response.clicked()
-}
-
-/// The line under the row when the conversation starts in Yolo without anyone choosing it
-/// for this thread: shown without opening anything, and not by colour alone.
-pub(super) fn carried_yolo_notice(
-    ui: &mut Ui,
-    pane: &ConversationPane,
-    io: &ConversationIo<'_>,
-    thread: &ThreadId,
-    exists: bool,
-    draft: &str,
-) {
-    let carried = standing(pane, io, thread, exists).is_some_and(|now| {
-        now.source == Source::Carried && now.value.mode == SandboxEscalationMode::Yolo
-    });
-    // A `/run` starts another thread, which takes the project's default.
-    let run = matches!(
-        crate::composer_input::slash::parse_input(draft),
-        crate::composer_input::slash::ComposerInput::Command { spec, .. } if spec.name == "run"
-    ) && pane.review.default.is_some_and(yolo);
-    if !carried && !run {
-        return;
-    }
-    let notice = ui.add(
-        egui::Label::new(
-            egui::RichText::new(icons::with_icon(
-                icons::WARNING,
-                "Starts in Yolo. Review and confirmation before execution are skipped.",
-            ))
-            .color(palette().WARNING_FG),
-        )
-        .wrap(),
-    );
-    notice.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::Label,
-            true,
-            "Warning: starts in Yolo. Review and confirmation before execution are skipped.",
-        )
-    });
 }
 
 /// The dialog of the selected conversation, while it is open.

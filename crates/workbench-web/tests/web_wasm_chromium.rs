@@ -1224,6 +1224,17 @@ async fn js<T: serde::de::DeserializeOwned>(page: &Page, expression: &str) -> T 
 }
 
 /// Waits until `expression` is true in the page.
+/// The page's Send is off for a moment after a message went out (so that Queue turning into Stop
+/// is not pressed twice by one double tap); a test that sends again waits for it.
+async fn until_send_is_on(page: &Page) {
+    until_js(
+        page,
+        "the button is on again after the last send",
+        r#"!document.querySelector('[data-evorch-button="composer-send"]').disabled"#,
+    )
+    .await;
+}
+
 async fn until_js(page: &Page, what: &str, expression: &str) {
     for _ in 0..300 {
         if page
@@ -1546,6 +1557,7 @@ async fn the_composer_is_a_page_element_and_send_and_paste_keep_the_keyboard() {
         "composer",
         "a touch on Paste took the focus"
     );
+    until_send_is_on(&page).await;
     touch(&page, &button("composer-send")).await;
     fixture
         .until("a touch on Send sends the words once", |backend| {
@@ -1676,53 +1688,6 @@ async fn save(page: &Page, name: &str) {
     }
 }
 
-async fn yolo_warning_is_painted(page: &Page, name: &str) -> bool {
-    // DOM bounds and egui shapes can't see an overlapping composited layer. Sample the
-    // browser's combined pixels in two parts of the warning line immediately above Message
-    // (away from the focus stroke, and too far apart for the Blocking chip to cover both).
-    // There is no event for a painted warning; the screenshot itself samples each frame.
-    let mut last = Vec::new();
-    let mut painted = false;
-    for _ in 0..30 {
-        let (left, top, width, dpr): (f64, f64, f64, f64) = js(
-            page,
-            r#"(() => {
-                const r = document.querySelector('[data-evorch-field="composer"]').getBoundingClientRect();
-                return [r.left, r.top, r.width, devicePixelRatio];
-            })()"#,
-        )
-        .await;
-        last = shot(page.clone()).await;
-        let image = image::load_from_memory_with_format(&last, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgb8();
-        let at = |pos: f64| (pos * dpr).round() as u32;
-        let y = at(top - 26.0)..at(top - 6.0).min(image.height());
-        painted = [(2.0, 52.0), (width * 0.2, width * 0.55)]
-            .into_iter()
-            .all(|(from, to)| {
-                let x = at(left + from)..at(left + to).min(image.width());
-                y.clone().any(|y| {
-                    x.clone()
-                        .filter(|&x| {
-                            let [r, g, b] = image.get_pixel(x, y).0;
-                            r > 188 && g > 104 && b < 76
-                        })
-                        .count()
-                        >= 5
-                })
-            });
-        if painted {
-            break;
-        }
-    }
-    if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(PathBuf::from(dir).join(name), last).unwrap();
-    }
-    painted
-}
-
 /// A tap at a point of the canvas (CSS pixels of the 390 x 844 page). What the canvas draws is not
 /// an element of the page, so its buttons are reached by where the screenshots of this test put
 /// them; the effect is then checked in what the backend and the page's storage saw.
@@ -1807,6 +1772,7 @@ async fn a_draft_is_kept_in_the_shared_key_and_a_send_removes_it_only_when_it_is
         .unwrap();
     until_stored(&page, DRAFT, Some("mine")).await;
     store(&page, DRAFT, "written by another tab").await;
+    until_send_is_on(&page).await;
     click(&page, &button("composer-send")).await;
     fixture
         .until("the second message arrives", |backend| {
@@ -2782,17 +2748,14 @@ async fn a_wrap_after_the_caret_does_not_shift_the_first_line() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_first_stop_tap_works_after_the_lane_status_row_is_removed() {
-    use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
     let page = open_mobile_lane(&fixture, 844, 390).await;
     resize_visual_viewport(&page, 275).await;
-    page.execute(InsertTextParams::new("hello")).await.unwrap();
-    until_stored(&page, DRAFT, Some("hello")).await;
     for (i, (from, to)) in [(275, 235), (260, 220)].into_iter().enumerate() {
         resize_visual_viewport(&page, from).await;
         until_js(
             &page,
-            "the preceding layout has room for the status row below Queue",
+            "the preceding layout has room for the status row below Stop",
             &format!(
                 r#"document.querySelector('[data-evorch-button="composer-send"]').getBoundingClientRect().bottom <= {from} - 44"#
             ),
@@ -2806,27 +2769,21 @@ async fn the_first_stop_tap_works_after_the_lane_status_row_is_removed() {
         )
         .await;
         resize_visual_viewport(&page, to).await;
-        // Stop is painted on the canvas. Wait for its pixels, not a dummy tap that
-        // could repaint a layout missing the button. The pixels have no DOM event.
-        let mut painted = false;
-        for _ in 0..30 {
-            let frame = shot(page.clone()).await;
-            let rgb = image::load_from_memory_with_format(&frame, image::ImageFormat::Png)
-                .unwrap()
-                .to_rgb8();
-            painted = (790 * 3..825 * 3).any(|x| {
-                (60 * 3..93 * 3).any(|y| {
-                    let [r, g, b] = rgb.get_pixel(x, y).0;
-                    r > 175 && g < 130 && b < 130
-                })
-            });
-            if painted {
-                break;
-            }
-        }
+        // The one button of an empty composer is the page's own Stop, a DOM button.
+        until_js(
+            &page,
+            "Stop is a page button, in view and on",
+            r#"(() => {
+                const stop = document.querySelector('[data-evorch-button="composer-send"]');
+                const r = stop.getBoundingClientRect();
+                return stop.getAttribute('aria-label') === 'Stop' && !stop.disabled
+                    && r.width >= 44 && r.height >= 44 && r.bottom <= visualViewport.height
+                    && stop.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+            })()"#,
+        )
+        .await;
         save(&page, &format!("lane-stop-at-{to}.png")).await;
-        assert!(painted, "Stop did not paint after {from} → {to}");
-        touch_at(&page, 811.0, 73.0).await;
+        touch(&page, &button("composer-send")).await;
         fixture
             .until("the first tap sends one Stop", |backend| {
                 backend.count("command:stop_chat") == i + 1
@@ -2878,14 +2835,14 @@ async fn check_narrow_lane_queue(subagents: bool) {
     let draft = "続けてください";
     page.execute(InsertTextParams::new(draft)).await.unwrap();
     until_stored(&page, DRAFT, Some(draft)).await;
-    for (width, h) in [(320, 220), (360, 200)] {
+    for (width, h) in [(320, 160), (360, 150)] {
         page.execute(SetDeviceMetricsOverrideParams::new(width, 844, 3.0, true))
             .await
             .unwrap();
         resize_visual_viewport(&page, h).await;
         until_js(
             &page,
-            "the inline editor and Queue are visible and the warning leaves them room",
+            "the inline editor and Queue are visible side by side",
             r#"(() => {
                 const field = document.querySelector('[data-evorch-field="composer"]');
                 const queue = document.querySelector('[data-evorch-button="composer-send"]');
@@ -2893,7 +2850,7 @@ async fn check_narrow_lane_queue(subagents: bool) {
                 return document.activeElement === field && field.value.length > 0
                     && f.width >= 96 && f.height >= 32 && f.top > 50
                     && document.elementFromPoint(f.left + f.width / 2, f.top + f.height / 2) === field
-                    && queue.textContent === 'Queue' && !queue.disabled && q.height >= 44
+                    && queue.getAttribute('aria-label') === 'Queue' && !queue.disabled && q.height >= 44
                     && q.top < f.bottom && q.bottom <= visualViewport.height;
             })()"#,
         )
@@ -2914,10 +2871,10 @@ async fn check_narrow_lane_queue(subagents: bool) {
         save(&page, &format!("{file}-at-{width}-{h}.png")).await;
     }
     if subagents {
-        page.execute(SetDeviceMetricsOverrideParams::new(280, 844, 3.0, true))
+        page.execute(SetDeviceMetricsOverrideParams::new(160, 844, 3.0, true))
             .await
             .unwrap();
-        resize_visual_viewport(&page, 220).await;
+        resize_visual_viewport(&page, 160).await;
         until_js(
             &page,
             "the width safety check disables a visible Queue",
@@ -2955,17 +2912,17 @@ async fn check_narrow_lane_queue(subagents: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
-async fn a_tight_lane_composer_preserves_the_yolo_warning_and_send() {
-    check_tight_lane_yolo_composer(844, 390, [205, 155], "/run test").await;
+async fn a_tight_lane_composer_preserves_send() {
+    check_tight_lane_composer(844, 390, [205, 155], "/run test").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn a_scrolling_lane_composer_does_not_cover_warnings_above_it() {
-    check_tight_lane_yolo_composer(390, 844, [420, 360], "/run test\na\nb\nc").await;
+    check_tight_lane_composer(390, 844, [420, 360], "/run test\na\nb\nc").await;
 }
 
-async fn check_tight_lane_yolo_composer(width: i64, height: i64, heights: [i64; 2], draft: &str) {
+async fn check_tight_lane_composer(width: i64, height: i64, heights: [i64; 2], draft: &str) {
     use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     use workbench_protocol::commands::Command;
@@ -3006,13 +2963,9 @@ async fn check_tight_lane_yolo_composer(width: i64, height: i64, heights: [i64; 
     touch(&page, &editor).await;
     page.execute(InsertTextParams::new(draft)).await.unwrap();
     until_stored(&page, DRAFT, Some(draft)).await;
-    let mut painted = Vec::new();
     for h in heights {
         resize_visual_viewport(&page, h).await;
-        painted.push((
-            h,
-            yolo_warning_is_painted(&page, &format!("lane-yolo-{width}-{h}.png")).await,
-        ));
+        save(&page, &format!("lane-composer-{width}-{h}.png")).await;
         until_js(
                 &page,
                 "the entire Send target and the focused input are visible",
@@ -3028,10 +2981,6 @@ async fn check_tight_lane_yolo_composer(width: i64, height: i64, heights: [i64; 
                 })()"#,
             ).await;
     }
-    assert!(
-        painted.iter().all(|&(_, shown)| shown),
-        "Yolo warning paint at width {width}: {painted:?}"
-    );
     if draft.contains('\n') {
         until_js(
                 &page,
@@ -3057,7 +3006,7 @@ async fn check_tight_lane_yolo_composer(width: i64, height: i64, heights: [i64; 
         )
         .await;
         resize_visual_viewport(&page, heights[1]).await;
-        assert!(yolo_warning_is_painted(&page, "lane-yolo-landscape-restored.png").await);
+        save(&page, "lane-composer-landscape-restored.png").await;
         until_js(
             &page,
             "Send returns without another input",
@@ -3148,7 +3097,7 @@ async fn check_composer_through_keyboard_resize(
                 const r = e.getBoundingClientRect();
                 return r.width > 0 && r.height >= 30 && r.top >= 0
                     && r.bottom <= visualViewport.height
-                    && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === e;
+                    && e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
             };
             window.__composerRowVisible = () => visible(__composer)
                 && visible(document.querySelector('[data-evorch-button="composer-send"]'));

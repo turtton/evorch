@@ -11,6 +11,7 @@ use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 use workbench_protocol::{commands::*, ids::*};
 
 use super::compact_lane::{self, budget};
+use super::primary_action::{self, Primary};
 use super::skills::{self, SkillSend};
 use super::slash::{self, Ctx, OFFERED, Outcome};
 use super::{Activity, ConversationIo, ConversationPane, stop_action};
@@ -27,10 +28,10 @@ use crate::panes::attachment_widgets::{
 };
 use crate::panes::completion_widgets::{completion_keys, completion_list};
 use crate::panes::core_model_picker::PickerAvailability;
-use crate::panes::transcript_widgets::{ime_composing, stop_button as shared_stop_button};
+use crate::panes::transcript_widgets::ime_composing;
 use crate::theme::icons;
 use crate::theme::tokens::*;
-use crate::theme::widgets::{ghost, primary_icon_button, surface_frame};
+use crate::theme::widgets::surface_frame;
 
 use crate::core_client::web_shell::dom as web_dom;
 
@@ -47,29 +48,6 @@ fn web_edit(thread: &ThreadId, draft: &mut Draft) {
     if draft.text.is_empty() {
         draft.reattach = Default::default();
     }
-}
-
-/// A button of the page, as tall as a finger and as wide as its word; whether it was pressed.
-fn web_dom_button(
-    ui: &mut Ui,
-    key: &str,
-    label: &str,
-    enabled: bool,
-    primary: bool,
-    paste_into: Option<&str>,
-) -> bool {
-    let size = web_dom::button_size(ui.ctx(), label);
-    web_dom::button(
-        ui,
-        web_dom::Button {
-            key,
-            label,
-            enabled,
-            primary,
-            paste_into,
-        },
-        size,
-    )
 }
 
 const MAX_NOTICES: usize = 20;
@@ -431,24 +409,10 @@ pub(super) fn composer(
             let mut shield_pressed = false;
             let role = activity.role(pane.composer_role);
             let can_switch_role = !activity.started;
-            let show_yolo_notice =
-                |ui: &mut Ui, pane: &ConversationPane, io: &ConversationIo<'_>| {
-                    super::review::carried_yolo_notice(
-                        ui,
-                        pane,
-                        io,
-                        thread,
-                        exists,
-                        io.drafts
-                            .get(thread.as_str())
-                            .map_or("", |d| d.text.as_str()),
-                    );
-                };
-            // Warnings about what Send will do belong with the input, not with the scrollable
+            // Hints about what Send will do belong with the input, not with the scrollable
             // settings. Their full wrapped height takes priority on a very short viewport.
             let top = ui.cursor().top();
             if compact_space.is_some() {
-                show_yolo_notice(ui, pane, io);
                 super::queue::reattach_hint(ui, io, thread);
             }
             if lane {
@@ -505,7 +469,6 @@ pub(super) fn composer(
                     pane.review_dialog = Some(thread.clone());
                 }
                 if compact_space.is_none() {
-                    show_yolo_notice(ui, pane, io);
                     super::review::dialog(ui, pane, io, project, thread, exists, effects);
                     request_model_lists(pane, effects);
                 }
@@ -612,32 +575,22 @@ pub(super) fn composer(
                     let queues = activity.root_active
                         && !completing
                         && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
-                    let label = if queues { "Queue" } else { "Send" };
+                    let has_content = !draft_text.trim().is_empty() || has_attachments;
+                    let primary = Primary::choose(stop.filter(|_| can_stop), has_content, queues);
+                    let label = primary.label();
                     let dom = web_dom::available(ui.ctx());
+                    let round = primary_action::side(ui);
                     let settings_menu = input_id.with(("lane-settings", thread));
                     let settings_open = lane && egui::Popup::is_id_open(ui.ctx(), settings_menu);
                     let inline = (lane && !stacked).then(|| {
                         if side_reclaim > 0.0 {
                             ui.spacing_mut().item_spacing.x = SP_1;
                         }
-                        let send_width = if dom {
-                            web_dom::button_size(ui.ctx(), label).x
-                        } else {
-                            compact_lane::action_width(ui, label)
-                        };
-                        let stop_width = stop.map_or(0.0, |stop| {
-                            compact_lane::action_width(ui, compact_lane::stop_label(stop))
-                        });
-                        let paste = if dom {
-                            web_dom::button_size(ui.ctx(), "Paste").x
-                        } else {
-                            0.0
-                        };
+                        let paste = if dom { round } else { 0.0 };
                         let calc = |ui: &Ui| {
                             budget::inline(
                                 ui.available_width(),
-                                send_width,
-                                stop_width,
+                                round,
                                 paste,
                                 ui.spacing().item_spacing.x,
                                 settings_open && side_reclaim == 0.0,
@@ -668,47 +621,69 @@ pub(super) fn composer(
                     // Enter and a click still reach the send and are refused with a word to the
                     // person; the button only looks off once the replacement is shown.
                     let send_enabled = can_send && !io.sync_shown;
+                    // The one button at the right end: Stop, Stop agents, Queue or Send. It is off
+                    // for a moment after a send, as the Queue that was just pressed turns into
+                    // Stop once the draft is empty.
+                    let primary_enabled = !primary_action::locked(ui, thread)
+                        && if primary.stops() {
+                            !io.sync_shown
+                        } else {
+                            send_enabled
+                        };
                     let mut send = false;
-                    if !lane
-                        && let Some(stop) = stop.filter(|_| can_stop)
-                        && ui
-                            .add_enabled_ui(!io.sync_shown, |ui| {
-                                shared_stop_button(ui, stops_subagents, activity.running_children)
-                            })
-                            .inner
-                            .clicked()
-                    {
-                        effects.push(Effect::send(stop_action(stop)));
-                    }
-                    if lane && !lane_summary {
-                        compact_lane::stop(ui, stop, !io.sync_shown, effects);
-                    }
-                    if dom {
+                    let primary_pressed = if dom {
                         // The page's own buttons: a press on them does not take the keyboard
                         // from the text input, which a button of the canvas would.
-                        send |= web_dom_button(ui, SEND_KEY, label, send_enabled, true, None);
-                        if inline.is_none_or(|layout| layout.paste) {
-                            web_dom_button(ui, PASTE_KEY, "Paste", true, false, Some(INPUT_KEY));
-                        }
+                        web_dom::button(
+                            ui,
+                            web_dom::Button {
+                                key: SEND_KEY,
+                                label,
+                                enabled: primary_enabled,
+                                primary: !primary.stops(),
+                                paste_into: None,
+                                icon: Some(primary.web_icon()),
+                                danger: primary.stops(),
+                                badge: primary.badge(),
+                            },
+                            web_dom::round_button_size(),
+                        )
                     } else {
-                        let send_button = if lane {
-                            ui.add_enabled(
-                                send_enabled,
-                                egui::Button::new(if queues { "Queue" } else { "Send" })
-                                    .min_size(egui::Vec2::splat(TOUCH_TARGET)),
-                            )
-                        } else if queues {
-                            ui.add_enabled(send_enabled, egui::Button::new("Queue"))
-                                .on_hover_text("Queue as a follow-up (Enter)")
-                        } else if send_enabled {
-                            primary_icon_button(ui, icons::PAPER_PLANE_RIGHT, "Send")
-                        } else {
-                            ui.add_enabled(
-                                false,
-                                ghost(icons::with_icon(icons::PAPER_PLANE_RIGHT, "Send")),
-                            )
-                        };
-                        send |= send_button.clicked();
+                        primary_action::show(ui, primary, primary_enabled, round).clicked()
+                    };
+                    if primary_pressed {
+                        match stop.filter(|_| primary.stops()) {
+                            Some(stop) => {
+                                // A pass that is laid out again must not replay the press.
+                                let key = egui::Id::unique(("composer-primary-stop", thread));
+                                let frame = ui.ctx().cumulative_frame_nr();
+                                let fresh = ui.data_mut(|data| {
+                                    let fresh = data.get_temp::<u64>(key) != Some(frame);
+                                    data.insert_temp(key, frame);
+                                    fresh
+                                });
+                                if fresh {
+                                    effects.push(Effect::send(stop_action(stop)));
+                                }
+                            }
+                            None => send = true,
+                        }
+                    }
+                    if dom && inline.is_none_or(|layout| layout.paste) {
+                        web_dom::button(
+                            ui,
+                            web_dom::Button {
+                                key: PASTE_KEY,
+                                label: "Paste",
+                                enabled: true,
+                                primary: false,
+                                paste_into: Some(INPUT_KEY),
+                                icon: Some(web_dom::Icon::Paste),
+                                danger: false,
+                                badge: None,
+                            },
+                            web_dom::round_button_size(),
+                        );
                     }
                     let expand = lane
                         && inline.is_none_or(|layout| layout.expand)
@@ -908,7 +883,9 @@ pub(super) fn composer(
                         && can_send
                         && (!lane || readable_lane_input(ui, input.rect, min_input))
                     {
-                        submit(pane, io, project, thread, role, effects);
+                        if submit(pane, io, project, thread, role, effects) {
+                            primary_action::lock(ui, thread);
+                        }
                         input.request_focus();
                     }
                 });
@@ -934,14 +911,16 @@ pub(super) fn composer(
         ui.ctx().request_discard("composer input rows changed");
         ui.ctx().request_repaint();
     }
-    release_waiting_send(
+    if release_waiting_send(
         pane,
         io,
         project,
         thread,
         activity.role(pane.composer_role),
         effects,
-    );
+    ) {
+        primary_action::lock(ui, thread);
+    }
     // The panel below the transcript is sized from the last pass, so a list of
     // completions or files that appears or goes is laid out again at once instead of
     // spilling under the panels beneath it for a frame.
@@ -1226,13 +1205,13 @@ fn release_waiting_send(
     thread: &ThreadId,
     role: ComposerRole,
     effects: &mut Vec<Effect>,
-) {
+) -> bool {
     let Some(waiting) = pane.review_send_waiting.as_ref() else {
-        return;
+        return false;
     };
     if waiting.thread != *thread || io.cache.threads.contains_key(thread.as_str()) {
         pane.review_send_waiting = None;
-        return;
+        return false;
     }
     let draft = io.drafts.get(thread.as_str());
     let attached: Vec<_> = io
@@ -1248,21 +1227,21 @@ fn release_waiting_send(
     {
         pane.review_send_waiting = None;
         pane.notice(thread, super::review::DRAFT_CHANGED_WHILE_WAITING.into());
-        return;
+        return false;
     }
     if !super::review::default_known(pane, thread, waiting.inherits) {
-        return;
+        return false;
     }
     if super::review::unseen_yolo(pane, thread, waiting.inherits) {
         pane.review_send_waiting = None;
         pane.notice(thread, super::review::YOLO_DEFAULT_APPEARED.into());
-        return;
+        return false;
     }
     if pane.model_saving || !io.can_send(thread.as_str()) {
-        return;
+        return false;
     }
     pane.review_send_waiting = None;
-    submit(pane, io, project, thread, role, effects);
+    submit(pane, io, project, thread, role, effects)
 }
 
 /// Carries out a slash command, or sends the draft as a message.

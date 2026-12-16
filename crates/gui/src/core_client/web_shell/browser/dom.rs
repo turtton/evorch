@@ -39,6 +39,9 @@ struct Events {
     focused: Cell<bool>,
     submitted: Cell<bool>,
     pressed: Cell<bool>,
+    /// The name the button showed when it was pressed: a press that is read after the button
+    /// changed (Queue turned into Stop) is not a press of the button now shown.
+    pressed_as: RefCell<Option<String>>,
     live: Cell<bool>,
     mount: Cell<u64>,
     deferred_paste: RefCell<Vec<String>>,
@@ -64,6 +67,9 @@ struct Element {
     shown: Cell<bool>,
     /// A paste committed when this field left the screen, for its previous draft owner.
     edit_on_hide: RefCell<Option<String>>,
+    /// The picture, count and tone a button was last given, so that an unchanged one costs no DOM
+    /// work.
+    picture: RefCell<Option<(dom::Icon, Option<usize>, bool)>>,
     _listeners: Vec<Listener>,
 }
 
@@ -295,8 +301,60 @@ impl BrowserDom {
             focus_wanted: Cell::new(None),
             shown: Cell::new(false),
             edit_on_hide: RefCell::default(),
+            picture: RefCell::default(),
             _listeners: listeners,
         })
+    }
+
+    fn draw_picture(&self, element: &Element, icon: dom::Icon, spec: &ButtonSpec<'_>) {
+        let wanted = (icon, spec.badge, spec.danger);
+        if *element.picture.borrow() == Some(wanted) {
+            return;
+        }
+        let Some(document) = self.document() else {
+            return;
+        };
+        let node = &element.node;
+        // Takes away the label's text or the previous picture.
+        node.set_text_content(None);
+        if let Some(svg) = icon_svg(&document, icon) {
+            let _ = node.append_child(&svg);
+        }
+        if let Some(count) = spec.badge
+            && let Ok(badge) = document.create_element("span")
+        {
+            let text = if count > 9 {
+                "9+".to_owned()
+            } else {
+                count.to_string()
+            };
+            badge.set_text_content(Some(&text));
+            let _ = badge.set_attribute("aria-hidden", "true");
+            if let Some(badge) = badge.dyn_ref::<HtmlElement>() {
+                let style = badge.style();
+                for (name, value) in [
+                    ("position", "absolute"),
+                    ("top", "2px"),
+                    ("right", "2px"),
+                    ("min-width", "16px"),
+                    ("height", "16px"),
+                    ("line-height", "16px"),
+                    ("padding", "0 4px"),
+                    ("box-sizing", "border-box"),
+                    ("border-radius", "8px"),
+                    ("font-size", "11px"),
+                    ("font-weight", "700"),
+                    ("pointer-events", "none"),
+                ] {
+                    let _ = style.set_property(name, value);
+                }
+                // The count is drawn in the button's fill, over a disc of its text colour.
+                let _ = style.set_property("background-color", &css(spec.look.text));
+                let _ = style.set_property("color", &css(spec.look.fill));
+            }
+            let _ = node.append_child(&badge);
+        }
+        *element.picture.borrow_mut() = Some(wanted);
     }
 
     fn new_button(&self, key: &str) -> Option<Element> {
@@ -327,9 +385,11 @@ impl BrowserDom {
             }));
         }
         let (pressed, slot, ctx) = (events.clone(), target_slot.clone(), self.ctx.clone());
+        let shown_as = node.clone();
         let fields = Rc::downgrade(&self.fields);
         listeners.push(listen(target, "click", move |_| {
             pressed.pressed.set(true);
+            *pressed.pressed_as.borrow_mut() = shown_as.get_attribute("aria-label");
             let target = slot.borrow().as_ref().and_then(|key| {
                 let fields = fields.upgrade()?;
                 let fields = fields.try_borrow().ok()?;
@@ -356,9 +416,86 @@ impl BrowserDom {
             focus_wanted: Cell::new(None),
             shown: Cell::new(false),
             edit_on_hide: RefCell::default(),
+            picture: RefCell::default(),
             _listeners: listeners,
         })
     }
+}
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+/// One shape of an icon, made with DOM calls: attributes only, never a style attribute.
+fn svg_shape(
+    document: &web_sys::Document,
+    tag: &str,
+    attributes: &[(&str, &str)],
+) -> Option<web_sys::Element> {
+    let shape = document.create_element_ns(Some(SVG_NS), tag).ok()?;
+    for (name, value) in attributes {
+        shape.set_attribute(name, value).ok()?;
+    }
+    Some(shape)
+}
+
+/// The SVG of a round button's icon, in `currentColor` so that it follows the button's text.
+fn icon_svg(document: &web_sys::Document, icon: dom::Icon) -> Option<web_sys::Element> {
+    let svg = svg_shape(
+        document,
+        "svg",
+        &[
+            ("viewBox", "0 0 256 256"),
+            ("width", "22"),
+            ("height", "22"),
+            ("aria-hidden", "true"),
+            ("focusable", "false"),
+        ],
+    )?;
+    let stroke = |d: &str| {
+        svg_shape(
+            document,
+            "path",
+            &[
+                ("d", d),
+                ("fill", "none"),
+                ("stroke", "currentColor"),
+                ("stroke-width", "20"),
+                ("stroke-linecap", "round"),
+                ("stroke-linejoin", "round"),
+            ],
+        )
+    };
+    let shapes = match icon {
+        dom::Icon::Send => vec![stroke("M128 216V48M56 120l72-72 72 72")?],
+        dom::Icon::Queue => vec![
+            stroke("M40 72h176M40 128h104M40 184h88")?,
+            stroke("M184 160v48M160 184h48")?,
+        ],
+        dom::Icon::Stop => vec![svg_shape(
+            document,
+            "rect",
+            &[
+                ("x", "64"),
+                ("y", "64"),
+                ("width", "128"),
+                ("height", "128"),
+                ("rx", "20"),
+                ("fill", "currentColor"),
+            ],
+        )?],
+        dom::Icon::Paste => vec![
+            stroke(
+                "M168 56h24a16 16 0 0 1 16 16v152a16 16 0 0 1-16 16H64a16 16 0 0 1-16-16V72a16 16 0 0 1 16-16h24",
+            )?,
+            stroke(
+                "M104 40h48a8 8 0 0 1 8 8v16a8 8 0 0 1-8 8h-48a8 8 0 0 1-8-8V48a8 8 0 0 1 8-8z",
+            )?,
+            stroke("M96 136h64M96 176h64")?,
+        ],
+    };
+    for shape in shapes {
+        svg.append_child(&shape).ok()?;
+    }
+    Some(svg)
 }
 
 fn listen(target: &EventTarget, name: &str, mut handler: impl FnMut(Event) + 'static) -> Listener {
@@ -764,10 +901,17 @@ impl DomHost for BrowserDom {
         let element = &buttons[spec.key];
         self.touched.borrow_mut().insert(format!("b:{}", spec.key));
         let node = &element.node;
-        if node.text_content().as_deref() != Some(spec.label) {
-            node.set_text_content(Some(spec.label));
+        match spec.icon {
+            Some(icon) => self.draw_picture(element, icon, spec),
+            None => {
+                *element.picture.borrow_mut() = None;
+                if node.text_content().as_deref() != Some(spec.label) {
+                    node.set_text_content(Some(spec.label));
+                }
+            }
         }
         let _ = node.set_attribute("aria-label", spec.label);
+        let _ = node.set_attribute("title", spec.label);
         let _ = node.toggle_attribute_with_force("disabled", !spec.enabled);
         let mut look = spec.look;
         if spec.primary && spec.enabled {
@@ -776,6 +920,21 @@ impl DomHost for BrowserDom {
             look.border = look.accent;
         }
         let mut rules = declarations(spec.rect, spec.shown, &look);
+        if spec.icon.is_some() {
+            let displayed = rules
+                .iter()
+                .any(|(name, value)| name == "display" && value == "block");
+            if displayed {
+                for (name, value) in [
+                    ("display", "flex"),
+                    ("align-items", "center"),
+                    ("justify-content", "center"),
+                    ("border-radius", "50%"),
+                ] {
+                    rules.push((name.to_owned(), value.to_owned()));
+                }
+            }
+        }
         rules.push((
             "opacity".to_owned(),
             if spec.enabled { "1" } else { "0.5" }.to_owned(),
@@ -785,7 +944,9 @@ impl DomHost for BrowserDom {
         if target.as_deref() != spec.paste_into {
             *target = spec.paste_into.map(str::to_owned);
         }
-        element.events.pressed.replace(false) && spec.enabled
+        let pressed = element.events.pressed.replace(false);
+        let pressed_as = element.events.pressed_as.take();
+        pressed && spec.enabled && pressed_as.is_none_or(|name| name == spec.label)
     }
 
     fn take_keys(&self) -> Vec<Key> {

@@ -265,35 +265,6 @@ pub fn run_transcript_empty(ui: &mut Ui, agent_name: Option<&str>) {
     );
 }
 
-/// Stop halts only the current run; once it is stopped with subagents still
-/// running, the same button becomes Stop subagents and halts the whole subtree.
-pub fn stop_button(ui: &mut Ui, stopped: bool, running_children: usize) -> egui::Response {
-    let (label, color, fill, hover) = if stopped {
-        (
-            "Stop subagents",
-            palette().WARNING_FG,
-            palette().SURFACE_RAISED,
-            format!(
-                "Stop {} (Esc)",
-                if running_children == 1 {
-                    "the running subagent".to_owned()
-                } else {
-                    format!("all {running_children} running subagents")
-                }
-            ),
-        )
-    } else {
-        (
-            "Stop",
-            palette().ERROR_FG,
-            palette().ERROR_SURFACE,
-            "Stop the run (Esc). Its subagents keep running until stopped separately.".to_owned(),
-        )
-    };
-    ui.add(egui::Button::new(RichText::new(label).color(color)).fill(fill))
-        .on_hover_text(hover)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,39 +301,5 @@ mod tests {
             "status on the title row: {title:?} {status:?}"
         );
         assert!(model.top() >= title.bottom() - 1.0, "model below the title");
-    }
-
-    // Given: a run that works, and a stopped one with one and with three subagents left
-    // When: the stop button is hovered
-    // Then: the first says what Stop stops and what it leaves; the others name the subagents
-    // they stop, in the singular or the plural
-    #[test]
-    fn stop_tooltips_name_what_each_press_stops() {
-        for (stopped, children, button, hover) in [
-            (
-                false,
-                0,
-                "Stop",
-                "Stop the run (Esc). Its subagents keep running until stopped separately.",
-            ),
-            (true, 1, "Stop subagents", "Stop the running subagent (Esc)"),
-            (
-                true,
-                3,
-                "Stop subagents",
-                "Stop all 3 running subagents (Esc)",
-            ),
-        ] {
-            let mut harness = egui_kittest::Harness::builder()
-                .allow_missing_glyphs()
-                .build_ui(move |ui| {
-                    crate::theme::install(ui.ctx());
-                    stop_button(ui, stopped, children);
-                });
-            harness.run();
-            harness.get_by_label(button).hover();
-            harness.run_steps(6);
-            harness.get_by_label(hover);
-        }
     }
 }

@@ -457,7 +457,10 @@ pub fn selected_root(
     pass: &DockPass<'_>,
     selection: &Selection,
 ) -> Option<workbench_protocol::ids::RunId> {
-    let thread = selection.thread.as_ref()?;
+    root_of(pass, selection.thread.as_ref()?)
+}
+
+pub fn root_of(pass: &DockPass<'_>, thread: &ThreadId) -> Option<workbench_protocol::ids::RunId> {
     pass.workspace()?
         .model()
         .details
