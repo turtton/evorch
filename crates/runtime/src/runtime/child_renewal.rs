@@ -84,6 +84,18 @@ pub(super) fn saved_child_history_restorable(
     }
 }
 
+/// Whether the end of this finished run is the one that keeps its SDK session's copy for a
+/// follow-up: a child that finished naturally with a history its parent can continue (the same
+/// rule that decides to keep the copy).
+fn ends_keeping_its_copy(
+    record: &storage::RunContextRecord,
+    descriptor: &RunRestoreDescriptor,
+) -> bool {
+    descriptor.parent_run_id.is_some()
+        && record.terminal_phase == "Done"
+        && saved_child_history_restorable(record.restorable, descriptor).is_ok()
+}
+
 impl AgentRuntime {
     fn continuation_model(
         &self,
@@ -159,7 +171,9 @@ impl AgentRuntime {
             return Err(SDK_FINISHED_RUN_BLOCKED.into());
         }
         // Before the record is looked at: it is only about to go, or to be kept as the end settles.
-        if run_end_pending(&record.run_id) {
+        // A child that finished naturally and can be asked again is the one end that keeps its
+        // copy (`finish_agent_sdk_run`): its ask is accepted and waits for the end to settle.
+        if run_end_pending(&record.run_id) && !ends_keeping_its_copy(record, descriptor) {
             return Err(SDK_FINISHED_RUN_RELEASING.into());
         }
         match holds_session_record(&record.run_id) {
