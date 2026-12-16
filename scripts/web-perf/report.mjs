@@ -11,6 +11,66 @@ export function traceWindow(raw, trace, phase) {
   return { origin, events: trace.filter(e => e.pid === mark.pid && e.tid === mark.tid) };
 }
 
+function interactionPipeline(raw) {
+  const { frames, touches, detailKeys } = raw.browser;
+  if (!detailKeys) return undefined;
+  const scroll = phase => {
+    const events = touches.filter(touch => touch.phase === phase);
+    const callbacks = frames.filter(frame => frame.phase === phase);
+    const moves = events.filter(touch => touch.type === 'touchmove');
+    const drawing = callbacks.filter(frame => frame.draws);
+    const samples = new Map();
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i];
+      if (!Number.isFinite(event.queued)) continue;
+      const raf = callbacks.find(frame => frame.start >= event.queued);
+      const draw = drawing.find(frame => frame.start >= event.queued);
+      // A newer sample in this drawing callback supersedes the older one.
+      if (draw && (events[i + 1]?.t ?? Infinity) > draw.start) {
+        samples.set(draw, { event, raf });
+      }
+    }
+    return {
+      moves: moves.length,
+      cancelable: moves.filter(move => move.cancelable).length,
+      queued: moves.filter(move => Number.isFinite(move.queued)).length,
+      stampToCapture: percentile(moves.map(move => move.t - move.stamp)),
+      captureToQueued: percentile(moves.map(move => move.queued - move.t)),
+      queuedToRaf: percentile([...samples.values()].map(({ event, raf }) => raf.start - event.queued)),
+      skippedRafs: percentile([...samples].map(([draw, { event }]) =>
+        callbacks.filter(frame => frame.start >= event.queued && frame.start < draw.start).length)),
+      queuedToDraw: percentile([...samples].map(([draw, { event }]) => draw.end - event.queued)),
+      drawWork: percentile(drawing.map(draw => draw.end - draw.start)),
+      readbackWork: percentile(drawing.map(draw => draw.readbackEnd - draw.end)),
+    };
+  };
+  const stateChanges = (phase, field) => {
+    const keys = detailKeys.filter(e => e.phase === phase && e.type === 'keydown');
+    const input = detailKeys.filter(e => e.phase === phase && e.type === 'input');
+    const painted = frames.filter(f => f.phase === phase && f.inputState);
+    const samples = keys.map((key, i) => {
+      const end = keys[i + 1]?.t ?? Infinity;
+      const edit = input.find(e => e.t >= key.t && e.t < end);
+      const valid = value => typeof value === 'boolean' || Number.isFinite(value);
+      const paint = edit && valid(key.previous[field]) && painted.find(f => f.start >= edit.t && f.end < end &&
+        valid(f.inputState[field]) &&
+        f.inputState[field] !== key.previous[field]);
+      return { key: key.key, keyToChange: paint?.end - key.t, inputToChange: paint?.end - edit?.t };
+    });
+    return Object.fromEntries(['w', 'Backspace'].map(key => {
+      const subset = samples.filter(sample => sample.key === key);
+      return [key, { total: subset.length, keyToChange: percentile(subset.map(s => s.keyToChange)),
+        inputToChange: percentile(subset.map(s => s.inputToChange)) }];
+    }));
+  };
+  return {
+    scrollWithReadback: scroll('verify-scroll'),
+    scrollWithoutReadback: scroll('scroll'),
+    send: stateChanges('input-detail', 'enabled'),
+    wrap: stateChanges('input-wrap', 'height'),
+  };
+}
+
 export function summarize(raw, trace) {
   const frames = phase => raw.browser.frames.filter(frame => frame.phase === phase && frame.draws > 0);
   const scroll = frames('scroll');
@@ -41,6 +101,7 @@ export function summarize(raw, trace) {
   const sum = (records, field) => records.reduce((n, item) => n + (item[field] ?? 0), 0);
   return {
     digest: raw.digest, diagnostic: raw.diagnostic, rows: raw.rows, rate: raw.rate, canvas: raw.canvas,
+    interactionPipeline: interactionPipeline(raw),
     scroll: {
       stimulus: raw.scrollInput, motionProof: raw.scrollProof,
       paintedRafs: scroll.length,
@@ -51,6 +112,7 @@ export function summarize(raw, trace) {
       touchDispatch: raw.touchLatency && percentile(raw.touchLatency.samples.map(sample => sample.dispatch)),
       touchHandlerToMotion: raw.touchLatency && percentile(raw.touchLatency.samples.map(sample => sample.handlerToMotion)),
       beforeMotion: raw.touchLatency && percentile(raw.touchLatency.samples.map(sample => sample.earlierFrames)),
+      firstDrawToMotion: raw.touchLatency && percentile(raw.touchLatency.samples.map(sample => sample.firstDrawToMotion)),
       touchMoves: raw.touchLatency?.moves,
       gestures: raw.touchLatency && { total: raw.touchLatency.gestures, moved: raw.touchLatency.moved },
       flick: raw.flick,
@@ -58,6 +120,9 @@ export function summarize(raw, trace) {
     input: {
       keys: keys.length, paintsPerKey: paints, paints: percentile(paints),
       keyToCanvasMs: percentile(canvasLatencies), keyToBlinkMs: percentile(blinkLatencies),
+      // The empty draft's first glyph can also enable Send. The remaining
+      // keys in this single-line fixture do not resize or enable anything.
+      keyToBlinkAfterFirstMs: percentile(blinkLatencies.slice(1)),
       blinkBeforeCanvas: blinkBeforeCanvas.filter(Boolean).length,
     },
     commits: {

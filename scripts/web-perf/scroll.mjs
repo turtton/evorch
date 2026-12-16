@@ -42,13 +42,14 @@ export function verifyScroll(samples, dpr) {
 // to the newest preceding move, never to a release or twice to the same move.
 export function matchTouchMotion(events, motion) {
   const samples = [];
-  let i = 0, move, earlierFrames = 0, gesture = 0;
+  let i = 0, move, firstDraw, earlierFrames = 0, gesture = 0;
   const moved = new Set();
   for (const frame of motion) {
     while (i < events.length && events[i].t <= frame.start) {
       const event = events[i++];
       if (event.type === 'touchstart') gesture++;
       move = event.type === 'touchmove' ? event : undefined;
+      firstDraw = undefined;
       earlierFrames = 0;
     }
     if (move && frame.px) {
@@ -57,10 +58,12 @@ export function matchTouchMotion(events, motion) {
         latency: frame.t - move.stamp,
         dispatch: move.t - move.stamp,
         handlerToMotion: frame.t - move.t,
+        firstDrawToMotion: frame.t - (firstDraw ?? frame.t),
         earlierFrames,
       });
       move = undefined;
     } else if (move) {
+      firstDraw ??= frame.t;
       earlierFrames++;
     }
   }

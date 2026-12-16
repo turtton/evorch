@@ -39,6 +39,6 @@ test('attributes a translated frame to the newest move, not unpainted motion or 
   ];
   assert.deepEqual(matchTouchMotion(events, frames), {
     moves: 2, gestures: 1, moved: [1],
-    samples: [{ latency: 5, dispatch: 1, handlerToMotion: 4, earlierFrames: 1 }],
+    samples: [{ latency: 5, dispatch: 1, handlerToMotion: 4, firstDrawToMotion: 2, earlierFrames: 1 }],
   });
 });

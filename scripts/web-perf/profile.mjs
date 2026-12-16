@@ -13,7 +13,7 @@ const width = 412, height = 915, keyCount = 15, commitCount = 15;
 const composer = '[data-evorch-field=composer]';
 
 // Runs before the application script in the fixture page. No product code is patched.
-function instrument(threadList) {
+function instrument(threadList, interactionPipeline) {
   const sample = window.webPerf = {
     frames: [], keys: [], commits: [], touches: [], errors: [], wasm: [], firstDraw: null,
     resizeFallback: false, phase: null, scrollMotion: [],
@@ -71,6 +71,24 @@ function instrument(threadList) {
   }
 
   let frame, probes = [], canvasContext;
+  const inputState = () => {
+    const field = document.querySelector('[data-evorch-field=composer]');
+    const button = document.querySelector('[data-evorch-button=composer-send]');
+    return { height: parseFloat(field?.style.height), enabled: button ? !button.disabled : null };
+  };
+  if (interactionPipeline) {
+    // The eframe 0.38 document listener calls this only after it queues the
+    // pointer/touch events and sets NeedRepaint. This bounds those operations
+    // without rebuilding/instrumenting the Wasm under test.
+    const stop = Event.prototype.stopPropagation;
+    Event.prototype.stopPropagation = function () {
+      if (this.type === 'touchmove' && this.currentTarget === document) {
+        const touch = sample.touches.at(-1);
+        if (touch?.type === this.type && touch.stamp === this.timeStamp) touch.queued = performance.now();
+      }
+      return stop.call(this);
+    };
+  }
   const measureMotion = (current) => {
     // Read the same interior strip after each draw. readPixels synchronizes
     // with the GPU, so do this only in the untimed motion verification phase.
@@ -91,6 +109,7 @@ function instrument(threadList) {
     }
     // Match the pixels offline to avoid charging the search to later RAFs.
     sample.scrollMotion.push({ start: current.start, t: current.end, strip: btoa(String.fromCharCode(...strip)), columns });
+    current.readbackEnd = performance.now();
   };
   const counters = () => probes.map(([, global]) => global.value);
   const raf = window.requestAnimationFrame;
@@ -104,6 +123,7 @@ function instrument(threadList) {
       } finally {
         current.end = performance.now();
         if (before) current.counters = Object.fromEntries(probes.map(([name, global], i) => [name, global.value - before[i]]));
+        if (current.draws && ['input-detail', 'input-wrap'].includes(current.phase)) current.inputState = inputState();
         sample.frames.push(current);
         if (current.draws && ['verify-scroll', 'observe-flick'].includes(current.phase)) measureMotion(current);
         frame = null;
@@ -157,8 +177,13 @@ function instrument(threadList) {
   };
   for (const type of ['keydown', 'input']) {
     window.addEventListener(type, event => {
-      if (sample.phase !== 'input' || event.target.dataset?.evorchField !== 'composer') return;
-      sample.keys.push({ type, t: performance.now(), key: event.key, length: event.target.value.length });
+      if (event.target.dataset?.evorchField !== 'composer') return;
+      if (sample.phase === 'input') {
+        sample.keys.push({ type, t: performance.now(), key: event.key, length: event.target.value.length });
+      } else if (['input-detail', 'input-wrap'].includes(sample.phase)) {
+        (sample.detailKeys ??= []).push({ type, phase: sample.phase, t: performance.now(), key: event.key, length: event.target.value.length,
+          inputType: event.inputType, previous: type === 'keydown' ? inputState() : undefined });
+      }
     }, { capture: true });
   }
   for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
@@ -168,6 +193,7 @@ function instrument(threadList) {
         type, phase: sample.phase === 'observe-flick' ? 'flick' : sample.phase,
         t: performance.now(), stamp: event.timeStamp,
         target: event.target.id || event.target.tagName,
+        cancelable: event.cancelable,
       });
     }, { capture: true, passive: true });
   }
@@ -199,7 +225,7 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     await page.call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await page.call('Emulation.setCPUThrottlingRate', { rate });
     await page.call('Page.addScriptToEvaluateOnNewDocument', {
-      source: `(${instrument.toString()})(${Boolean(fixture.threadCount)})`,
+      source: `(${instrument.toString()})(${Boolean(fixture.threadCount)}, ${Boolean(options.interactionPipeline)})`,
     });
     await page.call('Page.navigate', { url: fixture.url });
 
@@ -382,6 +408,65 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
         await sleep(440);
       }
     });
+    if (options.interactionPipeline) {
+      const key = async (name, code, vk, text = undefined) => {
+        const fields = { key: name, code, windowsVirtualKeyCode: vk };
+        await page.call('Input.dispatchKeyEvent', { type: 'keyDown', ...fields, text });
+        await page.call('Input.dispatchKeyEvent', { type: 'keyUp', ...fields });
+      };
+      const fieldState = () => page.js(`(() => {
+        const e = document.querySelector(${JSON.stringify(composer)});
+        const b = document.querySelector('[data-evorch-button=composer-send]');
+        return { len: e.value.length, height: parseFloat(e.style.height), enabled: !b.disabled };
+      })()`);
+      const word = length => page.call('Input.insertText', { text: 'w'.repeat(length) });
+      const clear = async () => {
+        await page.js(`document.querySelector(${JSON.stringify(composer)}).select()`);
+        await key('Backspace', 'Backspace', 8);
+        return until(async () => {
+          const s = await fieldState();
+          return s.len === 0 && !s.enabled && s;
+        }, 'Composer did not settle empty');
+      };
+      const empty = await clear();
+      // Find a one-character wrap at the live text width, outside the timing
+      // phase. Only the subsequent single physical-style keys are measured.
+      let lo = 1, hi = 96;
+      while (hi - lo > 1) {
+        const n = (hi + lo) >> 1;
+        await clear();
+        await word(n);
+        await until(async () => (await fieldState()).enabled, 'Composer did not mirror prefill');
+        await sleep(220);
+        if ((await fieldState()).height > empty.height) hi = n;
+        else lo = n;
+      }
+      await clear();
+      await phase('input-detail', async () => {
+        for (let i = 0; i < 5; i++) {
+          await key('w', 'KeyW', 87, 'w');
+          await until(async () => (await fieldState()).enabled, 'First key did not enable Send');
+          await sleep(220);
+          await key('Backspace', 'Backspace', 8);
+          await until(async () => !(await fieldState()).enabled, 'Delete did not disable Send');
+          await sleep(220);
+        }
+      });
+      await word(lo);
+      await until(async () => (await fieldState()).enabled, 'Composer did not mirror wrap prefill');
+      await sleep(220);
+      await phase('input-wrap', async () => {
+        // Use the same probe for both phases; record the wrap boundary separately.
+        for (let i = 0; i < 5; i++) {
+          await key('w', 'KeyW', 87, 'w');
+          await until(async () => (await fieldState()).height > empty.height, 'Key did not grow composer');
+          await sleep(220);
+          await key('Backspace', 'Backspace', 8);
+          await until(async () => (await fieldState()).height === empty.height, 'Delete did not shrink composer');
+          await sleep(220);
+        }
+      });
+    }
     await page.js('document.activeElement.blur()');
     await sleep(530);
     const commitIds = [];
@@ -437,13 +522,14 @@ async function main() {
     protocol: { type: 'string', default: '56' }, 'base-protocol': { type: 'string' }, 'no-sandbox': { type: 'boolean' },
     dpr: { type: 'string', default: '2.6' },
     'scroll-input': { type: 'string', default: 'wheel' },
+    'interaction-pipeline': { type: 'boolean' },
     'cpu-profile': { type: 'boolean' }, screenshots: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (args.help) {
     console.log(`Usage: node scripts/web-perf/profile.mjs (--dist DIR | --base DIR --head DIR) --out NEW_DIR
   [--fixture control50|replay250|replay1000|list500|list2000] [--cpu 1|4|6] (repeatable)
   [--scroll-input wheel|touch|verified-touch] [--dpr 1|2.6] [--chromium EXE] [--no-sandbox]
-  [--protocol N] [--base-protocol N] [--cpu-profile] [--screenshots]`);
+  [--protocol N] [--base-protocol N] [--cpu-profile] [--screenshots] [--interaction-pipeline]`);
     return;
   }
   const builds = args.dist ? [['single', args.dist]] : [['base', args.base], ['head', args.head]];
@@ -483,6 +569,7 @@ async function main() {
             if (fixture.diagnostic && builds.length !== 1) throw new Error('Cannot compare a diagnostic dist');
             const result = await measure(cdp, fixture, rate, rowCounts[name], {
               cpuProfile: args['cpu-profile'], screenshots: args.screenshots, scrollInput, rate, dpr,
+              interactionPipeline: args['interaction-pipeline'],
             }, prefix);
             results.push({ label, fixture: name, ...result });
           } finally {

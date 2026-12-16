@@ -509,6 +509,35 @@ pub(super) fn render_transcript(
     } else {
         None
     };
+    // egui 0.38 integrates a drag before drawing, but passes the old rectangle
+    // to the contents. Place the contents at the same in-bounds offset that
+    // egui is about to store; the area still owns the drag and release velocity.
+    let drag_memory = transcript_id.with("drag-viewport");
+    let drag = (coarse_web && !data_changed && moved_offset.is_none() && switched.is_none())
+        .then(|| ui.data(|data| data.get_temp::<(egui::Id, f32, f32)>(drag_memory)))
+        .flatten()
+        .and_then(|(id, previous, max)| {
+            // Match ScrollArea's background drag, not the scrollbar or a
+            // draggable widget nested in the transcript.
+            ui.ctx().is_being_dragged(id.with("area")).then(|| {
+                let delta = ui.input(|i| {
+                    if i.raw.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Touch {
+                                phase: egui::TouchPhase::Move,
+                                ..
+                            }
+                        )
+                    }) {
+                        i.pointer.delta().y
+                    } else {
+                        0.0
+                    }
+                });
+                (delta, previous, max)
+            })
+        });
     let mut units = window::Layout::new(ui, transcript_id, &mut view);
     let find_mode = transcript_id.with("window-find-mode");
     let mode_changed = ui.data_mut(|data| {
@@ -517,11 +546,32 @@ pub(super) fn render_transcript(
         previous.is_some_and(|was| was != find.is_some())
     });
     let mut layout_offset = 0.0;
-    let output = scroll.show_viewport(ui, |ui, viewport| {
+    let output = scroll.show_viewport(ui, |container, mut viewport| {
         // Only the transcript itself coasts, not nested scroll areas.
         if let Some(style) = &scroll_style {
-            ui.set_style(style.clone());
+            container.set_style(style.clone());
         }
+        let mut child;
+        let mut shift = egui::Vec2::ZERO;
+        let ui = if coarse_web {
+            if let Some((delta, _, max)) =
+                drag.filter(|(delta, previous, _)| *delta != 0.0 && viewport.min.y == *previous)
+            {
+                let new_offset = (viewport.min.y - delta).clamp(0.0, max);
+                shift.y = ((area.min.y - new_offset) * container.pixels_per_point()).round()
+                    / container.pixels_per_point()
+                    - container.max_rect().min.y;
+                viewport = viewport.translate(egui::vec2(0.0, new_offset - viewport.min.y));
+            }
+            child = container.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("transcript-drag-content")
+                    .max_rect(container.max_rect().translate(shift)),
+            );
+            &mut child
+        } else {
+            &mut *container
+        };
         layout_offset = viewport.min.y;
         view.origin = ui.cursor().min.y;
         view.top = ui.clip_rect().min.y;
@@ -700,6 +750,12 @@ pub(super) fn render_transcript(
             cards(ui, effects);
             ui.add_space(SP_2);
         });
+        if coarse_web {
+            // ScrollArea measures in its original coordinates. The child and
+            // its clip/hit targets are already in the coordinates being drawn.
+            let extent = ui.min_rect().translate(-shift);
+            container.advance_cursor_after_rect(extent);
+        }
     });
     if let Some(style) = scroll_style {
         ui.set_style(style);
@@ -711,6 +767,10 @@ pub(super) fn render_transcript(
             .request_repaint_after(live_tick_delay(web_layout.is_some(), time));
     }
     let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    if coarse_web {
+        let offset = output.state.unclamped_offset().y;
+        ui.data_mut(|data| data.insert_temp(drag_memory, (output.id, offset, max_offset)));
+    }
     let laid_out_at = output.inner_rect.min.y - view.origin;
     let can_retry = ui.ctx().current_pass_index() + 1 < ui.ctx().options(|o| o.max_passes.get());
     let realign_window =

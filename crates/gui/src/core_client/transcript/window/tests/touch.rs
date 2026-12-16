@@ -54,8 +54,14 @@ fn coarse_web_transcript_coasts_stops_on_touch_and_follows_again_at_the_end() {
     let end = frame(&mut fixture, Vec::new());
 
     frame(&mut fixture, finger(TouchPhase::Start, 130.0));
+    let mut origin = end;
     for y in [148.0, 166.0, 184.0, 202.0] {
-        frame(&mut fixture, finger(TouchPhase::Move, y));
+        let next = frame(&mut fixture, finger(TouchPhase::Move, y));
+        assert!(
+            (next - origin - 18.0).abs() <= 1.0 / 2.6,
+            "each move must be drawn in its own frame and applied once: {origin} -> {next}"
+        );
+        origin = next;
     }
     let released = frame(&mut fixture, finger(TouchPhase::End, 202.0));
     assert!(
