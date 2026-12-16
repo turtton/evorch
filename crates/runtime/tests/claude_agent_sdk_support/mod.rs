@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod continuity;
+pub mod held;
 #[path = "../../../providers/tests/claude_agent_sdk_bridge/mock.rs"]
 pub mod mock;
 pub mod no_boundary;

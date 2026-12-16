@@ -767,6 +767,11 @@ pub(super) struct RunSession {
     /// The same record once B's send was started (durably recorded, see
     /// [`Self::begin_first_request`]), until its answer is confirmed in the host snapshot.
     pub started: Option<intent::Awaiting>,
+    /// Set by [`finish_run`] on the session taken from the slot of a run that finished
+    /// naturally and can be asked again: its drop task keeps the transcript copy and a binding
+    /// that releases it, when the session's own stop is confirmed and the record on disk is
+    /// the one this session wrote last (see the `Drop` impl).
+    keep_copy: bool,
 }
 
 impl RunSession {
@@ -805,6 +810,7 @@ impl RunSession {
             transition: None,
             unsent: None,
             started: None,
+            keep_copy: false,
         }
     }
 
@@ -1043,7 +1049,7 @@ impl RunSession {
 
 impl Drop for RunSession {
     fn drop(&mut self) {
-        let (Some(mut bridge), work) = (self.bridge.take(), self.work.take()) else {
+        let (Some(bridge), work) = (self.bridge.take(), self.work.take()) else {
             return;
         };
         let run_id = self.identity.run_id.clone();
@@ -1062,6 +1068,24 @@ impl Drop for RunSession {
         // A purge is an end of the run: a request of the run waits for it (see `take`), so that
         // it cannot overtake the purge and have what it writes removed.
         let purging = purge.is_some().then(|| EndingMark::begin(&run_id));
+        // A run that finished naturally keeps its copy when this session is the one that
+        // wrote the record, idle and with nothing open: the record on disk is then compared
+        // with what this session would write, and released, once its stop is confirmed.
+        let keep = (self.keep_copy
+            && run_ended == Some(End::Terminal)
+            && (self.staged_for.is_none() || self.adopted)
+            && self.sdk.is_some()
+            && self.pending.is_empty()
+            && self.unsent.is_none()
+            && self.started.is_none()
+            && self.confirmed.is_none())
+        .then(|| {
+            (
+                self.record_dir().clone(),
+                self.binding(std::process::id()),
+                self.binding(0),
+            )
+        });
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 // Held from before the task exists, so that an end of the run that looks for
@@ -1069,7 +1093,7 @@ impl Drop for RunSession {
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
                 let retired_run = run_id.clone();
                 let task = handle.spawn(async move {
-                    let _purging = purging;
+                    let mut bridge = bridge;
                     // The same retirement as at a boundary, so that a session whose earlier
                     // retirement failed is killed again and its tree looked at again. Its
                     // outcome is kept by run for whoever ended the run and asks (see
@@ -1083,18 +1107,43 @@ impl Drop for RunSession {
                     }
                     retirements()
                         .get_or_insert_with(HashMap::new)
-                        .entry(retired_run)
+                        .entry(retired_run.clone())
                         .or_default()
-                        .push(outcome.map(|_| ()).map_err(|e| e.to_string()));
-                    if let Some(work) = &work {
+                        .push(outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
+                    // Everything this session held is let go before the run's end is marked
+                    // done (`purging`), so that a request that waited for it finds the
+                    // resident slot, the relay socket and the scratch directory free.
+                    drop(bridge);
+                    if let Some(work) = work {
                         remove_with_retries(&work.0).await;
+                        drop(work);
                     }
                     if let Some(discard) = discard {
                         remove_with_retries(&discard.0).await;
                     }
-                    if let Some((run_dir, end)) = purge {
-                        reclaim_with_retries(&run_dir, end).await;
+                    if let Some((run_dir, mut end)) = purge {
+                        let kept = match keep {
+                            // The thread was deleted while this task ran: nothing stays.
+                            Some(_) if is_deleted(&retired_run) => {
+                                end = End::Deleted;
+                                false
+                            }
+                            Some((record_dir, expected, released)) => {
+                                outcome.is_ok()
+                                    && matches!(record_dir.read_intent(), Ok(None))
+                                    && matches!(
+                                        record_dir.read(),
+                                        Ok(Some(on_disk)) if on_disk == expected
+                                    )
+                                    && record_dir.write(&released).is_ok()
+                            }
+                            None => false,
+                        };
+                        if !kept {
+                            reclaim_with_retries(&run_dir, end).await;
+                        }
                     }
+                    drop(purging);
                 });
                 retiring.retain(|(_, task)| !task.is_finished());
                 retiring.push((run_id, task));
@@ -1646,7 +1695,18 @@ fn end_run_dir(run_id: &str, end: End, mark: EndingMark) {
 /// Safe for a run that never used the SDK. For a run that only stopped for a restart, nothing
 /// calls this: its copy stays so that it can be resumed.
 pub fn release_run(run_id: &str) {
-    end_run(run_id, End::Terminal);
+    end_run(run_id, End::Terminal, false);
+}
+
+/// The run reached a terminal phase that its parent may ask about again (a child that finished
+/// naturally): as [`release_run`], except that the idle session's own transcript copy and a
+/// binding that releases it stay, so that the next request of the run resumes the same SDK
+/// session as after a restart. Its processes, resident slot and scratch directories always go.
+/// The copy is kept only when the session's stop is confirmed and the record on disk is the one
+/// the session wrote; otherwise, and for a run with no idle session, this is [`release_run`].
+/// A later [`release_run`] or [`forget_run`] ends the copy as usual.
+pub fn finish_run(run_id: &str) {
+    end_run(run_id, End::Terminal, true);
 }
 
 /// Acknowledge B only after the host committed a snapshot that includes the SDK
@@ -1695,10 +1755,10 @@ pub fn forget_run(run_id: &str) {
             .insert(run_id.to_owned());
         drop(registered);
     }
-    end_run(run_id, End::Deleted);
+    end_run(run_id, End::Deleted, false);
 }
 
-fn end_run(run_id: &str, end: End) {
+fn end_run(run_id: &str, end: End, keep: bool) {
     // Outside any runtime (the thread retention worker deletes threads there), the run's own
     // runtime carries out the stops, and this call waits for them: the end is then done when it
     // returns, and not left for a task nobody on this thread can wait for.
@@ -1738,7 +1798,13 @@ fn end_run(run_id: &str, end: End) {
         {
             (None, true)
         } else {
-            (slots.and_then(|slots| slots.remove(run_id)), false)
+            let mut slot = slots.and_then(|slots| slots.remove(run_id));
+            // Only an idle session can keep its copy; a busy one is not here, and the
+            // request that holds it ends the run as `release_run` does.
+            if keep && let Some(Slot::Idle(session)) = slot.as_mut() {
+                session.keep_copy = true;
+            }
+            (slot, false)
         }
     };
     withdraw_auxiliary(run_id);
@@ -2042,7 +2108,7 @@ mod tests {
                 open_batch: Vec::new(),
             },
         );
-        end_run(run, End::Terminal);
+        end_run(run, End::Terminal, false);
         assert_eq!(refused_attempt(run), None);
     }
 

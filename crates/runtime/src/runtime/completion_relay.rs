@@ -13,6 +13,29 @@ pub(super) enum CompletionRelay {
     RecoveredTerminal,
 }
 
+/// What publishing a run's terminal phase does to its Claude Agent SDK session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SdkRunEnd {
+    /// The session's process, slot and scratch go; its transcript copy stays for a follow-up.
+    Finish,
+    /// Everything of the run's session goes with the run.
+    Release,
+}
+
+/// Only a natural, uncancelled `Done` of a child that can be asked again keeps its copy.
+pub(super) fn sdk_run_end(
+    to: AgentRunPhase,
+    reason: Option<&str>,
+    followup: bool,
+    cancelled: bool,
+) -> SdkRunEnd {
+    if to == AgentRunPhase::Done && reason.is_none() && followup && !cancelled {
+        SdkRunEnd::Finish
+    } else {
+        SdkRunEnd::Release
+    }
+}
+
 fn release_reason_kind(reason: Option<&str>) -> &'static str {
     match reason {
         None => "none",
@@ -254,6 +277,18 @@ impl AgentRuntime {
         run_id: RunId,
         event: LifecycleEvent,
     ) -> Option<crate::quiesce::dispatch::DispatchGuard> {
+        self.publish_terminal_with(run_id, event, false)
+    }
+
+    /// `followup`: the run finished with a saved terminal snapshot that lets its parent ask it
+    /// again (see [`Self::sdk_followup_eligible`]); only then may a natural `Done` keep the SDK
+    /// session's copy.
+    pub(crate) fn publish_terminal_with(
+        &self,
+        run_id: RunId,
+        event: LifecycleEvent,
+        followup: bool,
+    ) -> Option<crate::quiesce::dispatch::DispatchGuard> {
         // Registered BEFORE phase publication: runtime.wait may return inside relay.
         let dispatch = match self.execution_snapshot(run_id) {
             Ok(execution) => execution.take_terminal_dispatch(&self.shared.dispatch_tails),
@@ -273,7 +308,7 @@ impl AgentRuntime {
             );
         }
         let publish = || {
-            self.publish_terminal_relay(run_id, event, None);
+            self.publish_terminal_relay_with(run_id, event, None, followup);
             self.resume_deferred_chat(run_id);
         };
         if let Some(guard) = &dispatch {
@@ -290,6 +325,16 @@ impl AgentRuntime {
         run_id: RunId,
         event: LifecycleEvent,
         retired: Option<&Arc<ExecutionControl>>,
+    ) {
+        self.publish_terminal_relay_with(run_id, event, retired, false);
+    }
+
+    fn publish_terminal_relay_with(
+        &self,
+        run_id: RunId,
+        event: LifecycleEvent,
+        retired: Option<&Arc<ExecutionControl>>,
+        followup: bool,
     ) {
         let LifecycleEvent::AgentRunStateChanged { to, ref reason, .. } = event else {
             return;
@@ -326,15 +371,27 @@ impl AgentRuntime {
             }
             child.archived_waiting = None;
         }
-        // The run is over: its SDK session, process group and transcript copy go with it.
+        // The run is over: its SDK session and process group go with it, and so does its
+        // transcript copy unless the run can be asked again. Decided under the runs lock, which
+        // a cancellation also takes (see `cancelled_done_targets`).
+        let end = sdk_run_end(
+            to,
+            reason.as_deref(),
+            followup,
+            child_renewal::followup_cancelled(child),
+        );
         tracing::debug!(
             target: super::RELEASE_RUN_LOG_TARGET,
             %run_id,
             to = ?to,
             reason_kind = release_reason_kind(reason.as_deref()),
+            ?end,
             "releasing Claude Agent SDK run"
         );
-        providers::provider::release_agent_sdk_run(&run_id.to_string());
+        match end {
+            SdkRunEnd::Finish => providers::provider::finish_agent_sdk_run(&run_id.to_string()),
+            SdkRunEnd::Release => providers::provider::release_agent_sdk_run(&run_id.to_string()),
+        }
         let relay = child.completion_relay.automatic();
         let content =
             relay.then(|| terminal_content(child, to, reason.as_deref()).expect("terminal phase"));
