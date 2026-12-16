@@ -72,7 +72,7 @@ impl LoopState {
         let uncertain = self.shared.executor.has_unobserved_shell_jobs(&run_id);
         // ADR 0027 §5: drain -> persist uncertainty/terminal history -> release
         // handles -> publish terminal.
-        let (_snapshot, saved) = {
+        let (snapshot, saved) = {
             match crate::restore::persist_terminal_snapshot(self, &dropped) {
                 Ok(snapshot) => {
                     let saved = matches!(
@@ -187,7 +187,19 @@ impl LoopState {
         // It must precede the terminal event and never changes how the run ended.
         self.reconcile_root_plan();
         self.record_intent_terminal();
-        self.publish_terminal();
+        // A child that finished naturally with a saved snapshot its parent can continue from
+        // keeps its SDK session's copy (see `publish_terminal_relay`).
+        let followup = match (&snapshot, self.runtime()) {
+            (crate::checkpoint::SnapshotReference::RunContext { receipt }, Some(runtime))
+                if self.task.parent.is_some()
+                    && self.run_state.phase() == event_bus::AgentRunPhase::Done =>
+            {
+                !crate::restore::saved_history_is_redacted(&self.context.messages)
+                    && runtime.sdk_followup_eligible(self.task.run_id, receipt)
+            }
+            _ => false,
+        };
+        self.publish_terminal_with(followup);
     }
 
     /// Settle host inputs no terminal snapshot records: `dropped` were never
@@ -210,6 +222,10 @@ impl LoopState {
     }
 
     pub(crate) fn publish_terminal(&mut self) {
+        self.publish_terminal_with(false);
+    }
+
+    fn publish_terminal_with(&mut self, followup: bool) {
         let Some((_, event)) = self.pending_terminal.take() else {
             return;
         };
@@ -219,7 +235,8 @@ impl LoopState {
         let phase = *to;
         self.publish_durable_task(phase, reason.clone());
         if let Some(runtime) = self.runtime() {
-            self.terminal_dispatch = runtime.publish_terminal(self.task.run_id, event);
+            self.terminal_dispatch =
+                runtime.publish_terminal_with(self.task.run_id, event, followup);
         }
     }
 }

@@ -44,7 +44,7 @@ pub use client::{
 pub use hub::{
     AdoptError, CloseError, ClosedBoundary, LaunchFailure, LaunchFailureNote, RecordProbeError,
     RunEnd, SessionRecord, StagedCandidate, UnsentBoundary, UnsentError,
-    acknowledge_first_response, begin_restart_stop, close_unsent_boundary, forget_run,
+    acknowledge_first_response, begin_restart_stop, close_unsent_boundary, finish_run, forget_run,
     holds_session_record, install_host_services, live_sessions, release_run,
     release_runs_confirmed, run_copy_dir, session_record_of, suspend_all, take_launch_failure,
     unconfirmed_children, unsent_boundary, wait_retired,

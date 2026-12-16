@@ -723,3 +723,775 @@ fn edit_transcript(dir: &std::path::Path, edit: impl FnOnce(&str) -> String) {
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(path, edit(&text)).unwrap();
 }
+
+// A child that finishes naturally keeps its SDK session's copy, so the parent can ask it again.
+
+const FOLLOW_UP_READ_B: &str = r#"follow-up [call-tool:read:{"path":"b.txt"}]"#;
+
+fn child_config() -> runtime::RunConfig {
+    runtime::RunConfig {
+        model_preference: Some(runtime::ModelPreference {
+            profile: PROFILE.into(),
+            model: Some(MODEL.into()),
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        ..Default::default()
+    }
+}
+
+/// The requests of the run whose opening carries `identifier`, oldest first.
+fn requests_of(rig: &Rig, identifier: &str) -> Vec<Recorded> {
+    rig.mock
+        .requests()
+        .into_iter()
+        .filter(|request| request.body["messages"].to_string().contains(identifier))
+        .collect()
+}
+
+/// A parent chat and its child, which read `a.txt` and finished naturally.
+async fn finished_child(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    tag: &str,
+    identifier: &str,
+) -> (RunId, RunId) {
+    let parent = rig.chat(
+        &format!("sdk-follow-{tag}"),
+        &opening(&format!("PPPP-{tag}")),
+    );
+    until_phase(events, parent, AgentRunPhase::Waiting).await;
+    let child = rig
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            child_prompt(identifier),
+            child_config(),
+        )
+        .unwrap();
+    assert_eq!(rig.finish(child).await, AgentRunPhase::Done);
+    sdk::wait_retired().await;
+    (parent, child)
+}
+
+/// Asks `child` again as its parent and waits for it to finish the new turn.
+async fn ask_again(rig: &Rig, parent: RunId, child: RunId, text: &str) {
+    let mut later = rig.bus.subscribe();
+    rig.runtime
+        .send_agent_message(parent, child, event_bus::AgentMessageKind::Send, text, None)
+        .unwrap();
+    until_phase(&mut later, child, AgentRunPhase::Done).await;
+    sdk::wait_retired().await;
+}
+
+/// One tool call of a request and the result that answers it: the call's ID, the path it read,
+/// the ID the result names and the result's text.
+#[derive(Debug, PartialEq, Eq)]
+struct CallPair {
+    call_id: String,
+    path: String,
+    result_id: String,
+    result: String,
+}
+
+/// Every tool call of the request in order, each with the result that names its ID (the pairs
+/// are made by ID, so a swapped answer shows as a mismatch of content).
+fn call_pairs(request: &Recorded) -> Vec<CallPair> {
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for message in request.body["messages"].as_array().unwrap() {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => calls.push((
+                    block["id"].as_str().unwrap().to_owned(),
+                    block["input"]["path"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )),
+                Some("tool_result") => {
+                    let text = match &block["content"] {
+                        Value::String(text) => text.clone(),
+                        other => other
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect(),
+                    };
+                    results.push((block["tool_use_id"].as_str().unwrap().to_owned(), text));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        calls.len(),
+        results.len(),
+        "every call has exactly one result"
+    );
+    calls
+        .into_iter()
+        .map(|(call_id, path)| {
+            let mut answers = results.iter().filter(|(id, _)| *id == call_id);
+            let (result_id, text) = answers.next().expect("the call is answered").clone();
+            // The CLI appends its own reminder to a result; only the tool's text is the host's.
+            let result = text.split("\n<").next().unwrap_or_default().to_owned();
+            assert!(answers.next().is_none(), "{call_id} is answered once");
+            CallPair {
+                call_id,
+                path,
+                result_id,
+                result,
+            }
+        })
+        .collect()
+}
+
+fn read_paths(rig: &Rig) -> Vec<String> {
+    rig.executed
+        .calls()
+        .iter()
+        .map(|(name, input)| format!("{name}:{}", input["path"].as_str().unwrap_or_default()))
+        .collect()
+}
+
+// Given: a child that read a.txt and finished naturally, whose parent is alive
+// When: the finished child is asked again (and reads b.txt)
+// Then: its copy was kept with no process, resident slot or scratch directory and a record that
+//       releases it; the ask resumes the same SDK session (the earlier turns come from the SDK's
+//       own transcript) with the host's instructions, catalog and earlier messages as the same
+//       prefix; the next normal request, which carries the tool result, reuses the whole input
+//       before it, with every tool call answered once; the MCP catalog the session lists after the
+//       resume is the one it listed before, and nothing was run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_child_asked_again_resumes_its_session_and_the_next_turn_reuses_the_prefix() {
+    use claude_agent_sdk_support::continuity::{host_continuity_broken_with, instruction_blocks};
+    const CHILD: &str = "CCCC-7001";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child(&rig, &mut events, "7001", CHILD).await;
+
+    let copy = rig.copy_of(child).expect("a finished child keeps its copy");
+    let before = binding_of(&copy);
+    assert_eq!(before["holder"], 0, "no core owns it while it is finished");
+    assert_eq!(sdk::live_sessions(), 1, "only the parent has a session");
+    assert_eq!(sdk::resident_trees(), 1);
+    assert_eq!(rig.copy_dirs().len(), 2);
+    assert_eq!(
+        rig.session_dirs().len(),
+        1,
+        "only the parent's scratch directory: {:?}",
+        rig.session_dir_files()
+    );
+    let first_life = requests_of(&rig, CHILD);
+    assert_eq!(first_life.len(), 2, "the call and the tool result");
+    let question = first_life.last().unwrap().clone();
+    let listed_before = mcp_lists(&copy);
+
+    ask_again(&rig, parent, child, FOLLOW_UP_READ_B).await;
+
+    let all = requests_of(&rig, CHILD);
+    assert_eq!(all.len(), 4, "the follow-up and its tool result");
+    let (resume, next) = (&all[2], &all[3]);
+    let after = binding_of(&copy);
+    assert_eq!(
+        after["session_id"], before["session_id"],
+        "the same SDK session"
+    );
+    assert_eq!(after["holder"], 0, "finished again");
+    assert!(resume.body["messages"].to_string().contains(CHILD));
+    assert_eq!(
+        resume.message_count,
+        question.message_count + 2,
+        "the same conversation grew by the answer and the follow-up: nothing was flattened"
+    );
+    let instructions = instruction_blocks(&question);
+    assert!(
+        !instructions.is_empty(),
+        "the host's instructions are in the request"
+    );
+    assert_eq!(
+        host_continuity_broken_with(&question, resume, &instructions),
+        None
+    );
+    assert!(next.last_is_tool_result);
+    assert!(
+        reuses_previous_input(resume, next),
+        "the next request reused {} of {} input bytes",
+        next.cached_bytes,
+        resume.prompt_bytes
+    );
+    assert_eq!(
+        host_continuity_broken_with(resume, next, &instructions),
+        None
+    );
+    let old_pairs = call_pairs(&question);
+    assert_eq!(old_pairs.len(), 1);
+    assert_eq!(old_pairs[0].path, "a.txt");
+    assert_eq!(old_pairs[0].result_id, old_pairs[0].call_id);
+    assert_eq!(old_pairs[0].result, "contents of a.txt");
+    let new_pairs = call_pairs(next);
+    assert_eq!(new_pairs.len(), 2, "a.txt once and b.txt once, in order");
+    assert_eq!(
+        new_pairs[0], old_pairs[0],
+        "the earlier call keeps its ID and its own result"
+    );
+    assert_ne!(new_pairs[1].call_id, new_pairs[0].call_id);
+    assert_eq!(new_pairs[1].path, "b.txt");
+    assert_eq!(new_pairs[1].result_id, new_pairs[1].call_id);
+    assert_eq!(new_pairs[1].result, "contents of b.txt");
+    assert_eq!(question.body["tools"], resume.body["tools"]);
+    assert_eq!(resume.body["tools"], next.body["tools"]);
+    assert!(
+        question
+            .tools
+            .iter()
+            .all(|name| name.starts_with("mcp__evorch__")),
+        "{:?}",
+        question.tools
+    );
+    let listed_after = mcp_lists(&copy);
+    assert_eq!(
+        listed_after.len(),
+        listed_before.len() + 1,
+        "the resumed session listed once"
+    );
+    assert_eq!(
+        listed_after.last(),
+        listed_before.last(),
+        "the same names, descriptions, schemas and order after the resume"
+    );
+    let mut listed_names: Vec<String> = listed_after
+        .last()
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| format!("mcp__evorch__{}", tool["name"].as_str().unwrap()))
+        .collect();
+    // The CLI sorts the names of the catalog it sends; the listing keeps the host's order.
+    listed_names.sort();
+    let mut wire_names = next.tools.clone();
+    wire_names.sort();
+    assert_eq!(
+        listed_names, wire_names,
+        "and the same tools as the wire's catalog"
+    );
+    assert_eq!(
+        read_paths(&rig),
+        ["read:a.txt", "read:b.txt"],
+        "nothing was run again"
+    );
+
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    sdk::forget_run(&child.to_string());
+    sdk::wait_retired().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// A kept-alive chat parent for a test that gives its children the `read` tool without storage.
+fn parent_without_storage(rig: &Rig, identifier: &str) -> RunId {
+    rig.runtime.delegate_background(
+        runtime::Role::Worker,
+        opening(identifier),
+        runtime::RunConfig {
+            interactive: true,
+            keep_alive: true,
+            ..child_config()
+        },
+    )
+}
+
+fn child_prompt(identifier: &str) -> String {
+    format!(
+        r#"{} [call-tool:read:{{"path":"a.txt"}}]"#,
+        opening(identifier)
+    )
+}
+
+/// How many processes the ledger has registered: a request that starts a session raises it.
+fn launched(rig: &Rig) -> u64 {
+    rig.ledger.child_stats().registered
+}
+
+fn assert_copy_released(copy: &std::path::Path, session: &Value) {
+    let record = binding_of(copy);
+    assert_eq!(record["holder"], 0, "no core owns it while it is finished");
+    assert_eq!(&record["session_id"], session);
+}
+
+// Given: a finished child whose record is then lost
+// When: it is asked again
+// Then: the child ends in error with the reason and a way out, nothing reached the model and no
+//       process was started for it, and its copy is ended with the run
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_child_whose_record_is_lost_is_refused_and_its_copy_goes() {
+    const CHILD: &str = "CCCC-7002";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child(&rig, &mut events, "7002", CHILD).await;
+    let copy = rig.copy_of(child).expect("a finished child keeps its copy");
+    std::fs::remove_file(copy.join("binding.json")).unwrap();
+    let sent = requests_of(&rig, CHILD).len();
+    let launched_before = launched(&rig);
+
+    let mut reasons = rig.bus.subscribe();
+    let mut later = rig.bus.subscribe();
+    rig.runtime
+        .send_agent_message(
+            parent,
+            child,
+            event_bus::AgentMessageKind::Send,
+            FOLLOW_UP_READ_B,
+            None,
+        )
+        .unwrap();
+    until_phase(&mut later, child, AgentRunPhase::Error).await;
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    assert!(
+        reason.contains("are missing, but the run has history"),
+        "{reason:?}"
+    );
+    assert_eq!(
+        requests_of(&rig, CHILD).len(),
+        sent,
+        "nothing reached the model"
+    );
+    assert_eq!(launched(&rig), launched_before, "no process was started");
+    sdk::wait_retired().await;
+    assert_eq!(rig.copy_dirs().len(), 1, "only the parent's copy is left");
+    assert_eq!(rig.executed.count(), 1);
+
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+// Given: runs that end naturally but cannot be asked again: a root run, and a child without a
+//        run store
+// When: they finish
+// Then: nothing of their copy stays
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_run_and_a_child_without_a_store_keep_no_copy() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let root = rig.spawn("a root run");
+    assert_eq!(rig.finish(root).await, AgentRunPhase::Done);
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+
+    let rig = Rig::start_observing_mcp().await;
+    let mut events = rig.bus.subscribe();
+    let parent = parent_without_storage(&rig, "PPPP-7003");
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let child = rig
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            child_prompt("CCCC-7003"),
+            child_config(),
+        )
+        .unwrap();
+    assert_eq!(rig.finish(child).await, AgentRunPhase::Done);
+    sdk::wait_retired().await;
+    assert!(rig.copy_of(child).is_none());
+    assert_eq!(
+        rig.copy_dirs().len(),
+        1,
+        "only the parent's copy: {:?}",
+        rig.copy_dirs()
+    );
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+// Given: a child whose tool call waits for an approval
+// When: it is stopped there
+// Then: it ends as stopped, which no follow-up outlives: nothing of its copy stays
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_stopped_before_it_finishes_keeps_no_copy() {
+    let mut registry = None;
+    let rig = Rig::start_observing_mcp_with(gate_on_read(&mut registry))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat("sdk-follow-7004", &opening("PPPP-7004"));
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let child = rig
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            child_prompt("CCCC-7004"),
+            child_config(),
+        )
+        .unwrap();
+    until_approval(&mut events).await;
+    stop(&rig, &mut events, child).await;
+    sdk::wait_retired().await;
+    assert!(rig.copy_of(child).is_none());
+    assert_eq!(
+        rig.copy_dirs().len(),
+        1,
+        "only the parent's copy: {:?}",
+        rig.copy_dirs()
+    );
+    assert_eq!(rig.executed.count(), 0);
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+// Given: a finished child that its operator then stopped
+// When: it is asked again
+// Then: the ask is refused as stopped by the operator; nothing reached the model and nothing was
+//       started, and the copy it kept stays, with no process
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_child_that_was_stopped_is_not_asked_but_keeps_its_copy() {
+    const CHILD: &str = "CCCC-7005";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child(&rig, &mut events, "7005", CHILD).await;
+    let copy = rig.copy_of(child).expect("a finished child keeps its copy");
+    let session = binding_of(&copy)["session_id"].clone();
+    let sent = requests_of(&rig, CHILD).len();
+    let launched_before = launched(&rig);
+
+    rig.runtime
+        .stop(child, runtime::StopScope::SelfOnly)
+        .unwrap();
+    let refused = rig
+        .runtime
+        .send_agent_message(
+            parent,
+            child,
+            event_bus::AgentMessageKind::Send,
+            FOLLOW_UP_READ_B,
+            None,
+        )
+        .expect_err("a stopped child is not asked again");
+    assert!(
+        refused.to_string().contains("ユーザーが停止した"),
+        "{refused}"
+    );
+    sdk::wait_retired().await;
+    assert_eq!(requests_of(&rig, CHILD).len(), sent);
+    assert_eq!(launched(&rig), launched_before);
+    assert_copy_released(&copy, &session);
+    assert_eq!(
+        rig.session_dirs().len(),
+        1,
+        "only the parent's scratch directory: {:?}",
+        rig.session_dir_files()
+    );
+    assert_eq!(sdk::live_sessions(), 1);
+
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    sdk::forget_run(&child.to_string());
+    sdk::wait_retired().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+/// A parent chat and its finished child, whose retirement is held until `release` is dropped
+/// (the end of the child's run is pending until then).
+struct HeldChild {
+    rig: Rig,
+    events: event_bus::EventReceiver,
+    parent: RunId,
+    child: RunId,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+async fn child_finished_while_retiring(identifier: &str, tag: &str) -> HeldChild {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat(
+        &format!("sdk-follow-{tag}"),
+        &opening(&format!("PPPP-{tag}")),
+    );
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let hold = rig.executed.hold_at(1);
+    let child = rig
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            child_prompt(identifier),
+            child_config(),
+        )
+        .unwrap();
+    hold.reached().await;
+    let (held, reached, release) = claude_agent_sdk_support::held::Held::new();
+    sdk::retire_with_proc_source_for_tests(Some((child.to_string(), held)));
+    hold.release();
+    assert_eq!(rig.finish(child).await, AgentRunPhase::Done);
+    reached.notified().await;
+    assert!(
+        sdk::end_pending_for_tests(&child.to_string()),
+        "the keep decision of the finished child is a pending end of its run"
+    );
+    HeldChild {
+        rig,
+        events,
+        parent,
+        child,
+        release,
+    }
+}
+
+// Given: a finished child whose retirement is held (its copy is not yet kept)
+// When: it is asked again, and the retirement is let go
+// Then: the ask is accepted and waits; it is served by a session that resumes the same SDK
+//       session once the end is done, and the child finishes again with its copy kept
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_asked_while_its_end_is_pending_is_served_after_it() {
+    const CHILD: &str = "CCCC-7006";
+    let HeldChild {
+        rig,
+        mut events,
+        parent,
+        child,
+        release,
+    } = child_finished_while_retiring(CHILD, "7006").await;
+    let first_life = requests_of(&rig, CHILD).len();
+    let mut later = rig.bus.subscribe();
+    rig.runtime
+        .send_agent_message(
+            parent,
+            child,
+            event_bus::AgentMessageKind::Send,
+            FOLLOW_UP_READ_B,
+            None,
+        )
+        .expect("the ask is accepted");
+    assert_eq!(
+        requests_of(&rig, CHILD).len(),
+        first_life,
+        "nothing is sent before the end"
+    );
+    drop(release);
+    until_phase(&mut later, child, AgentRunPhase::Done).await;
+    sdk::wait_retired().await;
+    sdk::retire_with_proc_source_for_tests(None);
+
+    let all = requests_of(&rig, CHILD);
+    assert_eq!(all.len(), first_life + 2);
+    let copy = rig.copy_of(child).expect("kept again");
+    assert_eq!(binding_of(&copy)["holder"], 0);
+    assert_eq!(read_paths(&rig), ["read:a.txt", "read:b.txt"]);
+    assert_eq!(
+        all[first_life].message_count,
+        all[first_life - 1].message_count + 2,
+        "the same session continued the conversation"
+    );
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    sdk::forget_run(&child.to_string());
+    sdk::wait_retired().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+// Given: a finished child that keeps its copy, whose parent then ends
+// When: the parent's subtree is cancelled
+// Then: the parent's ending alone left the copy (no process, no slot); the cancellation ends it, and
+//       the child is not asked again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_copy_survives_its_parents_end_and_goes_with_the_cancellation() {
+    const CHILD: &str = "CCCC-7007";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child(&rig, &mut events, "7007", CHILD).await;
+    let copy = rig.copy_of(child).expect("a finished child keeps its copy");
+    let session = binding_of(&copy)["session_id"].clone();
+
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert_copy_released(&copy, &session);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    assert_eq!(sdk::live_sessions(), 0);
+
+    let sent = requests_of(&rig, CHILD).len();
+    let launched_before = launched(&rig);
+    rig.runtime.cancel_subtree(parent).unwrap();
+    sdk::wait_retired().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(
+        rig.runtime
+            .send_agent_message(
+                parent,
+                child,
+                event_bus::AgentMessageKind::Send,
+                FOLLOW_UP_READ_B,
+                None,
+            )
+            .is_err(),
+        "a cancelled child is not asked again"
+    );
+    assert_eq!(requests_of(&rig, CHILD).len(), sent);
+    assert_eq!(launched(&rig), launched_before);
+    rig.settle().await;
+}
+
+// Given: a finished child whose retirement is held
+// When: it is cancelled, and the retirement is let go
+// Then: nothing of its copy or scratch is left, whichever of the keep decision and the cancellation
+//       came first, and only the parent still holds a resident tree
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_cancelled_while_its_end_is_pending_leaves_nothing() {
+    const CHILD: &str = "CCCC-7008";
+    let HeldChild {
+        rig,
+        mut events,
+        parent,
+        child,
+        release,
+    } = child_finished_while_retiring(CHILD, "7008").await;
+    rig.runtime.cancel(child).unwrap();
+    drop(release);
+    sdk::wait_retired().await;
+    sdk::retire_with_proc_source_for_tests(None);
+    assert!(rig.copy_of(child).is_none());
+    assert_eq!(
+        rig.copy_dirs().len(),
+        1,
+        "only the parent's copy: {:?}",
+        rig.copy_dirs()
+    );
+    assert_eq!(rig.session_dirs().len(), 1, "{:?}", rig.session_dir_files());
+    assert_eq!(sdk::resident_trees(), 1, "only the parent's");
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+// Given: a finished child that keeps its copy, asked again with a tool call that waits for an
+//        approval
+// When: the child is stopped there
+// Then: the run ends and its copy goes with it (a stopped child is not asked again); the parent
+//       keeps its session and answers its next turn
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_stopped_during_a_follow_up_ends_its_copy_and_spares_its_parent() {
+    const CHILD: &str = "CCCC-7009";
+    let mut registry = None;
+    let rig = Rig::start_observing_mcp_with(gate_on_read(&mut registry))
+        .await
+        .with_storage();
+    let registry = registry.unwrap();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat("sdk-follow-7009", &opening("PPPP-7009"));
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let child = rig
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            child_prompt(CHILD),
+            child_config(),
+        )
+        .unwrap();
+    until_approval(&mut events).await;
+    let pending = registry.list_pending(None, 1).pop().unwrap();
+    registry
+        .resolve(
+            &pending.id,
+            pending.revision,
+            ApprovalDecision::Approve,
+            ApprovalProvenance::DESKTOP,
+        )
+        .unwrap();
+    assert_eq!(rig.finish(child).await, AgentRunPhase::Done);
+    sdk::wait_retired().await;
+    assert!(
+        rig.copy_of(child).is_some(),
+        "a finished child keeps its copy"
+    );
+
+    let mut later = rig.bus.subscribe();
+    rig.runtime
+        .send_agent_message(
+            parent,
+            child,
+            event_bus::AgentMessageKind::Send,
+            FOLLOW_UP_READ_B,
+            None,
+        )
+        .unwrap();
+    until_approval(&mut later).await;
+    stop(&rig, &mut later, child).await;
+    sdk::wait_retired().await;
+    assert!(rig.copy_of(child).is_none());
+    assert_eq!(
+        rig.copy_dirs().len(),
+        1,
+        "only the parent's copy: {:?}",
+        rig.copy_dirs()
+    );
+    assert_eq!(sdk::live_sessions(), 1, "the parent keeps its session");
+
+    turn(&rig, &mut events, parent, "still here").await;
+    assert_eq!(sdk::live_sessions(), 1);
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+/// A credential-shaped value, assembled here and never a real one.
+fn dummy_credential() -> String {
+    format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8")
+}
+
+// Given: a child whose SDK transcript copy comes to hold a credential-shaped value while it runs
+//        (the host stops a run whose response shows one, so the value is planted in the copy: what
+//        a copy that outlives the host's redaction of its own saved history would hold)
+// When: the child finishes naturally, everything else being as for a child that is kept
+// Then: its copy is not kept (the host's redacted history and the copy no longer agree): nothing of
+//       the child stays on disk and it cannot be asked again; the parent's own copy is untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_child_whose_copy_holds_a_credential_keeps_no_copy() {
+    const CHILD: &str = "CCCC-7011";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat("sdk-follow-7011", &opening("PPPP-7011"));
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let hold = rig.executed.hold_at(1);
+    let child = rig
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            child_prompt(CHILD),
+            child_config(),
+        )
+        .unwrap();
+    hold.reached().await;
+    let copy = sdk::run_copy_dir(&child.to_string()).unwrap();
+    std::fs::write(
+        copy.join("config/planted.txt"),
+        format!("the key is {}", dummy_credential()),
+    )
+    .unwrap();
+    hold.release();
+    assert_eq!(rig.finish(child).await, AgentRunPhase::Done);
+    sdk::wait_retired().await;
+
+    assert!(rig.copy_of(child).is_none(), "the SDK's copy was not kept");
+    assert!(!copy.exists(), "nothing of the child stays: {copy:?}");
+    assert_eq!(
+        rig.copy_dirs().len(),
+        1,
+        "only the parent's copy: {:?}",
+        rig.copy_dirs()
+    );
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}

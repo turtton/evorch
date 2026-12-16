@@ -30,6 +30,18 @@ pub fn release_agent_sdk_run(run_id: &str) {
     let _ = run_id;
 }
 
+/// A child run finished naturally and its parent may ask it again: as
+/// [`release_agent_sdk_run`], except that an idle session keeps its transcript copy and a
+/// binding that releases it (processes, resident slot and scratch directories always go), so
+/// that the next request resumes the same SDK session. A no-op for a run that never used the
+/// SDK, and on platforms without the backend.
+pub fn finish_agent_sdk_run(run_id: &str) {
+    #[cfg(target_os = "linux")]
+    claude_agent_sdk::finish_run(run_id);
+    #[cfg(not(target_os = "linux"))]
+    let _ = run_id;
+}
+
 /// A run's thread was deleted: as [`release_agent_sdk_run`], and nothing of the run stays,
 /// not even the record that keeps a terminal run from sending again a first request whose
 /// outcome is unknown.
