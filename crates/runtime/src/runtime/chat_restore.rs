@@ -524,17 +524,6 @@ impl AgentRuntime {
         } else {
             self.validate_history_restore(&record, &descriptor, &authority)?;
         }
-        // The continuation goes where the input's own choice sends it, else where the run
-        // was saved.
-        let preference = update
-            .selection()
-            .unwrap_or_else(|| descriptor.model_preference.clone());
-        Self::refuse_finished_sdk_run(
-            &record,
-            &descriptor,
-            preference.as_ref(),
-            super::child_renewal::SdkContinuation::InPlace,
-        )?;
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
             .map(|prompt| {
@@ -716,6 +705,32 @@ impl AgentRuntime {
                 )));
             }
             authority.category.clone_from(&descriptor.category);
+        }
+        // Before anything is written: the continuation is judged with the role, category, model
+        // choice and project the send below will use (the input's own choice, else the saved one).
+        {
+            let preference = update
+                .selection()
+                .unwrap_or_else(|| descriptor.model_preference.clone());
+            let project_root = if _reminder_archive.is_some() {
+                authority.project_root.clone()
+            } else {
+                descriptor
+                    .project_root
+                    .clone()
+                    .or_else(|| authority.project_root.clone())
+            };
+            self.refuse_finished_sdk_run(
+                &record,
+                &descriptor,
+                &super::child_renewal::SdkRoute {
+                    category: authority.category.as_deref(),
+                    preference: preference.as_ref(),
+                    review_basis: authority.review_basis.as_ref(),
+                    project_root: project_root.as_deref(),
+                },
+                super::child_renewal::SdkContinuation::InPlace,
+            )?;
         }
         let mut restored = if archived {
             RestoredState::from_recovery_bundle(&bundle, &descriptor.recovery_waits)?
@@ -1379,10 +1394,18 @@ impl AgentRuntime {
                         self.validate_history_restore(&record, &descriptor, &config)?;
                         // A new run ID holds no SDK session: its history cannot start one. Judged
                         // before any evidence is written or an ID is registered.
-                        Self::refuse_finished_sdk_run(
+                        self.refuse_finished_sdk_run(
                             &record,
                             &descriptor,
-                            config.model_preference.as_ref(),
+                            &super::child_renewal::SdkRoute {
+                                category: config.category.as_deref(),
+                                preference: config.model_preference.as_ref(),
+                                review_basis: config.review_basis.as_ref(),
+                                project_root: descriptor
+                                    .project_root
+                                    .as_deref()
+                                    .or(config.project_root.as_deref()),
+                            },
                             super::child_renewal::SdkContinuation::NewRun,
                         )?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);

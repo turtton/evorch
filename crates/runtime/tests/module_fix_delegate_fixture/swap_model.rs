@@ -44,6 +44,15 @@ impl AgentModel for DelegateSwapModel {
             .initial_prompt_selection(invocation, role, requires_tools)
     }
 
+    fn continuation_uses_sdk(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        pins: &[runtime::RoutePinRecord],
+    ) -> Result<bool, RuntimeError> {
+        self.inner.continuation_uses_sdk(invocation, role, pins)
+    }
+
     fn summary_stages(&self, invocation: &AgentInvocationContext, role: Role) -> Vec<SummaryStage> {
         self.inner.summary_stages(invocation, role)
     }

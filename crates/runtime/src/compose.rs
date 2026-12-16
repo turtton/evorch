@@ -2734,23 +2734,20 @@ impl AgentModel for RoutedModel {
     }
 
     fn restore_route_pins(&self, run_id: &str, pins: &[crate::RoutePinRecord]) {
-        self.restore_backend_pins(run_id, pins);
         let mut affinity = self
             .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for pin in pins.iter().filter(|pin| !backend::is_backend_metadata(pin)) {
-            affinity.pin(
-                run_id,
-                &normalize_chain_key(&pin.chain),
-                routing::RoutePin {
-                    position: pin.position,
-                    profile: pin.profile.clone(),
-                    model: pin.model.clone(),
-                    attributes: pin.attributes,
-                },
-            );
-        }
+        Self::restore_pins_into(&mut affinity, run_id, pins);
+    }
+
+    fn continuation_uses_sdk(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        pins: &[crate::RoutePinRecord],
+    ) -> Result<bool, RuntimeError> {
+        RoutedModel::continuation_uses_sdk(self, invocation, role, pins)
     }
 
     fn binding_preview(

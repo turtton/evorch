@@ -203,6 +203,20 @@ pub trait AgentModel: Send + Sync {
         None
     }
 
+    /// Whether the request `invocation` would carry, were the saved run with `pins` continued
+    /// with it, is served by the Claude Agent SDK backend. A read of the configuration and the
+    /// saved pins only: nothing is pinned, restored or registered. A model that does no routing
+    /// serves nothing on the SDK.
+    #[doc(hidden)]
+    fn continuation_uses_sdk(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+        _pins: &[RoutePinRecord],
+    ) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
+
     #[doc(hidden)]
     fn initial_prompt_selection(
         &self,

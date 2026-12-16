@@ -502,11 +502,11 @@ fn ending() -> MutexGuard<'static, Option<HashMap<String, usize>>> {
 /// Whether the end of `run_id` (its terminal release or a deletion) has begun and is not done:
 /// its session is still stopping, or its directory is still to be reclaimed. Whatever record the
 /// run holds then is going away (or is about to be kept, for an unfinished summary boundary,
-/// which only the finished end settles), so it vouches for nothing yet. Read under the session
-/// table, the lock a request's drop holds while it hands the mark over.
+/// which only the finished end settles), so it vouches for nothing yet. Read with [`ENDED`] held, the
+/// lock under which an end is handed from its notice to its mark (see [`take_pending_end`]).
 pub fn run_end_pending(run_id: &str) -> bool {
-    let _table = table();
-    ended()
+    let ended = ended();
+    ended
         .as_ref()
         .is_some_and(|ended| ended.contains_key(run_id))
         || ending()
@@ -549,6 +549,16 @@ impl Drop for EndingMark {
         }
         ENDING_DONE.notify_waiters();
     }
+}
+
+/// Takes the end published for `run_id` while a session or request of it was alive, if any, and
+/// marks it pending in the same step: both are done while [`ENDED`] is held, so a reader of
+/// [`run_end_pending`] never sees a gap between the end being taken and its mark being set.
+fn take_pending_end(run_id: &str) -> Option<(End, EndingMark)> {
+    ended()
+        .as_mut()
+        .and_then(|ended| ended.remove(run_id))
+        .map(|end| (end, EndingMark::begin(run_id)))
 }
 
 /// Runs whose thread was deleted, for the life of the process: nothing of such a run is started
@@ -1062,7 +1072,10 @@ impl Drop for RunSession {
             return;
         };
         let run_id = self.identity.run_id.clone();
-        let run_ended = ended().as_mut().and_then(|ended| ended.remove(&run_id));
+        let (run_ended, purging) = match take_pending_end(&run_id) {
+            Some((end, mark)) => (Some(end), Some(mark)),
+            None => (None, None),
+        };
         // A candidate that was never adopted takes its own directory with it; the run's
         // directory goes only when the run itself ended.
         let discard = (self.staged_for.is_some() && !self.adopted).then(|| self.run_dir.clone());
@@ -1075,8 +1088,8 @@ impl Drop for RunSession {
             )
         });
         // A purge is an end of the run: a request of the run waits for it (see `take`), so that
-        // it cannot overtake the purge and have what it writes removed.
-        let purging = purge.is_some().then(|| EndingMark::begin(&run_id));
+        // it cannot overtake the purge and have what it writes removed. Its mark was begun with the
+        // end taken above.
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 // Held from before the task exists, so that an end of the run that looks for
@@ -1602,10 +1615,7 @@ impl Drop for Reservation {
             }
             // The end is marked while the table is still held, so that no request of the run
             // takes the slot between its release and the end being carried out.
-            let pending = ended()
-                .as_mut()
-                .and_then(|ended| ended.remove(&self.run_id))
-                .map(|end| (end, EndingMark::begin(&self.run_id)));
+            let pending = take_pending_end(&self.run_id);
             drop(guard);
             // The run ended while this request had no session left to carry that out.
             if let Some((end, mark)) = pending {
@@ -2363,17 +2373,24 @@ mod tests {
         let (owner, _) = take(run_id).await.unwrap();
         let stop = begin_restart_stop().finish(far()).await;
         assert!(holds_stopping_marker(run_id));
+        assert!(
+            !run_end_pending(run_id),
+            "a restart-only stop publishes no end"
+        );
 
         release_run(run_id);
         assert!(holds_stopping_marker(run_id), "a terminal end keeps it");
+        assert!(run_end_pending(run_id), "the end waits for its owner");
         assert!(record.exists());
         forget_run(run_id);
         assert!(holds_stopping_marker(run_id), "a deletion keeps it too");
+        assert!(run_end_pending(run_id));
         assert!(record.exists(), "nothing ended the copy before its owner");
 
         drop(owner);
         wait_retired().await;
         assert!(!holds_stopping_marker(run_id));
+        assert!(!run_end_pending(run_id), "the end is done");
         assert!(!record.exists(), "the owner's release ended the run");
         drop(stop);
     }

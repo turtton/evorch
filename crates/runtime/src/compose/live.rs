@@ -49,6 +49,15 @@ impl SwitchableModel {
 
 #[async_trait]
 impl AgentModel for SwitchableModel {
+    fn continuation_uses_sdk(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        pins: &[crate::RoutePinRecord],
+    ) -> Result<bool, RuntimeError> {
+        self.current().continuation_uses_sdk(invocation, role, pins)
+    }
+
     fn initial_prompt_selection(
         &self,
         invocation: &AgentInvocationContext,

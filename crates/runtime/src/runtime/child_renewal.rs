@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::restore::{RestoredState, RunRestoreDescriptor};
-use crate::{CorruptContextError, RunRestoreFailure};
+use crate::{AgentInvocationContext, CorruptContextError, RunRestoreFailure};
 
 /// Why a finished run served by the Claude Agent SDK backend cannot be continued. Its SDK
 /// session, process group and transcript copy ended with the run (`release_agent_sdk_run`), and
@@ -23,64 +23,137 @@ pub(super) enum SdkContinuation {
     NewRun,
 }
 
-/// Whether the saved, finished run `record` can still be continued, or why not. A run is refused
-/// only when the SDK backend is where the continuation would go (the model choice it carries,
-/// `preference`, or else the member the run pinned in its own chain; an SDK answer somewhere in
-/// the history is not enough) and no session is there to continue: in place, the run's record
-/// is gone or its end is still under way; under a new ID, always. A record a stopped core kept
-/// (or an unfinished summary boundary) still continues in place, and every other backend is
-/// unaffected.
-pub(super) fn sdk_continuation_block(
-    record: &storage::RunContextRecord,
-    descriptor: &RunRestoreDescriptor,
-    preference: Option<&crate::ModelPreference>,
-    continuation: SdkContinuation,
-) -> Result<(), String> {
-    use providers::provider::claude_agent_sdk::{holds_session_record, run_end_pending};
-    if continuation == SdkContinuation::InPlace
-        && !matches!(record.terminal_phase.as_str(), "Done" | "Error" | "Stopped")
-    {
-        return Ok(());
-    }
-    if !crate::compose::backend::continues_on_sdk(
-        &descriptor.route_pins,
-        &descriptor.role,
-        descriptor.category.as_deref(),
-        preference,
-    ) {
-        return Ok(());
-    }
-    if continuation == SdkContinuation::NewRun {
-        return Err(SDK_FINISHED_RUN_BLOCKED.into());
-    }
-    // Before the record is looked at: it is only about to go, or to be kept as the end settles.
-    if run_end_pending(&record.run_id) {
-        return Err(SDK_FINISHED_RUN_RELEASING.into());
-    }
-    match holds_session_record(&record.run_id) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(SDK_FINISHED_RUN_BLOCKED.into()),
-        Err(error) => Err(format!(
-            "the Claude Agent SDK session record could not be looked at ({}); {SDK_FINISHED_RUN_BLOCKED}",
-            error.kind()
-        )),
+/// What a continuation would send with, as the real one settles it: the category and model
+/// choice of the request, and the project whose configuration routes it.
+pub(super) struct SdkRoute<'a> {
+    pub(super) category: Option<&'a str>,
+    pub(super) preference: Option<&'a crate::ModelPreference>,
+    pub(super) review_basis: Option<&'a crate::ReviewBasis>,
+    pub(super) project_root: Option<&'a std::path::Path>,
+}
+
+impl<'a> SdkRoute<'a> {
+    /// The route of a continuation that keeps what the run saved.
+    pub(super) fn saved(descriptor: &'a RunRestoreDescriptor) -> Self {
+        Self {
+            category: descriptor.category.as_deref(),
+            preference: descriptor.model_preference.as_ref(),
+            review_basis: descriptor.review_basis.as_ref(),
+            project_root: descriptor.project_root.as_deref(),
+        }
     }
 }
 
+/// Whether a continuation may compose its project's model (the ones that go on to register a
+/// run, as the real send does) or only look at one already composed (the reads that show whether
+/// a finished child can continue, which must not start anything).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SdkProject {
+    Compose,
+    IfResolved,
+}
+
 impl AgentRuntime {
-    /// [`sdk_continuation_block`] as the refusal of a restore.
-    pub(super) fn refuse_finished_sdk_run(
+    fn continuation_model(
+        &self,
+        project_root: Option<&std::path::Path>,
+        project: SdkProject,
+    ) -> Option<Arc<dyn AgentModel>> {
+        match (project, project_root) {
+            (SdkProject::Compose, _) => Some(self.shared.model_for(&RunConfig {
+                project_root: project_root.map(std::path::Path::to_path_buf),
+                ..RunConfig::default()
+            })),
+            (SdkProject::IfResolved, None) => Some(Arc::clone(&self.shared.model)),
+            (SdkProject::IfResolved, Some(root)) => self
+                .shared
+                .project_if_resolved(root)
+                .map(|project| Arc::clone(&project.model)),
+        }
+    }
+
+    /// Whether the saved, finished run `record` can still be continued, or why not. A run is
+    /// refused only when its history holds an SDK answer, the router resolves the continuation
+    /// to a profile served by the SDK backend (`route`: the same role, category, model choice
+    /// and project the real send uses), and no session is there to continue: in place, the
+    /// run's record is gone or its end is still under way; under a new ID, always. A record a
+    /// stopped core kept (or an unfinished summary boundary) still continues in place, and every
+    /// other continuation is unaffected. Nothing is pinned, restored or registered to find out.
+    ///
+    /// A project that is not composed yet (`SdkProject::IfResolved`) cannot be asked; the
+    /// continuation itself asks it, so such a read judges nothing.
+    pub(super) fn sdk_continuation_block(
+        &self,
         record: &storage::RunContextRecord,
         descriptor: &RunRestoreDescriptor,
-        preference: Option<&crate::ModelPreference>,
+        route: &SdkRoute<'_>,
+        continuation: SdkContinuation,
+        project: SdkProject,
+    ) -> Result<(), String> {
+        use providers::provider::claude_agent_sdk::{holds_session_record, run_end_pending};
+        if continuation == SdkContinuation::InPlace
+            && !matches!(record.terminal_phase.as_str(), "Done" | "Error" | "Stopped")
+        {
+            return Ok(());
+        }
+        if !crate::compose::backend::answered_on_sdk(&descriptor.route_pins) {
+            return Ok(());
+        }
+        let Ok(role) = Role::from_name(&descriptor.role) else {
+            return Ok(());
+        };
+        let Some(model) = self.continuation_model(route.project_root, project) else {
+            return Ok(());
+        };
+        // A new run is a fresh ID: it inherits the saved pins, not this run's session or health.
+        let probe = match continuation {
+            SdkContinuation::InPlace => record.run_id.clone(),
+            SdkContinuation::NewRun => format!("{}:new-run", record.run_id),
+        };
+        let invocation = AgentInvocationContext {
+            run_id: probe,
+            category: route.category.map(str::to_owned),
+            model_preference: route.preference.cloned(),
+            review_basis: route.review_basis.cloned(),
+            purpose: event_bus::RequestPurpose::Agent,
+            ..AgentInvocationContext::default()
+        };
+        if !model
+            .continuation_uses_sdk(&invocation, role, &descriptor.route_pins)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(());
+        }
+        if continuation == SdkContinuation::NewRun {
+            return Err(SDK_FINISHED_RUN_BLOCKED.into());
+        }
+        // Before the record is looked at: it is only about to go, or to be kept as the end settles.
+        if run_end_pending(&record.run_id) {
+            return Err(SDK_FINISHED_RUN_RELEASING.into());
+        }
+        match holds_session_record(&record.run_id) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SDK_FINISHED_RUN_BLOCKED.into()),
+            Err(error) => Err(format!(
+                "the Claude Agent SDK session record could not be looked at ({}); {SDK_FINISHED_RUN_BLOCKED}",
+                error.kind()
+            )),
+        }
+    }
+
+    /// [`Self::sdk_continuation_block`] as the refusal of a restore.
+    pub(super) fn refuse_finished_sdk_run(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        route: &SdkRoute<'_>,
         continuation: SdkContinuation,
     ) -> Result<(), RuntimeError> {
-        sdk_continuation_block(record, descriptor, preference, continuation).map_err(|reason| {
-            RuntimeError::RunRestoreFailed {
+        self.sdk_continuation_block(record, descriptor, route, continuation, SdkProject::Compose)
+            .map_err(|reason| RuntimeError::RunRestoreFailed {
                 run_id: record.run_id.clone(),
                 reason: RunRestoreFailure::UnsupportedConfig(reason),
-            }
-        })
+            })
     }
 
     /// Operator stops hold until the thread root is resumed; cancellation discards.
@@ -128,10 +201,10 @@ impl AgentRuntime {
                 reason: RunRestoreFailure::ThreadDeleted(deleted),
             }
         })?;
-        Self::refuse_finished_sdk_run(
+        self.refuse_finished_sdk_run(
             record,
             descriptor,
-            descriptor.model_preference.as_ref(),
+            &SdkRoute::saved(descriptor),
             SdkContinuation::InPlace,
         )?;
         let history = descriptor.conversation_descriptor();
@@ -180,11 +253,12 @@ impl AgentRuntime {
             .ok_or_else(|| RunRestoreFailure::MissingContext.to_string())?;
         let descriptor: RunRestoreDescriptor =
             serde_json::from_str(&record.config_json).map_err(|error| error.to_string())?;
-        sdk_continuation_block(
+        self.sdk_continuation_block(
             &record,
             &descriptor,
-            descriptor.model_preference.as_ref(),
+            &SdkRoute::saved(&descriptor),
             SdkContinuation::InPlace,
+            SdkProject::IfResolved,
         )?;
         let history = descriptor.conversation_descriptor();
         if (record.restorable && history.restorable) || descriptor.renewable_ownership_only() {
@@ -265,11 +339,12 @@ impl AgentRuntime {
         }
         self.reject_nested_orchestrator(record, &descriptor)
             .map_err(|error| error.to_string())?;
-        sdk_continuation_block(
+        self.sdk_continuation_block(
             record,
             &descriptor,
-            descriptor.model_preference.as_ref(),
+            &SdkRoute::saved(&descriptor),
             SdkContinuation::InPlace,
+            SdkProject::IfResolved,
         )?;
         let history = descriptor.conversation_descriptor();
         if !(record.restorable && history.restorable) && !descriptor.renewable_ownership_only() {
