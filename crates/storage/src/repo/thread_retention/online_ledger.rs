@@ -58,7 +58,7 @@ pub(super) type Sink<'a> = dyn FnMut(Neighbor) -> Result<bool, StorageError> + '
 /// The value is fetched only when it fits in what is left of the byte budget when the
 /// statement starts (a longer identifier is never returned by SQLite).
 pub(super) const PARENT_SQL: &str = "SELECT octet_length(parent_run_id), \
-     CASE WHEN octet_length(parent_run_id) <= ?3 THEN parent_run_id END \
+     CASE WHEN octet_length(parent_run_id) <= ?3 THEN parent_run_id END, rowid \
      FROM usage_requests INDEXED BY idx_usage_requests_run \
      WHERE run_id = ?1 LIMIT ?2";
 /// The next distinct child of a ledger parent (first one, then the ones after `?2`).
@@ -76,13 +76,49 @@ const LANE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM lanes WHERE root_run_id = ?1
      OR EXISTS(SELECT 1 FROM thread_runs tr JOIN lanes l ON l.thread_id = tr.thread_id \
      WHERE tr.run_id = ?1)";
 
+/// A child the ledger names counts only through a row with a positive rowid, as in the
+/// statements this replaces (they paged by `rowid > 0`). The index ends in the rowid, so
+/// this is one seek however many rows the child has.
+const POSITIVE_CHILD_SQL: &str = "SELECT EXISTS(SELECT 1 FROM usage_requests \
+     INDEXED BY idx_usage_requests_parent_run \
+     WHERE parent_run_id = ?1 AND run_id = ?2 AND rowid > 0)";
+
+/// Which reading of a run's rows is wanted.
+#[derive(Clone, Copy)]
+enum Use {
+    /// The walk's fallback: every row.
+    Walk,
+    /// The family edge to the parent: rows with a positive rowid.
+    Edge,
+}
+
+#[derive(Default)]
+struct Known {
+    walk: Option<String>,
+    walk_ambiguous: bool,
+    edge: Option<String>,
+    edge_ambiguous: bool,
+}
+impl Known {
+    fn pick(&self, usage: Use) -> Check<Option<&String>> {
+        let (parent, ambiguous) = match usage {
+            Use::Walk => (&self.walk, self.walk_ambiguous),
+            Use::Edge => (&self.edge, self.edge_ambiguous),
+        };
+        if ambiguous {
+            return held("LedgerParentAmbiguous");
+        }
+        Ok(parent.as_ref())
+    }
+}
+
 pub(super) struct Ledger {
     limit_rows: u64,
     limit_bytes: u64,
     rows: u64,
     bytes: u64,
-    /// Accepted parents only; `None` is a run that has no ledger parent.
-    parents: HashMap<String, Option<String>>,
+    /// What each run's rows named, once read.
+    parents: HashMap<String, Known>,
     lanes: HashMap<String, bool>,
 }
 
@@ -121,16 +157,30 @@ impl Ledger {
         self.limit_bytes.saturating_sub(self.bytes)
     }
 
-    /// The ledger parent of `run`: `None` if no row has one, a hold if the rows name more
-    /// than one parent or a budget is spent. Each run reads the ledger once.
+    /// The ledger parent the canonical-thread walk follows for `run`: `None` if no row has
+    /// one, a hold if the rows name more than one or a budget is spent. Each run reads the
+    /// ledger once.
     pub(super) fn parent(
         &mut self,
         conn: &Connection,
         support: &mut Meter<'_>,
         run: &str,
     ) -> Check<Option<String>> {
+        self.resolve(conn, support, run, Use::Walk)
+    }
+
+    /// What one scan of a run's rows found, for both of its uses: the walk's fallback looks
+    /// at every row; the family edge only at rows with a positive rowid, as the statements
+    /// it replaces did.
+    fn resolve(
+        &mut self,
+        conn: &Connection,
+        support: &mut Meter<'_>,
+        run: &str,
+        usage: Use,
+    ) -> Check<Option<String>> {
         if let Some(known) = self.parents.get(run) {
-            let Some(parent) = known else {
+            let Some(parent) = known.pick(usage)? else {
                 return Ok(None);
             };
             let len = parent.len() as u64;
@@ -149,7 +199,9 @@ impl Ledger {
         let mut statement = conn.prepare_cached(PARENT_SQL)?;
         let mut rows =
             statement.query(params![run, sql_limit(allowed_rows), sql_limit(remaining)])?;
-        let mut first: Option<String> = None;
+        let mut known = Known::default();
+        // The first parent of the positive-rowid rows, when it is not the first of all rows.
+        let mut positive_same = false;
         while let Some(row) = rows.next()? {
             self.rows += 1;
             *support
@@ -195,18 +247,36 @@ impl Ledger {
                 return bytes_over(self.limit_bytes, used, "parent_run_id", support);
             }
             self.bytes = used;
-            match &first {
+            let positive = row.get::<_, i64>(2)? > 0;
+            match &known.walk {
                 None => {
                     observe!(Observed::Cloned { memo: false, len });
-                    first = Some(text.to_owned());
+                    known.walk = Some(text.to_owned());
                 }
-                Some(known) if known != text => return held("LedgerParentAmbiguous"),
+                Some(first) if first != text => known.walk_ambiguous = true,
                 Some(_) => {}
+            }
+            if positive {
+                match (&known.edge, positive_same) {
+                    (None, false) if known.walk.as_deref() == Some(text) => positive_same = true,
+                    (None, false) => {
+                        observe!(Observed::Cloned { memo: false, len });
+                        known.edge = Some(text.to_owned());
+                    }
+                    (None, true) => {
+                        known.edge_ambiguous |= known.walk.as_deref() != Some(text);
+                    }
+                    (Some(first), _) => known.edge_ambiguous |= first != text,
+                }
             }
         }
         drop(rows);
-        self.parents.insert(run.to_owned(), first.clone());
-        Ok(first)
+        if positive_same {
+            known.edge.clone_from(&known.walk);
+        }
+        let found = known.pick(usage)?.cloned();
+        self.parents.insert(run.to_owned(), known);
+        Ok(found)
     }
 
     /// Whether a lane owns `run`. Executing the statement is charged to the edge budget.
@@ -233,7 +303,7 @@ impl Ledger {
         if self.is_lane(conn, run, edges)? {
             return Ok(None);
         }
-        self.parent(conn, support, run)
+        self.resolve(conn, support, run, Use::Edge)
     }
 
     /// Every distinct run the ledger names `parent` as the parent of, except a lane's.
@@ -307,7 +377,18 @@ impl Ledger {
                 observe!(Observed::Cloned { memo: false, len });
                 text.to_owned()
             };
-            if !self.is_lane(conn, &child, edges)? && !sink(run_neighbor(conn, child.clone())?)? {
+            *edges += 1;
+            *support
+                .tally
+                .entry(("usage_requests", "parent_run_id"))
+                .or_default() += 1;
+            let counted: bool = conn
+                .prepare_cached(POSITIVE_CHILD_SQL)?
+                .query_row(params![parent, child], |row| row.get(0))?;
+            if counted
+                && !self.is_lane(conn, &child, edges)?
+                && !sink(run_neighbor(conn, child.clone())?)?
+            {
                 return Ok(Expansion::Stopped);
             }
             after = Some(child);

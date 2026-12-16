@@ -173,7 +173,7 @@ fn online_retention_writer_budget_measurement() {
         });
     let ledger_l: u64 = std::env::var("RETENTION_LEDGER_L")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .map(|v| v.parse().expect("RETENTION_LEDGER_L must be a number"))
         .or(default_l)
         .unwrap_or(8_192);
     let new_build = format!("{budget:?}").contains("ledger_scan_rows");

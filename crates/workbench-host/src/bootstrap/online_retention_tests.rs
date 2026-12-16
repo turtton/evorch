@@ -97,7 +97,7 @@ fn build_info() -> (bool, u64) {
         });
     let ledger_l: u64 = std::env::var("RETENTION_LEDGER_L")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .map(|v| v.parse().expect("RETENTION_LEDGER_L must be a number"))
         .or(default_l)
         .unwrap_or(8_192);
     if new_build {

@@ -142,6 +142,16 @@ fn ledger(db: &Database, run: Option<&str>, parent: Option<&str>, n: u64) {
         )
         .unwrap();
 }
+/// One ledger row with a chosen rowid.
+fn ledger_at(db: &Database, run: &str, parent: &str, rowid: i64) {
+    db.conn
+        .execute(
+            "INSERT INTO usage_requests(rowid,request_id,at_ns,provider,model,run_id,parent_run_id,status) \
+             VALUES(?1,hex(randomblob(16)),0,'p','m',?2,?3,'ok')",
+            params![rowid, run, parent],
+        )
+        .unwrap();
+}
 fn saved(db: &Database, run: &str, parent: Option<&str>) {
     db.conn
         .execute(
@@ -272,6 +282,20 @@ fn shapes() -> Vec<Shape> {
                 ledger(db, Some("c5"), Some("pz"), 2);
             },
             Some(closure_of(&["a"], &["ra", "c5", "pz"])),
+        ),
+        (
+            "ledger rows with a rowid that is not positive",
+            "a",
+            |db| {
+                // The statements this closure replaced paged by `rowid > 0`.
+                ledger_at(db, "c7", "ra", 0);
+                ledger_at(db, "c8", "ra", -4);
+                ledger_at(db, "c9", "ra", -2);
+                ledger_at(db, "c9", "ra", 7);
+                bind(db, "cm", "a");
+                ledger_at(db, "cm", "px", -1);
+            },
+            Some(closure_of(&["a"], &["ra", "c9", "cm"])),
         ),
         (
             "a chain of ledger ancestors beyond a lane root",
@@ -535,6 +559,7 @@ fn an_oversized_identifier_is_refused_per_target_without_being_returned_or_follo
 
     // (b) the ledger parent of a member is 2 MiB
     let (db, _) = fixture();
+    saved(&db, "c1", Some("ra"));
     bind(&db, "c1", "a");
     ledger(&db, Some("c1"), Some(&huge), 1);
     let over = got(&db, "a", OnlineBudget::default()).over();
