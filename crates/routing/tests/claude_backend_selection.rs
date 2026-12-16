@@ -198,15 +198,20 @@ backend = {{ type = "agent-sdk", offline_mock = {{ bundle = "{bundle}", address 
     // load: a configuration cannot point the backend at a real service.
     assert!(sdk("203.0.113.5:443", "/nix/store/x-bridge").is_err());
     assert!(sdk("127.0.0.1:9", "/home/me/bridge").is_err());
-    // `offline_mock` is required; no field spells "talk to the real service".
-    assert!(
-        parse(
-            r#"
+    // No field spells "talk to the real service": a backend without a launch of its own takes it
+    // from the sign-in, so it carries no mock and no setup of its own.
+    let bare = parse(
+        r#"
 type = "anthropic-subscription"
 backend = { type = "agent-sdk" }
-"#
-        )
-        .is_err()
+"#,
+    )
+    .unwrap();
+    let profile = ProviderProfile::try_from(("bare", &bare)).unwrap();
+    assert!(!profile.backend_explicit && profile.sdk_setup.is_none());
+    assert_eq!(
+        profile.new_run_backend,
+        Some(config::SubscriptionBackend::AgentSdk)
     );
 }
 
@@ -274,7 +279,6 @@ backend = {{ type = "agent-sdk", {fields} }}
     let mock = r#"offline_mock = { bundle = "/nix/store/x-bridge", address = "127.0.0.1:9", ca_file = "/ca.pem" }"#;
     for (case, fields) in [
         ("both launches", format!("{own}, {mock}")),
-        ("no launch", String::new()),
         (
             "a bundle outside the store",
             format!(

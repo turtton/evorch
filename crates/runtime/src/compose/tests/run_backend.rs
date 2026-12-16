@@ -118,6 +118,48 @@ async fn a_run_without_a_saved_choice_is_a_run_from_before_and_stays_native() {
     );
 }
 
+/// The model of a subscription profile loaded from `backend`, the way the core composes it.
+fn model_from_config(backend: &str) -> (RoutedModel, Requests, Requests) {
+    let loaded = config::Config::load_standalone_text(&format!(
+        "[providers.claude]\ntype = \"anthropic-subscription\"\n\
+         base_url = \"https://api.example.test\"\nmodels = [\"model-a\"]\n\
+         default_model = \"model-a\"\n{backend}\n"
+    ))
+    .unwrap();
+    let profile = ProviderProfile::try_from(("claude", &loaded.providers["claude"])).unwrap();
+    model(profile.new_run_backend.unwrap(), profile.backend_explicit)
+}
+
+// Given: a profile whose `backend` only raises `max_resident_sessions`, and a run that began on
+//        native (no saved backend choice, no SDK session record)
+// When: the run is resumed on a model loaded from that configuration
+// Then: it stays on native and is saved as native, exactly as with no `backend` at all; the
+//       limit-only table is not a choice that moves old runs. A `backend` that names its own
+//       launch is an explicit choice and still sends an old run to the SDK
+#[tokio::test]
+async fn a_limit_only_backend_does_not_move_a_run_that_began_on_native() {
+    let (model, native, sdk) =
+        model_from_config("backend = { type = \"agent-sdk\", max_resident_sessions = 4 }");
+    complete(&model, "began-on-native").await.unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (1, 0));
+    assert_eq!(
+        marker(&model.route_pins("began-on-native")),
+        [(
+            "@backend".to_owned(),
+            "local".to_owned(),
+            "native".to_owned()
+        )]
+    );
+
+    let (explicit, native, sdk) = model_from_config(
+        "backend = { type = \"agent-sdk\", live = { bundle = \"/nix/store/x\", \
+         store = \"/var/lib/evorch/claude\", \
+         expected_account = \"acct-0123456789abcdef0123456789abcdef\" } }",
+    );
+    complete(&explicit, "explicit-sdk").await.unwrap();
+    assert_eq!((sent(&native), sent(&sdk)), (0, 1));
+}
+
 // Given: a run pinned on the SDK and a reconfigured model that replaces the running one
 // When: the model is swapped and the run sends
 // Then: the run's choice carried over and the request reached the replacement's SDK client
