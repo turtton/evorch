@@ -146,6 +146,8 @@ mod host_input_tests;
 #[cfg(test)]
 mod root_only_orchestrator_tests;
 #[cfg(test)]
+mod sdk_followup_tests;
+#[cfg(test)]
 mod snapshot_conflict_tests;
 pub(crate) mod user_inbox;
 use user_inbox::UserInbox;
@@ -4078,7 +4080,7 @@ impl AgentRuntime {
                     .into(),
             });
         }
-        for target in subtree {
+        for &target in &subtree {
             if let Some(execution) =
                 cancellation::current_execution(target, &intents, &admissions, &runs)
             {
@@ -4142,10 +4144,17 @@ impl AgentRuntime {
                 paused_error = Some(error);
             }
         }
-        for execution in cancellations {
+        for execution in &cancellations {
             #[cfg(test)]
-            self.execution_hook(cancellation::HookPoint::SubtreeCollected, &execution);
-            self.cancel_execution(&execution);
+            self.execution_hook(cancellation::HookPoint::SubtreeCollected, execution);
+            self.cancel_execution(execution);
+        }
+        {
+            // A child whose `Done` kept its SDK session's copy is cancelled now: end it.
+            let runs = lock_runs(&self.shared.runs);
+            for done in cancellation::cancelled_done_targets(subtree, &runs, &cancellations) {
+                providers::provider::release_agent_sdk_run(&done.to_string());
+            }
         }
         if let Some(error) = paused_error {
             return Err(error);

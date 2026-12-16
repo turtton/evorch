@@ -318,6 +318,31 @@ pub(super) fn current_execution(
         .or_else(|| runs.get(&run).map(|r| Arc::clone(&r.execution)))
 }
 
+/// The targets whose `Done` kept an SDK session's copy for a follow-up and whose execution was
+/// just cancelled (so the follow-up is refused for good): to be released. Called with the runs
+/// lock held after the cancellation, as a publication that took the lock earlier is then
+/// already published and one that comes later sees the cancellation (see
+/// `publish_terminal_relay`). A run that is still live is not included: its own terminal
+/// publication ends its session, and a run of another incarnation is not touched.
+pub(super) fn cancelled_done_targets(
+    targets: impl IntoIterator<Item = RunId>,
+    runs: &HashMap<RunId, RunEntry>,
+    executions: &[Arc<ExecutionControl>],
+) -> Vec<RunId> {
+    targets
+        .into_iter()
+        .filter(|target| {
+            runs.get(target).is_some_and(|entry| {
+                *entry.phase_rx.borrow() == AgentRunPhase::Done
+                    && executions
+                        .iter()
+                        .any(|execution| Arc::ptr_eq(execution, &entry.execution))
+                    && super::child_renewal::followup_cancelled(entry)
+            })
+        })
+        .collect()
+}
+
 impl AgentRuntime {
     pub(crate) fn execution_snapshot(
         &self,
@@ -439,6 +464,9 @@ impl AgentRuntime {
                 );
             }
             execution.forbid_publication(false);
+            for done in cancelled_done_targets([run], &runs, std::slice::from_ref(&execution)) {
+                providers::provider::release_agent_sdk_run(&done.to_string());
+            }
             drop(runs);
             drop(admissions);
             drop(intents);
