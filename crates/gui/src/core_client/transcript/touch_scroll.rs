@@ -6,6 +6,7 @@ use egui::{Event, Id, Rect, TouchDeviceId, TouchId, TouchPhase, Ui};
 // only have two move samples, but their interval and the gap to release
 // must still be recent to distinguish a flick from lifting after a pause.
 const SPARSE_SAMPLE_WINDOW: f64 = 0.1;
+const STATIONARY_FRAMES: u8 = 2;
 
 #[derive(Clone, Copy)]
 struct Finger {
@@ -13,10 +14,15 @@ struct Finger {
     last_y: f32,
     last_time: f64,
     velocity: f32,
+    stationary_frames: u8,
 }
 
 impl Finger {
-    fn moved(&mut self, time: f64, y: f32) {
+    fn moved(&mut self, time: f64, y: f32) -> bool {
+        let moved = y != self.last_y;
+        if moved {
+            self.stationary_frames = 0;
+        }
         let elapsed = time - self.last_time;
         if elapsed > 0.0 {
             self.velocity = if elapsed <= SPARSE_SAMPLE_WINDOW {
@@ -27,6 +33,7 @@ impl Finger {
             self.last_time = time;
         }
         self.last_y = y;
+        moved
     }
 }
 
@@ -62,7 +69,9 @@ pub(super) fn prepare(
         // Don't resurrect a release from a conversation that was off screen.
         state = TouchScroll::default();
     }
-    let released_background = ctx.drag_stopped_id() == Some(scroll_id.with("area"));
+    let background = scroll_id.with("area");
+    let dragging_background = ctx.is_being_dragged(background);
+    let released_background = ctx.drag_stopped_id() == Some(background);
     let kinetic = egui::style::KineticScrollStyle::default();
     // Also stop an already coasting ScrollArea when it runs into a hard edge.
     let stopped_at_edge = !released_background
@@ -92,6 +101,7 @@ pub(super) fn prepare(
                         last_y: pos.y,
                         last_time: input.time,
                         velocity: 0.0,
+                        stationary_frames: 0,
                     });
                 }
                 Event::Touch {
@@ -117,6 +127,7 @@ pub(super) fn prepare(
                             if !cancel
                                 && released_background
                                 && native_velocity == 0.0
+                                && finger.stationary_frames < STATIONARY_FRAMES
                                 && input.time - finger.last_time <= SPARSE_SAMPLE_WINDOW
                             {
                                 state.coast = finger.velocity;
@@ -131,8 +142,13 @@ pub(super) fn prepare(
         }
         // Multiple DOM moves can be drained in one frame. Use the final position
         // since the raw touch events don't supply their individual timestamps.
-        if let (Some(finger), Some(y)) = (&mut state.finger, move_y) {
-            finger.moved(input.time, y);
+        if let Some(finger) = &mut state.finger {
+            let moved = move_y.is_some_and(|y| finger.moved(input.time, y));
+            // Missing frames mean sparse input, not stillness. Observe only
+            // actual held drag frames, once per frame, never the release.
+            if !moved && dragging_background && state.frame != frame {
+                finger.stationary_frames = finger.stationary_frames.saturating_add(1);
+            }
         }
         if input.multi_touch().is_some() {
             state.finger = None;

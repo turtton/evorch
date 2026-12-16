@@ -147,32 +147,92 @@ fn flick_into_the_bottom_stops_requesting_repaints() {
     panic!("a flick into the bottom should not keep the transcript repainting");
 }
 
-#[test]
-fn sparse_touch_flick_still_coasts_but_holding_before_release_does_not() {
-    for (release_delay, expect_coast) in [(0.061, true), (0.18, false)] {
-        let mut fixture = coarse_web();
-        frame(&mut fixture, Vec::new());
-        frame(&mut fixture, Vec::new());
-        frame(&mut fixture, finger(TouchPhase::Start, 130.0));
-        // With 61 ms between frames egui retains only two samples on release,
-        // so the normal release velocity is zero even if the finger was moving.
-        for y in [150.0, 170.0, 190.0] {
-            step(&mut fixture, 0.061, finger(TouchPhase::Move, y));
-        }
-        let start_offset = step(&mut fixture, release_delay, finger(TouchPhase::End, 190.0)).0;
-        assert_eq!(
-            fixture.ctx.input(|i| i.pointer.velocity()),
-            egui::Vec2::ZERO
-        );
-        let next_offset = frame(&mut fixture, Vec::new());
-        assert_eq!(
-            next_offset > start_offset,
-            expect_coast,
-            "the last two move samples give a coast only after a prompt release"
-        );
-        frame(&mut fixture, finger(TouchPhase::Start, 178.0));
-        frame(&mut fixture, finger(TouchPhase::Move, 181.0));
-        let stopped = frame(&mut fixture, finger(TouchPhase::End, 181.0));
-        assert_eq!(stopped, frame(&mut fixture, Vec::new()));
+fn background_swipe(move_interval: f64) -> (Fixture, f32, f32) {
+    let mut fixture = coarse_web();
+    step(&mut fixture, 0.017, Vec::new());
+    let end = step(&mut fixture, 0.017, Vec::new()).0;
+    step(&mut fixture, 0.017, finger(TouchPhase::Start, 130.0));
+    let before = [150.0, 170.0, 190.0, 210.0, 230.0]
+        .into_iter()
+        .map(|y| step(&mut fixture, move_interval, finger(TouchPhase::Move, y)).0)
+        .last()
+        .unwrap();
+    (fixture, end, before)
+}
+
+fn assert_stays_put(fixture: &mut Fixture, before: f32, end: f32, release_delay: f64) {
+    assert!(
+        before > end + 60.0,
+        "the swipe must be away from the bottom"
+    );
+    let release = step(fixture, release_delay, finger(TouchPhase::End, 230.0)).0;
+    assert_eq!(
+        fixture.ctx.input(|i| i.pointer.velocity()),
+        egui::Vec2::ZERO
+    );
+    assert!(
+        (release - before).abs() <= 1.0 / 2.6,
+        "{before} -> {release} on release"
+    );
+    for _ in 0..4 {
+        assert_eq!(release, step(fixture, 0.017, Vec::new()).0);
     }
+}
+
+#[test]
+fn held_touch_does_not_restart_at_release() {
+    let (mut fixture, end, mut before) = background_swipe(0.017);
+    for _ in 0..4 {
+        before = step(&mut fixture, 0.017, Vec::new()).0;
+    }
+    assert_stays_put(&mut fixture, before, end, 0.017);
+}
+
+#[test]
+fn observed_stillness_is_not_a_sparse_flick() {
+    let (mut fixture, end, _) = background_swipe(0.061);
+    step(&mut fixture, 0.020, Vec::new());
+    let before = step(&mut fixture, 0.020, Vec::new()).0;
+    assert_stays_put(&mut fixture, before, end, 0.021);
+}
+
+#[test]
+fn release_after_long_pause_does_not_coast() {
+    let (mut fixture, end, before) = background_swipe(0.061);
+    assert_stays_put(&mut fixture, before, end, 0.180);
+}
+
+#[test]
+fn sparse_flick_coasts_if_no_stationary_frames_preceded_release() {
+    let (mut fixture, end, before) = background_swipe(0.061);
+    let release = step(&mut fixture, 0.061, finger(TouchPhase::End, 230.0)).0;
+    assert_eq!(
+        fixture.ctx.input(|i| i.pointer.velocity()),
+        egui::Vec2::ZERO
+    );
+    assert!(end < before && before < release);
+    assert!(step(&mut fixture, 0.017, Vec::new()).0 > release);
+
+    step(&mut fixture, 0.017, finger(TouchPhase::Start, 178.0));
+    step(&mut fixture, 0.017, finger(TouchPhase::Move, 181.0));
+    let stopped = step(&mut fixture, 0.017, finger(TouchPhase::End, 181.0)).0;
+    assert_eq!(stopped, step(&mut fixture, 0.017, Vec::new()).0);
+}
+
+#[test]
+fn movement_after_a_pause_can_flick_in_the_new_direction() {
+    let (mut fixture, end, _) = background_swipe(0.061);
+    for _ in 0..3 {
+        step(&mut fixture, 0.017, Vec::new());
+    }
+    for y in [220.0, 210.0, 200.0] {
+        step(&mut fixture, 0.061, finger(TouchPhase::Move, y));
+    }
+    let release = step(&mut fixture, 0.061, finger(TouchPhase::End, 200.0)).0;
+    assert_eq!(
+        fixture.ctx.input(|i| i.pointer.velocity()),
+        egui::Vec2::ZERO
+    );
+    let next = step(&mut fixture, 0.017, Vec::new()).0;
+    assert!(end < next && next < release);
 }
