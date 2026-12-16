@@ -1256,6 +1256,43 @@ fn exploration_resumes_across_calls_with_a_small_budget() {
 }
 
 #[test]
+fn exploration_with_tiny_budgets_settles_a_family_with_duplicate_ledger_children() {
+    for max_edges in [1, 2, 3] {
+        let f = Fixture::new();
+        f.thread("A", None, Some("root"), None);
+        f.run("root", None, Some("A"), "chat:Worker:A");
+        f.thread("LT", None, Some("lroot"), None);
+        f.lane("lane-1", "LT", 0);
+        f.run("lroot", None, Some("LT"), "lane root");
+        for child in ["u1", "u2", "u3", "lroot"] {
+            for copy in 0..3 {
+                f.conn
+                    .execute(
+                        "INSERT INTO usage_requests(request_id, at_ns, provider, model, run_id, \
+                         parent_run_id, status) VALUES (?1, 1, 'p', 'm', ?2, 'root', 'ok')",
+                        params![format!("{child}-{copy}"), child],
+                    )
+                    .unwrap();
+            }
+        }
+        let database = f.database();
+        let input = sidebar(&["A"], &["LT"]);
+        let states = settle(&database, &input, &policy(), ExploreBudget { max_edges });
+        match &states[0].1 {
+            FamilyState::Explored { threads, runs } => {
+                assert_eq!(threads, &["A"], "max_edges {max_edges}");
+                assert_eq!(runs, &["root", "u1", "u2", "u3"], "max_edges {max_edges}");
+            }
+            other => panic!("max_edges {max_edges}: {other:?}"),
+        }
+        assert!(matches!(
+            finalize(&database, "A", &input),
+            FinalizeOutcome::Confirmed(_)
+        ));
+    }
+}
+
+#[test]
 fn colliding_families_merge_under_the_smaller_key() {
     // Given: two archived threads that only meet through a shared run.
     let f = Fixture::new();

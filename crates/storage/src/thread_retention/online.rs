@@ -9,6 +9,9 @@ pub struct OnlineBudget {
     pub tasks: usize,
     pub side_effect_rows: usize,
     pub side_effect_bytes: u64,
+    /// Usage-ledger rows one closure evaluation may examine to resolve run parents
+    /// (reverse links and walk fallbacks); each run is read at most once per evaluation.
+    pub ledger_scan_rows: u64,
 }
 impl Default for OnlineBudget {
     fn default() -> Self {
@@ -18,6 +21,7 @@ impl Default for OnlineBudget {
             tasks: 256,
             side_effect_rows: 1_024,
             side_effect_bytes: 1024 * 1024,
+            ledger_scan_rows: 16_384,
         }
     }
 }

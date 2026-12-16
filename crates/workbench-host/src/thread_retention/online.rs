@@ -397,6 +397,33 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_budget_waits_a_day_but_an_ambiguous_ledger_parent_is_asked_again() {
+        let mut c = AutoArchiveCoordinator::new(
+            storage::StorageConfig::default(),
+            PathBuf::new(),
+            AutoArchivePolicy::default(),
+        );
+        let mut report = RetentionReport::default();
+        let at = 5 * NANOS_PER_DAY;
+        c.online_hold("scan", "LedgerScanBudget", at, &mut report);
+        c.online_hold("ambiguous", "LedgerParentAmbiguous", at, &mut report);
+        assert_eq!(c.waiting_budget_hold("scan", at), Some("LedgerScanBudget"));
+        assert_eq!(
+            c.waiting_budget_hold("scan", at + NANOS_PER_DAY - 1),
+            Some("LedgerScanBudget")
+        );
+        assert_eq!(c.waiting_budget_hold("scan", at + NANOS_PER_DAY), None);
+        assert_eq!(c.waiting_budget_hold("ambiguous", at), None);
+        assert!(!c.budget_holds.contains_key("ambiguous"));
+        assert_eq!(
+            c.logged_holds.get("ambiguous").map(|(reason, _)| *reason),
+            Some("LedgerParentAmbiguous")
+        );
+        assert_eq!(report.holds.get("LedgerScanBudget"), Some(&1));
+        assert_eq!(report.holds.get("LedgerParentAmbiguous"), Some(&1));
+    }
+
+    #[test]
     fn a_budget_hold_waits_a_day_of_tick_time_and_is_then_evaluated_again() {
         let mut c = AutoArchiveCoordinator::new(
             storage::StorageConfig::default(),
