@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { until, withChromium } from './chromium.mjs';
 import { rowCounts, startFixture } from './fixture.mjs';
 import { markdown, summarize } from './report.mjs';
-import { matchTouchMotion, scrollDisplacement, verifyScroll } from './scroll.mjs';
+import { matchTouchMotion, measureCoast, scrollDisplacement, verifyScroll } from './scroll.mjs';
 import { measureThreadList, threadListMarkdown } from './thread-list.mjs';
 
 const width = 412, height = 915, keyCount = 15, commitCount = 15;
@@ -188,7 +188,7 @@ function instrument(threadList, interactionPipeline) {
   }
   for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
     window.addEventListener(type, event => {
-      if (!['scroll', 'verify-scroll', 'flick', 'observe-flick'].includes(sample.phase)) return;
+      if (!['scroll', 'verify-scroll', 'flick', 'observe-flick', 'flick-at-end'].includes(sample.phase)) return;
       sample.touches.push({
         type, phase: sample.phase === 'observe-flick' ? 'flick' : sample.phase,
         t: performance.now(), stamp: event.timeStamp,
@@ -352,28 +352,58 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
         send('touchend', 620);
         for (let i = 0; i < 6; i++) await frame();
         send('touchstart', 530);
-        for (let i = 0; i < 3; i++) await frame();
-        send('touchend', 530);
+        for (const y of [532, 535]) {
+          await frame();
+          send('touchmove', y);
+        }
+        await frame();
+        send('touchend', 535);
         for (let i = 0; i < 9; i++) await frame();
         webPerf.phase = null;
       })()`);
       const events = await page.js("webPerf.touches.filter(e => e.phase === 'flick')");
       const lifted = events.find(e => e.type === 'touchend')?.t;
       const tap = events.filter(e => e.type === 'touchstart')[1]?.t;
-      if (!Number.isFinite(lifted) || !Number.isFinite(tap)) throw new Error('Missing flick or tap');
+      const tapped = events.filter(e => e.type === 'touchend')[1]?.t;
+      if (![lifted, tap, tapped].every(Number.isFinite)) throw new Error('Missing flick or tap');
       flickMotion = matchStrips(await page.js('webPerf.scrollMotion.splice(0)'));
       const after = (start, end) => flickMotion.filter(p => p.start >= start && p.t < end);
       const released = after(lifted, tap);
-      const stopped = after(tap, Infinity);
-      const travel = frames => frames
-        .slice(1) // the first frame can still show a delta integrated before this event
-        .reduce((sum, p) => sum + Math.abs(p.px ?? 0) / dpr, 0);
+      const stopped = after(tapped, Infinity);
+      const flickFrames = await page.js("webPerf.frames.filter(f => f.draws && ['flick', 'observe-flick'].includes(f.phase))");
+      const liftRaf = flickFrames.find(f => f.start >= lifted)?.start;
       flick = {
-        afterReleaseCssPx: travel(released), afterTapCssPx: travel(stopped),
-        unclassified: [...released.slice(1), ...stopped.slice(1)].filter(p => p.px === null).length,
+        release: measureCoast(released, dpr), tap: measureCoast(stopped, dpr), events,
+        preLiftDrawingRafs: flickFrames.filter(f => f.start < lifted).map(f => f.start),
+        liftRaf, preLiftDrawingRafsWithin100Ms: flickFrames.filter(f => f.start < lifted && f.start >= liftRaf - 100).length,
       };
       await wheelToEnd();
       await sleep(900);
+      // At the bottom, a swipe further toward the end must not keep drawing.
+      // Use a separate capture without readback, which can itself change the release speed.
+      flick.atEnd = await page.js(`(async () => {
+        webPerf.phase = 'flick-at-end';
+        const canvas = document.getElementById('evorch-canvas');
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        const send = (type, y) => {
+          const p = new Touch({ identifier: 1, target: canvas, clientX: 156, clientY: y });
+          const touches = type === 'touchend' ? [] : [p];
+          canvas.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches, changedTouches: [p] }));
+        };
+        send('touchstart', 620);
+        for (let i = 1; i <= 8; i++) {
+          await frame();
+          send('touchmove', 620 - 20 * i);
+        }
+        await frame();
+        send('touchend', 460);
+        const lift = webPerf.touches.at(-1).t;
+        const observationMs = 4200;
+        await new Promise(resolve => setTimeout(resolve, observationMs));
+        const draws = webPerf.frames.filter(f => f.phase === 'flick-at-end' && f.draws && f.start >= lift);
+        webPerf.phase = null;
+        return { observationMs, drawingRafs: draws.length, lastDrawMs: draws.length ? draws.at(-1).end - lift : null };
+      })()`);
     }
 
     const onTrace = ({ value }) => traceEvents.push(...value);

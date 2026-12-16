@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { matchTouchMotion, scrollDisplacement, verifyScroll } from './scroll.mjs';
+import { matchTouchMotion, measureCoast, scrollDisplacement, verifyScroll } from './scroll.mjs';
+
+test('coast samples measure only classified movement after the first drawing RAF', () => {
+  assert.deepEqual(measureCoast([{ px: 20 }, { px: -4 }, { px: 6 }, { px: null }], 2), {
+    cssPx: 5, drawingRafs: 4, classified: 2, unclassified: 1,
+  });
+  assert.deepEqual(measureCoast([{ px: 20 }, { px: 0 }], 2), {
+    cssPx: 0, drawingRafs: 2, classified: 1, unclassified: 0,
+  });
+  assert.deepEqual(measureCoast([{ px: 20 }, { px: null }], 2), {
+    cssPx: null, drawingRafs: 2, classified: 0, unclassified: 1,
+  });
+});
 
 test('recognizes content translation in either direction, not a static or repainted strip', () => {
   const columns = 4, height = 180;

@@ -36,6 +36,7 @@ pub(super) mod explain;
 pub(super) mod read_image;
 mod selection;
 mod shell_output;
+mod touch_scroll;
 mod window;
 #[cfg(test)]
 pub(super) use window::{Metrics as WindowMetrics, metrics as window_metrics};
@@ -485,6 +486,11 @@ pub(super) fn render_transcript(
         };
     }
     let coarse_web = web_shell::coarse_pointer(ui.ctx());
+    let drag_memory = transcript_id.with("drag-viewport");
+    let previous_scroll = coarse_web
+        .then(|| ui.data(|data| data.get_temp::<(egui::Id, f32, f32)>(drag_memory)))
+        .flatten();
+    let stable_layout = !data_changed && moved_offset.is_none() && switched.is_none();
     let scroll_style = if coarse_web {
         // Hit testing uses the previous pass's widgets. Waiting for egui's
         // first touch leaves no drag target for that first press.
@@ -493,18 +499,18 @@ pub(super) fn render_transcript(
             ..Default::default()
         });
         let style = ui.style().clone();
-        let pressed = ui.input(|input| {
-            input.raw.events.iter().any(|event| {
-                matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. }
-                    if area.contains(*pos))
-            })
-        });
-        // A new finger must stop a coast even if a child owns the press.
-        ui.spacing_mut().scroll.kinetic.decay_time = if pressed {
+        let (stop_native, coast_offset) =
+            touch_scroll::prepare(ui, transcript_id, area, previous_scroll, stable_layout);
+        ui.spacing_mut().scroll.kinetic.decay_time = if stop_native {
             0.0
         } else {
             egui::style::KineticScrollStyle::default().decay_time
         };
+        if let Some(offset) = coast_offset {
+            // An inward coast can leave the bottom even if the drag ended right on it.
+            // ScrollArea reestablishes sticking when the resulting offset is at the end.
+            scroll = scroll.stick_to_bottom(false).vertical_scroll_offset(offset);
+        }
         Some(style)
     } else {
         None
@@ -512,32 +518,32 @@ pub(super) fn render_transcript(
     // egui 0.38 integrates a drag before drawing, but passes the old rectangle
     // to the contents. Place the contents at the same in-bounds offset that
     // egui is about to store; the area still owns the drag and release velocity.
-    let drag_memory = transcript_id.with("drag-viewport");
-    let drag = (coarse_web && !data_changed && moved_offset.is_none() && switched.is_none())
-        .then(|| ui.data(|data| data.get_temp::<(egui::Id, f32, f32)>(drag_memory)))
-        .flatten()
-        .and_then(|(id, previous, max)| {
-            // Match ScrollArea's background drag, not the scrollbar or a
-            // draggable widget nested in the transcript.
-            ui.ctx().is_being_dragged(id.with("area")).then(|| {
-                let delta = ui.input(|i| {
-                    if i.raw.events.iter().any(|event| {
-                        matches!(
-                            event,
-                            egui::Event::Touch {
-                                phase: egui::TouchPhase::Move,
-                                ..
-                            }
-                        )
-                    }) {
-                        i.pointer.delta().y
-                    } else {
-                        0.0
-                    }
-                });
-                (delta, previous, max)
-            })
-        });
+    let drag =
+        stable_layout
+            .then_some(previous_scroll)
+            .flatten()
+            .and_then(|(id, previous, max)| {
+                // Match ScrollArea's background drag, not the scrollbar or a
+                // draggable widget nested in the transcript.
+                ui.ctx().is_being_dragged(id.with("area")).then(|| {
+                    let delta = ui.input(|i| {
+                        if i.raw.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Touch {
+                                    phase: egui::TouchPhase::Move,
+                                    ..
+                                }
+                            )
+                        }) {
+                            i.pointer.delta().y
+                        } else {
+                            0.0
+                        }
+                    });
+                    (delta, previous, max)
+                })
+            });
     let mut units = window::Layout::new(ui, transcript_id, &mut view);
     let find_mode = transcript_id.with("window-find-mode");
     let mode_changed = ui.data_mut(|data| {

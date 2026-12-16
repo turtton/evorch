@@ -38,6 +38,16 @@ export function verifyScroll(samples, dpr) {
   return proof;
 }
 
+export function measureCoast(frames, dpr) {
+  // The first drawing RAF may still show a delta integrated before release.
+  const samples = frames.slice(1);
+  const classified = samples.filter(p => p.px !== null);
+  return {
+    cssPx: classified.length ? classified.reduce((sum, p) => sum + Math.abs(p.px) / dpr, 0) : null,
+    drawingRafs: frames.length, classified: classified.length, unclassified: samples.length - classified.length,
+  };
+}
+
 // A drawing RAF may consume multiple moves. Credit a translated frame only
 // to the newest preceding move, never to a release or twice to the same move.
 export function matchTouchMotion(events, motion) {

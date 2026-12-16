@@ -150,7 +150,7 @@ export function markdown(results) {
     'Build', 'Fixture', 'CPU', 'Stimulus RAF ms p50/p95', 'Motion check (up/down frames)', 'Paints/key p50/p95',
     'Key→Blink ms p50/p95', 'Key→canvas ms p50/p95', 'Paints / 15 commits', 'Commit→canvas ms p50/p95',
     'Idle paints', 'Startup POSTs', 'POST req / resp B', 'Asset / snapshot B',
-    'Move→motion ms p50/p95', 'Flick / after tap CSS px',
+    'Move→motion ms p50/p95', 'Flick / after tap CSS px (samples)',
   ];
   const line = fields => `| ${fields.join(' | ')} |`;
   return [
@@ -164,7 +164,9 @@ export function markdown(results) {
       `${n(r.startup.postRequestBytes)} / ${n(r.startup.postResponseBytes)}`,
       `${n(r.startup.assetBytes)} / ${n(r.startup.snapshotBytes)}`,
       r.scroll.touchToMotion ? p(r.scroll.touchToMotion, r.scroll.touchMoves) : '—',
-      r.scroll.flick ? `${r.scroll.flick.afterReleaseCssPx.toFixed(1)} / ${r.scroll.flick.afterTapCssPx.toFixed(1)}` : '—',
+      r.scroll.flick ? [r.scroll.flick.release, r.scroll.flick.tap].map(
+        ({ cssPx, classified }) => `${cssPx?.toFixed(1) ?? 'unobserved'} (${classified})`
+      ).join(' / ') : '—',
     ])),
     '',
   ].join('\n');
