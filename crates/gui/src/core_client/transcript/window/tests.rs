@@ -15,6 +15,7 @@ use crate::core_client::{
 };
 
 mod selection;
+mod touch;
 
 pub(super) fn comparison_id() -> Id {
     Id::unique("compare transcript unit layouts")

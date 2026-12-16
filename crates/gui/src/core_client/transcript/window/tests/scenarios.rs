@@ -841,10 +841,20 @@ fn t1_t3_wheel_thumb_and_touch_fling_match_full_layout_during_resize_and_idle() 
                 );
             }
         }
-        for _ in 0..72 {
+        // Let the coast settle on egui's clock, independent of test runtime.
+        // Physics caps each step at 100 ms; forty steps at that size bring
+        // even this gesture's fastest velocity below a half-point of travel.
+        let advance = |window: &mut Fixture, full: &mut Fixture, i| {
+            window.time = Some(10.0 + f64::from(i) * 0.1);
+            full.time = window.time;
+        };
+        for i in 0..40 {
+            advance(&mut window, &mut full, i);
             step(&mut window, &mut full, Vec::new());
         }
+        advance(&mut window, &mut full, 40);
         let (idle_a, _) = step(&mut window, &mut full, Vec::new());
+        advance(&mut window, &mut full, 41);
         let (idle_b, _) = step(&mut window, &mut full, Vec::new());
         assert!(
             (idle_b.pass.as_ref().unwrap().origin - settled_origin).abs() > 25.0,

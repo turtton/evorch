@@ -33,7 +33,41 @@ export function verifyScroll(samples, dpr) {
   const travel = steps => Math.abs(steps.reduce((total, { px }) => total + px, 0)) / dpr;
   const proof = { samples: samples.length, up: up.length, down: down.length, upCssPx: travel(up), downCssPx: travel(down) };
   if (Math.min(proof.up, proof.down) < 3 || Math.min(proof.upCssPx, proof.downCssPx) < 48) {
-    throw new Error(`Wheel input did not visibly scroll the transcript in both directions: ${JSON.stringify(proof)}`);
+    throw new Error(`Input did not visibly scroll the transcript in both directions: ${JSON.stringify(proof)}`);
   }
   return proof;
+}
+
+// A drawing RAF may consume multiple moves. Credit a translated frame only
+// to the newest preceding move, never to a release or twice to the same move.
+export function matchTouchMotion(events, motion) {
+  const samples = [];
+  let i = 0, move, earlierFrames = 0, gesture = 0;
+  const moved = new Set();
+  for (const frame of motion) {
+    while (i < events.length && events[i].t <= frame.start) {
+      const event = events[i++];
+      if (event.type === 'touchstart') gesture++;
+      move = event.type === 'touchmove' ? event : undefined;
+      earlierFrames = 0;
+    }
+    if (move && frame.px) {
+      moved.add(gesture);
+      samples.push({
+        latency: frame.t - move.stamp,
+        dispatch: move.t - move.stamp,
+        handlerToMotion: frame.t - move.t,
+        earlierFrames,
+      });
+      move = undefined;
+    } else if (move) {
+      earlierFrames++;
+    }
+  }
+  return {
+    moves: events.filter(e => e.type === 'touchmove').length,
+    gestures: events.filter(e => e.type === 'touchstart').length,
+    moved: [...moved],
+    samples,
+  };
 }

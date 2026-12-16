@@ -18,17 +18,20 @@ export function summarize(raw, trace) {
   const commitFrames = frames('commits');
   const keys = raw.browser.keys.filter(event => event.type === 'keydown');
   const { origin, events } = traceWindow(raw, trace, 'input');
-  const blink = events.filter(event => event.name === 'Paint' && event.ph === 'X')
+  const blink = events.filter(event =>
+    event.name === 'Paint' && event.ph === 'X' && event.args?.data?.nodeName === 'TEXTAREA')
     .map(event => ({ start: (event.ts - origin) / 1000, end: (event.ts + event.dur - origin) / 1000 }))
     .sort((a, b) => a.start - b.start);
-  const paints = [], canvasLatencies = [], blinkLatencies = [];
+  const paints = [], canvasLatencies = [], blinkLatencies = [], blinkBeforeCanvas = [];
   for (const [i, key] of keys.entries()) {
     const end = keys[i + 1]?.t ?? raw.windows.input[1];
     const inWindow = frame => frame.start >= key.t && frame.end <= end;
     const matching = input.filter(inWindow);
     paints.push(matching.length);
     canvasLatencies.push(matching[0]?.end - key.t);
-    blinkLatencies.push(blink.find(inWindow)?.end - key.t);
+    const paint = blink.find(inWindow);
+    blinkLatencies.push(paint?.end - key.t);
+    if (paint && matching[0]) blinkBeforeCanvas.push(paint.end <= matching[0].start);
   }
   const commits = raw.browser.commits ?? [];
   const commitLatencies = commits.map((event, i) => {
@@ -44,10 +47,18 @@ export function summarize(raw, trace) {
       paintedRafMs: percentile(scroll.map(frame => frame.end - frame.start)),
       gapMs: percentile(scroll.slice(1).map((frame, i) => frame.timestamp - scroll[i].timestamp)),
       touchTargets: [...new Set(raw.browser.touches.map(touch => touch.target))],
+      touchToMotion: raw.touchLatency && percentile(raw.touchLatency.samples.map(sample => sample.latency)),
+      touchDispatch: raw.touchLatency && percentile(raw.touchLatency.samples.map(sample => sample.dispatch)),
+      touchHandlerToMotion: raw.touchLatency && percentile(raw.touchLatency.samples.map(sample => sample.handlerToMotion)),
+      beforeMotion: raw.touchLatency && percentile(raw.touchLatency.samples.map(sample => sample.earlierFrames)),
+      touchMoves: raw.touchLatency?.moves,
+      gestures: raw.touchLatency && { total: raw.touchLatency.gestures, moved: raw.touchLatency.moved },
+      flick: raw.flick,
     },
     input: {
       keys: keys.length, paintsPerKey: paints, paints: percentile(paints),
       keyToCanvasMs: percentile(canvasLatencies), keyToBlinkMs: percentile(blinkLatencies),
+      blinkBeforeCanvas: blinkBeforeCanvas.filter(Boolean).length,
     },
     commits: {
       events: raw.commitCount,
@@ -74,6 +85,7 @@ export function markdown(results) {
     'Build', 'Fixture', 'CPU', 'Stimulus RAF ms p50/p95', 'Motion check (up/down frames)', 'Paints/key p50/p95',
     'Key→Blink ms p50/p95', 'Key→canvas ms p50/p95', 'Paints / 15 commits', 'Commit→canvas ms p50/p95',
     'Idle paints', 'Startup POSTs', 'POST req / resp B', 'Asset / snapshot B',
+    'Move→motion ms p50/p95', 'Flick / after tap CSS px',
   ];
   const line = fields => `| ${fields.join(' | ')} |`;
   return [
@@ -86,6 +98,8 @@ export function markdown(results) {
       r.commits.paints, p(r.commits.eventToCanvasMs, r.commits.events), r.idle.paints, r.startup.posts,
       `${n(r.startup.postRequestBytes)} / ${n(r.startup.postResponseBytes)}`,
       `${n(r.startup.assetBytes)} / ${n(r.startup.snapshotBytes)}`,
+      r.scroll.touchToMotion ? p(r.scroll.touchToMotion, r.scroll.touchMoves) : '—',
+      r.scroll.flick ? `${r.scroll.flick.afterReleaseCssPx.toFixed(1)} / ${r.scroll.flick.afterTapCssPx.toFixed(1)}` : '—',
     ])),
     '',
   ].join('\n');

@@ -6,14 +6,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { until, withChromium } from './chromium.mjs';
 import { rowCounts, startFixture } from './fixture.mjs';
 import { markdown, summarize } from './report.mjs';
-import { scrollDisplacement, verifyScroll } from './scroll.mjs';
+import { matchTouchMotion, scrollDisplacement, verifyScroll } from './scroll.mjs';
 import { measureThreadList, threadListMarkdown } from './thread-list.mjs';
 
-const width = 412, height = 915, dpr = 2.6, keyCount = 15, commitCount = 15;
+const width = 412, height = 915, keyCount = 15, commitCount = 15;
 const composer = '[data-evorch-field=composer]';
 
 // Runs before the application script in the fixture page. No product code is patched.
-function instrument(displacement, threadList) {
+function instrument(threadList) {
   const sample = window.webPerf = {
     frames: [], keys: [], commits: [], touches: [], errors: [], wasm: [], firstDraw: null,
     resizeFallback: false, phase: null, scrollMotion: [],
@@ -70,8 +70,8 @@ function instrument(displacement, threadList) {
     }, { capture: true });
   }
 
-  let frame, probes = [], canvasContext, previousStrip;
-  const measureMotion = () => {
+  let frame, probes = [], canvasContext;
+  const measureMotion = (current) => {
     // Read the same interior strip after each draw. readPixels synchronizes
     // with the GPU, so do this only in the untimed motion verification phase.
     const gl = canvasContext;
@@ -89,9 +89,8 @@ function instrument(displacement, threadList) {
         strip[row * columns + col] = sum / (columnWidth / 2);
       }
     }
-    const px = previousStrip ? displacement(previousStrip, strip, columns) : null;
-    previousStrip = strip;
-    sample.scrollMotion.push({ t: performance.now(), px });
+    // Match the pixels offline to avoid charging the search to later RAFs.
+    sample.scrollMotion.push({ start: current.start, t: current.end, strip: btoa(String.fromCharCode(...strip)), columns });
   };
   const counters = () => probes.map(([, global]) => global.value);
   const raf = window.requestAnimationFrame;
@@ -106,7 +105,7 @@ function instrument(displacement, threadList) {
         current.end = performance.now();
         if (before) current.counters = Object.fromEntries(probes.map(([name, global], i) => [name, global.value - before[i]]));
         sample.frames.push(current);
-        if (current.draws && current.phase === 'verify-scroll') measureMotion();
+        if (current.draws && ['verify-scroll', 'observe-flick'].includes(current.phase)) measureMotion(current);
         frame = null;
       }
     });
@@ -164,12 +163,28 @@ function instrument(displacement, threadList) {
   }
   for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
     window.addEventListener(type, event => {
-      if (sample.phase === 'scroll') sample.touches.push({ type, target: event.target.id || event.target.tagName });
+      if (!['scroll', 'verify-scroll', 'flick', 'observe-flick'].includes(sample.phase)) return;
+      sample.touches.push({
+        type, phase: sample.phase === 'observe-flick' ? 'flick' : sample.phase,
+        t: performance.now(), stamp: event.timeStamp,
+        target: event.target.id || event.target.tagName,
+      });
     }, { capture: true, passive: true });
   }
 }
 
+function matchStrips(frames) {
+  let previous;
+  return frames.map(({ strip, columns, ...frame }) => {
+    const current = Buffer.from(strip, 'base64');
+    const px = previous ? scrollDisplacement(previous, current, columns) : null;
+    previous = current;
+    return { ...frame, px };
+  });
+}
+
 async function measure(cdp, fixture, rate, rows, options, prefix) {
+  const { dpr } = options;
   const page = await cdp.freshPage();
   const cleanup = [];
   const traceEvents = [], profiles = {}, windows = {};
@@ -184,7 +199,7 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     await page.call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await page.call('Emulation.setCPUThrottlingRate', { rate });
     await page.call('Page.addScriptToEvaluateOnNewDocument', {
-      source: `(${instrument.toString()})(${scrollDisplacement.toString()}, ${Boolean(fixture.threadCount)})`,
+      source: `(${instrument.toString()})(${Boolean(fixture.threadCount)})`,
     });
     await page.call('Page.navigate', { url: fixture.url });
 
@@ -252,32 +267,85 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
       const { data } = await page.call('Page.captureScreenshot', { format: 'png' });
       await writeFile(`${prefix}.png`, Buffer.from(data, 'base64'));
     }
+    const verifiedTouch = options.scrollInput === 'verified-touch';
+    const touch = (type, y) => page.call('Input.dispatchTouchEvent', {
+      type, touchPoints: y === undefined ? [] : [{ x: 156, y, id: 1 }],
+    });
     const scrollStimulus = async () => {
       for (let i = 0; i < 8; i++) {
-        const from = i % 2 ? 695 : 550;
-        const delta = i % 2 ? -145 : 145;
-        const touch = (type, y) => page.call('Input.dispatchTouchEvent', {
-          type, touchPoints: y === undefined ? [] : [{ x: 156, y, id: 1 }],
-        });
-        if (options.scrollInput === 'touch') await touch('touchStart', from);
+        const [top, bottom] = verifiedTouch ? [460, 640] : [550, 695];
+        const from = i % 2 ? bottom : top, delta = i % 2 ? top - bottom : bottom - top;
+        if (options.scrollInput !== 'wheel') await touch('touchStart', from);
         for (let step = 1; step <= 12; step++) {
-          if (options.scrollInput === 'touch') await touch('touchMove', Math.round(from + delta * step / 12));
+          if (options.scrollInput !== 'wheel') await touch('touchMove', Math.round(from + delta * step / 12));
           else await wheel(i % 2 ? 34 : -34);
           await sleep(12);
         }
-        if (options.scrollInput === 'touch') await touch('touchEnd');
-        await sleep(140);
+        if (verifiedTouch) await sleep(180); // steady drag: lift only after coming to a rest
+        if (options.scrollInput !== 'wheel') await touch('touchEnd');
+        await sleep(verifiedTouch ? 220 : 140);
       }
     };
-    let scrollProof = null;
-    if (options.scrollInput === 'wheel') {
+    let scrollProof = null, verifiedMotion = null, touchLatency = null, flick = null, flickMotion = null;
+    if (options.scrollInput !== 'touch') {
       await page.js("webPerf.phase = 'verify-scroll'");
       try {
         await scrollStimulus();
-        scrollProof = verifyScroll(await page.js('webPerf.scrollMotion'), dpr);
+        verifiedMotion = matchStrips(await page.js('webPerf.phase = null; webPerf.scrollMotion.splice(0)'));
+        scrollProof = verifyScroll(verifiedMotion, dpr);
+        if (verifiedTouch) {
+          const events = await page.js("webPerf.touches.filter(e => e.phase === 'verify-scroll')");
+          touchLatency = matchTouchMotion(events, verifiedMotion);
+        }
       } finally {
         await page.js('webPerf.phase = null');
       }
+      await wheelToEnd();
+      await sleep(900);
+    }
+    if (verifiedTouch) {
+      // CDP round trips can leave >100ms between synthetic moves under
+      // throttling. For the coast check drive the same DOM handlers with one
+      // touch sample per RAF instead, so egui observes a deliberate flick.
+      await page.js(`(async () => {
+        webPerf.phase = 'flick';
+        const canvas = document.getElementById('evorch-canvas');
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        const send = (type, y) => {
+          const p = new Touch({ identifier: 1, target: canvas, clientX: 156, clientY: y });
+          const touches = type === 'touchend' ? [] : [p];
+          canvas.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches, changedTouches: [p] }));
+        };
+        send('touchstart', 460);
+        for (let i = 1; i <= 8; i++) {
+          await frame();
+          send('touchmove', 460 + 20 * i);
+        }
+        await frame();
+        webPerf.phase = 'observe-flick';
+        send('touchend', 620);
+        for (let i = 0; i < 6; i++) await frame();
+        send('touchstart', 530);
+        for (let i = 0; i < 3; i++) await frame();
+        send('touchend', 530);
+        for (let i = 0; i < 9; i++) await frame();
+        webPerf.phase = null;
+      })()`);
+      const events = await page.js("webPerf.touches.filter(e => e.phase === 'flick')");
+      const lifted = events.find(e => e.type === 'touchend')?.t;
+      const tap = events.filter(e => e.type === 'touchstart')[1]?.t;
+      if (!Number.isFinite(lifted) || !Number.isFinite(tap)) throw new Error('Missing flick or tap');
+      flickMotion = matchStrips(await page.js('webPerf.scrollMotion.splice(0)'));
+      const after = (start, end) => flickMotion.filter(p => p.start >= start && p.t < end);
+      const released = after(lifted, tap);
+      const stopped = after(tap, Infinity);
+      const travel = frames => frames
+        .slice(1) // the first frame can still show a delta integrated before this event
+        .reduce((sum, p) => sum + Math.abs(p.px ?? 0) / dpr, 0);
+      flick = {
+        afterReleaseCssPx: travel(released), afterTapCssPx: travel(stopped),
+        unclassified: [...released.slice(1), ...stopped.slice(1)].filter(p => p.px === null).length,
+      };
       await wheelToEnd();
       await sleep(900);
     }
@@ -333,7 +401,8 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     if (browser.keys.filter(e => e.type === 'keydown').length !== keyCount ||
         browser.keys.filter(e => e.type === 'input').length !== keyCount ||
         browser.keys.at(-1)?.length !== keyCount ||
-        (options.scrollInput === 'touch' && browser.touches.filter(e => e.type === 'touchstart').length !== 8)) {
+      (options.scrollInput !== 'wheel' &&
+        browser.touches.filter(e => e.phase === 'scroll' && e.type === 'touchstart').length !== 8)) {
       throw new Error('Not all synthetic key/touch events reached the measured page');
     }
     if (browser.commits.length !== commitIds.length ||
@@ -343,7 +412,8 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     const raw = {
       digest: fixture.digest, diagnostic: fixture.diagnostic, rows, rate, viewport: start.viewport, canvas: start.canvas,
       startup, afterStartupRequests: fixture.requests.slice(startup.requests.length),
-      keyCount, commitCount, scrollInput: options.scrollInput, scrollProof, windows, browser, profiles,
+      keyCount, commitCount, scrollInput: options.scrollInput, scrollProof, verifiedMotion, touchLatency, flick, flickMotion,
+      windows, browser, profiles,
     };
     await writeFile(`${prefix}.json`, JSON.stringify(raw));
     await writeFile(`${prefix}.trace.json`, JSON.stringify({ traceEvents }));
@@ -365,13 +435,15 @@ async function main() {
     out: { type: 'string' }, chromium: { type: 'string', default: 'chromium' },
     fixture: { type: 'string', multiple: true }, cpu: { type: 'string', multiple: true },
     protocol: { type: 'string', default: '56' }, 'base-protocol': { type: 'string' }, 'no-sandbox': { type: 'boolean' },
+    dpr: { type: 'string', default: '2.6' },
     'scroll-input': { type: 'string', default: 'wheel' },
     'cpu-profile': { type: 'boolean' }, screenshots: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (args.help) {
     console.log(`Usage: node scripts/web-perf/profile.mjs (--dist DIR | --base DIR --head DIR) --out NEW_DIR
-  [--fixture control50|replay250|replay1000|list500|list2000] [--cpu 4|6] (repeatable)
-  [--scroll-input wheel|touch] [--chromium EXE] [--no-sandbox] [--protocol N] [--base-protocol N] [--cpu-profile] [--screenshots]`);
+  [--fixture control50|replay250|replay1000|list500|list2000] [--cpu 1|4|6] (repeatable)
+  [--scroll-input wheel|touch|verified-touch] [--dpr 1|2.6] [--chromium EXE] [--no-sandbox]
+  [--protocol N] [--base-protocol N] [--cpu-profile] [--screenshots]`);
     return;
   }
   const builds = args.dist ? [['single', args.dist]] : [['base', args.base], ['head', args.head]];
@@ -381,16 +453,19 @@ async function main() {
   const fixtures = args.fixture ?? ['control50', 'replay250'];
   const listFixtures = { list500: 500, list2000: 2000 };
   const rates = (args.cpu ?? ['4', '6']).map(Number);
+  const dpr = Number(args.dpr);
   const protocol = Number(args.protocol);
   const baseProtocol = Number(args['base-protocol'] ?? args.protocol);
   const scrollInput = args['scroll-input'];
-  if (!['wheel', 'touch'].includes(scrollInput)) throw new Error('Invalid --scroll-input: expected wheel or touch');
+  if (!['wheel', 'touch', 'verified-touch'].includes(scrollInput)) {
+    throw new Error('Invalid --scroll-input: expected wheel, touch or verified-touch');
+  }
   if (fixtures.some(name => !Object.hasOwn(rowCounts, name) && !Object.hasOwn(listFixtures, name)) ||
       (scrollInput !== 'wheel' && fixtures.some(name => Object.hasOwn(listFixtures, name))) ||
-      rates.some(rate => ![4, 6].includes(rate)) ||
+      rates.some(rate => ![1, 4, 6].includes(rate)) || ![1, 2.6].includes(dpr) ||
       ![protocol, baseProtocol].every(v => Number.isSafeInteger(v) && v > 0) ||
       new Set(fixtures).size !== fixtures.length || new Set(rates).size !== rates.length) {
-    throw new Error('Invalid or duplicate --fixture/--cpu values, or invalid --protocol (see --help)');
+    throw new Error('Invalid or duplicate --fixture/--cpu values, or invalid --dpr/--protocol (see --help)');
   }
   await mkdir(args.out);
   await withChromium({ chromium: args.chromium, noSandbox: args['no-sandbox'] }, async cdp => {
@@ -407,7 +482,7 @@ async function main() {
           try {
             if (fixture.diagnostic && builds.length !== 1) throw new Error('Cannot compare a diagnostic dist');
             const result = await measure(cdp, fixture, rate, rowCounts[name], {
-              cpuProfile: args['cpu-profile'], screenshots: args.screenshots, scrollInput, rate,
+              cpuProfile: args['cpu-profile'], screenshots: args.screenshots, scrollInput, rate, dpr,
             }, prefix);
             results.push({ label, fixture: name, ...result });
           } finally {
@@ -419,7 +494,7 @@ async function main() {
     const transcript = results.filter(r => !r.threads);
     const lists = results.filter(r => r.threads);
     const table = `Chromium: ${version}\n\n${transcript.length ? markdown(transcript) : ''}${lists.length ? threadListMarkdown(lists) : ''}`;
-    await writeFile(join(args.out, 'summary.json'), JSON.stringify({ version, protocol, baseProtocol, results }, null, 2) + '\n');
+    await writeFile(join(args.out, 'summary.json'), JSON.stringify({ version, dpr, protocol, baseProtocol, results }, null, 2) + '\n');
     await writeFile(join(args.out, 'summary.md'), table);
     console.log(table);
   });

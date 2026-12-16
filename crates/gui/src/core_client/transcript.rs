@@ -17,6 +17,7 @@ use super::inline_live::{InlineHost, inline_page_has_focus};
 use super::live_compaction::LiveCompaction;
 use super::shell::Effect;
 use super::tool_activity::LiveTool;
+use super::web_shell;
 use crate::panes::markdown_render::render_conversation_markdown;
 use crate::panes::transcript_widgets::user_bubble;
 use crate::theme::icons;
@@ -483,6 +484,31 @@ pub(super) fn render_transcript(
             scroll.stick_to_bottom(false).vertical_scroll_offset(0.0)
         };
     }
+    let coarse_web = web_shell::coarse_pointer(ui.ctx());
+    let scroll_style = if coarse_web {
+        // Hit testing uses the previous pass's widgets. Waiting for egui's
+        // first touch leaves no drag target for that first press.
+        scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+            drag: egui::scroll_area::DragScroll::Always,
+            ..Default::default()
+        });
+        let style = ui.style().clone();
+        let pressed = ui.input(|input| {
+            input.raw.events.iter().any(|event| {
+                matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. }
+                    if area.contains(*pos))
+            })
+        });
+        // A new finger must stop a coast even if a child owns the press.
+        ui.spacing_mut().scroll.kinetic.decay_time = if pressed {
+            0.0
+        } else {
+            egui::style::KineticScrollStyle::default().decay_time
+        };
+        Some(style)
+    } else {
+        None
+    };
     let mut units = window::Layout::new(ui, transcript_id, &mut view);
     let find_mode = transcript_id.with("window-find-mode");
     let mode_changed = ui.data_mut(|data| {
@@ -492,6 +518,10 @@ pub(super) fn render_transcript(
     });
     let mut layout_offset = 0.0;
     let output = scroll.show_viewport(ui, |ui, viewport| {
+        // Only the transcript itself coasts, not nested scroll areas.
+        if let Some(style) = &scroll_style {
+            ui.set_style(style.clone());
+        }
         layout_offset = viewport.min.y;
         view.origin = ui.cursor().min.y;
         view.top = ui.clip_rect().min.y;
@@ -671,6 +701,9 @@ pub(super) fn render_transcript(
             ui.add_space(SP_2);
         });
     });
+    if let Some(style) = scroll_style {
+        ui.set_style(style);
+    }
     let relaid = units.store(ui, &mut view, output.content_size.y) || mode_changed;
     if ticking && !read_only {
         let time = ui.input(|input| input.time);

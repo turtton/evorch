@@ -24,9 +24,10 @@ test('input metrics exclude other renderers and never borrow the next key’s pa
   };
   const trace = [
     { name: 'web-perf:input', ts: 1_000_000, pid: 1, tid: 1, args: { data: { startTime: 0 } } },
-    { name: 'Paint', ph: 'X', ts: 1_011_000, dur: 2000, pid: 2, tid: 1 },
-    { name: 'Paint', ph: 'X', ts: 1_082_000, dur: 2000, pid: 1, tid: 1 },
-    { name: 'Paint', ph: 'X', ts: 1_092_000, dur: 1000, pid: 1, tid: 1 },
+    { name: 'Paint', ph: 'X', ts: 1_011_000, dur: 2000, pid: 2, tid: 1, args: { data: { nodeName: 'TEXTAREA' } } },
+    { name: 'Paint', ph: 'X', ts: 1_014_000, dur: 1000, pid: 1, tid: 1, args: { data: { nodeName: 'BUTTON' } } },
+    { name: 'Paint', ph: 'X', ts: 1_082_000, dur: 2000, pid: 1, tid: 1, args: { data: { nodeName: 'TEXTAREA' } } },
+    { name: 'Paint', ph: 'X', ts: 1_092_000, dur: 1000, pid: 1, tid: 1, args: { data: { nodeName: 'TEXTAREA' } } },
   ];
   const result = summarize(raw, trace);
   assert.deepEqual(result.input.paintsPerKey, [0, 1]);
