@@ -32,6 +32,9 @@ pub struct RestartToolsEvidence {
     /// Common tools the new build withholds from the run's role; the only removals a
     /// role grant can explain when the compiled catalogs are equal.
     pub withheld: BTreeSet<String>,
+    /// Tools the new build grants the run's role that the old build did not: the only
+    /// additions a role grant can explain when the compiled catalogs are equal.
+    pub granted: BTreeSet<String>,
 }
 fn names(tools: &[Value]) -> Result<Vec<&str>, StorageError> {
     if tools.len() > MAX_BUILTIN_TOOL_NAMES {
@@ -83,6 +86,34 @@ impl RestartToolsEvidence {
         new: ToolSnapshot,
         withheld: &BTreeSet<String>,
     ) -> Result<Self, StorageError> {
+        Self::compare_with_role_grants(
+            run_id,
+            incarnation,
+            old_build,
+            new_build,
+            old,
+            old_wire,
+            new,
+            withheld,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// [`Self::compare_with_old_wire`] that also lets the new build add the `granted` tools to
+    /// the run's role: each must be absent from the old effective list and present in the new
+    /// one, and with them left out the two lists must be equal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compare_with_role_grants(
+        run_id: String,
+        incarnation: String,
+        old_build: String,
+        new_build: String,
+        old: ToolSnapshot,
+        old_wire: ToolSnapshot,
+        new: ToolSnapshot,
+        withheld: &BTreeSet<String>,
+        granted: &BTreeSet<String>,
+    ) -> Result<Self, StorageError> {
         let old_names = names(&old_wire.effective)?;
         let new_names = names(&new.effective)?;
         let old_builtin = names(&old_wire.builtins)?;
@@ -98,12 +129,16 @@ impl RestartToolsEvidence {
             // compiled catalogs are equal, dropping exactly those entries from the old
             // effective list is the only change role grants can explain; anything else
             // (configuration visibility, reordering, other definitions) stays unexplained.
+            let newly_granted = |name: &str| granted.contains(name) && !old_names.contains(&name);
             let granted_change = old_build != new_build
                 && old_wire
                     .effective
                     .iter()
                     .filter(|tool| !withheld.contains(tool["name"].as_str().unwrap_or_default()))
-                    .eq(new.effective.iter());
+                    .eq(new
+                        .effective
+                        .iter()
+                        .filter(|tool| !newly_granted(tool["name"].as_str().unwrap_or_default())));
             if old_build == new_build || (old_wire.builtins == new.builtins && !granted_change) {
                 return Err(invalid("unexplained tool change"));
             }
@@ -161,7 +196,11 @@ impl RestartToolsEvidence {
                 let withheld_removal = withheld.contains(*name)
                     && old_names.contains(name)
                     && !new_names.contains(name);
-                if !withheld_removal && old_names.contains(name) != new_names.contains(name) {
+                let granted_addition = newly_granted(name) && new_names.contains(name);
+                if !withheld_removal
+                    && !granted_addition
+                    && old_names.contains(name) != new_names.contains(name)
+                {
                     return Err(invalid("configuration changed built-in availability"));
                 }
             }
@@ -180,6 +219,7 @@ impl RestartToolsEvidence {
             new,
             boundary,
             withheld: withheld.clone(),
+            granted: granted.clone(),
         })
     }
 }
@@ -333,7 +373,7 @@ pub(super) fn save(
             .iter()
             .any(|m| m.run_id == e.run_id && m.incarnation == e.incarnation)
         || !eligible(conn, tx, &e.run_id, &e.incarnation)?
-        || RestartToolsEvidence::compare_with_old_wire(
+        || RestartToolsEvidence::compare_with_role_grants(
             e.run_id.clone(),
             e.incarnation.clone(),
             e.old_build.clone(),
@@ -342,6 +382,7 @@ pub(super) fn save(
             e.old_wire.clone(),
             e.new.clone(),
             &e.withheld,
+            &e.granted,
         )? != *e
     {
         return Err(invalid("tool evidence does not match adopted capture"));

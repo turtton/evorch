@@ -63,6 +63,24 @@ pub(crate) fn reminder_root_shape(role: &str, config: &crate::RunConfig, is_root
                 && config.lane_scope.is_none()))
 }
 
+/// The reminder tools a build that offers them to a root conversation Worker adds to that
+/// role's effective catalog; an older build sent a Worker without them. A restart accepts
+/// exactly these as an addition a role grant explains, and no other. The Orchestrator has had
+/// them since they existed, so it names none.
+pub(crate) fn reminder_grants(role: Role) -> std::collections::BTreeSet<String> {
+    if role == Role::Worker {
+        [
+            crate::scheduled_reminders::SCHEDULE,
+            crate::scheduled_reminders::LIST,
+            crate::scheduled_reminders::CANCEL,
+        ]
+        .map(str::to_owned)
+        .into()
+    } else {
+        Default::default()
+    }
+}
+
 impl ExecutionPolicy {
     pub(crate) fn with_plan_thread_binding(mut self, bound: bool) -> Self {
         if !bound {

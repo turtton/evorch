@@ -49,6 +49,7 @@ mod question_listing_schema;
 mod quota_hold;
 mod reminder_recurrence_schema;
 mod reminder_tools_schema;
+mod reminder_worker_grant;
 mod review_of_schema;
 mod shell_poll_schema;
 mod team_removal;

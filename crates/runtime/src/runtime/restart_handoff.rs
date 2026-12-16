@@ -794,10 +794,9 @@ impl AgentRuntime {
         let role = crate::quiesce::ResumeIntent::decode(role)
             .map_err(error)?
             .role;
-        let withheld = Role::from_name(&role)
-            .map_err(error)?
-            .withheld_common_tools();
-        RestartToolsEvidence::compare_with_old_wire(
+        let role = Role::from_name(&role).map_err(error)?;
+        let withheld = role.withheld_common_tools();
+        RestartToolsEvidence::compare_with_role_grants(
             run.to_string(),
             incarnation.into(),
             tx.metadata.old_build,
@@ -807,6 +806,7 @@ impl AgentRuntime {
             old_wire,
             wire_tool_snapshot(new, new_catalog, permissions_fingerprint)?,
             &withheld,
+            &crate::policy::reminder_grants(role),
         )
         .map_err(error)
     }

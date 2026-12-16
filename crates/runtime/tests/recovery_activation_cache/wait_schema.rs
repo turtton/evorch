@@ -30,6 +30,11 @@ pub(super) struct PredecessorCatalog {
     pub module_fix: Option<crate::module_fix_delegate_fixture::Effective>,
     pub lane_list_closed: bool,
     pub reminder_tools: bool,
+    /// Besides the reminder tools, the old build also lacked `history_read`, which no role
+    /// grant of this change explains.
+    pub reminder_tools_unnamed: bool,
+    /// The predecessor differs only by a role grant, not by the independent Codex schema mark.
+    pub isolate_role_grants: bool,
     pub reminder_recurrence: bool,
     pub categories: bool,
     pub wait_liveness: bool,
@@ -55,7 +60,7 @@ impl PredecessorCatalog {
     /// What the build before this change offered: the same catalog without the Codex mark.
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         // This fixture isolates role grants, not the independent Codex schema update.
-        if self.investigator_common_tools {
+        if self.investigator_common_tools || self.isolate_role_grants {
             return self.catalog_before_the_mark(successor);
         }
         // The build before this change already marked its tools; only a description differs.
@@ -137,7 +142,14 @@ impl PredecessorCatalog {
             return super::lane_list_closed_schema::old_tools(successor);
         }
         if self.reminder_tools {
-            return super::reminder_tools_schema::old_tools(successor);
+            let old = super::reminder_tools_schema::old_tools(successor);
+            return if self.reminder_tools_unnamed {
+                old.into_iter()
+                    .filter(|tool| tool.name != "history_read")
+                    .collect()
+            } else {
+                old
+            };
         }
         if self.reminder_recurrence {
             return super::reminder_recurrence_schema::old_tools(successor);
