@@ -34,6 +34,83 @@ fn blocks<'a>(message: &'a Value, kind: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+/// Why the wire of `request` does not carry the stored pair as it was recorded, if it does not:
+/// the call and its result answer each other by the stored ID, the call keeps its input, and the
+/// result is an error whose whole text is the stored text. Read from the request body, not from
+/// the mock's summary of it.
+fn pair_broken(request: &Recorded, id: &str, input: &Value, text: &str) -> Option<String> {
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for message in &continuity::host_messages(request) {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") if block["id"] == id => calls.push(block.clone()),
+                Some("tool_result") if block["tool_use_id"] == id => results.push(block.clone()),
+                _ => {}
+            }
+        }
+    }
+    let [call] = calls.as_slice() else {
+        return Some(format!("{} calls with the stored ID", calls.len()));
+    };
+    let [result] = results.as_slice() else {
+        return Some(format!("{} results with the stored ID", results.len()));
+    };
+    if call["input"] != *input {
+        return Some("the call's input changed".into());
+    }
+    if result["is_error"] != true {
+        return Some("the result is not an error".into());
+    }
+    let wire = match &result["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<String>(),
+        _ => String::new(),
+    };
+    // The stored text is kept whole and first. Only what Claude Code itself appends after it (its
+    // own `system-reminder` elements, which the SDK owns) may follow.
+    let kept = wire.strip_prefix(text).is_some_and(|rest| {
+        rest.is_empty()
+            || (rest.starts_with(&format!("\n\n{}", continuity::REMINDER_OPEN))
+                && rest.ends_with(continuity::REMINDER_CLOSE))
+    });
+    (!kept).then(|| format!("the result's text changed: {wire:?}"))
+}
+
+/// The stored pair of the one rejected batch: the call's ID and input, and the result's text.
+fn stored_pair(history: &[Value]) -> (String, Value, String) {
+    let at = history
+        .iter()
+        .position(|message| !blocks(message, "tool_use").is_empty())
+        .expect("the pair was committed");
+    let call = blocks(&history[at], "tool_use")[0];
+    let result = blocks(&history[at + 1], "tool_result")[0];
+    assert_eq!(result["tool_call_id"], call["id"]);
+    assert_eq!(result["is_error"], true);
+    (
+        call["id"].as_str().unwrap().to_owned(),
+        call["input"].clone(),
+        result["content"][0]["text"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// `next` keeps what the host owns of `previous` (instructions, ordered catalog, every earlier
+/// message as a prefix), and carries the stored pair intact. Both are read from the wire
+/// independently of the mock's cache numbers.
+fn assert_wire_continues(previous: &Recorded, next: &Recorded, pair: &(String, Value, String)) {
+    assert_eq!(continuity::host_continuity_broken(previous, next), None);
+    assert_eq!(pair_broken(next, &pair.0, &pair.1, &pair.2), None);
+}
+
+/// The same request with one piece of what the check reads altered.
+fn altered(request: &Recorded, from: &str, to: &str) -> Recorded {
+    let mut other = request.clone();
+    other.body = serde_json::from_str(&request.body.to_string().replace(from, to)).unwrap();
+    other
+}
 const CALL: &str = r#"go [call-tool:!GetTask:{"id":"1"}]"#;
 
 /// Fails the saves of the pair that are checkpoints (the round's own save), and, with
@@ -148,6 +225,7 @@ async fn a_chat_that_went_through_a_rejection_resumes_and_reuses_the_prefix() {
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     let before = stored_messages(&rig, run);
     assert_eq!(rig.mock.requests().len(), 3);
+    let pair = stored_pair(&before);
 
     sdk::suspend_all().await;
     rig.settle().await;
@@ -161,14 +239,22 @@ async fn a_chat_that_went_through_a_rejection_resumes_and_reuses_the_prefix() {
     let requests = rig.mock.requests();
     assert_eq!(requests.len(), 4, "one request for the new input");
     assert!(continues(&requests[2], &requests[3]));
-    assert!(
-        requests[3].body["messages"]
-            .to_string()
-            .contains("No such tool available"),
-        "the earlier turns, the rejection included, come from the SDK's own transcript"
-    );
+    // The resumed session sends the host's earlier input in order, the catalog unchanged and the
+    // stored pair intact, and the next normal turn keeps the prefix the resume established.
+    assert_wire_continues(&requests[2], &requests[3], &pair);
+    let padded = altered(&requests[3], "</tool_use_error>", "</tool_use_error> ");
+    assert!(pair_broken(&padded, &pair.0, &pair.1, &pair.2).is_some());
     let after = stored_messages(&rig, run);
     assert_eq!(after[..before.len()], before[..], "the pair is intact");
+    assert_eq!(rig.executed.count(), 0, "nothing was run");
+    rig.runtime
+        .send_message(run, "fourth question".into())
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 5, "one request for the next normal turn");
+    assert!(continues(&requests[3], &requests[4]));
+    assert_wire_continues(&requests[3], &requests[4], &pair);
     assert_eq!(rig.executed.count(), 0, "nothing was run");
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
@@ -729,6 +815,16 @@ async fn a_rejected_batch_is_committed_once_released_once_and_the_chat_goes_on()
             .any(|message| message["role"] == "assistant"),
         "the release was answered and committed"
     );
+    // The wire, independently of the mock's cache numbers: the release carries the host's input
+    // and the ordered catalog as a prefix of the batch request, and the stored pair (ID, error
+    // flag, whole text) is what the release request answers the call with.
+    let pair = stored_pair(&history);
+    assert_eq!(
+        pair_broken(&requests[1], &pair.0, &pair.1, &pair.2),
+        Some("0 calls with the stored ID".into()),
+        "the batch request does not carry the pair yet"
+    );
+    assert_wire_continues(&requests[1], &requests[2], &pair);
 
     rig.runtime
         .send_message(run, "second question".into())
@@ -738,6 +834,22 @@ async fn a_rejected_batch_is_committed_once_released_once_and_the_chat_goes_on()
     assert_eq!(requests.len(), 4);
     assert!(continues(&requests[2], &requests[3]));
     assert_eq!(requests[2].body["tools"], requests[3].body["tools"]);
+    assert_wire_continues(&requests[2], &requests[3], &pair);
+    // Negative controls: each of these alterations must be seen.
+    let rewritten = altered(
+        &requests[3],
+        PREFIX,
+        "<tool_use_error>Error: No such tool: ",
+    );
+    assert!(continuity::host_continuity_broken(&requests[2], &rewritten).is_some());
+    let padded = altered(&requests[3], "</tool_use_error>", "</tool_use_error> ");
+    assert!(pair_broken(&padded, &pair.0, &pair.1, &pair.2).is_some());
+    let other_input = serde_json::json!({"id": "2"});
+    assert!(pair_broken(&requests[3], &pair.0, &other_input, &pair.2).is_some());
+    let mut reordered = requests[3].clone();
+    let tools = reordered.body["tools"].as_array_mut().unwrap();
+    tools.push(serde_json::json!({"name": "extra"}));
+    assert!(continuity::host_continuity_broken(&requests[2], &reordered).is_some());
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
