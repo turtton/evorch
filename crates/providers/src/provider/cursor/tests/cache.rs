@@ -19,6 +19,15 @@ struct ServerState {
     cache: Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>,
     inputs: Mutex<Vec<ObservedInput>>,
     refused_opening: Mutex<Option<Vec<u8>>>,
+    wire_requests: Mutex<Vec<WireRequest>>,
+    /// Set once the client process is replaced: its in-memory server checkpoint is gone.
+    restarted: std::sync::atomic::AtomicBool,
+}
+/// What the server saw of one Run opening, recorded independently of the client.
+struct WireRequest {
+    conversation: String,
+    tools: Vec<(String, String, Value)>,
+    checkpoint_tokens: Option<u64>,
 }
 impl ServerState {
     async fn sender(&self, id: &str) -> mpsc::Sender<Vec<u8>> {
@@ -237,24 +246,33 @@ async fn serve(initial: &[u8], io: &mut impl TurnExchange, state: &ServerState) 
         .filter(|field| field.number == 7)
         .map(|field| {
             let name = wire::string(field.data, 1).unwrap();
+            let description = wire::string(field.data, 2).unwrap();
             let schema =
                 serde_json::from_str::<Value>(&wire::string(field.data, 6).unwrap()).unwrap();
-            (name, schema)
+            (name, description, schema)
         })
         .collect();
     assert_eq!(
-        tools,
+        tools
+            .iter()
+            .map(|(name, _, schema)| (name.as_str(), schema.clone()))
+            .collect::<Vec<_>>(),
         [
             (
-                "lookup".into(),
+                "lookup",
                 json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"]})
             ),
-            (
-                "second_tool".into(),
-                json!({"type":"object","properties":{}})
-            ),
+            ("second_tool", json!({"type":"object","properties":{}})),
         ]
     );
+    let checkpoint_tokens = wire::nested(child(run, 1), 5)
+        .unwrap()
+        .and_then(|tokens| wire::integer(tokens, 1).unwrap());
+    state.wire_requests.lock().await.push(WireRequest {
+        conversation: conversation.clone(),
+        tools,
+        checkpoint_tokens,
+    });
     let root_ids: Vec<_> = wire::fields(child(run, 1))
         .unwrap()
         .into_iter()
@@ -335,9 +353,8 @@ async fn serve(initial: &[u8], io: &mut impl TurnExchange, state: &ServerState) 
         inputs.push((identity, input.clone(), cached));
         round
     };
-    let checkpoint = child(run, 1);
-    if round != 0 {
-        assert_eq!(wire::integer(child(checkpoint, 5), 1).unwrap(), Some(31));
+    if round != 0 && !state.restarted.load(std::sync::atomic::Ordering::SeqCst) {
+        assert_eq!(checkpoint_tokens, Some(31));
     }
     if round == 0 {
         let args = Proto::new()
@@ -641,4 +658,246 @@ async fn exercise_prefix(client: &CursorClient, state: &ServerState, image: bool
     } else {
         assert_eq!(second[3]["content"][0]["result"], "cache result");
     }
+}
+
+fn lookup_catalog(second_description: &str) -> Vec<ToolSpec> {
+    let lookup = request().tools.remove(0);
+    vec![
+        lookup.clone(),
+        ToolSpec {
+            name: "second_tool".into(),
+            description: second_description.into(),
+            input_schema: json!({"type":"object","properties":{}}),
+            ..lookup
+        },
+    ]
+}
+
+fn new_client(harness: &Harness) -> CursorClient {
+    let store = Arc::new(InMemoryCursorTokenStore::new());
+    store.save(&token()).unwrap();
+    CursorClient::new(
+        CursorConfig {
+            base_url: harness.url.clone(),
+            event_bus: None,
+        },
+        store,
+    )
+    .unwrap()
+}
+
+fn text_turn(text: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: text.into() }],
+    }
+}
+
+/// Plays the opening tool round trip (requests 1 and 2) and leaves `request` ready for turn 3.
+async fn play_tool_round_trip(client: &CursorClient, request: &mut ChatRequest) {
+    let auth = ProviderAuth::new("");
+    let first = client.send(&auth, request).await.unwrap();
+    assert_eq!(first.finish_reason, FinishReason::ToolUse);
+    request.messages.push(first.message);
+    request.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: "cache_call".into(),
+            content: vec![ToolResultContent::Text {
+                text: "cache result".into(),
+            }],
+            is_error: false,
+        }],
+    });
+    let second = client.send(&auth, request).await.unwrap();
+    request.messages.push(second.message);
+    request
+        .messages
+        .push(text_turn("Continue with the prior answer"));
+}
+
+fn total_len(input: &[Vec<u8>]) -> u64 {
+    input.iter().map(|blob| blob.len() as u64).sum()
+}
+
+fn cache_request() -> ChatRequest {
+    let mut request = request();
+    request.model = "gpt-5".into();
+    request.reasoning_effort = Some("medium".into());
+    request.tools = lookup_catalog("Second tool");
+    request
+}
+
+#[tokio::test]
+async fn cursor_catalog_change_keeps_history_results_affinity_and_next_turn_prefix() {
+    let harness = Harness::start().await;
+    let client = new_client(&harness);
+    let auth = ProviderAuth::new("");
+    let mut request = cache_request();
+    play_tool_round_trip(&client, &mut request).await;
+    // Boundary: only the second tool's description changes; order is unchanged.
+    request.tools = lookup_catalog("Second tool, revised");
+    let boundary = client.send(&auth, &request).await.unwrap();
+    request.messages.push(boundary.message);
+    request.messages.push(text_turn("Fourth turn"));
+    client.send(&auth, &request).await.unwrap();
+
+    let wire_requests = harness.state.wire_requests.lock().await;
+    assert_eq!(wire_requests.len(), 4);
+    let conversations: Vec<_> = wire_requests
+        .iter()
+        .map(|wire| wire.conversation.as_str())
+        .collect();
+    assert!(
+        conversations.iter().all(|id| *id == conversations[0]),
+        "logical run affinity unchanged across the catalog change: {conversations:?}"
+    );
+    // The catalog on the wire changes only in the revised tool; its order is kept.
+    let descriptions: Vec<Vec<&str>> = wire_requests
+        .iter()
+        .map(|wire| wire.tools.iter().map(|tool| tool.1.as_str()).collect())
+        .collect();
+    assert_eq!(descriptions[1], ["Lookup data", "Second tool"]);
+    assert_eq!(descriptions[2], descriptions[3]);
+    assert_eq!(descriptions[2][1], "Second tool, revised");
+    assert_eq!(descriptions[2][0], descriptions[1][0]);
+    let inputs = harness.state.inputs.lock().await;
+    assert!(
+        inputs[2].1.starts_with(&inputs[1].1),
+        "history and ToolResults kept"
+    );
+    assert!(inputs[3].1.starts_with(&inputs[2].1));
+    // The next normal turn reuses the full input of the boundary request.
+    assert_eq!(inputs[3].2, total_len(&inputs[2].1));
+}
+
+#[tokio::test]
+async fn cursor_restart_keeps_affinity_history_and_next_turn_prefix() {
+    let harness = Harness::start().await;
+    let mut request = cache_request();
+    play_tool_round_trip(&new_client(&harness), &mut request).await;
+    // The process restarts: new client, empty in-memory conversations and checkpoint.
+    harness
+        .state
+        .restarted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let restarted = new_client(&harness);
+    let auth = ProviderAuth::new("");
+    let resumed = restarted.send(&auth, &request).await.unwrap();
+    request.messages.push(resumed.message);
+    request.messages.push(text_turn("Fourth turn"));
+    restarted.send(&auth, &request).await.unwrap();
+
+    let wire_requests = harness.state.wire_requests.lock().await;
+    assert_eq!(wire_requests.len(), 4);
+    let conversations: Vec<_> = wire_requests
+        .iter()
+        .map(|wire| wire.conversation.as_str())
+        .collect();
+    assert!(
+        conversations.iter().all(|id| *id == conversations[0]),
+        "logical run affinity unchanged across the restart: {conversations:?}"
+    );
+    assert_eq!(wire_requests[2].checkpoint_tokens, None);
+    let inputs = harness.state.inputs.lock().await;
+    assert!(inputs[2].1.starts_with(&inputs[1].1), "history replayed");
+    // Both the first request after the restart and the next normal turn hit the prefix.
+    assert_eq!(inputs[2].2, total_len(&inputs[1].1));
+    assert_eq!(inputs[3].2, total_len(&inputs[2].1));
+}
+
+#[tokio::test]
+async fn cursor_restart_with_a_changed_catalog_resumes_the_same_conversation() {
+    let harness = Harness::start().await;
+    let mut request = cache_request();
+    // The old process sent a tool result under the old catalog.
+    play_tool_round_trip(&new_client(&harness), &mut request).await;
+    // The process restarts with an empty checkpoint and a revised catalog.
+    harness
+        .state
+        .restarted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    request.tools = lookup_catalog("Second tool, revised");
+    let restarted = new_client(&harness);
+    let auth = ProviderAuth::new("");
+    let resumed = restarted.send(&auth, &request).await.unwrap();
+    request.messages.push(resumed.message);
+    request.messages.push(text_turn("Fourth turn"));
+    restarted.send(&auth, &request).await.unwrap();
+
+    let wire_requests = harness.state.wire_requests.lock().await;
+    assert_eq!(wire_requests.len(), 4);
+    let conversations: Vec<_> = wire_requests
+        .iter()
+        .map(|wire| wire.conversation.as_str())
+        .collect();
+    assert!(
+        conversations.iter().all(|id| *id == conversations[0]),
+        "same conversation across restart and catalog change: {conversations:?}"
+    );
+    assert_eq!(wire_requests[2].checkpoint_tokens, None);
+    // Only the second tool's description changes at the resume; order and schemas are kept.
+    let catalogs: Vec<_> = wire_requests.iter().map(|wire| &wire.tools).collect();
+    assert_eq!(catalogs[2], catalogs[3]);
+    assert_ne!(catalogs[1], catalogs[2]);
+    assert_eq!(catalogs[1][0], catalogs[2][0]);
+    assert_eq!(catalogs[1][1].0, catalogs[2][1].0);
+    assert_eq!(catalogs[1][1].2, catalogs[2][1].2);
+    assert_eq!(catalogs[1][1].1, "Second tool");
+    assert_eq!(catalogs[2][1].1, "Second tool, revised");
+
+    let inputs = harness.state.inputs.lock().await;
+    assert!(
+        inputs[2].1.starts_with(&inputs[1].1),
+        "history and the old-catalog ToolResult are replayed on resume"
+    );
+    let replayed: Vec<Value> = inputs[2]
+        .1
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes).unwrap())
+        .collect();
+    assert_eq!(replayed[2]["content"][0]["toolCallId"], "cache_call");
+    assert_eq!(replayed[3]["content"][0]["result"], "cache result");
+    // The next normal turn reuses the full input of the resume request.
+    assert!(inputs[3].1.starts_with(&inputs[2].1));
+    assert_eq!(inputs[3].2, total_len(&inputs[2].1));
+}
+
+#[tokio::test]
+async fn cursor_requests_without_a_run_do_not_share_a_conversation_id() {
+    let harness = Harness::start().await;
+    harness
+        .state
+        .restarted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut request = cache_request();
+    request.observation = None;
+    let auth = ProviderAuth::new("");
+    let client = new_client(&harness);
+    client.send(&auth, &request).await.unwrap();
+    // The same client keeps its own anonymous conversation stable.
+    client.send(&auth, &request).await.unwrap();
+    new_client(&harness).send(&auth, &request).await.unwrap();
+    let wire_requests = harness.state.wire_requests.lock().await;
+    assert_eq!(wire_requests[0].conversation, wire_requests[1].conversation);
+    assert_ne!(wire_requests[0].conversation, wire_requests[2].conversation);
+}
+
+#[tokio::test]
+async fn cursor_conversation_id_is_per_run_and_independent_of_the_catalog() {
+    let harness = Harness::start().await;
+    // A different run starts with an empty server checkpoint by design.
+    harness
+        .state
+        .restarted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let client = new_client(&harness);
+    let auth = ProviderAuth::new("");
+    let mut request = cache_request();
+    client.send(&auth, &request).await.unwrap();
+    request.observation.as_mut().unwrap().run_id = "another-run".into();
+    request.tools = lookup_catalog("Second tool, revised");
+    client.send(&auth, &request).await.unwrap();
+    let wire_requests = harness.state.wire_requests.lock().await;
+    assert_ne!(wire_requests[0].conversation, wire_requests[1].conversation);
 }

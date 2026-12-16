@@ -15,9 +15,18 @@ pub(super) struct Conversation {
     blob_bytes: usize,
 }
 impl Conversation {
-    pub fn new() -> Self {
+    /// With a run identity, the conversation ID is a UUIDv5 over `run_key` (see
+    /// [`conversation_key`]): the same run gets the same ID in every request and after a
+    /// process restart, with no stored state. A request without a run identity is not tied
+    /// to any run, so it gets a fresh random ID that no other client can reproduce. The
+    /// server checkpoint is not derived and starts empty.
+    pub fn new(run_key: Option<&str>) -> Self {
+        let id = match run_key {
+            Some(key) => uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()),
+            None => uuid::Uuid::new_v4(),
+        };
         Self {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: id.to_string(),
             ..Self::default()
         }
     }
@@ -42,8 +51,11 @@ impl Conversation {
         Ok(())
     }
 }
+/// Identity of one Cursor conversation (its wire conversation ID and in-memory state).
+/// The tool catalog is deliberately not part of it: a catalog change is a one-request
+/// boundary inside the same conversation, never a new cache affinity.
 pub(super) fn conversation_key(request: &ChatRequest) -> String {
-    let identity = json!({"run": request.observation.as_ref().map(|o| (&o.run_id, o.purpose)), "model": request.model, "tools":request.tools,
+    let identity = json!({"run": request.observation.as_ref().map(|o| (&o.run_id, o.purpose)), "model": request.model,
         "system":request.messages.iter().filter(|m| m.role == Role::System).collect::<Vec<_>>(),
         "first":request.messages.iter().find(|m| m.role == Role::User), "effort":request.reasoning_effort, "temperature":request.temperature, "tier":request.service_tier});
     Sha256::digest(identity.to_string().as_bytes())

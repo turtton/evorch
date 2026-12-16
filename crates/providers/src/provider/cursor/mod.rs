@@ -173,6 +173,10 @@ impl CursorClient {
         request: &ChatRequest,
     ) -> Result<tokio::sync::OwnedMutexGuard<Conversation>, ProviderError> {
         let key = history::conversation_key(request);
+        let run_bound = request
+            .observation
+            .as_ref()
+            .is_some_and(|observation| !observation.run_id.is_empty());
         let session = {
             let mut sessions = self.sessions.lock().await;
             if !sessions.contains_key(&key) && sessions.len() >= 32 {
@@ -189,8 +193,12 @@ impl CursorClient {
                 }
             }
             sessions
-                .entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Conversation::new())))
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    Arc::new(tokio::sync::Mutex::new(Conversation::new(
+                        run_bound.then_some(key.as_str()),
+                    )))
+                })
                 .clone()
         };
         Ok(session.lock_owned().await)
