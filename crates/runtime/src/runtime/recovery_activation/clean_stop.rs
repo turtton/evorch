@@ -345,7 +345,7 @@ impl AgentRuntime {
                 }
             }
             checks.push(
-                RestartToolsEvidence::compare_with_old_wire(
+                RestartToolsEvidence::compare_with_role_grants(
                     member.run_id.clone(),
                     member.incarnation.clone(),
                     tx.metadata.old_build.clone(),
@@ -354,6 +354,7 @@ impl AgentRuntime {
                     old_wire,
                     wire_tool_snapshot(&candidate, &catalog, &policy)?,
                     &role.withheld_common_tools(),
+                    &crate::policy::reminder_grants(role),
                 )
                 .map_err(error)?,
             );

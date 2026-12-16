@@ -350,6 +350,66 @@ fn a_withheld_role_grant_explains_only_its_own_removal() {
     assert!(compare(old, changed_catalog, "a", &withheld).is_err());
 }
 
+// Given: a role the new build grants `remind` and `list`, with equal compiled catalogs
+// When: the old and new effective lists are compared
+// Then: only the addition of exactly those entries is explained; another addition, an
+// entry the old list already had, a reorder, a changed definition and a same-build restart
+// stay rejected
+#[test]
+fn a_granted_role_grant_explains_only_its_own_addition() {
+    let granted: std::collections::BTreeSet<String> = ["remind", "list"].map(String::from).into();
+    let compare = |old: ToolSnapshot,
+                   new: ToolSnapshot,
+                   old_build: &str,
+                   granted: &std::collections::BTreeSet<String>| {
+        RestartToolsEvidence::compare_with_role_grants(
+            "run".into(),
+            "old".into(),
+            old_build.into(),
+            "b".into(),
+            old.clone(),
+            old,
+            new,
+            &Default::default(),
+            granted,
+        )
+    };
+    let mut old = snapshot_of(&["read", "remind", "list", "ask_user", "extra"]);
+    old.effective = vec![tool("read", 1), tool("ask_user", 1), tool("extra", 1)];
+    let new = snapshot_of(&["read", "remind", "list", "ask_user", "extra"]);
+
+    let evidence = compare(old.clone(), new.clone(), "a", &granted).unwrap();
+    assert!(evidence.boundary);
+    assert_eq!(evidence.granted, granted);
+    assert!(compare(old.clone(), new.clone(), "a", &Default::default()).is_err());
+    assert!(compare(old.clone(), new.clone(), "b", &granted).is_err());
+
+    let mut old_without = old.clone();
+    old_without.effective.pop();
+    assert!(
+        compare(old_without, new.clone(), "a", &granted).is_err(),
+        "an addition the grant does not name"
+    );
+    let mut moved = old.clone();
+    moved.effective.push(tool("remind", 1));
+    assert!(
+        compare(moved, new.clone(), "a", &granted).is_err(),
+        "a granted tool the old list already had keeps its place"
+    );
+    let mut changed = new.clone();
+    changed.effective[0] = tool("read", 2);
+    assert!(compare(old.clone(), changed, "a", &granted).is_err());
+    let mut reordered = new.clone();
+    reordered.effective.reverse();
+    assert!(compare(old.clone(), reordered, "a", &granted).is_err());
+    let mut other_context = new.clone();
+    other_context.stable_context = "permission change".into();
+    assert!(compare(old.clone(), other_context, "a", &granted).is_err());
+    let mut removed = new;
+    removed.effective.retain(|t| t["name"] != "read");
+    assert!(compare(old, removed, "a", &granted).is_err());
+}
+
 #[test]
 fn cold_graph_quarantine_does_not_decode_corrupt_learning_members_or_mutate_unknown_jobs() {
     let db = Database::open_in_memory().unwrap();
