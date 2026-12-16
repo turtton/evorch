@@ -111,6 +111,23 @@ fn reference(conn: &Connection, seed: &str) -> Option<OnlineClosure> {
     })
 }
 
+/// The same hold at the writer's confirmation: nothing is tombstoned and no seal was asked
+/// for.
+fn held_without_a_seal(db: &Database, seed: &str, budget: OnlineBudget, reason: &'static str) {
+    let (_, mut request) = fixture();
+    request.db_identity = db.retention_identity().unwrap();
+    request.seed = seed.into();
+    request.input.threads[0].thread_id = seed.into();
+    let fence = Fence::default();
+    assert_eq!(
+        confirm(&db.conn, &request, budget, &fence).unwrap(),
+        OnlineOutcome::Hold(reason)
+    );
+    assert!(db.tombstones().unwrap().is_empty());
+    assert_eq!(fence.attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(fence.published.load(Ordering::SeqCst), 0);
+}
+
 fn sql(db: &Database, text: &str) {
     db.conn.execute_batch(text).unwrap();
 }
@@ -331,6 +348,7 @@ fn two_different_ledger_parents_hold_but_one_parent_resolves() {
                 Some("LedgerParentAmbiguous"),
                 "{case} {analyzed}"
             );
+            held_without_a_seal(&db, seed, big(), "LedgerParentAmbiguous");
             // The same rows with one parent resolve and match the reference.
             sql(&db, "DELETE FROM usage_requests WHERE parent_run_id = 'p'");
             let one = got(&db, seed, big()).ready();
@@ -513,6 +531,7 @@ fn an_oversized_identifier_is_refused_per_target_without_being_returned_or_follo
     assert!(!started_with_prefix("hhhh"));
     // The nodes expanded before it were completed.
     assert!(observed().contains(&Observed::Walk("ra".into())));
+    held_without_a_seal(&db, "a", OnlineBudget::default(), "SideEffectByteBudget");
 
     // (b) the ledger parent of a member is 2 MiB
     let (db, _) = fixture();
@@ -524,6 +543,7 @@ fn an_oversized_identifier_is_refused_per_target_without_being_returned_or_follo
     assert!(limit_used(&over).1 >= MIB2 as u64);
     assert!(!returned_at_least(MIB2));
     assert!(!started_with_prefix("hhhh"));
+    held_without_a_seal(&db, "a", OnlineBudget::default(), "SideEffectByteBudget");
 
     // (c) the seed is a lane thread whose root's ledger parent is 2 MiB
     let (db, _) = fixture();
@@ -534,6 +554,7 @@ fn an_oversized_identifier_is_refused_per_target_without_being_returned_or_follo
     assert_eq!((over.table, over.key), ("usage_requests", "parent_run_id"));
     assert!(!returned_at_least(MIB2));
     assert!(!started_with_prefix("hhhh"));
+    held_without_a_seal(&db, "lt", OnlineBudget::default(), "SideEffectByteBudget");
 }
 
 #[test]
@@ -574,6 +595,7 @@ fn bytes_are_charged_per_row_and_stop_the_statement_that_passes_the_limit() {
             len: 1_500
         }]
     );
+    held_without_a_seal(&db, "a", budget, "SideEffectByteBudget");
 }
 
 #[test]
@@ -616,6 +638,7 @@ fn a_memoised_parent_is_charged_again_and_refused_before_it_is_copied() {
         1
     );
     assert_eq!(count(&Observed::ReuseRefused { len: 1_500 }), 1);
+    held_without_a_seal(&db, "a", budget, "SideEffectByteBudget");
 }
 
 fn vm_steps(db: &Database, work: impl FnOnce()) -> u64 {
@@ -658,6 +681,7 @@ fn the_ledger_row_limit_is_exact_for_the_root_and_for_root_plus_children() {
             assert_eq!(over.reason, "LedgerScanBudget");
             assert_eq!(limit_used(&over), (limit, limit + 1));
             assert_eq!(count(&over, "usage_requests", "run_id"), limit + 1);
+            held_without_a_seal(&db, "a", small(limit), "LedgerScanBudget");
         } else {
             outcome.ready();
         }
