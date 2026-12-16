@@ -35,6 +35,8 @@ const FONT_FAMILY: &str = "Inter, system-ui, -apple-system, \"Segoe UI\", sans-s
 struct Events {
     /// The person typed, or something was pasted: the element's text is the pane's.
     dirty: Cell<bool>,
+    /// The resizable textarea fit its contents at the last host layout.
+    resize_on_overflow: Cell<bool>,
     composing: Cell<bool>,
     focused: Cell<bool>,
     submitted: Cell<bool>,
@@ -254,9 +256,11 @@ impl BrowserDom {
             let input = event.dyn_ref::<InputEvent>();
             if for_input.composing.get() || input.is_some_and(InputEvent::is_composing) {
                 ctx.request_repaint();
-            } else if input.is_some_and(|input| input.input_type() == "insertText") {
-                // Give the browser a frame to paint the edited DOM text before canvas layout.
-                // Line breaks, paste and the explicit keyboard shortcuts do not wait.
+            } else if input.is_some_and(|input| input.input_type() == "insertText")
+                && !(for_input.resize_on_overflow.get() && textarea_overflows(&event))
+            {
+                // Let Blink paint the native glyph before laying out the canvas
+                // for edits that do not change the surrounding composer.
                 ctx.request_repaint_after(Duration::from_millis(16));
             } else {
                 dom::request_single_repaint(&ctx);
@@ -867,7 +871,14 @@ impl DomHost for BrowserDom {
             }
         }
         if shown {
-            place_field(element, spec, compact(&self.ctx));
+            let compact = compact(&self.ctx);
+            place_field(element, spec, compact);
+            // Compact layout can trade unused padding for text height.
+            let spare_padding = if compact { 2.0 * spec.look.pad_y } else { 0.0 };
+            element.events.resize_on_overflow.set(
+                spec.measure_content
+                    && element.content_height.get() - spec.rect.height() <= spare_padding + 1.0,
+            );
         }
         if spec.focus {
             element.focus_wanted.set(Some(spec.select));
@@ -994,4 +1005,13 @@ impl DomHost for BrowserDom {
     fn focused(&self) -> Option<String> {
         self.focused.borrow().clone()
     }
+}
+
+fn textarea_overflows(event: &Event) -> bool {
+    // An extra line that no longer fits needs the host's sizing pass, not
+    // another native paint into the old bounds.
+    event
+        .target()
+        .and_then(|target| target.dyn_into::<HtmlTextAreaElement>().ok())
+        .is_some_and(|field| field.scroll_height() > field.client_height() + 1)
 }
