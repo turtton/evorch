@@ -468,11 +468,13 @@ yourself.
    ```
 
    `sdk_live` is accepted only on `anthropic-subscription`, and not together with
-   an explicit `backend = { type = "agent-sdk", … }` (that form carries the same
-   three values in its own `live` table, and is also where
-   [`max_resident_sessions`](#limiting-resident-agent-sdk-sessions) is set; the
-   limit is 10 unless some `agent-sdk` profile sets that value, and `sdk_live`
-   has no such setting).
+   an explicit `backend = { type = "agent-sdk", live = … }` or `offline_mock = …`
+   (that form carries the same three values in its own `live` table, so the
+   launch would be given twice). `sdk_live` itself has no limit setting; to set
+   [`max_resident_sessions`](#limiting-resident-agent-sdk-sessions), add
+   `backend = { type = "agent-sdk", max_resident_sessions = 4 }` next to it, with
+   no `live` and no `offline_mock`: the launch still comes from `sdk_live`. The
+   limit is 10 unless some `agent-sdk` profile sets that value.
 5. If the login expires, sign in again as **the same account** into a scratch
    directory and replace the store's `.credentials.json`; a different account is
    refused.
@@ -703,9 +705,9 @@ nearly-used-allowance notice does not stop a run.
 
 ## Limiting resident Agent SDK sessions
 
-A profile with `backend = { type = "agent-sdk", … }` keeps one Claude Code
-process tree per run alive between the run's turns. `max_resident_sessions`
-inside that `backend` table limits how many of these trees the running core
+A profile that runs on the Agent SDK keeps one Claude Code process tree per
+run alive between the run's turns. `max_resident_sessions` inside the
+profile's `backend` table limits how many of these trees the running core
 holds at once. Leaving it out means **10**. It is a different limit from
 `max_concurrent_requests`, which counts only the requests that are inferring.
 
@@ -713,8 +715,14 @@ holds at once. Leaving it out means **10**. It is a different limit from
 [providers.claude.backend]
 type = "agent-sdk"
 max_resident_sessions = 4
-# plus exactly one of `live` and `offline_mock`
 ```
+
+This form is enough for a provider you signed in from the settings: with no
+`live` and no `offline_mock`, the `backend` table only sets the limit, and the
+SDK is launched from the managed sign-in exactly as when `backend` is left out.
+A profile with `sdk_live` can do the same, and keeps launching from `sdk_live`.
+A `backend` that also writes `live` or `offline_mock` carries its own launch (one
+of the two at most), and then `sdk_live` must be left out.
 
 The value is a positive integer; `0`, negative numbers, fractions and strings
 are configuration errors, and so is the key on any backend other than

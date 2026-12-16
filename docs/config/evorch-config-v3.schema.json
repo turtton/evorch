@@ -2187,7 +2187,7 @@
           ]
         },
         {
-          "description": "Resident Claude Agent SDK. Exactly one of `offline_mock` and `live` is required.",
+          "description": "Resident Claude Agent SDK. At most one of `offline_mock` and `live` may be given. With neither, the\nlaunch material comes from the same place as when `backend` is omitted (the managed sign-in made from the\nsettings, or the profile's `sdk_live`); this form is then only a place to set `max_resident_sessions`.",
           "type": "object",
           "properties": {
             "live": {
@@ -2343,7 +2343,7 @@
           ]
         },
         "sdk_live": {
-          "description": "Provides the live startup material for `agent-sdk` (bundle, dedicated store, expected account) while\n`backend` is omitted (`anthropic-subscription` only). Combining it with an explicit `backend = { type = \"agent-sdk\" }` is a\nconfiguration error. It can be combined with an explicit `native`: new runs use native, and this material remains only as\nstartup material for finishing existing SDK runs.",
+          "description": "Provides the live startup material for `agent-sdk` (bundle, dedicated store, expected account) while\n`backend` is omitted (`anthropic-subscription` only). Combining it with an explicit `backend = { type = \"agent-sdk\" }`\nthat carries its own `live` or `offline_mock` is a configuration error; one that carries neither (only\n`max_resident_sessions`) is accepted and takes its launch material from here. It can be combined with an explicit `native`: new runs use native, and this material remains only as\nstartup material for finishing existing SDK runs.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentSdkLive"

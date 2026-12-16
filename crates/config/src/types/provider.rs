@@ -669,8 +669,9 @@ pub struct ProviderProfileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<super::ProviderBackendConfig>,
     /// Provides the live startup material for `agent-sdk` (bundle, dedicated store, expected account) while
-    /// `backend` is omitted (`anthropic-subscription` only). Combining it with an explicit `backend = { type = "agent-sdk" }` is a
-    /// configuration error. It can be combined with an explicit `native`: new runs use native, and this material remains only as
+    /// `backend` is omitted (`anthropic-subscription` only). Combining it with an explicit `backend = { type = "agent-sdk" }`
+    /// that carries its own `live` or `offline_mock` is a configuration error; one that carries neither (only
+    /// `max_resident_sessions`) is accepted and takes its launch material from here. It can be combined with an explicit `native`: new runs use native, and this material remains only as
     /// startup material for finishing existing SDK runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sdk_live: Option<super::AgentSdkLive>,
@@ -733,7 +734,8 @@ impl ProviderProfileConfig {
     }
 
     /// この profile が `agent-sdk` を起動するための材料。明示の `backend = agent-sdk` の
-    /// `offline_mock` / `live` か、`sdk_live`。どちらも無ければ `None` (SDK は起動できない)。
+    /// `offline_mock` / `live` か、`sdk_live`。どちらも無ければ `None` (SDK は起動できない。
+    /// 材料を持たない明示 `agent-sdk` も、省略時と同じく `sdk_live` かサインインから得る)。
     pub fn sdk_setup(&self) -> Option<super::AgentSdkSetup> {
         match &self.backend {
             Some(super::ProviderBackendConfig::AgentSdk {
@@ -1017,9 +1019,12 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
                     value.provider_type.as_str()
                 ));
             }
+            // A backend that names no launch of its own (only `max_resident_sessions`) leaves
+            // `sdk_live` as the single source of the launch material.
             if matches!(
-                value.backend,
-                Some(super::ProviderBackendConfig::AgentSdk { .. })
+                &value.backend,
+                Some(super::ProviderBackendConfig::AgentSdk { live, offline_mock, .. })
+                    if live.is_some() || offline_mock.is_some()
             ) {
                 return Err(
                     "sdk_live and backend = agent-sdk both give the launch of the SDK; use one of them"

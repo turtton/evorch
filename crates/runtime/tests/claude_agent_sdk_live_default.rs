@@ -350,6 +350,25 @@ async fn a_bridge_stderr_value_is_in_no_event_and_no_part_of_the_saved_record() 
 //       reason, without reaching any service
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_in_managed_profile_runs_on_the_sdk_and_a_lost_record_refuses_the_next_run() {
+    managed_profile_runs_on_the_sdk(None).await;
+}
+
+// Given: the same signed-in managed profile, whose `backend` is written only to set
+//        `max_resident_sessions` (no `live`, no `offline_mock`)
+// When: a new run asks for one turn, and then the managed profile loses its record
+// Then: it behaves exactly as the profile without a `backend`: the managed sign-in serves the turn
+//       and a lost record refuses the next run before it starts
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_that_only_sets_the_resident_limit_still_uses_the_managed_sign_in() {
+    managed_profile_runs_on_the_sdk(Some(config::ProviderBackendConfig::AgentSdk {
+        offline_mock: None,
+        live: None,
+        max_resident_sessions: std::num::NonZeroU32::new(4),
+    }))
+    .await;
+}
+
+async fn managed_profile_runs_on_the_sdk(backend: Option<config::ProviderBackendConfig>) {
     sdk::open_bundles_outside_the_store_for_tests(false);
     sdk::set_managed_bundle_for_tests(Some(bundle_dir()));
     let root = profile::private_dir();
@@ -363,7 +382,7 @@ async fn a_signed_in_managed_profile_runs_on_the_sdk_and_a_lost_record_refuses_t
     });
     let rig = Rig::start_configured(|config| {
         let entry = config.providers.get_mut(PROFILE).unwrap();
-        entry.backend = None;
+        entry.backend = backend;
         entry.sdk_live = None;
     })
     .await;

@@ -1,8 +1,9 @@
 //! `anthropic-subscription` プロファイルの推論 backend 選択 (ADR 0048)。
 //!
-//! 指定がなければ native。`agent-sdk` は、offline の loopback mock (`offline_mock`) と、
-//! 専用 profile の公式 account で動く live 構成 (`live`) の**ちょうど一方**を併記したときだけ
-//! 書ける。live 構成にも、試験先や CA を差し替える項目は無い (差替えは試験専用の
+//! 指定がなければ SDK の既定。`agent-sdk` は、offline の loopback mock (`offline_mock`) と、
+//! 専用 profile の公式 account で動く live 構成 (`live`) の**高々一方**を併記できる。
+//! どちらも書かなければ、起動材料は `backend` を省略したときと同じ経路 (GUI のサインイン、
+//! または `sdk_live`) から得る。live 構成にも、試験先や CA を差し替える項目は無い (差替えは試験専用の
 //! cargo feature の下にだけ存在し、設定からは名指しできない)。
 
 use std::net::SocketAddr;
@@ -103,7 +104,9 @@ impl SubscriptionBackend {
 pub enum ProviderBackendConfig {
     /// Legacy self-implemented OAuth Messages communication.
     Native,
-    /// Resident Claude Agent SDK. Exactly one of `offline_mock` and `live` is required.
+    /// Resident Claude Agent SDK. At most one of `offline_mock` and `live` may be given. With neither, the
+    /// launch material comes from the same place as when `backend` is omitted (the managed sign-in made from the
+    /// settings, or the profile's `sdk_live`); this form is then only a place to set `max_resident_sessions`.
     AgentSdk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offline_mock: Option<AgentSdkOfflineMock>,
@@ -159,11 +162,9 @@ impl ProviderBackendConfig {
                     "the agent-sdk backend takes offline_mock or live, not both".to_owned(),
                 );
             }
-            (None, None) => {
-                return Some(
-                    "the agent-sdk backend needs exactly one of offline_mock and live".to_owned(),
-                );
-            }
+            // No launch material of its own: it comes from where a profile without `backend`
+            // gets it (the managed sign-in, or `sdk_live`).
+            (None, None) => return None,
         };
         if !offline_mock.address.ip().is_loopback() {
             return Some(format!(
@@ -379,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn exactly_one_of_the_offline_mock_and_the_live_launch_is_chosen() {
+    fn at_most_one_of_the_offline_mock_and_the_live_launch_is_chosen() {
         let subscription = ProviderTypeConfig::AnthropicSubscription;
         let chosen = live("/nix/store/x", "/home/me/sdk/auth", ACCOUNT);
         let live_only = ProviderBackendConfig::AgentSdk {
@@ -407,10 +408,11 @@ mod tests {
             live: None,
             max_resident_sessions: None,
         };
+        assert_eq!(neither.problem(subscription), None);
         assert!(
             neither
-                .problem(subscription)
-                .is_some_and(|reason| reason.contains("exactly one"))
+                .problem(ProviderTypeConfig::OpenAi)
+                .is_some_and(|reason| reason.contains("anthropic-subscription"))
         );
     }
 
@@ -491,6 +493,19 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert_eq!(ProviderBackendConfig::Native.max_resident_sessions(), None);
+    }
+
+    #[test]
+    fn a_limit_alone_is_enough_for_the_agent_sdk_backend() {
+        let backend = toml::from_str::<ProviderBackendConfig>(
+            "type = \"agent-sdk\"\nmax_resident_sessions = 2\n",
+        )
+        .unwrap();
+        assert_eq!(backend.max_resident_sessions(), Some(2));
+        assert_eq!(
+            backend.problem(ProviderTypeConfig::AnthropicSubscription),
+            None
+        );
     }
 
     #[test]

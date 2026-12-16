@@ -23,6 +23,92 @@ fn load(profiles: &[(&str, Option<u32>)]) -> Result<Config, ConfigError> {
     Config::load_standalone_text(&text)
 }
 
+const LIVE: &str = "{ bundle = \"/nix/store/x\", store = \"/var/lib/evorch/claude\", \
+                    expected_account = \"acct-0123456789abcdef0123456789abcdef\" }";
+const MOCK: &str =
+    "{ bundle = \"/nix/store/x\", address = \"127.0.0.1:1\", ca_file = \"/tmp/ca.pem\" }";
+
+fn subscription(extra: &str) -> Result<Config, ConfigError> {
+    Config::load_standalone_text(&format!(
+        "[providers.claude]\ntype = \"anthropic-subscription\"\n{extra}\n"
+    ))
+}
+
+// Given: a backend that carries only `max_resident_sessions`, alone and next to `sdk_live`
+// When: the configuration is loaded
+// Then: it loads with that limit and still takes the SDK; the launch material is none of its own
+//       (the managed sign-in) or the profile's `sdk_live`, exactly as when `backend` is omitted
+#[test]
+fn a_backend_with_only_the_limit_takes_its_launch_from_the_default_path() {
+    let alone = subscription("backend = { type = \"agent-sdk\", max_resident_sessions = 6 }")
+        .expect("a limit-only backend is a valid configuration");
+    assert_eq!(alone.resident_session_limit().unwrap(), 6);
+    let profile = &alone.providers["claude"];
+    assert_eq!(
+        profile.new_run_backend(),
+        Some(config::SubscriptionBackend::AgentSdk)
+    );
+    assert!(profile.sdk_setup().is_none());
+
+    let bare = subscription("backend = { type = \"agent-sdk\" }").unwrap();
+    assert_eq!(
+        bare.resident_session_limit().unwrap(),
+        DEFAULT_MAX_RESIDENT_SESSIONS
+    );
+
+    let with_live = subscription(&format!(
+        "sdk_live = {LIVE}\nbackend = {{ type = \"agent-sdk\", max_resident_sessions = 6 }}"
+    ))
+    .expect("sdk_live gives the launch of a backend that gives none");
+    assert_eq!(with_live.resident_session_limit().unwrap(), 6);
+    let profile = &with_live.providers["claude"];
+    assert!(matches!(
+        profile.sdk_setup(),
+        Some(config::AgentSdkSetup::Live(_))
+    ));
+}
+
+// Given: the combinations the limit-only form must not loosen
+// When: each is loaded
+// Then: two launches, two sources for one launch and a non-positive limit are all still refused,
+//       and a limit-only backend still cannot disagree with another profile's limit
+#[test]
+fn the_other_rules_of_the_sdk_backend_are_unchanged() {
+    let refused = [
+        (
+            "both launches",
+            format!("backend = {{ type = \"agent-sdk\", live = {LIVE}, offline_mock = {MOCK} }}"),
+        ),
+        (
+            "sdk_live and a backend with live",
+            format!("sdk_live = {LIVE}\nbackend = {{ type = \"agent-sdk\", live = {LIVE} }}"),
+        ),
+        (
+            "sdk_live and a backend with offline_mock",
+            format!(
+                "sdk_live = {LIVE}\nbackend = {{ type = \"agent-sdk\", offline_mock = {MOCK} }}"
+            ),
+        ),
+        (
+            "a zero limit",
+            "backend = { type = \"agent-sdk\", max_resident_sessions = 0 }".to_owned(),
+        ),
+    ];
+    for (case, extra) in refused {
+        assert!(subscription(&extra).is_err(), "{case}");
+    }
+
+    let text = "[providers.a]\ntype = \"anthropic-subscription\"\n\
+                backend = { type = \"agent-sdk\", max_resident_sessions = 2 }\n\
+                [providers.b]\ntype = \"anthropic-subscription\"\n\
+                backend = { type = \"agent-sdk\", max_resident_sessions = 3 }\n";
+    let error = Config::load_standalone_text(text).unwrap_err();
+    let ConfigError::InvalidField { path, .. } = error else {
+        panic!("a conflicting limit is an invalid field: {error:?}");
+    };
+    assert_eq!(path, "providers.b.backend.max_resident_sessions");
+}
+
 // Given: agent-sdk profiles that name the limit, omit it, or disagree
 // When: the configuration is loaded and its core-wide limit asked for
 // Then: one named value (or equal values) is the limit of every profile, omitting it everywhere
