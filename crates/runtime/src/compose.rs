@@ -1260,7 +1260,65 @@ impl RoutedModel {
         output_schema: Option<&providers::JsonSchema>,
         benchmark: Option<&crate::benchmark::BenchmarkModelSettings>,
         replay: Option<&crate::ResponsesReplayState>,
+        reservation: Option<ProviderReservation>,
+    ) -> Result<ChatResponse, RuntimeError> {
+        // A history that ends in an SDK rejection that was not continued goes nowhere but to the
+        // session that holds the rejection, as the one request that releases it (C1). Whatever the
+        // router would do instead (another member, a fallback, a switch to be prepared by summary)
+        // is refused here and ends the run (C2, C3): the history is never answered by a model that
+        // did not see the batch.
+        let release = if crate::sdk_rejection::pending(messages, crate::sdk_rejection::Extent::Safe)
+        {
+            let target = (invocation.purpose == event_bus::RequestPurpose::Agent)
+                .then(|| providers::provider::claude_agent_sdk::held_target(&invocation.run_id))
+                .flatten();
+            let Some(target) = target else {
+                return Err(RuntimeError::Model {
+                    reason: crate::sdk_rejection::CONTINUATION_REFUSED.to_owned(),
+                });
+            };
+            Some(target)
+        } else {
+            None
+        };
+        let result = self
+            .complete_request_attempts(
+                invocation,
+                role,
+                messages,
+                tools,
+                bus,
+                output_schema,
+                benchmark,
+                replay,
+                reservation,
+                release.as_ref(),
+            )
+            .await;
+        if release.is_none() {
+            return result;
+        }
+        result.map_err(|error| match error {
+            RuntimeError::Model { reason } => RuntimeError::Model { reason },
+            other => RuntimeError::Model {
+                reason: other.to_string(),
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_request_attempts(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        bus: Option<&EventBus>,
+        output_schema: Option<&providers::JsonSchema>,
+        benchmark: Option<&crate::benchmark::BenchmarkModelSettings>,
+        replay: Option<&crate::ResponsesReplayState>,
         mut reservation: Option<ProviderReservation>,
+        release: Option<&providers::provider::claude_agent_sdk::HeldTarget>,
     ) -> Result<ChatResponse, RuntimeError> {
         let health = self.run_health(&invocation.run_id);
         let router = self
@@ -1302,6 +1360,15 @@ impl RoutedModel {
                     })?;
             let (backend, client) =
                 self.run_client(&invocation.run_id, invocation.purpose, provider)?;
+            if let Some(held) = release
+                && (backend != Some(config::SubscriptionBackend::AgentSdk)
+                    || route.profile != held.profile
+                    || route.model_id != held.model)
+            {
+                return Err(RuntimeError::Model {
+                    reason: crate::sdk_rejection::CONTINUATION_REFUSED.to_owned(),
+                });
+            }
             // An escalation review the SDK serves: whatever goes wrong with it refuses the review
             // (no other member of a chain, no prompt-only request, never native).
             let sdk_review = backend == Some(config::SubscriptionBackend::AgentSdk)
@@ -2697,6 +2764,17 @@ impl AgentModel for RoutedModel {
 
     fn take_sdk_answer(&self, run_id: &str) -> Option<String> {
         RoutedModel::take_sdk_answer(self, run_id)
+    }
+
+    fn take_sdk_rejection(
+        &self,
+        run_id: &str,
+    ) -> Option<providers::provider::claude_agent_sdk::HeldView> {
+        providers::provider::claude_agent_sdk::held_rejection(run_id)
+    }
+
+    fn arm_sdk_release(&self, run_id: &str, fence: providers::sdk_boundary::ReleaseFence) -> bool {
+        providers::provider::claude_agent_sdk::arm_release(run_id, fence)
     }
 
     fn route_pins(&self, run_id: &str) -> Vec<crate::RoutePinRecord> {

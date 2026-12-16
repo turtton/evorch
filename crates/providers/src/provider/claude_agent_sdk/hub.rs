@@ -767,6 +767,10 @@ pub(super) struct RunSession {
     /// The same record once B's send was started (durably recorded, see
     /// [`Self::begin_first_request`]), until its answer is confirmed in the host snapshot.
     pub started: Option<intent::Awaiting>,
+    /// A tool batch the CLI rejected, held by the bridge until the one request that releases it
+    /// (see `rejection.rs`). In memory only, created and consumed inside a step of the run (its
+    /// slot is busy then) and gone with the session.
+    pub held: Option<super::rejection::HeldRejection>,
 }
 
 impl RunSession {
@@ -805,6 +809,7 @@ impl RunSession {
             transition: None,
             unsent: None,
             started: None,
+            held: None,
         }
     }
 
@@ -1818,6 +1823,78 @@ fn wait_run_stopped(run_id: &str) {
     {
         tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
     }
+}
+
+/// Where a run's held rejection may be released: the profile and the model its session runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldTarget {
+    pub profile: String,
+    pub model: String,
+}
+
+/// The tool batch the run's session holds (see `rejection.rs`), as the runtime records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldView {
+    pub target: HeldTarget,
+    pub calls: Vec<super::rejection::HeldCall>,
+}
+
+impl HeldView {
+    /// The messages the host records for the rejected calls: the only ones the release accepts.
+    #[must_use]
+    pub fn result_messages(&self) -> Vec<crate::Message> {
+        super::rejection::result_messages(&self.calls)
+    }
+}
+
+/// Runs `look` on the session of `run_id` while it is idle (no request of the run works on it).
+fn with_idle_session<T>(run_id: &str, look: impl FnOnce(&mut RunSession) -> T) -> Option<T> {
+    match table().as_mut()?.get_mut(run_id)? {
+        Slot::Idle(session) => Some(look(session)),
+        Slot::Busy | Slot::Stopping => None,
+    }
+}
+
+/// The destination a release of the run's held rejection is for, when its session holds one.
+#[must_use]
+pub fn held_target(run_id: &str) -> Option<HeldTarget> {
+    with_idle_session(run_id, |session| {
+        session.held.as_ref().map(|_| HeldTarget {
+            profile: session.identity.profile.clone(),
+            model: session.identity.model.clone(),
+        })
+    })
+    .flatten()
+}
+
+/// The tool batch the run's session holds, taken from nothing but the session itself.
+#[must_use]
+pub fn held_rejection(run_id: &str) -> Option<HeldView> {
+    with_idle_session(run_id, |session| {
+        let held = session.held.as_ref()?;
+        Some(HeldView {
+            target: HeldTarget {
+                profile: session.identity.profile.clone(),
+                model: session.identity.model.clone(),
+            },
+            calls: held.calls.clone(),
+        })
+    })
+    .flatten()
+}
+
+/// Arms the release of the run's held rejection with the runtime's `fence`, once: `true` only
+/// when the session is idle, holds a rejection and has no fence yet.
+#[must_use]
+pub fn arm_release(run_id: &str, fence: crate::sdk_boundary::ReleaseFence) -> bool {
+    with_idle_session(run_id, |session| match session.held.as_mut() {
+        Some(held) if held.fence.is_none() => {
+            held.fence = Some(fence);
+            true
+        }
+        _ => false,
+    })
+    .unwrap_or(false)
 }
 
 /// What [`close_unsent_boundary`] closed.

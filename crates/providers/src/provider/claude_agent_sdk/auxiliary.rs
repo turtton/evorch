@@ -701,6 +701,11 @@ async fn converse(
                 )));
             }
             BridgeFrame::InputConsumed { .. } | BridgeFrame::InputObserved { .. } => {}
+            BridgeFrame::ForeignRejected { .. } => {
+                return Err(unavailable(
+                    "an auxiliary session reported a rejected tool batch, which only a run's session does",
+                ));
+            }
             other @ (BridgeFrame::Hello { .. }
             | BridgeFrame::Ready { .. }
             | BridgeFrame::Bye

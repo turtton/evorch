@@ -386,6 +386,10 @@ pub struct BridgeIdentity {
     pub node: String,
     pub sdk: String,
     pub claude_code: String,
+    /// SHA-256 of the `sdk.mjs` the bridge imported.
+    pub sdk_sha256: String,
+    /// SHA-256 of the Claude Code executable the bundle pins (checked when the bundle was opened).
+    pub cli_sha256: String,
     pub isolation: Isolation,
 }
 
@@ -776,6 +780,8 @@ impl BridgeSession {
                 node: String::new(),
                 sdk: String::new(),
                 claude_code: String::new(),
+                sdk_sha256: String::new(),
+                cli_sha256: String::new(),
                 isolation: Isolation {
                     interfaces: Vec::new(),
                     direct: Default::default(),
@@ -840,6 +846,7 @@ impl BridgeSession {
             node,
             sdk,
             claude_code,
+            sdk_sha256,
             isolation,
         } = hello
         else {
@@ -869,6 +876,8 @@ impl BridgeSession {
             node,
             sdk,
             claude_code,
+            sdk_sha256,
+            cli_sha256: bundle.cli_sha256().to_owned(),
             isolation,
         };
         self.timings.launch_to_hello = launch_started.elapsed();
@@ -1274,6 +1283,22 @@ impl BridgeSession {
         // written, so a write that failed half-way is never answered a second time. A check
         // that refuses leaves it pending and writes nothing.
         self.write_gated(&bytes, Some(call_id)).await
+    }
+
+    /// Releases the tool batch the CLI rejected (`foreign_rejected`): the one frame that lets the
+    /// bridge answer the CLI's hook, so that it makes its next request. Written through the
+    /// credential gate like any other data a session is handed: a refusal there writes nothing.
+    ///
+    /// # Errors
+    /// The session is retired, the credential changed, or the pipe is closed.
+    pub async fn release_batch(&mut self, message_id: &str) -> Result<(), BridgeError> {
+        if self.stdin.is_none() {
+            return Err(BridgeError::Retired);
+        }
+        let bytes = encode(&HostFrame::ReleaseBatch {
+            message_id: message_id.to_owned(),
+        })?;
+        self.write_gated(&bytes, None).await
     }
 
     pub fn pending_calls(&self) -> impl Iterator<Item = &str> {

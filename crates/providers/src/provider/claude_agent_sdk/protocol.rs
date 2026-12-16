@@ -18,9 +18,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// stops on: overage fields in `rate_limit`, `api_retry`, and `model_usage` in `turn_result`.
 /// 10 = `auxiliary` in `start` (a disposable session that answers one request, with no host tool)
 /// and `structured_output` in `turn_result`. 13 = the sign-in mode: `login` in place of `start`,
-/// `login_code` from the host, `login_url` and `login_done` from the bridge. A bundle
+/// `login_code` from the host, `login_url` and `login_done` from the bridge. 14 = `sdk_sha256` in
+/// `hello`, `foreign_rejected` from the bridge and `release_batch` from the host (a tool batch
+/// outside the host catalog that the CLI itself rejected, held until the host releases it). A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -313,6 +315,11 @@ pub enum HostFrame {
     LoginCode {
         code: LoginCodeText,
     },
+    /// The host's release of the tool batch the CLI rejected (`foreign_rejected`): the one message
+    /// the bridge answers with the CLI's next request. It names the held batch.
+    ReleaseBatch {
+        message_id: String,
+    },
     Shutdown,
 }
 
@@ -339,6 +346,9 @@ pub enum BridgeFrame {
         node: String,
         sdk: String,
         claude_code: String,
+        /// SHA-256 of the `sdk.mjs` the bridge imported (the host judges the pin by it).
+        #[serde(default)]
+        sdk_sha256: String,
         isolation: Isolation,
     },
     Ready {
@@ -389,6 +399,14 @@ pub enum BridgeFrame {
         uuid: String,
         sent: Vec<BlockSummary>,
         replayed: Vec<BlockSummary>,
+    },
+    /// A tool batch whose calls are all outside the host catalog, which the CLI itself rejected
+    /// (no MCP request, no tool run): the CLI's own rejection result of each call. The bridge holds
+    /// the CLI until the host answers with [`HostFrame::ReleaseBatch`].
+    ForeignRejected {
+        turn_id: Option<String>,
+        message_id: String,
+        calls: Vec<RejectedCall>,
     },
     /// An MCP call the SDK is now blocked on until its tool result stream ends.
     ToolCall {
@@ -482,6 +500,17 @@ pub enum BridgeFrame {
         detail: Option<Value>,
     },
     Bye,
+}
+
+/// One call of a rejected batch and the result the CLI gave it, as the bridge observed them.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RejectedCall {
+    pub call_id: String,
+    pub name: String,
+    pub input: Value,
+    /// The CLI's rejection text, verbatim.
+    pub content: String,
+    pub is_error: bool,
 }
 
 /// One hit of a web search.

@@ -14,6 +14,8 @@
 
 #[path = "claude_agent_sdk_bridge/mock.rs"]
 mod mock;
+#[path = "claude_agent_sdk_bridge/rejection.rs"]
+mod rejection;
 #[path = "claude_agent_sdk_bridge/tree.rs"]
 mod tree;
 

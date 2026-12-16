@@ -265,6 +265,11 @@ pub(crate) struct LoopState {
     pub(crate) plan_notice: crate::conversation_plan::notice::PlanNotice,
     pub(crate) plan_reminder: crate::conversation_plan::reminder::PlanReminderState,
     pub(crate) boundary_context_deferred: bool,
+    /// The pair of an SDK rejection (the response and the CLI's results) was committed and saved
+    /// in the round that just ended: the next round releases it. Carried from that round to the
+    /// next and nowhere else; the history alone says whether a pair is pending
+    /// ([`crate::sdk_rejection::pending`]).
+    release_next: bool,
     /// Model switches prepared since the last response; bounds a switch that never settles.
     model_switches: u32,
     /// Last provider failure reported with a model switch; named when the switches hit the limit.
@@ -405,6 +410,7 @@ impl LoopState {
             plan_notice: Default::default(),
             plan_reminder: Default::default(),
             boundary_context_deferred: false,
+            release_next: false,
             model_switches: 0,
             last_switch_failure: None,
             current_activity: std::sync::Mutex::new(event_bus::RunActivity::Idle),
@@ -507,6 +513,11 @@ pub(crate) async fn run_agent(
             .upgrade()
             .is_some_and(|runtime| runtime.benchmark_recording.get().is_some());
     let mut restored = task.restored.take();
+    // A saved history that ends in an SDK rejection that was not continued gets nothing more: no
+    // trigger, no prompt, no request (E0). The run ends with its history as it was saved.
+    let restored_rejection = restored.as_ref().is_some_and(|state| {
+        crate::sdk_rejection::pending(&state.messages, crate::sdk_rejection::Extent::Whole)
+    });
     let archive_cache_diagnostic = restored
         .as_mut()
         .and_then(|state| state.archive_cache_diagnostic.take());
@@ -616,6 +627,7 @@ pub(crate) async fn run_agent(
                 context.model_system = restored.model_system;
                 context.harness_notice_pending = restored.harness_notice_pending;
                 match restored.trigger {
+                    Some(_) if restored_rejection => {}
                     Some(trigger) => {
                         context
                             .push_generated_user(&messages::format_agent_message(&trigger.message));
@@ -625,7 +637,10 @@ pub(crate) async fn run_agent(
                             presented_completion = Some(notice);
                         }
                     }
-                    None if !history_only && !prompt_after_recovery_waits => {
+                    None if !history_only
+                        && !prompt_after_recovery_waits
+                        && !restored_rejection =>
+                    {
                         context.push_user(&task.prompt);
                         restored_prompt_index = Some(context.messages.len() - 1);
                     }
@@ -763,6 +778,10 @@ pub(crate) async fn run_agent(
     async {
         if let Some(error) = state.task.startup_failure.take() {
             state.finish_error(error);
+            return;
+        }
+        if restored_rejection {
+            state.finish_error(crate::sdk_rejection::CONTINUATION_REFUSED.to_owned());
             return;
         }
         if state.cancelled()
@@ -1548,6 +1567,18 @@ impl LoopState {
         if let Some(runtime) = self.runtime() {
             let _ = runtime.user_answers(self.task.run_id);
         }
+        // E: a history that ends in an SDK rejection that was not continued is never continued
+        // from here (the only way on is the release round below, which the round that saved the
+        // pair arms). A history that is waiting on tools is read whole, as it was saved.
+        let extent = if self.recovery_waits.is_empty() {
+            crate::sdk_rejection::Extent::Safe
+        } else {
+            crate::sdk_rejection::Extent::Whole
+        };
+        if crate::sdk_rejection::pending(&self.context.messages, extent) {
+            self.finish_error(crate::sdk_rejection::CONTINUATION_REFUSED.to_owned());
+            return;
+        }
         if !self.resume_recovery_waits().await {
             return;
         }
@@ -1556,9 +1587,22 @@ impl LoopState {
             self.append_user_message(&prompt, self.initial_prompt_pending.clone());
         }
         loop {
-            if !self
-                .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
-                .await
+            // The round that saved the pair of an SDK rejection arms exactly one release round.
+            // Any other round over such a history is refused.
+            let releasing = std::mem::take(&mut self.release_next);
+            if !releasing
+                && crate::sdk_rejection::pending(
+                    &self.context.messages,
+                    crate::sdk_rejection::Extent::Safe,
+                )
+            {
+                self.finish_error(crate::sdk_rejection::CONTINUATION_REFUSED.to_owned());
+                return;
+            }
+            if !releasing
+                && !self
+                    .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
+                    .await
             {
                 return;
             }
@@ -1566,216 +1610,198 @@ impl LoopState {
                 self.finish_interrupted(kind);
                 return;
             }
-            if !self.hold_first_request_for_quota().await {
+            if !releasing && !self.hold_first_request_for_quota().await {
                 return;
             }
-            // Ordinary follow-ups wait for Stop unless the host explicitly
-            // requests delivery at this safe (post-tools) turn boundary.
-            self.flush_scheduled_user_messages();
-            if let Err(error) = self.flush_user_answers() {
-                self.finish_error(error);
-                return;
+            // The release round adds nothing to the history and delivers nothing: input,
+            // notifications and the like wait for the round after it (R2a).
+            if !releasing {
+                // Ordinary follow-ups wait for Stop unless the host explicitly
+                // requests delivery at this safe (post-tools) turn boundary.
+                self.flush_scheduled_user_messages();
+                if let Err(error) = self.flush_user_answers() {
+                    self.finish_error(error);
+                    return;
+                }
+                if let Err(error) = self.flush_lane_deliveries() {
+                    self.finish_error(error);
+                    return;
+                }
+                self.inject_parent_messages();
+                self.inject_question_notices();
+                self.inject_completion_notices();
+                for notice in self
+                    .shared
+                    .executor
+                    .take_shell_job_notifications(&self.task.run_id.to_string())
+                {
+                    // Append without rewriting the already-sent provider prefix.
+                    self.context.push_generated_user(&notice);
+                    self.publish_message_count();
+                }
+                self.flush_file_touches();
             }
-            if let Err(error) = self.flush_lane_deliveries() {
-                self.finish_error(error);
-                return;
-            }
-            self.inject_parent_messages();
-            self.inject_question_notices();
-            self.inject_completion_notices();
-            for notice in self
-                .shared
-                .executor
-                .take_shell_job_notifications(&self.task.run_id.to_string())
-            {
-                // Append without rewriting the already-sent provider prefix.
-                self.context.push_generated_user(&notice);
-                self.publish_message_count();
-            }
-            self.flush_file_touches();
             match self.publish_budget() {
                 crate::budget_tracker::BudgetDecision::Continue => {}
                 crate::budget_tracker::BudgetDecision::Exhausted(_) => return,
             }
-            self.compaction.turn_counter = self.compaction.turn_counter.saturating_add(1);
-            self.compaction.compacted_this_boundary = false;
-            // Resolve D3 and scope before manual/automatic/window compaction so
-            // no preparation request can see the previous route's reasoning.
-            let preparation_invocation = AgentInvocationContext {
-                summary_stage: Default::default(),
-                sdk_boundary: None,
-                btw: None,
-                attempts: None,
-                turn: Some(self.turn.clone()),
-                category: self.task.config.category.clone(),
-                review_basis: self.task.config.review_basis.clone(),
-                run_id: self.task.run_id.to_string(),
-                model_preference: self.channels.model_preference_rx.borrow().clone(),
-                purpose: event_bus::RequestPurpose::Agent,
-                model_system_destination: self.model_system_destination(),
-                cache_observation: None,
-            };
-            let preparation_model = self
-                .shared
-                .model
-                .invocation_snapshot()
-                .unwrap_or_else(|| Arc::clone(&self.shared.model));
-            let visible = self.context.visible_messages();
-            let preparation = tokio::select! {
-                biased;
-                changed = self.channels.cancel_rx.changed() => {
-                    if changed.is_ok() && let Some(kind) = self.interrupted() {
-                        self.finish_interrupted(kind);
-                        return;
+            let mut boundary_compactions = compaction::diagnostics::BoundaryCompactions::default();
+            if !releasing {
+                self.compaction.turn_counter = self.compaction.turn_counter.saturating_add(1);
+                self.compaction.compacted_this_boundary = false;
+                // Resolve D3 and scope before manual/automatic/window compaction so
+                // no preparation request can see the previous route's reasoning.
+                let preparation_invocation = AgentInvocationContext {
+                    summary_stage: Default::default(),
+                    sdk_boundary: None,
+                    btw: None,
+                    attempts: None,
+                    turn: Some(self.turn.clone()),
+                    category: self.task.config.category.clone(),
+                    review_basis: self.task.config.review_basis.clone(),
+                    run_id: self.task.run_id.to_string(),
+                    model_preference: self.channels.model_preference_rx.borrow().clone(),
+                    purpose: event_bus::RequestPurpose::Agent,
+                    model_system_destination: self.model_system_destination(),
+                    cache_observation: None,
+                };
+                let preparation_model = self
+                    .shared
+                    .model
+                    .invocation_snapshot()
+                    .unwrap_or_else(|| Arc::clone(&self.shared.model));
+                let visible = self.context.visible_messages();
+                let preparation = tokio::select! {
+                    biased;
+                    changed = self.channels.cancel_rx.changed() => {
+                        if changed.is_ok() && let Some(kind) = self.interrupted() {
+                            self.finish_interrupted(kind);
+                            return;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                result = preparation_model.prepare_replay_context(
-                    &preparation_invocation, self.task.role, &visible,
-                    &self.tool_specs, &self.context.responses_replay,
-                ) => result,
-            };
-            match preparation {
-                Ok(()) | Err(crate::RuntimeError::ResponsesScopeChanged { .. })
-                    if self
-                        .input_selection_transition
-                        .as_ref()
-                        .is_some_and(|t| !t.prepared) =>
-                {
-                    let actual = match preparation_model.initial_prompt_selection(
-                        &preparation_invocation,
-                        self.task.role,
-                        !self.tool_specs.is_empty(),
-                    ) {
-                        Ok(actual) => actual,
-                        Err(error) => {
+                    result = preparation_model.prepare_replay_context(
+                        &preparation_invocation, self.task.role, &visible,
+                        &self.tool_specs, &self.context.responses_replay,
+                    ) => result,
+                };
+                match preparation {
+                    Ok(()) | Err(crate::RuntimeError::ResponsesScopeChanged { .. })
+                        if self
+                            .input_selection_transition
+                            .as_ref()
+                            .is_some_and(|t| !t.prepared) =>
+                    {
+                        let actual = match preparation_model.initial_prompt_selection(
+                            &preparation_invocation,
+                            self.task.role,
+                            !self.tool_specs.is_empty(),
+                        ) {
+                            Ok(actual) => actual,
+                            Err(error) => {
+                                self.finish_error(error.to_string());
+                                return;
+                            }
+                        };
+                        let selected = actual.as_ref().map_or_else(
+                            || compaction::selected_model(self),
+                            |actual| {
+                                format!("{}/{}", actual.target.profile, actual.target.model_id)
+                            },
+                        );
+                        if let Err(error) = compaction::prepare_model_switch(
+                            self,
+                            &selected,
+                            false,
+                            actual.map(|actual| actual.target.member_key()),
+                        )
+                        .await
+                        {
                             self.finish_error(error.to_string());
                             return;
                         }
-                    };
-                    let selected = actual.as_ref().map_or_else(
-                        || compaction::selected_model(self),
-                        |actual| format!("{}/{}", actual.target.profile, actual.target.model_id),
-                    );
-                    if let Err(error) = compaction::prepare_model_switch(
-                        self,
-                        &selected,
-                        false,
-                        actual.map(|actual| actual.target.member_key()),
-                    )
-                    .await
+                        if let Some(transition) = &mut self.input_selection_transition {
+                            transition.prepared = true;
+                        }
+                        preparation_model.model_switch_prepared(
+                            &preparation_invocation,
+                            self.task.role,
+                            &selected,
+                        );
+                        continue;
+                    }
+                    Ok(()) => {}
+                    Err(crate::RuntimeError::ModelSwitch {
+                        selected,
+                        resummarize,
+                        member,
+                        last_failure,
+                    }) if self.model_switches < MAX_MODEL_SWITCHES => {
+                        self.model_switches += 1;
+                        self.note_switch_failure(last_failure);
+                        if let Err(error) = compaction::prepare_model_switch(
+                            self,
+                            &selected,
+                            resummarize,
+                            member.map(|member| *member),
+                        )
+                        .await
+                        {
+                            if let Some(kind) = self.interrupted() {
+                                self.finish_interrupted(kind);
+                            } else {
+                                self.finish_error(error.to_string());
+                            }
+                            return;
+                        }
+                        preparation_model.model_switch_prepared(
+                            &preparation_invocation,
+                            self.task.role,
+                            &selected,
+                        );
+                        continue;
+                    }
+                    Err(crate::RuntimeError::ResponsesScopeChanged { actual, selected })
+                        if self.model_switches < MAX_MODEL_SWITCHES =>
                     {
+                        self.model_switches += 1;
+                        if let Err(error) =
+                            compaction::prepare_responses_scope(self, &selected, actual.map(|s| *s))
+                                .await
+                        {
+                            if let Some(kind) = self.interrupted() {
+                                self.finish_interrupted(kind);
+                            } else {
+                                self.finish_error(error.to_string());
+                            }
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(crate::RuntimeError::ModelSwitch { last_failure, .. }) => {
+                        self.note_switch_failure(last_failure);
+                        self.finish_error(self.model_switch_limit_reason());
+                        return;
+                    }
+                    Err(error) => {
                         self.finish_error(error.to_string());
                         return;
                     }
-                    if let Some(transition) = &mut self.input_selection_transition {
-                        transition.prepared = true;
-                    }
-                    preparation_model.model_switch_prepared(
-                        &preparation_invocation,
-                        self.task.role,
-                        &selected,
-                    );
-                    continue;
                 }
-                Ok(()) => {}
-                Err(crate::RuntimeError::ModelSwitch {
-                    selected,
-                    resummarize,
-                    member,
-                    last_failure,
-                }) if self.model_switches < MAX_MODEL_SWITCHES => {
-                    self.model_switches += 1;
-                    self.note_switch_failure(last_failure);
-                    if let Err(error) = compaction::prepare_model_switch(
-                        self,
-                        &selected,
-                        resummarize,
-                        member.map(|member| *member),
-                    )
-                    .await
-                    {
-                        if let Some(kind) = self.interrupted() {
-                            self.finish_interrupted(kind);
-                        } else {
-                            self.finish_error(error.to_string());
-                        }
+                let requested_gen = *self.channels.compact_rx.borrow();
+                if !self.boundary_context_deferred
+                    && !self.compaction.restart_b_pending
+                    && requested_gen > self.compaction.last_handled_gen
+                {
+                    if self.benchmark.is_some() {
+                        self.finish_error(
+                            "benchmark unsupported: selected leaf requested manual compaction"
+                                .into(),
+                        );
                         return;
                     }
-                    preparation_model.model_switch_prepared(
-                        &preparation_invocation,
-                        self.task.role,
-                        &selected,
-                    );
-                    continue;
-                }
-                Err(crate::RuntimeError::ResponsesScopeChanged { actual, selected })
-                    if self.model_switches < MAX_MODEL_SWITCHES =>
-                {
-                    self.model_switches += 1;
-                    if let Err(error) =
-                        compaction::prepare_responses_scope(self, &selected, actual.map(|s| *s))
-                            .await
-                    {
-                        if let Some(kind) = self.interrupted() {
-                            self.finish_interrupted(kind);
-                        } else {
-                            self.finish_error(error.to_string());
-                        }
-                        return;
-                    }
-                    continue;
-                }
-                Err(crate::RuntimeError::ModelSwitch { last_failure, .. }) => {
-                    self.note_switch_failure(last_failure);
-                    self.finish_error(self.model_switch_limit_reason());
-                    return;
-                }
-                Err(error) => {
-                    self.finish_error(error.to_string());
-                    return;
-                }
-            }
-            let mut boundary_compactions = compaction::diagnostics::BoundaryCompactions::default();
-            let requested_gen = *self.channels.compact_rx.borrow();
-            if !self.boundary_context_deferred
-                && !self.compaction.restart_b_pending
-                && requested_gen > self.compaction.last_handled_gen
-            {
-                if self.benchmark.is_some() {
-                    self.finish_error(
-                        "benchmark unsupported: selected leaf requested manual compaction".into(),
-                    );
-                    return;
-                }
-                self.compaction.last_handled_gen = requested_gen;
-                let result = compaction::compact_now(self, CompactionReason::Manual).await;
-                if result
-                    .as_ref()
-                    .is_err_and(|error| error.is_tool_input_secret())
-                {
-                    return;
-                }
-                boundary_compactions.observe(&result);
-                if let Err(error) = result {
-                    tracing::warn!(%error, "manual compaction failed");
-                }
-            } else if !self.boundary_context_deferred {
-                let visible = self.context.visible_messages();
-                let estimated = self.estimated_context_tokens(&visible);
-                let (window, _) = self.resolved_context_window();
-                // 閾値未満の境界を観測したら自動トリガを再武装する (ラチェット解除)。
-                if (estimated as f64) < window as f64 * self.shared.compaction.threshold {
-                    self.compaction.auto_suspended = false;
-                }
-                if compaction::policy::should_trigger(
-                    &self.compaction,
-                    &self.shared.compaction,
-                    estimated,
-                    window,
-                ) == TriggerDecision::Trigger
-                {
-                    let result = compaction::compact_now(self, CompactionReason::Automatic).await;
+                    self.compaction.last_handled_gen = requested_gen;
+                    let result = compaction::compact_now(self, CompactionReason::Manual).await;
                     if result
                         .as_ref()
                         .is_err_and(|error| error.is_tool_input_secret())
@@ -1783,16 +1809,44 @@ impl LoopState {
                         return;
                     }
                     boundary_compactions.observe(&result);
-                    match result {
-                        Ok(outcome) if outcome.still_above_threshold => tracing::warn!(
-                            estimated_tokens_before = outcome.estimated_tokens_before,
-                            estimated_tokens_after = outcome.estimated_tokens_after,
-                            context_window_tokens = window,
-                            "automatic compaction remains above threshold"
-                        ),
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "automatic compaction skipped or failed");
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "manual compaction failed");
+                    }
+                } else if !self.boundary_context_deferred {
+                    let visible = self.context.visible_messages();
+                    let estimated = self.estimated_context_tokens(&visible);
+                    let (window, _) = self.resolved_context_window();
+                    // 閾値未満の境界を観測したら自動トリガを再武装する (ラチェット解除)。
+                    if (estimated as f64) < window as f64 * self.shared.compaction.threshold {
+                        self.compaction.auto_suspended = false;
+                    }
+                    if compaction::policy::should_trigger(
+                        &self.compaction,
+                        &self.shared.compaction,
+                        estimated,
+                        window,
+                    ) == TriggerDecision::Trigger
+                    {
+                        let result =
+                            compaction::compact_now(self, CompactionReason::Automatic).await;
+                        if result
+                            .as_ref()
+                            .is_err_and(|error| error.is_tool_input_secret())
+                        {
+                            return;
+                        }
+                        boundary_compactions.observe(&result);
+                        match result {
+                            Ok(outcome) if outcome.still_above_threshold => tracing::warn!(
+                                estimated_tokens_before = outcome.estimated_tokens_before,
+                                estimated_tokens_after = outcome.estimated_tokens_after,
+                                context_window_tokens = window,
+                                "automatic compaction remains above threshold"
+                            ),
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "automatic compaction skipped or failed");
+                            }
                         }
                     }
                 }
@@ -1808,9 +1862,14 @@ impl LoopState {
                 model_preference: self.channels.model_preference_rx.borrow().clone(),
                 purpose: event_bus::RequestPurpose::Agent,
                 model_system_destination: self.model_system_destination(),
-                btw: self
-                    .runtime()
-                    .map(|runtime| runtime.btw_publisher(self.task.run_id)),
+                // The release request is answered by the session that holds the batch and by
+                // nothing else: no side question may be answered from a history with the pair.
+                btw: if releasing {
+                    None
+                } else {
+                    self.runtime()
+                        .map(|runtime| runtime.btw_publisher(self.task.run_id))
+                },
                 cache_observation: Some(self.cache_observation.clone()),
             };
             match self.publish_budget() {
@@ -1818,15 +1877,18 @@ impl LoopState {
                 crate::budget_tracker::BudgetDecision::Exhausted(_) => return,
             }
             let (window, _) = self.resolved_context_window();
-            self.append_boundary_context();
-            if !self.draw_after_batch() {
-                return;
+            if !releasing {
+                self.append_boundary_context();
+                if !self.draw_after_batch() {
+                    return;
+                }
             }
             let mut visible_messages = self.context.visible_messages();
             let (mut estimated, mut estimate_basis) = self.estimated_context(&visible_messages);
             // A cooldown or the post-compaction latch must not terminate a run
             // when one more compaction can still make the next request fit.
-            while estimated >= window
+            while !releasing
+                && estimated >= window
                 && !self.boundary_context_deferred
                 && !self.compaction.restart_b_pending
             {
@@ -1865,7 +1927,8 @@ impl LoopState {
                     }
                 }
             }
-            if estimated >= window {
+            // The release round never compacts; a request that does not fit ends at the provider.
+            if estimated >= window && !releasing {
                 let reason = compaction::diagnostics::exhausted_reason(
                     estimated,
                     window,
@@ -1882,11 +1945,14 @@ impl LoopState {
             }
             // The last of the runtime's own additions. It is never added to a request that was
             // prepared or saved earlier, and it needs room of its own.
-            if self.append_plan_reminder(self.benchmark.is_some(), estimated, window) {
+            if !releasing && self.append_plan_reminder(self.benchmark.is_some(), estimated, window)
+            {
                 visible_messages = self.context.visible_messages();
                 (estimated, _) = self.estimated_context(&visible_messages);
             }
-            if self.boundary_pending || self.host_inputs().unrecorded().next().is_some() {
+            if !releasing
+                && (self.boundary_pending || self.host_inputs().unrecorded().next().is_some())
+            {
                 self.boundary_pending = false;
                 if let Err(error) = crate::restore::persist_checkpoint(self) {
                     self.boundary_pending = true;
@@ -1959,10 +2025,14 @@ impl LoopState {
                 .model
                 .invocation_snapshot()
                 .unwrap_or_else(|| Arc::clone(&self.shared.model));
-            if !self
-                .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
-                .await
+            if !releasing
+                && !self
+                    .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
+                    .await
             {
+                return;
+            }
+            if releasing && !self.arm_sdk_release(invocation_model.as_ref()) {
                 return;
             }
             if let Some(error) =
@@ -2147,8 +2217,36 @@ impl LoopState {
                 self.finish_error(error.to_string());
                 return;
             }
+            // A batch the Claude Code CLI itself rejected: the provider holds it and the run
+            // commits it as a pair, then releases it once (ADR 0048). Only an SDK answer can
+            // carry one; the same name from any other backend is an ordinary unknown tool.
+            let rejection = if sdk_answered.is_some() {
+                invocation_model.take_sdk_rejection(&self.task.run_id.to_string())
+            } else {
+                None
+            };
+            if sdk_answered.is_some() {
+                let uses_reserved = response.message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::ToolUse { name, .. }
+                        if name == providers::SDK_UNAVAILABLE_TOOL)
+                });
+                let checked = match &rejection {
+                    Some(view) => crate::sdk_rejection::resolve(
+                        &response.message,
+                        view,
+                        &self.context.messages,
+                    )
+                    .and_then(|()| crate::sdk_rejection::check_secrets(&response.message, view)),
+                    None if uses_reserved => Err(crate::sdk_rejection::NOT_HELD.to_owned()),
+                    None => Ok(()),
+                };
+                if let Err(reason) = checked {
+                    self.finish_error(reason);
+                    return;
+                }
+            }
             let finish_reason = response.finish_reason;
-            let tool_uses: Vec<(String, String, serde_json::Value)> = response
+            let mut tool_uses: Vec<(String, String, serde_json::Value)> = response
                 .message
                 .content
                 .iter()
@@ -2168,7 +2266,23 @@ impl LoopState {
                     | ContentBlock::ToolResult { .. } => None,
                 })
                 .collect();
+            // The pair's calls are not run: they are answered by the CLI's results, not dispatched.
+            if rejection.is_some() {
+                tool_uses.clear();
+            }
             let has_tool_uses = !tool_uses.is_empty();
+            let continues = has_tool_uses || rejection.is_some();
+            // The response that continues a released pair is committed whole or not at all, and a
+            // history that repeats a call ID would answer two calls with one result.
+            if releasing {
+                let mut seen = std::collections::HashSet::new();
+                if tool_uses.iter().any(|(id, _, _)| !seen.insert(id.as_str())) {
+                    self.finish_error(
+                        crate::sdk_rejection::SDK_RELEASE_DUPLICATE_TOOL_ID.to_owned(),
+                    );
+                    return;
+                }
+            }
             if !self.guard_identical_calls(&tool_uses) {
                 return;
             }
@@ -2209,7 +2323,7 @@ impl LoopState {
                     _ => None,
                 })
                 .collect::<String>();
-            let settled_generation = if !has_tool_uses
+            let settled_generation = if !continues
                 && finish_reason == FinishReason::Stop
                 && let Some(btw) = &invocation.btw
             {
@@ -2224,6 +2338,9 @@ impl LoopState {
                 block.normalize_tool_input_for_replay();
             }
             self.context.push_assistant(saved_message);
+            if let Some(view) = &rejection {
+                self.context.push_sdk_rejection(view.result_messages());
+            }
             if let Some(profile) = sdk_answered {
                 self.note_sdk_response_adopted(profile);
             }
@@ -2232,7 +2349,7 @@ impl LoopState {
                 raw_len: self.context.messages.len(),
                 checkpoints: self.context.checkpoints().len(),
             });
-            self.completed_turn_end = (!has_tool_uses && finish_reason == FinishReason::Stop)
+            self.completed_turn_end = (!continues && finish_reason == FinishReason::Stop)
                 .then_some(self.context.messages.len());
             if self.completed_turn_end.is_some()
                 && let Some(runtime) = self.runtime()
@@ -2280,29 +2397,54 @@ impl LoopState {
                 self.finish_error("durable intent persistence failed".into());
                 return;
             }
-            if !self
-                .execute_tools(tool_uses, &invocation, invocation_model.as_ref())
-                .await
+            if rejection.is_none()
+                && !self
+                    .execute_tools(tool_uses, &invocation, invocation_model.as_ref())
+                    .await
             {
                 return;
             }
-            if !self
-                .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::ToolsApplied)
-                .await
+            // The pair has no tools to apply: its round goes straight to the save below.
+            if rejection.is_none()
+                && !self
+                    .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::ToolsApplied)
+                    .await
             {
                 return;
             }
             if !self.checkpoint_uninterrupted() {
                 return;
             }
-            let _snapshot = match self.save_checkpoint() {
+            let snapshot = match self.save_checkpoint() {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     self.finish_error(format!("Cannot persist required checkpoint state: {error}"));
                     return;
                 }
             };
-            if has_tool_uses {
+            if rejection.is_some() {
+                // Only a pair that is confirmed saved is released: a later save that succeeds does
+                // not make up for this one (the history it saves would hold the pair as well).
+                if !matches!(
+                    snapshot,
+                    crate::checkpoint::SnapshotReference::RunContext { .. }
+                ) {
+                    self.finish_error(crate::sdk_rejection::NOT_SAVED.to_owned());
+                    return;
+                }
+                self.release_next = true;
+            } else if releasing
+                && !matches!(
+                    snapshot,
+                    crate::checkpoint::SnapshotReference::RunContext { .. }
+                )
+            {
+                // The answer to a release that is not confirmed saved ends the run: the saved
+                // history still ends in the pair, and only the terminal save can commit the answer.
+                self.finish_error(crate::sdk_rejection::RELEASE_NOT_SAVED.to_owned());
+                return;
+            }
+            if continues {
                 self.budget.finish_round();
                 match self.publish_budget() {
                     crate::budget_tracker::BudgetDecision::Continue => {}
@@ -3037,6 +3179,29 @@ impl LoopState {
                 self.finish_error(error.to_string());
                 false
             }
+        }
+    }
+
+    /// Arms the release round's one request: the provider evaluates this fence once, just before
+    /// it writes the release. Stop, Cancel and a clean retirement are both monotonic, so a fence
+    /// that reads the cancel value and then the retirement flag cannot let a later retirement
+    /// through that an earlier read would have refused. The lock is held only to read the value.
+    fn arm_sdk_release(&mut self, model: &dyn AgentModel) -> bool {
+        let cancel = self.channels.cancel_rx.clone();
+        let runtime = self.shared.runtime.clone();
+        let fence = providers::sdk_boundary::ReleaseFence::new(move || {
+            let stopped = cancel.borrow().kind().is_some();
+            if stopped {
+                return false;
+            }
+            crate::AgentRuntime::from_weak(&runtime)
+                .is_some_and(|runtime| !runtime.clean_retiring())
+        });
+        if model.arm_sdk_release(&self.task.run_id.to_string(), fence) {
+            true
+        } else {
+            self.finish_error(crate::sdk_rejection::NOT_HELD.to_owned());
+            false
         }
     }
 
