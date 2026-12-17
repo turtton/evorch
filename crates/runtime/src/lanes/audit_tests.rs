@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tools::ToolExecutionContext;
 use tools::tools::shell_escalation::{EscalationDecision, ShellEscalationGate};
 
-fn ctx(run: RunId) -> ToolExecutionContext {
+pub(super) fn ctx(run: RunId) -> ToolExecutionContext {
     ToolExecutionContext {
         run_id: run.to_string(),
         call_id: Some(format!("audit-{run}")),
@@ -13,13 +13,13 @@ fn ctx(run: RunId) -> ToolExecutionContext {
     }
 }
 
-fn response(full: bool) -> providers::ChatResponse {
+pub(super) fn response(full: bool) -> providers::ChatResponse {
     text_response(&json!({"approve":full,"scope_match":if full {"full"} else {"partial"},
         "risk_level":"low","reason":if full {"read-only inspection"} else {"publication not in objective"}
     }).to_string(), providers::FinishReason::Stop)
 }
 
-fn gate(runtime: &AgentRuntime, reviewer: Arc<ScriptedModel>) -> SandboxEscalationGate {
+pub(super) fn gate(runtime: &AgentRuntime, reviewer: Arc<ScriptedModel>) -> SandboxEscalationGate {
     SandboxEscalationGate::new(
         runtime.shared.sandbox_escalation.clone(),
         Some(Arc::new(crate::escalation_review::QuickModelReviewer::new(

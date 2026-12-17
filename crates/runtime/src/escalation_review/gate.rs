@@ -35,7 +35,7 @@ const HUMAN_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct EvidenceStamp {
     pub revision: u64,
     pub synced: bool,
-    pub(crate) lane: Option<(u64, u64)>,
+    pub(crate) lane: Option<super::lane_brief::LaneStamp>,
 }
 
 /// The link and context snapshot used by an automatic review. A provider failure
@@ -189,6 +189,7 @@ impl SandboxEscalationGate {
         &self,
         ctx: &ToolExecutionContext,
         harness_facts: Option<HarnessFacts>,
+        justification: Option<&str>,
     ) -> Result<Option<(ReviewContext, EvidenceStamp)>, ReviewError> {
         let Some(weak) = self.runtime.as_ref() else {
             return Ok(None);
@@ -201,8 +202,12 @@ impl SandboxEscalationGate {
             Some(project) => project.rules.clone(),
             None => shared.rules(),
         };
-        let (context, stamp) =
-            runtime.escalation_review_context(run_id, rules.as_deref(), harness_facts)?;
+        let (context, stamp) = runtime.escalation_review_context(
+            run_id,
+            rules.as_deref(),
+            harness_facts,
+            justification,
+        )?;
         let sink = super::ManifestSink::new(
             self.bus.clone(),
             &ctx.run_id,
@@ -560,7 +565,7 @@ impl ShellEscalationGate for SandboxEscalationGate {
                 let input =
                     PullRequestInput::refreshed(self.pull_request_service().as_ref(), &ctx.run_id)
                         .await;
-                let snapshot = self.review_context_for(ctx, input.facts)?;
+                let snapshot = self.review_context_for(ctx, input.facts, Some(justification))?;
                 let (context, stamp) = snapshot.map_or((None, None), |(context, stamp)| {
                     (Some(context), Some(stamp))
                 });
@@ -597,7 +602,8 @@ impl ShellEscalationGate for SandboxEscalationGate {
                 let input =
                     PullRequestInput::refreshed(self.pull_request_service().as_ref(), &ctx.run_id)
                         .await;
-                let snapshot = self.review_context_for(ctx, input.facts)?;
+                let snapshot =
+                    self.review_context_for(ctx, input.facts, Some(&request.justification))?;
                 let (context, stamp) = snapshot.map_or((None, None), |(context, stamp)| {
                     (Some(context), Some(stamp))
                 });
@@ -675,7 +681,7 @@ mod evidence_tests {
             &ctx,
             "test",
             |_| async {
-                let (_, stamp) = gate.review_context_for(&ctx, None).unwrap().unwrap();
+                let (_, stamp) = gate.review_context_for(&ctx, None, None).unwrap().unwrap();
                 entered.notify_one();
                 changed.notified().await;
                 Ok((ReviewVerdict::Approve, Some(stamp)))

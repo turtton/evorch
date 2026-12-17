@@ -28,7 +28,10 @@ use sha2::{Digest as _, Sha256};
 
 use providers::{AttemptLog, AttemptRecord};
 
-use super::{ReviewContext, ReviewError, ReviewVerdict, RiskLevel, ScopeMatch, WireVerdict};
+use super::{
+    LeadThreadEvidence, ReviewContext, ReviewError, ReviewVerdict, RiskLevel, ScopeMatch,
+    WireVerdict,
+};
 
 pub const MANIFEST_VERSION: u32 = 3;
 
@@ -142,12 +145,32 @@ pub struct ReviewedContext {
     /// Exact ledger revision and digest of the bounded evidence as sent, never its body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lane_brief: Option<LaneBriefRecord>,
+    /// The lead thread's stored evidence sent with a managed lane's review, by evidence ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_thread: Option<LeadThreadRecord>,
+    /// A managed lane's review proceeded without lead evidence because it could not be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead_evidence_unavailable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneBriefRecord {
     pub brief_revision: u64,
     pub sent: Digest,
+}
+
+/// What `context.lead_thread` carried, by stored evidence ID; never the text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadThreadRecord {
+    pub thread_id: String,
+    /// The sent range, oldest first.
+    pub evidence_ids: Vec<String>,
+    /// Of the sent range, the answers whose question ID was cited.
+    pub cited_evidence_ids: Vec<String>,
+    /// Older answers sent because their question ID was cited, oldest first.
+    pub earlier_cited_evidence_ids: Vec<String>,
+    pub not_shown_older: usize,
+    pub not_shown_cited: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +454,8 @@ impl ReviewContext {
                 brief_revision: brief.brief_revision,
                 sent: Digest::of(&serde_json::json!(brief).to_string()),
             }),
+            lead_thread: self.lead_thread.as_ref().map(LeadThreadEvidence::record),
+            lead_evidence_unavailable: self.lead_evidence_unavailable,
             harness_facts: self.harness_facts.as_ref().map(|facts| {
                 // Through `Value` like the payload itself, so the text is the one that was sent.
                 let value = serde_json::to_value(facts).unwrap_or_default();
