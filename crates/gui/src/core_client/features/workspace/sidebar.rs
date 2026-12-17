@@ -9,13 +9,14 @@ use workbench_protocol::views::ProjectSummary;
 
 use super::categories::draw::{CatUi, Entry};
 use super::discord::{self, row_mark};
+use super::lane_drag::{self, Candidate, LaneDrag, LaneDropSlot};
 use super::plan_bar;
 use super::tree::{self, ThreadRow};
 use super::{
     Dialog, Intent, Requests, SidebarModel, THREAD_RENAME_FIELD, ThreadRename, WorkspaceFeature,
 };
 use crate::core_client::cache::Cache;
-use crate::core_client::features::lanes::{LaneIntent, LaneMenu, LaneMenuEntry};
+use crate::core_client::features::lanes::{LaneIntent, LaneMenu, LaneMenuEntry, LaneObserved};
 use crate::core_client::features::pull_requests::{PullRequestIntent, PullRequestMenu};
 use crate::core_client::features::{FeatureContext, Navigation, Selection};
 use crate::core_client::web_shell::dom as web_dom;
@@ -178,7 +179,7 @@ impl WorkspaceFeature {
             }
             None => {}
         }
-        egui::ScrollArea::vertical()
+        let scrolled = egui::ScrollArea::vertical()
             .id_salt("sidebar-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -305,6 +306,11 @@ impl WorkspaceFeature {
                     }
                 }
             });
+        // Every row is drawn: a lane that is held is dropped on one of them, or put back.
+        let slots = std::mem::take(&mut requests.lane_slots);
+        if let Some(intent) = lane_drag::drive(ui.ctx(), &slots, scrolled.inner_rect) {
+            requests.lanes.push(intent);
+        }
     }
 }
 
@@ -447,6 +453,7 @@ fn draw_tree(
         .map(|access| access.root.as_str());
     let mut collapsed_depth = None;
     let project = scope.project.as_str();
+    let held = lane_drag::held(ui.ctx());
     for (slot_index, &(slot, slot_depth)) in slots.iter().enumerate() {
         if collapsed_depth.is_some_and(|hidden_depth| slot_depth > hidden_depth) {
             continue;
@@ -510,6 +517,25 @@ fn draw_tree(
         };
         let active = scope.selection.thread.as_ref().map(ThreadId::as_str) == Some(row.id());
         ui.push_id(row.id(), |ui| {
+            // A lane (a nested row, or a detached one on its own) is picked up by its title.
+            let lane_drag = (!archived
+                && scope.lanes.is_some()
+                && row.summary.lane
+                && rename
+                    .editing
+                    .as_ref()
+                    .is_none_or(|edit| edit.thread != row.id()))
+            .then(|| LaneDrag {
+                thread: row.summary.id.clone(),
+                project: scope.project.clone(),
+                observed: row
+                    .summary
+                    .lead_thread
+                    .clone()
+                    .map_or(LaneObserved::Detached, LaneObserved::Lead),
+                pinned: row.pinned,
+                title: row.title.to_owned(),
+            });
             let response = compact_row_with(ui, active, colors.map(|(_, tone)| tone), |ui| {
                 tree_row_lead(
                     ui,
@@ -625,9 +651,37 @@ fn draw_tree(
                         (note, colors.map(|(fg, _)| fg)),
                         rename,
                         requests,
+                        lane_drag.as_ref(),
                     );
                 });
             });
+            if !archived && let Some(held) = &held {
+                if held.thread == row.summary.id {
+                    ui.painter().rect_filled(
+                        response.rect,
+                        0.0,
+                        palette().CANVAS.gamma_multiply(0.6),
+                    );
+                }
+                if ui.is_rect_visible(response.rect) {
+                    let candidate = Candidate {
+                        project: scope.project,
+                        is_lane: row.summary.lane,
+                        root: row.root,
+                        role: row
+                            .root
+                            .and_then(|root| scope.cache.runs.get(root.as_str()))
+                            .map(|run| run.role),
+                    };
+                    requests.lane_slots.push(LaneDropSlot {
+                        rect: response.rect,
+                        target: row.summary.id.clone(),
+                        root: row.root.cloned(),
+                        title: row.title.to_owned(),
+                        verdict: lane_drag::drop_verdict(held, &row.summary.id, &candidate),
+                    });
+                }
+            }
             if let Some(note) = attention_note(row.own, hidden.attention).filter(|_| !archived) {
                 let label = format!("Thread attention: {note}");
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
@@ -729,6 +783,7 @@ fn title(
     (note, color): (Option<&str>, Option<egui::Color32>),
     rename: &mut Rename<'_>,
     requests: &mut Requests,
+    lane_drag: Option<&LaneDrag>,
 ) {
     let id = row.id();
     if let Some(edit) = rename.editing.as_mut()
@@ -776,7 +831,23 @@ fn title(
         Some(progress) => format!("{hover}\n{}", plan_bar::hover_text(progress)),
         None => hover,
     };
-    let response = title_label(ui, row.title, color, !row.display_root, false, &hover);
+    let response = title_label(
+        ui,
+        row.title,
+        color,
+        !row.display_root,
+        lane_drag.is_some(),
+        &hover,
+    );
+    if let Some(drag) = lane_drag {
+        response.dnd_set_drag_payload(drag.clone());
+        if response.drag_started() {
+            requests.lanes.push(LaneIntent::DragStarted {
+                thread: drag.thread.clone(),
+                observed: drag.observed.clone(),
+            });
+        }
+    }
     response.context_menu(|ui| {
         requests.details.push(id.to_owned());
         if let (Some(lanes), Some(lead)) = (lanes, &row.summary.lead_thread) {

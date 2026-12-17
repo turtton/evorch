@@ -20,9 +20,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod card;
 mod close;
+mod move_lane;
 
 pub use crate::panes::lane_widgets::CloseChoice;
 pub use card::{CardChoice, CardPlace, LaneCardView, lane_body};
+pub use move_lane::{LaneObserved, management_refusal_text};
 
 use super::layout::{
     ListWindow, Tail, TailAction, after_reserving, content_height, following, list_area,
@@ -86,6 +88,20 @@ enum Pending {
         lane: LaneId,
     },
     Command(&'static str),
+    /// The reattach of a detached lane from its row, with the names a refusal is told with.
+    Reattach {
+        lane: String,
+        new: String,
+    },
+    /// The read of the management state of the lane a drag of `generation` carries.
+    MoveState {
+        generation: u64,
+    },
+    /// The move or reattach a drop of `generation` sent.
+    MoveCommand {
+        generation: u64,
+        label: &'static str,
+    },
     /// A lane operation chosen from a thread menu in the Projects tab: its outcome is shown
     /// there, not in the Lanes tab.
     SidebarCommand(&'static str),
@@ -121,6 +137,8 @@ enum Pending {
 struct Reattach {
     lane: LaneId,
     state: Option<LaneManagementState>,
+    /// How a refusal names the lane: the start of its objective.
+    name: String,
 }
 
 /// A lead's current root run, read page by page: the last root listed is the current one.
@@ -246,6 +264,21 @@ pub enum LaneIntent {
         title: String,
         choice: CloseChoice,
     },
+    /// A lane row was picked up in the sidebar, as it showed its lead.
+    DragStarted {
+        thread: ThreadId,
+        observed: LaneObserved,
+    },
+    /// The picked-up lane was dropped on the root Orchestrator `target`, whose root run is
+    /// `target_root`.
+    Drop {
+        thread: ThreadId,
+        observed: LaneObserved,
+        target: ThreadId,
+        target_root: RunId,
+    },
+    /// The picked-up lane was released where it cannot go, for `reason`.
+    DropRefused { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +352,13 @@ pub struct LanesFeature {
     reattach: Option<Reattach>,
     /// The confirmation for closing or discarding a lane, while it is open.
     close: Option<close::CloseDialog>,
+    /// The drag of a lane that a person is carrying out, from the pick-up to the answer.
+    moving: Option<move_lane::MoveFlow>,
+    /// Counts the drags, so that an answer for an earlier one is dropped.
+    move_generation: u64,
+    /// Why the last move or reattach was not applied. Only a new move and its dismissal end it:
+    /// a read, a failed list or another thread does not.
+    move_notice: Option<String>,
     /// The generation the next dialog opens with.
     close_generation: u64,
     status: String,
@@ -673,6 +713,20 @@ impl LanesFeature {
                 title,
                 choice,
             } => self.open_close(lane, choice, title),
+            LaneIntent::DragStarted { thread, observed } => {
+                let name = move_lane::name_of(ctx, &thread);
+                self.drag_started(thread, observed, name);
+            }
+            LaneIntent::Drop {
+                thread,
+                target,
+                target_root,
+                ..
+            } => {
+                let name = move_lane::name_of(ctx, &target);
+                self.dropped(&thread, (target, target_root, name));
+            }
+            LaneIntent::DropRefused { reason } => self.drop_refused(reason),
         }
     }
 
@@ -888,10 +942,18 @@ impl LanesFeature {
             return;
         };
         let lane = flow.lane.clone();
+        let names = Pending::Reattach {
+            lane: flow.name.clone(),
+            new: ctx
+                .cache()
+                .threads
+                .get(lead.as_str())
+                .map_or_else(|| lead.as_str().to_owned(), |summary| summary.title.clone()),
+        };
         self.reattach = None;
         self.manage(
             ctx,
-            Pending::Command("Reattach lane"),
+            names,
             &lane,
             state.management_revision,
             LaneManagementAction::Reattach {
@@ -918,9 +980,11 @@ impl LanesFeature {
                         .on_hover_text("Make this thread the lane's lead again")
                         .clicked()
                 {
+                    self.move_notice = None;
                     self.reattach = Some(Reattach {
                         lane: lane.clone(),
                         state: None,
+                        name: detached.objective_preview.clone(),
                     });
                     let tag = self.tag(Pending::Management { lane: lane.clone() });
                     ctx.query(
@@ -1330,6 +1394,28 @@ impl LanesFeature {
             return;
         };
         match (pending, reply) {
+            (Pending::Reattach { .. }, FeatureReply::Command(Ok(_))) => {
+                self.status = "Reattach lane: accepted".to_owned();
+                self.refresh_after_command();
+            }
+            (Pending::Reattach { lane, new }, FeatureReply::Command(Err(error))) => {
+                self.move_notice = Some(if error.outcome_unknown {
+                    self.pending.insert(tag, Pending::Reattach { lane, new });
+                    failure("Reattach lane", &error)
+                } else {
+                    management_refusal_text(&error.message, &lane, &new)
+                        .unwrap_or_else(|| failure("Reattach lane", &error))
+                });
+                self.refresh_after_command();
+            }
+            (Pending::MoveCommand { generation, label }, FeatureReply::Command(result)) => {
+                self.move_command_answered(tag, (generation, label), result.map(|_| ()));
+            }
+            (Pending::MoveState { generation }, reply) => {
+                if let Some(state) = move_lane::state_of(reply) {
+                    self.move_state_answered(generation, state);
+                }
+            }
             (Pending::Command(label), FeatureReply::Command(Ok(_))) => {
                 self.status = format!("{label}: accepted");
                 self.refresh_after_command();
@@ -1511,6 +1597,21 @@ impl LanesFeature {
                     self.detached_failure = Some(error.message);
                 }
             }
+            (Pending::Management { lane }, FeatureReply::Query(Err(error))) => {
+                // The reattach waits for this state: without it nothing is sent.
+                if let Some(flow) = self.reattach.take_if(|flow| flow.lane == lane) {
+                    let new = self
+                        .thread
+                        .as_ref()
+                        .map_or_else(String::new, |t| t.as_str().to_owned());
+                    self.move_notice = Some(
+                        management_refusal_text(&error.message, &flow.name, &new)
+                            .unwrap_or_else(|| failure("Reattach lane", &error)),
+                    );
+                } else {
+                    self.status = error.message;
+                }
+            }
             (_, FeatureReply::Query(Err(error))) => self.status = error.message,
             (
                 Pending::List { thread, append },
@@ -1644,6 +1745,8 @@ impl Feature for LanesFeature {
         self.missing.clear();
         self.unreadable.clear();
         self.lookups.clear();
+        // What a drag read came from the core before the cut was replaced: it is not sent.
+        self.moving = None;
         // A conversation link the person pressed is kept, sent or not (and so is its answer
         // once it came): it asks the ledger about one lane, and its outcome is checked
         // against the selection it was pressed at. A refusal or a lost connection finishes
@@ -1700,6 +1803,7 @@ impl Feature for LanesFeature {
         {
             dialog.stale = true;
         }
+        self.move_event(lane);
     }
 
     /// Notes how many lane events had arrived when a lane read was sent, so that an answer
@@ -1712,6 +1816,7 @@ impl Feature for LanesFeature {
                     | Pending::Detached { .. }
                     | Pending::Lookup { .. }
                     | Pending::LinkLane { .. }
+                    | Pending::MoveState { .. }
             )
         ) {
             self.sent_at.insert(tag, self.event_seq);
@@ -1748,6 +1853,7 @@ impl Feature for LanesFeature {
         for action in std::mem::take(&mut self.card_actions) {
             self.apply_card_action(ctx, action);
         }
+        self.drive_move(ctx);
         // The reads that show something are made once the cut is replaced: what makes them due
         // (a stale list, a lookup, a card, the dialog) stays, and the install makes it due again.
         if !ctx.reads_held() {
@@ -1764,6 +1870,7 @@ impl Feature for LanesFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
+        self.draw_move_notice(ui);
         if self.thread.is_none() {
             empty_state(
                 ui,
@@ -1772,6 +1879,7 @@ impl Feature for LanesFeature {
                 None,
             );
             self.draw_close(ui, ctx);
+            self.draw_move_dialog(ui, ctx);
             return;
         }
         if !self.status.is_empty() {
@@ -1877,6 +1985,7 @@ impl Feature for LanesFeature {
             following(ui, "lanes-detail", |ui| self.draw_detail(ui, ctx));
         }
         self.draw_close(ui, ctx);
+        self.draw_move_dialog(ui, ctx);
     }
 }
 
