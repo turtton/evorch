@@ -43,11 +43,11 @@ pub use client::{
 };
 pub use hub::{
     AdoptError, CloseError, ClosedBoundary, LaunchFailure, LaunchFailureNote, RecordProbeError,
-    RunEnd, SessionRecord, StagedCandidate, UnsentBoundary, UnsentError,
+    RunEnd, SessionRecord, StagedCandidate, StoppedBoundary, UnsentBoundary, UnsentError,
     acknowledge_first_response, begin_restart_stop, close_unsent_boundary, finish_run, forget_run,
     holds_session_record, install_host_services, live_sessions, release_run,
-    release_runs_confirmed, run_copy_dir, run_end_pending, session_record_of, suspend_all,
-    take_launch_failure, unconfirmed_children, unsent_boundary, wait_retired,
+    release_runs_confirmed, run_copy_dir, run_end_pending, session_record_of, stopped_boundary,
+    suspend_all, take_launch_failure, unconfirmed_children, unsent_boundary, wait_retired,
 };
 pub use hub::{HeldTarget, HeldView, arm_release, held_rejection, held_target};
 pub use hub::{RestartStop, RestartStopping};

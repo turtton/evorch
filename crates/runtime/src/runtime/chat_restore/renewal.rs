@@ -12,6 +12,62 @@ impl AgentRuntime {
         self.validate_history_restore_inner(record, descriptor, authority, false)
     }
 
+    /// A history whose Claude Agent SDK summary boundary stopped the session and was never
+    /// committed is not carried to a new run ID, whatever the new run would continue on: the
+    /// boundary is completed only by the run that holds its records, and a history continued
+    /// elsewhere would leave them unfinished. Judged before any run is registered or any
+    /// evidence is written.
+    pub(in crate::runtime) fn refuse_stopped_sdk_boundary(
+        &self,
+        record: &storage::RunContextRecord,
+        name: &str,
+    ) -> Result<(), RuntimeError> {
+        Self::stopped_sdk_boundary_refusal(record, name, false)
+    }
+
+    /// A new message to a run whose Claude Agent SDK summary boundary stopped the session and was
+    /// never committed is refused before anything of it is saved (the history, the input receipt
+    /// and the model selection): the boundary completes only from the history it stopped on, so a
+    /// saved message would leave the run unable to complete it. A continuation without a message
+    /// is not refused here.
+    pub(in crate::runtime) fn refuse_input_over_stopped_sdk_boundary(
+        record: &storage::RunContextRecord,
+    ) -> Result<(), RuntimeError> {
+        Self::stopped_sdk_boundary_refusal(record, &record.run_id, true)
+    }
+
+    fn stopped_sdk_boundary_refusal(
+        record: &storage::RunContextRecord,
+        name: &str,
+        new_input: bool,
+    ) -> Result<(), RuntimeError> {
+        use crate::compaction::sdk_stopped::{self as stopped, Class};
+        let checkpoints: Vec<crate::CompactionCheckpoint> =
+            serde_json::from_str(&record.checkpoints_json).map_err(|error| {
+                RuntimeError::RunRestoreFailed {
+                    run_id: record.run_id.clone(),
+                    reason: RunRestoreFailure::CorruptContext(
+                        CorruptContextError::checkpoints_json(error),
+                    ),
+                }
+            })?;
+        let held = stopped::record(&record.run_id);
+        let reason = match stopped::classify(&record.run_id, &held, |id| {
+            checkpoints.iter().any(|checkpoint| checkpoint.id == id)
+        }) {
+            Class::Clear => return Ok(()),
+            Class::Recover(held) if new_input => {
+                stopped::input_refused_message(&record.run_id, &held)
+            }
+            Class::Recover(held) => stopped::held_message(&record.run_id, &held),
+            Class::Stop(reason) => reason,
+        };
+        Err(RuntimeError::RunRestoreFailed {
+            run_id: name.to_owned(),
+            reason: RunRestoreFailure::UnsupportedConfig(reason),
+        })
+    }
+
     pub(super) fn validate_retained_history_restore(
         &self,
         record: &storage::RunContextRecord,

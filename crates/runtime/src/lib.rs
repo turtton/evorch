@@ -139,7 +139,7 @@ pub use meta::{HOST_SEARCH_MAX_LIMIT, HostSearchIndex, HostThreadHit, HostThread
 pub use model::{
     AgentInvocationContext, AgentModel, ModelPreference, ModelPreferenceUpdate,
     PreparedSdkBoundary, RecoveryModelSnapshot, ReviewCandidates, RoutePinRecord,
-    SdkBoundaryRefusal, SdkBoundaryRequest, SummaryStage,
+    SdkBoundaryRefusal, SdkBoundaryRequest, SdkFirstRequest, SummaryStage,
 };
 pub use network::{NetworkAccessDecision, build_sandbox, judge_web_network_access};
 pub use policy::{ExecutionPolicy, META_OPS, is_meta_op};

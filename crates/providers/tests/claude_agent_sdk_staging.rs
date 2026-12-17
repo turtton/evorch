@@ -1260,3 +1260,69 @@ async fn a_request_that_does_not_start_from_the_checkpoint_never_moves_an_unsent
     release_run("f2-other-start");
     wait_retired().await;
 }
+
+// Given: a run whose session was stopped while a call waited and whose boundary was then staged
+//        again and adopted (the new session holds the run and was sent nothing)
+// When: the first request (B) is for another model and carries the boundary, and then the same
+//       request is made as a retry (without the boundary)
+// Then: the first is refused and nothing moved: the same session holds the run, nothing was
+//       started or sent; the retry moves the session to the other model as for any boundary
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_request_of_a_restaged_boundary_never_moves_its_session() {
+    let rig = Rig::new().await;
+    let client = client_with_both_models(&rig);
+    let run = "f3-restaged";
+    let before = open_held(&rig, run).await;
+    let run_dir = Rig::run_dir(run);
+    let root = stage_and_fail(&rig, run, &before).await;
+    std::fs::remove_file(root).unwrap();
+    let staged = rig
+        .client
+        .stage_summary_boundary_over_open_batch(
+            &after_request(run, "a summary stands here", &[]),
+            &before,
+            &boundary_of(run, "boundary-2", "ckpt-1"),
+        )
+        .await
+        .unwrap();
+    staged.adopt("boundary-2", "ckpt-1").unwrap();
+    let adopted = binding_session_id(&run_dir);
+    let sent = rig.mock.requests().len();
+    let members = rig.live_members();
+
+    let mut b = after_request(run, "a summary stands here", &["the latest input"]);
+    b.model = OTHER_MODEL.into();
+    b.observation = Some(ObservationContext {
+        run_id: run.into(),
+        purpose: Default::default(),
+        turn: None,
+        attempts: None,
+        cache_observation: Some(
+            providers::cache_observation::AgentCacheObservation::new(run, "boot").for_member("m"),
+        ),
+    });
+    b.sdk_boundary = boundary_of(run, "boundary-2", "ckpt-1").offer(run, "m", true);
+    assert!(b.sdk_boundary.is_some());
+    let refused = client.send(&rig.auth, &b).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("goes only to the session restaged for it"),
+        "{refused}"
+    );
+    assert_eq!(binding_session_id(&run_dir), adopted, "the session stayed");
+    assert_eq!(
+        rig.live_members(),
+        members,
+        "nothing was started or stopped"
+    );
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+
+    b.sdk_boundary = None;
+    client.send(&rig.auth, &b).await.unwrap();
+    assert_ne!(binding_session_id(&run_dir), adopted, "a retry moves it");
+    assert_eq!(rig.mock.requests().len(), sent + 1);
+    release_run(run);
+    wait_retired().await;
+}

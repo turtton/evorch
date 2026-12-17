@@ -430,6 +430,7 @@ impl AgentModel for SwitchableModel {
         bus: &event_bus::EventBus,
         replay: &crate::ResponsesReplayState,
         reservation: Option<crate::ProviderReservation>,
+        first: Option<&crate::SdkFirstRequest>,
     ) -> Result<ChatResponse, RuntimeError> {
         let current = self.current();
         let tools = crate::edit_tools::for_model(current.as_ref(), tools);
@@ -442,7 +443,23 @@ impl AgentModel for SwitchableModel {
                 bus,
                 replay,
                 reservation,
+                first,
             )
+            .await
+    }
+
+    async fn sdk_recovery_request(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        replay: &crate::ResponsesReplayState,
+    ) -> Result<Option<crate::SdkFirstRequest>, RuntimeError> {
+        let current = self.current();
+        let tools = crate::edit_tools::for_model(current.as_ref(), tools);
+        current
+            .sdk_recovery_request(invocation, role, messages, &tools, replay)
             .await
     }
 

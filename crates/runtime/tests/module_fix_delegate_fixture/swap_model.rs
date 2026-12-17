@@ -77,6 +77,7 @@ impl AgentModel for DelegateSwapModel {
         bus: &event_bus::EventBus,
         replay: &runtime::ResponsesReplayState,
         reservation: Option<runtime::ProviderReservation>,
+        first: Option<&runtime::SdkFirstRequest>,
     ) -> Result<ChatResponse, RuntimeError> {
         let tools = self.tools(tools);
         self.inner
@@ -88,6 +89,7 @@ impl AgentModel for DelegateSwapModel {
                 bus,
                 replay,
                 reservation,
+                first,
             )
             .await
     }
@@ -267,6 +269,20 @@ impl AgentModel for DelegateSwapModel {
         request: SdkBoundaryRequest<'_>,
     ) -> Result<Option<PreparedSdkBoundary>, SdkBoundaryRefusal> {
         self.inner.prepare_sdk_boundary(request).await
+    }
+
+    async fn sdk_recovery_request(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        replay: &runtime::ResponsesReplayState,
+    ) -> Result<Option<runtime::SdkFirstRequest>, RuntimeError> {
+        let tools = self.tools(tools);
+        self.inner
+            .sdk_recovery_request(invocation, role, messages, &tools, replay)
+            .await
     }
 
     async fn restart_summary_finding(

@@ -902,3 +902,48 @@ fn only_a_wait_and_a_delegate_wave_are_summarized_at_a_restart() {
         }
     }
 }
+
+// Given: a run restarted idle whose saved SDK record could be summarized (an unreadable copy,
+//        a finished tool batch) or out of a sealed tool wait, and a boundary of its own that
+//        stopped the SDK session and was not committed
+// When: the restart's summary is asked for
+// Then: it is not made: no summary is prepared or committed, the run ends with the stopped
+//       boundary's reason and its history is as it was, because the boundary is completed as
+//       itself
+#[tokio::test]
+async fn a_restart_summary_never_completes_a_stopped_boundary() {
+    use crate::agent_loop::sdk_recovery_gate_tests::{Proves, fixture, held};
+    use crate::compaction::sdk_stopped::RECORD;
+    use providers::sdk_boundary::{BoundaryFact, RestartFact};
+
+    let cold = || BoundaryFact::Cold(RestartFact::default());
+    let sealed = || BoundaryFact::Seal {
+        calls: vec!["call-1".into()],
+    };
+    for (what, facts) in [
+        ("an unreadable copy", vec![cold()]),
+        ("a sealed wait", vec![cold(), sealed()]),
+    ] {
+        let model = Proves::new(Ok(None));
+        let (_dir, _storage, runtime, mut state) = fixture(&model).await;
+        for fact in facts {
+            state.sdk_boundary.declare(fact);
+        }
+        RECORD.with(|record| *record.borrow_mut() = Some(Box::new(|_| Ok(Some(held())))));
+        let (raw, before) = (state.context.messages.clone(), state.compaction.clone());
+
+        let continued = if what == "a sealed wait" {
+            state.summarize_sealed_restart().await
+        } else {
+            state.summarize_unreadable_restore().await
+        };
+        RECORD.with(|record| *record.borrow_mut() = None);
+        assert!(!continued, "{what}");
+        assert_eq!(state.phase(), event_bus::AgentRunPhase::Error, "{what}");
+        assert!(model.prepared().is_empty(), "{what}: nothing was prepared");
+        assert!(state.context.checkpoints().is_empty(), "{what}");
+        assert_eq!(state.context.messages, raw, "{what}");
+        assert_eq!(state.compaction, before, "{what}");
+        runtime.cancel(state.caller_run_id()).unwrap();
+    }
+}
