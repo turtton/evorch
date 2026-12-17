@@ -72,8 +72,15 @@ fn a_stopped_boundary_is_completed_first_only_when_the_host_did_not_commit_it() 
     assert!(
         message.contains("boundary-1")
             && message.contains("ckpt-1")
-            && message.contains("continuing the run completes the same boundary"),
+            && message.contains("continue the run without a new message"),
         "{message}"
+    );
+    let refused = input_refused_message("run-1", &held(None));
+    assert!(
+        refused.contains("boundary-1")
+            && refused.contains("nothing was saved")
+            && refused.contains("Continue the run without a new message"),
+        "{refused}"
     );
 }
 

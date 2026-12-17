@@ -524,6 +524,9 @@ impl AgentRuntime {
         } else {
             self.validate_history_restore(&record, &descriptor, &authority)?;
         }
+        if prompt.is_some() {
+            Self::refuse_input_over_stopped_sdk_boundary(&record)?;
+        }
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
             .map(|prompt| {

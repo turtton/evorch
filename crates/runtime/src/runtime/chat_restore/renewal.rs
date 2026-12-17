@@ -22,6 +22,25 @@ impl AgentRuntime {
         record: &storage::RunContextRecord,
         name: &str,
     ) -> Result<(), RuntimeError> {
+        Self::stopped_sdk_boundary_refusal(record, name, false)
+    }
+
+    /// A new message to a run whose Claude Agent SDK summary boundary stopped the session and was
+    /// never committed is refused before anything of it is saved (the history, the input receipt
+    /// and the model selection): the boundary completes only from the history it stopped on, so a
+    /// saved message would leave the run unable to complete it. A continuation without a message
+    /// is not refused here.
+    pub(in crate::runtime) fn refuse_input_over_stopped_sdk_boundary(
+        record: &storage::RunContextRecord,
+    ) -> Result<(), RuntimeError> {
+        Self::stopped_sdk_boundary_refusal(record, &record.run_id, true)
+    }
+
+    fn stopped_sdk_boundary_refusal(
+        record: &storage::RunContextRecord,
+        name: &str,
+        new_input: bool,
+    ) -> Result<(), RuntimeError> {
         use crate::compaction::sdk_stopped::{self as stopped, Class};
         let checkpoints: Vec<crate::CompactionCheckpoint> =
             serde_json::from_str(&record.checkpoints_json).map_err(|error| {
@@ -37,6 +56,9 @@ impl AgentRuntime {
             checkpoints.iter().any(|checkpoint| checkpoint.id == id)
         }) {
             Class::Clear => return Ok(()),
+            Class::Recover(held) if new_input => {
+                stopped::input_refused_message(&record.run_id, &held)
+            }
             Class::Recover(held) => stopped::held_message(&record.run_id, &held),
             Class::Stop(reason) => reason,
         };

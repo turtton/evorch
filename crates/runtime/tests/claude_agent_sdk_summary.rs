@@ -5105,7 +5105,8 @@ async fn a_candidate_that_cannot_start_over_an_open_batch_refuses_the_next_reque
     let reason = until_error_reason(&mut events, run).await;
     assert!(
         reason.contains("stopped its Claude Agent SDK session")
-            && reason.contains("continuing the run completes the same boundary"),
+            && reason
+                .contains("continue the run without a new message to complete the same boundary"),
         "the next request is refused with the boundary's reason: {reason}"
     );
     rig.settle().await;

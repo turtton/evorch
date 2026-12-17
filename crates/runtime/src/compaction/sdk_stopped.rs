@@ -58,10 +58,21 @@ fn stopped_sentence(run: &str, held: &StoppedBoundary) -> String {
 }
 
 /// The reason a run with a stopped boundary goes no further by an ordinary request: its records
-/// are left as they are, and continuing the run completes the same boundary.
+/// are left as they are, and continuing the run without a new message completes the same
+/// boundary.
 pub(crate) fn held_message(run: &str, held: &StoppedBoundary) -> String {
     format!(
-        "{} The run's history and session record are unchanged and no tool was run again; continuing the run completes the same boundary.",
+        "{} The run's history and session record are unchanged and no tool was run again; continue the run without a new message to complete the same boundary (a new message is refused until then).",
+        stopped_sentence(run, held)
+    )
+}
+
+/// The reason a new message to a run with a stopped boundary is refused: nothing of it is saved
+/// (not the history, the receipt or the model selection), because the boundary completes only
+/// from the history it stopped on.
+pub(crate) fn input_refused_message(run: &str, held: &StoppedBoundary) -> String {
+    format!(
+        "{} The new message was not accepted and nothing was saved: the run's history, its input receipts and its model selection are unchanged, and no tool was run again. Continue the run without a new message to complete the same boundary, then send the message.",
         stopped_sentence(run, held)
     )
 }
@@ -127,7 +138,7 @@ pub(crate) enum Recovery {
 /// The refusal of a recovery attempt that ended without a commit, as the run's end reason.
 fn before_commit(run: &str, held: &StoppedBoundary, safe: &str) -> String {
     format!(
-        "{run} cannot go on: the summary boundary {} (checkpoint {}) that stopped its Claude Agent SDK session could not be completed ({safe}). Nothing was committed: the run's history and session record are unchanged and no tool was run again; continuing the run tries the same boundary again.",
+        "{run} cannot go on: the summary boundary {} (checkpoint {}) that stopped its Claude Agent SDK session could not be completed ({safe}). Nothing was committed: the run's history and session record are unchanged and no tool was run again; continue the run without a new message to try the same boundary again.",
         held.boundary_id, held.checkpoint
     )
 }
@@ -141,14 +152,14 @@ fn prefix(run: &str, held: &StoppedBoundary) -> String {
 
 fn destination_message(run: &str, held: &StoppedBoundary, cause: &str) -> String {
     format!(
-        "{} stopped its Claude Agent SDK session and can be completed only there, but the run's next request {cause}. The run's history and session record are unchanged and nothing was sent; select the Claude Agent SDK model and continue the run to complete the boundary.",
+        "{} stopped its Claude Agent SDK session and can be completed only there, but the run's next request {cause}. The run's history and session record are unchanged and nothing was sent; select the Claude Agent SDK model and continue the run without a new message to complete the boundary.",
         prefix(run, held)
     )
 }
 
 fn selection_message(run: &str, held: &StoppedBoundary, why: &str) -> String {
     format!(
-        "{} stopped its Claude Agent SDK session, and the model selection changed since then to one that is not proven to be that session's ({why}). The run's history and session record are unchanged and nothing was sent; select the model the run was on and continue the run.",
+        "{} stopped its Claude Agent SDK session, and the model selection changed since then to one that is not proven to be that session's ({why}). The run's history and session record are unchanged and nothing was sent; select the model the run was on and continue the run without a new message.",
         prefix(run, held)
     )
 }
