@@ -168,7 +168,8 @@ fn watch_page(screen: &Rc<RefCell<CoreClientScreen>>, ctx: &egui::Context) {
 /// eframe 0.38 calls `getContext("webgl2")` (then `"webgl"`) without attributes, so the browser
 /// gives the canvas a 4x multisampled back buffer. egui already feathers the edges of its shapes,
 /// so the samples add no visible quality but make every frame costlier to render and to read back
-/// (a measured ~10 ms per frame on a phone-sized canvas at a device pixel ratio of 2.6). A canvas
+/// (Chromium emulation of a phone-sized canvas at a device pixel ratio of 2.6 showed about 10 ms
+/// per frame; that is an observation there, not a guarantee of any browser). A canvas
 /// keeps the context it was first given and returns it for the same kind later, so eframe picks up
 /// this one: WebGL2 where the browser has it, otherwise WebGL1, as eframe's own order would.
 fn create_context_without_msaa(canvas: &web_sys::HtmlCanvasElement) {
