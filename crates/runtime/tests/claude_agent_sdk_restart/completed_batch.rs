@@ -1213,6 +1213,15 @@ async fn a_batch_outside_the_catalog_on_the_first_request_after_a_restart_is_hel
     );
     let new_session = held_record["session_id"].as_str().unwrap().to_owned();
     let new_dir = copy.join("stage").join(&new_session);
+    // The new session's MCP server listed the host's tools as the host ships them.
+    let new_lists = mcp_lists(&new_dir);
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(list, &mcp_tools(&restarted.new_tools));
+    }
     assert!(observed(&new_dir, "mcp-calls.jsonl").is_empty());
     assert!(observed(&new_dir, "mcp-received.jsonl").is_empty());
     assert_eq!(observed(&new_dir, "mcp-released.jsonl").len(), 1);
@@ -1283,6 +1292,7 @@ async fn a_batch_outside_the_catalog_on_the_first_request_after_a_restart_is_hel
     );
     assert_continues_with(&last, resumed, &pairs, &instructions);
     assert_eq!(restarted.rig.executed.count(), executed, "nothing was run");
+    finish(restarted).await;
 }
 
 // Given: the same stop, and a catalog that changed with the restart (the new session lists the

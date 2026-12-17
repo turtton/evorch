@@ -3,7 +3,7 @@
 //! observing bundle's records, the diagnostics of the batch and the run's terminal reason.
 use super::mock::{BYTES_PER_TOKEN, Recorded};
 use super::no_boundary::owner_of;
-use super::{Rig, continuity, until_phase};
+use super::{BIG, FAIL, READ, Rig, SHOT, continuity, until_phase};
 use event_bus::{AgentRunPhase, DiagnosticEvent, EventKind, EventReceiver};
 use providers::provider::claude_agent_sdk as sdk;
 use runtime::RunId;
@@ -356,4 +356,49 @@ pub async fn assert_resumes_with(
     assert_eq!(owner_of(resumed), session, "the same SDK session");
     assert_continues_with(last, resumed, pairs, instructions);
     assert_eq!(rig.executed.count(), executed, "nothing was run");
+}
+
+/// The tools as the MCP server must list them to the CLI, built from the host's own tool specs of
+/// the run's last provider input (name, description and schema, in the host's order), not from
+/// what the server was observed to say. The host's test tools must be among them.
+pub fn host_mcp_listing(rig: &Rig, run: RunId) -> Value {
+    let input = rig
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .and_then(|intent| intent.provider_input)
+        .expect("the run's last provider input is held");
+    let listing: Vec<Value> = input
+        .request
+        .tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+            })
+        })
+        .collect();
+    for name in [READ, SHOT, BIG, FAIL] {
+        assert!(
+            listing.iter().any(|tool| tool["name"] == name),
+            "the host's own {name} is in the catalog"
+        );
+    }
+    Value::Array(listing)
+}
+
+/// Every `tools/list` reply the MCP server gave (at least one) is the whole `expected` catalog.
+pub fn assert_mcp_listings(lists: &[Value], expected: &Value) {
+    assert!(!lists.is_empty(), "the CLI listed the tools");
+    assert!(
+        expected.as_array().is_some_and(|tools| !tools.is_empty()),
+        "a catalog is expected"
+    );
+    for list in lists {
+        assert_eq!(list, expected, "the MCP server's catalog");
+    }
 }

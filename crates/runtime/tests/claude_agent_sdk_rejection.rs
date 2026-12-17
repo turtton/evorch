@@ -11,10 +11,10 @@ use claude_agent_sdk_support::mock::Recorded;
 use claude_agent_sdk_support::no_boundary::owner_of;
 use claude_agent_sdk_support::no_boundary::stored_messages;
 use claude_agent_sdk_support::outside_catalog::{
-    assert_continues, assert_continues_with, assert_identity, assert_no_diag_in_wire,
-    assert_pairs_kept, assert_reason_shape, assert_resumes, assert_resumes_with, blocks, continues,
-    details, host_affinity, observed, outside, outside_diagnostics, pair_broken, reserved_pairs,
-    run_diagnostics,
+    assert_continues, assert_continues_with, assert_identity, assert_mcp_listings,
+    assert_no_diag_in_wire, assert_pairs_kept, assert_reason_shape, assert_resumes,
+    assert_resumes_with, blocks, continues, details, host_affinity, host_mcp_listing, observed,
+    outside, outside_diagnostics, pair_broken, reserved_pairs, run_diagnostics,
 };
 use claude_agent_sdk_support::*;
 use event_bus::AgentRunPhase;
@@ -834,8 +834,7 @@ impl Scenario {
             assert_eq!(names, host_calls, "{file}: {seen:?}");
         }
         assert_eq!(observed(&copy, "mcp-released.jsonl").len(), released);
-        let lists = mcp_lists(&copy);
-        assert!(!lists.is_empty() && lists.iter().all(|list| *list == lists[0]));
+        assert_mcp_listings(&mcp_lists(&copy), &host_mcp_listing(&self.rig, run));
     }
 
     /// The diagnostics of the batch so far, as their details.
@@ -1083,8 +1082,7 @@ async fn a_repeated_call_id_after_a_release_is_not_run() {
     t.rig.settle().await;
     assert_eq!(t.rig.executed.calls(), calls, "the repeat ran nothing");
     // Whatever the CLI itself asks for after the repeat (the bridge turns its MCP call away and
-    // the CLI goes on until the session is stopped) is not the host's request: it is not read here.
-    assert!(t.rig.mock.requests().len() >= 5);
+    // the CLI goes on until the session is stopped) is not the host's request: it is not counted.
     let history = t.history(run);
     let last = history.last().expect("a history");
     assert!(
@@ -1254,6 +1252,9 @@ async fn a_batch_outside_the_catalog_on_a_moved_session_is_held_and_released_onc
         assert_eq!(request.body["model"], OTHER, "the member's own model");
         assert_eq!(owner_of(request), session, "the same SDK session");
     }
+    // B to F, on the host's own input and independent of what the cache read: the instructions,
+    // the ordered catalog and every earlier message are carried into the release unchanged.
+    assert_eq!(continuity::host_continuity_broken(&wire[1], &wire[2]), None);
     assert_pairs_kept(&wire[2], &pairs);
     assert_continues(&wire[2], &wire[3], &pairs);
     assert_no_diag_in_wire(&wire);
@@ -1373,6 +1374,15 @@ async fn a_batch_outside_the_catalog_on_the_first_request_of_a_compacted_session
         assert_eq!(owner_of(request), session, "the same new session");
     }
     let instructions = continuity::instruction_blocks(&wire[0]);
+    assert_eq!(
+        instructions.len(),
+        1,
+        "the host's instructions are in the first request"
+    );
+    assert!(
+        instructions[0].contains("Use tools and preserve context"),
+        "{instructions:?}"
+    );
     assert_eq!(instructions, continuity::instruction_blocks(&wire[4]));
     assert_continues_with(&wire[4], &wire[5], &pairs, &instructions);
     assert_continues_with(&wire[5], &wire[6], &pairs, &instructions);
