@@ -675,8 +675,7 @@ pub fn project_for_unsupported_member(
         let mut answers: BTreeMap<String, (Vec<ToolResultContent>, bool)> = BTreeMap::new();
         let mut first_taken = None;
         let mut last_other = None;
-        for position in index + 1..end {
-            let message = &mut work[position];
+        for (position, message) in work.iter_mut().enumerate().take(end).skip(index + 1) {
             let before = message.content.len();
             let mut kept = Vec::with_capacity(before);
             for block in std::mem::take(&mut message.content) {

@@ -400,7 +400,8 @@ mod tests {
             let full = builtin_catalog(base, visible);
             assert_eq!(
                 full.len(),
-                super::super::tool_calls::standard_tool_specs(base).len()
+                super::super::tool_calls::standard_tool_specs(base).len() + 1,
+                "the registry's tools and the native video declaration"
             );
             for spec in visible {
                 assert_eq!(full.iter().find(|b| b.name == spec.name), Some(spec));

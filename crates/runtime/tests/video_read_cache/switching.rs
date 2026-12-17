@@ -59,7 +59,8 @@ pub(super) fn forward(items: &[Value], clip: &str) -> Vec<Value> {
             "function_call_output"
                 if item["output"]
                     .as_str()
-                    .is_some_and(|output| output.contains("attached in the next user message")) =>
+                    .is_some_and(|output| output.contains("attached in the next user message"))
+                    && item["call_id"] == "call-read" =>
             {
                 let output = item["output"].as_str().unwrap();
                 let (head, _) = output.rsplit_once('\n').unwrap();
@@ -334,4 +335,104 @@ async fn a_reserved_call_without_a_declaration_is_refused_and_the_run_goes_on() 
     );
     let usage = world.usage();
     assert!(usage[1].1 >= usage[0].0);
+}
+
+/// E9: an ordinary image read in the same history keeps its result and its image as they were
+/// when the history is projected for a member that cannot read video (B), and the turn after
+/// it reuses the new prefix (P). (The mock streams one call per response, so the mixed batch
+/// itself is covered by the projection unit tests.)
+#[tokio::test]
+async fn an_image_read_beside_native_video_items_is_left_as_it_was_at_a_switch() {
+    if skipped() {
+        return;
+    }
+    let mut world = world(opening, |_| {
+        vec![
+            text("plain-1", PLAIN, "Summary."),
+            text("plain-2", PLAIN, "More."),
+        ]
+    });
+    let png = world.root.join("a.png");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=16x16:rate=1",
+        ])
+        .args(["-frames:v", "1"])
+        .arg(&png)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let clip = world.clip();
+    let run = astra_with_a_video_history(&mut world).await;
+    world.astra.enqueue([
+        read_call(7, "call-png", &png.display().to_string()),
+        text("seen", ASTRA, "A test pattern again."),
+    ]);
+    world.turn(run, "And this image").await;
+    world.astra.fail_responses(0, 3, service_unavailable());
+    world.turn(run, "Summarize").await;
+    world.turn(run, "And more").await;
+
+    let astra = world.astra_requests();
+    let plain = world.plain_requests();
+    let boundary = &astra[astra
+        .iter()
+        .position(|r| item_types(r).contains(&"video_read_call".into()))
+        .unwrap()..];
+    assert_switch_projection(boundary.last().unwrap(), &plain[0], &clip);
+    let image_result = |request: &Value| {
+        let items = input(request);
+        let at = items
+            .iter()
+            .position(|item| {
+                item["call_id"] == "call-png" && item["type"] == "function_call_output"
+            })
+            .expect("the image read's result");
+        items[at..=at + 1].to_vec()
+    };
+    assert_eq!(image_result(&plain[0]), image_result(astra.last().unwrap()));
+    assert!(
+        serde_json::to_string(&image_result(&plain[0]))
+            .unwrap()
+            .contains("input_image"),
+        "the image is still an image"
+    );
+    let usage = world.usage();
+    assert_post_boundary(&plain, &usage[usage.len() - 2..]);
+}
+
+/// E3b: the chain comes back to astra when the member that took over fails: the declaration and
+/// the native history are back (B), then an ordinary turn (P).
+#[tokio::test]
+async fn a_chain_that_comes_back_to_astra_restores_the_declaration_and_the_native_history() {
+    if skipped() {
+        return;
+    }
+    let mut world = world(opening, |_| vec![text("plain-1", PLAIN, "Summary.")]);
+    let clip = world.clip();
+    let run = astra_with_a_video_history(&mut world).await;
+    world.astra.fail_responses(0, 3, service_unavailable());
+    world.turn(run, "Summarize").await;
+    let on_plain = world.plain_requests().len();
+    world.plain.fail_responses(0, 3, service_unavailable());
+    world.astra.enqueue([
+        text("back", ASTRA, "Back on astra."),
+        text("again", ASTRA, "Still astra."),
+    ]);
+    world.turn(run, "Come back").await;
+    world.turn(run, "And again").await;
+
+    let astra = world.astra_requests();
+    let plain = world.plain_requests();
+    assert_eq!(on_plain, 1);
+    let boundary = &astra[astra.len() - 2];
+    assert_restored(&plain[0], boundary, &clip);
+    let usage = world.usage();
+    assert_post_boundary(&astra[astra.len() - 2..], &usage[usage.len() - 2..]);
 }

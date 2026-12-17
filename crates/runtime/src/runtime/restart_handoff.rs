@@ -1079,6 +1079,13 @@ fn normalize_snapshot_tool_values(
     values
         .into_iter()
         .map(|mut value| {
+            // The declaration is compared as the wire carries it, on every protocol.
+            if value.get("input_schema").is_some()
+                && let Ok(tool) = serde_json::from_value::<providers::ToolSpec>(value.clone())
+                && providers::message::video::is_declaration(&tool)
+            {
+                return comparison_definition(protocol, &tool);
+            }
             let responses = matches!(
                 protocol,
                 model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses

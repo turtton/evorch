@@ -549,33 +549,6 @@ async fn a_native_video_turn_keeps_the_wire_prefix_and_the_cache() {
     assert_eq!(world.astra.remaining_scripts(), 0);
 }
 
-/// E9 (N): a batch of an ordinary image read and native calls keeps the image's result as it was.
-#[tokio::test]
-async fn a_batch_with_a_reserved_call_and_other_tools_keeps_every_result_in_place() {
-    if skipped() {
-        return;
-    }
-    let mut world = world(
-        |clip| {
-            vec![
-                read_call(0, "call-read", clip),
-                text("opened", ASTRA, "I opened the clip."),
-            ]
-        },
-        |_| Vec::new(),
-    );
-    let run = world.start("Look at the clip");
-    let video_id = open_clip(&mut world, run).await;
-    world.astra.enqueue([
-        video_call("meta", metadata_item("vc-meta", &video_id)),
-        text("described", ASTRA, "Done."),
-    ]);
-    world.turn(run, "Metadata please").await;
-    let requests = world.astra_requests();
-    assert_normal_turns(&requests, &world.usage());
-    let _ = Path::new("");
-}
-
 /// A run configuration whose requests go to the member the human chose.
 pub(super) fn config_on(profile: &str, model: &str) -> RunConfig {
     RunConfig {

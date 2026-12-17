@@ -218,7 +218,7 @@ async fn run_after_call(name: &str) -> CallOutcome {
         },
     );
     let phase = composed.runtime.wait(run).await.unwrap();
-    let mut reason = None;
+    let reason;
     let mut tools_started = 0;
     // The events up to the run's end are buffered for the subscription made before it ran.
     loop {
