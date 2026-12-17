@@ -136,7 +136,11 @@ impl ProtocolVersion {
     /// Version 55 adds `ThreadCleanupFeature::closed_lane_archive_after_days`, which an earlier peer cannot decode (it
     /// denies unknown fields).
     /// Version 56 adds effective archive/pin flags and sidebar tree metadata to `ThreadSummary`.
-    pub const CURRENT: Self = Self(56);
+    /// Version 58 adds `LaneManagementAction::Move`, `LaneManagementState::lead_execution`,
+    /// `LanesQuery::GetThreadLaneManagement` and four `LaneManagementError` values, which an earlier
+    /// peer cannot decode (it denies unknown variants and fields). Number 57 belongs to a concurrent
+    /// protocol change.
+    pub const CURRENT: Self = Self(58);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
