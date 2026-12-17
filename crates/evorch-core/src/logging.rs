@@ -198,6 +198,7 @@ mod tests {
         tracing::warn!(
             target: providers::provider::claude_agent_sdk::AUTH_REFUSAL_LOG_TARGET,
             auth_kind = ?providers::provider::claude_agent_sdk::AuthKind::NoUsableLogin,
+            plan_label = "unlisted",
             "the Claude Agent SDK sign-in is not a plan login"
         );
         tracing::debug!(
@@ -210,6 +211,7 @@ mod tests {
         let saved = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(
             saved.contains("auth_kind=NoUsableLogin")
+                && saved.contains("plan_label=\"unlisted\"")
                 && saved.contains("the Claude Agent SDK sign-in is not a plan login")
                 && saved.contains("run_id=\"run-1\"")
                 && saved.contains("to=Done")
