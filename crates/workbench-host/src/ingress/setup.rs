@@ -463,6 +463,7 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "save_document"
             | "save_provider"
             | "save_provider_request_limit"
+            | "save_resident_session_limit"
             | "delete_provider"
             | "reload_models"
             | "save_feature_settings"
