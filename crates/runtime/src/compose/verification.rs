@@ -132,6 +132,56 @@ impl RoutedModel {
         Ok(())
     }
 
+    /// Admits a run that holds an unfinished Claude Agent SDK summary boundary (one that stopped
+    /// its session and was not completed). The boundary completes only on the session of the
+    /// member the run is pinned to, so nothing is chosen here: the run's route is resolved on a
+    /// copy of its affinity, and a run that would have to move to another member, or whose
+    /// member is not usable, is refused with its pins, backend records and admission state as
+    /// they were. `checkpoint` is the boundary's, when its record could be read.
+    pub(super) async fn admit_stopped(
+        &self,
+        invocation: &crate::AgentInvocationContext,
+        role: agents::Role,
+        checkpoint: Option<&str>,
+    ) -> Result<(), crate::RuntimeError> {
+        let refused = |cause: &str| {
+            let boundary = checkpoint.map_or_else(
+                || "its record could not be read".to_owned(),
+                |checkpoint| format!("checkpoint {checkpoint}"),
+            );
+            model_error(format!(
+                "{} cannot be admitted: it holds an unfinished Claude Agent SDK summary boundary ({boundary}), which completes only on the member it is pinned to, and {cause}; nothing was moved or sent. Continue the run once that member is available.",
+                invocation.run_id
+            ))
+        };
+        let router =
+            self.existing_run_router(&invocation.run_id, invocation.review_basis.is_some());
+        let mut scratch = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let resolved = self.resolve_invocation_in(invocation, role, &router, &mut scratch)?;
+        let route = resolved.route;
+        if let (Some(before), Some(_)) = (&resolved.pinned_before, &resolved.chain)
+            && *before != route.member_key()
+        {
+            return Err(refused(&format!(
+                "{}/{} is not usable now, so the run would move to {}/{}",
+                before.profile, before.model, route.profile, route.model_id
+            )));
+        }
+        if let Some(error) = self.setup_required_in(&mut scratch, &route.profile, invocation) {
+            return Err(self.report_setup_required(error, invocation));
+        }
+        self.verify_candidates().await;
+        if let Some(failure) = self.route_failure(&route) {
+            return Err(self.route_failure_error(&route.profile, failure, invocation));
+        }
+        self.report_unverified_routes(&route, invocation);
+        Ok(())
+    }
+
     /// The refusal of a run that would be served by a backend that is not set up on `profile`:
     /// only the user can change that, so it is never retried and never moved to another member.
     /// `None` when the run's backend there is set up, or is not the resident SDK. Reads no
@@ -146,6 +196,28 @@ impl RoutedModel {
         let (backend, client) = self
             .run_client(&invocation.run_id, invocation.purpose, provider)
             .ok()?;
+        Self::setup_problem(profile, backend, client)
+    }
+
+    /// [`Self::setup_required`] on the given affinity, which the backend choice is pinned into:
+    /// a scratch copy for a look that must change nothing the run's requests decide from.
+    pub(super) fn setup_required_in(
+        &self,
+        affinity: &mut routing::SessionAffinity,
+        profile: &str,
+        invocation: &crate::AgentInvocationContext,
+    ) -> Option<crate::RuntimeError> {
+        let provider = self.providers.get(profile)?;
+        let backend =
+            Self::backend_in(affinity, &invocation.run_id, invocation.purpose, provider).ok()?;
+        Self::setup_problem(profile, backend, provider.client_for(backend))
+    }
+
+    fn setup_problem(
+        profile: &str,
+        backend: Option<config::SubscriptionBackend>,
+        client: &std::sync::Arc<dyn providers::ProviderClient>,
+    ) -> Option<crate::RuntimeError> {
         if backend != Some(config::SubscriptionBackend::AgentSdk) {
             return None;
         }
@@ -167,6 +239,15 @@ impl RoutedModel {
         let Some(error) = self.setup_required(profile, invocation) else {
             return Ok(());
         };
+        Err(self.report_setup_required(error, invocation))
+    }
+
+    /// Shows the setup refusal as a diagnostic of the run and hands it back as the error.
+    fn report_setup_required(
+        &self,
+        error: crate::RuntimeError,
+        invocation: &crate::AgentInvocationContext,
+    ) -> crate::RuntimeError {
         if let crate::RuntimeError::SetupRequired { reason, .. } = &error {
             self.emit_unavailable(
                 event_bus::DiagnosticSeverity::Error,
@@ -177,7 +258,7 @@ impl RoutedModel {
                 invocation,
             );
         }
-        Err(error)
+        error
     }
 
     /// Why a new run on `profile` could not start now because the provider is not set up. The
@@ -196,7 +277,7 @@ impl RoutedModel {
     }
 
     /// The error a failed validation of `profile`'s route ends a run with.
-    fn route_failure_error(
+    pub(super) fn route_failure_error(
         &self,
         profile: &str,
         failure: RouteFailure,

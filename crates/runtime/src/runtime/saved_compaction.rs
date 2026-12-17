@@ -104,7 +104,25 @@ impl AgentRuntime {
         // written here would not move it along, so the run could not be continued: refuse
         // before anything is read for a write, and compact at the next turn boundary instead.
         match providers::provider::claude_agent_sdk::holds_session_record(&run.to_string()) {
-            Ok(false) => {}
+            Ok(false) => {
+                // The session record can be gone while the record of a boundary that stopped its
+                // session is left: a checkpoint written here would replace the history that
+                // boundary has to be completed over.
+                match crate::compaction::sdk_stopped::record(&run.to_string()) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        return Err(RuntimeError::SavedCompactionRefused {
+                            run_id: run.to_string(),
+                            reason: crate::SavedCompactionRefusal::SdkSessionRecord,
+                        });
+                    }
+                    Err(error) => {
+                        return Err(fail(format!(
+                            "the Claude Agent SDK boundary record could not be read, so nothing was changed: {error}"
+                        )));
+                    }
+                }
+            }
             Ok(true) => {
                 return Err(RuntimeError::SavedCompactionRefused {
                     run_id: run.to_string(),

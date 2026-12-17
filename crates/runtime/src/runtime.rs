@@ -155,6 +155,11 @@ pub use user_inbox::{FollowUpStatus, FollowUpWithdrawalError};
 
 const INBOX_CAPACITY: usize = 32;
 
+/// Test hook of the final registration check; see
+/// [`AgentRuntime::set_registration_check_hook_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+pub type RegistrationCheckHook = Arc<dyn Fn(RunId) -> Option<RuntimeError> + Send + Sync>;
+
 struct RunAdmission {
     run: RunId,
     execution: Arc<ExecutionControl>,
@@ -217,6 +222,8 @@ pub(crate) struct Shared {
     lane_admissions: admission::LaneAdmissions,
     #[cfg(test)]
     pub(crate) admission_registration_hook: Mutex<Option<admission::RegistrationHook>>,
+    #[cfg(any(test, feature = "test-support"))]
+    registration_check_hook: Mutex<Option<RegistrationCheckHook>>,
     spawn_intents: Mutex<HashMap<RunId, cancellation::SpawnIntent>>,
     #[cfg(test)]
     execution_hooks: cancellation::TestHooks,
@@ -1005,6 +1012,8 @@ impl AgentRuntime {
                 lane_admissions: Default::default(),
                 #[cfg(test)]
                 admission_registration_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
+                registration_check_hook: Mutex::new(None),
                 spawn_intents: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 execution_hooks: Default::default(),
@@ -1485,6 +1494,8 @@ impl AgentRuntime {
                 lane_admissions: Default::default(),
                 #[cfg(test)]
                 admission_registration_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
+                registration_check_hook: Mutex::new(None),
                 spawn_intents: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 execution_hooks: Default::default(),
@@ -1797,6 +1808,33 @@ impl AgentRuntime {
         Ok(permits)
     }
 
+    /// Make the final registration check refuse runs for tests. The hook runs at
+    /// the head of `build_run_candidate` while the registration caller holds the
+    /// spawn-intent and admission locks (activation holds the intent lock), so it
+    /// may only touch atomics, test-owned state and a [`crate::scratch::ThreadScratch`]
+    /// through `archive_snapshot` and `register_execution`. It must never call back
+    /// into the runtime. `Some(error)` refuses the registration with that error;
+    /// `None` lets the real check run.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_registration_check_hook_for_test(&self, hook: Option<RegistrationCheckHook>) {
+        *self
+            .shared
+            .registration_check_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn registration_check_refusal(&self, run_id: RunId) -> Option<RuntimeError> {
+        let hook = self
+            .shared
+            .registration_check_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        hook.and_then(|hook| hook(run_id))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn register_run(
         &self,
@@ -1810,8 +1848,8 @@ impl AgentRuntime {
         execution: Arc<ExecutionControl>,
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
         admissions: &HashMap<RunId, admission::Admission>,
-    ) -> RunId {
-        let Some(mut candidate) = self.build_run_candidate(
+    ) -> Result<RunId, RuntimeError> {
+        let mut candidate = self.build_run_candidate(
             run_id,
             parent,
             role,
@@ -1821,13 +1859,11 @@ impl AgentRuntime {
             review_seed,
             execution,
             intents,
-        ) else {
-            return run_id;
-        };
+        )?;
         if let Some(restored) = candidate.task.restored.as_mut() {
             restored.saved_children.fence(intents, admissions);
         }
-        self.publish_run_candidate(candidate, None)
+        Ok(self.publish_run_candidate(candidate, None))
     }
 
     // Keep host provenance explicit at this installation boundary.
@@ -2128,17 +2164,27 @@ impl AgentRuntime {
                     .startup_failure
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
-                self.register_without_admission(
-                    run_id,
-                    parent,
-                    role,
-                    prompt,
-                    config,
-                    continuation,
-                    review_seed,
-                    execution,
-                    &intents,
-                );
+                // The diagnostic registration may itself be refused by the final
+                // check. Its reason belongs to the admission; the caller still
+                // receives the startup error. Nothing registered, so this
+                // execution's scratch use is released outside I.
+                if self
+                    .register_without_admission(
+                        run_id,
+                        parent,
+                        role,
+                        prompt,
+                        config,
+                        continuation,
+                        review_seed,
+                        Arc::clone(&execution),
+                        &intents,
+                    )
+                    .is_err()
+                {
+                    drop(intents);
+                    self.release_scratch_execution(run_id, &execution.publication().incarnation());
+                }
                 return Err(error);
             }
         }
@@ -2168,17 +2214,32 @@ impl AgentRuntime {
                 }
             }
         } else {
-            self.register_without_admission(
-                run_id,
-                parent,
-                role,
-                prompt,
-                config,
-                continuation,
-                review_seed,
-                Arc::clone(&execution),
-                &intents,
-            )
+            // `Ok(RunAdmission)` means the input was accepted and this execution
+            // reserved, as on the asynchronous path. A cancelled or refused
+            // registration settles its own admission (observe it with `wait` or
+            // `admission_failure`) and releases the scratch use it never started.
+            if self
+                .register_without_admission(
+                    run_id,
+                    parent,
+                    role,
+                    prompt,
+                    config,
+                    continuation,
+                    review_seed,
+                    Arc::clone(&execution),
+                    &intents,
+                )
+                .is_err()
+            {
+                drop(intents);
+                self.release_scratch_execution(run_id, &execution.publication().incarnation());
+                return Ok(RunAdmission {
+                    run: run_id,
+                    execution,
+                });
+            }
+            run_id
         };
         drop(intents);
 
@@ -2198,8 +2259,12 @@ impl AgentRuntime {
         review_seed: Option<ReviewSeed>,
         execution: Arc<ExecutionControl>,
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
-    ) -> Option<PreparedRunCandidate> {
-        let _retention = self.deny_deleted_spawn(run_id, parent, &config).ok()?;
+    ) -> Result<PreparedRunCandidate, RuntimeError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(error) = self.registration_check_refusal(run_id) {
+            return Err(error);
+        }
+        let _retention = self.deny_deleted_spawn(run_id, parent, &config)?;
         // I and A are held by the registration caller. Observing cancellation
         // is nonblocking: only G may change this flag, monotonically.
         if intents.get(&run_id).is_none_or(|intent| {
@@ -2208,7 +2273,9 @@ impl AgentRuntime {
                 .as_ref()
                 .is_none_or(|current| !Arc::ptr_eq(current, &execution))
         }) {
-            return None;
+            return Err(RuntimeError::RunTerminated {
+                run_id: run_id.to_string(),
+            });
         }
         debug_assert!(!intents.get(&run_id).is_some_and(|i| i.cancelled) || execution.cancelled());
         let completion_relay = match &continuation {
@@ -2278,13 +2345,7 @@ impl AgentRuntime {
             config.budget = config.budget.clone().with_unlimited_resources();
         }
         self.shared.bind_project(parent, &mut config);
-        if self
-            .shared
-            .validate_setup_project(parent, role, &config)
-            .is_err()
-        {
-            return None;
-        }
+        self.shared.validate_setup_project(parent, role, &config)?;
         let intake_thread = if config.purpose.discord_intake().is_some() {
             match &start_thread {
                 Some(thread) => Some(thread.clone()),
@@ -2293,12 +2354,7 @@ impl AgentRuntime {
         } else {
             None
         };
-        if self
-            .validate_discord_intake_for(run_id, parent, role, &config, intake_thread.as_deref())
-            .is_err()
-        {
-            return None;
-        }
+        self.validate_discord_intake_for(run_id, parent, role, &config, intake_thread.as_deref())?;
         let start_capture = start_thread.zip(
             self.shared
                 .run_project(&config)
@@ -2473,7 +2529,7 @@ impl AgentRuntime {
             archived_waiting: None,
             _join: None,
         };
-        Some(PreparedRunCandidate {
+        Ok(PreparedRunCandidate {
             task,
             channels,
             entry,
@@ -6014,6 +6070,10 @@ mod project_switch_tests;
 mod recovery_registration_tests;
 
 #[cfg(test)]
+#[path = "runtime/registration_refusal_tests.rs"]
+mod registration_refusal_tests;
+
+#[cfg(test)]
 use crate::escalation_review::support as comment_checker_support;
 
 #[cfg(test)]
@@ -6044,21 +6104,23 @@ mod review_registration_tests {
         {
             let intents = runtime.shared.spawn_intents.lock().unwrap();
             let admissions = runtime.shared.admissions.lock().unwrap();
-            runtime.register_run(
-                run,
-                None,
-                Role::Worker,
-                "not evidence".into(),
-                RunConfig::default(),
-                RunContinuation::Fresh,
-                Some(ReviewSeed {
-                    provenance: HostProvenance::FreshHostSubmission,
-                    context,
-                }),
-                execution,
-                &intents,
-                &admissions,
-            );
+            runtime
+                .register_run(
+                    run,
+                    None,
+                    Role::Worker,
+                    "not evidence".into(),
+                    RunConfig::default(),
+                    RunContinuation::Fresh,
+                    Some(ReviewSeed {
+                        provenance: HostProvenance::FreshHostSubmission,
+                        context,
+                    }),
+                    execution,
+                    &intents,
+                    &admissions,
+                )
+                .unwrap();
             drop(admissions);
         }
         assert_eq!(

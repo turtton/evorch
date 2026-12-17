@@ -18,6 +18,7 @@ use crate::core_client::features::pull_requests::PullRequestIntent;
 use crate::core_client::features::workspace::Intent;
 use crate::core_client::features::{FeatureId, Navigation, Selection};
 use crate::core_client::shell::{CoreTab, Effect, Viewer};
+use crate::core_client::transcript::touch_scroll;
 use crate::panes::sidebar_widgets::{Attention, RowAttention};
 use crate::theme::icons;
 use crate::theme::text::{h3, muted};
@@ -435,100 +436,92 @@ fn projects(
             (id, name, category, waiting, count)
         })
         .collect();
-    egui::ScrollArea::vertical()
-        .id_salt("web-projects")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = SP_1;
-            if counts.total() > 0 {
-                let text = format!(
-                    "Needs you · {} · {}",
-                    plural(counts.questions, "question"),
-                    plural(counts.approvals, "approval")
-                );
-                let p = palette();
-                let tone = RowAttention::Approval.colors(&p).map(|(_, tone)| tone);
-                if touch_row(ui, "needs-you", &text, tone, |ui| {
-                    ui.label(icon_text(icons::CARET_RIGHT));
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&text).color(p.WARNING_FG))
-                                .truncate(),
-                        );
-                    });
-                })
-                .clicked()
-                {
-                    out.go = Some(Route::Inbox);
-                }
-                ui.add_space(SP_2);
-            }
-            if let Some(notice) = &notice {
-                reason_label(ui, palette().ERROR_FG, notice);
-            }
-            ui.label(muted("PROJECTS"));
-            if lines.is_empty() {
-                empty_state(
-                    ui,
-                    "No projects yet",
-                    "Add a project in the desktop app; it appears here.",
-                    None,
-                );
-            }
-            for (id, name, category, waiting, count) in lines {
-                let label = format!("{name}, {}", plural(count, "thread"));
-                let response = touch_row(ui, ("project", &id), &label, None, |ui| {
-                    ui.label(icon_text(icons::CARET_RIGHT));
-                    if waiting.approvals > 0 {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {}",
-                                icons::SHIELD_WARNING,
-                                waiting.approvals
-                            ))
-                            .color(palette().WARNING_FG),
-                        );
-                    }
-                    if waiting.questions > 0 {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {}",
-                                icons::QUESTION,
-                                waiting.questions
-                            ))
-                            .color(palette().QUESTION_FG),
-                        );
-                    }
-                    ui.label(muted(count.to_string()));
-                    if let Some(category) = &category {
-                        // The project's name has its width first; the category is cut to what
-                        // is left.
-                        let name_width = ui
-                            .painter()
-                            .layout_no_wrap(
-                                name.clone(),
-                                egui::TextStyle::Body.resolve(ui.style()),
-                                ui.visuals().text_color(),
-                            )
-                            .size()
-                            .x;
-                        let room = ui.available_width() - name_width - ui.spacing().item_spacing.x;
-                        if room >= 24.0 {
-                            ui.scope(|ui| {
-                                ui.set_max_width(room);
-                                ui.add(egui::Label::new(muted(category)).truncate());
-                            });
-                        }
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(name.as_str()).truncate());
-                    });
+    touch_scroll::list(ui, "web-projects", |ui| {
+        ui.spacing_mut().item_spacing.y = SP_1;
+        if counts.total() > 0 {
+            let text = format!(
+                "Needs you · {} · {}",
+                plural(counts.questions, "question"),
+                plural(counts.approvals, "approval")
+            );
+            let p = palette();
+            let tone = RowAttention::Approval.colors(&p).map(|(_, tone)| tone);
+            if touch_row(ui, "needs-you", &text, tone, |ui| {
+                ui.label(icon_text(icons::CARET_RIGHT));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&text).color(p.WARNING_FG)).truncate(),
+                    );
                 });
-                if response.clicked() {
-                    out.go = Some(Route::Threads(id));
-                }
+            })
+            .clicked()
+            {
+                out.go = Some(Route::Inbox);
             }
-        });
+            ui.add_space(SP_2);
+        }
+        if let Some(notice) = &notice {
+            reason_label(ui, palette().ERROR_FG, notice);
+        }
+        ui.label(muted("PROJECTS"));
+        if lines.is_empty() {
+            empty_state(
+                ui,
+                "No projects yet",
+                "Add a project in the desktop app; it appears here.",
+                None,
+            );
+        }
+        for (id, name, category, waiting, count) in lines {
+            let label = format!("{name}, {}", plural(count, "thread"));
+            let response = touch_row(ui, ("project", &id), &label, None, |ui| {
+                ui.label(icon_text(icons::CARET_RIGHT));
+                if waiting.approvals > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            icons::SHIELD_WARNING,
+                            waiting.approvals
+                        ))
+                        .color(palette().WARNING_FG),
+                    );
+                }
+                if waiting.questions > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{} {}", icons::QUESTION, waiting.questions))
+                            .color(palette().QUESTION_FG),
+                    );
+                }
+                ui.label(muted(count.to_string()));
+                if let Some(category) = &category {
+                    // The project's name has its width first; the category is cut to what
+                    // is left.
+                    let name_width = ui
+                        .painter()
+                        .layout_no_wrap(
+                            name.clone(),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            ui.visuals().text_color(),
+                        )
+                        .size()
+                        .x;
+                    let room = ui.available_width() - name_width - ui.spacing().item_spacing.x;
+                    if room >= 24.0 {
+                        ui.scope(|ui| {
+                            ui.set_max_width(room);
+                            ui.add(egui::Label::new(muted(category)).truncate());
+                        });
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(name.as_str()).truncate());
+                });
+            });
+            if response.clicked() {
+                out.go = Some(Route::Threads(id));
+            }
+        }
+    });
 }
 
 fn plural(count: usize, word: &str) -> String {
@@ -669,96 +662,92 @@ fn threads(
         .pass
         .pull_requests()
         .is_some_and(|feature| feature.menu().link_offered());
-    egui::ScrollArea::vertical()
-        .id_salt(("web-threads", project.as_str()))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = SP_1;
-            ui.add_space(SP_1);
-            let new = ui.add_sized(
-                [ui.available_width(), TOUCH_TARGET],
-                egui::Button::new(icons::with_icon(icons::PLUS, "New conversation")),
+    touch_scroll::list(ui, ("web-threads", project.as_str()), |ui| {
+        ui.spacing_mut().item_spacing.y = SP_1;
+        ui.add_space(SP_1);
+        let new = ui.add_sized(
+            [ui.available_width(), TOUCH_TARGET],
+            egui::Button::new(icons::with_icon(icons::PLUS, "New conversation")),
+        );
+        if new.clicked() {
+            navigation = Some(Navigation::NewConversation(project.clone()));
+        }
+        ui.add_space(SP_1);
+        if rows.is_empty() && archived.is_empty() {
+            empty_state(
+                ui,
+                "No conversations",
+                "Start one with New conversation.",
+                None,
             );
-            if new.clicked() {
-                navigation = Some(Navigation::NewConversation(project.clone()));
+        }
+        visible_rows(ui, rows, |ui, id| {
+            let thread = &cache.threads[id.as_str()];
+            let state = phase(thread.state);
+            let p = palette();
+            let attention = Attention {
+                question: thread.state == ThreadState::WaitingForUser,
+                approval: thread.state == ThreadState::WaitingForApproval,
+                ..Attention::default()
             }
-            ui.add_space(SP_1);
-            if rows.is_empty() && archived.is_empty() {
-                empty_state(
-                    ui,
-                    "No conversations",
-                    "Start one with New conversation.",
-                    None,
+            .resolve();
+            let tone = attention.colors(&p).map(|(_, tone)| tone);
+            let label = format!("{}, {}", thread.title, phase_label(state));
+            let response = touch_row(ui, ("thread", &thread.id), &label, tone, |ui| {
+                ui.label(icon_text(icons::CARET_RIGHT));
+                ui.label(
+                    egui::RichText::new(phase_label(state))
+                        .size(FONT_SMALL)
+                        .color(phase_color(state)),
                 );
-            }
-            visible_rows(ui, rows, |ui, id| {
-                let thread = &cache.threads[id.as_str()];
-                let state = phase(thread.state);
-                let p = palette();
-                let attention = Attention {
-                    question: thread.state == ThreadState::WaitingForUser,
-                    approval: thread.state == ThreadState::WaitingForApproval,
-                    ..Attention::default()
+                if thread.lane {
+                    ui.label(muted("Lane"));
                 }
-                .resolve();
-                let tone = attention.colors(&p).map(|(_, tone)| tone);
-                let label = format!("{}, {}", thread.title, phase_label(state));
-                let response = touch_row(ui, ("thread", &thread.id), &label, tone, |ui| {
-                    ui.label(icon_text(icons::CARET_RIGHT));
-                    ui.label(
-                        egui::RichText::new(phase_label(state))
-                            .size(FONT_SMALL)
-                            .color(phase_color(state)),
-                    );
-                    if thread.lane {
-                        ui.label(muted("Lane"));
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(thread.title.as_str()).truncate());
-                        crate::theme::widgets::status_dot(ui, phase_color(state));
-                    });
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(thread.title.as_str()).truncate());
+                    crate::theme::widgets::status_dot(ui, phase_color(state));
                 });
-                row_menu(id, &response);
-                if response.clicked() {
-                    out.go = Some(Route::Conversation(thread.id.clone()));
-                }
             });
-            if !archived.is_empty() {
-                egui::CollapsingHeader::new(format!("Archived ({})", archived.len()))
-                    .id_salt(("web-archived", project.as_str()))
-                    .show(ui, |ui| {
-                        visible_rows(ui, archived, |ui, id| {
-                            let thread = &cache.threads[id.as_str()];
-                            let label = format!("{}, archived", thread.title);
-                            let mut restore = false;
-                            let response =
-                                touch_row(ui, ("archived", &thread.id), &label, None, |ui| {
-                                    restore = ui
-                                        .add(
-                                            egui::Button::new(icons::with_icon(
-                                                icons::ARROW_U_UP_LEFT,
-                                                "Restore",
-                                            ))
-                                            .min_size(vec2(TOUCH_TARGET, TOUCH_TARGET - SP_2)),
-                                        )
-                                        .clicked();
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add(
-                                            egui::Label::new(muted(thread.title.as_str()))
-                                                .truncate(),
-                                        );
-                                    });
-                                });
-                            row_menu(id, &response);
-                            if restore {
-                                asks.push((thread.id.to_string(), Intent::Archive(false)));
-                            } else if response.clicked() {
-                                out.go = Some(Route::Conversation(thread.id.clone()));
-                            }
-                        });
-                    });
+            row_menu(id, &response);
+            if response.clicked() {
+                out.go = Some(Route::Conversation(thread.id.clone()));
             }
         });
+        if !archived.is_empty() {
+            egui::CollapsingHeader::new(format!("Archived ({})", archived.len()))
+                .id_salt(("web-archived", project.as_str()))
+                .show(ui, |ui| {
+                    visible_rows(ui, archived, |ui, id| {
+                        let thread = &cache.threads[id.as_str()];
+                        let label = format!("{}, archived", thread.title);
+                        let mut restore = false;
+                        let response =
+                            touch_row(ui, ("archived", &thread.id), &label, None, |ui| {
+                                restore = ui
+                                    .add(
+                                        egui::Button::new(icons::with_icon(
+                                            icons::ARROW_U_UP_LEFT,
+                                            "Restore",
+                                        ))
+                                        .min_size(vec2(TOUCH_TARGET, TOUCH_TARGET - SP_2)),
+                                    )
+                                    .clicked();
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(muted(thread.title.as_str())).truncate(),
+                                    );
+                                });
+                            });
+                        row_menu(id, &response);
+                        if restore {
+                            asks.push((thread.id.to_string(), Intent::Archive(false)));
+                        } else if response.clicked() {
+                            out.go = Some(Route::Conversation(thread.id.clone()));
+                        }
+                    });
+                });
+        }
+    });
     let ctx = ui.ctx().clone();
     let opening = open_menu.is_some();
     if opening {

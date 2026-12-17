@@ -126,7 +126,7 @@ impl BoundaryCompactions {
 
 /// Variants that carry free text (provider or I/O errors) are named, not quoted: the
 /// stop reason and its stored diagnostic must never echo content.
-fn safe_description(error: &CompactionError) -> String {
+pub(crate) fn safe_description(error: &CompactionError) -> String {
     match error {
         CompactionError::SummarizeFailed(_) => {
             "compaction summary failed (see the CompactionFailed diagnostic)".to_owned()

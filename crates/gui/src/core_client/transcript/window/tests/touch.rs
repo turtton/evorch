@@ -1,4 +1,5 @@
 use super::*;
+use crate::core_client::transcript::touch_scroll::dom_time;
 use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
 fn finger(phase: TouchPhase, y: f32) -> Vec<Event> {
@@ -235,4 +236,162 @@ fn movement_after_a_pause_can_flick_in_the_new_direction() {
     );
     let next = step(&mut fixture, 0.017, Vec::new()).0;
     assert!(end < next && next < release);
+}
+
+// Chromium on Android runs `pointerup` before `touchend`, and eframe runs egui right away for the
+// `pointerup`: the pass that sees the release has no `Touch::End`, which follows in another frame.
+fn pointer_up(y: f32) -> Vec<Event> {
+    vec![Event::PointerButton {
+        pos: Pos2::new(100.0, y),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]
+}
+
+/// The two passes of one release, the first `since_move` after the last move and the second `gap` later: the offsets after each, and egui's velocity
+/// at the first.
+fn android_release(
+    fixture: &mut Fixture,
+    y: f32,
+    since_move: f64,
+    gap: f64,
+) -> (f32, f32, egui::Vec2) {
+    let up = step(fixture, since_move, pointer_up(y)).0;
+    let velocity = fixture.ctx.input(|i| i.pointer.velocity());
+    let end = step(fixture, gap, finger(TouchPhase::End, y)).0;
+    (up, end, velocity)
+}
+
+#[test]
+fn flick_released_by_pointerup_before_touchend_coasts() {
+    let (mut fixture, end, before) = background_swipe(0.061);
+    assert!(
+        before > end + 60.0,
+        "the swipe must be away from the bottom"
+    );
+    let (up, released, velocity) = android_release(&mut fixture, 230.0, 0.061, 0.016);
+    assert_eq!(
+        velocity,
+        egui::Vec2::ZERO,
+        "the sparse samples leave egui without a velocity"
+    );
+    assert!((up - before).abs() <= 1.0 / 2.6, "{before} -> {up}");
+    assert!(released > up, "the Touch::End must start the coast");
+    let mut origin = released;
+    for _ in 0..4 {
+        let next = step(&mut fixture, 0.017, Vec::new()).0;
+        assert!(next > origin, "the coast must go on: {origin} -> {next}");
+        origin = next;
+    }
+}
+
+#[test]
+fn flick_with_a_velocity_at_pointerup_is_not_started_twice() {
+    let (mut fixture, end, before) = background_swipe(0.017);
+    assert!(before > end + 60.0);
+    let (_, released, velocity) = android_release(&mut fixture, 230.0, 0.003, 0.014);
+    assert!(velocity.y > 0.0, "egui has its own velocity here");
+    let mut origin = released;
+    for _ in 0..3 {
+        let next = step(&mut fixture, 0.017, Vec::new()).0;
+        // The finger moved 20 points a frame: egui's coast starts from there and slows down,
+        // where a second coast on top of it would jump.
+        assert!(
+            next > origin && next - origin <= 21.0,
+            "one coast: {origin} -> {next}"
+        );
+        origin = next;
+    }
+}
+
+#[test]
+fn pointerup_then_touchend_after_a_hold_does_not_coast() {
+    let (mut fixture, end, mut before) = background_swipe(0.017);
+    // Held for more than the 100 ms in which egui still has a velocity.
+    for _ in 0..8 {
+        before = step(&mut fixture, 0.017, Vec::new()).0;
+    }
+    assert!(before > end + 60.0);
+    let (up, released, velocity) = android_release(&mut fixture, 230.0, 0.003, 0.014);
+    assert_eq!(velocity, egui::Vec2::ZERO);
+    assert!((up - before).abs() <= 1.0 / 2.6 && (released - before).abs() <= 1.0 / 2.6);
+    for _ in 0..4 {
+        assert_eq!(released, step(&mut fixture, 0.017, Vec::new()).0);
+    }
+}
+
+#[test]
+fn pointerup_then_touchend_after_a_long_pause_does_not_coast() {
+    let (mut fixture, end, before) = background_swipe(0.061);
+    step(&mut fixture, 0.180, Vec::new());
+    let (_, released, _) = android_release(&mut fixture, 230.0, 0.003, 0.014);
+    assert!((released - before).abs() <= 1.0 / 2.6);
+    assert_eq!(released, step(&mut fixture, 0.017, Vec::new()).0);
+    assert!(end < before);
+}
+
+#[test]
+fn a_tap_by_pointerup_then_touchend_stops_a_coast_and_does_not_restart_it() {
+    let (mut fixture, _, _) = background_swipe(0.061);
+    let (_, released, _) = android_release(&mut fixture, 230.0, 0.061, 0.016);
+    let coasting = step(&mut fixture, 0.017, Vec::new()).0;
+    assert!(coasting > released);
+
+    step(&mut fixture, 0.017, finger(TouchPhase::Start, 178.0));
+    let last_move = step(&mut fixture, 0.017, finger(TouchPhase::Move, 181.0)).0;
+    let (_, stopped, velocity) = android_release(&mut fixture, 181.0, 0.003, 0.016);
+    assert!(velocity.y > 0.0, "egui would coast from the drift");
+    assert!((stopped - last_move).abs() <= 1.0 / 2.6);
+    assert_eq!(stopped, step(&mut fixture, 0.017, Vec::new()).0);
+}
+
+fn dom_stamps(stamps: dom_time::Stamps) {
+    dom_time::set(stamps);
+}
+
+#[test]
+fn a_late_frame_does_not_age_the_release_beyond_the_browsers_time() {
+    let (mut fixture, _, before) = background_swipe(0.061);
+    let last_move = fixture.time.unwrap();
+    // The page was busy for 150 ms, but the finger lifted 20 ms after its last move.
+    dom_stamps(dom_time::Stamps {
+        release: Some(last_move + 0.020),
+        ..Default::default()
+    });
+    let up = step(&mut fixture, 0.150, pointer_up(230.0)).0;
+    let released = step(&mut fixture, 0.016, finger(TouchPhase::End, 230.0)).0;
+    dom_stamps(dom_time::Stamps::default());
+    assert!((up - before).abs() <= 1.0 / 2.6);
+    assert!(released > before + 1.0, "{before} -> {released}");
+}
+
+#[test]
+fn moves_the_browser_stamped_long_ago_are_not_a_flick() {
+    let mut fixture = coarse_web();
+    step(&mut fixture, 0.017, Vec::new());
+    step(&mut fixture, 0.017, Vec::new());
+    // Every touch event is handed to egui 200 ms after it happened.
+    let lag = 0.200;
+    let touch = |fixture: &mut Fixture, elapsed: f64, phase: TouchPhase, y: f32| {
+        let now = fixture.time.unwrap() + elapsed;
+        let stamp = Some(now - lag);
+        dom_stamps(dom_time::Stamps {
+            start: stamp,
+            moved: stamp,
+            release: Some(now),
+        });
+        step(fixture, elapsed, finger(phase, y)).0
+    };
+    touch(&mut fixture, 0.017, TouchPhase::Start, 130.0);
+    let before = [150.0, 170.0, 190.0, 210.0, 230.0]
+        .into_iter()
+        .map(|y| touch(&mut fixture, 0.061, TouchPhase::Move, y))
+        .last()
+        .unwrap();
+    let released = touch(&mut fixture, 0.003, TouchPhase::End, 230.0);
+    dom_stamps(dom_time::Stamps::default());
+    // By frame time the finger lifted 3 ms after its last move, by the browser's 203 ms.
+    assert!((released - before).abs() <= 1.0 / 2.6);
+    assert_eq!(released, step(&mut fixture, 0.017, Vec::new()).0);
 }

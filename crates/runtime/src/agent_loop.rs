@@ -44,6 +44,8 @@ mod run_js_host;
 #[cfg(test)]
 mod sdk_projection_tests;
 #[cfg(test)]
+mod sdk_recovery_gate_tests;
+#[cfg(test)]
 mod sdk_summary_gate_tests;
 #[cfg(test)]
 #[path = "quiesce/shell_wait_tests.rs"]
@@ -1617,6 +1619,9 @@ impl LoopState {
             let prompt = self.task.prompt.clone();
             self.append_user_message(&prompt, self.initial_prompt_pending.clone());
         }
+        // What the completion of a stopped SDK boundary proved about the request that follows
+        // it, until that request has been sent.
+        let mut recovered: Option<compaction::sdk_stopped::Recovered> = None;
         loop {
             // The round that saved the pair of an SDK rejection arms exactly one release round.
             // Any other round over such a history is refused.
@@ -1643,6 +1648,40 @@ impl LoopState {
             }
             if !releasing && !self.hold_first_request_for_quota().await {
                 return;
+            }
+            // A boundary that stopped the run's SDK session and was not committed is completed
+            // before anything else: nothing else may replace the history or send the run's next
+            // request while it stands.
+            let mut just_recovered = false;
+            {
+                use compaction::sdk_stopped::{self as stopped, Class, Recovery};
+                let run = self.task.run_id.to_string();
+                let record = stopped::record(&run);
+                match stopped::classify(&run, &record, |id| stopped::committed(self, id)) {
+                    Class::Clear => {}
+                    Class::Stop(reason) => {
+                        self.finish_error(reason);
+                        return;
+                    }
+                    Class::Recover(held) => {
+                        let outcome = stopped::recover(self, &held).await;
+                        match stopped::take_recovered(outcome, &mut self.compaction) {
+                            Ok(proved) => {
+                                recovered = Some(proved);
+                                just_recovered = true;
+                            }
+                            Err(Recovery::Stopped(reason)) => {
+                                if let Some(kind) = self.interrupted() {
+                                    self.finish_interrupted(kind);
+                                } else {
+                                    self.finish_error(reason);
+                                }
+                                return;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                }
             }
             // The release round adds nothing to the history and delivers nothing: input,
             // notifications and the like wait for the round after it (R2a).
@@ -1681,143 +1720,150 @@ impl LoopState {
                 self.compaction.turn_counter = self.compaction.turn_counter.saturating_add(1);
                 self.compaction.compacted_this_boundary = false;
                 // Resolve D3 and scope before manual/automatic/window compaction so
-                // no preparation request can see the previous route's reasoning.
-                let preparation_invocation = AgentInvocationContext {
-                    summary_stage: Default::default(),
-                    video_history: Default::default(),
-                    sdk_boundary: None,
-                    btw: None,
-                    attempts: None,
-                    turn: Some(self.turn.clone()),
-                    category: self.task.config.category.clone(),
-                    review_basis: self.task.config.review_basis.clone(),
-                    run_id: self.task.run_id.to_string(),
-                    model_preference: self.channels.model_preference_rx.borrow().clone(),
-                    purpose: event_bus::RequestPurpose::Agent,
-                    model_system_destination: self.model_system_destination(),
-                    cache_observation: None,
-                };
-                let preparation_model = self
-                    .shared
-                    .model
-                    .invocation_snapshot()
-                    .unwrap_or_else(|| Arc::clone(&self.shared.model));
-                let visible = self.context.visible_messages();
-                let preparation = tokio::select! {
-                    biased;
-                    changed = self.channels.cancel_rx.changed() => {
-                        if changed.is_ok() && let Some(kind) = self.interrupted() {
-                            self.finish_interrupted(kind);
-                            return;
+                // no preparation request can see the previous route's reasoning. The
+                // completion of a stopped boundary has proved its own request instead, on a
+                // copy of the run's records, and the preparation would pin and prepare from them.
+                if !just_recovered {
+                    let preparation_invocation = AgentInvocationContext {
+                        summary_stage: Default::default(),
+                        video_history: Default::default(),
+                        sdk_boundary: None,
+                        btw: None,
+                        attempts: None,
+                        turn: Some(self.turn.clone()),
+                        category: self.task.config.category.clone(),
+                        review_basis: self.task.config.review_basis.clone(),
+                        run_id: self.task.run_id.to_string(),
+                        model_preference: self.channels.model_preference_rx.borrow().clone(),
+                        purpose: event_bus::RequestPurpose::Agent,
+                        model_system_destination: self.model_system_destination(),
+                        cache_observation: None,
+                    };
+                    let preparation_model = self
+                        .shared
+                        .model
+                        .invocation_snapshot()
+                        .unwrap_or_else(|| Arc::clone(&self.shared.model));
+                    let visible = self.context.visible_messages();
+                    let preparation = tokio::select! {
+                        biased;
+                        changed = self.channels.cancel_rx.changed() => {
+                            if changed.is_ok() && let Some(kind) = self.interrupted() {
+                                self.finish_interrupted(kind);
+                                return;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    result = preparation_model.prepare_replay_context(
-                        &preparation_invocation, self.task.role, &visible,
-                        &self.tool_specs, &self.context.responses_replay,
-                    ) => result,
-                };
-                match preparation {
-                    Ok(()) | Err(crate::RuntimeError::ResponsesScopeChanged { .. })
-                        if self
-                            .input_selection_transition
-                            .as_ref()
-                            .is_some_and(|t| !t.prepared) =>
-                    {
-                        let actual = match preparation_model.initial_prompt_selection(
-                            &preparation_invocation,
-                            self.task.role,
-                            !self.tool_specs.is_empty(),
-                        ) {
-                            Ok(actual) => actual,
-                            Err(error) => {
+                        result = preparation_model.prepare_replay_context(
+                            &preparation_invocation, self.task.role, &visible,
+                            &self.tool_specs, &self.context.responses_replay,
+                        ) => result,
+                    };
+                    match preparation {
+                        Ok(()) | Err(crate::RuntimeError::ResponsesScopeChanged { .. })
+                            if self
+                                .input_selection_transition
+                                .as_ref()
+                                .is_some_and(|t| !t.prepared) =>
+                        {
+                            let actual = match preparation_model.initial_prompt_selection(
+                                &preparation_invocation,
+                                self.task.role,
+                                !self.tool_specs.is_empty(),
+                            ) {
+                                Ok(actual) => actual,
+                                Err(error) => {
+                                    self.finish_error(error.to_string());
+                                    return;
+                                }
+                            };
+                            let selected = actual.as_ref().map_or_else(
+                                || compaction::selected_model(self),
+                                |actual| {
+                                    format!("{}/{}", actual.target.profile, actual.target.model_id)
+                                },
+                            );
+                            if let Err(error) = compaction::prepare_model_switch(
+                                self,
+                                &selected,
+                                false,
+                                actual.map(|actual| actual.target.member_key()),
+                            )
+                            .await
+                            {
                                 self.finish_error(error.to_string());
                                 return;
                             }
-                        };
-                        let selected = actual.as_ref().map_or_else(
-                            || compaction::selected_model(self),
-                            |actual| {
-                                format!("{}/{}", actual.target.profile, actual.target.model_id)
-                            },
-                        );
-                        if let Err(error) = compaction::prepare_model_switch(
-                            self,
-                            &selected,
-                            false,
-                            actual.map(|actual| actual.target.member_key()),
-                        )
-                        .await
+                            if let Some(transition) = &mut self.input_selection_transition {
+                                transition.prepared = true;
+                            }
+                            preparation_model.model_switch_prepared(
+                                &preparation_invocation,
+                                self.task.role,
+                                &selected,
+                            );
+                            continue;
+                        }
+                        Ok(()) => {}
+                        Err(crate::RuntimeError::ModelSwitch {
+                            selected,
+                            resummarize,
+                            member,
+                            last_failure,
+                        }) if self.model_switches < MAX_MODEL_SWITCHES => {
+                            self.model_switches += 1;
+                            self.note_switch_failure(last_failure);
+                            if let Err(error) = compaction::prepare_model_switch(
+                                self,
+                                &selected,
+                                resummarize,
+                                member.map(|member| *member),
+                            )
+                            .await
+                            {
+                                if let Some(kind) = self.interrupted() {
+                                    self.finish_interrupted(kind);
+                                } else {
+                                    self.finish_error(error.to_string());
+                                }
+                                return;
+                            }
+                            preparation_model.model_switch_prepared(
+                                &preparation_invocation,
+                                self.task.role,
+                                &selected,
+                            );
+                            continue;
+                        }
+                        Err(crate::RuntimeError::ResponsesScopeChanged { actual, selected })
+                            if self.model_switches < MAX_MODEL_SWITCHES =>
                         {
+                            self.model_switches += 1;
+                            if let Err(error) = compaction::prepare_responses_scope(
+                                self,
+                                &selected,
+                                actual.map(|s| *s),
+                            )
+                            .await
+                            {
+                                if let Some(kind) = self.interrupted() {
+                                    self.finish_interrupted(kind);
+                                } else {
+                                    self.finish_error(error.to_string());
+                                }
+                                return;
+                            }
+                            continue;
+                        }
+                        Err(crate::RuntimeError::ModelSwitch { last_failure, .. }) => {
+                            self.note_switch_failure(last_failure);
+                            self.finish_error(self.model_switch_limit_reason());
+                            return;
+                        }
+                        Err(error) => {
                             self.finish_error(error.to_string());
                             return;
                         }
-                        if let Some(transition) = &mut self.input_selection_transition {
-                            transition.prepared = true;
-                        }
-                        preparation_model.model_switch_prepared(
-                            &preparation_invocation,
-                            self.task.role,
-                            &selected,
-                        );
-                        continue;
-                    }
-                    Ok(()) => {}
-                    Err(crate::RuntimeError::ModelSwitch {
-                        selected,
-                        resummarize,
-                        member,
-                        last_failure,
-                    }) if self.model_switches < MAX_MODEL_SWITCHES => {
-                        self.model_switches += 1;
-                        self.note_switch_failure(last_failure);
-                        if let Err(error) = compaction::prepare_model_switch(
-                            self,
-                            &selected,
-                            resummarize,
-                            member.map(|member| *member),
-                        )
-                        .await
-                        {
-                            if let Some(kind) = self.interrupted() {
-                                self.finish_interrupted(kind);
-                            } else {
-                                self.finish_error(error.to_string());
-                            }
-                            return;
-                        }
-                        preparation_model.model_switch_prepared(
-                            &preparation_invocation,
-                            self.task.role,
-                            &selected,
-                        );
-                        continue;
-                    }
-                    Err(crate::RuntimeError::ResponsesScopeChanged { actual, selected })
-                        if self.model_switches < MAX_MODEL_SWITCHES =>
-                    {
-                        self.model_switches += 1;
-                        if let Err(error) =
-                            compaction::prepare_responses_scope(self, &selected, actual.map(|s| *s))
-                                .await
-                        {
-                            if let Some(kind) = self.interrupted() {
-                                self.finish_interrupted(kind);
-                            } else {
-                                self.finish_error(error.to_string());
-                            }
-                            return;
-                        }
-                        continue;
-                    }
-                    Err(crate::RuntimeError::ModelSwitch { last_failure, .. }) => {
-                        self.note_switch_failure(last_failure);
-                        self.finish_error(self.model_switch_limit_reason());
-                        return;
-                    }
-                    Err(error) => {
-                        self.finish_error(error.to_string());
-                        return;
                     }
                 }
                 let requested_gen = *self.channels.compact_rx.borrow();
@@ -1883,6 +1929,12 @@ impl LoopState {
                     }
                 }
             }
+            // A compaction of this round that stopped the SDK session and could not take the
+            // run over leaves its boundary to be completed: the run's request is not sent.
+            if !releasing && let Some(reason) = compaction::sdk_stopped::stopping_reason(self) {
+                self.finish_error(reason);
+                return;
+            }
             let mut invocation = AgentInvocationContext {
                 summary_stage: Default::default(),
                 video_history: Default::default(),
@@ -1894,7 +1946,13 @@ impl LoopState {
                 run_id: self.task.run_id.to_string(),
                 model_preference: self.channels.model_preference_rx.borrow().clone(),
                 purpose: event_bus::RequestPurpose::Agent,
-                model_system_destination: self.model_system_destination(),
+                model_system_destination: if recovered.is_some() {
+                    // The member of the stopped session, which `recover` proved the request goes
+                    // to: the one the frozen instructions were made for.
+                    compaction::sdk_stopped::recovery_invocation(self).model_system_destination
+                } else {
+                    self.model_system_destination()
+                },
                 // The release request is answered by the session that holds the batch and by
                 // nothing else: no side question may be answered from a history with the pair.
                 btw: if releasing {
@@ -1959,6 +2017,10 @@ impl LoopState {
                         break;
                     }
                 }
+            }
+            if !releasing && let Some(reason) = compaction::sdk_stopped::stopping_reason(self) {
+                self.finish_error(reason);
+                return;
             }
             // The release round never compacts; a request that does not fit ends at the provider.
             if estimated >= window && !releasing {
@@ -2058,6 +2120,15 @@ impl LoopState {
                 .model
                 .invocation_snapshot()
                 .unwrap_or_else(|| Arc::clone(&self.shared.model));
+            if let Some(proved) = &recovered
+                && !Arc::ptr_eq(&proved.generation, &invocation_model)
+            {
+                self.finish_error(
+                    crate::model::sdk_recovery_refused("the model configuration was reloaded")
+                        .to_string(),
+                );
+                return;
+            }
             if !releasing
                 && !self
                     .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
@@ -2102,11 +2173,13 @@ impl LoopState {
                     &self.shared.bus,
                     &self.context.responses_replay,
                     reservation,
+                    recovered.as_ref().map(|proved| &proved.first),
                 ) => result,
             };
             // Whether that attempt succeeded or not, it used the boundary up.
             self.sdk_boundary.settle();
             invocation.sdk_boundary = None;
+            recovered = None;
             // Whether this attempt offered video reading is read off the request that went out,
             // once: taking the input removes it from the model.
             let provider_input =

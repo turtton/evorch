@@ -490,6 +490,20 @@ impl Fixture {
         page
     }
 
+    /// Opens the page of the wasm UI with the probe of `open` and [`FIRST_DRAW`], so that
+    /// [`first_draw`] can wait for the canvas's first draw call. With `without_webgl2` the canvas
+    /// refuses a `webgl2` context, like a browser that has none.
+    async fn open_watching_draws(&self, without_webgl2: bool) -> Page {
+        let page = self.browser.new_page("about:blank").await.unwrap();
+        page.evaluate_on_new_document(PROBE).await.unwrap();
+        page.evaluate_on_new_document(FIRST_DRAW).await.unwrap();
+        if without_webgl2 {
+            page.evaluate_on_new_document(NO_WEBGL2).await.unwrap();
+        }
+        page.goto(format!("{}/", self.base)).await.unwrap();
+        page
+    }
+
     /// Opens the page at `hash` (`#/t/thr-1`), with the probe installed.
     async fn open_at(&self, hash: &str) -> Page {
         let page = self.browser.new_page("about:blank").await.unwrap();
@@ -738,6 +752,48 @@ async fn shot(page: Page) -> Vec<u8> {
     .unwrap()
 }
 
+/// Resolves `window.__firstDraw` with the kind and the `antialias` attribute of the context that
+/// makes the first draw call on the page's canvas: the page's own notification, so a test does
+/// not poll for a paint.
+const FIRST_DRAW: &str = r##"
+window.__firstDraw = new Promise((resolve) => {
+  for (const Kind of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+    if (!Kind) continue;
+    for (const name of ["drawElements", "drawArrays"]) {
+      const native = Kind.prototype[name];
+      Kind.prototype[name] = function (...args) {
+        if (this.canvas.id === "evorch-canvas") {
+          resolve({
+            webgl2: typeof WebGL2RenderingContext !== "undefined" && this instanceof WebGL2RenderingContext,
+            antialias: this.getContextAttributes().antialias,
+          });
+        }
+        return native.apply(this, args);
+      };
+    }
+  }
+});
+"##;
+
+/// A browser without WebGL2: the canvas answers `getContext("webgl2")` with `null`.
+const NO_WEBGL2: &str = r##"
+(() => {
+  const get = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+    return kind === "webgl2" ? null : get.call(this, kind, ...rest);
+  };
+})();
+"##;
+
+/// Waits for the first draw call on the canvas (see [`FIRST_DRAW`]).
+async fn first_draw(page: &Page) -> Value {
+    page.evaluate("window.__firstDraw")
+        .await
+        .unwrap()
+        .into_value()
+        .unwrap()
+}
+
 /// Waits until the canvas of the page shows something: its screenshot is larger than that of the
 /// same page whose scripts did not run. Returns the two sizes.
 async fn painted(browser: &Browser, base: &str, page: &Page) -> (usize, usize) {
@@ -780,25 +836,29 @@ async fn blank_size(browser: &Browser, base: &str) -> usize {
 async fn the_wasm_page_starts_under_the_policy_and_connects() {
     let fixture = Fixture::start(|_| {}, false).await;
     let started = std::time::Instant::now();
-    let page = fixture.open().await;
-    fixture
-        .until("the subscription", |backend| backend.subscribes() == 1)
-        .await;
-    fixture
-        .until("the snapshot is installed", |backend| {
-            backend.count("query:") >= 1
-        })
-        .await;
-    // Navigation to the first snapshot on loopback (polled every 100 ms), for the size report.
+    let page = fixture.open_watching_draws(false).await;
+    // The page asks its first query only after the subscription has been made; the backend
+    // notifies each request it records.
+    fixture.backend.wait_for_requests("query:", 1).await;
+    assert_eq!(
+        fixture.backend.subscribes(),
+        1,
+        "a query came before the subscription"
+    );
+    // Navigation to the first query on loopback, for the size report.
     eprintln!(
-        "wasm page: first snapshot after {} ms",
+        "wasm page: first query after {} ms",
         started.elapsed().as_millis()
     );
-    let (drawn, empty) = painted(&fixture.browser, &fixture.base, &page).await;
+    // The first draw call on the canvas names the context eframe really draws with: WebGL2 (no
+    // fallback to WebGL1 is accepted here) and made without MSAA (`create_context_without_msaa`).
+    let drawn = first_draw(&page).await;
     assert_eq!(problems(&page).await, json!([]));
-    assert!(
-        drawn > empty + empty / 2,
-        "the canvas shows nothing: {drawn} bytes against {empty} for the blank page"
+    assert_eq!(drawn["webgl2"], json!(true), "the canvas draws on {drawn}");
+    assert_eq!(
+        drawn["antialias"],
+        json!(false),
+        "the canvas draws on {drawn}"
     );
     assert_eq!(fixture.backend.subscribes(), 1);
     assert_eq!(fixture.backend.resumed(), 0);
@@ -818,6 +878,25 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
     )
     .await;
     assert_eq!(icon_type, "image/svg+xml");
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a browser without WebGL2 (the canvas refuses a `webgl2` context)
+// When: the wasm page starts
+// Then: eframe draws on a WebGL1 context that was made without MSAA too
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_wasm_page_without_webgl2_draws_on_a_context_without_msaa() {
+    let fixture = Fixture::start(|_| {}, false).await;
+    let page = fixture.open_watching_draws(true).await;
+    let drawn = first_draw(&page).await;
+    assert_eq!(drawn["webgl2"], json!(false), "the canvas draws on {drawn}");
+    assert_eq!(
+        drawn["antialias"],
+        json!(false),
+        "the canvas draws on {drawn}"
+    );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }
@@ -3860,6 +3939,210 @@ async fn web_speaks_nothing_for_markdown_links_buttons_and_tab_navigation() {
         js::<usize>(&page, "window.__spoken.length").await,
         0,
         "links, a button click and Tab navigation must not trigger speech"
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// ---- inertia of a flick, with the events of Chromium on Android -----------------------------
+
+/// What the page needs to see what a flick does to the canvas. It reads a block of the
+/// conversation after every frame the canvas draws (`__draws`: a hash of each) and notes where
+/// the touch events fall among those frames. `__skew` moves the page's `performance.now`
+/// forward, so that the frames before it are no longer recent for egui.
+const FLING_PROBE: &str = r#"
+(() => {
+    window.__skew = 0;
+    window.__skewNext = false;
+    const now = Performance.prototype.now;
+    Performance.prototype.now = function () { return now.call(this) + window.__skew; };
+    window.__draws = [];
+    window.__movedAt = null;
+    window.__released = null;
+    window.__touchEnded = false;
+    let pending = false;
+    for (const Context of [WebGLRenderingContext, WebGL2RenderingContext]) {
+        const draw = Context.prototype.drawElements;
+        Context.prototype.drawElements = function (...args) {
+            const result = draw.apply(this, args);
+            if (this.canvas.id === 'evorch-canvas' && !pending) {
+                pending = true;
+                const gl = this;
+                // Still in the task of the frame, so that the drawing buffer is there to be read.
+                queueMicrotask(() => {
+                    pending = false;
+                    const width = 160, height = Math.floor(gl.drawingBufferHeight * 0.5);
+                    const block = new Uint8Array(width * height * 4);
+                    gl.readPixels(Math.floor(gl.drawingBufferWidth * 0.1),
+                        Math.floor(gl.drawingBufferHeight * 0.25), width, height,
+                        gl.RGBA, gl.UNSIGNED_BYTE, block);
+                    let hash = 2166136261;
+                    for (let i = 0; i < block.length; i += 4) hash = Math.imul(hash ^ block[i], 16777619);
+                    window.__draws.push(hash >>> 0);
+                    window.dispatchEvent(new Event('evorch-test-state'));
+                });
+            }
+            return result;
+        };
+    }
+    const note = (type, field) => addEventListener(type, () => {
+        window[field] = window.__draws.length;
+    }, { capture: true, passive: true });
+    note('touchmove', '__movedAt');
+    addEventListener('touchmove', () => {
+        if (window.__skewNext) {
+            window.__skewNext = false;
+            window.__skew += 150;
+        }
+    }, { capture: true, passive: true });
+    // Only the touch-type `pointerup` of a real input, and then the `touchend` that follows it.
+    addEventListener('pointerup', (event) => {
+        if (event.isTrusted && event.pointerType === 'touch') window.__released = window.__draws.length;
+    }, { capture: true, passive: true });
+    addEventListener('touchend', (event) => {
+        if (event.isTrusted && window.__released !== null) window.__touchEnded = true;
+    }, { capture: true, passive: true });
+    // Resolves with how many frames after the release changed the picture, once that is
+    // `enough`, or after `budget` animation frames.
+    window.__afterRelease = (enough, budget) => new Promise((resolve) => {
+        let frames = 0;
+        const check = () => {
+            const draws = window.__draws;
+            let changed = 0;
+            for (let i = Math.max(window.__released, 1); i < draws.length; i++) {
+                if (draws[i] !== draws[i - 1]) changed++;
+            }
+            if (changed >= enough || ++frames >= budget) resolve(changed);
+            else requestAnimationFrame(check);
+        };
+        requestAnimationFrame(check);
+    });
+})();
+"#;
+
+/// `Input.dispatchTouchEvent` with the time at which the event happened. Chromium sends the DOM
+/// `pointerup` and then the `touchend` for a touch end, as it does on Android.
+#[derive(serde::Serialize)]
+struct TouchAt {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(rename = "touchPoints")]
+    touch_points: Vec<Value>,
+    timestamp: f64,
+}
+
+impl chromiumoxide::types::Method for TouchAt {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        "Input.dispatchTouchEvent".into()
+    }
+}
+
+impl chromiumoxide::types::Command for TouchAt {
+    type Response = Value;
+}
+
+async fn touch_event(page: &Page, kind: &'static str, y: Option<f64>, timestamp: f64) {
+    let touch_points = y
+        .map(|y| vec![json!({"x": 195.0, "y": y, "id": 1})])
+        .unwrap_or_default();
+    page.execute(TouchAt {
+        kind,
+        touch_points,
+        timestamp,
+    })
+    .await
+    .unwrap();
+}
+
+/// One flick down the conversation. The touch events carry the times they would have on a phone:
+/// 20 ms apart, with the lifting 20 ms after the last move. Returns how many of the first 120
+/// frames after the lifting changed the picture, counted up to 4.
+async fn flick(page: &Page) -> usize {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let release = now - 0.01;
+    let last_move = release - 0.02;
+    touch_event(page, "touchStart", Some(300.0), last_move - 0.06).await;
+    for (index, y) in [340.0, 380.0].into_iter().enumerate() {
+        touch_event(
+            page,
+            "touchMove",
+            Some(y),
+            last_move - 0.04 + 0.02 * index as f64,
+        )
+        .await;
+    }
+    // A frame has drawn the drag, which is going on now.
+    wait_for_web_state(
+        page,
+        "window.__movedAt !== null && window.__draws.length > window.__movedAt",
+    )
+    .await;
+    // The last move and the lifting follow each other with no frame between them, as they did
+    // when Chromium on Android was seen to lose the velocity. egui measures it over the passes of
+    // the last 100 ms: the page's clock jumps by 150 ms as the last move comes, so the passes
+    // of the drag are too old and the `pointerup` finds no velocity, as it does when frames are
+    // slow.
+    js::<bool>(page, "(window.__skewNext = true)").await;
+    futures_util::future::join(
+        touch_event(page, "touchMove", Some(420.0), last_move),
+        touch_event(page, "touchEnd", None, release),
+    )
+    .await;
+    let evaluated = page
+        .evaluate_expression(
+            EvaluateParams::builder()
+                .expression("window.__afterRelease(4, 120)")
+                .await_promise(true)
+                .return_by_value(true)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    evaluated.into_value::<usize>().unwrap()
+}
+
+// Given: a long conversation on a phone, and a finger flicking down it, with the events in the order
+//        Chromium on Android sends them: the `pointerup` (which eframe runs egui for at once), and
+//        the `touchend` that is drawn in a later frame, when egui's own velocity is zero
+// When: the finger is lifted 20 ms after its last move
+// Then: the conversation goes on moving by itself after the lifting
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_flick_lifted_by_pointerup_before_touchend_goes_on_moving() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    fixture.backend.world.lock().unwrap().history = (0..80)
+        .map(|index| {
+            json!({
+                "thread": "thr-1", "run": "run-1", "index": index.to_string(), "role": "assistant",
+                "content": {"type": "inline", "payload": {"text": format!("Line {index}")}}
+            })
+        })
+        .collect();
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(connected_paint_probe(&fixture.glue()))
+        .await
+        .unwrap();
+    // Besides its own checks, it notes when the history was read, which `__paintedHistory` needs.
+    page.evaluate_on_new_document(MARKDOWN_PROBE).await.unwrap();
+    page.evaluate_on_new_document(FLING_PROBE).await.unwrap();
+    page.goto(format!("{}/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    wait_for_web_state(&page, "window.__paintedHistory === true").await;
+
+    let moved = flick(&page).await;
+    assert!(
+        js::<bool>(&page, "window.__released !== null && window.__touchEnded").await,
+        "the touch-type pointerup and the touchend after it were not both seen"
+    );
+    assert!(
+        moved >= 4,
+        "after the lifting only {moved} frames moved the conversation"
     );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;

@@ -35,6 +35,7 @@ mod quota_stop;
 mod responses_replay;
 mod run_backend;
 mod sdk_boundary;
+mod sdk_recovery;
 mod setup_required;
 mod speed;
 mod structured;

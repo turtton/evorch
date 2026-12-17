@@ -163,11 +163,36 @@ fn watch_page(screen: &Rc<RefCell<CoreClientScreen>>, ctx: &egui::Context) {
     }
 }
 
+/// Creates the canvas's WebGL context with `antialias: false`, before eframe asks for it.
+///
+/// eframe 0.38 calls `getContext("webgl2")` (then `"webgl"`) without attributes, so the browser
+/// gives the canvas a 4x multisampled back buffer. egui already feathers the edges of its shapes,
+/// so the samples add no visible quality but make every frame costlier to render and to read back
+/// (Chromium emulation of a phone-sized canvas at a device pixel ratio of 2.6 showed about 10 ms
+/// per frame; that is an observation there, not a guarantee of any browser). A canvas
+/// keeps the context it was first given and returns it for the same kind later, so eframe picks up
+/// this one: WebGL2 where the browser has it, otherwise WebGL1, as eframe's own order would.
+fn create_context_without_msaa(canvas: &web_sys::HtmlCanvasElement) {
+    let attributes = js_sys::Object::new();
+    if js_sys::Reflect::set(&attributes, &"antialias".into(), &false.into()).is_err() {
+        return;
+    }
+    for kind in ["webgl2", "webgl"] {
+        if matches!(
+            canvas.get_context_with_context_options(kind, &attributes),
+            Ok(Some(_))
+        ) {
+            return;
+        }
+    }
+}
+
 /// Start the page: the connection of the tab, and the Web shell on the canvas of the page.
 pub async fn run() -> Result<(), String> {
     let canvas: web_sys::HtmlCanvasElement = element(CANVAS_ID)?;
     let stage: web_sys::HtmlElement = element(STAGE_ID)?;
     web_shell::browser::viewport::install(&stage);
+    create_context_without_msaa(&canvas);
     eframe::WebRunner::new()
         .start(
             canvas,

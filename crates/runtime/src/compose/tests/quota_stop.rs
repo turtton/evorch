@@ -1,7 +1,7 @@
 use super::*;
 use crate::{ProviderCapacity, ReviewBasis, RunId};
 
-fn rule(profile: &str) -> config::Config {
+pub(super) fn rule(profile: &str) -> config::Config {
     let mut config = config::Config::default();
     config.providers.insert(
         profile.into(),
@@ -15,7 +15,7 @@ fn rule(profile: &str) -> config::Config {
 
 /// Two members `profile-0` (can use tools) and `profile-1` (its model is known not to), in one
 /// route; `profile-0` has a stop rule.
-fn reviewer_model(capacity: &ProviderCapacity) -> RoutedModel {
+pub(super) fn reviewer_model(capacity: &ProviderCapacity) -> RoutedModel {
     let (mut model, _) = super::fallback::fixture(vec![None, None]);
     let mut catalog = model.router.catalog().clone();
     for (index, tools) in [(0, true), (1, false)] {
@@ -62,7 +62,7 @@ fn reviewer_model(capacity: &ProviderCapacity) -> RoutedModel {
     model.with_capacity(capacity.clone())
 }
 
-fn review(run: &str) -> AgentInvocationContext {
+pub(super) fn review(run: &str) -> AgentInvocationContext {
     AgentInvocationContext {
         run_id: run.into(),
         review_basis: Some(ReviewBasis {

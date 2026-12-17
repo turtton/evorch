@@ -37,11 +37,18 @@ const RUN_ACCOUNT_FILE: &str = ".claude.json";
 
 /// The plan names the CLI reports for a subscription login. Anything else (an API-key label,
 /// an environment token, a name this build does not know) is not a plan login.
-const PLAN_SUBSCRIPTIONS: [&str; 4] = [
+///
+/// Once the CLI has fetched the profile from the service it reports `Claude <plan display
+/// name>`, and before that a fixed name, so the same account can show a different label from
+/// one launch to the next. `Ultra` is the display name observed for a subscription plan
+/// (#1856). This is a closed set matched exactly (after trimming): a plan that is renamed
+/// again is refused until it is added here.
+const PLAN_SUBSCRIPTIONS: [&str; 5] = [
     "Claude Pro",
     "Claude Max",
     "Claude Team",
     "Claude Enterprise",
+    "Claude Ultra",
 ];
 
 /// Why a profile cannot be used. No value of the profile appears here.
@@ -79,7 +86,68 @@ pub enum AuthKind {
     OtherProvider,
     /// A source this build does not know.
     OtherSource,
+    /// The label the CLI reported is not a known plan name. This includes the `Claude API`
+    /// label the CLI uses while the plan is not yet resolved.
     UnknownPlan,
+}
+
+/// The only thing the log keeps of the plan label the CLI reported: a fixed kind, never the
+/// label itself (it is the CLI's own text and may carry anything).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanLabelKind {
+    Unset,
+    Blank,
+    /// An exact member of [`PLAN_SUBSCRIPTIONS`].
+    Listed,
+    /// `Claude API`: the plan was not resolved when the CLI reported.
+    Unresolved,
+    /// `Claude <something>` that is not in the list (a renamed plan, for one).
+    Unlisted,
+    OtherForm,
+}
+
+impl PlanLabelKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unset => "unset",
+            Self::Blank => "blank",
+            Self::Listed => "listed",
+            Self::Unresolved => "unresolved",
+            Self::Unlisted => "unlisted",
+            Self::OtherForm => "other_form",
+        }
+    }
+}
+
+fn plan_label_kind(report: &AccountReport) -> PlanLabelKind {
+    match report.subscription_type.as_deref().map(str::trim) {
+        None => PlanLabelKind::Unset,
+        Some("") => PlanLabelKind::Blank,
+        Some(plan) if PLAN_SUBSCRIPTIONS.contains(&plan) => PlanLabelKind::Listed,
+        Some("Claude API") => PlanLabelKind::Unresolved,
+        Some(plan) if plan.starts_with("Claude ") => PlanLabelKind::Unlisted,
+        Some(_) => PlanLabelKind::OtherForm,
+    }
+}
+
+/// Records why a launch was refused as not being a plan login, with the fixed kind of the plan
+/// label only. Other refusals are not recorded here.
+fn record_plan_refusal(refusal: AuthRefusal, report: &AccountReport) {
+    let plan_label = plan_label_kind(report).as_str();
+    match refusal {
+        AuthRefusal::NotPlanLogin(auth_kind) => tracing::warn!(
+            target: super::AUTH_REFUSAL_LOG_TARGET,
+            auth_kind = ?auth_kind,
+            plan_label,
+            "the Claude Agent SDK sign-in is not a plan login"
+        ),
+        AuthRefusal::AccountNotReported => tracing::warn!(
+            target: super::AUTH_REFUSAL_LOG_TARGET,
+            plan_label,
+            "the Claude Agent SDK sign-in reported no plan"
+        ),
+        _ => {}
+    }
 }
 
 /// The typed reasons a live launch is refused before anything is sent. The run that asked is
@@ -278,7 +346,10 @@ impl LiveProfile {
         report: &AccountReport,
         proof: Option<&AccountProof>,
     ) -> Result<AccountId, AuthRefusal> {
-        classify(report)?;
+        if let Err(refusal) = classify(report) {
+            record_plan_refusal(refusal, report);
+            return Err(refusal);
+        }
         let proof = proof.ok_or(AuthRefusal::AccountNotProven)?;
         let actual = AccountId::of_proof(proof);
         if self
@@ -324,6 +395,14 @@ fn classify(report: &AccountReport) -> Result<(), AuthRefusal> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::SubscriberExt;
+
     use super::*;
 
     fn report(subscription: Option<&str>) -> AccountReport {
@@ -391,6 +470,297 @@ mod tests {
         );
         // Whitespace is empty: a blank token source does not make a plan login a token login.
         assert_eq!(with(|r| r.token_source = Some(" ".into())), Ok(()));
+    }
+
+    // Given: the label the CLI reports once the service has named the plan `Ultra`
+    // When: it is classified, with and without surrounding whitespace
+    // Then: it is a plan login (kept apart from the loop above so that dropping it from the
+    //       list fails here)
+    #[test]
+    fn the_ultra_plan_label_is_a_plan_login() {
+        assert_eq!(classify(&report(Some("Claude Ultra"))), Ok(()));
+        assert_eq!(classify(&report(Some(" Claude Ultra "))), Ok(()));
+    }
+
+    // Given: labels near the known ones, an unresolved plan and malformed text
+    // When: they are classified
+    // Then: only an exact match is a plan login; the rest are unknown (or not reported)
+    #[test]
+    fn an_unlisted_or_malformed_label_is_not_a_plan_login() {
+        for label in [
+            "Claude API",
+            "Claude Unknown",
+            "Claude Max 20x",
+            "Claude Max x20",
+            "Claude ultra",
+            "CLAUDE ULTRA",
+            "Claude Ultra 2",
+            "Ultra",
+            "Claude X\nY",
+            "Claude Ul\ttra",
+            "Claude Ultra\u{0}",
+            "Claude Max (5x)",
+            "Claude",
+        ] {
+            assert_eq!(
+                classify(&report(Some(label))),
+                Err(AuthRefusal::NotPlanLogin(AuthKind::UnknownPlan)),
+                "{label:?}"
+            );
+        }
+        for label in [Some(""), Some("   "), None] {
+            assert_eq!(
+                classify(&report(label)),
+                Err(AuthRefusal::AccountNotReported),
+                "{label:?}"
+            );
+        }
+    }
+
+    // Given: the `Ultra` label
+    // When: the rest of the report or the proof is not a plan login's
+    // Then: every other check refuses as it does for the other plans
+    #[test]
+    fn the_ultra_plan_keeps_every_other_check() {
+        let with = |edit: fn(&mut AccountReport)| {
+            let mut r = report(Some("Claude Ultra"));
+            edit(&mut r);
+            classify(&r)
+        };
+        for source in ["CLAUDE_CODE_OAUTH_TOKEN", "CCR_x"] {
+            let mut r = report(Some("Claude Ultra"));
+            r.token_source = Some(source.into());
+            assert_eq!(
+                classify(&r),
+                Err(AuthRefusal::NotPlanLogin(AuthKind::EnvironmentToken))
+            );
+        }
+        assert_eq!(
+            with(|r| r.token_source = Some("none".into())),
+            Err(AuthRefusal::NotPlanLogin(AuthKind::NoUsableLogin))
+        );
+        assert_eq!(
+            with(|r| r.token_source = Some("somewhere-else".into())),
+            Err(AuthRefusal::NotPlanLogin(AuthKind::OtherSource))
+        );
+        assert_eq!(
+            with(|r| r.api_key_source = Some("ANTHROPIC_API_KEY".into())),
+            Err(AuthRefusal::NotPlanLogin(AuthKind::ApiKey))
+        );
+        assert_eq!(
+            with(|r| r.api_provider = Some("bedrock".into())),
+            Err(AuthRefusal::NotPlanLogin(AuthKind::OtherProvider))
+        );
+        assert_eq!(with(|r| r.api_provider = Some("firstParty".into())), Ok(()));
+
+        let bound = AccountId::of_uuids("a1", "o1");
+        let live = LiveProfile::new(PathBuf::from("/nonexistent"), bound.clone());
+        let ultra = report(Some("Claude Ultra"));
+        assert_eq!(
+            live.verify(&ultra, Some(&proof("a1", "o1", Some(false)))),
+            Ok(bound)
+        );
+        assert_eq!(
+            live.verify(&ultra, None),
+            Err(AuthRefusal::AccountNotProven)
+        );
+        assert_eq!(
+            live.verify(&ultra, Some(&proof("a2", "o1", Some(false)))),
+            Err(AuthRefusal::AccountMismatch)
+        );
+        assert_eq!(
+            live.verify(&ultra, Some(&proof("a1", "o1", Some(true)))),
+            Err(AuthRefusal::ExtraUsageNotExcluded)
+        );
+        assert_eq!(
+            live.verify(&ultra, Some(&proof("a1", "o1", None))),
+            Err(AuthRefusal::ExtraUsageNotExcluded)
+        );
+        assert_eq!(
+            live.verify(
+                &report(Some("Claude API")),
+                Some(&proof("a1", "o1", Some(false)))
+            ),
+            Err(AuthRefusal::NotPlanLogin(AuthKind::UnknownPlan))
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<Record>>>);
+    /// The target and the fields (by name, `Debug`-formatted) of one recorded event.
+    type Record = (String, BTreeMap<String, String>);
+    type Case<'a> = (
+        AccountReport,
+        &'a str,
+        Vec<(&'a str, &'a str)>,
+        Vec<&'a str>,
+    );
+    struct FieldValues(BTreeMap<String, String>);
+    impl Visit for FieldValues {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = FieldValues(BTreeMap::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.metadata().target().to_owned(), fields.0));
+        }
+    }
+
+    const NOT_PLAN_LOGIN: &str = "the Claude Agent SDK sign-in is not a plan login";
+    const NO_PLAN: &str = "the Claude Agent SDK sign-in reported no plan";
+
+    /// Runs the real `verify` with a log recorder installed and returns what it recorded.
+    fn verify_recording(
+        live: &LiveProfile,
+        report: &AccountReport,
+        proof: Option<&AccountProof>,
+    ) -> Vec<Record> {
+        let captured = Captured::default();
+        // Keep a second dispatcher alive for tracing-core's concurrent callsite registration.
+        let _unscoped = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(captured.clone()),
+            || {
+                let _ = live.verify(report, proof);
+            },
+        );
+        captured.0.lock().unwrap().clone()
+    }
+
+    // Given: reports whose plan label or sign-in is refused at the plan check, carrying text
+    //        that must never reach a log (an e-mail address, a UUID, a token, a made-up name)
+    // When: the real `verify` refuses them
+    // Then: exactly one record is made on the refusal target with exactly the fixed fields;
+    //       nothing of the input is in it; a launch that passes, or is refused after the plan
+    //       check, records nothing
+    #[test]
+    fn a_refusal_on_the_verify_path_records_only_a_fixed_kind() {
+        let bound = AccountId::of_uuids("a1", "o1");
+        let live = LiveProfile::new(PathBuf::from("/nonexistent"), bound);
+        let good = proof("a1", "o1", Some(false));
+        let uuid_like = "aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa";
+        let edited = |label: &str, edit: fn(&mut AccountReport)| {
+            let mut r = report(Some(label));
+            edit(&mut r);
+            r
+        };
+        let cases: Vec<Case<'_>> = vec![
+            (
+                report(Some("Claude API")),
+                NOT_PLAN_LOGIN,
+                vec![
+                    ("auth_kind", "UnknownPlan"),
+                    ("plan_label", "\"unresolved\""),
+                ],
+                vec![],
+            ),
+            (
+                report(Some("Claude Qwerty")),
+                NOT_PLAN_LOGIN,
+                vec![("auth_kind", "UnknownPlan"), ("plan_label", "\"unlisted\"")],
+                vec!["Qwerty"],
+            ),
+            (
+                report(Some("Claude Zq\nWv")),
+                NOT_PLAN_LOGIN,
+                vec![("auth_kind", "UnknownPlan"), ("plan_label", "\"unlisted\"")],
+                vec!["Zq", "Wv"],
+            ),
+            (
+                report(Some("user@example.com")),
+                NOT_PLAN_LOGIN,
+                vec![
+                    ("auth_kind", "UnknownPlan"),
+                    ("plan_label", "\"other_form\""),
+                ],
+                vec!["@", "example"],
+            ),
+            (
+                report(Some(uuid_like)),
+                NOT_PLAN_LOGIN,
+                vec![
+                    ("auth_kind", "UnknownPlan"),
+                    ("plan_label", "\"other_form\""),
+                ],
+                vec!["aaaa"],
+            ),
+            (
+                report(Some(&format!("Claude {uuid_like}"))),
+                NOT_PLAN_LOGIN,
+                vec![("auth_kind", "UnknownPlan"), ("plan_label", "\"unlisted\"")],
+                vec!["aaaa"],
+            ),
+            (
+                edited("Claude Ultra", |r| {
+                    r.api_key_source = Some("ANTHROPIC_API_KEY".into());
+                }),
+                NOT_PLAN_LOGIN,
+                vec![("auth_kind", "ApiKey"), ("plan_label", "\"listed\"")],
+                vec!["ANTHROPIC"],
+            ),
+            (
+                edited("sk-ant-oat01-AAAA", |r| {
+                    r.token_source = Some("CLAUDE_CODE_OAUTH_TOKEN".into());
+                }),
+                NOT_PLAN_LOGIN,
+                vec![
+                    ("auth_kind", "EnvironmentToken"),
+                    ("plan_label", "\"other_form\""),
+                ],
+                vec!["sk-ant", "OAUTH_TOKEN"],
+            ),
+            (
+                report(None),
+                NO_PLAN,
+                vec![("plan_label", "\"unset\"")],
+                vec![],
+            ),
+            (
+                report(Some("  ")),
+                NO_PLAN,
+                vec![("plan_label", "\"blank\"")],
+                vec![],
+            ),
+        ];
+        for (report, message, fields, forbidden) in cases {
+            let records = verify_recording(&live, &report, Some(&good));
+            assert_eq!(records.len(), 1, "{report:?}: {records:?}");
+            let (target, recorded) = &records[0];
+            assert_eq!(
+                target,
+                crate::provider::claude_agent_sdk::AUTH_REFUSAL_LOG_TARGET
+            );
+            let mut expected: BTreeMap<String, String> = fields
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            expected.insert("message".into(), message.to_owned());
+            assert_eq!(recorded, &expected);
+            let whole = format!("{records:?}");
+            for text in forbidden {
+                assert!(!whole.contains(text), "{text:?} in {whole}");
+            }
+        }
+        // Accepted, and refused after the plan check: nothing is recorded here.
+        assert!(verify_recording(&live, &report(Some("Claude Ultra")), Some(&good)).is_empty());
+        assert!(
+            verify_recording(
+                &live,
+                &report(Some("Claude Ultra")),
+                Some(&proof("a2", "o1", Some(false)))
+            )
+            .is_empty()
+        );
     }
 
     // Given: a run bound to one account and the proofs the service could have returned

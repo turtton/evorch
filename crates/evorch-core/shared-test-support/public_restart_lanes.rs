@@ -137,9 +137,29 @@ async fn phases(
     include_snapshot: bool,
     diagnose: impl Fn() -> String,
 ) {
+    phases_failing(
+        client,
+        events,
+        wanted,
+        include_snapshot,
+        diagnose,
+        &BTreeSet::new(),
+    )
+    .await;
+}
+/// [`phases`] for a graph that holds runs which were cancelled before the stop: those runs are
+/// expected to read `Failed` in every snapshot, and no other run may.
+async fn phases_failing(
+    client: &WorkbenchClient,
+    events: &mut common::Subscription,
+    wanted: BTreeMap<String, RunPhase>,
+    include_snapshot: bool,
+    diagnose: impl Fn() -> String,
+    failed: &BTreeSet<String>,
+) {
     let mut pending: BTreeSet<_> = wanted.keys().cloned().collect();
     if include_snapshot {
-        observe_snapshot(events, &wanted, &mut pending, &diagnose);
+        observe_snapshot(events, &wanted, &mut pending, &diagnose, failed);
     }
     while !pending.is_empty() {
         let event = events.next().await.expect("core event stream");
@@ -157,7 +177,7 @@ async fn phases(
                 workbench_protocol::namespaces::ProjectionEvent::ResyncRequired { .. },
             ) => {
                 *events = subscribe(client).await;
-                observe_snapshot(events, &wanted, &mut pending, &diagnose);
+                observe_snapshot(events, &wanted, &mut pending, &diagnose, failed);
             }
             _ => {}
         }
@@ -168,11 +188,16 @@ fn observe_snapshot(
     wanted: &BTreeMap<String, RunPhase>,
     pending: &mut BTreeSet<String>,
     diagnose: &impl Fn() -> String,
+    failed: &BTreeSet<String>,
 ) {
     if let Some(page) = &events.started().initial_page {
         for item in &page.items {
             if let SnapshotItem::Run(run) = item {
-                assert_ne!(run.phase, RunPhase::Failed, "{run:?}\n{}", diagnose());
+                if failed.contains(run.id.as_str()) {
+                    assert_eq!(run.phase, RunPhase::Failed, "{run:?}\n{}", diagnose());
+                } else {
+                    assert_ne!(run.phase, RunPhase::Failed, "{run:?}\n{}", diagnose());
+                }
             }
             if let SnapshotItem::Run(run) = item
                 && wanted.get(run.id.as_str()) == Some(&run.phase)
@@ -218,6 +243,21 @@ pub(super) fn drive_cold(artifact: &ProductArtifact, exit: Exit) {
     drive_exit(artifact, exit != Exit::ColdOversize, exit, None);
 }
 
+/// The lane also holds a background child that the lane cancels before the stop. The graph is
+/// stopped by `first`, restored by the successor, and the cancelled child is never run again.
+/// The stop captures the lane and its live child without excluding any run.
+pub(super) fn drive_cancelled_child(artifact: &ProductArtifact, first: Exit) {
+    assert!(matches!(first, Exit::Cold | Exit::Planned));
+    drive_exit_with(artifact, false, first, None, true, false);
+}
+
+/// [`drive_cancelled_child`], then the restored successor is stopped cold as well. That second
+/// stop is not captured yet, with or without a cancelled child (see the ignored tests).
+pub(super) fn drive_cancelled_child_then_second_cold_stop(artifact: &ProductArtifact, first: Exit) {
+    assert!(matches!(first, Exit::Cold | Exit::Planned));
+    drive_exit_with(artifact, false, first, None, true, true);
+}
+
 type RunParents = BTreeMap<RunId, Option<RunId>>;
 
 fn run_parents(events: &common::Subscription) -> RunParents {
@@ -240,6 +280,7 @@ async fn wait_for_lane_graph(
     events: &mut common::Subscription,
     root: &RunId,
     lane: &RunId,
+    ended: &BTreeSet<RunId>,
 ) -> (RunId, RunParents) {
     // A snapshot can use the last completed projection while a refresh is in
     // flight. Provider arrivals fence the turns, not publication of RunChanged.
@@ -249,7 +290,7 @@ async fn wait_for_lane_graph(
             && graph.contains_key(lane)
             && let Some((child, _)) = graph
                 .iter()
-                .find(|(_, parent)| parent.as_ref() == Some(lane))
+                .find(|(id, parent)| parent.as_ref() == Some(lane) && !ended.contains(*id))
         {
             return (child.clone(), graph);
         }
@@ -266,6 +307,128 @@ async fn wait_for_lane_graph(
             _ => {}
         }
     }
+}
+
+/// The only run with a parent while just the lane's first child exists (the lead's run and the
+/// lane root are both roots), found as runs are published.
+async fn wait_for_lane_child(client: &WorkbenchClient, events: &mut common::Subscription) -> RunId {
+    let mut graph = run_parents(events);
+    loop {
+        if let Some((child, _)) = graph.iter().find(|(_, parent)| parent.is_some()) {
+            return child.clone();
+        }
+        match events.next().await.expect("core event stream").event {
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
+                graph.insert(run.id, run.parent_run);
+            }
+            UiEvent::Projection(
+                workbench_protocol::namespaces::ProjectionEvent::ResyncRequired { .. },
+            ) => {
+                *events = subscribe(client).await;
+                graph = run_parents(events);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Waits until `run` reads as ended without success (a cancelled run reads `Failed`).
+async fn wait_for_failed(client: &WorkbenchClient, events: &mut common::Subscription, run: &RunId) {
+    let ended = |phase: &RunPhase| matches!(phase, RunPhase::Failed | RunPhase::Cancelled);
+    loop {
+        match events.next().await.expect("core event stream").event {
+            UiEvent::Execution(ExecutionEvent::RunChanged { run: changed })
+                if &changed.id == run && ended(&changed.phase) =>
+            {
+                return;
+            }
+            UiEvent::Projection(
+                workbench_protocol::namespaces::ProjectionEvent::ResyncRequired { .. },
+            ) => {
+                *events = subscribe(client).await;
+                let page = events.started().initial_page.as_ref();
+                if page.is_some_and(|page| {
+                    page.items.iter().any(|item| {
+                        matches!(item, SnapshotItem::Run(r) if &r.id == run && ended(&r.phase))
+                    })
+                }) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The durable intent of a run the lane cancelled: inactive, stopped by the cancellation.
+fn assert_cancelled_intent(env: &IsolatedEnv, run: &RunId) {
+    let db = storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap();
+    let row = db.resume_intent(run.as_str()).unwrap().unwrap();
+    let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&row.payload).unwrap();
+    assert!(!intent.active, "{intent:?}");
+    assert_eq!(
+        intent.stop_reason,
+        Some(runtime::quiesce::StopReason::Cancelled),
+        "{intent:?}"
+    );
+}
+
+/// The restart transactions of a config, read without taking part in the core's writes.
+fn restart_ids(db_path: &std::path::Path) -> BTreeSet<String> {
+    let db =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut ids = db
+        .prepare("SELECT restart_id FROM restart_transactions")
+        .unwrap();
+    ids.query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The one restart transaction the last stop wrote (the ones before it are `known`): every one of
+/// `members` is expected by it, and it excluded no run. Returns all ids now known.
+fn assert_restart_captured(
+    db_path: &std::path::Path,
+    known: &BTreeSet<String>,
+    members: &[&RunId],
+    log: impl Fn() -> String,
+) -> BTreeSet<String> {
+    let now = restart_ids(db_path);
+    let fresh: Vec<&String> = now.difference(known).collect();
+    assert_eq!(fresh.len(), 1, "{fresh:?}\n{}", log());
+    let id = fresh[0].as_str();
+    let db =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let excluded: Vec<(String, String)> = db
+        .prepare("SELECT run_id, reason FROM restart_excluded_members WHERE restart_id = ?1")
+        .unwrap()
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        excluded.is_empty(),
+        "{id} excluded runs: {excluded:?}\n{}",
+        log()
+    );
+    let expected: BTreeSet<String> = db
+        .prepare("SELECT run_id FROM restart_expected_members WHERE restart_id = ?1")
+        .unwrap()
+        .query_map([id], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for member in members {
+        assert!(
+            expected.contains(member.as_str()),
+            "{member} is not expected by {id}: {expected:?}\n{}",
+            log()
+        );
+    }
+    now
 }
 
 fn check_oversize_diagnostic(log: &str, cold_child: Option<&workbench_protocol::ids::RunId>) {
@@ -360,6 +523,21 @@ fn drive_exit(
     exit: Exit,
     timings: Option<&mut Timings>,
 ) {
+    drive_exit_with(artifact, with_shell, exit, timings, false, false);
+}
+
+const CANCELLED_CALL: &str = "delegate-d";
+const CANCELLED_PROMPT: &str = "wait to be cancelled by the lane";
+
+fn drive_exit_with(
+    artifact: &ProductArtifact,
+    with_shell: bool,
+    exit: Exit,
+    timings: Option<&mut Timings>,
+    cancelled: bool,
+    second_stop: bool,
+) {
+    assert!(!(cancelled && with_shell));
     let cold = exit.is_cold();
     let oversize = matches!(exit, Exit::ColdOversize | Exit::PlannedOversize);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -411,6 +589,24 @@ fn drive_exit(
         // is a separate relay and can arrive on its own turn.
         lane_scripts.push(text("lane-after-child-reply"));
     }
+    // The cancelled child is held in its first request until the lane cancels it; the lane waits
+    // at its second request until that child's run is known, so the cancel names it.
+    let (cancelled_gate, cancelled_arrival) = ResponseGate::new();
+    let (list_gate, list_arrival) = ResponseGate::new();
+    let mut rest_of_lane = cancelled.then(|| {
+        std::mem::replace(
+            &mut lane_scripts,
+            vec![
+                tool(
+                    CANCELLED_CALL,
+                    "delegate",
+                    json!({"target":{"role":"worker"}, "prompt":CANCELLED_PROMPT,
+                            "background":true}),
+                ),
+                tool("list", "list_agents", json!({})).with_gate(list_gate.clone()),
+            ],
+        )
+    });
     let lane = MockProvider::scripted(lane_scripts);
     let worker = MockProvider::scripted(if with_shell {
         shell::scripts(&env, &gate)
@@ -422,14 +618,22 @@ fn drive_exit(
             // or returned in the tool error.
             input["oversize_probe"] = json!(format!("{OVERSIZE_MARKER}{}", "x".repeat(300 * 1024)));
         }
-        vec![
+        let mut scripts = vec![
             tool("child-read", "read", input).with_gate(gate.clone()),
             text("child-after"),
-        ]
+        ];
+        if cancelled {
+            scripts.insert(0, text("cancelled-held").with_gate(cancelled_gate.clone()));
+        }
+        scripts
     });
     let _release = Release(gate.clone());
     let _release_child_notice = Release(child_notice_gate.clone());
     let _release_report_notice = Release(report_notice_gate.clone());
+    // The mocks are dropped after these guards, so a failed assertion cannot leave a gated
+    // response that the mock's teardown would wait for.
+    let _release_cancelled = Release(cancelled_gate.clone());
+    let _release_list = Release(list_gate.clone());
     // Providers deliberately refuse HTTP redirects (credential safety), so
     // forward bytes locally instead. Cache accounting remains input-derived
     // and comes from the same mock used by the other public restart scenarios.
@@ -445,6 +649,7 @@ fn drive_exit(
     let mut product = ProductLaunch::new(artifact, &env).start().unwrap();
     let ready = product.wait_ready_event().unwrap();
     let pid = product.pid();
+    let cancelled_runs = std::cell::RefCell::new(BTreeSet::<RunId>::new());
     let (root, lane_record, child, old_epoch, stop_sent, connections) = rt.block_on(async {
         let desktop = connect(&ready.socket, "lane-desktop", LocalSurface::Desktop).await;
         // Subscribe before starting the runs so this also exercises the live
@@ -456,6 +661,29 @@ fn drive_exit(
             .unwrap()
             .run_id
             .unwrap();
+        let mut ended = BTreeSet::new();
+        if let Some(rest) = rest_of_lane.take() {
+            cancelled_arrival.recv().unwrap();
+            list_arrival.recv().unwrap();
+            let target = wait_for_lane_child(&desktop, &mut events).await;
+            let mut script = vec![tool(
+                "cancel-d",
+                "cancel",
+                json!({"run_id": target.to_string()}),
+            )];
+            script.extend(rest);
+            lane.0.enqueue(script);
+            list_gate.release();
+            wait_for_failed(&desktop, &mut events, &target).await;
+            assert_cancelled_intent(&env, &target);
+            // The mock's response to the cancelled request goes to a connection that is closed.
+            cancelled_gate.release();
+            cancelled_runs.borrow_mut().insert(target.clone());
+            ended.insert(target);
+            // The graph events above were consumed while waiting; a fresh subscription starts
+            // from the current snapshot.
+            events = subscribe(&desktop).await;
+        }
         // Each backend reports arrival after recording its HTTP request. This
         // proves all three runs are inside their provider turn before restart.
         for _ in 0..if with_shell { 2 } else { 3 } {
@@ -479,7 +707,8 @@ fn drive_exit(
         assert_eq!(list.items.len(), 1);
         let lane = list.items.into_iter().next().unwrap();
         let lane_run = lane.root_run.as_ref().expect("lane root run");
-        let (child, graph) = wait_for_lane_graph(&desktop, &mut events, &root, lane_run).await;
+        let (child, graph) =
+            wait_for_lane_graph(&desktop, &mut events, &root, lane_run, &ended).await;
         let cli = connect(&ready.socket, "lane-cli", LocalSurface::Cli).await;
         let admin = RestartAdmin::new(&cli);
         let old_epoch = cli.server_hello().instance_epoch;
@@ -721,6 +950,16 @@ fn drive_exit(
         }
         (product, successor)
     };
+    let mut known = BTreeSet::new();
+    if cancelled {
+        let lane_root = lane_record.root_run.as_ref().unwrap();
+        known = assert_restart_captured(
+            &env.config_dir().join("evorch-events.db"),
+            &known,
+            &[&root, lane_root, &child],
+            || super::public_clean_stop::core_log(&env, pid),
+        );
+    }
     let pid_after = product.pid();
     assert!(observe::same_file(
         std::path::Path::new(&format!("/proc/{pid_after}/exe")),
@@ -746,7 +985,8 @@ fn drive_exit(
         let lane_run = lane_record.root_run.as_ref().unwrap();
         let mut reports = if let Some(before) = before {
             let mut events = subscribe(&desktop).await;
-            let (_, graph) = wait_for_lane_graph(&desktop, &mut events, &root, lane_run).await;
+            let (_, graph) =
+                wait_for_lane_graph(&desktop, &mut events, &root, lane_run, &BTreeSet::new()).await;
             assert_eq!(graph, before);
             Some(events)
         } else {
@@ -773,11 +1013,15 @@ fn drive_exit(
         }
         let mut events = subscribe(&desktop).await;
         report_notice_gate.release();
-        phases(&desktop, &mut events, BTreeMap::from([
+        let failed: BTreeSet<String> = cancelled_runs.borrow().iter().map(ToString::to_string).collect();
+        phases_failing(&desktop, &mut events, BTreeMap::from([
             (root.to_string(), RunPhase::WaitingForUser),
             (lane_run.to_string(), RunPhase::WaitingForUser),
             (child.to_string(), RunPhase::Done),
-        ]), true, &diagnose).await;
+        ]), true, &diagnose, &failed).await;
+        if cancelled {
+            return;
+        }
         let QueryReply::Lanes(LanesReply::LaneClosePreview(preview)) = desktop.query(
             Query::Lanes(LanesQuery::GetLaneClosePreview { lane_id: lane_record.lane_id.clone() })
         ).await.unwrap() else { panic!("close preview") };
@@ -809,6 +1053,76 @@ fn drive_exit(
         assert_eq!(detail.summary.root_run.as_ref(), Some(lane_run));
         assert_eq!(detail.summary.generation, lane_record.generation, "no ordinary lane re-launch");
     });
+    if cancelled {
+        let mut product = product;
+        if second_stop {
+            // The restored lane is idle (its report reached the lead). A second cold stop must
+            // capture the restored graph, the cancelled child's endpoint included, as the first did.
+            let db_path = env.config_dir().join("evorch-events.db");
+            let lane_run = lane_record.root_run.clone().unwrap();
+            let failed: BTreeSet<String> = cancelled_runs
+                .borrow()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(product.process.signal(rustix::process::Signal::TERM));
+            let first_successor = product.pid();
+            super::public_clean_stop::observe_exit(product);
+            let (second, ready) = super::public_clean_stop::boot(artifact, &env);
+            assert_ne!(second.pid(), first_successor);
+            assert_restart_captured(&db_path, &known, &[&root, &lane_run, &child], || {
+                super::public_clean_stop::core_log(&env, first_successor)
+            });
+            rt.block_on(async {
+                let desktop = connect(
+                    &ready.socket,
+                    "lane-second-successor",
+                    LocalSurface::Desktop,
+                )
+                .await;
+                let mut events = subscribe(&desktop).await;
+                let diagnose = || second.process.stderr();
+                phases_failing(
+                    &desktop,
+                    &mut events,
+                    BTreeMap::from([
+                        (root.to_string(), RunPhase::WaitingForUser),
+                        (lane_run.to_string(), RunPhase::WaitingForUser),
+                        (child.to_string(), RunPhase::Done),
+                    ]),
+                    true,
+                    diagnose,
+                    &failed,
+                )
+                .await;
+            });
+            product = second;
+        }
+        let worker_requests = worker.chat_requests();
+        let (cancelled_requests, survivors): (Vec<_>, Vec<_>) = worker_requests
+            .iter()
+            .partition(|request| request.body.to_string().contains(CANCELLED_PROMPT));
+        assert_eq!(
+            cancelled_requests.len(),
+            1,
+            "the cancelled child was never asked again"
+        );
+        assert_eq!(survivors.len(), 2, "no replay of the captured child turn");
+        for requests in [lead.chat_requests(), lane.chat_requests()] {
+            for pair in requests.windows(2) {
+                assert_append_only(CacheProtocol::OpenAi, &pair[0].body, &pair[1].body).unwrap();
+            }
+        }
+        for pair in survivors.windows(2) {
+            assert_append_only(CacheProtocol::OpenAi, &pair[0].body, &pair[1].body).unwrap();
+        }
+        let (report, footprint) = product.stop();
+        assert!(report.success(), "{:?} {}", report.status, report.stderr);
+        assert!(report.orphans.is_empty());
+        drop(env);
+        assert!(footprint.remains().is_empty());
+        return;
+    }
     for (provider, minimum) in [
         (&lead, if with_shell { 3 } else { 4 }),
         (&lane, if with_shell { 3 } else { 4 }),

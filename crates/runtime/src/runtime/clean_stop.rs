@@ -122,6 +122,8 @@ impl AgentRuntime {
                 let snapshot = snapshot_receipt(intent);
                 let resume =
                     intent.active && intent.stop_reason.is_none() && !intent.replay_secret_detected;
+                let settled_cancelled_descendant =
+                    settled_cancelled_descendant(record.run_id, record.root, intent);
                 let lane = store
                     .with_database(|db| {
                         record
@@ -165,9 +167,10 @@ impl AgentRuntime {
                 {
                     reason.get_or_insert("current core ownership or lane ledger unconfirmed");
                 } else if self.deny_deleted_run(&id).is_err()
-                    || intent
+                    || (intent
                         .stop_reason
                         .is_some_and(|stop| stop != crate::quiesce::StopReason::Terminal)
+                        && !settled_cancelled_descendant)
                 {
                     reason.get_or_insert("explicit Stop, disconnect or deletion");
                 } else if resume
@@ -351,6 +354,94 @@ impl AgentRuntime {
     }
 }
 
+/// A descendant its own tree cancelled earlier and that has since ended. Its component is still
+/// recoverable: the member is sealed as terminal (`resume` is false) instead of excluding it.
+/// A cancelled or stopped root, a member still stopping (`active`), a Stop or disconnect, and a
+/// pending Continue keep excluding the component.
+fn settled_cancelled_descendant(run: RunId, root: RunId, intent: &ResumeIntent) -> bool {
+    run != root
+        && !intent.active
+        && !intent.resume_requested
+        && intent.stop_reason == Some(crate::quiesce::StopReason::Cancelled)
+}
+
 fn clean_error(reason: impl ToString) -> RuntimeError {
     crate::quiesce::runtime::error(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quiesce::{ResumeWait, StopReason};
+
+    fn intent(
+        run: RunId,
+        active: bool,
+        resume_requested: bool,
+        stop: Option<StopReason>,
+    ) -> ResumeIntent {
+        ResumeIntent {
+            version: 1,
+            run_id: run,
+            incarnation: "incarnation".into(),
+            parent_run_id: None,
+            role: "worker".into(),
+            wait: ResumeWait::SafePoint,
+            initial_input: None,
+            inputs: Vec::new(),
+            active,
+            replay_secret_detected: false,
+            resume_requested,
+            stop_reason: stop,
+            checkpoint: None,
+            snapshot: None,
+            tool_intent: Vec::new(),
+            provider_input: None,
+            boundary_pending: false,
+            responses_replay: Default::default(),
+            compactions: Vec::new(),
+            route_pins: Vec::new(),
+        }
+    }
+
+    // Given: member intents of a clean-stop graph whose root is `root`
+    // When: the exclusion exception for a cancelled descendant is evaluated
+    // Then: only an ended, non-root member cancelled by its own tree with no pending Continue
+    //       qualifies; every other stop reason and state keeps excluding its component
+    #[test]
+    fn only_an_ended_cancelled_descendant_is_settled() {
+        let (root, child) = (RunId::new(1), RunId::new(2));
+        let cancelled = Some(StopReason::Cancelled);
+        assert!(settled_cancelled_descendant(
+            child,
+            root,
+            &intent(child, false, false, cancelled)
+        ));
+        assert!(!settled_cancelled_descendant(
+            root,
+            root,
+            &intent(root, false, false, cancelled)
+        ));
+        assert!(!settled_cancelled_descendant(
+            child,
+            root,
+            &intent(child, true, false, cancelled)
+        ));
+        assert!(!settled_cancelled_descendant(
+            child,
+            root,
+            &intent(child, false, true, cancelled)
+        ));
+        for stop in [
+            None,
+            Some(StopReason::OperatorStopped),
+            Some(StopReason::CliDisconnected),
+            Some(StopReason::Terminal),
+        ] {
+            assert!(
+                !settled_cancelled_descendant(child, root, &intent(child, false, false, stop)),
+                "{stop:?}"
+            );
+        }
+    }
 }

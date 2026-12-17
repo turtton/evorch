@@ -869,6 +869,10 @@ pub(super) struct RunSession {
     /// The same record once B's send was started (durably recorded, see
     /// [`Self::begin_first_request`]), until its answer is confirmed in the host snapshot.
     pub started: Option<intent::Awaiting>,
+    /// The session took the run over by completing a boundary that stopped the run's earlier
+    /// session (see [`intent::stopped`]). In memory only: its first request goes to this session
+    /// as it is, and a request for another target is refused instead of moving the session.
+    pub restaged: bool,
     /// A tool batch the CLI rejected, held by the bridge until the one request that releases it
     /// (see `rejection.rs`). In memory only, created and consumed inside a step of the run (its
     /// slot is busy then) and gone with the session.
@@ -916,6 +920,7 @@ impl RunSession {
             transition: None,
             unsent: None,
             started: None,
+            restaged: false,
             held: None,
             keep_copy: false,
         }
@@ -1455,6 +1460,9 @@ pub struct StagedCandidate {
     /// Where the boundary came from, which the record and the notice name.
     provenance: Provenance,
     slot: Reservation,
+    /// The boundary completes one that stopped the run's earlier session (see
+    /// [`RunSession::restaged`]).
+    restaged: bool,
 }
 
 /// Where a boundary came from, as the record and the notice name it: the kinds of its facts and,
@@ -1679,6 +1687,7 @@ impl StagedCandidate {
         intent: Option<super::intent::IntentGuard>,
         key: Option<IntentKey>,
         provenance: Provenance,
+        restaged: bool,
     ) -> Self {
         Self {
             session,
@@ -1687,6 +1696,7 @@ impl StagedCandidate {
             intent,
             key,
             provenance,
+            restaged,
         }
     }
 
@@ -1708,6 +1718,7 @@ impl StagedCandidate {
             intent,
             key,
             provenance,
+            restaged,
         } = self;
         take_over(
             &mut session,
@@ -1721,6 +1732,7 @@ impl StagedCandidate {
             },
             intent,
         )?;
+        session.restaged = restaged;
         slot.put(session);
         Ok(())
     }
@@ -2852,6 +2864,43 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
     Ok(Some(UnsentBoundary {
         boundary_id,
         checkpoint: awaiting.key.checkpoint,
+    }))
+}
+
+/// The summary boundary a run holds that stopped its SDK session and was not completed: no new
+/// session took the run over (see [`stopped_boundary`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedBoundary {
+    pub boundary_id: String,
+    pub checkpoint: String,
+    /// Why the boundary can no longer be completed, when the run's session record is not the one
+    /// it stopped. Such a record is reported and never completed.
+    pub refusal: Option<String>,
+}
+
+/// The boundary of `run_id` that stopped its session and was not completed, as the run's records
+/// say it. Nothing is changed and no process is looked at; whether the host committed the
+/// boundary's checkpoint is for the host to say. `None` when the run holds no such record; what
+/// cannot be read is an error, never "none".
+///
+/// # Errors
+/// See [`UnsentError`].
+pub fn stopped_boundary(run_id: &str) -> Result<Option<StoppedBoundary>, UnsentError> {
+    let Some(host) = host_services() else {
+        return Ok(None);
+    };
+    let run_dir = host.run_dir(run_id);
+    if !run_dir.0.exists() {
+        return Ok(None);
+    }
+    let stopped = intent::stopped(&run_dir).map_err(|error| UnsentError::Unreadable {
+        run_id: run_id.to_owned(),
+        source: Box::new(error),
+    })?;
+    Ok(stopped.map(|stopped| StoppedBoundary {
+        boundary_id: stopped.intent.boundary_id,
+        checkpoint: stopped.intent.key.checkpoint,
+        refusal: stopped.refusal.map(str::to_owned),
     }))
 }
 

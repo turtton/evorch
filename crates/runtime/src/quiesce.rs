@@ -25,6 +25,8 @@ mod recovery_06b_tests;
 mod recovery_cache_tests;
 #[cfg(test)]
 mod recovery_startup_plan_tests;
+#[cfg(test)]
+mod refusal_tests;
 mod restart;
 mod stop_boundary;
 pub use host_restart::{

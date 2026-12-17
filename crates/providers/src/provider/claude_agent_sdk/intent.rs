@@ -630,6 +630,102 @@ pub(super) fn pending_unsent(run_dir: &RunDir) -> Result<Option<Intent>, IntentR
     Ok((!took_over(&binding, &intent)).then_some(intent))
 }
 
+/// A boundary that stopped the run's session and has not been completed: no new session took the
+/// run over. The host decides from its own checkpoints whether it committed the boundary (the
+/// record is then settled by the run's next request, see [`Settled::Committed`]) or not (the
+/// boundary is completed by staging it again, see [`Settled::Held`]).
+#[derive(Debug)]
+pub(super) struct Stopped {
+    pub intent: Intent,
+    /// Set when the run's session record is not the one the boundary stopped, so that staging
+    /// the boundary again would be refused: such a record is never completed, only reported.
+    pub refusal: Option<&'static str>,
+}
+
+/// The record of a boundary that stopped the run's session and was not completed, with the
+/// reason it can no longer be completed if that is so. `None` when the run holds no such record:
+/// it holds none, the boundary was reclaimed unsent, the old copy is resumable (the record is
+/// dropped by the next launch), or a session already took the run over. Nothing is changed and no
+/// process is looked at.
+///
+/// # Errors
+/// The record, or the run's session record, cannot be read.
+pub(super) fn stopped(run_dir: &RunDir) -> Result<Option<Stopped>, IntentRefusal> {
+    let Some(intent) = run_dir
+        .read_intent()?
+        .filter(|intent| !intent.unsent && !intent.resumable)
+    else {
+        return Ok(None);
+    };
+    let binding = run_dir.read().map_err(|error| {
+        IntentRefusal::BindingUnreadable(Cause::new(std::io::Error::other(error.to_string())))
+    })?;
+    if binding
+        .as_ref()
+        .is_some_and(|binding| took_over(binding, &intent))
+    {
+        return Ok(None);
+    }
+    let refusal = match &binding {
+        None => Some("the run's session record is gone"),
+        Some(record)
+            if intent.old_session.as_deref() != Some(record.session_id.as_str())
+                || intent.old_pending != record.pending =>
+        {
+            Some("the run's session record is not the one the boundary stopped")
+        }
+        Some(_) => None,
+    };
+    Ok(Some(Stopped { intent, refusal }))
+}
+
+/// What a request must be launched under to complete the boundary the run's session was stopped
+/// for: the run, account and settings the stopped session was started with.
+pub(super) struct StoppedIdentity<'a> {
+    pub run_id: &'a str,
+    pub profile: &'a str,
+    pub account: &'a str,
+    pub model: &'a str,
+    pub system_digest: &'a str,
+    pub catalog_digest: &'a str,
+    pub max_output_tokens: Option<u64>,
+    pub effort: Option<&'a str>,
+}
+
+/// What differs between the stopped session's record and the identity a restage would start under.
+/// The versions are not compared: a build that stages the boundary again may be another one.
+pub(super) fn identity_differences(
+    binding: &Binding,
+    intent: &Intent,
+    now: &StoppedIdentity<'_>,
+) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let mut note = |differs: bool, what: &'static str| {
+        if differs {
+            found.push(what);
+        }
+    };
+    note(
+        intent.run_id != now.run_id,
+        "the run of the boundary record",
+    );
+    note(
+        binding.run_id != now.run_id,
+        "the run of the session record",
+    );
+    note(binding.profile != now.profile, "profile");
+    note(binding.account != now.account, "account");
+    note(binding.model != now.model, "model");
+    note(binding.system_digest != now.system_digest, "instructions");
+    note(binding.catalog_digest != now.catalog_digest, "tool catalog");
+    note(
+        binding.max_output_tokens != now.max_output_tokens,
+        "output limit",
+    );
+    note(binding.effort.as_deref() != now.effort, "reasoning effort");
+    found
+}
+
 /// The boundary the run's session record says its session awaits the first request of, and
 /// whether that request had started. Nothing is changed.
 ///

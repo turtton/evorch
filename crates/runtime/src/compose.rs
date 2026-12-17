@@ -768,27 +768,75 @@ impl RoutedModel {
     async fn sdk_next_request(
         &self,
         request: &crate::SdkBoundaryRequest<'_>,
-    ) -> Result<Option<(&dyn providers::SummaryBoundaryHost, ChatRequest)>, RuntimeError> {
-        let ResolvedInvocation {
-            route,
-            generation,
-            reasoning_effort,
-            ..
-        } = self.resolve_invocation(request.invocation, request.role, request.tools)?;
-        let Some(provider) = self.providers.get(&route.profile) else {
-            return Ok(None);
+    ) -> Result<
+        Option<(
+            &dyn providers::SummaryBoundaryHost,
+            ChatRequest,
+            crate::SdkFirstRequest,
+        )>,
+        RuntimeError,
+    > {
+        let (resolved, backend, provider, client) = if request.recovery {
+            // The stopped boundary is completed for the member the run is on, on a copy of its
+            // affinity: nothing is pinned and no backend is recorded by this look.
+            let (resolved, mut scratch) =
+                self.resolve_recovery(request.invocation, request.role, !request.tools.is_empty())?;
+            let Some(provider) = self.providers.get(&resolved.route.profile) else {
+                return Ok(None);
+            };
+            let backend = Self::backend_in(
+                &mut scratch,
+                &request.invocation.run_id,
+                event_bus::RequestPurpose::Agent,
+                provider,
+            )?;
+            let client = provider.client_for(backend);
+            (resolved, backend, provider, client)
+        } else {
+            let resolved =
+                self.resolve_invocation(request.invocation, request.role, request.tools)?;
+            let Some(provider) = self.providers.get(&resolved.route.profile) else {
+                return Ok(None);
+            };
+            let (backend, client) = self.run_client(
+                &request.invocation.run_id,
+                event_bus::RequestPurpose::Agent,
+                provider,
+            )?;
+            (resolved, backend, provider, client)
         };
-        let (backend, client) = self.run_client(
-            &request.invocation.run_id,
-            event_bus::RequestPurpose::Agent,
-            provider,
-        )?;
         let Some(host) = client
             .summary_boundary_host()
             .filter(|_| backend == Some(config::SubscriptionBackend::AgentSdk))
         else {
             return Ok(None);
         };
+        let (chat, first) = self
+            .sdk_chat(
+                request.invocation,
+                &resolved,
+                provider,
+                client,
+                request.tools,
+                request.after,
+            )
+            .await?;
+        Ok(Some((host, chat, first)))
+    }
+
+    /// The request the run's next inference is on the resident SDK backend, for `messages`, and
+    /// what it is made of (see [`crate::SdkFirstRequest`]). One builder for the preparation of a
+    /// boundary and for the look that proves the request that follows it is the same.
+    async fn sdk_chat(
+        &self,
+        invocation: &AgentInvocationContext,
+        resolved: &ResolvedInvocation,
+        provider: &routing::ComposedProvider,
+        client: &Arc<dyn providers::ProviderClient>,
+        input_tools: &[ToolSpec],
+        messages: &[Message],
+    ) -> Result<(ChatRequest, crate::SdkFirstRequest), RuntimeError> {
+        let route = &resolved.route;
         let base_model_id = route.model_id.as_str();
         let model_allows_tools = !matches!(
             self.router
@@ -796,21 +844,21 @@ impl RoutedModel {
                 .capability_support(base_model_id, Capability::ToolCalling),
             CapabilitySupport::Unsupported
         );
+        let edit_tool = crate::edit_tools::selection(
+            true,
+            Some(provider.profile.edit_tool_for(&route.model_id)),
+        )
+        .expect("resolved provider has an edit interface");
         let mut tools = if model_allows_tools && client.capabilities().tool_use {
-            let edit_tool = crate::edit_tools::selection(
-                true,
-                Some(provider.profile.edit_tool_for(&route.model_id)),
-            )
-            .expect("resolved provider has an edit interface");
-            crate::edit_tools::narrow(request.tools, edit_tool)
+            crate::edit_tools::narrow(input_tools, edit_tool)
         } else {
             Vec::new()
         };
         let accepts_images = self
-            .accepts_images(request.after, &route.profile, base_model_id)
+            .accepts_images(messages, &route.profile, base_model_id)
             .await;
         crate::tool_input_secret::check_messages(
-            request.after.iter().enumerate(),
+            messages.iter().enumerate(),
             crate::tool_input_secret::Boundary::Request,
         )?;
         let projected = video::shape(
@@ -819,36 +867,65 @@ impl RoutedModel {
                 wire_model: base_model_id,
                 purpose: event_bus::RequestPurpose::Agent,
                 benchmark: false,
-                history: request.invocation.video_history,
+                history: invocation.video_history,
             },
             &mut tools,
-            request.after,
+            messages,
         )?;
-        let after = projected.as_deref().unwrap_or(request.after);
+        let after = projected.as_deref().unwrap_or(messages);
         let chat = ChatRequest {
             sdk_boundary: None,
             tool_choice: None,
-            responses_replay: Some(replay_metadata(&route)),
+            responses_replay: Some(replay_metadata(route)),
             output_schema: None,
             model: base_model_id.to_owned(),
             messages: images::for_model(after, &tools, accepts_images),
             tools,
-            temperature: generation.temperature,
+            temperature: resolved.generation.temperature,
             max_tokens: self
-                .output_limit(&request.invocation.run_id, &route, generation.max_tokens)
+                .output_limit(&invocation.run_id, route, resolved.generation.max_tokens)
                 .await,
-            reasoning_effort,
+            reasoning_effort: resolved.reasoning_effort.clone(),
             service_tier: replay_service_tier(route.attributes.speed),
             access_program: access_program(route.attributes.daybreak),
             observation: Some(ObservationContext {
                 attempts: None,
-                turn: request.invocation.turn.clone(),
-                run_id: request.invocation.run_id.clone(),
+                turn: invocation.turn.clone(),
+                run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::Agent,
                 cache_observation: None,
             }),
         };
-        Ok(Some((host, chat)))
+        let first = crate::SdkFirstRequest::of(route, edit_tool, &chat);
+        Ok((chat, first))
+    }
+
+    /// The request of a run that holds a stopped boundary (see `AgentModel::sdk_recovery_request`)
+    /// resolved on a copy of its affinity, with the router its own request would use. The run
+    /// stays on the member it is pinned to: a resolution that would move it is an error, because
+    /// the boundary completes only on the session of the member that was stopped.
+    fn resolve_recovery(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        requires_tools: bool,
+    ) -> Result<(ResolvedInvocation, SessionAffinity), RuntimeError> {
+        let router = self.existing_run_router(&invocation.run_id, requires_tools);
+        let mut scratch = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let resolved = self.resolve_invocation_in(invocation, role, &router, &mut scratch)?;
+        if let (Some(before), Some(_)) = (&resolved.pinned_before, &resolved.chain)
+            && *before != resolved.route.member_key()
+        {
+            return Err(model_error(format!(
+                "the run is pinned to {}/{}, which is not available now, so its request would move to {}/{}",
+                before.profile, before.model, resolved.route.profile, resolved.route.model_id
+            )));
+        }
+        Ok((resolved, scratch))
     }
 
     fn route_edit_tool(&self, profile: &str, model: &str) -> Option<config::EditToolConfig> {
@@ -1258,6 +1335,7 @@ impl RoutedModel {
             benchmark,
             replay,
             None,
+            None,
         )
         .await
     }
@@ -1278,6 +1356,7 @@ impl RoutedModel {
         benchmark: Option<&crate::benchmark::BenchmarkModelSettings>,
         replay: Option<&crate::ResponsesReplayState>,
         reservation: Option<ProviderReservation>,
+        first: Option<&crate::SdkFirstRequest>,
     ) -> Result<ChatResponse, RuntimeError> {
         // A history that ends in an SDK rejection that was not continued goes nowhere but to the
         // session that holds the rejection, as the one request that releases it (C1). Whatever the
@@ -1310,6 +1389,7 @@ impl RoutedModel {
                 replay,
                 reservation,
                 release.as_ref(),
+                first,
             )
             .await;
         if release.is_none() {
@@ -1331,6 +1411,7 @@ impl RoutedModel {
         replay: Option<&crate::ResponsesReplayState>,
         mut reservation: Option<ProviderReservation>,
         release: Option<&providers::provider::claude_agent_sdk::HeldTarget>,
+        first: Option<&crate::SdkFirstRequest>,
     ) -> Result<ChatResponse, RuntimeError> {
         let health = self.run_health(&invocation.run_id);
         let router = self
@@ -1339,6 +1420,16 @@ impl RoutedModel {
             .with_health(health.shared);
         let summary = invocation.purpose == event_bus::RequestPurpose::Compaction
             && invocation.model_preference.is_none();
+        // The first request after a completed summary boundary goes to the session that
+        // boundary was prepared for or nowhere: until it is sent, its route is resolved on a copy
+        // of the run's affinity, so that a refusal has pinned and recorded nothing.
+        let mut first = first;
+        let mut scratch = first.map(|_| {
+            self.affinity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
         let ResolvedInvocation {
             mut route,
             generation,
@@ -1349,6 +1440,8 @@ impl RoutedModel {
         } = if summary {
             self.resolve_summary_invocation(&router, invocation, role, messages, tools)
                 .await?
+        } else if let Some(scratch) = scratch.as_mut() {
+            self.resolve_invocation_in(invocation, role, &router, scratch)?
         } else {
             self.resolve_invocation_with_router(invocation, role, &router)?
         };
@@ -1370,8 +1463,24 @@ impl RoutedModel {
                     .ok_or_else(|| RuntimeError::Model {
                         reason: "resolved provider profile is unavailable".to_string(),
                     })?;
-            let (backend, client) =
-                self.run_client(&invocation.run_id, invocation.purpose, provider)?;
+            let (backend, client) = match scratch.as_mut().filter(|_| first.is_some()) {
+                Some(scratch) => {
+                    let backend = Self::backend_in(
+                        scratch,
+                        &invocation.run_id,
+                        invocation.purpose,
+                        provider,
+                    )?;
+                    (backend, provider.client_for(backend))
+                }
+                None => self.run_client(&invocation.run_id, invocation.purpose, provider)?,
+            };
+            if first.is_some() && backend != Some(config::SubscriptionBackend::AgentSdk) {
+                return Err(crate::model::sdk_recovery_refused(&format!(
+                    "it is routed to {}/{}, which is not served by the Claude Agent SDK",
+                    route.profile, route.model_id
+                )));
+            }
             if let Some(held) = release
                 && (backend != Some(config::SubscriptionBackend::AgentSdk)
                     || route.profile != held.profile
@@ -1463,6 +1572,12 @@ impl RoutedModel {
                 )
             };
             if let Some(failure) = unavailable {
+                if first.is_some() {
+                    return Err(crate::model::sdk_recovery_refused(&format!(
+                        "{}/{} is not available now ({failure})",
+                        route.profile, route.model_id
+                    )));
+                }
                 // The move to another member is a real fallback: the slot is given back
                 // before anything can wait on the next one.
                 reservation = None;
@@ -1555,6 +1670,11 @@ impl RoutedModel {
                 messages,
                 chain.is_some(),
             ) {
+                if first.is_some() {
+                    return Err(crate::model::sdk_recovery_refused(
+                        "the request would switch the editing tool or the model's context",
+                    ));
+                }
                 if let (Some(chain), Some(position)) = (chain.as_ref(), position) {
                     routing::pin(
                         &mut self
@@ -1636,6 +1756,16 @@ impl RoutedModel {
                         }),
                 }),
             };
+            if let Some(prepared) = first {
+                let differences =
+                    prepared.differences(&crate::SdkFirstRequest::of(&route, edit_tool, &request));
+                if !differences.is_empty() {
+                    return Err(crate::model::sdk_recovery_refused(&format!(
+                        "the request now differs from the prepared one ({})",
+                        differences.join(", ")
+                    )));
+                }
+            }
             let scope = client
                 .resolve_responses_scope(&provider.auth, &request)
                 .await
@@ -1643,6 +1773,11 @@ impl RoutedModel {
             if let Some(replay) = replay
                 && replay.scope() != scope.as_ref()
             {
+                if first.is_some() {
+                    return Err(crate::model::sdk_recovery_refused(
+                        "its responses scope changed",
+                    ));
+                }
                 return Err(RuntimeError::ResponsesScopeChanged {
                     actual: scope.map(Box::new),
                     selected: format!("{}/{}", route.profile, route.model_id),
@@ -1689,6 +1824,9 @@ impl RoutedModel {
                 self.close_sdk_boundary(invocation, &route, bus).await?;
             }
             let result = structured::send(provider, client, &mut request, bus, held).await;
+            // Whatever the send ended in, the attempts that follow are the existing ones: the
+            // provider decides from its own record whether the request was sent (see #1497).
+            first = None;
             if invocation.purpose == event_bus::RequestPurpose::Agent {
                 let affinity_key =
                     if provider.profile.api_protocol == model::ApiProtocol::OpenAiCodexResponses {
@@ -2006,6 +2144,7 @@ impl AgentModel for RoutedModel {
         bus: &EventBus,
         replay: &crate::ResponsesReplayState,
         reservation: Option<ProviderReservation>,
+        first: Option<&crate::SdkFirstRequest>,
     ) -> Result<ChatResponse, RuntimeError> {
         self.complete_request_reserved(
             invocation,
@@ -2017,6 +2156,7 @@ impl AgentModel for RoutedModel {
             None,
             Some(replay),
             reservation,
+            first,
         )
         .await
     }
@@ -2265,7 +2405,16 @@ impl AgentModel for RoutedModel {
         role: Role,
     ) -> Result<(), RuntimeError> {
         self.pin_output_limits(&invocation.run_id);
-        self.admit_candidates(invocation, role).await?;
+        // A run that holds an unfinished SDK summary boundary completes it only where it stands:
+        // it is judged without choosing, pinning or moving anything.
+        match providers::provider::claude_agent_sdk::stopped_boundary(&invocation.run_id) {
+            Ok(None) => self.admit_candidates(invocation, role).await?,
+            Ok(Some(held)) => {
+                self.admit_stopped(invocation, role, Some(&held.checkpoint))
+                    .await?;
+            }
+            Err(_) => self.admit_stopped(invocation, role, None).await?,
+        }
         // Loads the pinned generation now, so a refresh landing after admission cannot
         // change what this run's first request resolves.
         self.pinned_catalog(&invocation.run_id).await;
@@ -2305,7 +2454,8 @@ impl AgentModel for RoutedModel {
         request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
         let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
-        let Some((host, chat)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
+        let Some((host, chat, first)) = self.sdk_next_request(&request).await.map_err(refusal)?
+        else {
             return Ok(None);
         };
         let stage = if request.open_batch {
@@ -2316,8 +2466,82 @@ impl AgentModel for RoutedModel {
                 .await
         };
         stage
-            .map(|candidate| Some(crate::PreparedSdkBoundary::new(candidate)))
+            .map(|candidate| Some(crate::PreparedSdkBoundary::new(candidate, Some(first))))
             .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
+    }
+
+    async fn sdk_recovery_request(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        replay: &crate::ResponsesReplayState,
+    ) -> Result<Option<crate::SdkFirstRequest>, RuntimeError> {
+        let (resolved, mut scratch) = self.resolve_recovery(invocation, role, !tools.is_empty())?;
+        let Some(provider) = self.providers.get(&resolved.route.profile) else {
+            return Ok(None);
+        };
+        let backend = Self::backend_in(
+            &mut scratch,
+            &invocation.run_id,
+            event_bus::RequestPurpose::Agent,
+            provider,
+        )?;
+        let client = provider.client_for(backend);
+        if backend != Some(config::SubscriptionBackend::AgentSdk)
+            || client.summary_boundary_host().is_none()
+        {
+            return Ok(None);
+        }
+        let route = &resolved.route;
+        if let Err(problem) = client.setup_readiness() {
+            return Err(RuntimeError::SetupRequired {
+                profile: route.profile.clone(),
+                reason: problem.reason,
+            });
+        }
+        self.verify_candidates().await;
+        if let Some(failure) = self.route_failure(route) {
+            return Err(self.route_failure_error(&route.profile, failure, invocation));
+        }
+        if let Some(reason) = self
+            .attribute_refusal(provider, route, replay_service_tier(route.attributes.speed))
+            .await?
+        {
+            return Err(model_error(format!(
+                "profile={} model={}: unsupported: {reason}",
+                route.profile, route.model_id
+            )));
+        }
+        if self
+            .switch_requirement(
+                invocation,
+                role,
+                route,
+                resolved.pinned_before.as_ref(),
+                messages,
+                resolved.chain.is_some(),
+            )
+            .is_some()
+        {
+            return Err(model_error(
+                "the request would switch the editing tool or the model's context, which is not the stopped session's",
+            ));
+        }
+        let (chat, first) = self
+            .sdk_chat(invocation, &resolved, provider, client, tools, messages)
+            .await?;
+        let scope = client
+            .resolve_responses_scope(&provider.auth, &chat)
+            .await
+            .map_err(provider_error)?;
+        if replay.scope() != scope.as_ref() {
+            return Err(model_error(
+                "the request's responses scope is not the one the run's history was made for",
+            ));
+        }
+        Ok(Some(first))
     }
 
     async fn restart_summary_finding(
@@ -2325,7 +2549,7 @@ impl AgentModel for RoutedModel {
         request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<Option<providers::sdk_boundary::Finding>, crate::SdkBoundaryRefusal> {
         let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
-        let Some((host, chat)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
+        let Some((host, chat, _)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
             return Ok(None);
         };
         host.restart_summary_finding(&chat, request.before, request.boundary)
@@ -2338,7 +2562,7 @@ impl AgentModel for RoutedModel {
         request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<bool, crate::SdkBoundaryRefusal> {
         let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
-        let Some((host, chat)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
+        let Some((host, chat, _)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
             return Ok(false);
         };
         host.member_summary_grounded(&chat, request.before, request.boundary)

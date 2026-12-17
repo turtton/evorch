@@ -36,7 +36,7 @@ pub(super) mod explain;
 pub(super) mod read_image;
 mod selection;
 mod shell_output;
-mod touch_scroll;
+pub(super) mod touch_scroll;
 mod window;
 #[cfg(test)]
 pub(super) use window::{Metrics as WindowMetrics, metrics as window_metrics};
@@ -509,7 +509,7 @@ pub(super) fn render_transcript(
             ..Default::default()
         });
         let style = ui.style().clone();
-        let (stop_native, coast_offset) =
+        let (stop_native, coast_offset, _) =
             touch_scroll::prepare(ui, transcript_id, area, previous_scroll, stable_layout);
         ui.spacing_mut().scroll.kinetic.decay_time = if stop_native {
             0.0

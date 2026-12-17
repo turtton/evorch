@@ -1542,3 +1542,172 @@ fn closing_a_session_that_awaits_its_first_request_never_closes_over_a_started_s
     );
     assert!(!run.0.exists(), "the run's directory is gone");
 }
+
+fn stopped_refusal(run: &RunDir) -> Option<&'static str> {
+    stopped(run)
+        .expect("the records are readable")
+        .expect("a stopped boundary")
+        .refusal
+}
+
+// Given: a run directory and the record of a boundary that stopped the run's session
+// When: the boundary is looked for, over each state of the run's session record and of the record
+// Then: only a record of a boundary nobody completed is reported: none, an unsent, a resumable
+//       and a taken-over one are not; one over the session and calls it stopped is reported with
+//       no refusal, one over no record, another session or other pending calls with the reason it
+//       cannot be completed, and unreadable ones are errors; no file changes
+#[test]
+fn a_stopped_boundary_is_reported_until_a_session_took_the_run_over() {
+    let (_temp, run) = dir();
+    assert!(stopped(&run).unwrap().is_none(), "no record");
+
+    let mut unsent = intent(false, tree());
+    unsent.unsent = true;
+    run.write_intent(&unsent).unwrap();
+    assert!(stopped(&run).unwrap().is_none(), "unsent");
+    run.write_intent(&intent(true, tree())).unwrap();
+    assert!(stopped(&run).unwrap().is_none(), "resumable");
+
+    run.write_intent(&intent(false, tree())).unwrap();
+    assert_eq!(
+        stopped_refusal(&run),
+        Some("the run's session record is gone"),
+        "no session record"
+    );
+    run.write(&binding("old-session", &["call-1"])).unwrap();
+    assert_eq!(stopped_refusal(&run), None, "the session it stopped");
+    run.write(&binding("another-session", &["call-1"])).unwrap();
+    assert_eq!(
+        stopped_refusal(&run),
+        Some("the run's session record is not the one the boundary stopped")
+    );
+    run.write(&binding("old-session", &["call-2"])).unwrap();
+    assert_eq!(
+        stopped_refusal(&run),
+        Some("the run's session record is not the one the boundary stopped"),
+        "other calls waited"
+    );
+    run.write(&named("new-session", "boundary-1", "checkpoint-1"))
+        .unwrap();
+    assert!(
+        stopped(&run).unwrap().is_none(),
+        "a session took the run over"
+    );
+
+    run.write(&binding("old-session", &["call-1"])).unwrap();
+    let files = |run: &RunDir| {
+        (
+            std::fs::read(run.0.join("intent.json")).unwrap(),
+            std::fs::read(run.0.join("binding.json")).unwrap(),
+        )
+    };
+    let before = files(&run);
+    let _ = stopped(&run).unwrap();
+    assert_eq!(files(&run), before, "nothing was written");
+
+    std::fs::write(run.0.join("binding.json"), b"not a record").unwrap();
+    assert!(matches!(
+        stopped(&run),
+        Err(IntentRefusal::BindingUnreadable(_))
+    ));
+    std::fs::write(run.0.join("intent.json"), b"not a record").unwrap();
+    assert!(stopped(&run).is_err(), "an unreadable boundary record");
+}
+
+// Given: the identity a stopped session was started under
+// When: a restage is asked under the same identity, a build's other version, and then under each
+//       single difference
+// Then: the same identity and another version differ in nothing; every other difference is
+//       named alone
+#[test]
+fn a_stopped_boundary_is_restaged_only_under_the_run_and_settings_its_session_was_started_with() {
+    let record = binding("old-session", &["call-1"]);
+    let held = intent(false, tree());
+    let same = || StoppedIdentity {
+        run_id: "run-1",
+        profile: "sdk",
+        account: "acct",
+        model: "m",
+        system_digest: "sys",
+        catalog_digest: "cat",
+        max_output_tokens: None,
+        effort: None,
+    };
+    assert!(identity_differences(&record, &held, &same()).is_empty());
+    let mut other_build = record.clone();
+    other_build.versions.sdk = "another sdk".into();
+    assert!(identity_differences(&other_build, &held, &same()).is_empty());
+
+    let cases: Vec<(StoppedIdentity<'_>, &str)> = vec![
+        (
+            StoppedIdentity {
+                run_id: "run-2",
+                ..same()
+            },
+            "the run of the boundary record",
+        ),
+        (
+            StoppedIdentity {
+                profile: "other",
+                ..same()
+            },
+            "profile",
+        ),
+        (
+            StoppedIdentity {
+                account: "other",
+                ..same()
+            },
+            "account",
+        ),
+        (
+            StoppedIdentity {
+                model: "other",
+                ..same()
+            },
+            "model",
+        ),
+        (
+            StoppedIdentity {
+                system_digest: "other",
+                ..same()
+            },
+            "instructions",
+        ),
+        (
+            StoppedIdentity {
+                catalog_digest: "other",
+                ..same()
+            },
+            "tool catalog",
+        ),
+        (
+            StoppedIdentity {
+                max_output_tokens: Some(1),
+                ..same()
+            },
+            "output limit",
+        ),
+        (
+            StoppedIdentity {
+                effort: Some("high"),
+                ..same()
+            },
+            "reasoning effort",
+        ),
+    ];
+    for (now, what) in cases {
+        let mut found = identity_differences(&record, &held, &now);
+        if what == "the run of the boundary record" {
+            assert_eq!(found.len(), 2, "{found:?}: the run of both records");
+            found.truncate(1);
+        }
+        assert_eq!(found, [what], "{what}");
+    }
+    let mut another_run = record.clone();
+    another_run.run_id = "run-2".into();
+    assert_eq!(
+        identity_differences(&another_run, &held, &same()),
+        ["the run of the session record"]
+    );
+}

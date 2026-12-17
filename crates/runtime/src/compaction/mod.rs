@@ -8,6 +8,7 @@ pub(crate) mod sdk_after_batch;
 pub(crate) mod sdk_projection;
 pub(crate) mod sdk_result_correspondence;
 pub(crate) mod sdk_result_section;
+pub(crate) mod sdk_stopped;
 pub(crate) mod summary;
 
 #[cfg(test)]
@@ -222,7 +223,10 @@ async fn compact_now_with(
             reason,
             CompactionReason::Manual | CompactionReason::Automatic | CompactionReason::Agent
         );
-    let sdk_summary = (own_reason || idle_toward_sdk) && sdk_summary_destination(state).await;
+    // The completion of a stopped boundary has its destination proved already (and read without
+    // moving anything) by the caller: it is never asked again here.
+    let sdk_summary = (own_reason || idle_toward_sdk)
+        && (state.compaction.sdk_recovery.is_some() || sdk_summary_destination(state).await);
     if idle_toward_sdk && !sdk_summary {
         // The frozen request went to the SDK, so no summary model can take it over, and the
         // run's next request no longer goes there: nothing is replaced.
@@ -303,6 +307,7 @@ pub(crate) async fn compact_restart_found(
             after: &before,
             tools: &state.tool_specs,
             open_batch: false,
+            recovery: false,
         })
         .await
         .map_err(|refusal| CompactionError::PrepareFailed(refusal.0))?;
@@ -442,6 +447,7 @@ async fn prepare_sdk_session(
             after: &after,
             tools: &state.tool_specs,
             open_batch: open.is_some(),
+            recovery: state.compaction.sdk_recovery.is_some(),
         })
         .await
         .map_err(|refusal| CompactionError::PrepareFailed(refusal.0))?
@@ -547,6 +553,29 @@ async fn compact_now_inner(
     } else {
         None
     };
+    if let (Some(expected), Some((prepared, _))) = (&state.compaction.sdk_recovery, &staged) {
+        // The checkpoint of a stopped boundary is committed only if the request that follows it
+        // is still the one the candidate session was started for: the preparation can take a
+        // while, and the run's selection or configuration may have changed meanwhile.
+        let expected = expected.clone();
+        let recomputed = sdk_stopped::recompute(state).await;
+        let drift = sdk_stopped::boundary_drift(
+            &expected,
+            prepared.first_request(),
+            recomputed.as_ref().map(Option::as_ref).map_err(|_| ()),
+            sdk_stopped::generation_of(state),
+        );
+        if !drift.is_empty() {
+            drop(staged);
+            let error = CompactionError::PrepareFailed(format!(
+                "the request that follows the boundary changed while the boundary was prepared ({}); nothing was committed",
+                drift.join(", ")
+            ));
+            failure_diagnostic(state, reason, &error.to_string());
+            state.compaction = previous_compaction;
+            return Err(error);
+        }
+    }
     if let Err(error) = install_prepared_context_with(
         state,
         candidate,
@@ -623,8 +652,8 @@ pub(crate) async fn compact_candidate(
         },
     );
     let at_limit = estimated_before >= window;
-    if let Some(decision) =
-        guard_decision(&state.compaction, &settings).filter(|_| !state.compaction.restart_summary)
+    if let Some(decision) = guard_decision(&state.compaction, &settings)
+        .filter(|_| !state.compaction.restart_summary && state.compaction.sdk_recovery.is_none())
     {
         // At the hard window boundary, or when a model switch is already a cache
         // boundary, cooldown and same-turn suppression are secondary to making the
@@ -638,7 +667,7 @@ pub(crate) async fn compact_candidate(
             return Err(error_from_guard(decision));
         }
     }
-    if reason == CompactionReason::Automatic {
+    if reason == CompactionReason::Automatic && state.compaction.sdk_recovery.is_none() {
         // The post-compaction latch is only for proactive compression.
         if state.compaction.auto_suspended && !at_limit {
             return Err(CompactionError::TooSmall);
@@ -1479,6 +1508,7 @@ async fn member_summary_grounded(
             after: &after,
             tools: &state.tool_specs,
             open_batch: false,
+            recovery: false,
         })
         .await
     {

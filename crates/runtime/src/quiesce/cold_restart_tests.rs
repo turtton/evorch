@@ -196,6 +196,18 @@ impl ColdFixture {
         runs: BTreeMap<RunId, ResumePolicy>,
         id: &str,
     ) -> RestartTransaction {
+        let count = runs.len();
+        let tx = self.capture_runs_unchecked(runs, id).await;
+        assert_eq!(tx.expected.len(), count, "{tx:?}");
+        tx
+    }
+
+    /// [`Self::capture_runs`] for a graph the capture may exclude.
+    async fn capture_runs_unchecked(
+        &mut self,
+        runs: BTreeMap<RunId, ResumePolicy>,
+        id: &str,
+    ) -> RestartTransaction {
         let attempt = self.old.runtime.begin_clean_stop().unwrap();
         self.old.runtime.wait_quiesced().await.unwrap();
         self.old
@@ -217,7 +229,6 @@ impl ColdFixture {
                 RestartMutation::Create(Box::new(self.metadata(id))),
             )
             .unwrap();
-        let count = runs.len();
         let recipes = runs
             .into_iter()
             .map(|(run, policy)| {
@@ -233,13 +244,10 @@ impl ColdFixture {
                 )
             })
             .collect();
-        let tx = self
-            .old
+        self.old
             .runtime
             .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), &BTreeSet::new(), tx)
-            .unwrap();
-        assert_eq!(tx.expected.len(), count, "{tx:?}");
-        tx
+            .unwrap()
     }
 
     async fn seal_run(&mut self, run: RunId, policy: ResumePolicy) -> GenuineSeal {
@@ -1143,4 +1151,462 @@ async fn ambiguous_clean_seals_cannot_install_runtime_authority() {
     }
     assert!(!f.runtime.has_planned_restart_handoff());
     assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 0);
+}
+
+/// What a cancelled child leaves behind when the core stops while its parent still waits.
+struct CancelledChild {
+    f: ColdFixture,
+    parent: RunId,
+    child: RunId,
+    events: event_bus::EventReceiver,
+}
+
+impl CancelledChild {
+    /// The runs of an idle chat model, so that the parent and the child both stand in `Waiting`.
+    fn idle_runtime(f: &ColdFixture, bus: Arc<event_bus::EventBus>) -> AgentRuntime {
+        let executor = f.old.runtime.shared.executor.lock().unwrap().clone();
+        AgentRuntime::new(bus, executor, Arc::new(ArchiveModel(f.old.model.clone())))
+            .with_run_store(RunStore::open(&f.old.config, f.old._storage.handle()).unwrap())
+    }
+
+    async fn until_waiting(events: &mut event_bus::EventReceiver, run: RunId) {
+        loop {
+            let event = events.recv().await.unwrap();
+            if let event_bus::EventKind::Lifecycle(
+                event_bus::LifecycleEvent::AgentRunStateChanged { run_id, to, .. },
+            ) = event.kind
+                && run_id == run.to_string()
+            {
+                assert!(!matches!(
+                    to,
+                    event_bus::AgentRunPhase::Done
+                        | event_bus::AgentRunPhase::Error
+                        | event_bus::AgentRunPhase::Stopped
+                ));
+                if to == event_bus::AgentRunPhase::Waiting {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// An Orchestrator chat waiting for input with one child (`child` is its configuration), the
+    /// child then cancelled by its parent.
+    async fn new(child_config: impl FnOnce(&ColdFixture) -> crate::RunConfig) -> Self {
+        let mut f = ColdFixture::new();
+        let child_config = child_config(&f);
+        let bus = f.old.runtime.shared.bus.clone();
+        f.old.runtime = Self::idle_runtime(&f, bus.clone());
+        let mut events = bus.subscribe();
+        // A thread-less root: a chat's goal-bound thread is a separate recovery concern.
+        let parent = f.old.runtime.delegate_background(
+            crate::Role::Worker,
+            "work".into(),
+            crate::RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        );
+        f.old.model.entered.notified().await;
+        f.old.model.release.add_permits(1);
+        Self::until_waiting(&mut events, parent).await;
+        let child = f
+            .old
+            .runtime
+            .delegate_background_as_child(parent, crate::Role::Worker, "child", child_config)
+            .unwrap();
+        f.old.model.entered.notified().await;
+        f.old.model.release.add_permits(1);
+        Self::until_waiting(&mut events, child).await;
+        f.old.runtime.cancel(child).unwrap();
+        let _ = f.old.runtime.wait(child).await;
+        // The child's end wakes its parent: the parent reads it in one more turn and waits again.
+        f.old.model.entered.notified().await;
+        f.old.model.release.add_permits(1);
+        Self::until_waiting(&mut events, parent).await;
+        let this = Self {
+            f,
+            parent,
+            child,
+            events,
+        };
+        let intent = this.f.old.intent(child);
+        assert!(!intent.active, "{intent:?}");
+        assert_eq!(
+            intent.stop_reason,
+            Some(StopReason::Cancelled),
+            "{intent:?}"
+        );
+        assert!(this.f.old.intent(parent).active);
+        this
+    }
+
+    fn child_config() -> crate::RunConfig {
+        crate::RunConfig {
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        }
+    }
+
+    /// A clean stop of the parent's graph, sealed.
+    async fn seal(&mut self, recipes: BTreeMap<RunId, ResumePolicy>) -> RestartTransaction {
+        self.f.capture_runs_unchecked(recipes, "initial").await
+    }
+
+    fn both(&self) -> BTreeMap<RunId, ResumePolicy> {
+        BTreeMap::from([
+            (self.parent, ResumePolicy::CoreOwned),
+            (self.child, ResumePolicy::CoreOwned),
+        ])
+    }
+
+    /// The successor adopts the seal and restores the graph; the parent is activated.
+    async fn restore(&mut self, seal: GenuineSeal) -> (RecoveryPlan, Vec<RunId>) {
+        let bus = Arc::new(event_bus::EventBus::new(256));
+        self.f.runtime = Self::idle_runtime(&self.f, bus.clone());
+        self.events = bus.subscribe();
+        let boot = self.f.boot(&self.f.runtime, 2);
+        self.f.runtime.adopt_clean_restart(boot, seal).unwrap();
+        let plan = self.f.runtime.recovery_plan().unwrap();
+        assert_eq!(plan.components.len(), 1, "{plan:?}");
+        let (startup, root) = self.f.startup();
+        let mut paused = self
+            .f
+            .runtime
+            .prepare_component(&plan.components[0], startup, &root)
+            .unwrap();
+        self.f
+            .runtime
+            .restore_relations_and_continuations(&mut paused)
+            .unwrap();
+        let reservation = self
+            .f
+            .runtime
+            .reserve_automatic_activation(&plan.components[0].manifest_id)
+            .unwrap();
+        let (runs, active) = self
+            .f
+            .runtime
+            .activate_component(paused, ColdFixture::authority(self.parent), reservation)
+            .unwrap();
+        active.release();
+        (plan, runs)
+    }
+}
+
+// Given: a waiting Orchestrator whose child was cancelled before the stop
+// When: a clean stop captures the graph
+// Then: the cancelled child (non-root, inactive, `Cancelled`) does not exclude the component:
+//       both members are expected and one component is sealed
+#[tokio::test]
+async fn a_cancelled_child_does_not_exclude_its_waiting_parent_from_a_clean_stop() {
+    let mut g = CancelledChild::new(|_| CancelledChild::child_config()).await;
+    let tx = g.seal(g.both()).await;
+    assert_eq!(tx.expected.len(), 2, "{tx:?}");
+    let seal = g.f.seal_capture(tx);
+    let (plan, activated) = g.restore(seal).await;
+    assert_eq!(plan.components[0].runs, [g.parent]);
+    assert_eq!(
+        plan.report.skipped,
+        [RecoveryOutcome {
+            manifest_id: Some(plan.components[0].manifest_id.clone()),
+            runs: vec![g.child],
+            reason: RecoveryReason::Cancelled,
+        }]
+    );
+    assert_eq!(activated, [g.parent]);
+}
+
+// Given: the same graph, but the root itself was cancelled or stopped (not only the child)
+// When: a clean stop captures it
+// Then: the component is still excluded: only a settled cancelled descendant is tolerated
+#[tokio::test]
+async fn a_cancelled_or_stopped_root_still_excludes_its_component() {
+    for cancel in [true, false] {
+        let mut g = CancelledChild::new(|_| CancelledChild::child_config()).await;
+        if cancel {
+            g.f.old.runtime.cancel(g.parent).unwrap();
+        } else {
+            g.f.old
+                .runtime
+                .stop(g.parent, crate::StopScope::SelfOnly)
+                .unwrap();
+        }
+        let _ = g.f.old.runtime.wait(g.parent).await;
+        let tx = g.seal(g.both()).await;
+        assert!(tx.expected.is_empty(), "cancel={cancel}: {tx:?}");
+        assert!(tx.components.is_empty(), "cancel={cancel}: {tx:?}");
+    }
+}
+
+/// What a restored graph says about a cancelled child, read through the runtime's own APIs.
+struct RestoredChild<'a> {
+    runtime: &'a AgentRuntime,
+    events: &'a mut event_bus::EventReceiver,
+    parent: RunId,
+    child: RunId,
+}
+
+impl RestoredChild<'_> {
+    /// The parent can neither continue the child nor ask whether it could, nothing registers it
+    /// again, and no model request or intent write follows.
+    fn assert_never_continued(&mut self, calls: &dyn Fn() -> usize) {
+        let before = calls();
+        let refused = self
+            .runtime
+            .send_agent_message(
+                self.parent,
+                self.child,
+                event_bus::AgentMessageKind::Send,
+                "continue the cancelled child",
+                None,
+            )
+            .expect_err("a cancelled child is not continued");
+        assert!(format!("{refused:?}").contains("Cancelled"), "{refused:?}");
+        let availability = self
+            .runtime
+            .continuation_availability(self.parent, self.child)
+            .expect_err("a cancelled child cannot continue");
+        assert!(availability.contains("取り消"), "{availability}");
+        let restored = self
+            .events
+            .drain_pending_snapshot()
+            .into_iter()
+            .any(|event| {
+                matches!(
+                    &event.kind,
+                    event_bus::EventKind::Lifecycle(
+                        event_bus::LifecycleEvent::AgentRunRestored { run_id, .. }
+                    ) if *run_id == self.child.to_string()
+                )
+            });
+        assert!(!restored, "the cancelled child was restored");
+        assert_eq!(calls(), before, "a model request was made for the child");
+    }
+}
+
+// Given: the cancelled child of a cold-restored graph
+// When: its parent sends to it or asks whether it could continue
+// Then: both are refused for the cancellation, the child is never restored, the model gets no
+//       request and the child's durable intent does not change (it stays terminal)
+#[tokio::test]
+async fn a_cancelled_child_restored_by_a_cold_stop_is_never_continued() {
+    let mut g = CancelledChild::new(|_| CancelledChild::child_config()).await;
+    let tx = g.seal(g.both()).await;
+    let seal = g.f.seal_capture(tx);
+    let child_id = g.child.to_string();
+    let intent_before = g.f.db().resume_intent(&child_id).unwrap();
+    let calls_before = g.f.old.model.calls.load(Ordering::SeqCst);
+    let (_, activated) = g.restore(seal).await;
+    assert_eq!(activated, [g.parent]);
+    let model = g.f.old.model.clone();
+    let mut restored = RestoredChild {
+        runtime: &g.f.runtime,
+        events: &mut g.events,
+        parent: g.parent,
+        child: g.child,
+    };
+    restored.assert_never_continued(&|| model.calls.load(Ordering::SeqCst));
+    assert_eq!(model.calls.load(Ordering::SeqCst), calls_before);
+    assert_eq!(g.f.db().resume_intent(&child_id).unwrap(), intent_before);
+}
+
+/// A child with the identity a lane gives its descendants: the lane's scope, a project, a model
+/// choice and the chat flags.
+fn lane_child_config(f: &ColdFixture) -> crate::RunConfig {
+    crate::RunConfig {
+        lane_scope: Some(event_bus::LaneScope::Lane),
+        project_root: Some(f.old._dir.path().canonicalize().unwrap()),
+        model_preference: Some(crate::ModelPreference {
+            profile: "lane-profile".into(),
+            model: Some("lane-model".into()),
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    }
+}
+
+/// The member of the current inventory for `run`, as the next restart's recipe check sees it.
+fn inventory_of(runtime: &AgentRuntime, run: RunId) -> crate::RestartRecipeMember {
+    runtime
+        .restart_recipe_inventory()
+        .unwrap()
+        .into_iter()
+        .find(|member| member.run == run)
+        .unwrap_or_else(|| panic!("{run} is in the inventory"))
+}
+
+/// What the saved descriptor of `run` says its lane and context fingerprint are.
+fn saved_identity(f: &ColdFixture, run: RunId) -> (bool, String) {
+    let record = f.db().run_context(&run.to_string()).unwrap().unwrap();
+    let descriptor: crate::restore::RunRestoreDescriptor =
+        serde_json::from_str(&record.config_json).unwrap();
+    let fingerprint = storage::recovery::restart::restart_digest(&(
+        &descriptor.project_root,
+        &descriptor.model_preference,
+        descriptor.interactive,
+        descriptor.keep_alive,
+    ))
+    .unwrap();
+    (descriptor.lane_scope.is_some(), fingerprint)
+}
+
+// Given: a lane's cancelled child (lane scope, project, model choice and chat flags set) and a
+//        clean stop of the graph
+// When: the successor restores it
+// Then: the finished child's next-restart view is what it was before the stop and what its saved
+//       descriptor says (lane flag and context fingerprint included), so the next restart's
+//       recipe check does not reject it; no execution is built for it (it is no candidate and
+//       no model request is made)
+#[tokio::test]
+async fn a_restored_cancelled_child_keeps_the_identity_the_next_restart_compares() {
+    let mut g = CancelledChild::new(lane_child_config).await;
+    let before = inventory_of(&g.f.old.runtime, g.child);
+    assert!(before.lane, "{before:?}");
+    let tx = g.seal(g.both()).await;
+    let seal = g.f.seal_capture(tx);
+    let calls_before = g.f.old.model.calls.load(Ordering::SeqCst);
+    let (plan, activated) = g.restore(seal).await;
+    assert_eq!(activated, [g.parent]);
+    assert_eq!(
+        plan.components[0].runs,
+        [g.parent],
+        "no candidate for the child"
+    );
+    let after = inventory_of(&g.f.runtime, g.child);
+    let view = |member: &crate::RestartRecipeMember| {
+        (
+            member.lane,
+            member.context_fingerprint.clone(),
+            member.parent,
+            member.role.clone(),
+            member.setup,
+            member.internal,
+            member.thread.clone(),
+            member.conversation,
+        )
+    };
+    assert_eq!(view(&after), view(&before));
+    assert_eq!(
+        (after.lane, after.context_fingerprint.clone()),
+        saved_identity(&g.f, g.child)
+    );
+    assert_eq!(g.f.old.model.calls.load(Ordering::SeqCst), calls_before);
+}
+
+impl CancelledChild {
+    /// The planned capture of both runs, then the successor that adopts it and activates the
+    /// parent. Returns the successor, its events and the plan it executed.
+    async fn restore_planned(&self) -> (AgentRuntime, event_bus::EventReceiver, RecoveryPlan) {
+        let f = &self.f.old;
+        f.runtime.request_quiesce();
+        f.runtime.wait_quiesced().await.unwrap();
+        let fence = f.runtime.fence_dispatch_restart().await.unwrap();
+        f.runtime.drain_dispatch_tails(&fence).await.unwrap();
+        let recipe = || RecoveryRecipe {
+            settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy: ResumePolicy::CoreOwned,
+            goal_id: None,
+            lane: None,
+            descriptor: None,
+        };
+        let records = f
+            .runtime
+            .capture_recovery_records(
+                &f.runtime.fence_dispatch_restart().await.unwrap(),
+                &BTreeMap::from([(self.parent, recipe()), (self.child, recipe())]),
+            )
+            .unwrap();
+        f.runtime
+            .save_recovery_graph("paused-test", &records)
+            .unwrap();
+        let bus = Arc::new(event_bus::EventBus::new(256));
+        let runtime = Self::idle_runtime(&self.f, bus.clone());
+        runtime.install_planned_recovery_fixture().unwrap();
+        let events = bus.subscribe();
+        let root = f._dir.path().join("ownership");
+        let leases = storage::shared_with_wait(&f.config.db_path, &root, Duration::ZERO).unwrap();
+        let startup = leases
+            .recovery_startup_complete(&f.config.db_path, &root)
+            .unwrap();
+        let plan = runtime.recovery_plan().unwrap();
+        assert_eq!(plan.components.len(), 1, "{plan:?}");
+        let mut paused = runtime
+            .prepare_component(&plan.components[0], startup, &root)
+            .unwrap();
+        runtime
+            .restore_relations_and_continuations(&mut paused)
+            .unwrap();
+        let reservation = runtime
+            .reserve_automatic_activation(&plan.components[0].manifest_id)
+            .unwrap();
+        let (runs, active) = runtime
+            .activate_component(paused, ColdFixture::authority(self.parent), reservation)
+            .unwrap();
+        active.release();
+        assert_eq!(runs, [self.parent]);
+        (runtime, events, plan)
+    }
+}
+
+// Given: a planned restart of a graph whose child was cancelled before the stop
+// When: the successor restores the graph
+// Then: the cancelled child is a finished endpoint that cannot be continued: the parent's send
+//       and its availability check are refused for the cancellation, nothing registers the child
+//       again, and the child's saved state is untouched
+#[tokio::test]
+async fn a_cancelled_child_restored_by_a_planned_restart_is_never_continued() {
+    let g = CancelledChild::new(|_| CancelledChild::child_config()).await;
+    let child_id = g.child.to_string();
+    let (runtime, mut events, plan) = g.restore_planned().await;
+    assert_eq!(
+        plan.components[0].runs,
+        [g.parent],
+        "no candidate for the child"
+    );
+    let saved = storage::Database::open(&g.f.old.config)
+        .unwrap()
+        .run_context(&child_id)
+        .unwrap();
+    let model = g.f.old.model.clone();
+    let mut restored = RestoredChild {
+        runtime: &runtime,
+        events: &mut events,
+        parent: g.parent,
+        child: g.child,
+    };
+    restored.assert_never_continued(&|| model.calls.load(Ordering::SeqCst));
+    assert_eq!(
+        storage::Database::open(&g.f.old.config)
+            .unwrap()
+            .run_context(&child_id)
+            .unwrap(),
+        saved
+    );
+}
+
+// Given: a planned restart of a graph whose cancelled child carries a lane's scope, a project,
+//        a model choice and the chat flags
+// When: the successor restores it
+// Then: the finished child's next-restart view is what it was before the stop and what its
+//       saved descriptor says, so the next restart's recipe check does not reject it
+#[tokio::test]
+async fn a_cancelled_child_restored_by_a_planned_restart_keeps_the_identity_the_next_restart_compares()
+ {
+    let g = CancelledChild::new(lane_child_config).await;
+    let before = inventory_of(&g.f.old.runtime, g.child);
+    assert!(before.lane, "{before:?}");
+    let (runtime, _events, _plan) = g.restore_planned().await;
+    let after = inventory_of(&runtime, g.child);
+    let (saved_lane, saved_fingerprint) = saved_identity(&g.f, g.child);
+    assert_eq!(after.lane, before.lane);
+    assert_eq!(after.lane, saved_lane);
+    assert_eq!(after.context_fingerprint, before.context_fingerprint);
+    assert_eq!(after.context_fingerprint, saved_fingerprint);
 }
