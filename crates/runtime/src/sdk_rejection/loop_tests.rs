@@ -10,7 +10,7 @@ use providers::provider::claude_agent_sdk::{HeldCall, HeldTarget, HeldView};
 use providers::sdk_boundary::ReleaseFence;
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, Role as MessageRole, Usage};
 use tokio::sync::Notify;
-use tools::ToolExecutor;
+use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolResult};
 
 use super::*;
 use crate::{AgentModel, AgentRuntime, Role, RunConfig, RunId, RuntimeError};
@@ -50,6 +50,46 @@ fn call(id: &str, name: &str) -> ContentBlock {
     }
 }
 
+/// A call of the host tool [`Recorder`], told apart from any other by its input.
+fn call_with(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input,
+    }
+}
+
+fn recorded_call(id: &str, tag: &str) -> ChatResponse {
+    reply(
+        vec![call_with(id, "read", serde_json::json!({ "tag": tag }))],
+        FinishReason::ToolUse,
+        0,
+    )
+}
+
+/// A host tool that records every input it is run with: what was and was not executed.
+struct Recorder(Arc<Mutex<Vec<serde_json::Value>>>);
+
+#[async_trait::async_trait]
+impl Tool for Recorder {
+    fn name(&self) -> &str {
+        "read"
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
+        self.0.lock().unwrap().push(args);
+        Ok(ToolResult::success("recorded"))
+    }
+}
+
 fn batch(ids: &[&str], tokens: u64) -> ChatResponse {
     reply(
         ids.iter()
@@ -84,6 +124,8 @@ struct Provider {
     held: Mutex<Option<HeldView>>,
     answered: bool,
     arm_succeeds: bool,
+    /// The answer (1-based) the provider holds a rejection for; any other answer holds none.
+    held_at: usize,
     /// The second request waits here, announced on `in_flight`, until the test lets it go.
     hold_release: bool,
     in_flight: Notify,
@@ -100,6 +142,7 @@ impl Provider {
             held: Mutex::new(held),
             answered: true,
             arm_succeeds: true,
+            held_at: 1,
             hold_release: false,
             in_flight: Notify::new(),
             proceed: Notify::new(),
@@ -136,12 +179,9 @@ impl AgentModel for Provider {
             asked.push(messages.to_vec());
             asked.len()
         };
-        if request >= 2 {
-            self.held.lock().unwrap().take();
-            if self.hold_release {
-                self.in_flight.notify_one();
-                self.proceed.notified().await;
-            }
+        if request >= 2 && self.hold_release {
+            self.in_flight.notify_one();
+            self.proceed.notified().await;
         }
         Ok(self
             .script
@@ -157,6 +197,9 @@ impl AgentModel for Provider {
 
     fn take_sdk_rejection(&self, _: &str) -> Option<HeldView> {
         self.rejection_reads.fetch_add(1, Ordering::SeqCst);
+        if self.asked.lock().unwrap().len() != self.held_at {
+            return None;
+        }
         self.held.lock().unwrap().clone()
     }
 
@@ -172,10 +215,25 @@ struct World {
     runtime: AgentRuntime,
     events: event_bus::EventReceiver,
     provider: Arc<Provider>,
+    /// What the host tool `read` was run with, when the world has it.
+    recorded: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
 impl World {
     fn new(provider: Provider, with_store: bool) -> Self {
+        Self::build(provider, with_store, false)
+    }
+
+    /// A world whose executor has the host tool `read`, which records its inputs.
+    fn recording(provider: Provider) -> Self {
+        Self::build(provider, true, true)
+    }
+
+    fn recorded(&self) -> Vec<serde_json::Value> {
+        self.recorded.lock().unwrap().clone()
+    }
+
+    fn build(provider: Provider, with_store: bool, record: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = storage::StorageConfig {
             db_path: dir.path().join("rejection.db"),
@@ -185,11 +243,15 @@ impl World {
         let bus = Arc::new(EventBus::new(1024));
         let events = bus.subscribe();
         let provider = Arc::new(provider);
-        let mut runtime = AgentRuntime::new(
-            bus.clone(),
-            Arc::new(ToolExecutor::new(bus)),
-            provider.clone(),
-        );
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut executor = ToolExecutor::new(bus.clone());
+        if record {
+            executor = executor.with_policy(sandbox::ApprovalPolicy::allow_all());
+            executor
+                .register(Arc::new(Recorder(recorded.clone())))
+                .unwrap();
+        }
+        let mut runtime = AgentRuntime::new(bus, Arc::new(executor), provider.clone());
         if with_store {
             runtime =
                 runtime.with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
@@ -200,6 +262,7 @@ impl World {
             runtime,
             events,
             provider,
+            recorded,
         }
     }
 
@@ -494,4 +557,99 @@ async fn an_answer_to_the_release_that_repeats_an_id_is_not_committed() {
     let saved = world.saved(run);
     assert!(pending(&saved, Extent::Whole), "{saved:?}");
     assert_eq!(saved.len(), 3, "the input and the pair, nothing more");
+}
+
+// Given: an SDK answer sequence of a host call A, a held batch B, and after its release a host call C
+//        and then a call that reuses A's ID with A's input
+// When: the run handles the answers
+// Then: A and C run once each and A is not run again, the run ends before the reused call is
+//       recorded, and the saved history ends in C's result
+#[tokio::test]
+async fn an_sdk_answer_that_reuses_an_id_of_the_history_is_not_run() {
+    let mut provider = Provider::new(
+        vec![
+            recorded_call("toolu_a", "A"),
+            batch(&["toolu_b"], 0),
+            recorded_call("toolu_c", "C"),
+            recorded_call("toolu_a", "A"),
+            text("never"),
+        ],
+        Some(held(&["toolu_b"])),
+    );
+    provider.held_at = 2;
+    let mut world = World::recording(provider);
+    let run = world.chat(RunConfig::default());
+    let reason = world.until(run, AgentRunPhase::Error).await;
+    assert_eq!(reason, SDK_REUSED_TOOL_ID);
+    assert_eq!(
+        world.recorded(),
+        [
+            serde_json::json!({"tag": "A"}),
+            serde_json::json!({"tag": "C"})
+        ],
+        "A and C ran once each; the repeated A did not run"
+    );
+    assert_eq!(world.provider.asked().len(), 4, "nothing after the repeat");
+    let saved = world.saved(run);
+    let last = saved.last().expect("a history");
+    assert!(
+        matches!(&last.content[..], [ContentBlock::ToolResult { tool_call_id, .. }] if tool_call_id == "toolu_c"),
+        "the history ends in C's result: {saved:?}"
+    );
+    assert_eq!(
+        saved
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == "toolu_a"))
+            .count(),
+        1,
+        "the repeated call was not added to the history"
+    );
+}
+
+// Given: the answer to a release that reuses the ID of the batch it released
+// When: the run handles it
+// Then: it ends with the release's own reason, nothing is run, and the saved history still ends in
+//       the pair
+#[tokio::test]
+async fn the_answer_to_a_release_that_reuses_the_released_id_is_not_run() {
+    let world_script = vec![batch(&["toolu_b"], 0), recorded_call("toolu_b", "B")];
+    let mut world = World::recording(Provider::new(world_script, Some(held(&["toolu_b"]))));
+    let run = world.chat(RunConfig::default());
+    let reason = world.until(run, AgentRunPhase::Error).await;
+    assert_eq!(reason, SDK_RELEASE_DUPLICATE_TOOL_ID);
+    assert!(world.recorded().is_empty(), "nothing was run");
+    assert!(pending(&world.saved(run), Extent::Whole));
+}
+
+// Given: the same answers from a backend that is not the SDK, with a final answer after them
+// When: the run handles them
+// Then: nothing of the new check applies: the repeated call runs again and the run finishes
+#[tokio::test]
+async fn the_same_answers_from_another_backend_run_as_before() {
+    let mut provider = Provider::new(
+        vec![
+            recorded_call("toolu_a", "A"),
+            batch(&["toolu_b"], 0),
+            recorded_call("toolu_c", "C"),
+            recorded_call("toolu_a", "A"),
+            text("done"),
+        ],
+        None,
+    );
+    provider.answered = false;
+    let mut world = World::recording(provider);
+    let run = world.chat(RunConfig::default());
+    world.until(run, AgentRunPhase::Waiting).await;
+    assert_eq!(world.provider.asked().len(), 5);
+    assert_eq!(
+        world.recorded(),
+        [
+            serde_json::json!({"tag": "A"}),
+            serde_json::json!({"tag": "C"}),
+            serde_json::json!({"tag": "A"})
+        ]
+    );
+    world.runtime.stop(run, crate::StopScope::SelfOnly).unwrap();
+    world.until(run, AgentRunPhase::Stopped).await;
 }

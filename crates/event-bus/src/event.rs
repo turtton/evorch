@@ -474,6 +474,12 @@ pub mod diagnostic_codes {
     /// every image arrived as sent. The detail names positions, MIME types and sizes, never
     /// image data or paths.
     pub const PROVIDER_USER_IMAGE_DELIVERY: &str = "ProviderUserImageDelivery";
+    /// The Claude Agent SDK backend held (Warning, `outcome=held`) or ended the run on
+    /// (`outcome=refused`) a tool batch entirely outside the host catalog that the CLI itself
+    /// rejected. Record-only: the detail carries a closed vocabulary (outcome, reason codes,
+    /// origin, position, call classes) and sanitised tool names, never inputs, call IDs or
+    /// conversation text, and it is never put into model input.
+    pub const PROVIDER_TOOL_OUTSIDE_CATALOG: &str = "ProviderToolOutsideCatalog";
     /// Unchanged wire prefix but reduced provider cache retention.
     pub const CACHE_REGRESSION: &str = "CacheRegression";
     /// A streamed tool call's arguments were not valid JSON; the call was not run.
@@ -624,6 +630,7 @@ pub mod diagnostic_codes {
         PROVIDER_CONFIG_IGNORED,
         PROVIDER_USAGE_MISSING,
         PROVIDER_USER_IMAGE_DELIVERY,
+        PROVIDER_TOOL_OUTSIDE_CATALOG,
         CACHE_REGRESSION,
         TOOL_ARGUMENTS_MALFORMED,
         COMPACTION_FAILED,

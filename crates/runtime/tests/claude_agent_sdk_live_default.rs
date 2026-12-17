@@ -19,6 +19,8 @@ use profile::Profile;
 use providers::provider::claude_agent_sdk::{self as sdk, LoopbackUpstream};
 
 struct Live {
+    /// The values that identify the signed-in account (its email, organization and UUIDs).
+    identifiers: Vec<String>,
     rig: Rig,
     _root: tempfile::TempDir,
 }
@@ -35,6 +37,12 @@ async fn live_on(bundle: std::path::PathBuf) -> Live {
     let profile = Profile::create(root.path(), "max", false);
     let store = profile.dir.clone();
     let expected_account = profile.account().as_str().to_owned();
+    let identifiers = vec![
+        profile.email.clone(),
+        profile.organization.clone(),
+        profile.account_uuid.clone(),
+        profile.organization_uuid.clone(),
+    ];
     let rig = Rig::start_configured(|config| {
         let entry = config.providers.get_mut(PROFILE).unwrap();
         entry.backend = None;
@@ -49,7 +57,11 @@ async fn live_on(bundle: std::path::PathBuf) -> Live {
     profile.serve(&rig.mock);
     let ca = rig.dir.sockets().join("mock-ca.pem");
     sdk::redirect_live_launches_to(Some(LoopbackUpstream::new(rig.mock.addr, ca).unwrap()));
-    Live { rig, _root: root }
+    Live {
+        identifiers,
+        rig,
+        _root: root,
+    }
 }
 
 fn error_reason(events: &[Event]) -> String {
@@ -416,4 +428,59 @@ async fn managed_profile_runs_on_the_sdk(backend: Option<config::ProviderBackend
         sent,
         "the refusal reached no service"
     );
+}
+
+// Given: a profile on the production sign-in path (the host's redaction is on), whose first
+//        request makes the model call a tool the session does not have, again after each release
+// When: the third such batch in a row arrives
+// Then: the first two are held and released, the third ends the run with the fixed text, the
+//       reason code and the name; the diagnostics carry the name, and no identifier of the profile
+//       (email, organization, account UUIDs) is in a diagnostic, the reason or the stored history
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_names_its_reason_and_tool_and_nothing_of_the_profile() {
+    use claude_agent_sdk_support::outside_catalog::{
+        assert_reason_shape, details, outside_diagnostics,
+    };
+    let live = live().await;
+    let mut watch = live.rig.bus.subscribe();
+    let mut events = live.rig.bus.subscribe();
+    let mut diagnostics = live.rig.bus.subscribe();
+    let run = live.rig.chat("sdk-outside-live", "first question");
+    assert_eq!(settled(&mut events, run).await, AgentRunPhase::Waiting);
+    live.rig
+        .runtime
+        .send_message(
+            run,
+            r#"go [after-rejection:!GetTask] [call-tool:!GetTask:{"id":"1"}]"#.into(),
+        )
+        .unwrap();
+    assert_eq!(settled(&mut events, run).await, AgentRunPhase::Error);
+    live.rig.settle().await;
+    let seen = watch.drain_pending_snapshot();
+    let reason = error_reason(&seen);
+    assert_reason_shape(&reason, "consecutive_limit", "GetTask", false);
+    let diagnostics = outside_diagnostics(&mut diagnostics, run);
+    let details = details(&diagnostics);
+    assert_eq!(details.len(), 3, "{details:?}");
+    assert!(details[0].starts_with("outcome=held "), "{details:?}");
+    assert!(details[1].starts_with("outcome=held "), "{details:?}");
+    assert!(
+        details[2].starts_with("outcome=refused reason=consecutive_limit "),
+        "{details:?}"
+    );
+    assert!(
+        details.iter().all(|detail| detail.contains("bare:GetTask")),
+        "{details:?}"
+    );
+    let (shown, saved) = shown_and_saved(&live, run, &seen);
+    for identifier in &live.identifiers {
+        for (place, text) in [
+            ("events", &shown),
+            ("saved record", &saved),
+            ("diagnostics", &details.join("\n")),
+            ("reason", &reason),
+        ] {
+            assert!(!text.contains(identifier), "{place} holds {identifier}");
+        }
+    }
 }

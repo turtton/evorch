@@ -1337,13 +1337,16 @@ async fn run_step(
         }
         taken => taken,
     };
-    // A rejected tool batch may be held only on a session that was the run's before this request
-    // and stays it: not a new, resumed or moved one.
-    let mut live = matches!(taken, Taken::Session(_));
+    // How the session came to serve this request decides what a rejected tool batch needs
+    // before it may be held (see [`HoldFacts::blocks`]).
+    let mut opened = match &taken {
+        Taken::Session(_) => Opened::Taken,
+        Taken::Absent => Opened::Started,
+    };
     let mut session = match taken {
         Taken::Session(session) => {
             if member_switch(step, &session, &system_digest, &catalog_digest)? {
-                live = false;
+                opened = Opened::Moved;
                 if session.held.is_some() {
                     return Err(unavailable(REJECTION_NOT_RELEASED).into());
                 }
@@ -1430,13 +1433,32 @@ async fn run_step(
     };
     let first_request = unsent.is_some();
     let ground = RefusalGround::of(&session, &plan.input);
-    let hold = live
-        && release.is_none()
-        && unsent.is_none()
-        && session.started.is_none()
-        && session.sdk.is_some()
-        && matches!(plan.input, Input::Turn { .. })
-        && rejection::recognizes(session.bridge().identity());
+    let facts = HoldFacts {
+        origin: origin_of(
+            opened,
+            first_request,
+            session.started_empty && session.history.is_empty() && session.turns == 0,
+        ),
+        input: match (&plan.input, release.is_some()) {
+            (_, true) => InputKind::Release,
+            (Input::Turn { .. }, false) => InputKind::Turn,
+            (Input::Results { .. }, false) => InputKind::Results,
+        },
+        position: match (&session.sdk, session.turn_base()) {
+            (Some(_), _) => Position::Confirmed,
+            (None, Some(_)) => Position::Empty,
+            (None, None) => Position::None,
+        },
+        streak: release.as_ref().map_or(0, |held| held.streak),
+        catalog_change: session.transition.as_ref().is_some_and(catalog_changed)
+            || step
+                .boundary
+                .as_ref()
+                .and_then(ClaimedBoundary::restart_tool_change)
+                .is_some(),
+        boundary_unacked: !first_request && session.started.is_some(),
+        pinned: rejection::recognizes(session.bridge().identity()),
+    };
     let mut outstanding = Vec::new();
     let mut awaiting_input = None;
     let mut images = ImageWatch::new(&step.run_id, step.event_bus.clone());
@@ -1487,7 +1509,11 @@ async fn run_step(
             session_id: &session_id,
             billing_stop: matches!(step.settings.launch, SdkLaunch::Live { .. }),
             tools: &step.tools,
-            hold,
+            foreign: ForeignPolicy {
+                facts,
+                catalog_digest: &catalog_digest,
+                bus: step.event_bus.as_deref(),
+            },
         },
         outstanding,
         awaiting_input,
@@ -3415,9 +3441,389 @@ struct PumpFor<'a> {
     billing_stop: bool,
     /// The host catalog: what a call must name to be a call of the host.
     tools: &'a [crate::ToolSpec],
-    /// Whether a batch entirely outside the catalog may be held for release (all of D3 holds). When
-    /// it may not, such a batch ends the step with an error.
-    hold: bool,
+    /// What a batch entirely outside the catalog meets: it is held for its one release when
+    /// nothing in [`HoldFacts::blocks`] stands in the way, and ends the step otherwise.
+    foreign: ForeignPolicy<'a>,
+}
+
+/// How the session that serves a request came to be the run's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// The run's own live session, as the previous request left it.
+    Taken,
+    /// Started or resumed for this request.
+    Started,
+    /// Moved to another member of the same profile for this request.
+    Moved,
+}
+
+/// What the session the request runs on is, for a rejected batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Live,
+    /// A session this process started from nothing for the run's first request.
+    Fresh,
+    /// Resumed from the run's record (after a restart or a catalog boundary).
+    Resumed,
+    Moved,
+    /// The first request (B) of a session that took the run over at a summary boundary.
+    Boundary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Turn,
+    Results,
+    /// The one release of a held rejected batch.
+    Release,
+}
+
+/// The SDK position the request starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Confirmed,
+    /// The empty position of a session that has not taken a request.
+    Empty,
+    None,
+}
+
+/// Why a batch outside the catalog is not held. The order is the priority: the first one is
+/// what the run's terminal reason names, the diagnostic names all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldBlock {
+    UnverifiedBuild,
+    CatalogChange,
+    BoundaryUnconfirmed,
+    NoConfirmedPosition,
+    ConsecutiveLimit,
+}
+
+impl HoldBlock {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::UnverifiedBuild => "unverified_build",
+            Self::CatalogChange => "catalog_change",
+            Self::BoundaryUnconfirmed => "boundary_unconfirmed",
+            Self::NoConfirmedPosition => "no_confirmed_position",
+            Self::ConsecutiveLimit => "consecutive_limit",
+        }
+    }
+}
+
+/// The most batches outside the catalog the host holds in a row: the release of the last of them
+/// is the last request the CLI is let go with, and a batch after it ends the step.
+const MAX_RELEASES_IN_ROW: u8 = 2;
+
+/// Everything a batch outside the catalog is judged by, read when the request is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HoldFacts {
+    origin: Origin,
+    input: InputKind,
+    position: Position,
+    /// The batches in a row held before this request (the one a release answers counts).
+    streak: u8,
+    /// The session was opened across a boundary that changed the tool catalog.
+    catalog_change: bool,
+    /// The first answer of a boundary session was sent and the host has not confirmed it saved.
+    boundary_unacked: bool,
+    /// The session runs exactly the build whose handling of a rejected batch was verified.
+    pinned: bool,
+}
+
+fn origin_of(opened: Opened, first_request: bool, never_sent: bool) -> Origin {
+    if first_request {
+        Origin::Boundary
+    } else if opened == Opened::Moved {
+        Origin::Moved
+    } else if opened == Opened::Started && never_sent {
+        Origin::Fresh
+    } else if opened == Opened::Taken {
+        Origin::Live
+    } else {
+        Origin::Resumed
+    }
+}
+
+impl HoldFacts {
+    /// Everything that stands in the way of holding the batch, in priority order (empty: it may
+    /// be held). The host's own gates (the pin, the confirmed position, the recorded catalog
+    /// change, B's confirmation) are what the CLI's rejection is trusted under.
+    fn blocks(&self) -> Vec<HoldBlock> {
+        let mut blocks = Vec::new();
+        if !self.pinned {
+            blocks.push(HoldBlock::UnverifiedBuild);
+        }
+        if self.origin != Origin::Live && self.catalog_change {
+            blocks.push(HoldBlock::CatalogChange);
+        }
+        if self.boundary_unacked {
+            blocks.push(HoldBlock::BoundaryUnconfirmed);
+        }
+        let positioned = match (self.origin, self.input) {
+            (Origin::Live, InputKind::Turn) => self.position == Position::Confirmed,
+            (Origin::Live, InputKind::Results | InputKind::Release) => true,
+            (Origin::Fresh | Origin::Boundary, InputKind::Turn) => {
+                matches!(self.position, Position::Confirmed | Position::Empty)
+            }
+            (Origin::Resumed | Origin::Moved, InputKind::Turn) => {
+                self.position == Position::Confirmed
+            }
+            _ => false,
+        };
+        if !positioned {
+            blocks.push(HoldBlock::NoConfirmedPosition);
+        }
+        if self.input == InputKind::Release && self.streak >= MAX_RELEASES_IN_ROW {
+            blocks.push(HoldBlock::ConsecutiveLimit);
+        }
+        blocks
+    }
+
+    /// The streak of the batch held for this request, this one included.
+    fn next_streak(&self) -> u8 {
+        match self.input {
+            InputKind::Release => self.streak.saturating_add(1),
+            _ => 1,
+        }
+    }
+}
+
+/// Whether a boundary the session was continued through changed its tool catalog. Conservative: a
+/// host summary that names no catalog and records no digest to compare is not taken for a change.
+fn catalog_changed(transition: &store::Transition) -> bool {
+    match transition.method {
+        store::Method::ResumeCurrentCatalog => true,
+        store::Method::ResumeNewMember => false,
+        store::Method::HostSummary => {
+            transition.old_catalog.is_some()
+                || transition.new_catalog.is_some()
+                || (!transition.old_catalog_digest.is_empty()
+                    && transition.old_catalog_digest != transition.new_catalog_digest)
+        }
+    }
+}
+
+/// What the pump needs to judge, report and end a batch outside the catalog.
+struct ForeignPolicy<'a> {
+    facts: HoldFacts,
+    catalog_digest: &'a str,
+    bus: Option<&'a EventBus>,
+}
+
+/// The CLI's own built-in tool names, which are never the host's: a label for the diagnostic and
+/// nothing else.
+const BUILTIN_TOOLS: &[&str] = &[
+    "Agent",
+    "Bash",
+    "BashOutput",
+    "Edit",
+    "ExitPlanMode",
+    "Glob",
+    "Grep",
+    "KillShell",
+    "LS",
+    "MultiEdit",
+    "NotebookEdit",
+    "NotebookRead",
+    "Read",
+    "SlashCommand",
+    "Skill",
+    "Task",
+    "TodoRead",
+    "TodoWrite",
+    "WebFetch",
+    "WebSearch",
+    "Write",
+];
+/// The longest name a diagnostic carries, and the longest the run's terminal reason does.
+const DIAGNOSTIC_NAME_BYTES: usize = 64;
+const TERMINAL_NAME_CHARS: usize = 24;
+/// How many calls of a batch a diagnostic names.
+const DIAGNOSTIC_CALLS: usize = 8;
+/// The room the names of a terminal reason have (including the count of the omitted ones).
+const TERMINAL_NAMES_CHARS: usize = 35;
+
+/// A tool name as a diagnostic may carry it: what looks like a credential is hidden, anything
+/// outside `[A-Za-z0-9_.:-]` becomes `?`, and a long name is cut (`~` marks the cut).
+fn safe_name(name: &str) -> String {
+    if secret_guard::SecretRedactor::from_env()
+        .detect(name)
+        .is_some()
+    {
+        return "[redacted]".to_owned();
+    }
+    let mut clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-') {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if clean.len() > DIAGNOSTIC_NAME_BYTES {
+        clean.truncate(DIAGNOSTIC_NAME_BYTES - 1);
+        clean.push('~');
+    }
+    clean
+}
+
+/// [`safe_name`] cut to what the run's terminal reason has room for.
+fn terminal_name(name: &str) -> String {
+    let mut clean = safe_name(name);
+    if clean.chars().count() > TERMINAL_NAME_CHARS {
+        clean.truncate(TERMINAL_NAME_CHARS - 1);
+        clean.push('~');
+    }
+    clean
+}
+
+/// What a name outside the catalog looks like, as a closed vocabulary.
+fn name_class(name: &str, tools: &[crate::ToolSpec]) -> &'static str {
+    if BUILTIN_TOOLS.contains(&name) {
+        "builtin"
+    } else if name.starts_with(convert::TOOL_PREFIX) {
+        "host_ns"
+    } else if tools.iter().any(|tool| tool.name == name) {
+        "bare_catalog"
+    } else if tools
+        .iter()
+        .any(|tool| tool.name.eq_ignore_ascii_case(name))
+    {
+        "case_variant"
+    } else if name.starts_with("mcp__") {
+        "other_mcp"
+    } else {
+        "bare"
+    }
+}
+
+/// The run's terminal reason for a batch outside the catalog that is not held: the fixed text,
+/// then the reason (the first of `blocks`), then the names (cut short, with the count of those
+/// left out). At most 160 characters, so that the reason and the first name survive the length
+/// the runtime allows a failure of a model call.
+fn outside_catalog_error(blocks: &[HoldBlock], calls: &[convert::ForeignCall]) -> ProviderError {
+    let reason = blocks.first().map_or("none", |block| block.code());
+    let names: Vec<String> = calls.iter().map(|call| terminal_name(&call.name)).collect();
+    let more = |omitted: usize| {
+        if omitted == 0 {
+            String::new()
+        } else {
+            format!(", +{omitted} more")
+        }
+    };
+    let mut shown = 1_usize;
+    while shown < names.len() {
+        let joined: usize = names[..=shown]
+            .iter()
+            .map(|name| name.chars().count() + 2)
+            .sum::<usize>()
+            - 2;
+        if joined + more(names.len() - shown - 1).len() > TERMINAL_NAMES_CHARS {
+            break;
+        }
+        shown += 1;
+    }
+    let suffix = more(names.len().saturating_sub(shown));
+    let mut listed = names.iter().take(shown).cloned().collect::<Vec<_>>();
+    if let Some(first) = listed.first_mut() {
+        let room = TERMINAL_NAMES_CHARS.saturating_sub(suffix.len());
+        if shown == 1 && first.chars().count() > room && room > 1 {
+            *first = first.chars().take(room - 1).collect::<String>() + "~";
+        }
+    }
+    unavailable(format!(
+        "{OUTSIDE_CATALOG} (reason={reason}; calls={}{suffix})",
+        listed.join(", ")
+    ))
+}
+
+/// The one line a diagnostic of a batch outside the catalog carries: a closed vocabulary and
+/// sanitised names, never an input, a call ID or a word of the conversation.
+fn foreign_detail(
+    outcome: &str,
+    policy: &ForeignPolicy<'_>,
+    blocks: &[HoldBlock],
+    calls: &[convert::ForeignCall],
+    tools: &[crate::ToolSpec],
+) -> String {
+    let facts = &policy.facts;
+    let reason = if blocks.is_empty() {
+        "none".to_owned()
+    } else {
+        blocks
+            .iter()
+            .map(|block| block.code())
+            .collect::<Vec<_>>()
+            .join("+")
+    };
+    let streak = if outcome == "held" {
+        facts.next_streak()
+    } else {
+        facts.streak
+    };
+    let mut detail = format!(
+        "outcome={outcome} reason={reason} origin={} input={} position={} streak={streak} build={} catalog={} tools={} calls={}",
+        match facts.origin {
+            Origin::Live => "live",
+            Origin::Fresh => "fresh",
+            Origin::Resumed => "resumed",
+            Origin::Moved => "moved",
+            Origin::Boundary => "boundary",
+        },
+        match facts.input {
+            InputKind::Turn => "turn",
+            InputKind::Results => "results",
+            InputKind::Release => "release",
+        },
+        match facts.position {
+            Position::Confirmed => "confirmed",
+            Position::Empty => "empty",
+            Position::None => "none",
+        },
+        if facts.pinned { "pinned" } else { "unpinned" },
+        policy.catalog_digest.chars().take(12).collect::<String>(),
+        tools.len(),
+        calls.len(),
+    );
+    for (index, call) in calls.iter().take(DIAGNOSTIC_CALLS).enumerate() {
+        detail.push_str(&format!(
+            " call{}={}:{}",
+            index + 1,
+            name_class(&call.name, tools),
+            safe_name(&call.name)
+        ));
+    }
+    if calls.len() > DIAGNOSTIC_CALLS {
+        detail.push_str(&format!(" more={}", calls.len() - DIAGNOSTIC_CALLS));
+    }
+    detail
+}
+
+/// Tells the user that a batch outside the catalog was held or ended the step. A diagnostic
+/// event and a log line, never part of anything the model reads.
+fn report_foreign(
+    run_id: &str,
+    policy: &ForeignPolicy<'_>,
+    outcome: &str,
+    blocks: &[HoldBlock],
+    calls: &[convert::ForeignCall],
+    tools: &[crate::ToolSpec],
+) {
+    let detail = foreign_detail(outcome, policy, blocks, calls, tools);
+    tracing::warn!(run = run_id, %detail, "a Claude Agent SDK batch outside the host catalog");
+    if let Some(bus) = policy.bus {
+        bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+            source: "providers.claude_agent_sdk".into(),
+            severity: event_bus::DiagnosticSeverity::Warning,
+            code: event_bus::event::diagnostic_codes::PROVIDER_TOOL_OUTSIDE_CATALOG.into(),
+            detail,
+            run_id: Some(run_id.to_owned()),
+            thread_id: None,
+            call_id: None,
+        }));
+    }
 }
 
 /// A rejected batch whose result the bridge has yet to report: nothing but that report (and the
@@ -3441,6 +3847,7 @@ fn held_from_report(
     turn_id: Option<String>,
     message_id: &str,
     reported: Vec<protocol::RejectedCall>,
+    streak: u8,
 ) -> Result<(convert::Step, rejection::HeldRejection), ProviderError> {
     let AwaitingRejection {
         message_id: expected_message,
@@ -3473,6 +3880,7 @@ fn held_from_report(
         message_id: expected_message,
         calls,
         fence: None,
+        streak,
     };
     Ok((step, held))
 }
@@ -3491,7 +3899,7 @@ async fn pump(
         session_id,
         billing_stop,
         tools,
-        hold,
+        foreign,
     } = whose;
     let mut awaiting: Option<AwaitingRejection> = None;
     let mut finished: Option<convert::Step> = None;
@@ -3541,7 +3949,14 @@ async fn pump(
                     message_id,
                     calls,
                 } => {
-                    let (step, held) = held_from_report(wait, turn_id, &message_id, calls)?;
+                    let (step, held) = held_from_report(
+                        wait,
+                        turn_id,
+                        &message_id,
+                        calls,
+                        foreign.facts.next_streak(),
+                    )?;
+                    report_foreign(run_id, &foreign, "held", &[], &step.foreign, tools);
                     return Ok(Done {
                         response: step.response,
                         calls: Vec::new(),
@@ -3588,8 +4003,10 @@ async fn pump(
                 }
                 let step = convert::step_of_run(&content, stop_reason.as_deref(), &usage, tools)?;
                 if !step.foreign.is_empty() {
-                    if !hold {
-                        return Err(unavailable(OUTSIDE_CATALOG).into());
+                    let blocks = foreign.facts.blocks();
+                    if !blocks.is_empty() {
+                        report_foreign(run_id, &foreign, "refused", &blocks, &step.foreign, tools);
+                        return Err(outside_catalog_error(&blocks, &step.foreign).into());
                     }
                     images.finish();
                     awaiting = Some(AwaitingRejection {
@@ -4605,5 +5022,345 @@ mod tests {
             error,
             ProviderError::Request("video_read: declaration_unsupported".into())
         );
+    }
+
+    fn facts(origin: Origin, input: InputKind, position: Position) -> HoldFacts {
+        HoldFacts {
+            origin,
+            input,
+            position,
+            streak: if input == InputKind::Release { 1 } else { 0 },
+            catalog_change: false,
+            boundary_unacked: false,
+            pinned: true,
+        }
+    }
+
+    // Given: every origin, input and position a request can have
+    // When: the host judges whether a batch outside the catalog may be held
+    // Then: exactly the combinations of the design may, and the live turn after a confirmed
+    // position is as it was before this change.
+    #[test]
+    fn a_batch_outside_the_catalog_is_held_only_where_the_design_says() {
+        use InputKind::{Release, Results, Turn};
+        use Origin::{Boundary, Fresh, Live, Moved, Resumed};
+        use Position::{Confirmed, Empty};
+        let holds = |origin, input, position| facts(origin, input, position).blocks().is_empty();
+        let allowed = [
+            (Live, Turn, Confirmed),
+            (Live, Results, Position::None),
+            (Live, Release, Position::None),
+            (Fresh, Turn, Empty),
+            (Fresh, Turn, Confirmed),
+            (Resumed, Turn, Confirmed),
+            (Moved, Turn, Confirmed),
+            (Boundary, Turn, Empty),
+            (Boundary, Turn, Confirmed),
+        ];
+        for origin in [Live, Fresh, Resumed, Moved, Boundary] {
+            for input in [Turn, Results, Release] {
+                for position in [Confirmed, Empty, Position::None] {
+                    let expected = allowed.contains(&(origin, input, position))
+                        || (origin == Live && matches!(input, Results | Release));
+                    assert_eq!(
+                        holds(origin, input, position),
+                        expected,
+                        "{origin:?} {input:?} {position:?}"
+                    );
+                }
+            }
+        }
+        // The old condition for the live turn: a confirmed position and the verified build.
+        for (position, pinned) in [
+            (Confirmed, true),
+            (Confirmed, false),
+            (Empty, true),
+            (Position::None, true),
+        ] {
+            let mut live = facts(Live, Turn, position);
+            live.pinned = pinned;
+            let old = position == Confirmed && pinned;
+            assert_eq!(live.blocks().is_empty(), old);
+        }
+    }
+
+    // Given: a catalog change, an unconfirmed boundary answer, an unverified build or the third
+    // batch in a row
+    // When: the batch is judged
+    // Then: it is not held, every reason is named in priority order, and a recorded catalog change
+    // does not matter to a live session.
+    #[test]
+    fn what_stands_in_the_way_is_named_in_priority_order() {
+        let mut every = facts(Origin::Resumed, InputKind::Release, Position::Confirmed);
+        every.pinned = false;
+        every.catalog_change = true;
+        every.boundary_unacked = true;
+        every.streak = MAX_RELEASES_IN_ROW;
+        assert_eq!(
+            every.blocks(),
+            [
+                HoldBlock::UnverifiedBuild,
+                HoldBlock::CatalogChange,
+                HoldBlock::BoundaryUnconfirmed,
+                HoldBlock::NoConfirmedPosition,
+                HoldBlock::ConsecutiveLimit,
+            ]
+        );
+        let mut change = facts(Origin::Boundary, InputKind::Turn, Position::Empty);
+        change.catalog_change = true;
+        assert_eq!(change.blocks(), [HoldBlock::CatalogChange]);
+        change.origin = Origin::Live;
+        change.position = Position::Confirmed;
+        assert!(change.blocks().is_empty(), "a live session ignores it");
+        let mut unacked = facts(Origin::Live, InputKind::Turn, Position::Confirmed);
+        unacked.boundary_unacked = true;
+        assert_eq!(unacked.blocks(), [HoldBlock::BoundaryUnconfirmed]);
+        let mut row = facts(Origin::Live, InputKind::Release, Position::None);
+        assert!(row.blocks().is_empty(), "the second batch is held");
+        assert_eq!(row.next_streak(), 2);
+        row.streak = 2;
+        assert_eq!(row.blocks(), [HoldBlock::ConsecutiveLimit]);
+        assert_eq!(
+            facts(Origin::Live, InputKind::Results, Position::None).next_streak(),
+            1
+        );
+    }
+
+    // Given: how a session came to serve the request
+    // When: its origin is read
+    // Then: a boundary's first request wins, then a move, and a session this process started from
+    // nothing is fresh only when it has taken no request.
+    #[test]
+    fn the_origin_of_a_session_follows_how_it_was_opened() {
+        assert_eq!(origin_of(Opened::Taken, false, false), Origin::Live);
+        assert_eq!(origin_of(Opened::Taken, true, false), Origin::Boundary);
+        assert_eq!(origin_of(Opened::Started, true, true), Origin::Boundary);
+        assert_eq!(origin_of(Opened::Moved, false, false), Origin::Moved);
+        assert_eq!(origin_of(Opened::Started, false, true), Origin::Fresh);
+        assert_eq!(origin_of(Opened::Started, false, false), Origin::Resumed);
+        assert_eq!(origin_of(Opened::Taken, false, true), Origin::Live);
+    }
+
+    fn transition(
+        method: store::Method,
+        old_catalog: Option<&str>,
+        old_digest: &str,
+        new_digest: &str,
+    ) -> store::Transition {
+        store::Transition {
+            boundary_id: "b".into(),
+            method,
+            reasons: Vec::new(),
+            old_build: None,
+            new_build: None,
+            old_catalog: old_catalog.map(str::to_owned),
+            new_catalog: None,
+            old_catalog_digest: old_digest.into(),
+            new_catalog_digest: new_digest.into(),
+            session_id: "s".into(),
+            host_messages: 0,
+            sdk_entries: None,
+            member: None,
+            old_model: None,
+            new_model: None,
+            old_system_digest: None,
+            new_system_digest: None,
+            replaced: None,
+            checkpoint: None,
+            finding: None,
+        }
+    }
+
+    // Given: the transitions a session can be opened across
+    // When: they are read for a catalog change
+    // Then: a current-catalog resume and a host summary that names or differs in its catalog are
+    // changes; a member switch and a summary of the same catalog are not.
+    #[test]
+    fn only_a_recorded_catalog_difference_is_a_catalog_change() {
+        use store::Method::{HostSummary, ResumeCurrentCatalog, ResumeNewMember};
+        assert!(catalog_changed(&transition(
+            ResumeCurrentCatalog,
+            None,
+            "c",
+            "c"
+        )));
+        assert!(!catalog_changed(&transition(
+            ResumeNewMember,
+            None,
+            "c",
+            "d"
+        )));
+        assert!(!catalog_changed(&transition(HostSummary, None, "c", "c")));
+        assert!(!catalog_changed(&transition(HostSummary, None, "", "c")));
+        assert!(catalog_changed(&transition(HostSummary, None, "c", "d")));
+        assert!(catalog_changed(&transition(
+            HostSummary,
+            Some("x"),
+            "c",
+            "c"
+        )));
+    }
+
+    fn foreign_call(name: &str) -> convert::ForeignCall {
+        convert::ForeignCall {
+            id: "toolu_secret_id".into(),
+            name: name.into(),
+            input: json!({"path": "/secret/input"}),
+        }
+    }
+
+    fn tool(name: &str) -> crate::ToolSpec {
+        crate::ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            description_overridden: false,
+            codex_nullable_closed_v1: false,
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    // Given: names of every kind, a credential-shaped name, a non-ASCII name and a long one
+    // When: they are classified and sanitised for a diagnostic
+    // Then: each class is as named, nothing outside `[A-Za-z0-9_.:-]` survives, a credential is
+    // hidden, the cuts are marked, and no input or call ID is in the line.
+    #[test]
+    fn names_are_classified_and_sanitised() {
+        let tools = [tool("GetTask"), tool("read_file")];
+        for (name, class) in [
+            ("Bash", "builtin"),
+            ("mcp__evorch__Nope", "host_ns"),
+            ("GetTask", "bare_catalog"),
+            ("gettask", "case_variant"),
+            ("mcp__other__x", "other_mcp"),
+            ("Unknown", "bare"),
+        ] {
+            assert_eq!(name_class(name, &tools), class, "{name}");
+        }
+        let credential = format!("sk-{}", "Ab9xQ".repeat(6));
+        assert_eq!(safe_name(&credential), "[redacted]");
+        assert_eq!(safe_name("日本語 tool/x"), "????tool?x");
+        let long = "a".repeat(200);
+        assert_eq!(safe_name(&long).len(), DIAGNOSTIC_NAME_BYTES);
+        assert!(safe_name(&long).ends_with('~'));
+        assert_eq!(terminal_name(&long).chars().count(), TERMINAL_NAME_CHARS);
+        assert!(terminal_name(&long).ends_with('~'));
+        assert_eq!(terminal_name("GetTask"), "GetTask");
+
+        let policy = ForeignPolicy {
+            facts: facts(Origin::Fresh, InputKind::Turn, Position::Empty),
+            catalog_digest: "0123456789abcdef",
+            bus: None,
+        };
+        let calls = [
+            foreign_call("GetTask"),
+            foreign_call(&credential),
+            foreign_call("日本語"),
+        ];
+        let line = foreign_detail("held", &policy, &[], &calls, &tools);
+        assert_eq!(
+            line,
+            "outcome=held reason=none origin=fresh input=turn position=empty streak=1 build=pinned \
+             catalog=0123456789ab tools=2 calls=3 call1=bare_catalog:GetTask \
+             call2=bare:[redacted] call3=bare:???"
+        );
+        for secret in ["toolu_secret_id", "/secret/input", credential.as_str()] {
+            assert!(!line.contains(secret), "{line}");
+        }
+        let many: Vec<_> = (0..12).map(|n| foreign_call(&format!("t{n}"))).collect();
+        let line = foreign_detail(
+            "refused",
+            &policy,
+            &[HoldBlock::ConsecutiveLimit],
+            &many,
+            &tools,
+        );
+        assert!(line.contains("reason=consecutive_limit"), "{line}");
+        assert!(line.contains(" call8=bare:t7 more=4"), "{line}");
+        assert!(!line.contains("call9="), "{line}");
+    }
+
+    /// The text the run ends with for a provider error, as the runtime composes it for one
+    /// failed attempt: the fixed prefix, the profile and the model, then the error's display.
+    fn composed(profile: usize, model: usize, error: &ProviderError) -> String {
+        format!(
+            "モデル呼び出しに失敗しました: profile={} model={}: {error}",
+            "p".repeat(profile),
+            "m".repeat(model)
+        )
+    }
+
+    // Given: batches of one, eight and 1,200 calls with 64-character names, for every reason
+    // When: the run's terminal reason is built, also through the first request of a boundary
+    // Then: the provider's text keeps the reason before the names and the first name within 160
+    // characters, the display within 202 (366 for a boundary with a 40-character checkpoint), and
+    // the whole composed text within 500 characters under the premises of the design.
+    #[test]
+    fn the_provider_message_keeps_reason_and_a_name_within_its_budget() {
+        let key = intent::IntentKey::of(&"c".repeat(40), &[], &[]);
+        let all = [
+            HoldBlock::UnverifiedBuild,
+            HoldBlock::CatalogChange,
+            HoldBlock::BoundaryUnconfirmed,
+            HoldBlock::NoConfirmedPosition,
+            HoldBlock::ConsecutiveLimit,
+        ];
+        assert_eq!(OUTSIDE_CATALOG.len(), 86);
+        for count in [1_usize, 8, 1200] {
+            for block in all {
+                let calls: Vec<_> = (0..count)
+                    .map(|n| foreign_call(&format!("{n:0>64}")))
+                    .collect();
+                let error = outside_catalog_error(&[block, HoldBlock::ConsecutiveLimit], &calls);
+                let shown = error.to_string();
+                let message = shown
+                    .strip_prefix("request failed: Claude Agent SDK backend: ")
+                    .expect("the display prefix");
+                assert!(message.chars().count() <= 160, "{message}");
+                assert_eq!(shown.chars().count(), 42 + message.chars().count());
+                assert!(shown.chars().count() <= 202, "{shown}");
+                let reason = message.find(&format!("reason={}", block.code())).unwrap();
+                let names = message.find("calls=").unwrap();
+                assert!(reason < names, "{message}");
+                let first = terminal_name(&calls[0].name);
+                let first = if message.contains(&first) {
+                    first
+                } else {
+                    // A very long omitted count shortens the first name once more.
+                    first.chars().take(20).collect()
+                };
+                assert!(message.contains(&first), "{message}");
+                if count > 1 {
+                    let tail = message.split("calls=").nth(1).unwrap();
+                    assert!(tail.contains(" more)"), "{message}");
+                }
+                // Through the first request of a boundary: the unknown-outcome wrapper.
+                let wrapped = first_request_error(Some(&key), error).to_string();
+                assert!(wrapped.chars().count() <= 366, "{wrapped}");
+                let whole = composed(
+                    50,
+                    51,
+                    &first_request_error(Some(&key), outside_catalog_error(&[block], &calls)),
+                );
+                assert!(
+                    whole.chars().count() <= 500,
+                    "{} {whole}",
+                    whole.chars().count()
+                );
+                assert!(
+                    whole.contains(block.code()) && whole.contains(&first),
+                    "{whole}"
+                );
+                let plain = composed(116, 116, &outside_catalog_error(&[block], &calls));
+                assert!(
+                    plain.chars().count() <= 500,
+                    "{} {plain}",
+                    plain.chars().count()
+                );
+                assert!(
+                    plain.contains(block.code()) && plain.contains(&first),
+                    "{plain}"
+                );
+            }
+        }
     }
 }

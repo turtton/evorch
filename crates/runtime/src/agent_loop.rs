@@ -2272,13 +2272,26 @@ impl LoopState {
             }
             let has_tool_uses = !tool_uses.is_empty();
             let continues = has_tool_uses || rejection.is_some();
-            // The response that continues a released pair is committed whole or not at all, and a
-            // history that repeats a call ID would answer two calls with one result.
-            if releasing {
-                let mut seen = std::collections::HashSet::new();
-                if tool_uses.iter().any(|(id, _, _)| !seen.insert(id.as_str())) {
+            // Every call of an SDK response is checked before anything runs or is recorded: a call
+            // ID repeated within the response, or one the history already used, would answer two
+            // calls with one result. The response that continues a released pair is committed
+            // whole or not at all.
+            if (sdk_answered.is_some() || releasing) && !tool_uses.is_empty() {
+                let reused = {
+                    let used = crate::sdk_rejection::used_ids(&self.context.messages);
+                    let mut seen = std::collections::HashSet::new();
+                    tool_uses
+                        .iter()
+                        .any(|(id, _, _)| !seen.insert(id.as_str()) || used.contains(id.as_str()))
+                };
+                if reused {
                     self.finish_error(
-                        crate::sdk_rejection::SDK_RELEASE_DUPLICATE_TOOL_ID.to_owned(),
+                        if releasing {
+                            crate::sdk_rejection::SDK_RELEASE_DUPLICATE_TOOL_ID
+                        } else {
+                            crate::sdk_rejection::SDK_REUSED_TOOL_ID
+                        }
+                        .to_owned(),
                     );
                     return;
                 }

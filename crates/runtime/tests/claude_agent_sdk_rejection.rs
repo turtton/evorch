@@ -7,78 +7,22 @@ mod claude_agent_sdk_support;
 #[path = "../../providers/tests/claude_agent_sdk_bridge/profile.rs"]
 mod profile;
 
-use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
+use claude_agent_sdk_support::mock::Recorded;
+use claude_agent_sdk_support::no_boundary::owner_of;
 use claude_agent_sdk_support::no_boundary::stored_messages;
+use claude_agent_sdk_support::outside_catalog::{
+    assert_continues, assert_continues_with, assert_identity, assert_no_diag_in_wire,
+    assert_pairs_kept, assert_reason_shape, assert_resumes, assert_resumes_with, blocks, continues,
+    details, host_affinity, observed, outside, outside_diagnostics, pair_broken, reserved_pairs,
+    run_diagnostics,
+};
 use claude_agent_sdk_support::*;
 use event_bus::AgentRunPhase;
 use providers::provider::claude_agent_sdk as sdk;
 use runtime::RunId;
 use serde_json::Value;
 
-/// The counting tolerance of ADR 0048: a follow-up may read this many tokens less than the
-/// previous turn's whole input.
-const TOLERANCE_TOKENS: usize = 32;
-
-fn continues(previous: &Recorded, next: &Recorded) -> bool {
-    next.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= previous.prompt_bytes
-}
-
 const PREFIX: &str = "<tool_use_error>Error: No such tool available: ";
-
-fn blocks<'a>(message: &'a Value, kind: &str) -> Vec<&'a Value> {
-    message["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|block| block["type"] == kind)
-        .collect()
-}
-
-/// Why the wire of `request` does not carry the stored pair as it was recorded, if it does not:
-/// the call and its result answer each other by the stored ID, the call keeps its input, and the
-/// result is an error whose whole text is the stored text. Read from the request body, not from
-/// the mock's summary of it.
-fn pair_broken(request: &Recorded, id: &str, input: &Value, text: &str) -> Option<String> {
-    let mut calls = Vec::new();
-    let mut results = Vec::new();
-    for message in &continuity::host_messages(request) {
-        for block in message["content"].as_array().into_iter().flatten() {
-            match block["type"].as_str() {
-                Some("tool_use") if block["id"] == id => calls.push(block.clone()),
-                Some("tool_result") if block["tool_use_id"] == id => results.push(block.clone()),
-                _ => {}
-            }
-        }
-    }
-    let [call] = calls.as_slice() else {
-        return Some(format!("{} calls with the stored ID", calls.len()));
-    };
-    let [result] = results.as_slice() else {
-        return Some(format!("{} results with the stored ID", results.len()));
-    };
-    if call["input"] != *input {
-        return Some("the call's input changed".into());
-    }
-    if result["is_error"] != true {
-        return Some("the result is not an error".into());
-    }
-    let wire = match &result["content"] {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<String>(),
-        _ => String::new(),
-    };
-    // The stored text is kept whole and first. Only what Claude Code itself appends after it (its
-    // own `system-reminder` elements, which the SDK owns) may follow.
-    let kept = wire.strip_prefix(text).is_some_and(|rest| {
-        rest.is_empty()
-            || (rest.starts_with(&format!("\n\n{}", continuity::REMINDER_OPEN))
-                && rest.ends_with(continuity::REMINDER_CLOSE))
-    });
-    (!kept).then(|| format!("the result's text changed: {wire:?}"))
-}
 
 /// The stored pair of the one rejected batch: the call's ID and input, and the result's text.
 fn stored_pair(history: &[Value]) -> (String, Value, String) {
@@ -334,33 +278,6 @@ async fn input_that_arrives_during_the_release_waits_for_the_round_after_it() {
             .contains("late-marker-5150")
     );
     assert!(continues(&requests[2], &requests[3]));
-}
-
-// Given: a model that calls a tool the session does not have after a host tool's result
-// When: the CLI rejects it
-// Then: the run ends with the batch unanswered (it is outside the one case the host continues),
-// nothing is released, and no tool is dispatched for it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_rejected_batch_after_a_host_tool_is_not_continued() {
-    let rig = Rig::start().await.with_storage();
-    let mut events = rig.bus.subscribe();
-    let run = rig.chat("sdk-rejection-after-host", "first question");
-    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    rig.runtime
-        .send_message(
-            run,
-            format!(r#"go [then-foreign] [call-tool:{READ}:{{"path":"a.txt"}}]"#),
-        )
-        .unwrap();
-    let reason = ended_with(&mut events, run, AgentRunPhase::Error).await;
-    assert!(reason.contains("outside the host catalog"), "{reason}");
-    rig.settle().await;
-    // The opening, the host batch and the request after its result that called the foreign tool.
-    assert_eq!(rig.mock.requests().len(), 3, "the batch was never released");
-    assert_eq!(rig.executed.count(), 1, "only the host tool ran");
-    let history = serde_json::to_string(&stored_messages(&rig, run)).unwrap();
-    assert!(!history.contains("sdk_unavailable_tool"));
-    assert!(rig.children().is_empty());
 }
 
 // Given: a rejected batch whose one release request is answered with a 429
@@ -859,4 +776,678 @@ async fn a_rejected_batch_is_committed_once_released_once_and_the_chat_goes_on()
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A batch outside the catalog is held wherever the design says (ADR 0048, "Calls outside the
+// catalog"): the host records the CLI's own rejection, releases it once, and the chat goes on.
+// ---------------------------------------------------------------------------------------------
+
+/// A run on the rig whose bundle records what the MCP server saw, with a second subscriber that
+/// keeps every event for the diagnostics of the batch.
+struct Scenario {
+    rig: Rig,
+    events: event_bus::EventReceiver,
+    diagnostics: event_bus::EventReceiver,
+}
+
+impl Scenario {
+    async fn start() -> Self {
+        let rig = Rig::start_observing_mcp().await.with_storage();
+        let (events, diagnostics) = (rig.bus.subscribe(), rig.bus.subscribe());
+        Self {
+            rig,
+            events,
+            diagnostics,
+        }
+    }
+
+    async fn waiting(&mut self, run: RunId) {
+        until_phase(&mut self.events, run, AgentRunPhase::Waiting).await;
+    }
+
+    fn history(&self, run: RunId) -> Vec<Value> {
+        stored_messages(&self.rig, run)
+    }
+
+    fn copy(&self, run: RunId) -> std::path::PathBuf {
+        self.rig.copy_of(run).expect("the run's copy")
+    }
+
+    /// The run's binding record, as the SDK client keeps it with the run's copy.
+    fn binding(&self, run: RunId) -> Value {
+        serde_json::from_slice(&std::fs::read(self.copy(run).join("binding.json")).unwrap())
+            .unwrap()
+    }
+
+    /// The MCP server saw nothing of a batch outside the catalog: of the calls it received and
+    /// the ones it handled, only `host_calls` (by tool name) were host calls, and it was told to
+    /// let go `released` times.
+    fn assert_mcp(&self, run: RunId, host_calls: &[&str], released: usize) {
+        let copy = self.copy(run);
+        for file in ["mcp-received.jsonl", "mcp-calls.jsonl"] {
+            let seen = observed(&copy, file);
+            let names: Vec<&str> = seen
+                .iter()
+                .filter_map(|line| line["name"].as_str())
+                .collect();
+            assert_eq!(names, host_calls, "{file}: {seen:?}");
+        }
+        assert_eq!(observed(&copy, "mcp-released.jsonl").len(), released);
+        let lists = mcp_lists(&copy);
+        assert!(!lists.is_empty() && lists.iter().all(|list| *list == lists[0]));
+    }
+
+    /// The diagnostics of the batch so far, as their details.
+    fn diagnostic_details(&mut self, run: RunId) -> Vec<String> {
+        let diagnostics = outside_diagnostics(&mut self.diagnostics, run);
+        details(&diagnostics)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn stop(&mut self, run: RunId) {
+        self.rig
+            .runtime
+            .stop(run, runtime::StopScope::SelfOnly)
+            .unwrap();
+        until_phase(&mut self.events, run, AgentRunPhase::Stopped).await;
+        self.rig.settle().await;
+    }
+}
+
+// Given: a new session whose first request makes the model call a tool the session does not have
+// When: the CLI rejects it
+// Then: the host records the pair, releases it once, and the chat goes on: nothing is run or sent
+// to MCP, the wire keeps every earlier input (and the stored pair) as a prefix and reads it back
+// from the cache, the identity is the run's, and the chat resumes from its own copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_on_a_new_session_is_held_and_released_once() {
+    let mut t = Scenario::start().await;
+    let run = t.rig.chat("sdk-outside-fresh", CALL);
+    t.waiting(run).await;
+    assert_eq!(t.rig.executed.count(), 0, "nothing is dispatched");
+    let pairs = reserved_pairs(&t.history(run));
+    assert_eq!(pairs.len(), 1, "one pair, from the CLI's own text");
+    assert!(pairs[0].2.starts_with(PREFIX), "{pairs:?}");
+    t.assert_mcp(run, &[], 1);
+    t.rig
+        .runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    t.waiting(run).await;
+    let wire = t.rig.mock.requests();
+    assert_eq!(wire.len(), 3, "the batch, its release, the next turn");
+    assert_continues(&wire[0], &wire[1], &pairs);
+    assert_continues(&wire[1], &wire[2], &pairs);
+    assert!(pair_broken(&wire[0], &pairs[0].0, &pairs[0].1, &pairs[0].2).is_some());
+    assert_eq!(wire[0].body["tools"], wire[1].body["tools"]);
+    assert_eq!(wire[1].body["tools"], wire[2].body["tools"]);
+    assert_identity(&wire, &host_affinity(&t.rig, run), run);
+    assert_no_diag_in_wire(&wire);
+    let seen = t.diagnostic_details(run);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with(
+            "outcome=held reason=none origin=fresh input=turn position=empty streak=1 "
+        ) && seen[0].ends_with(" call1=bare:GetTask"),
+        "{seen:?}"
+    );
+    assert_resumes(&t.rig, &mut t.events, run, &pairs).await;
+    t.stop(run).await;
+}
+
+// Given: a model that calls a tool the session does not have after a host tool's result
+// When: the CLI rejects the batch
+// Then: the host tool ran once, the batch is held and released once, the chat goes on, and both
+// the host call and the stored pair are in every later request exactly once, with the wire
+// continuing from request to request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_after_a_host_result_is_held_and_released_once() {
+    let mut t = Scenario::start().await;
+    let run = t.rig.chat("sdk-outside-results", "first question");
+    t.waiting(run).await;
+    t.rig
+        .runtime
+        .send_message(
+            run,
+            format!(r#"go [then-foreign] [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+        )
+        .unwrap();
+    t.waiting(run).await;
+    assert_eq!(t.rig.executed.count(), 1, "only the host tool ran");
+    let history = t.history(run);
+    let pairs = reserved_pairs(&history);
+    assert_eq!(pairs.len(), 1);
+    t.assert_mcp(run, &[READ], 1);
+    t.rig
+        .runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    t.waiting(run).await;
+    let wire = t.rig.mock.requests();
+    assert_eq!(
+        wire.len(),
+        5,
+        "first, the host call, the batch, its release, next"
+    );
+    let host_call = history
+        .iter()
+        .flat_map(|message| blocks(message, "tool_use"))
+        .find(|call| call["name"] == READ)
+        .expect("the host call is stored");
+    let host_call = host_call["id"].as_str().unwrap();
+    for request in &wire[2..=4] {
+        let messages = continuity::host_messages(request);
+        let count = |kind: &str, key: &str| {
+            messages
+                .iter()
+                .flat_map(|message| blocks(message, kind))
+                .filter(|block| block[key] == host_call)
+                .count()
+        };
+        assert_eq!(count("tool_use", "id"), 1, "the host call, once");
+        assert_eq!(count("tool_result", "tool_use_id"), 1, "its result, once");
+        assert!(request.body.to_string().contains("contents of a.txt"));
+    }
+    assert_continues(&wire[1], &wire[2], &[]);
+    assert_continues(&wire[2], &wire[3], &pairs);
+    assert_continues(&wire[3], &wire[4], &pairs);
+    assert_identity(&wire, &host_affinity(&t.rig, run), run);
+    assert_no_diag_in_wire(&wire);
+    let seen = t.diagnostic_details(run);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with(
+            "outcome=held reason=none origin=live input=results position=none streak=1 "
+        ),
+        "{seen:?}"
+    );
+    assert_resumes(&t.rig, &mut t.events, run, &pairs).await;
+    t.stop(run).await;
+}
+
+// Given: a model that answers every release with a batch outside the catalog again
+// When: the third such batch in a row arrives
+// Then: the first two are held and released (nothing run or sent to MCP), the third ends the run
+// with the fixed text, the reason code and the names within the bounds of the design, no request
+// follows it, and the history that ends in the committed pair is never continued.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_third_batch_outside_the_catalog_in_a_row_ends_the_run_naming_the_limit() {
+    let mut t = Scenario::start().await;
+    let run = t.rig.chat("sdk-outside-limit", "first question");
+    t.waiting(run).await;
+    let names: Vec<String> = (1..=8).map(|n| format!("T{n}{}", "x".repeat(62))).collect();
+    let many = names
+        .iter()
+        .map(|name| format!("!{name}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    // The first question was request 1; the third batch's answer is the fourth request.
+    t.rig.mock.hold_response(4);
+    t.rig
+        .runtime
+        .send_message(
+            run,
+            format!(r#"go [after-rejection-many:{many}] [call-tool:!GetTask:{{"id":"1"}}]"#),
+        )
+        .unwrap();
+    t.rig.mock.wait_requests(4).await;
+    t.assert_mcp(run, &[], 2);
+    let pairs = reserved_pairs(&t.history(run));
+    assert_eq!(
+        pairs.len(),
+        9,
+        "the one call and the eight of the second batch"
+    );
+    t.rig.mock.release();
+    let reason = ended_with(&mut t.events, run, AgentRunPhase::Error).await;
+    let first = format!("T1{}~", "x".repeat(21));
+    assert_reason_shape(&reason, "consecutive_limit", &first, false);
+    assert!(reason.contains("more"), "{reason}");
+    t.rig.settle().await;
+    let wire = t.rig.mock.requests();
+    assert_eq!(wire.len(), 4, "no request after the third batch");
+    assert_eq!(t.rig.executed.count(), 0);
+    assert_continues(&wire[1], &wire[2], &pairs[..1]);
+    assert_continues(&wire[2], &wire[3], &pairs);
+    assert_no_diag_in_wire(&wire);
+    let seen = t.diagnostic_details(run);
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(
+        seen[0].starts_with(
+            "outcome=held reason=none origin=live input=turn position=confirmed streak=1 "
+        ),
+        "{seen:?}"
+    );
+    assert!(
+        seen[1].starts_with(
+            "outcome=held reason=none origin=live input=release position=none streak=2 "
+        ),
+        "{seen:?}"
+    );
+    assert!(
+        seen[2].starts_with("outcome=refused reason=consecutive_limit origin=live input=release position=none streak=2 "),
+        "{seen:?}"
+    );
+    assert!(seen[2].contains(" calls=8 "), "{seen:?}");
+    for (index, name) in names.iter().enumerate() {
+        assert!(
+            seen[2].contains(&format!(" call{}=bare:{name}", index + 1)),
+            "the whole name is in the diagnostic: {seen:?}"
+        );
+    }
+    let outcome = continue_run(&t.rig, run, "again");
+    assert!(is_continuation_refusal(&outcome), "{outcome:?}");
+    assert_eq!(t.rig.mock.requests().len(), 4);
+}
+
+// Given: a model that repeats the ID and input of a host call it already made, in the answer to
+// a call that followed a released batch
+// When: the host reads the answer
+// Then: nothing of it runs or is recorded, the run ends, and only the two host calls before it
+// ran (the MCP server saw nothing of the repeat before the answer was withheld).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_call_id_after_a_release_is_not_run() {
+    let mut t = Scenario::start().await;
+    let run = t.rig.chat("sdk-outside-reuse", "first question");
+    t.waiting(run).await;
+    // Request 5 is the one whose answer repeats the first host call.
+    t.rig.mock.hold_response(5);
+    t.rig
+        .runtime
+        .send_message(
+            run,
+            format!(
+                r#"go [reuse-first-call] [then-foreign] [after-rejection:{READ}] [call-tool:{READ}:{{"path":"a.txt"}}]"#
+            ),
+        )
+        .unwrap();
+    t.rig.mock.wait_requests(5).await;
+    let calls = t.rig.executed.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(name, input)| (name.as_str(), input["path"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [(READ, "a.txt"), (READ, "a")]
+    );
+    t.assert_mcp(run, &[READ, READ], 1);
+    t.rig.mock.release();
+    let reason = ended_with(&mut t.events, run, AgentRunPhase::Error).await;
+    assert_eq!(
+        reason, "The SDK response repeats a tool call ID the run already used; it is not run",
+        "the host's own check ended the run"
+    );
+    t.rig.settle().await;
+    assert_eq!(t.rig.executed.calls(), calls, "the repeat ran nothing");
+    // Whatever the CLI itself asks for after the repeat (the bridge turns its MCP call away and
+    // the CLI goes on until the session is stopped) is not the host's request: it is not read here.
+    assert!(t.rig.mock.requests().len() >= 5);
+    let history = t.history(run);
+    let last = history.last().expect("a history");
+    assert!(
+        !blocks(last, "tool_result").is_empty() && blocks(last, "tool_use").is_empty(),
+        "the history ends in the last host result: {last}"
+    );
+    let ids: Vec<&str> = history
+        .iter()
+        .flat_map(|message| blocks(message, "tool_use"))
+        .filter_map(|call| call["id"].as_str())
+        .collect();
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(
+        ids.len(),
+        distinct.len(),
+        "no call ID is in the history twice"
+    );
+}
+
+// Given: a chat that was suspended and is resumed from its own copy
+// When: its next input makes the model call a tool the session does not have
+// Then: the batch is held on the resumed session (the same SDK session, its position confirmed)
+// and released once, and the wire continues across the resume, the batch and the next turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_on_a_resumed_session_is_held_and_released_once() {
+    let mut t = Scenario::start().await;
+    let run = t.rig.chat("sdk-outside-resumed", "first question");
+    t.waiting(run).await;
+    let first = t.rig.mock.requests();
+    let session = owner_of(&first[0]);
+    sdk::suspend_all().await;
+    t.rig.settle().await;
+    t.rig.runtime.send_message(run, CALL.into()).unwrap();
+    t.waiting(run).await;
+    assert_eq!(t.rig.executed.count(), 0);
+    let pairs = reserved_pairs(&t.history(run));
+    assert_eq!(pairs.len(), 1);
+    t.assert_mcp(run, &[], 1);
+    t.rig
+        .runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    t.waiting(run).await;
+    let wire = t.rig.mock.requests();
+    assert_eq!(wire.len(), 4, "first, the batch, its release, next");
+    for request in &wire {
+        assert_eq!(owner_of(request), session, "the same SDK session");
+    }
+    assert_continues(&wire[0], &wire[1], &[]);
+    assert_continues(&wire[1], &wire[2], &pairs);
+    assert_continues(&wire[2], &wire[3], &pairs);
+    assert_identity(&wire, &host_affinity(&t.rig, run), run);
+    assert_no_diag_in_wire(&wire);
+    let seen = t.diagnostic_details(run);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with(
+            "outcome=held reason=none origin=resumed input=turn position=confirmed streak=1 "
+        ),
+        "{seen:?}"
+    );
+    t.stop(run).await;
+}
+
+/// The model of the second member of the worker chain.
+const OTHER: &str = "claude-opus-4-6";
+
+// Given: a run on the first member of its worker chain, whose chain is then reconfigured so that
+// the member it is pinned to is gone, and a first input after that which makes the model call a
+// tool the session does not have
+// When: the session resumes in place for the next member and the CLI rejects the batch
+// Then: the batch is held on the moved session (its position confirmed), released once to that
+// same member, and the next turn keeps the whole input of the release (the member's first request
+// restarts the cache, so only the turn after the release is held to the prefix).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_on_a_moved_session_is_held_and_released_once() {
+    use runtime::compose::SwitchableModel;
+    fn chain(config: &mut config::Config, members: &[&str]) {
+        config
+            .providers
+            .get_mut(PROFILE)
+            .unwrap()
+            .models
+            .push(config::ModelEntryConfig::enabled(OTHER));
+        let mut second = config.routing.routes["worker"][0].clone();
+        second.model = Some(OTHER.into());
+        config.routing.routes.insert("opus".into(), vec![second]);
+        config.agents.worker.base.models = members
+            .iter()
+            .map(|route| config::ChainEntryConfig::route(*route))
+            .collect();
+    }
+    let mock = mock::Mock::start().await;
+    let dir = test_socket_dir::SplitDir::new();
+    let ca = dir.sockets().join("mock-ca.pem");
+    std::fs::write(&ca, &mock.ca_pem).unwrap();
+    let ledger = sandbox::SpawnLedger::new();
+    let work_base = dir.sockets().join("sdk");
+    sdk::install_host_services(ledger.clone(), &work_base).unwrap();
+    let bus = std::sync::Arc::new(event_bus::EventBus::new(2048));
+    let mut started = config_with(sdk_profile_on(&mock, ca.clone(), observed_bundle_dir()));
+    chain(&mut started, &["worker", "opus"]);
+    let mut reconfigured = config_with(sdk_profile_on(&mock, ca, observed_bundle_dir()));
+    chain(&mut reconfigured, &["opus"]);
+    let live = std::sync::Arc::new(SwitchableModel::new(
+        compose_model(&started, &bus).expect("the SDK profile composes"),
+    ));
+    let executed = std::sync::Arc::new(Executed::default());
+    let mut executor = tools::ToolExecutor::new(bus.clone());
+    for tool in host_tools(&executed) {
+        executor.register(tool).unwrap();
+    }
+    let runtime =
+        runtime::AgentRuntime::new(bus.clone(), std::sync::Arc::new(executor), live.clone())
+            .with_system_prompts(prompts());
+    let rig = Rig {
+        runtime,
+        bus: bus.clone(),
+        mock,
+        ledger,
+        executed,
+        dir,
+        work_base,
+        db: None,
+        bundle: observed_bundle_dir(),
+    }
+    .with_storage();
+    let (events, diagnostics) = (rig.bus.subscribe(), rig.bus.subscribe());
+    let mut t = Scenario {
+        rig,
+        events,
+        diagnostics,
+    };
+    let run = t
+        .rig
+        .runtime
+        .delegate_chat(
+            "sdk-outside-moved",
+            runtime::Role::Worker,
+            "first question".into(),
+            runtime::RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    t.waiting(run).await;
+    let session = owner_of(&t.rig.mock.requests()[0]);
+    live.replace(compose_model(&reconfigured, &t.rig.bus).expect("the SDK profile composes"));
+    t.rig.runtime.send_message(run, CALL.into()).unwrap();
+    t.waiting(run).await;
+    assert_eq!(t.rig.executed.count(), 0);
+    let pairs = reserved_pairs(&t.history(run));
+    assert_eq!(pairs.len(), 1);
+    t.assert_mcp(run, &[], 1);
+    t.rig
+        .runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    t.waiting(run).await;
+    let wire = t.rig.mock.requests();
+    assert_eq!(wire.len(), 4, "first, the batch, its release, next");
+    assert_eq!(wire[0].body["model"], MODEL);
+    for request in &wire[1..] {
+        assert_eq!(request.body["model"], OTHER, "the member's own model");
+        assert_eq!(owner_of(request), session, "the same SDK session");
+    }
+    assert_pairs_kept(&wire[2], &pairs);
+    assert_continues(&wire[2], &wire[3], &pairs);
+    assert_no_diag_in_wire(&wire);
+    assert_eq!(
+        host_affinity(&t.rig, run),
+        run.to_string(),
+        "the logical affinity is the run's"
+    );
+    let all = run_diagnostics(&mut t.diagnostics, run);
+    let moved = all
+        .iter()
+        .filter(|diagnostic| diagnostic.detail.contains("resumed in place for member"))
+        .count();
+    assert_eq!(moved, 1, "{all:?}");
+    let seen: Vec<String> = details(&outside(all))
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with(
+            "outcome=held reason=none origin=moved input=turn position=confirmed streak=1 "
+        ),
+        "{seen:?}"
+    );
+    t.stop(run).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The first request of a new session after an allowed compaction (B) is held like any other
+// first request, and released only after its answer is saved and acknowledged.
+// ---------------------------------------------------------------------------------------------
+
+/// A run on the observing rig with manual compaction on, after four turns, and a second
+/// subscriber that keeps every event for the diagnostics: the next input is the one that
+/// compacts and opens the new session with B.
+async fn before_compaction() -> (Scenario, RunId) {
+    let mut rig = Rig::start_observing_mcp().await.with_storage();
+    rig.runtime = rig.runtime.with_compaction(config::CompactionConfig {
+        keep_recent_tokens: 128,
+        summarizer: config::SummarizerKind::Structural,
+        ..Default::default()
+    });
+    let (events, diagnostics) = (rig.bus.subscribe(), rig.bus.subscribe());
+    let mut t = Scenario {
+        rig,
+        events,
+        diagnostics,
+    };
+    let opening = "HOST-old-cut-".to_owned() + &"old session context. ".repeat(120);
+    let run = t.rig.chat("sdk-outside-boundary", &opening);
+    t.waiting(run).await;
+    for n in 0..3 {
+        let text = format!("HOST-tail-{n} {}", "retained turn content. ".repeat(80));
+        t.rig.runtime.send_message(run, text).unwrap();
+        t.waiting(run).await;
+    }
+    t.rig.runtime.compact(run).unwrap();
+    (t, run)
+}
+
+/// No request of the wire is the CLI's own compaction or command work.
+fn assert_no_cli_command(wire: &[Recorded]) {
+    for request in wire {
+        let body = request.body.to_string();
+        for marker in [
+            "CRITICAL: Respond with TEXT ONLY",
+            "<command-name>",
+            "<local-command-",
+            "This session is being continued",
+        ] {
+            assert!(!body.contains(marker), "{marker} in a request: {body}");
+        }
+    }
+}
+
+const AFTER_COMPACT: &str = r#"HOST-after-compact go [call-tool:!GetTask:{"id":"1"}]"#;
+
+// Given: a run whose manual compaction opens a new session with B, and a model that answers B
+// with a call of a tool the session does not have
+// When: the CLI rejects it
+// Then: B is sent once and its answer is saved and acknowledged before anything else is sent;
+// the release (held at the mock until checked) goes to the same session; nothing is run or sent
+// to MCP; and the wire keeps B, the pair and the release as a prefix, reading them from the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_on_the_first_request_of_a_compacted_session_is_held() {
+    let (mut t, run) = before_compaction().await;
+    // The four turns are requests 1 to 4, B is the fifth and its release the sixth.
+    t.rig.mock.hold_response(6);
+    t.rig
+        .runtime
+        .send_message(run, AFTER_COMPACT.into())
+        .unwrap();
+    t.rig.mock.wait_requests(6).await;
+    assert!(
+        t.binding(run)["awaiting"].is_null(),
+        "B's answer is acknowledged before the release: {}",
+        t.binding(run)
+    );
+    // The release was sent (its answer is what the mock holds), after the pair was saved.
+    t.assert_mcp(run, &[], 1);
+    let pairs = reserved_pairs(&t.history(run));
+    assert_eq!(pairs.len(), 1, "the pair is saved before the release");
+    t.rig.mock.release();
+    t.waiting(run).await;
+    t.assert_mcp(run, &[], 1);
+    t.rig
+        .runtime
+        .send_message(run, "a question after the batch".into())
+        .unwrap();
+    t.waiting(run).await;
+    let wire = t.rig.mock.requests();
+    assert_eq!(wire.len(), 7, "B, its release, the next turn");
+    assert_eq!(wire[4].message_count, 1, "B opens the new session alone");
+    let session = owner_of(&wire[4]);
+    for request in &wire[4..] {
+        assert_eq!(owner_of(request), session, "the same new session");
+    }
+    let instructions = continuity::instruction_blocks(&wire[0]);
+    assert_eq!(instructions, continuity::instruction_blocks(&wire[4]));
+    assert_continues_with(&wire[4], &wire[5], &pairs, &instructions);
+    assert_continues_with(&wire[5], &wire[6], &pairs, &instructions);
+    assert_eq!(wire[4].body["tools"], wire[5].body["tools"]);
+    assert_eq!(wire[5].body["tools"], wire[6].body["tools"]);
+    assert_no_diag_in_wire(&wire);
+    assert_no_cli_command(&wire);
+    assert_eq!(t.rig.executed.count(), 0);
+    let record = t.binding(run);
+    assert!(record["awaiting"].is_null() && !record["sdk"].is_null());
+    let all = run_diagnostics(&mut t.diagnostics, run);
+    assert!(
+        all.iter()
+            .all(|diagnostic| !diagnostic.detail.contains("unknown outcome")),
+        "{all:?}"
+    );
+    let seen: Vec<String> = details(&outside(all))
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with(
+            "outcome=held reason=none origin=boundary input=turn position=empty streak=1 "
+        ),
+        "{seen:?}"
+    );
+    assert_resumes_with(&t.rig, &mut t.events, run, &pairs, &instructions).await;
+    t.stop(run).await;
+}
+
+// Given: the same run, whose pair of B's answer cannot be saved
+// When: B's answer is a call outside the catalog
+// Then: nothing is released and B is not sent again: the run ends with the reason that the pair
+// is not saved (not that B's outcome is unknown), and no later input is continued.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_of_a_compacted_sessions_first_answer_that_cannot_be_saved_is_not_released() {
+    let (mut t, run) = before_compaction().await;
+    // B's own answer is held so that the trigger can be set once the compaction was saved.
+    t.rig.mock.hold_response(5);
+    t.rig
+        .runtime
+        .send_message(run, AFTER_COMPACT.into())
+        .unwrap();
+    t.rig.mock.wait_requests(5).await;
+    let connection = rusqlite::Connection::open(t.rig.dir.path().join("sdk-e2e.db")).unwrap();
+    let before: i64 = connection
+        .query_row(
+            "SELECT message_count FROM run_contexts WHERE run_id = ?1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // The pair adds the response and its result to the saved history (and the input, if B's
+    // input is not saved yet), and the saves that precede it add less.
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_pair BEFORE UPDATE ON run_contexts \
+             WHEN NEW.terminal_phase = 'Checkpoint' AND NEW.message_count >= {} \
+             BEGIN SELECT RAISE(ABORT, 'pair save rejected'); END;",
+            before + 2
+        ))
+        .unwrap();
+    t.rig.mock.release();
+    let reason = ended_with(&mut t.events, run, AgentRunPhase::Error).await;
+    assert!(reason.contains("not confirmed saved"), "{reason}");
+    assert!(!reason.contains("unknown outcome"), "{reason}");
+    t.rig.settle().await;
+    assert_eq!(
+        t.rig.mock.requests().len(),
+        5,
+        "neither a release nor a second B"
+    );
+    assert_eq!(t.rig.executed.count(), 0);
+    let outcome = continue_run(&t.rig, run, "again");
+    assert!(is_continuation_refusal(&outcome), "{outcome:?}");
+    assert_eq!(t.rig.mock.requests().len(), 5);
 }
