@@ -349,3 +349,68 @@ fn question_messages_share_one_receipt_and_generation_conflicts_fail_closed() {
     });
     assert!(PreparedRelations::prepare(&[root, child]).is_err());
 }
+
+fn finished(id: u64, parent: u64, stop: Option<crate::quiesce::StopReason>) -> RecoverySource {
+    let mut source = source(id, Some(parent));
+    source.intent.active = false;
+    source.intent.resume_requested = false;
+    source.intent.stop_reason = stop;
+    source.record.role = "Worker".into();
+    source.bundle = Some(storage::thread_index::SnapshotBundle {
+        record: storage::RunContextRecord {
+            run_id: RunId::new(id).to_string(),
+            role: "Worker".into(),
+            name: "child".into(),
+            parent_run_id: Some(RunId::new(parent).to_string()),
+            config_json: json!({
+                "role": "Worker", "name": "child", "interactive": true, "keep_alive": true,
+                "category": null, "load_skills": [], "model_preference": null,
+                "restorable": true, "non_restorable_reason": null,
+                "lane_scope": "lane", "project_root": "/work/project"
+            })
+            .to_string(),
+            messages_json: "[]".into(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Error".into(),
+            restorable: true,
+            updated_at_ns: 1,
+            host_inputs_json: "[]".into(),
+        },
+        header_revision: 1,
+        snapshot_revision: 1,
+        source_revision: 1,
+        provenance: None,
+        latest_note: None,
+    });
+    source
+}
+
+// Given: a finished child that its lane cancelled, and one that ended normally
+// When: each is restored as a terminal endpoint
+// Then: the endpoint runs nothing (no task handle) and carries the lane, project and chat flags
+//       the live entry had, so that the next restart's recipe check compares the same values;
+//       only the cancelled one carries the cancellation reason that refuses a continuation
+#[test]
+fn a_restored_finished_child_runs_nothing_and_keeps_its_comparison_values() {
+    let sources = [
+        source(1, None),
+        finished(2, 1, Some(crate::quiesce::StopReason::Cancelled)),
+        finished(3, 1, Some(crate::quiesce::StopReason::Terminal)),
+    ];
+    let relations = PreparedRelations::prepare(&sources).unwrap();
+    for (source, reason) in [
+        (&sources[1], Some(event_bus::CANCELLED_REASON)),
+        (&sources[2], None),
+    ] {
+        let (_, entry) = relations.terminal_endpoint(source).unwrap();
+        assert!(entry._join.is_none());
+        assert_eq!(entry.config.lane_scope, Some(event_bus::LaneScope::Lane));
+        assert_eq!(
+            entry.config.project_root.as_deref(),
+            Some(std::path::Path::new("/work/project"))
+        );
+        assert!(entry.config.interactive && entry.config.keep_alive);
+        assert!(!entry.config.conversation);
+        assert_eq!(entry.terminal_reason.as_deref(), reason);
+    }
+}

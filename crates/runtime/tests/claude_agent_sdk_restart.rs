@@ -1021,6 +1021,7 @@ async fn a_second_cold_boot_after_the_catalog_change_keeps_the_new_catalog() {
         id: "sdk-cold-boot-again",
         epoch: 2,
         old_build: &first_build,
+        excluded: &[],
     };
     let cold = Cold {
         changed_read: true,
@@ -1123,12 +1124,16 @@ struct StopRecord<'a> {
     id: &'a str,
     epoch: u64,
     old_build: &'a str,
+    /// Runs the stopping core could not confirm stopped: their components are sealed as excluded
+    /// (the shape a build that excluded them for any other reason leaves).
+    excluded: &'a [RunId],
 }
 
 const PREDECESSOR: StopRecord<'static> = StopRecord {
     id: "sdk-cold-boot",
     epoch: 1,
     old_build: "predecessor-build",
+    excluded: &[],
 };
 
 async fn seal_chat(
@@ -1166,8 +1171,11 @@ async fn seal_chat(
     let unconfirmed = stop
         .release_holders(std::time::Instant::now() + budget)
         .unwrap();
-    let excluded_sdk: std::collections::BTreeSet<RunId> =
-        unconfirmed.keys().map(|run| run.parse().unwrap()).collect();
+    let excluded_sdk: std::collections::BTreeSet<RunId> = unconfirmed
+        .keys()
+        .map(|run| run.parse().unwrap())
+        .chain(record.excluded.iter().copied())
+        .collect();
 
     let id = record.id;
     let mut metadata = support::fixture_restart_metadata(id);
@@ -1302,6 +1310,9 @@ struct Cold<'a> {
     change: Option<CatalogChange<'a>>,
     /// Members stopped and restored with the run.
     children: &'a [RunId],
+    /// Members of the run's graph that had already ended (cancelled) before the stop: captured
+    /// with it and restored as observation-only endpoints, never activated.
+    terminal: &'a [RunId],
     /// The members were started by a `delegate` call: their run configuration is the default one,
     /// not the chat's.
     delegated: bool,
@@ -1338,6 +1349,7 @@ async fn cold_boot_of(
         next_process,
         change,
         children,
+        terminal,
         delegated,
         consume_evidence,
         record,
@@ -1365,9 +1377,10 @@ async fn cold_boot_of(
         .unwrap()
         .into_iter()
         .find(|intent| intent.run_id == run);
+    let captured: Vec<RunId> = members.iter().chain(terminal).copied().collect();
     let (sealed, unconfirmed) = seal_chat(
         old,
-        &members,
+        &captured,
         &identity,
         &rig.db.as_ref().unwrap().handle(),
         &record,
@@ -1375,8 +1388,16 @@ async fn cold_boot_of(
         during_stop,
     )
     .await;
-    assert_eq!(sealed.components.len(), 1, "{sealed:?}");
-    let manifest = sealed.components[0].manifest_id.clone();
+    assert_eq!(
+        sealed.components.len(),
+        usize::from(record.excluded.is_empty()),
+        "{sealed:?}"
+    );
+    let manifest = sealed
+        .components
+        .first()
+        .map(|component| component.manifest_id.clone())
+        .unwrap_or_default();
     // The stop retired every session and released its record: nothing is left for this test to
     // stand in for the process exit.
     assert!(
@@ -1735,6 +1756,7 @@ async fn only_the_sessions_confirmed_stopped_and_released_are_sealed() {
         id: "sdk-partial-stop",
         epoch: 1,
         old_build: "predecessor-build",
+        excluded: &[],
     };
     let (sealed, unconfirmed) = seal_chat(
         &rig.runtime,
@@ -1951,7 +1973,79 @@ async fn held_wait_on(waiting: Waiting) -> HeldWait {
 /// [`held_wait_on`], with two `read` calls finished in one step before the wait (`reads`): the
 /// history then holds two results side by side.
 async fn held_wait_with(waiting: Waiting, reads: bool) -> HeldWait {
+    held_wait_inner(waiting, reads, false).await.0
+}
+
+/// [`held_wait_on`] with a second child, D, that the parent cancelled (through the `cancel` tool)
+/// before the wait: D is terminal and its resume intent says `Cancelled`, while the parent and
+/// the child A are still active when the core stops.
+async fn held_wait_with_cancelled_sibling(waiting: Waiting) -> (HeldWait, RunId) {
+    let (held, cancelled) = held_wait_inner(waiting, false, true).await;
+    (held, cancelled.expect("a cancelled sibling was made"))
+}
+
+async fn held_wait_inner(
+    waiting: Waiting,
+    reads: bool,
+    cancel_sibling: bool,
+) -> (HeldWait, Option<RunId>) {
     let (rig, parent, child, mut events) = parent_with_observed_child_turn().await;
+    let mut cancelled = None;
+    if cancel_sibling {
+        let sibling = rig
+            .runtime
+            .delegate_background_as_child(
+                parent,
+                runtime::Role::Worker,
+                "sibling task",
+                run_config(),
+            )
+            .unwrap();
+        until_phase(&mut events, sibling, AgentRunPhase::Waiting).await;
+        rig.runtime
+            .send_message(
+                parent,
+                format!(r#"go [call-tool:cancel:{{"run_id":"{sibling}"}}]"#),
+            )
+            .unwrap();
+        until_waiting_with(&mut events, parent, "TurnCompleted").await;
+        // The explicit wait takes the sibling's end, so that no unobserved completion is left to
+        // end the parent's later wait early.
+        rig.runtime
+            .send_message(
+                parent,
+                format!(r#"go [call-tool:wait:{{"run_id":"{sibling}"}}]"#),
+            )
+            .unwrap();
+        until_waiting_with(&mut events, parent, "TurnCompleted").await;
+        let request = rig.mock.requests().pop().unwrap();
+        let result = wait_result(
+            request
+                .tool_results
+                .last()
+                .expect("the explicit wait has a result"),
+        );
+        assert_eq!(
+            request.tool_results.len(),
+            3,
+            "the first wait, the cancel and the explicit wait: {request:?}"
+        );
+        assert_eq!(result["completed_run_ids"], json!([sibling.to_string()]));
+        let intent = rig
+            .runtime
+            .resume_intents()
+            .unwrap()
+            .into_iter()
+            .find(|intent| intent.run_id == sibling)
+            .expect("the sibling has a resume intent");
+        assert!(!intent.active, "{intent:?}");
+        assert_eq!(
+            intent.stop_reason,
+            Some(runtime::quiesce::StopReason::Cancelled),
+            "{intent:?}"
+        );
+        cancelled = Some(sibling);
+    }
     if reads {
         rig.runtime
             .send_message(parent, format!("go [call-many:[{READ_CALL},{READ_CALL}]]"))
@@ -1983,7 +2077,7 @@ async fn held_wait_with(waiting: Waiting, reads: bool) -> HeldWait {
         "the first wait is in the parent's history"
     );
     stored_calls.push(open_wait.clone());
-    HeldWait {
+    let held = HeldWait {
         old_session: held["session_id"].as_str().unwrap().to_owned(),
         old_copy,
         sent_before: rig.mock.requests().len(),
@@ -1995,7 +2089,8 @@ async fn held_wait_with(waiting: Waiting, reads: bool) -> HeldWait {
         open_wait,
         stored_calls,
         original,
-    }
+    };
+    (held, cancelled)
 }
 
 fn stored_messages(dir: &std::path::Path, run: RunId) -> Vec<Value> {
@@ -2124,6 +2219,218 @@ async fn a_wait_sealed_by_a_cold_stop_is_summarized_once_when_it_ends() {
     assert_wait_summarized(Waiting::Events, How::Cold, Catalog::Same).await;
 }
 
+// Given: an Orchestrator held in a `wait` beside an idle child, and a second child the
+//        Orchestrator cancelled earlier (its resume intent says `Cancelled`, inactive), when the
+//        core is stopped cold
+// When: the new process restores the graph and the user writes to the Orchestrator
+// Then: the component is not excluded for the cancelled child: the Orchestrator goes on in the
+//       same run, ends the sealed wait by the user's input with one host summary (B) as in a
+//       wake by a child, and the cancelled child is neither restored nor continued
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_sealed_by_a_cold_stop_beside_a_cancelled_child_is_summarized_once_on_user_input() {
+    let (held, cancelled) = held_wait_with_cancelled_sibling(Waiting::Events).await;
+    assert_wait_summarized_of(
+        held,
+        &[cancelled],
+        Waiting::Events,
+        How::Cold,
+        Catalog::Same,
+        Wake::UserInput,
+        1,
+    )
+    .await;
+}
+
+// Given: the same graph, stopped cold and restored, the Orchestrator still held in its wait
+// When: the restored core is stopped cold again before anything woke the run, restored once more,
+//       and then the user writes
+// Then: the second stop captures the restored graph (the cancelled child's endpoint included)
+//       without excluding it; nothing reached the model between the restarts, and the summary
+//       and the host's records are the same as after one restart
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_sealed_by_two_cold_stops_in_a_row_beside_a_cancelled_child_is_summarized_once() {
+    let (held, cancelled) = held_wait_with_cancelled_sibling(Waiting::Events).await;
+    assert_wait_summarized_of(
+        held,
+        &[cancelled],
+        Waiting::Events,
+        How::Cold,
+        Catalog::Same,
+        Wake::UserInput,
+        2,
+    )
+    .await;
+}
+
+// Given: the same graph, sealed by a planned restart (the old process stands in by the SDK hub's
+//        restart stop and a successor under the same PID)
+// When: the successor adopts the handoff and the user writes to the Orchestrator
+// Then: as after the cold stop
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_sealed_by_a_planned_restart_beside_a_cancelled_child_is_summarized_once_on_user_input()
+ {
+    let (held, cancelled) = held_wait_with_cancelled_sibling(Waiting::Events).await;
+    assert_wait_summarized_of(
+        held,
+        &[cancelled],
+        Waiting::Events,
+        How::Planned,
+        Catalog::Same,
+        Wake::UserInput,
+        1,
+    )
+    .await;
+}
+
+// Given: the graph of the first test (a wait held beside an idle child and a cancelled child),
+//        whose saved SDK record names an open call the host holds no result for
+// When: the restored run is woken by the user
+// Then: the component is activated but the sealed wait is refused with its own reason: the
+//       parent ends in the error phase, nothing is summarized or sent, no boundary is made and
+//       no stored call is dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_wait_beside_a_cancelled_child_over_an_altered_record_is_refused_with_its_reason()
+{
+    let (held, cancelled) = held_wait_with_cancelled_sibling(Waiting::Events).await;
+    let HeldWait {
+        rig,
+        parent,
+        child,
+        original,
+        stored_calls,
+        sent_before,
+        executed_before,
+        ..
+    } = held;
+    let edit = version_edit(|binding| {
+        binding["pending"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("toolu_unseen_by_host"));
+    });
+    let cold = Cold {
+        children: &[child],
+        terminal: &[cancelled],
+        edit_copy: Some(&edit),
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await;
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    restarted
+        .process
+        .runtime
+        .send_message(parent, USER_TEXT.into())
+        .unwrap();
+    loop {
+        let event = restarted.events.recv().await.expect("the bus stays open");
+        match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                ..
+            }) if *run_id == parent.to_string() => break,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. }) => {
+                panic!("the sealed wait was summarized over an altered record")
+            }
+            _ => {}
+        }
+    }
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    let reason = error_reason(&seen);
+    assert!(
+        reason.contains("sealed tool wait was refused"),
+        "the refusal names itself: {reason}"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
+        )),
+        "no boundary was made"
+    );
+    let started = started_calls(&seen);
+    for call in &stored_calls {
+        assert!(!started.contains(call), "{call} was dispatched again");
+    }
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    assert_eq!(restarted.rig.executed.count(), executed_before);
+    restarted.rig.settle().await;
+}
+
+// Given: the same graph sealed by a build that excluded the whole component (an older build's
+//        seal for a cancelled child): no member carries restart evidence
+// When: a new process adopts the seal and the run is asked to resume
+// Then: nothing is activated or promoted to recovery evidence: the run is refused as one that
+//       cannot be resumed, no request is made and no call is dispatched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_an_older_build_excluded_is_not_promoted_by_a_cancelled_child() {
+    let (held, cancelled) = held_wait_with_cancelled_sibling(Waiting::Events).await;
+    let HeldWait {
+        rig,
+        parent,
+        child,
+        original,
+        stored_calls,
+        sent_before,
+        executed_before,
+        ..
+    } = held;
+    let record = StopRecord {
+        excluded: &[parent],
+        ..PREDECESSOR
+    };
+    let no_edit = |_: &Rig| {};
+    let cold = Cold {
+        children: &[child],
+        terminal: &[cancelled],
+        record: Some(record),
+        forged: Some(&no_edit),
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await;
+    assert!(
+        matches!(restarted.refusal, Some(Refusal::Plan(_))),
+        "an excluded component leaves no plan: {:?}",
+        restarted.refusal
+    );
+    let outcome = restarted.process.runtime.resume_chat(parent, run_config());
+    let reason = match outcome {
+        Err(error) => format!("{error:?}"),
+        Ok(_) => {
+            until_phase_error(&mut restarted.events, parent).await;
+            let (seen, _) = restarted.audit.drain_pending_snapshot_counting_lag();
+            error_reason(&seen)
+        }
+    };
+    assert!(reason.contains("cannot be resumed"), "{reason}");
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let started = started_calls(&seen);
+    for call in &stored_calls {
+        assert!(!started.contains(call), "{call} was dispatched again");
+    }
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    assert_eq!(restarted.rig.executed.count(), executed_before);
+    restarted.rig.settle().await;
+}
+
+async fn until_phase_error(events: &mut event_bus::EventReceiver, run: RunId) {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: AgentRunPhase::Error,
+            ..
+        }) = &event.kind
+            && run_id == &run.to_string()
+        {
+            return;
+        }
+    }
+}
+
 /// Whether the build that restores the run ships another schema of a tool.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Catalog {
@@ -2132,6 +2439,34 @@ enum Catalog {
 }
 
 async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
+    let held = held_wait_on(waiting).await;
+    assert_wait_summarized_of(held, &[], waiting, how, catalog, Wake::Child, 1).await;
+}
+
+/// What ends the restored wait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wake {
+    /// The child's new turn (the sealed wait waits on it).
+    Child,
+    /// A message from the user to the waiting run.
+    UserInput,
+}
+
+const USER_TEXT: &str = "the user wakes the orchestrator";
+
+/// A run held in a wait is stopped and restarted `restarts` times (cold only beyond the first)
+/// without being woken; then `wake` ends the wait and the summary, B, the next request and the
+/// turn after it are checked against the host's own records. `terminal` are members of the graph
+/// that had ended before the stop.
+async fn assert_wait_summarized_of(
+    held: HeldWait,
+    terminal: &[RunId],
+    waiting: Waiting,
+    how: How,
+    catalog: Catalog,
+    wake: Wake,
+    restarts: usize,
+) {
     let HeldWait {
         rig,
         parent,
@@ -2144,7 +2479,7 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
         old_copy,
         sent_before,
         executed_before,
-    } = held_wait_on(waiting).await;
+    } = held;
     let changed = catalog == Catalog::Changed;
     let old_list = mcp_lists(&old_copy);
     let old_calls = observed(&old_copy, "mcp-calls.jsonl");
@@ -2153,6 +2488,7 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
         How::Cold => {
             let cold = Cold {
                 children: &[child],
+                terminal,
                 changed_read: changed,
                 consume_evidence: changed,
                 ..Cold::default()
@@ -2160,7 +2496,7 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
             cold_boot_of(rig, parent, original.clone(), Value::Null, cold, || {}).await
         }
         How::Planned => {
-            planned_of(
+            planned_of_full(
                 rig,
                 parent,
                 &[child],
@@ -2171,29 +2507,89 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
                     changed_read: changed,
                     consume_evidence: true,
                 },
+                || {},
+                PlannedGraph {
+                    terminal,
+                    same_pid: !terminal.is_empty(),
+                },
             )
             .await
         }
     };
-    // The restored turn was already observed. Give the child new work to
-    // complete the sealed wait; the checkpoint then makes the mock wait again.
+    // The restored turn was already observed.
     until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
     assert_eq!(restarted.rig.mock.requests().len(), sent_before);
-    let child_input = "after the restart";
-    restarted
-        .process
-        .runtime
-        .send_message(child, child_input.into())
-        .unwrap();
-    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    for again in 1..restarts {
+        assert_eq!(how, How::Cold, "only a cold stop is repeated");
+        let first_build = core_instance::handoff::running_elf_identity().unwrap();
+        let Restarted {
+            rig,
+            process,
+            _keep,
+            ..
+        } = restarted;
+        drop(_keep);
+        let record = StopRecord {
+            id: "sdk-cold-boot-again",
+            epoch: 1 + again as u64,
+            old_build: &first_build,
+            excluded: &[],
+        };
+        let cold = Cold {
+            children: &[child],
+            terminal,
+            changed_read: changed,
+            consume_evidence: changed,
+            record: Some(record),
+            old: Some(&process.runtime),
+            ..Cold::default()
+        };
+        restarted = cold_boot_of(rig, parent, original.clone(), Value::Null, cold, || {}).await;
+        until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+        assert_eq!(
+            restarted.rig.mock.requests().len(),
+            sent_before,
+            "nothing reached the model between the restarts"
+        );
+        drop(process);
+    }
+    // Give the child new work to complete the sealed wait (or wake the run itself); the
+    // checkpoint then makes the mock wait again.
+    let child_request = match wake {
+        Wake::Child => {
+            let child_input = "after the restart";
+            restarted
+                .process
+                .runtime
+                .send_message(child, child_input.into())
+                .unwrap();
+            until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+            let requests = restarted.rig.mock.requests();
+            assert_eq!(
+                requests.len(),
+                sent_before + 2,
+                "only the resumed child's request and the parent's B"
+            );
+            let child_request = requests[sent_before].clone();
+            assert!(child_request.last_user_text.contains(child_input));
+            Some(child_request)
+        }
+        Wake::UserInput => {
+            restarted
+                .process
+                .runtime
+                .send_message(parent, USER_TEXT.into())
+                .unwrap();
+            until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+            assert_eq!(
+                restarted.rig.mock.requests().len(),
+                sent_before + 1,
+                "only the parent's B"
+            );
+            None
+        }
+    };
     let requests = restarted.rig.mock.requests();
-    assert_eq!(
-        requests.len(),
-        sent_before + 2,
-        "only the resumed child's request and the parent's B"
-    );
-    let child_request = &requests[sent_before];
-    assert!(child_request.last_user_text.contains(child_input));
     let b = requests.last().unwrap().clone();
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
     assert_eq!(b.body["messages"][0]["role"], "user");
@@ -2225,6 +2621,18 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
         .iter()
         .map(|part| part["text"].as_str().unwrap())
         .collect();
+    if wake == Wake::UserInput {
+        let mentions = raw
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter(|block| {
+                block["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(USER_TEXT))
+            })
+            .count();
+        assert_eq!(mentions, 1, "the user's message is recorded once: {raw:?}");
+    }
     let checkpoint = format!("ckpt-{parent}-0");
     let quoted: String = result_text
         .split_inclusive('\n')
@@ -2234,36 +2642,36 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
     // The recorded values of the wait row, read from the stored result's own events and run
     // snapshots (never from B): the child's completion that ended the wait.
     let recorded: Value = serde_json::from_str(&result_text).unwrap();
-    assert_eq!(recorded["completed_run_ids"], json!([child.to_string()]));
-    assert_eq!(
-        recorded["runs"][0]["output"],
-        format!("Mock reply to message {}", child_request.message_count),
-        "the child's new turn ended the sealed wait"
-    );
-    let completions: Vec<String> = recorded["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|event| event["kind"] == "turn_completed")
-        .map(|event| {
-            let run = recorded["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|run| run["run_id"] == event["run_id"])
-                .expect("the completed run has a snapshot");
-            format!(
-                "{{\"run_id\":{},\"event\":\"turn_completed\",\"generation\":{},\"turn_generation\":{},\"output_ref\":{},\"output_bytes\":{}}}",
-                event["run_id"], event["generation"], run["turn_generation"], run["output_ref"], run["output_bytes"]
-            )
-        })
-        .collect();
-    assert_eq!(
-        completions.len(),
-        1,
-        "the child's completion ended the wait: {recorded}"
-    );
-    let values = format!(" 記録値={{\"completions\":[{}]}}", completions.join(","));
+    if let Some(child_request) = &child_request {
+        assert_eq!(recorded["completed_run_ids"], json!([child.to_string()]));
+        assert_eq!(
+            recorded["runs"][0]["output"],
+            format!("Mock reply to message {}", child_request.message_count),
+            "the child's new turn ended the sealed wait"
+        );
+        let completions = recorded["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "turn_completed")
+            .count();
+        assert_eq!(
+            completions, 1,
+            "the child's completion ended the wait: {recorded}"
+        );
+    }
+    let values = match wake {
+        Wake::Child => wait_values(&result_text),
+        Wake::UserInput => {
+            assert_eq!(recorded["completed_run_ids"], json!([]), "{recorded}");
+            assert_eq!(recorded["user_input_ready"], true, "{recorded}");
+            String::new()
+        }
+    };
+    let user_text: Vec<&str> = match wake {
+        Wake::Child => vec![],
+        Wake::UserInput => vec![USER_TEXT],
+    };
     let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0, "no event of the new process was missed");
     // The host's two user messages (the goal, then the checkpoint and the latest instruction as
@@ -2277,7 +2685,11 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
          ### 1/1 呼出し=\"{open_wait}\" 名前=\"wait\" 結果=completed{target}{values} 原本=history_read(source=self, offset={position})\n\
          {quoted}\n"
     );
-    let expected_b = format!("{GOAL}\n\n{checkpoint_message}\n\n{latest_instruction}");
+    let expected_b = std::iter::once(GOAL)
+        .chain([checkpoint_message.as_str(), latest_instruction])
+        .chain(user_text.iter().copied())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     assert_eq!(host_first_input_texts(&b), [expected_b]);
 
     // The host's own B (what the loop built, before the provider made a wire request of it) and
@@ -2290,25 +2702,25 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
         .iter()
         .filter(|message| message.role != providers::Role::System)
         .collect();
+    let text_message = |texts: &[&str]| providers::Message {
+        role: providers::Role::User,
+        content: texts
+            .iter()
+            .map(|text| providers::ContentBlock::Text {
+                text: (*text).into(),
+            })
+            .collect(),
+    };
+    // The user's message is the queued input the restored loop reflects after the summary.
+    let mut expected_user = vec![
+        text_message(&[GOAL]),
+        text_message(&[checkpoint_message.as_str(), latest_instruction]),
+    ];
+    expected_user.extend(user_text.iter().map(|text| text_message(&[text])));
     assert_eq!(
         host_user,
-        [
-            &providers::Message {
-                role: providers::Role::User,
-                content: vec![providers::ContentBlock::Text { text: GOAL.into() }],
-            },
-            &providers::Message {
-                role: providers::Role::User,
-                content: vec![
-                    providers::ContentBlock::Text {
-                        text: checkpoint_message.clone()
-                    },
-                    providers::ContentBlock::Text {
-                        text: latest_instruction.into()
-                    },
-                ],
-            },
-        ]
+        expected_user.iter().collect::<Vec<_>>(),
+        "the goal, the checkpoint with the latest instruction, then the input that woke the run"
     );
     assert_eq!(b.body["messages"].as_array().unwrap().len(), 1);
     let wire_types: Vec<&str> = b.body["messages"][0]["content"]
@@ -2375,9 +2787,16 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
         ),
         How::Planned => (restarted.old_build.clone(), NEW_BUILD.to_owned()),
     };
+    let (old_build, new_build) = if restarts > 1 {
+        // The second restart's record names the build of the first (this one) as the stopped
+        // one, so the two are the same build.
+        (new_build.clone(), new_build)
+    } else {
+        (old_build, new_build)
+    };
     assert_eq!(binding["transition"]["old_build"], old_build);
     assert_eq!(binding["transition"]["new_build"], new_build);
-    assert_ne!(old_build, new_build);
+    assert_eq!(old_build != new_build, restarts == 1);
     let boundary_id = binding["transition"]["boundary_id"]
         .as_str()
         .unwrap()
@@ -2561,7 +2980,10 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
         .unwrap();
     until_phase(&mut restarted.events, parent, AgentRunPhase::Waiting).await;
     let requests = restarted.rig.mock.requests();
-    assert_eq!(requests.len(), sent_before + 3);
+    assert_eq!(
+        requests.len(),
+        sent_before + 2 + usize::from(wake == Wake::Child)
+    );
     let n = requests.last().unwrap().clone();
     // The run is an orchestrator, so its instructions are the host's composed system text (from
     // the host's own input), not the fixture default.
@@ -2643,7 +3065,10 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
     )
     .await;
     let requests = restarted.rig.mock.requests();
-    assert_eq!(requests.len(), sent_before + 4);
+    assert_eq!(
+        requests.len(),
+        sent_before + 3 + usize::from(wake == Wake::Child)
+    );
     let next = requests.last().unwrap();
     assert_eq!(host_continuity_broken_with(&n, next, &instructions), None);
     assert!(
@@ -2679,6 +3104,51 @@ async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
         &event.kind,
         event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
     )));
+    for ended in terminal {
+        // A member that was cancelled before the stop comes back as a finished one: the parent
+        // cannot continue it, nothing restores or runs it, and no request is made for it.
+        let refused = restarted
+            .process
+            .runtime
+            .send_agent_message(
+                parent,
+                *ended,
+                event_bus::AgentMessageKind::Send,
+                "continue the cancelled one",
+                None,
+            )
+            .expect_err("a cancelled member is not continued");
+        assert!(
+            format!("{refused:?}").to_lowercase().contains("cancel"),
+            "{refused:?}"
+        );
+        let after: Vec<event_bus::Event> = seen.iter().chain(&later).cloned().collect();
+        let ended_id = ended.to_string();
+        assert!(
+            !after.iter().any(|event| matches!(
+                &event.kind,
+                event_bus::EventKind::Lifecycle(
+                    event_bus::LifecycleEvent::AgentRunRestored { run_id, .. }
+                ) if *run_id == ended_id
+            )),
+            "{ended} was restored"
+        );
+        let (refused_events, _) = restarted.audit.drain_pending_snapshot_counting_lag();
+        assert!(
+            !refused_events.iter().any(|event| matches!(
+                &event.kind,
+                event_bus::EventKind::Lifecycle(
+                    event_bus::LifecycleEvent::AgentRunRestored { run_id, .. }
+                ) if *run_id == ended_id
+            )),
+            "{ended} was restored by the refused message"
+        );
+        assert_eq!(
+            restarted.rig.mock.requests().len(),
+            sent_before + 3 + usize::from(wake == Wake::Child),
+            "no request was made for {ended}"
+        );
+    }
     restarted.process.runtime.cancel(child).unwrap();
     restarted.process.runtime.wait(child).await.unwrap();
     restarted.process.runtime.cancel(parent).unwrap();
@@ -4031,6 +4501,41 @@ async fn planned_of_with(
     opts: Planned,
     during_quiesce: impl FnOnce(),
 ) -> Restarted {
+    planned_of_full(
+        rig,
+        run,
+        children,
+        original,
+        forged,
+        opts,
+        during_quiesce,
+        PlannedGraph::default(),
+    )
+    .await
+}
+
+/// What a planned restart captures beyond the run and the members it restarts.
+#[derive(Default, Clone, Copy)]
+struct PlannedGraph<'a> {
+    /// Members that had ended (cancelled) before the stop: captured, restored as endpoints only.
+    terminal: &'a [RunId],
+    /// The old process is replaced by one with the same PID, as the product's planned exit does:
+    /// its sessions are confirmed stopped by the SDK hub's restart stop, and no holder is
+    /// released.
+    same_pid: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn planned_of_full(
+    rig: Rig,
+    run: RunId,
+    children: &[RunId],
+    original: Recorded,
+    forged: Option<&dyn Fn(&Rig)>,
+    opts: Planned,
+    during_quiesce: impl FnOnce(),
+    graph: PlannedGraph<'_>,
+) -> Restarted {
     let storage = rig.db.as_ref().unwrap();
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
@@ -4041,7 +4546,8 @@ async fn planned_of_with(
         .collect();
     let binding_before = binding_of(&rig.copy_of(run).expect("the run has a copy"));
     let session_before = binding_before["session_id"].clone();
-    let recipes: BTreeMap<RunId, RecoveryRecipe> = members
+    let captured: Vec<RunId> = members.iter().chain(graph.terminal).copied().collect();
+    let recipes: BTreeMap<RunId, RecoveryRecipe> = captured
         .iter()
         .map(|member| {
             (
@@ -4076,6 +4582,17 @@ async fn planned_of_with(
         })
         .collect();
     let old_input = old_inputs[&run].clone();
+    let terminal_inputs: BTreeMap<RunId, runtime::quiesce::ProviderInput> = graph
+        .terminal
+        .iter()
+        .filter_map(|member| {
+            intents
+                .iter()
+                .find(|intent| intent.run_id == *member)
+                .and_then(|intent| intent.provider_input.clone())
+                .map(|input| (*member, input))
+        })
+        .collect();
     let mut metadata = support::fixture_restart_metadata("sdk-restart");
     metadata.old_builtin_tool_names = rig.runtime.restart_builtin_tool_names();
     metadata.planned_target_mut().unwrap().successor_build = NEW_BUILD.into();
@@ -4092,13 +4609,13 @@ async fn planned_of_with(
     rig.runtime
         .persist_restart_capture_expected(&mut session)
         .unwrap();
-    for member in &members {
+    for (member, input) in old_inputs.iter().chain(&terminal_inputs) {
         rig.runtime
             .persist_restart_tool_snapshot(
                 &mut session,
                 *member,
                 &rig.runtime
-                    .restart_builtin_tool_catalog(&old_inputs[member].request.tools),
+                    .restart_builtin_tool_catalog(&input.request.tools),
                 "fixture-permissions",
             )
             .unwrap();
@@ -4114,8 +4631,25 @@ async fn planned_of_with(
             },
         )
         .unwrap();
-    sdk::suspend_all().await;
-    rig.settle().await;
+    if graph.same_pid {
+        // The product's planned exit keeps the PID: the sessions are confirmed stopped by the
+        // SDK hub and the successor reads the bindings under the same holder.
+        let held = std::fs::read(rig.copy_of(run).unwrap().join("binding.json")).unwrap();
+        let stop = sdk::begin_restart_stop()
+            .finish(tokio::time::Instant::now() + std::time::Duration::from_secs(24 * 60 * 60))
+            .await;
+        drop(stop);
+        rig.restart_sdk_host();
+        rig.settle().await;
+        assert_eq!(
+            std::fs::read(rig.copy_of(run).unwrap().join("binding.json")).unwrap(),
+            held,
+            "the record the successor of the same PID finds is the one the stop left"
+        );
+    } else {
+        sdk::suspend_all().await;
+        rig.settle().await;
+    }
     assert!(rig.children().is_empty(), "{:?}", rig.children());
     if let Some(forged) = forged {
         forged(&rig);

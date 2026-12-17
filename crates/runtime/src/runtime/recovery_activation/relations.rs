@@ -413,21 +413,23 @@ impl PreparedRelations {
         let (_, message_count_rx) = watch::channel(0);
         let (inbox_tx, _) = mpsc::channel(INBOX_CAPACITY);
         let (compact_tx, _) = watch::channel(0);
-        let mut config = if source.record.recipe.policy.core_owned()
+        let archived = source.record.recipe.policy.core_owned()
             && matches!(
                 source.record.recipe.policy,
                 crate::quiesce::ResumePolicy::CoreOwnedArchivedWaiting { .. },
-            ) {
-            RunConfig {
-                conversation: source.record.parent.is_none(),
-                project_root: descriptor.as_ref().and_then(|d| d.project_root.clone()),
-                model_preference: descriptor.as_ref().and_then(|d| d.model_preference.clone()),
-                interactive: descriptor.as_ref().is_some_and(|d| d.interactive),
-                keep_alive: descriptor.as_ref().is_some_and(|d| d.keep_alive),
-                ..RunConfig::default()
-            }
-        } else {
-            RunConfig::default()
+            );
+        // These are the values the live entry had before the stop. The next restart's recipe
+        // inventory compares them with the saved descriptor, so a restored terminal member must
+        // carry them. They only describe the member: no loop, provider admission, worker slot or
+        // monitor is built for it.
+        let mut config = RunConfig {
+            conversation: archived && source.record.parent.is_none(),
+            lane_scope: descriptor.as_ref().and_then(|d| d.lane_scope),
+            project_root: descriptor.as_ref().and_then(|d| d.project_root.clone()),
+            model_preference: descriptor.as_ref().and_then(|d| d.model_preference.clone()),
+            interactive: descriptor.as_ref().is_some_and(|d| d.interactive),
+            keep_alive: descriptor.as_ref().is_some_and(|d| d.keep_alive),
+            ..RunConfig::default()
         };
         // The endpoint is observational only, but a recovered completed Worker still
         // needs its original category when its parent starts a final review.
@@ -446,10 +448,17 @@ impl PreparedRelations {
         let result = crate::agent_loop::final_assistant_text(&messages);
         let (_, result_rx) = watch::channel(result);
         let mut entry = RunEntry {
-            terminal_reason: source
-                .intent
-                .terminal_replay_revoked()
-                .then(|| storage::resume_intent::REPLAY_SECRET_REASON.into()),
+            terminal_reason: if source.intent.terminal_replay_revoked() {
+                Some(storage::resume_intent::REPLAY_SECRET_REASON.into())
+            } else if archive.is_none()
+                && source.intent.stop_reason == Some(crate::quiesce::StopReason::Cancelled)
+            {
+                // ADR 0027: a cancelled run is never continued. The in-memory stop record
+                // did not survive the restart, so the reason is restored here.
+                Some(event_bus::CANCELLED_REASON.into())
+            } else {
+                None
+            },
             idle_turn: None,
             waiting: None,
             role,

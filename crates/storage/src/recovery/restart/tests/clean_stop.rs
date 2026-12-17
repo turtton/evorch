@@ -3,6 +3,7 @@ use crate::recovery::restart::clean_stop::{
     ColdBoot, ColdBootIdentity, ExcludedMember, Inventory, SealCommit, verify_seal,
 };
 use std::time::{Duration, Instant};
+mod exclusion_report;
 mod replay_revocation;
 
 fn write(

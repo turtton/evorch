@@ -281,6 +281,53 @@ fn an_unopened_lane_graph_survives_public_restart_with_its_cache_and_report_clos
     public_restart_lanes::drive(&ProductArtifact::require(), false);
 }
 
+// Given: a lane with a live background child and a second child the lane cancelled
+// When: the core is stopped cold
+// Then: the cancelled child does not exclude the lane graph, the successor restores the lane with
+//       its live child's report, and the cancelled child is never asked again
+#[test]
+fn a_lane_with_a_cancelled_child_survives_a_cold_stop() {
+    public_restart_lanes::drive_cancelled_child(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::Cold,
+    );
+}
+
+// Given: the same graph stopped by a public (planned) restart
+// When: the successor restores it
+// Then: the restored cancelled child (with the lane identity its siblings carry) is a finished
+//       endpoint that is never asked again, and the lane resumes
+#[test]
+fn a_lane_with_a_cancelled_child_survives_a_public_restart() {
+    public_restart_lanes::drive_cancelled_child(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::Planned,
+    );
+}
+
+// Acceptance test of the follow-up to #1841, not of this change: a restored project thread is
+// skipped by the next clean stop's recipe collection (`bindings.projects` in
+// `admin_composition/restart/recipes.rs`, filled by `complete_root_recovery`), so the second
+// cold stop excludes the whole graph with or without a cancelled child.
+#[test]
+#[ignore = "follow-up: the second cold stop excludes restored project threads (pre-existing)"]
+fn a_lane_with_a_cancelled_child_survives_two_cold_stops_in_a_row() {
+    public_restart_lanes::drive_cancelled_child_then_second_cold_stop(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::Cold,
+    );
+}
+
+// Acceptance test of the same follow-up, with a public restart first.
+#[test]
+#[ignore = "follow-up: the second cold stop excludes restored project threads (pre-existing)"]
+fn a_lane_with_a_cancelled_child_survives_a_public_restart_then_a_cold_stop() {
+    public_restart_lanes::drive_cancelled_child_then_second_cold_stop(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::Planned,
+    );
+}
+
 #[test]
 fn planned_restart_preserves_the_lane_and_child_after_oversize_event() {
     public_restart_lanes::drive_planned_oversize(&ProductArtifact::require());
