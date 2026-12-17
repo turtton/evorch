@@ -81,7 +81,7 @@ pub(super) fn forward(items: &[Value], clip: &str) -> Vec<Value> {
     out
 }
 
-fn without_input_and_tools(request: &Value) -> Value {
+pub(super) fn without_input_and_tools(request: &Value) -> Value {
     let mut rest = request.clone();
     rest["input"] = Value::Null;
     rest["tools"] = Value::Null;
@@ -89,7 +89,7 @@ fn without_input_and_tools(request: &Value) -> Value {
     rest
 }
 
-fn tools_without_declaration(request: &Value) -> Vec<Value> {
+pub(super) fn tools_without_declaration(request: &Value) -> Vec<Value> {
     request["tools"]
         .as_array()
         .unwrap()
@@ -168,12 +168,17 @@ pub(super) fn assert_post_boundary(requests: &[Value], usage: &[(u64, u64)]) {
 
 /// Opens the clip, asks for metadata and frames, and returns the run waiting after that.
 pub(super) async fn astra_with_a_video_history(world: &mut World) -> RunId {
+    astra_with_a_video_history_ending(world, "It is a test pattern.").await
+}
+
+/// [`astra_with_a_video_history`] whose last answer is `answer`.
+pub(super) async fn astra_with_a_video_history_ending(world: &mut World, answer: &str) -> RunId {
     let run = world.start("Look at the clip");
     let video_id = open_clip(world, run).await;
     world.astra.enqueue([
         video_call("meta", metadata_item("vc-meta", &video_id)),
         video_call("frames", read_item("vc-frames", &video_id)),
-        text("described", ASTRA, "It is a test pattern."),
+        text("described", ASTRA, answer),
     ]);
     world.turn(run, "Describe it").await;
     run

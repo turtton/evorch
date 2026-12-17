@@ -741,6 +741,7 @@ pub(crate) async fn run_agent(
     state.benchmark = benchmark;
     state.benchmark_checked = benchmark_replay;
     state.benchmark_replay = benchmark_replay;
+    state.video.benchmark = benchmark_mode;
     state.recovery_waits = recovery_waits;
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
@@ -2079,8 +2080,7 @@ impl LoopState {
             // Every preparation above has declared its facts by now. The boundary goes to the
             // first attempt of this request only.
             invocation.sdk_boundary = self.sdk_boundary.handle(&self.task.run_id.to_string());
-            invocation.video_history =
-                providers::message::video::classify_history(&self.context.messages);
+            invocation.video_history = self.video.history(&self.context.messages);
             let completion = tokio::select! {
                 biased;
                 changed = self.channels.cancel_rx.changed() => {

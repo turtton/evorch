@@ -1114,6 +1114,11 @@ fn interrupted_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToo
 }
 
 fn tool_may_have_side_effects(executor: &tools::ToolExecutor, name: &str) -> bool {
+    // A reserved video call only reads a video the run already holds, and an older build ran
+    // one under that name as an unknown tool: neither changed anything.
+    if providers::message::video::is_reserved_name(name) {
+        return false;
+    }
     if let Some(permissions) = executor.tool_permissions(name) {
         return permissions.fs_write || permissions.process_spawn || permissions.network;
     }
@@ -1170,6 +1175,21 @@ fn cancelled_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToolC
 mod tests {
     use super::safe_context_end;
     use providers::{ContentBlock, Message, Role, ToolResultContent};
+
+    #[test]
+    fn an_unfinished_reserved_video_call_has_no_side_effects_and_a_real_tool_may() {
+        let executor = tools::ToolExecutor::new(std::sync::Arc::new(event_bus::EventBus::new(8)));
+        for name in [
+            providers::message::video::READ_CALL,
+            providers::message::video::METADATA_CALL,
+        ] {
+            assert!(
+                !super::tool_may_have_side_effects(&executor, name),
+                "{name}"
+            );
+        }
+        assert!(super::tool_may_have_side_effects(&executor, "mystery_tool"));
+    }
 
     #[test]
     fn an_intake_marker_of_an_earlier_layout_restores_as_the_legacy_one_and_never_fails_the_run() {

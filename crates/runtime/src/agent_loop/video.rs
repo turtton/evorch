@@ -24,9 +24,21 @@ pub(crate) struct VideoRun {
     pub(crate) declared: bool,
     /// The reserved calls of that response, once it was accepted. Only these run.
     pub(crate) native_calls: BTreeSet<String>,
+    /// A benchmark run (recording or replaying): it has no video access, so nothing about
+    /// video reading is offered to it and its wire is what it was without this feature.
+    pub(crate) benchmark: bool,
 }
 
 impl VideoRun {
+    /// What a request of this run says about its history: a benchmark run offers no video.
+    pub(crate) fn history(&self, messages: &[Message]) -> HistoryVideo {
+        if self.benchmark {
+            HistoryVideo::Unavailable
+        } else {
+            video::classify_history(messages)
+        }
+    }
+
     /// Whether `id` named under `name` is a call this run may execute natively.
     pub(crate) fn is_native(&self, id: &str, name: &str) -> bool {
         video::is_reserved_name(name) && self.native_calls.contains(id)
@@ -189,6 +201,36 @@ pub(crate) async fn execute_native(
         (NativeCallKind::Read, None) => {
             ToolResult::error(format!("video_read: malformed call_id={id} (item)"))
         }
+    }
+}
+
+/// [`execute_native`] that gives way to a Stop or Cancel of the run. The interrupted call's
+/// future is dropped, which is what the video operation is built for: its own task kills the
+/// child's process group and returns the reservation, so nothing outlives the call.
+pub(crate) async fn execute_native_until_interrupted(
+    cancel: &mut tokio::sync::watch::Receiver<crate::state::RunInterrupt>,
+    access: Option<&VideoAccess>,
+    id: &str,
+    name: &str,
+    input: &Value,
+) -> ToolResult {
+    run_until_interrupted(cancel, execute_native(access, id, name, input)).await
+}
+
+async fn run_until_interrupted(
+    cancel: &mut tokio::sync::watch::Receiver<crate::state::RunInterrupt>,
+    work: impl std::future::Future<Output = ToolResult>,
+) -> ToolResult {
+    tokio::select! {
+        biased;
+        interrupt = cancel.wait_for(|interrupt| interrupt.is_interrupted()) => {
+            let reason = match interrupt.ok().and_then(|value| value.kind()) {
+                Some(crate::state::InterruptKind::Stop) => "stopped",
+                _ => "cancelled",
+            };
+            ToolResult::error(reason)
+        }
+        result = work => result,
     }
 }
 
@@ -416,5 +458,53 @@ mod tests {
         assert!(run.is_native("c1", video::READ_CALL));
         assert!(!run.is_native("c1", "read"));
         assert!(!run.is_native("c2", video::READ_CALL));
+    }
+
+    struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_or_cancel_ends_a_native_call_and_drops_its_work() {
+        for (interrupt, reason) in [
+            (crate::state::RunInterrupt::Stop, "stopped"),
+            (crate::state::RunInterrupt::Cancel, "cancelled"),
+        ] {
+            let (sender, mut receiver) =
+                tokio::sync::watch::channel(crate::state::RunInterrupt::None);
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let guard = Dropped(Arc::clone(&dropped));
+            let (started, entered) = tokio::sync::oneshot::channel();
+            let work = async move {
+                let _guard = guard;
+                let _ = started.send(());
+                std::future::pending::<ToolResult>().await
+            };
+            let waiting =
+                tokio::spawn(async move { run_until_interrupted(&mut receiver, work).await });
+            entered.await.unwrap();
+            assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+            sender.send(interrupt).unwrap();
+            let result = waiting.await.unwrap();
+            assert!(result.is_error);
+            assert_eq!(result.content, reason);
+            assert!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "the call's future was dropped"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_call_that_nothing_interrupts_returns_its_result() {
+        let (_sender, mut receiver) = tokio::sync::watch::channel(crate::state::RunInterrupt::None);
+        let result =
+            run_until_interrupted(&mut receiver, async { ToolResult::success("done") }).await;
+        assert_eq!(result.content, "done");
+        assert!(!result.is_error);
     }
 }

@@ -37,6 +37,8 @@ const ASTRA: &str = "gpt-6.3-astra";
 const PLAIN: &str = "gpt-6.3";
 const KEY_ENV: &str = "EVORCH_VIDEO_READ_CACHE_KEY";
 const PROTOCOL: CacheProtocol = CacheProtocol::Codex;
+/// The window of the member that cannot read video in the tests that make a switch compact.
+const SMALL_WINDOW: u64 = 48_000;
 
 fn required() -> bool {
     std::env::var_os("EVORCH_REQUIRE_FFMPEG").is_some_and(|value| !value.is_empty())
@@ -89,6 +91,7 @@ pub(super) struct World {
     pub(super) storage: storage::Storage,
     storage_config: storage::StorageConfig,
     config: Config,
+    benchmark: bool,
     root: PathBuf,
     runtime: AgentRuntime,
     receiver: EventReceiver,
@@ -104,6 +107,7 @@ fn build_runtime(
     storage_config: &storage::StorageConfig,
     storage: &storage::Storage,
     bus: Arc<EventBus>,
+    benchmark: bool,
 ) -> AgentRuntime {
     let runtime = runtime::compose_runtime(RuntimeComposition {
         model_catalog_dir: Some(test_support::model_catalog_dir()),
@@ -122,12 +126,37 @@ fn build_runtime(
     .with_run_store(runtime::RunStore::open(storage_config, storage.handle()).unwrap())
     .with_compaction(config.compaction.clone())
     .with_sandbox_root(root.to_path_buf());
+    let runtime = if benchmark {
+        runtime
+            .with_benchmark_recorder(
+                runtime::benchmark::BenchmarkSelector {
+                    role: Role::Reviewer,
+                    category: None,
+                    occurrence: 1,
+                },
+                Arc::new(NoRecorder),
+            )
+            .unwrap()
+    } else {
+        runtime
+    };
     runtime.set_project_root(root.to_path_buf()).unwrap();
     runtime
 }
 
 /// The two mocks' scripts are built from the clip's path, so a test passes closures.
 fn world(
+    astra: impl FnOnce(&str) -> Vec<ScriptedResponse>,
+    plain: impl FnOnce(&str) -> Vec<ScriptedResponse>,
+) -> World {
+    world_with("", false, None, astra, plain)
+}
+
+/// [`world`] with more configuration (whole tables) appended to the project's.
+fn world_with(
+    extra_config: &str,
+    benchmark: bool,
+    plain_window: Option<u64>,
     astra: impl FnOnce(&str) -> Vec<ScriptedResponse>,
     plain: impl FnOnce(&str) -> Vec<ScriptedResponse>,
 ) -> World {
@@ -153,7 +182,7 @@ default_model = "{ASTRA}"
 type = "openai"
 base_url = "{plain_url}"
 api_key_env = "{KEY_ENV}"
-models = ["{PLAIN}"]
+models = [{plain_model}]
 default_model = "{PLAIN}"
 [[routing.routes.astra]]
 profile = "astra"
@@ -167,7 +196,14 @@ threshold = 0.9
 keep_recent_tokens = 1
 max_summary_bytes = 256
 summarizer = "structural"
+{extra_config}
 "#,
+            plain_model = plain_window.map_or_else(
+                || format!("\"{PLAIN}\""),
+                |window| format!(
+                    "{{ id = \"{PLAIN}\", enabled = true, metadata_source = \"manual\", context_window = {window} }}"
+                ),
+            ),
             astra_url = astra.base_url(),
             plain_url = plain.base_url(),
         ),
@@ -187,13 +223,14 @@ summarizer = "structural"
         ..Default::default()
     };
     let storage = storage::Storage::open(storage_config.clone()).unwrap();
-    let runtime = build_runtime(&root, &config, &storage_config, &storage, bus);
+    let runtime = build_runtime(&root, &config, &storage_config, &storage, bus, benchmark);
     make_clip(&root.join("clip.mp4"));
     World {
         _directory: directory,
         storage,
         storage_config,
         config,
+        benchmark,
         root,
         runtime,
         receiver,
@@ -248,6 +285,7 @@ impl World {
             &self.storage_config,
             &self.storage,
             bus,
+            self.benchmark,
         );
     }
 
@@ -350,6 +388,22 @@ impl World {
 
     pub(super) fn plain_requests(&self) -> Vec<Value> {
         Self::requests(&self.plain)
+    }
+
+    /// The successful compactions the events report for `run`, in order: reason and checkpoint.
+    pub(super) fn compactions(&self, run: RunId) -> Vec<(event_bus::CompactionReason, String)> {
+        self.events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Compaction(event_bus::CompactionEvent::Compacted {
+                    run_id,
+                    reason,
+                    checkpoint_id,
+                    ..
+                }) if run_id == &run.to_string() => Some((*reason, checkpoint_id.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// `(input_tokens, cache_read_tokens)` of every agent request that completed, in order.
@@ -560,5 +614,16 @@ pub(super) fn config_on(profile: &str, model: &str) -> RunConfig {
             speed: Default::default(),
         }),
         ..keep_alive()
+    }
+}
+
+/// A benchmark recorder for a selector no run matches: the runtime is in benchmark mode and
+/// records nothing.
+struct NoRecorder;
+
+#[async_trait::async_trait]
+impl runtime::benchmark::BenchmarkRecorder for NoRecorder {
+    async fn capture(&self, _: &runtime::benchmark::BenchmarkCheckpoint) -> Result<(), String> {
+        Ok(())
     }
 }

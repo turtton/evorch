@@ -321,6 +321,7 @@ async fn a_history_with_an_older_ordinary_reserved_call_never_offers_video_readi
                 text("hello", PLAIN, "Hello."),
                 text("restored", PLAIN, "Restored."),
                 text("plain-again", PLAIN, "Plain again."),
+                text("plain-normal", PLAIN, "Plain normal."),
             ]
         },
     );
@@ -339,10 +340,11 @@ async fn a_history_with_an_older_ordinary_reserved_call_never_offers_video_readi
     world.turn(run, "Once more").await;
     world.select(run, "plain", PLAIN);
     world.turn(run, "Back on plain").await;
+    world.turn(run, "Once more on plain").await;
 
     let astra = world.astra_requests();
     let plain = world.plain_requests();
-    assert_eq!((astra.len(), plain.len()), (2, 3));
+    assert_eq!((astra.len(), plain.len()), (2, 4));
     assert!(
         astra
             .iter()
@@ -360,6 +362,8 @@ async fn a_history_with_an_older_ordinary_reserved_call_never_offers_video_readi
     assert_same_but_model(&plain[1], &astra[0]);
     assert_append_only(PROTOCOL, &astra[0], &astra[1]).unwrap();
     assert_same_but_model(&astra[1], &plain[2]);
+    // The ordinary turn after the last boundary appends to what that boundary sent.
+    assert_append_only(PROTOCOL, &plain[2], &plain[3]).unwrap();
     let usage = world.usage();
     assert!(
         usage[1].1 >= usage[0].0,
@@ -368,6 +372,10 @@ async fn a_history_with_an_older_ordinary_reserved_call_never_offers_video_readi
     assert!(
         usage[3].1 >= usage[2].0,
         "so is the ordinary turn after the switch"
+    );
+    assert!(
+        usage[5].1 >= usage[4].0,
+        "and the ordinary turn after the switch back covers the whole input of the boundary request"
     );
     let lines = captured.0.lock().unwrap().clone();
     let unavailable: Vec<_> = lines
@@ -382,5 +390,74 @@ async fn a_history_with_an_older_ordinary_reserved_call_never_offers_video_readi
     assert!(
         unavailable[0].1.contains(&format!("run_id={run}")),
         "{unavailable:?}"
+    );
+}
+
+/// A native call counts against `max_tool_calls` like any other call: with a cap of two, the
+/// opening `read` and one native call use it up, and the next call never runs.
+#[tokio::test]
+async fn native_calls_count_against_the_tool_call_budget() {
+    if skipped() {
+        return;
+    }
+    let mut world = world_with(
+        "[budget]\nmax_tool_calls = 2\n",
+        false,
+        None,
+        opening,
+        |_| Vec::new(),
+    );
+    let run = world.start("Look at the clip");
+    let video_id = open_clip(&mut world, run).await;
+    world.astra.enqueue([
+        video_call("meta", metadata_item("vc-meta", &video_id)),
+        video_call("frames", read_item("vc-frames", &video_id)),
+        text("described", ASTRA, "Never reached."),
+    ]);
+    world
+        .runtime
+        .send_message(run, "Describe it".into())
+        .unwrap();
+    let (phase, reason) = world.settle(run).await;
+    assert_ne!(
+        phase,
+        AgentRunPhase::Waiting,
+        "the budget ended the run: {reason:?}"
+    );
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("max_tool_calls")),
+        "{reason:?}"
+    );
+    assert_eq!(
+        world.astra.remaining_scripts(),
+        2,
+        "the frames call and the answer were never asked for"
+    );
+}
+
+/// A runtime that records a benchmark has no video access in its runs, so the model is not
+/// offered video reading: the wire of such a run is what it was without the feature.
+#[tokio::test]
+async fn a_benchmark_runtime_never_offers_video_reading() {
+    if skipped() {
+        return;
+    }
+    let mut world = world_with(
+        "",
+        true,
+        None,
+        |_| vec![text("answer", ASTRA, "Nothing to see.")],
+        |_| Vec::new(),
+    );
+    let run = world.start("Hello");
+    let (phase, reason) = world.settle(run).await;
+    assert_eq!(phase, AgentRunPhase::Waiting, "{reason:?}");
+    let astra = world.astra_requests();
+    assert_eq!(astra.len(), 1);
+    assert!(
+        !declares_video(&astra[0]),
+        "the declaration is absent in benchmark mode"
     );
 }

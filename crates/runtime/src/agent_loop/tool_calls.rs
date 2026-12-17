@@ -822,7 +822,7 @@ impl LoopState {
             // A run that was offered video reading lets its `read` open a video; any other
             // run refuses a video `read` the model makes, with a reason.
             video: video_access.clone().filter(|_| self.video.declared),
-            refuse_video: !self.video.declared,
+            refuse_video: !self.video.declared && !self.video.benchmark,
         };
         if self.stop_for_run_js_unconfirmed() {
             return false;
@@ -1394,7 +1394,7 @@ impl LoopState {
                         self.record_skipped_lifecycle_call(id, &name, reason);
                         continue;
                     }
-                    if matches!(ready, ReadyCall::Local)
+                    if matches!(ready, ReadyCall::Local | ReadyCall::NativeVideo)
                         && self.interrupted().is_none()
                         && let Some(reason) = self
                             .active_lifecycle_interrupt()
@@ -1407,7 +1407,7 @@ impl LoopState {
                     if !reports_progress {
                         self.identical_calls.end_stalled();
                     }
-                    if matches!(&ready, ReadyCall::Local) {
+                    if matches!(&ready, ReadyCall::Local | ReadyCall::NativeVideo) {
                         #[cfg(test)]
                         self.tool_mutation_hook(HookPoint::BeforeLocalToolValidation);
                         let validation = self.validate_execution_mutation().await;
@@ -1436,7 +1436,10 @@ impl LoopState {
                     }
                     let observed = matches!(
                         &ready,
-                        ReadyCall::Executed(_) | ReadyCall::Failed(_) | ReadyCall::Invalid(_)
+                        ReadyCall::Executed(_)
+                            | ReadyCall::Failed(_)
+                            | ReadyCall::Invalid(_)
+                            | ReadyCall::NativeVideo
                     );
                     let typed_error_class = match &ready {
                         ReadyCall::Failed(error) | ReadyCall::Invalid(error) => {
@@ -1462,7 +1465,15 @@ impl LoopState {
                     } else if name == crate::conversation_plan::RETIRED_TODO_TOOL {
                         ToolResult::error(crate::conversation_plan::RETIRED_TODO_WRITE)
                     } else if matches!(ready, ReadyCall::NativeVideo) {
-                        video::execute_native(video_access.as_ref(), &id, &name, &input).await
+                        let mut cancel = self.channels.cancel_rx.clone();
+                        video::execute_native_until_interrupted(
+                            &mut cancel,
+                            video_access.as_ref(),
+                            &id,
+                            &name,
+                            &input,
+                        )
+                        .await
                     } else if let Err(error) = self.policy.authorize(&name) {
                         ToolResult::error(error.to_string())
                     } else if is_meta_op(&name) {

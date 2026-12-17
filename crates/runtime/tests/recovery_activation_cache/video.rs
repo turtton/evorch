@@ -466,15 +466,24 @@ async fn cold_restart(seeded: bool) {
     all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
     new.cancel(run).unwrap();
     new.wait(run).await.unwrap();
+    check_the_requests_after_the_update(&h, before.len(), &all_events, run, seeded);
+}
 
-    let requests = bodies(&h);
-    let first_new = before.len();
+/// What the first two requests of a run restored by the updated build show (E7, E11).
+fn check_the_requests_after_the_update(
+    h: &Harness,
+    first_new: usize,
+    all_events: &[event_bus::Event],
+    run: RunId,
+    seeded: bool,
+) {
+    let requests = bodies(h);
     assert_eq!(requests.len(), first_new + 2);
     let sent_before = &requests[first_new - 1];
     let boundary = &requests[first_new];
     let reuse = &requests[first_new + 1];
-    let usage = completed_requests(&all_events, run);
-    let diagnoses = support::agent_diagnoses(&all_events);
+    let usage = completed_requests(all_events, run);
+    let diagnoses = support::agent_diagnoses(all_events);
     assert_eq!(
         boundary["prompt_cache_key"],
         sent_before["prompt_cache_key"]
@@ -534,4 +543,199 @@ async fn a_restart_after_an_update_adds_the_video_declaration_at_one_tools_only_
 #[tokio::test]
 async fn a_restart_after_an_update_of_a_run_that_is_not_offered_video_has_no_boundary() {
     cold_restart(true).await;
+}
+
+const COLD_THREAD: &str = "video-cold-boot";
+
+/// E7 and E11 through the clean-stop seal: the predecessor build is stopped cleanly, and this
+/// process cold boots the run from the seal. The catalog the seal carries is compared with the
+/// one this build sends (`clean_stop.rs`), so the preview already says whether the update is a
+/// boundary: it is one exactly when the run is offered video, and then only the declaration
+/// changes.
+async fn cold_boot(seeded: bool) {
+    use core_instance::{ConfigIdentity, Instance, LaunchGuard};
+    let mut script = vec![text_response("completed")];
+    if seeded {
+        script.extend([text_response("resumed"), text_response("seeded")]);
+    }
+    script.extend([text_response("restored"), text_response("reuse")]);
+    let h = harness_with_model(
+        Wire::Responses,
+        ASTRA,
+        script,
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.9,
+        |_| {},
+    );
+    let current = settings(&h);
+    let config = storage::StorageConfig {
+        db_path: h._directory.path().join("video-cold-boot.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let predecessor = Arc::new(wait_schema::PredecessorCatalog {
+        video: true,
+        ..Default::default()
+    });
+    let (old, _model, mut events) = process_with_tools_and_catalog(
+        &h,
+        &current,
+        &storage,
+        &config,
+        Arc::new(BulkRead),
+        Vec::new(),
+        Some(predecessor),
+    );
+    let mut raw = old.restart_builtin_tool_catalog(&[]);
+    raw.retain(|tool| !providers::message::video::is_declaration(tool));
+    old.set_restart_builtin_catalog_for_fixture(raw).unwrap();
+    let run = old
+        .delegate_chat(
+            COLD_THREAD,
+            Role::Worker,
+            "Original task".into(),
+            conversation(),
+        )
+        .unwrap();
+    let mut all_events = through_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    if seeded {
+        old.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        all_events.extend(through_phase(&mut events, run, AgentRunPhase::Stopped).await);
+        old.wait(run).await.unwrap();
+        let mut record = storage::Database::open(&config)
+            .unwrap()
+            .run_context(&run.to_string())
+            .unwrap()
+            .unwrap();
+        let mut saved: Vec<Value> = serde_json::from_str(&record.messages_json).unwrap();
+        saved.extend(
+            old_ordinary_call()
+                .iter()
+                .map(|message| serde_json::to_value(message).unwrap()),
+        );
+        record.messages_json = serde_json::to_string(&saved).unwrap();
+        storage.handle().upsert_run_context(&record).unwrap();
+        old.resume_chat(run, conversation()).unwrap();
+        all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+        old.send_message(run, "After the older call".into())
+            .unwrap();
+        all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+    }
+    let before = bodies(&h);
+
+    let dirs = test_socket_dir::SplitDir::new();
+    let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
+    let sealed = super::cold_chat::seal_chat(
+        &old,
+        run,
+        &identity,
+        &storage.handle(),
+        "predecessor-without-video".into(),
+    )
+    .await;
+    let manifest = &sealed.components[0].manifest_id;
+    drop(old);
+    storage.close();
+
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let (new, _model, mut events) =
+        process_with_read(&h, &current, &storage, &config, Arc::new(BulkRead));
+    let launch = LaunchGuard::acquire(&identity).unwrap();
+    let instance = Arc::new(Instance::acquire(&launch, dirs.sockets()).unwrap());
+    let ownership = dirs.path().join("ownership");
+    let leases =
+        storage::shared_with_wait(&config.db_path, &ownership, std::time::Duration::ZERO).unwrap();
+    let startup = leases
+        .recovery_startup_complete(&config.db_path, &ownership)
+        .unwrap();
+    let boot = new
+        .prepare_clean_cold_boot(
+            instance
+                .cold_boot_proof(sealed.metadata.old_epoch + 1)
+                .unwrap(),
+            startup.try_clone().unwrap(),
+            &ownership,
+            5,
+        )
+        .unwrap();
+    let [seal] = new
+        .inspect_clean_stop_seals(boot.storage_evidence())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let authority = || CurrentRecoveryAuthority {
+        members: BTreeMap::from([(run, conversation())]),
+    };
+    let models = new.pin_recovery_models(&authority());
+    let [projected] = new
+        .validate_clean_stop_component(
+            boot.storage_evidence(),
+            &seal,
+            manifest,
+            &authority(),
+            &models,
+            &BTreeMap::from([(run, COLD_THREAD.into())]),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        projected.boundary, !seeded,
+        "a run that is offered video has the declaration as its one boundary: {projected:?}"
+    );
+    if seeded {
+        assert_eq!(
+            projected.old_effective_fingerprint, projected.new_effective_fingerprint,
+            "the catalog the run is sent does not change"
+        );
+    } else {
+        assert_ne!(
+            projected.old_effective_fingerprint,
+            projected.new_effective_fingerprint
+        );
+    }
+    assert_eq!(bodies(&h), before, "the preview sends nothing");
+
+    new.adopt_clean_restart(boot, seal).unwrap();
+    new.bind_thread_root(COLD_THREAD, run).unwrap();
+    let plan = new.recovery_plan().unwrap();
+    let [component] = plan.components.as_slice() else {
+        panic!("{plan:?}")
+    };
+    let mut paused = new
+        .prepare_component(component, startup, &ownership)
+        .unwrap();
+    new.restore_relations_and_continuations(&mut paused)
+        .unwrap();
+    let reservation = new.reserve_automatic_activation(manifest).unwrap();
+    let (runs, active) = new
+        .activate_component(paused, authority(), reservation)
+        .unwrap();
+    assert_eq!(runs, [run]);
+    active.release();
+    all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+    for text in ["Resume with the current build", "Reuse the new prefix"] {
+        new.send_message(run, text.into()).unwrap();
+        all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+    }
+    new.cancel(run).unwrap();
+    new.wait(run).await.unwrap();
+    check_the_requests_after_the_update(&h, before.len(), &all_events, run, seeded);
+    assert_eq!(h.mock.remaining_scripts(), 0);
+}
+
+/// E7 (cold boot from a clean-stop seal): the declaration is the one tools-only boundary of
+/// an update, and the next turn reuses the new prefix (P).
+#[tokio::test]
+async fn a_cold_boot_after_an_update_adds_the_video_declaration_at_one_tools_only_boundary() {
+    cold_boot(false).await;
+}
+
+/// E11 (cold boot): a run that is not offered video has no boundary at the update.
+#[tokio::test]
+async fn a_cold_boot_after_an_update_of_a_run_that_is_not_offered_video_has_no_boundary() {
+    cold_boot(true).await;
 }
