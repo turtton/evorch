@@ -837,17 +837,17 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
     let fixture = Fixture::start(|_| {}, false).await;
     let started = std::time::Instant::now();
     let page = fixture.open_watching_draws(false).await;
-    fixture
-        .until("the subscription", |backend| backend.subscribes() == 1)
-        .await;
-    fixture
-        .until("the snapshot is installed", |backend| {
-            backend.count("query:") >= 1
-        })
-        .await;
-    // Navigation to the first snapshot on loopback (polled every 100 ms), for the size report.
+    // The page asks its first query only after the subscription has been made; the backend
+    // notifies each request it records.
+    fixture.backend.wait_for_requests("query:", 1).await;
+    assert_eq!(
+        fixture.backend.subscribes(),
+        1,
+        "a query came before the subscription"
+    );
+    // Navigation to the first query on loopback, for the size report.
     eprintln!(
-        "wasm page: first snapshot after {} ms",
+        "wasm page: first query after {} ms",
         started.elapsed().as_millis()
     );
     // The first draw call on the canvas names the context eframe really draws with: WebGL2 (no
