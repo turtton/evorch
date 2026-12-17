@@ -43,4 +43,17 @@ impl Database {
     pub fn thread_root_start(&self, run_id: &str) -> Result<Option<ThreadRootStart>, StorageError> {
         crate::repo::thread_root_starts::start_of(&self.conn, run_id)
     }
+
+    /// The runs recorded as new roots of each of `thread_ids`, in no particular order. A row
+    /// that does not decode is left out and counted. A thread without a record has no entry.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails.
+    pub fn thread_root_starts_of_lenient(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<crate::lenient::Lenient<std::collections::HashMap<String, Vec<String>>>, StorageError>
+    {
+        crate::repo::thread_root_starts::starts_of_threads_lenient(&self.conn, thread_ids)
+    }
 }

@@ -1995,7 +1995,13 @@ impl AgentRuntime {
             &config,
             intake_thread.as_deref(),
         ) {
-            self.fail_admission(run_id, parent, &config, error.clone());
+            self.fail_admission_dropping(
+                run_id,
+                parent,
+                &config,
+                error.clone(),
+                admission::UnstartedDrop::IntakeUnverified,
+            );
             return Err(error);
         }
         let scratch_admission = if self
