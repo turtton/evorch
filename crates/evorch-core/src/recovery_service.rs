@@ -189,6 +189,15 @@ fn start_recovery<'a>(
                     },
                     None => Default::default(),
                 };
+                #[cfg(target_os = "linux")]
+                if product_cold {
+                    // The one rebuild of a product cold start: the seal is adopted
+                    // and every classify write is acknowledged, no attempt has run.
+                    if let Err(error) = inputs.runtime.rebuild_graph_observation() {
+                        let _ = ready.send(Err(format!("cold graph observation: {error}")));
+                        return Ok(());
+                    }
+                }
                 let scan = match coordinator.scan() {
                     Ok(scan) => scan,
                     Err(reason) => {

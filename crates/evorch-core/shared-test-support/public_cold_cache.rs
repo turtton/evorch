@@ -408,3 +408,117 @@ fn drive_with_origin(
     assert_eq!(next.1, first.0, "{usage:?}");
     assert_eq!(provider.remaining_scripts(), 0);
 }
+
+/// A core that cold-activated a clean stop can itself be restarted: the live
+/// graph collector holds what the cold recovery adopted, so management is open
+/// and the planned restart is accepted, and the run goes on in the successor.
+pub(super) fn drive_cold_then_planned_restart(artifact: &ProductArtifact) {
+    use workbench_client::restart::{
+        confirmation::confirm,
+        intent::{TargetSelector, plan_restart, request_restart},
+        session::RestartAdmin,
+    };
+    use workbench_protocol::namespaces::lifecycle::AdminId;
+
+    let env = IsolatedEnv::new();
+    let model = "mock-model";
+    let provider = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![
+            ScriptedResponse::text_stream("resp_before", model, ["Before cold."]),
+            ScriptedResponse::text_stream("resp_cold", model, ["After cold."]),
+            ScriptedResponse::text_stream("resp_planned", model, ["After planned."]),
+        ],
+        vec![model.into()],
+    );
+    env.write_product_config(&provider.base_url(), KEY_ENV);
+    let path = env.config_dir().join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap().replace(
+        "type = \"openai-compatible\"",
+        "type = \"openai\"\napi_protocol = \"openai-responses\"",
+    );
+    std::fs::write(path, config).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (old, ready) = boot(artifact, &env);
+    let run = rt.block_on(async {
+        let client = connect(&ready.socket, "u1-r0-before-cold", LocalSurface::Desktop).await;
+        let mut stream = wire::subscribe_all(&client).await;
+        let run = client
+            .command(chat("before-cold", "Reply once."))
+            .await
+            .unwrap()
+            .run_id
+            .unwrap();
+        until_waiting(&client, &mut stream, run.as_str()).await;
+        let _seal = stop_on_socket(&ready.socket, "u1-r0-public-stop").await;
+        run
+    });
+    observe_exit(old);
+
+    let (mut cold, cold_ready) = boot(artifact, &env);
+    let cold_epoch = rt.block_on(async {
+        let client = connect(
+            &cold_ready.socket,
+            "u1-r0-after-cold",
+            LocalSurface::Desktop,
+        )
+        .await;
+        let mut stream = wire::subscribe_all(&client).await;
+        if !waiting_in_snapshot(&stream, run.as_str()) {
+            until_waiting(&client, &mut stream, run.as_str()).await;
+        }
+        let reply = client
+            .command(chat("after-cold", "Continue."))
+            .await
+            .unwrap();
+        assert_eq!(reply.run_id.as_ref(), Some(&run));
+        until_waiting(&client, &mut stream, run.as_str()).await;
+
+        let admin_client = connect(&cold_ready.socket, "u1-r0-restart", LocalSurface::Cli).await;
+        let admin = RestartAdmin::new(&admin_client);
+        let binding = plan_restart(
+            &admin.targets().await.unwrap(),
+            &TargetSelector::Current,
+            AdminId::new("u1-r0-planned-restart").unwrap(),
+            false,
+        )
+        .unwrap();
+        admin
+            .send(request_restart(
+                binding,
+                confirm(false, true, false).unwrap(),
+            ))
+            .await
+            .expect("the core that cold-activated a clean stop accepts a planned restart");
+        admin_client.server_hello().instance_epoch
+    });
+
+    let successor_ready = cold
+        .wait_ready_event()
+        .unwrap_or_else(|err| panic!("{err:?}: {}", cold.process.stderr()));
+    rt.block_on(async {
+        let client = connect(
+            &successor_ready.socket,
+            "u1-r0-after-planned",
+            LocalSurface::Desktop,
+        )
+        .await;
+        assert_ne!(client.server_hello().instance_epoch, cold_epoch);
+        let mut stream = wire::subscribe_all(&client).await;
+        if !waiting_in_snapshot(&stream, run.as_str()) {
+            until_waiting(&client, &mut stream, run.as_str()).await;
+        }
+        let reply = client
+            .command(chat("after-planned", "Continue again."))
+            .await
+            .unwrap();
+        assert_eq!(reply.run_id.as_ref(), Some(&run));
+        until_waiting(&client, &mut stream, run.as_str()).await;
+    });
+    assert!(cold.process.signal(Signal::TERM));
+    observe_exit(cold);
+    assert_eq!(provider.remaining_scripts(), 0);
+}
