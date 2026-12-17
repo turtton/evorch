@@ -333,3 +333,105 @@ async fn a_hand_over_alone_does_not_wake_a_lead_that_is_done() {
     )));
     shutdown_all(&f, &[source, lane.root_run_id]).await;
 }
+
+async fn hand_over_recovery(fail_ack: bool) {
+    let mut f = Fixture::new();
+    let source = f.source_lead().await;
+    let (target, host) = f.lead().await;
+    let lane = f.lane(source, "recover-hand-over").await;
+    f.report(&lane, Some(1), LaneStatus::Working);
+    f.same_project();
+    f.runtime
+        .move_lane(
+            LaneHumanContext,
+            move_request(&lane, 1, target, Some(SOURCE)),
+        )
+        .unwrap();
+    if fail_ack {
+        f.sql("CREATE TRIGGER fail_recovery_ack BEFORE UPDATE OF state ON lane_notifications WHEN NEW.state='acked' BEGIN SELECT RAISE(ABORT,'injected'); END;");
+        assert!(
+            f.runtime
+                .drive_lane_deliveries("delivery-lead")
+                .await
+                .is_err()
+        );
+        f.sql("DROP TRIGGER fail_recovery_ack");
+    } else {
+        assert_eq!(
+            f.drive().await,
+            LaneDeliveryOutcome::Delivered { notifications: 1 }
+        );
+    }
+    // A hand-over starts no turn of its own: the lead's next turn, here one a person asks for,
+    // is the first to carry it, and the provider rejects that one before it is sent.
+    let before = f.model.requests.lock().unwrap().len();
+    f.model.fail_next.store(true, Ordering::SeqCst);
+    f.runtime.send_message(target, "go on".into()).unwrap();
+    f.runtime.wait(target).await.unwrap();
+    assert_eq!(
+        f.runtime.inspect_agent(target).unwrap().phase,
+        AgentRunPhase::Error
+    );
+    assert_eq!(f.model.requests.lock().unwrap().len(), before);
+    // A hand-over leaves no presentation of its own for a restore to start the lead from.
+    assert!(f.credits(target).lane_presentations.is_empty());
+    let storage = storage::Storage::open(f.config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(1024));
+    let mut resumed = bus.subscribe();
+    let restarted = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        f.model.clone(),
+    )
+    .with_run_store(crate::RunStore::open(&f.config, storage.handle()).unwrap());
+    *restarted.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+    restarted.drive_pending_lane_deliveries().await.unwrap();
+    assert_eq!(
+        host.restores.load(Ordering::SeqCst),
+        0,
+        "a hand-over is not a reason to restore a lead"
+    );
+    // A person's resume continues the saved conversation, which holds the hand-over once.
+    restarted
+        .resume_chat(target, host.target.authority.clone())
+        .unwrap();
+    restarted.wait_admission(target).await.unwrap();
+    // The conversation waits for its next input again once the turn that carried it is over.
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to, reason, ..
+        }) = resumed.recv().await.unwrap().kind
+            && run_id == target.to_string()
+        {
+            assert_ne!(to, AgentRunPhase::Error, "{reason:?}");
+            if to == AgentRunPhase::Waiting {
+                break;
+            }
+        }
+    }
+    assert_eq!(f.model.requests.lock().unwrap().len(), before + 1);
+    let saved = storage::Database::open(&f.config)
+        .unwrap()
+        .run_context(&target.to_string())
+        .unwrap()
+        .unwrap()
+        .messages_json;
+    assert_eq!(saved.matches("\\\"kind\\\":\\\"handover\\\"").count(), 1);
+    assert_eq!(f.receipts(), 1);
+    restarted.cancel(target).unwrap();
+    restarted.wait(target).await.unwrap();
+}
+
+// Given: a hand-over received by a lead whose provider then rejected the turn
+// When: the core restarts, and later a person resumes the lead
+// Then: the restart restores nothing; the resume continues once, from a conversation that holds
+//       the hand-over once
+#[tokio::test]
+async fn an_acknowledged_hand_over_is_not_a_reason_to_restore_and_is_in_the_conversation_once() {
+    hand_over_recovery(false).await;
+}
+
+#[tokio::test]
+async fn a_received_unacknowledged_hand_over_is_not_a_reason_to_restore_either() {
+    hand_over_recovery(true).await;
+}
