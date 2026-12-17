@@ -7,6 +7,8 @@ struct Phone {
     ctx: Context,
     web: WebShell,
     time: f64,
+    clicks: std::cell::Cell<u32>,
+    open: std::cell::Cell<Rect>,
 }
 
 impl Phone {
@@ -17,6 +19,8 @@ impl Phone {
             ctx,
             web: WebShell::default().with_coarse_pointer(true),
             time: 0.0,
+            clicks: std::cell::Cell::new(0),
+            open: std::cell::Cell::new(Rect::NOTHING),
         }
     }
 
@@ -32,6 +36,11 @@ impl Phone {
         let mut output = self.ctx.run_ui(input, |ui| {
             self.web.begin_frame(ui.ctx(), Layout::Compact);
             let output = list(ui, "rows", |ui| {
+                let open = ui.button("Open");
+                self.open.set(open.rect);
+                if open.clicked() {
+                    self.clicks.set(self.clicks.get() + 1);
+                }
                 for row in 0..200 {
                     ui.label(format!("Row {row}"));
                 }
@@ -139,38 +148,141 @@ fn the_first_flick_of_a_fresh_page_drags_and_coasts_the_list() {
     assert!(coasting > released, "{released} -> {coasting}");
 }
 
-#[test]
-fn a_mouse_dragging_the_list_of_a_touch_device_is_left_without_inertia() {
-    let mut phone = Phone::new();
-    let button = |pressed, y| Event::PointerButton {
+fn button(pressed: bool, y: f32) -> Event {
+    Event::PointerButton {
         pos: Pos2::new(100.0, y),
         button: PointerButton::Primary,
         pressed,
         modifiers: Modifiers::NONE,
-    };
+    }
+}
+
+impl Phone {
+    /// A mouse drag upwards of 100 points with a velocity egui would coast from: the offsets
+    /// after the moves, after the release and 4 frames later.
+    fn mouse_drag(&mut self) -> (f32, f32, f32, egui::Vec2) {
+        self.frame(0.017, Vec::new());
+        self.frame(0.017, Vec::new());
+        self.frame(
+            0.017,
+            vec![
+                Event::PointerMoved(Pos2::new(100.0, 500.0)),
+                button(true, 500.0),
+            ],
+        );
+        let mut moved = 0.0;
+        for y in [480.0, 460.0, 440.0, 420.0, 400.0] {
+            moved = self.frame(0.017, vec![Event::PointerMoved(Pos2::new(100.0, y))]);
+        }
+        let released = self.frame(0.017, vec![button(false, 400.0)]);
+        let velocity = self.ctx.input(|i| i.pointer.velocity());
+        let mut later = released;
+        for _ in 0..4 {
+            later = self.frame(0.017, Vec::new());
+        }
+        (moved, released, later, velocity)
+    }
+
+    fn tap(&mut self) {
+        self.frame(0.017, Vec::new());
+        self.touch(0.017, TouchPhase::Start, 400.0);
+        self.lift(400.0);
+        self.frame(0.017, Vec::new());
+    }
+}
+
+#[test]
+fn a_mouse_on_a_page_no_finger_touched_does_not_drag_the_list() {
+    let mut phone = Phone::new();
+    let (moved, released, later, _) = phone.mouse_drag();
+    assert_eq!((moved, released, later), (0.0, 0.0, 0.0));
+}
+
+#[test]
+fn a_mouse_dragging_the_list_of_a_touch_device_is_left_without_inertia() {
+    let mut phone = Phone::new();
+    phone.tap();
+    let (moved, released, later, velocity) = phone.mouse_drag();
+    assert!(
+        moved > 60.0,
+        "the mouse must have dragged the list: {moved}"
+    );
+    assert!(velocity.y < 0.0, "egui would coast from this release");
+    assert_eq!(released, later, "the mouse release must not coast");
+}
+
+#[test]
+fn the_first_flick_works_when_the_press_and_the_touch_come_in_two_passes() {
+    // eframe runs egui for the `pointerdown` at once, and the `touchstart` is drawn later.
+    let mut phone = Phone::new();
     phone.frame(0.017, Vec::new());
     phone.frame(0.017, Vec::new());
+    let pos = Pos2::new(100.0, 400.0);
+    phone.frame(0.001, vec![Event::PointerMoved(pos), button(true, 400.0)]);
     phone.frame(
-        0.017,
-        vec![
-            Event::PointerMoved(Pos2::new(100.0, 500.0)),
-            button(true, 500.0),
-        ],
+        0.016,
+        vec![Event::Touch {
+            device_id: TouchDeviceId(0),
+            id: TouchId(0),
+            phase: TouchPhase::Start,
+            pos,
+            force: None,
+        }],
     );
     let mut offset = 0.0;
-    for y in [480.0, 460.0, 440.0, 420.0, 400.0] {
-        offset = phone.frame(0.017, vec![Event::PointerMoved(Pos2::new(100.0, y))]);
+    for y in [380.0, 360.0, 340.0, 320.0, 300.0] {
+        offset = phone.touch(0.061, TouchPhase::Move, y);
     }
     assert!(
         offset > 60.0,
-        "the mouse must have dragged the list: {offset}"
+        "the finger must have dragged the list: {offset}"
     );
-    let released = phone.frame(0.017, vec![button(false, 400.0)]);
-    assert!(
-        phone.ctx.input(|i| i.pointer.velocity().y < 0.0),
-        "egui would coast from this release"
+    let released = phone.lift(300.0);
+    assert!(phone.frame(0.017, Vec::new()) > released);
+}
+
+#[test]
+fn a_row_in_the_list_is_clicked_by_a_mouse_and_by_a_finger() {
+    let mut phone = Phone::new();
+    phone.frame(0.017, Vec::new());
+    phone.frame(0.017, Vec::new());
+    let at = phone.open.get().center();
+    phone.frame(0.017, vec![Event::PointerMoved(at), button_at(true, at)]);
+    phone.frame(0.017, vec![Event::PointerMoved(at), button_at(false, at)]);
+    phone.frame(0.017, Vec::new());
+    assert_eq!(
+        phone.clicks.get(),
+        1,
+        "a mouse click on a page no finger touched"
     );
-    for _ in 0..4 {
-        assert_eq!(released, phone.frame(0.017, Vec::new()));
+
+    phone.tap();
+    let touch = |phase| Event::Touch {
+        device_id: TouchDeviceId(0),
+        id: TouchId(0),
+        phase,
+        pos: at,
+        force: None,
+    };
+    phone.frame(0.001, vec![Event::PointerMoved(at), button_at(true, at)]);
+    phone.frame(0.016, vec![touch(TouchPhase::Start)]);
+    phone.frame(
+        0.05,
+        vec![
+            button_at(false, at),
+            Event::PointerGone,
+            touch(TouchPhase::End),
+        ],
+    );
+    phone.frame(0.017, Vec::new());
+    assert_eq!(phone.clicks.get(), 2, "a tap with a finger");
+}
+
+fn button_at(pressed: bool, pos: Pos2) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
     }
 }

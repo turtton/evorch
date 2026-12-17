@@ -249,12 +249,17 @@ pub(in crate::core_client) fn list<R>(
     if !web_shell::coarse_pointer(ui.ctx()) {
         return scroll.show(ui, add_contents);
     }
-    // egui hit-tests with the widgets of the previous pass: waiting for its first touch to
-    // allow dragging leaves the first press with no drag target.
-    scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
-        drag: egui::scroll_area::DragScroll::Always,
-        ..Default::default()
-    });
+    // egui hit-tests with the widgets of the previous pass, and a ScrollArea that does not yet
+    // allow dragging (no touch seen) leaves the first finger with no drag target. Until a touch
+    // or a press comes it registers the drag target as if a finger were there; a mouse press
+    // then finds dragging off, as it did, and a touch turns it on.
+    let touch_possible = ui.input(|i| i.has_touch_screen() || i.pointer.any_down());
+    if !touch_possible {
+        scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+            drag: egui::scroll_area::DragScroll::Always,
+            ..Default::default()
+        });
+    }
     let key = ui.make_persistent_id(&salt);
     let memory = key.with("drag-viewport");
     let previous = ui.data(|data| data.get_temp::<(Id, f32, f32)>(memory));
