@@ -1,12 +1,13 @@
 //! Online retention: one seed, no staging/merging, no history estimate or owners.db.
 //! Both preflight and confirmation call check() on their own consistent snapshot.
 use super::closure::{
-    Expansion, Neighbor, NodeKind, Position, RUN_LEDGER_STEPS, expand_node, expand_node_range,
-    run_neighbor, walk_neighbor,
+    Expansion, Neighbor, NodeKind, Position, RUN_LEDGER_STEPS, THREAD_UP_STEPS, expand_node,
+    expand_node_range, run_neighbor, walk_neighbor,
 };
 use crate::repo::threads::canonical_thread_via;
 use crate::thread_retention::{
-    ConfirmedFamily, LegacyArchivedPolicy, NANOS_PER_DAY,
+    ConfirmedFamily, LegacyArchivedPolicy, NANOS_PER_DAY, RetentionInput, SidebarThread,
+    ThreadRetentionPolicy,
     decision::{self, DecisionBudget, DecisionStats, FamilyMember, Verdict},
     online::{CommitFence, OnlineBudget, OnlineClosure, OnlineOutcome, OnlineRequest},
 };
@@ -417,8 +418,155 @@ fn expand_run(
     )?)
 }
 
+/// Why the sidebar's effective state of one thread protects it from deletion now, in the
+/// order `check()` applies. `age` and `cutoff` are the retention period and `now - age`.
+fn sidebar_hold(
+    t: &SidebarThread,
+    legacy: LegacyArchivedPolicy,
+    now_ns: i64,
+    age: i64,
+    cutoff: i64,
+) -> Option<&'static str> {
+    if t.pinned {
+        return Some("Pinned");
+    }
+    if !t.archived {
+        return Some("MemberNotArchived");
+    }
+    let not_due = match t.archived_at_s {
+        Some(at) => {
+            at < 0
+                || at
+                    .checked_mul(1_000_000_000)
+                    .and_then(|ns| ns.checked_add(age))
+                    .is_none_or(|due| now_ns < due)
+        }
+        None => {
+            legacy == LegacyArchivedPolicy::ByLastActivity
+                && t.updated_at_s
+                    .checked_mul(1_000_000_000)
+                    .is_none_or(|ns| ns > cutoff)
+        }
+    };
+    not_due.then_some("MemberNotDue")
+}
+
+/// Holds a candidate whose family is already protected, before `closure` walks it all.
+///
+/// It follows only two relations of `closure` itself upward from the seed: the lineage
+/// parent and the managing lead (`THREAD_UP_STEPS`), so every thread it reaches is a
+/// member of the seed's closure. When one of them is protected by the sidebar it holds
+/// with the reason `check()` would give that thread; this only changes the reason and the
+/// work done, never what may be deleted. Whatever it cannot judge (a deleted or
+/// unresolvable neighbor, an oversized ID, or a limit) it leaves to `closure`.
+fn screen(
+    conn: &Connection,
+    seed: &str,
+    budget: OnlineBudget,
+    input: &RetentionInput,
+    policy: ThreadRetentionPolicy,
+) -> Check<()> {
+    if policy.archived_delete_after_days == 0 {
+        return Ok(());
+    }
+    let Some(age) = i64::from(policy.archived_delete_after_days).checked_mul(NANOS_PER_DAY) else {
+        return Ok(());
+    };
+    let Some(cutoff) = input.now_ns.checked_sub(age) else {
+        return Ok(());
+    };
+    let limit = budget.members.min(1_024);
+    if limit == 0 || seed.len() as u64 > budget.side_effect_bytes {
+        return Ok(());
+    }
+    let deleted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_tombstones WHERE thread_id=?1)",
+        [seed],
+        |r| r.get(0),
+    )?;
+    if deleted {
+        return Ok(());
+    }
+    let sidebar: BTreeMap<_, _> = input
+        .threads
+        .iter()
+        .map(|t| (t.thread_id.as_str(), t))
+        .collect();
+    let mut seen = BTreeSet::from([seed.to_owned()]);
+    let mut queue = VecDeque::from([seed.to_owned()]);
+    let mut edges = 0;
+    while let Some(id) = queue.pop_front() {
+        if let Some(reason) = sidebar
+            .get(id.as_str())
+            .and_then(|t| sidebar_hold(t, policy.legacy, input.now_ns, age, cutoff))
+        {
+            return held(reason);
+        }
+        for steps in THREAD_UP_STEPS {
+            let mut stop = false;
+            let mut sink = |neighbor: Neighbor| -> Result<bool, StorageError> {
+                match neighbor {
+                    Neighbor::Gone(_) => {}
+                    Neighbor::Run(r) => {
+                        if r.len() as u64 <= budget.side_effect_bytes {
+                            return Ok(true);
+                        }
+                    }
+                    Neighbor::Thread(t) => {
+                        if t.len() as u64 <= budget.side_effect_bytes
+                            && (seen.contains(&t) || seen.len() < limit)
+                        {
+                            if seen.insert(t.clone()) {
+                                queue.push_back(t);
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
+                stop = true;
+                Ok(false)
+            };
+            let start = Position {
+                step: u32::try_from(steps.start).unwrap_or(u32::MAX),
+                after: 0,
+            };
+            let outcome = expand_node_range(
+                conn,
+                NodeKind::Thread,
+                &id,
+                start,
+                steps.end,
+                &mut edges,
+                budget.edges,
+                &mut sink,
+            )?;
+            if stop || outcome != Expansion::Done {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The closure discovery can be run before taking the host's canonical snapshot.
 impl Database {
+    /// [`Self::retention_online_closure`] after a [`screen`] of the family's protection.
+    pub fn retention_online_screened_closure(
+        &self,
+        seed: &str,
+        budget: OnlineBudget,
+        input: &RetentionInput,
+        policy: ThreadRetentionPolicy,
+    ) -> Result<OnlineOutcome, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        result(
+            screen(&tx, seed, budget, input, policy)
+                .and_then(|()| closure(&tx, seed, budget))
+                .map(OnlineOutcome::Ready),
+            seed,
+            "closure",
+        )
+    }
     pub fn retention_online_closure(
         &self,
         seed: &str,
@@ -528,29 +676,8 @@ fn check(
         let Some(t) = sidebar.get(id.as_str()) else {
             return held("SidebarMemberMissing");
         };
-        if t.pinned {
-            return held("Pinned");
-        }
-        if !t.archived {
-            return held("MemberNotArchived");
-        }
-        let not_due = match t.archived_at_s {
-            Some(at) => {
-                at < 0
-                    || at
-                        .checked_mul(1_000_000_000)
-                        .and_then(|ns| ns.checked_add(age))
-                        .is_none_or(|due| input.now_ns < due)
-            }
-            None => {
-                policy.legacy == LegacyArchivedPolicy::ByLastActivity
-                    && t.updated_at_s
-                        .checked_mul(1_000_000_000)
-                        .is_none_or(|ns| ns > cutoff)
-            }
-        };
-        if not_due {
-            return held("MemberNotDue");
+        if let Some(reason) = sidebar_hold(t, policy.legacy, input.now_ns, age, cutoff) {
+            return held(reason);
         }
         let Some(created_ns) = t.created_at_s.checked_mul(1_000_000_000) else {
             return held("InvalidDeadline");

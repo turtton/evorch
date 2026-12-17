@@ -166,6 +166,10 @@ const RUN_STEPS: &[Step] = &[
     ),
 ];
 
+/// The steps of `THREAD_STEPS` that lead up a family: the thread's own row (its lineage
+/// parent) and its managing lead. The online closure screens these before its full walk.
+pub(super) const THREAD_UP_STEPS: [Range<usize>; 2] = [0..1, 4..5];
+
 /// The two usage-ledger steps of a run: the children it is the ledger parent of, and its
 /// own ledger parent. The online closure resolves them under a budget (`online_ledger`).
 pub(super) const RUN_LEDGER_STEPS: Range<usize> = 6..8;

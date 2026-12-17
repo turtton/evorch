@@ -1,6 +1,8 @@
 use super::*;
 #[path = "online_ledger_tests.rs"]
 mod ledger_tests;
+#[path = "online_screen_tests.rs"]
+mod screen_tests;
 use crate::thread_retention::{BindingInput, RetentionInput, SidebarThread, ThreadRetentionPolicy};
 use std::sync::{
     Arc,

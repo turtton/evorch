@@ -133,6 +133,11 @@ impl<'a> Core<'a> {
         let handle = storage.handle();
         let runtime = common::runtime()
             .with_run_store(runtime::RunStore::open(&w.config, handle.clone()).unwrap());
+        runtime
+            .set_tombstone_guard(runtime::thread_retention::TombstoneGuard::new(
+                storage::thread_retention::TombstoneSet::default(),
+            ))
+            .unwrap();
         let attachments =
             sandbox::attachments::AttachmentRoot::at(w.dir.path().join("attachments"));
         runtime.set_thread_scratch(Arc::new(
@@ -651,4 +656,55 @@ fn a_tick_without_a_due_lane_makes_no_decision() {
         before.is_current(),
         "a probe that finds nothing writes nothing"
     );
+}
+
+// Given: a closed lane whose thread is archived and due, with many runs, and a lead that is
+//        still in use
+// When: the owner ticks past the delete period
+// Then: the lane is held by its lead's protection, never by the closure's member budget that
+//       the closure alone reports for it, and nothing is deleted
+#[test]
+fn a_big_lane_family_with_a_live_lead_is_held_by_the_lead_not_by_a_budget() {
+    let w = World::new();
+    let leases = w.leases();
+    let mut core = Core::open(&w, &leases, 1);
+    core.coordinator =
+        w.coordinator(1)
+            .with_delete_policy(storage::thread_retention::ThreadRetentionPolicy {
+                archived_delete_after_days: 1,
+                ..Default::default()
+            });
+    core.seed(&[("lane", "lane-thread")], &[]);
+    core.close("lane", T);
+    assert_eq!(core.tick(T + DAY).closed_lane_archives, 1);
+    w.sql()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<70)
+             INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth)
+             SELECT printf('extra-%03d',i),'lane-thread',printf('extra-%03d',i),1 FROM n;",
+        )
+        .unwrap();
+    assert_eq!(
+        w.db()
+            .retention_online_closure(
+                "lane-thread",
+                storage::thread_retention::online::OnlineBudget::default()
+            )
+            .unwrap(),
+        storage::thread_retention::online::OnlineOutcome::Hold("ClosureMemberBudget"),
+        "the closure alone is over budget"
+    );
+    let mut held_by_lead = false;
+    for _ in 0..8 {
+        let report = core.tick(T + 2 * DAY);
+        assert!(
+            !report.holds.contains_key("ClosureMemberBudget"),
+            "{report:?}"
+        );
+        held_by_lead |= report.holds.contains_key("MemberNotArchived");
+    }
+    assert!(held_by_lead, "the lead's protection was never reported");
+    let db = w.db();
+    let tombstones = db.tombstones().unwrap();
+    assert!(tombstones.is_empty(), "nothing was deleted");
 }

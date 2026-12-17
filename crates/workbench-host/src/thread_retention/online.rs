@@ -223,7 +223,8 @@ impl AutoArchiveCoordinator {
             return;
         }
         let budget = OnlineBudget::default();
-        let closure = match db.retention_online_closure(&seed, budget) {
+        let screened = db.retention_online_screened_closure(&seed, budget, &initial.input, policy);
+        let closure = match screened {
             Ok(OnlineOutcome::Ready(c)) => c,
             Ok(OnlineOutcome::Hold(h)) => {
                 self.online_hold(&seed, h, now, report);

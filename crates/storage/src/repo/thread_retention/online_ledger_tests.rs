@@ -666,7 +666,7 @@ fn a_memoised_parent_is_charged_again_and_refused_before_it_is_copied() {
     held_without_a_seal(&db, "a", budget, "SideEffectByteBudget");
 }
 
-fn vm_steps(db: &Database, work: impl FnOnce()) -> u64 {
+pub(super) fn vm_steps(db: &Database, work: impl FnOnce()) -> u64 {
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
