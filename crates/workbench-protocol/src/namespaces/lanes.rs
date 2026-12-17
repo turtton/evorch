@@ -20,7 +20,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &["manage_lane", "close_lane", "resume_l
 /// `manage_lane`'s `request.action.type` values: the wire names of
 /// [`LaneManagementAction`](crate::lane_management::LaneManagementAction)'s
 /// variants (a test keeps the two in step).
-pub const MANAGE_LANE_ACTIONS: &[&str] = &["set_policy", "detach", "reattach"];
+pub const MANAGE_LANE_ACTIONS: &[&str] = &["set_policy", "detach", "reattach", "move"];
 /// The tagged choice inside a command's payload that classification names.
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[super::NestedOperation {
     operation: "manage_lane",
@@ -29,6 +29,7 @@ pub const NESTED_COMMANDS: &[super::NestedOperation] = &[super::NestedOperation 
 }];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "get_lane_management",
+    "get_thread_lane_management",
     "list_lanes",
     "get_lane",
     "get_lane_close_preview",
@@ -340,7 +341,7 @@ pub struct ListLanes {
     pub policy: Option<ManagedLanePolicy>,
     /// List the detached lanes (no lead manages them) that `lead_thread` can find again,
     /// instead of the lanes it manages: those opened from it and those it managed last
-    /// (the lead of the lane's latest reattach). `policy` does not apply: every one of them
+    /// (the lead of the lane's latest reattach or move). `policy` does not apply: every one of them
     /// is detached. A detached lane is in no lead's managed list, so this is how a client
     /// finds it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -419,6 +420,11 @@ pub enum LanesQuery {
     GetLaneManagement {
         lane_id: LaneId,
     },
+    /// The management state of the lane that owns `thread_id` (a drag in the sidebar knows
+    /// the thread, not the lane). The reply is [`LanesReply::LaneManagement`].
+    GetThreadLaneManagement {
+        thread_id: ThreadId,
+    },
     ListLanes(ListLanes),
     GetLane {
         lane_id: LaneId,
@@ -438,6 +444,7 @@ impl LanesQuery {
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
             Self::GetLaneManagement { .. }
+            | Self::GetThreadLaneManagement { .. }
             | Self::GetLane { .. }
             | Self::GetLaneClosePreview { .. } => Ok(()),
             Self::ListLanes(q) => q.page.validate(),

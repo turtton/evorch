@@ -223,6 +223,7 @@
         "detached_since_management_revision": "2",
         "family_revision": null,
         "lane_id": "lane-1",
+        "lead_execution": "live",
         "lead_thread_id": null,
         "management_revision": "2",
         "policy": "detached",

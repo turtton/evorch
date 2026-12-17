@@ -170,6 +170,7 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
         ("approvals/list_approvals", Approvals),
         ("approvals/get_approval_input", Approvals),
         ("lanes/get_lane_management", Queries),
+        ("lanes/get_thread_lane_management", Queries),
         ("lifecycle/get_core_status", Queries),
         ("projection/get_command_receipt", Commands),
         ("projection/read_body", CommittedBodies),
@@ -426,6 +427,8 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
         let full = match *action {
             "set_policy" => json!({"type": "set_policy", "payload": {"policy": "summary"}}),
             "reattach" => json!({"type": "reattach", "payload": {
+                "lead_thread_id": "t", "expected_lead_root_run_id": "r"}}),
+            "move" => json!({"type": "move", "payload": {
                 "lead_thread_id": "t", "expected_lead_root_run_id": "r"}}),
             _ => json!({"type": action}),
         };
