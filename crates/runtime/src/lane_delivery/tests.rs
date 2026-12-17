@@ -45,6 +45,10 @@ fn observe_gate(f: &Fixture, run: RunId) -> impl FnOnce(&Fixture, &str) {
     let before = db.run_context(&run.to_string()).unwrap().unwrap();
     let old: Vec<Message> = serde_json::from_str(&before.messages_json).unwrap();
     assert_eq!(old.last().unwrap().role, providers::Role::Assistant);
+    let old_cut = old
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .count();
     let (send, mut observed) = tokio::sync::mpsc::unbounded_channel();
     // Sample storage at the recovery gate itself, not after finalization.
     RECORD.with(|slot| {
@@ -58,6 +62,7 @@ fn observe_gate(f: &Fixture, run: RunId) -> impl FnOnce(&Fixture, &str) {
             Ok(Some(StoppedBoundary {
                 boundary_id: "inbound".into(),
                 checkpoint: "ckpt-inbound".into(),
+                cut: old_cut,
                 refusal: None,
             }))
         }))
