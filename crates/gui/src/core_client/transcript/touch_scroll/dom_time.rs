@@ -55,7 +55,8 @@ pub(super) fn install() {
     let options = web_sys::AddEventListenerOptions::new();
     options.set_capture(true);
     options.set_passive(true);
-    let kinds: [(&str, fn(&mut Stamps, f64)); 5] = [
+    type Record = fn(&mut Stamps, f64);
+    let kinds: [(&str, Record); 5] = [
         ("touchstart", |stamps, time| stamps.start = Some(time)),
         ("touchmove", |stamps, time| stamps.moved = Some(time)),
         ("pointerup", |stamps, time| stamps.release = Some(time)),
