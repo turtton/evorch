@@ -84,6 +84,7 @@ async fn previous_team_runs_are_refused_and_old_tools_are_not_offered_or_executa
     super::super::planner_delegate_description::take_rewritten_wire(&mut coordinator["tools"]);
     super::super::lane_brief_description::take_rewritten_wire(&mut coordinator["tools"]);
     super::super::lane_close_archive_description::take_rewritten_wire(&mut coordinator["tools"]);
+    super::super::lane_detach_description::take_rewritten_wire(&mut coordinator["tools"]);
     super::super::candidate_send_description::take_rewritten_wire(&mut coordinator["tools"]);
     crate::module_fix_delegate_fixture::take_rewritten_wire(&mut coordinator["tools"]);
     super::super::wait_schema::strip_chat_combinators(wire, &mut coordinator["tools"]);
@@ -93,6 +94,7 @@ async fn previous_team_runs_are_refused_and_old_tools_are_not_offered_or_executa
     super::super::planner_delegate_description::take_rewritten_wire(&mut expected_worker);
     super::super::lane_brief_description::take_rewritten_wire(&mut expected_worker);
     super::super::lane_close_archive_description::take_rewritten_wire(&mut expected_worker);
+    super::super::lane_detach_description::take_rewritten_wire(&mut expected_worker);
     super::super::wait_schema::strip_chat_combinators(wire, &mut expected_worker);
     assert_eq!(new[3]["tools"], expected_worker);
     let tool_result = |body: &Value, id: &str| {

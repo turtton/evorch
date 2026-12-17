@@ -83,7 +83,7 @@ pub(super) fn spec(name: &str) -> ToolSpec {
         required.push("policy");
         "Change a managed lane's reporting policy without restarting its run. Only its current lane-external root Orchestrator lead may call this. Detached lanes reject management. Use the observed management revision and a unique operation_id; identical retries replay the original result."
     } else {
-        "Detach a lane, ending lead management without closing or stopping it. Only its current lane-external root Orchestrator lead may call this. Reattachment is a human sidebar drag-and-drop only, never a tool. Use the observed management revision and a unique operation_id; identical retries replay the original result."
+        "Detach a lane, ending lead management without closing or stopping it. Only its current lane-external root Orchestrator lead may call this. Only a person can give the lane a lead again (by dragging it onto a root Orchestrator in the sidebar, or with Reattach on the Lanes screen), which restores the policy it had before detaching; a person can also move a managed lane to another lead by dragging it in the sidebar. No tool can do either. Use the observed management revision and a unique operation_id; identical retries replay the original result."
     };
     super::specs::object_spec(name, description, properties, &required, true)
 }

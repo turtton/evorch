@@ -20,6 +20,7 @@ pub(super) mod integration;
 mod lease;
 mod management;
 mod monitor;
+mod move_lane;
 mod questions;
 mod reminder_tools;
 mod scratch;

@@ -147,6 +147,7 @@ pub(super) fn assert_transition(
     super::planner_delegate_description::take_rewritten(&mut expected_new);
     super::lane_brief_description::take_rewritten(&mut expected_new);
     super::lane_close_archive_description::take_rewritten(&mut expected_new);
+    super::lane_detach_description::take_rewritten(&mut expected_new);
     super::candidate_send_description::take_rewritten(&mut expected_new);
     crate::module_fix_delegate_fixture::take_rewritten(&mut expected_new);
     assert_eq!(
@@ -208,6 +209,9 @@ pub(super) fn assert_transition(
                     super::lane_close_archive_description::expected_description(
                         &before.0, &before.1,
                     )
+                })
+                .or_else(|| {
+                    super::lane_detach_description::expected_description(&before.0, &before.1)
                 })
                 .or_else(|| {
                     super::candidate_send_description::expected_description(&before.0, &before.1)
