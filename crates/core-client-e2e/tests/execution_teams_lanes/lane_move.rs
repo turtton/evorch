@@ -93,13 +93,13 @@ async fn a_lane_of_a_waiting_lead_moves_only_when_the_person_confirms() {
     desktop.until(|d| d.shows("Move lane?")).await;
     assert_eq!(
         lanes_of(&world, "before", LEAD).await,
-        [lane.lane_id.clone()]
+        std::slice::from_ref(&lane.lane_id)
     );
     desktop.click_button("Cancel").await;
     desktop.until(|d| !d.shows("Move lane?")).await;
     assert_eq!(
         lanes_of(&world, "cancelled", LEAD).await,
-        [lane.lane_id.clone()]
+        std::slice::from_ref(&lane.lane_id)
     );
     assert!(lanes_of(&world, "cancelled-new", NEW_LEAD).await.is_empty());
 
@@ -110,7 +110,7 @@ async fn a_lane_of_a_waiting_lead_moves_only_when_the_person_confirms() {
     assert!(lanes_of(&world, "moved", LEAD).await.is_empty());
     assert_eq!(
         lanes_of(&world, "moved-new", NEW_LEAD).await,
-        [lane.lane_id.clone()]
+        std::slice::from_ref(&lane.lane_id)
     );
     for run in [lane.root_run_id, world.lead, new_lead] {
         let _ = world.boot.runtime.cancel(run);
@@ -141,7 +141,7 @@ async fn a_lane_of_a_stopped_lead_moves_without_a_confirmation() {
     assert!(lanes_of(&world, "stopped-old", LEAD).await.is_empty());
     assert_eq!(
         lanes_of(&world, "stopped-new", NEW_LEAD).await,
-        [lane.lane_id.clone()]
+        std::slice::from_ref(&lane.lane_id)
     );
     for run in [lane.root_run_id, world.lead, new_lead] {
         let _ = world.boot.runtime.cancel(run);
