@@ -192,6 +192,49 @@ A `base_url` without `/v1` has it appended, so `https://host` and
 `api_protocol` values are rejected; use `openai-compatible` for Chat
 Completions endpoints.
 
+#### Video input
+
+A run on `gpt-6.3-astra` through an `openai` profile can look at video files.
+The model asks for the video with the ordinary `read` tool (`.mp4`, `.m4v`,
+`.mov`, `.webm` and `.mkv`) and then reads its metadata and frames with the
+client-executed `video_read` tool that evorch declares to it. Only the `openai`
+provider type (the Responses API) offers this; Codex (`openai-codex`), Chat
+Completions endpoints, the Claude backends, every other model and benchmark
+runs do not. In an ordinary run that is not offered it, a `read` of a video file
+by the model is refused with a reason.
+
+Frames are cut by `ffprobe` and `ffmpeg` 6.1 or newer inside the run's own
+sandbox, so both must be on the `PATH` the sandbox sees (a per-user profile,
+`/usr/bin` or a Nix store path; not the system profile `/run/current-system/sw/bin`
+and not `~/.nix-profile`). Without them the video tools answer that video
+processing is unavailable and nothing else changes.
+
+When a run moves to a member that cannot read video (a fallback, or you pick
+another model for the thread), the declaration is dropped for that request and
+the earlier video calls and results in the history are sent as text, with the
+video reference of `read` turned into a note. This is the one boundary where the
+request prefix changes, so the provider cache restarts on the new member; the
+next ordinary turn reuses the new prefix. Moving back to a video-capable member
+restores the declaration and the native items. The saved history is never
+rewritten.
+
+If the model produces a video call that the run cannot accept (video reading was
+not offered for that request, no video had been read in the run yet, or the call
+is malformed or reuses a call ID), the response is not added to the history, no
+tool runs and the turn ends in an error whose reason starts with `video_read:`.
+Nothing is lost: send a new message or continue the run (`continue_goal`,
+`resume_chat`, or a message from the parent for a child run) and the run goes on
+from the same history.
+
+A run that started before this feature and already holds an ordinary call under
+one of the reserved video names (`openai.video_metadata_call`,
+`openai.video_read_call`) is never offered video reading, on any member, so that
+what it sends does not change across an update. Such a run keeps working as
+before, only without video. The reason is recorded once per core start in the
+core log (target `runtime::video::unavailable_history`, run ID included), and
+`thread_read` with `view=messages` shows `"video_read": "not offered: ..."` for
+the run to a lead that may read it. Start a new run to read video.
+
 ### Codex (Sign in with ChatGPT)
 
 An `openai-codex` profile uses your ChatGPT plan through Sign in with ChatGPT.
