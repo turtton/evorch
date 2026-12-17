@@ -3,6 +3,8 @@ use super::*;
 mod audit;
 #[path = "federation_tests.rs"]
 mod federation;
+#[path = "lead_evidence_tests.rs"]
+mod lead_evidence;
 #[path = "plan_tests.rs"]
 mod plan;
 #[path = "recovery_tests.rs"]

@@ -6,11 +6,26 @@ use serde::Serialize;
 use super::{EvidenceStamp, ReviewError, ReviewRunContext, UnsyncedCause};
 use crate::{AgentRuntime, RunId};
 
+/// The ledger state a lane review was prepared against: the exact brief, the current
+/// management of the lane and, when the lead's evidence was read, its identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneStamp {
+    generation: u64,
+    brief_revision: u64,
+    management_revision: u64,
+    lead: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct LaneBriefEvidence {
     pub(super) brief_revision: u64,
     #[serde(skip)]
     generation: u64,
+    #[serde(skip)]
+    management_revision: u64,
+    /// The lead thread now managing the lane; none once the lane is detached.
+    #[serde(skip)]
+    lead_thread_id: Option<String>,
     objective: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inputs: Vec<LaneInput>,
@@ -29,6 +44,10 @@ impl From<storage::lanes::LaneRecord> for LaneBriefEvidence {
         Self {
             brief_revision: lane.brief_revision,
             generation: lane.generation,
+            management_revision: lane.management_revision,
+            lead_thread_id: lane
+                .lead_thread_id
+                .filter(|_| lane.detached_since_management_revision.is_none()),
             objective: lane.brief.objective,
             inputs: lane.brief.inputs,
             deliverables: lane.brief.deliverables,
@@ -39,8 +58,26 @@ impl From<storage::lanes::LaneRecord> for LaneBriefEvidence {
 }
 
 impl LaneBriefEvidence {
-    pub(super) const fn stamp(&self) -> (u64, u64) {
-        (self.generation, self.brief_revision)
+    pub(super) const fn stamp(&self, lead: Option<u64>) -> LaneStamp {
+        LaneStamp {
+            generation: self.generation,
+            brief_revision: self.brief_revision,
+            management_revision: self.management_revision,
+            lead,
+        }
+    }
+
+    pub(super) fn lead_thread_id(&self) -> Option<&str> {
+        self.lead_thread_id.as_deref()
+    }
+
+    /// The agent-written texts of the brief, where a question ID may be cited.
+    pub(super) fn texts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.objective.as_str())
+            .chain(self.inputs.iter().map(|input| input.value.as_str()))
+            .chain(self.deliverables.iter().map(String::as_str))
+            .chain(self.acceptance_criteria.iter().map(String::as_str))
+            .chain(self.constraints.iter().map(String::as_str))
     }
 }
 
@@ -79,7 +116,9 @@ impl AgentRuntime {
         let review = self.review_run(run)?;
         let brief = self.review_lane_brief(&review).ok()?;
         let mut stamp = review.stamp();
-        stamp.lane = brief.as_ref().map(LaneBriefEvidence::stamp);
+        stamp.lane = brief
+            .as_ref()
+            .map(|brief| brief.stamp(self.lead_stamp(brief)));
         Some(stamp)
     }
 }
