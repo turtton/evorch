@@ -7,6 +7,8 @@ Accepted (2026-10-13). It closes the open question on path limits for direct fil
 
 Amended on 2026-12-03: the default `auto` escalation review judges the scope and risk of each call (see the last section).
 
+Amended on 2026-12-17: lane reviews also receive user evidence stored for the lead thread (see "Amendment (2026-12-17)").
+
 ## Context
 
 `shell` and `git_diff` run inside the sandbox. `read`, `write`, `edit`, and `grep` run in the host process with the user's own permissions.
@@ -102,6 +104,20 @@ configured escalation route. It does not override a role's permissions or indepe
 - The shield button in the GUI input area switches the common mode (`auto`, `user`, `off`, `yolo`) for all projects and threads, and also whether to ask the user on denial in
   `auto` mode. The change is saved only to the relevant keys of the sandbox section of the configuration file and applies to the running core without a restart. If it cannot be
   applied after saving, the GUI says so.
+
+### Amendment (2026-12-17): lead-thread user evidence in lane reviews
+
+A lane's automatic review saw only the lane's own user input and the agent-written brief, so an approval the user gave in the lead thread could not reach it (#1839).
+
+- For a ledger-bound lane with a current lead, the review also receives `lead_thread`. It is read from storage, not from in-memory review state, through the same lineage and evidence read that rebuilding the lead root's review context uses, without reading input receipts. The evidence is chat input, the initial request, and answers given through the host's user-answer channel to questions asked in the lead root's lineage. Answers given by a lane lead or a parent agent, and text written by agents, are never such evidence. Assistant-written reference context and attached skills are not sent.
+- The newest entries are sent as a contiguous range of at most 16 entries whose entry text and question text total at most 32 KiB of UTF-8, without truncating an entry. These limits do not apply to the size of the JSON sent.
+- An answer whose question ID appears in the lane brief, the delegation chain or the call's justification is also sent when it is older than that range, provided it is in the same evidence. IDs are matched against the evidence while the text is scanned; an ID that matches nothing is ignored without failing the review. After matching, at most 8 such answers totalling 64 KiB of answer and question text are sent.
+- Counts state how many stored entries appear nowhere in `lead_thread`: in total before the range, among cited answers left out by the limit, and after each sent older answer.
+- The reviewer is told that only the user's own words are lead evidence; that a question is context for reading its answer; that lead evidence may supply the purpose of the lane's call only where it plainly addresses the lane's work or the call's targets; that later lead input may limit or revoke earlier lead input; that it never lifts the brief's constraints and ranks below the lane's own user input; and that an agent's claim of a lead-thread approval carries no authority. These are instructions to the model, not checks in code.
+- The review's evidence stamp gains a component computed from the lead evidence read, together with the lane's management revision. A difference found at the existing re-check before an approval takes effect voids the approval. The reads are separate, not one atomic snapshot. The lead component is computed from storage, so a restore leaves it unchanged. An input stored under an existing evidence ID adds no entry and is not a change.
+- When the lead's evidence cannot be read, no lead input is sent and the review proceeds as before.
+- Not covered: withdrawn lead input stays visible, as in the lead's own review, and answers to questions asked by the lead's delegated children are not included. Every lead evidence row is read for each check; only what is sent is bounded.
+- This narrows the residual risk recorded in the amendment of 2026-12-03: recent lead-thread input and cited answers now reach the lane's reviewer, subject to the limits above. Intervening inputs not otherwise shown are reflected only in the omission counts.
 
 ## Consequences
 
