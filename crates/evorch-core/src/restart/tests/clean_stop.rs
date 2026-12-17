@@ -1294,3 +1294,79 @@ async fn an_unprepared_clean_stop_retires_an_idle_sdk_session_without_releasing_
         "nothing was captured, so the record is not released"
     );
 }
+
+/// A real conversation, a real clean stop, then the product's own cold start:
+/// the live collector must already hold what the cold recovery adopted when
+/// the first restart can be asked, whatever became of the component.
+#[tokio::test]
+async fn a_product_cold_start_after_a_real_clean_stop_leaves_the_collector_in_step_with_storage() {
+    use crate::lifecycle::shutdown_watchdog::test_clock::TestClock;
+    use crate::recovery_service::CoreGraphRecovery;
+
+    let (dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let root = dir.path().canonicalize().unwrap();
+    let core = RestartCoordinator::new(&host);
+    chat(&host, "parked").await;
+    let storage = host.storage_config().clone();
+    let mut meta = metadata(&host);
+    meta.config_identity = core_instance::ConfigIdentity::new(&root)
+        .unwrap()
+        .identity()
+        .into();
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+        .unwrap();
+    assert!(matches!(
+        operation.finished().await,
+        CleanStopProgress::Sealed { .. }
+    ));
+    host.shutdown().await.unwrap();
+    drop((operation, core, host));
+
+    let sockets = test_socket_dir::SplitDir::new();
+    let config = core_instance::ConfigIdentity::new(&root).unwrap();
+    let launch = core_instance::LaunchGuard::acquire(&config).unwrap();
+    let instance = Arc::new(core_instance::Instance::acquire(&launch, sockets.sockets()).unwrap());
+    drop(launch);
+    let mut cold = BootstrappedHost::open_cold_product(
+        BootstrapOptions {
+            config_dir: root.clone(),
+            project_root: root.clone(),
+            ownership_root: root.join("o"),
+        },
+        &instance.identity,
+    )
+    .await
+    .unwrap();
+    let collector = cold.graph_collector().clone();
+    assert!(
+        collector.snapshot().is_err(),
+        "nothing is observed before the seal is adopted"
+    );
+    let hook = CoreGraphRecovery::for_cold_product(instance, TestClock::default().observer());
+    cold.activate_cold_product(&hook).await.unwrap();
+
+    let epoch = collector.epoch();
+    let (graphs, headers) = storage::Database::read_owned_graphs(&storage, |db| {
+        Ok((db.owned_graph_snapshots()?, db.recovery_graph_headers()?))
+    })
+    .unwrap();
+    assert!(
+        graphs.iter().any(|g| g.adopted_epoch == epoch.map(|e| e.0)),
+        "the seal was adopted under the collector's epoch"
+    );
+    let stored =
+        workbench_host::bootstrap::recovery_disposal::collect_undisposed(&graphs, &headers, epoch)
+            .unwrap();
+    let snapshot = collector.snapshot().unwrap();
+    assert_eq!(snapshot.count, stored.count);
+    assert_eq!(snapshot.references.len(), stored.references.len());
+    let admitted = collector.admit(
+        epoch.unwrap(),
+        snapshot.snapshot_revision,
+        &mut || Ok(()),
+        |_| Arc::new(|| false),
+    );
+    assert_eq!(admitted.is_ok(), stored.count.0 == 0);
+    cold.shutdown().await.unwrap();
+}

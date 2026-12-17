@@ -196,6 +196,11 @@ fn a_planned_successor_publicly_stops_and_cold_activates_only_its_captured_graph
 }
 
 #[test]
+fn a_core_that_cold_activated_a_clean_stop_accepts_a_planned_restart_and_continues_the_run() {
+    public_cold_cache::drive_cold_then_planned_restart(&ProductArtifact::require());
+}
+
+#[test]
 fn cold_adoption_after_build_update_has_one_tools_only_wire_boundary() {
     public_cold_cache::drive(&ProductArtifact::require(), true);
 }

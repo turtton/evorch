@@ -1064,7 +1064,11 @@ impl BootstrappedHost {
         } else {
             let collector = recovery_disposal::LiveGraphCollector::new(storage_config.clone());
             runtime.install_graph_observer(collector.clone())?;
-            runtime.rebuild_graph_observation()?;
+            // A product cold start rebuilds once, after the clean-stop seal is
+            // adopted (`recovery_service`); reading now would miss those graphs.
+            if !defer_cold {
+                runtime.rebuild_graph_observation()?;
+            }
             collector
         };
         graph_collector
