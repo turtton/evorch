@@ -160,7 +160,8 @@ impl Read {
         {
             let name = std::path::Path::new(&path)
                 .file_name()
-                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
             return Ok(ToolResult::error(format!(
                 "{name}: video cannot be read in this request; video files can be read only while the run uses a model with native video input and video reading is available for the run."
             )));

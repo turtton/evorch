@@ -56,7 +56,7 @@ pub(crate) fn shape(
     video::project_for_unsupported_member(messages)
         .map(Some)
         .map_err(|error| RuntimeError::Model {
-            reason: error.to_string(),
+            reason: format!("video_read: {} call_id={}", error.code(), error.call_id()),
         })
 }
 
