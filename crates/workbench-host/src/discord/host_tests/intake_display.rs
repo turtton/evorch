@@ -235,7 +235,7 @@ async fn restart(rig: &mut Rig, host: CommandHost, sub: crate::subscriptions::Su
     rig.restart();
 }
 
-/// The input of `id` was refused as unverified and shows its words (its run is a recorded root).
+/// The input of `id` was refused as unverified and shows its words (its run is the thread's root).
 fn assert_refused_with_words(host: &CommandHost, id: &str) {
     let refused = receipt(host, id);
     assert_eq!(refused.state, InputReceiptState::Dropped);
@@ -284,8 +284,9 @@ async fn refuse_the_first_start(
 
 // Given: the first start X of the intake refused, then a restart, then a second start Y that runs
 // When: the owner reads the inputs, then after another restart
-// Then: X is still shown as not delivered, with its words; Y is delivered and shows no reason,
-//       and the model saw Y's words only
+// Then: X is still shown as not delivered, with its words until Y takes over as the thread's
+//       root and without them after; Y is delivered and shows no reason, and the model saw
+//       Y's words only
 #[tokio::test]
 async fn a_refused_start_stays_shown_when_a_later_start_runs_and_after_restarts() {
     let gm = Gm::new(true);
@@ -311,7 +312,9 @@ async fn a_refused_start_stays_shown_when_a_later_start_runs_and_after_restarts(
     for leaked in ["message sub-1", "intake_unverified", "Not delivered"] {
         assert!(!seen.contains(leaked), "{leaked} reached the model: {seen}");
     }
-    assert_refused_with_words(&host, "sub-1");
+    // The thread's root moved to Y when Y was accepted, and X, which was never saved, is now
+    // attributed by the record of starts alone: its reason stays, its words are not offered.
+    assert_refused_without_words(&host, "sub-1");
     assert_eq!(receipt(&host, "sub-2").not_delivered, None);
 
     rig.runtime
@@ -320,16 +323,17 @@ async fn a_refused_start_stays_shown_when_a_later_start_runs_and_after_restarts(
     rig.runtime.wait(run_of(&y)).await.unwrap();
     restart(&mut rig, host, sub).await;
     let host = command_host(&rig);
-    assert_refused_with_words(&host, "sub-1");
+    assert_refused_without_words(&host, "sub-1");
     assert_eq!(receipt(&host, "sub-2").not_delivered, None);
 }
 
 // Given: X refused, then Y started and refused too, each time by the authority
 // When: the owner reads the inputs, and after another restart
-// Then: both are shown as not delivered; Y, which no saved record names, shows no words and
-//       gives none, while X still does; nothing was ever given to the model
+// Then: both are shown as not delivered; X, no longer the thread's root and never saved, is
+//       attributed by the record of starts alone and shows no words, while Y, now the root,
+//       does; nothing was ever given to the model
 #[tokio::test]
-async fn a_second_refused_start_is_shown_too_and_gives_no_words() {
+async fn a_second_refused_start_is_shown_and_the_first_one_stops_offering_its_words() {
     let gm = Gm::new(true);
     let mut rig = Rig::with_agent_model(false, gm.clone()).await;
     let mut host = command_host(&rig);
@@ -354,21 +358,24 @@ async fn a_second_refused_start_is_shown_too_and_gives_no_words() {
     assert!(gm.completions.lock().await.try_recv().is_err());
 
     let check = |host: &CommandHost, rig: &Rig| {
-        assert_refused_with_words(host, "sub-1");
-        assert_refused_without_words(host, "sub-2");
-        // The refused Y neither replaced the thread's root nor left a saved run behind.
+        assert_refused_without_words(host, "sub-1");
+        assert_refused_with_words(host, "sub-2");
+        // The thread's root follows the accepted start, though neither run was ever saved: the
+        // reasons do not depend on the root or on a saved run, only the words do.
         assert_eq!(
             rig.count(&format!(
-                "SELECT COUNT(*) FROM threads WHERE thread_id = '{THREAD}' AND root_run_id = '{x}'"
+                "SELECT COUNT(*) FROM threads WHERE thread_id = '{THREAD}' AND root_run_id = '{y}'"
             )),
             1
         );
-        assert_eq!(
-            rig.count(&format!(
-                "SELECT COUNT(*) FROM run_contexts WHERE run_id = '{y}'"
-            )),
-            0
-        );
+        for run in [&x, &y] {
+            assert_eq!(
+                rig.count(&format!(
+                    "SELECT COUNT(*) FROM run_contexts WHERE run_id = '{run}'"
+                )),
+                0
+            );
+        }
     };
     check(&host, &rig);
     restart(&mut rig, host, sub).await;
