@@ -29,8 +29,8 @@ use sandbox::credential::FileCredentialStore;
 use serde_json::{Value, json};
 use tools::ToolExecutor;
 
-use super::through_phase;
-
+mod continuation;
+mod restart;
 mod switching;
 
 const ASTRA: &str = "gpt-6.3-astra";
@@ -86,13 +86,44 @@ fn make_clip(path: &Path) {
 
 pub(super) struct World {
     _directory: tempfile::TempDir,
-    _storage: storage::Storage,
+    pub(super) storage: storage::Storage,
+    storage_config: storage::StorageConfig,
+    config: Config,
     root: PathBuf,
     runtime: AgentRuntime,
     receiver: EventReceiver,
     astra: StreamingMockOpenAi,
     plain: StreamingMockOpenAi,
     events: Vec<Event>,
+}
+
+/// The production composition over the world's storage: what a new process builds.
+fn build_runtime(
+    root: &Path,
+    config: &Config,
+    storage_config: &storage::StorageConfig,
+    storage: &storage::Storage,
+    bus: Arc<EventBus>,
+) -> AgentRuntime {
+    let runtime = runtime::compose_runtime(RuntimeComposition {
+        model_catalog_dir: Some(test_support::model_catalog_dir()),
+        user_config_dir: Some(root.join("empty-user-config")),
+        config,
+        bus: bus.clone(),
+        executor: Arc::new(ToolExecutor::new(bus)),
+        credential_store: Arc::new(FileCredentialStore::open(root.join("credentials")).unwrap()),
+        env: Arc::new(MapEnv::from_iter([(KEY_ENV, "offline-test-key")])),
+        model_source: ModelSource::Configured,
+        workspace: None,
+    })
+    .unwrap()
+    .runtime
+    .with_sequential_run_ids()
+    .with_run_store(runtime::RunStore::open(storage_config, storage.handle()).unwrap())
+    .with_compaction(config.compaction.clone())
+    .with_sandbox_root(root.to_path_buf());
+    runtime.set_project_root(root.to_path_buf()).unwrap();
+    runtime
 }
 
 /// The two mocks' scripts are built from the clip's path, so a test passes closures.
@@ -156,28 +187,13 @@ summarizer = "structural"
         ..Default::default()
     };
     let storage = storage::Storage::open(storage_config.clone()).unwrap();
-    let runtime = runtime::compose_runtime(RuntimeComposition {
-        model_catalog_dir: Some(test_support::model_catalog_dir()),
-        user_config_dir: Some(root.join("empty-user-config")),
-        config: &config,
-        bus: bus.clone(),
-        executor: Arc::new(ToolExecutor::new(bus)),
-        credential_store: Arc::new(FileCredentialStore::open(root.join("credentials")).unwrap()),
-        env: Arc::new(MapEnv::from_iter([(KEY_ENV, "offline-test-key")])),
-        model_source: ModelSource::Configured,
-        workspace: None,
-    })
-    .unwrap()
-    .runtime
-    .with_sequential_run_ids()
-    .with_run_store(runtime::RunStore::open(&storage_config, storage.handle()).unwrap())
-    .with_compaction(config.compaction.clone())
-    .with_sandbox_root(root.clone());
-    runtime.set_project_root(root.clone()).unwrap();
+    let runtime = build_runtime(&root, &config, &storage_config, &storage, bus);
     make_clip(&root.join("clip.mp4"));
     World {
         _directory: directory,
-        _storage: storage,
+        storage,
+        storage_config,
+        config,
         root,
         runtime,
         receiver,
@@ -188,6 +204,53 @@ summarizer = "structural"
 }
 
 impl World {
+    /// A new process over the same storage and mocks: the run is stopped, then composed again.
+    pub(super) async fn restart(&mut self, run: RunId) {
+        self.stop(run).await;
+        self.reopen();
+    }
+
+    pub(super) async fn stop(&mut self, run: RunId) {
+        self.runtime
+            .stop(run, runtime::StopScope::SelfOnly)
+            .unwrap();
+        self.until(run, AgentRunPhase::Stopped).await;
+        self.runtime.wait(run).await.unwrap();
+    }
+
+    /// The saved snapshot of a stopped run, with `messages` appended to its history.
+    pub(super) fn append_saved_messages(
+        &self,
+        run: RunId,
+        messages: Vec<providers::message::Message>,
+    ) {
+        let mut record = storage::Database::open(&self.storage_config)
+            .unwrap()
+            .run_context(&run.to_string())
+            .unwrap()
+            .expect("the run was saved");
+        let mut saved: Vec<Value> = serde_json::from_str(&record.messages_json).unwrap();
+        saved.extend(
+            messages
+                .iter()
+                .map(|message| serde_json::to_value(message).unwrap()),
+        );
+        record.messages_json = serde_json::to_string(&saved).unwrap();
+        self.storage.handle().upsert_run_context(&record).unwrap();
+    }
+
+    pub(super) fn reopen(&mut self) {
+        let bus = Arc::new(EventBus::new(8192));
+        self.receiver = bus.subscribe();
+        self.runtime = build_runtime(
+            &self.root,
+            &self.config,
+            &self.storage_config,
+            &self.storage,
+            bus,
+        );
+    }
+
     pub(super) fn clip(&self) -> String {
         self.root.join("clip.mp4").display().to_string()
     }
@@ -202,6 +265,12 @@ impl World {
                 ..Default::default()
             },
         )
+    }
+
+    /// A run whose first request goes to the member the human chose.
+    pub(super) fn start_on(&self, profile: &str, model: &str, prompt: &str) -> RunId {
+        self.runtime
+            .delegate_background(Role::Worker, prompt.into(), config_on(profile, model))
     }
 
     /// Reads events until `run` waits for input or ends, and says which and why.
@@ -297,6 +366,14 @@ impl World {
                 _ => None,
             })
             .collect()
+    }
+}
+
+pub(super) fn keep_alive() -> RunConfig {
+    RunConfig {
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
     }
 }
 
@@ -497,4 +574,18 @@ async fn a_batch_with_a_reserved_call_and_other_tools_keeps_every_result_in_plac
     let requests = world.astra_requests();
     assert_normal_turns(&requests, &world.usage());
     let _ = Path::new("");
+}
+
+/// A run configuration whose requests go to the member the human chose.
+pub(super) fn config_on(profile: &str, model: &str) -> RunConfig {
+    RunConfig {
+        model_preference: Some(ModelPreference {
+            profile: profile.into(),
+            model: Some(model.into()),
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        ..keep_alive()
+    }
 }

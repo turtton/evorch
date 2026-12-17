@@ -55,10 +55,24 @@ pub(super) struct PredecessorCatalog {
     pub investigator_unnamed_removal: bool,
     pub donor: Mutex<Vec<ToolSpec>>,
     pub codex_nullable: bool,
+    /// The build before video reading: it never declared the tool nor projected the history.
+    pub video: bool,
 }
 impl PredecessorCatalog {
+    fn invocation(&self, invocation: &AgentInvocationContext) -> AgentInvocationContext {
+        let mut invocation = invocation.clone();
+        if self.video {
+            invocation.video_history = providers::message::video::HistoryVideo::Unavailable;
+        }
+        invocation
+    }
     /// What the build before this change offered: the same catalog without the Codex mark.
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
+        // The build before video reading differed from this one only in that.
+        if self.video {
+            *self.successor_tools.lock().unwrap() = successor.to_vec();
+            return successor.to_vec();
+        }
         // This fixture isolates role grants, not the independent Codex schema update.
         if self.investigator_common_tools || self.isolate_role_grants {
             return self.catalog_before_the_mark(successor);
@@ -236,7 +250,12 @@ impl AgentModel for PredecessorModel {
         tools: &[ToolSpec],
     ) -> Result<ChatResponse, RuntimeError> {
         self.inner
-            .complete(invocation, role, messages, &self.catalog.tools(tools))
+            .complete(
+                &self.catalog.invocation(invocation),
+                role,
+                messages,
+                &self.catalog.tools(tools),
+            )
             .await
     }
     async fn complete_streaming(
@@ -248,7 +267,13 @@ impl AgentModel for PredecessorModel {
         bus: &EventBus,
     ) -> Result<ChatResponse, RuntimeError> {
         self.inner
-            .complete_streaming(invocation, role, messages, &self.catalog.tools(tools), bus)
+            .complete_streaming(
+                &self.catalog.invocation(invocation),
+                role,
+                messages,
+                &self.catalog.tools(tools),
+                bus,
+            )
             .await
     }
     fn tool_description_identity(
