@@ -14,6 +14,8 @@ mod cache;
 mod conversation_links;
 pub(crate) mod layout_observations;
 mod table;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod web;
 
 use cache::PreparedCache;
 use conversation_links::ConversationLink;
@@ -396,6 +398,10 @@ fn prepared_markdown(source: &str, base: Option<&Path>, links: bool) -> Arc<Prep
 fn prepare(source: &str, base: Option<&Path>, links: bool) -> Prepared {
     #[cfg(test)]
     PREPARE_COUNT.with(|count| count.set(count.get() + 1));
+    #[cfg(target_arch = "wasm32")]
+    let web_source = web::links(source);
+    #[cfg(target_arch = "wasm32")]
+    let source = web_source.as_ref();
     let (source, images) = prepare_local_images(source, base);
     let source = source.as_str();
     let mut start = 0;

@@ -69,11 +69,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Claude compatibility skill offline tools
         run: node --test .agents/skills/claude-code-compatibility/scripts/inspect-client-hello.test.mjs
-      # The DOM-free half of the web workbench unit tests; the browser-e2e job
-      # runs all of them in Chromium. The assets are plain .js ES modules, which
-      # Node before 22.7 only detects as modules with this flag.
-      - name: Web workbench JavaScript unit tests
-        run: node --experimental-detect-module crates/workbench-web/tests/web/run-node.mjs
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.0
@@ -452,9 +447,9 @@ jobs:
         run: scripts/sccache-ci.sh finish product-release
       - name: Guard artifact regression and mutation tests
         run: EVORCH_PROCESS_GUARD_BUNDLE="$RUNNER_TEMP/evorch-product/guard-bundle.json" scripts/tests/test_guard_artifact.sh
-      # The sealed core carries exactly the dist built above and serves it under /next/
+      # The sealed core carries exactly the dist built above and serves it at /
       # (K14): the digest it prints is read from the files it embeds.
-      - name: The sealed core carries the web UI dist and serves it under /next/
+      - name: The sealed core carries the web UI dist and serves it at /
         env:
           EVORCH_PROCESS_GUARD_BUNDLE: ${{ runner.temp }}/evorch-product/guard-bundle.json
         run: |
@@ -886,8 +881,7 @@ jobs:
           scripts/guard-cargo.sh prepare "$warm/browser-1" -p browser --test agent_chromium --test agent_observation
           scripts/guard-cargo.sh prepare "$warm/browser-2" -p workbench-host --test "$HOST_LIFECYCLE_TEST"
           scripts/guard-cargo.sh prepare "$warm/browser-3" -p evorch-core --test agent_observation_chromium
-          scripts/guard-cargo.sh prepare "$warm/browser-4" -p workbench-web --test web_ui_chromium --test web_wasm_chromium
-          scripts/guard-cargo.sh prepare "$warm/browser-5" -p workbench-web --test public_restart_chromium
+          scripts/guard-cargo.sh prepare "$warm/browser-4" -p workbench-web --test web_wasm_chromium
           scripts/guard-cargo.sh prepare "$warm/cef-1" -p browser-cef --features cef
           cargo build -p browser-cef --features cef --bin evorch-cef-helper
           scripts/guard-cargo.sh prepare "$warm/cef-2" -p evorch-renderer
@@ -1172,7 +1166,7 @@ jobs:
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: cargo-nextest
-      # The five test selections below are compiled while the product artifact job
+      # The four test selections below are compiled while the product artifact job
       # is still running (`prepare` compiles and lists, it runs no test). The
       # listings are dropped: every run after the install prepares again, so what
       # it executes is bound to the sealed helper bundle.
@@ -1185,8 +1179,7 @@ jobs:
           scripts/guard-cargo.sh prepare "$warm/1" -p browser --test agent_chromium --test agent_observation
           scripts/guard-cargo.sh prepare "$warm/2" -p workbench-host --test "$HOST_LIFECYCLE_TEST"
           scripts/guard-cargo.sh prepare "$warm/3" -p evorch-core --test agent_observation_chromium
-          scripts/guard-cargo.sh prepare "$warm/4" -p workbench-web --test web_ui_chromium --test web_wasm_chromium
-          scripts/guard-cargo.sh prepare "$warm/5" -p workbench-web --test public_restart_chromium
+          scripts/guard-cargo.sh prepare "$warm/4" -p workbench-web --test web_wasm_chromium
       # The sealed product closure comes before the first browser test: every run
       # below is bound to its helper bundle by scripts/guard-cargo.sh. I0 registered
       # the O-V1 and O-V2 targets; the placeholders only prove the targets are
@@ -1229,12 +1222,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: target/ci-shared
         run: scripts/guard-cargo.sh run -p evorch-core --test agent_observation_chromium --run-ignored only --success-output immediate --no-tests fail
-      - name: Run web workbench browser test
-        env:
-          CARGO_TARGET_DIR: target/ci-shared
-          WORKBENCH_WEB_SCREENSHOT_DIR: ${{ github.workspace }}/target/web-ui-screenshots
-        run: scripts/guard-cargo.sh run -p workbench-web --test web_ui_chromium --run-ignored only --success-output immediate --no-tests fail
-      # The wasm web UI of the dist the product artifact job built, served under /next/ (ADR 0045
+      # The wasm web UI of the dist the product artifact job built, served at / (ADR 0045
       # plan v3 §2.6): by the production router (the test build embeds the same dist, so the page
       # is the one the core serves) and by the sealed product core itself.
       - name: Run the wasm web UI browser test
@@ -1244,13 +1232,6 @@ jobs:
           EVORCH_WEB_DIST: ${{ runner.temp }}/web-ui-dist
           WORKBENCH_WEB_SCREENSHOT_DIR: ${{ github.workspace }}/target/web-ui-screenshots
         run: scripts/guard-cargo.sh run -p workbench-web --test web_wasm_chromium --run-ignored only --success-output immediate --no-tests fail
-      # Registered by the 5a-I integration PR for CW: a placeholder target until the
-      # leaf adds the browser test of the public restart management (the contract
-      # tests over real HTTP are public_restart_contracts).
-      - name: Run the public restart web browser test
-        env:
-          CARGO_TARGET_DIR: target/ci-shared
-        run: scripts/guard-cargo.sh run -p workbench-web --test public_restart_chromium --run-ignored only --success-output immediate --no-tests fail
       # D-3a2 B3-08: the sealed product core navigates a real Chromium through
       # browser_navigate, then only the core is SIGKILLed. Chromium trusts the
       # cell's loopback CA only through an NSS database that the cell builds

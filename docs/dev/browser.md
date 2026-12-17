@@ -14,6 +14,12 @@ Use `CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`.
 The Chromium integration test uses only an ephemeral localhost HTTP fixture.
 It is ignored by the normal test run to avoid launching Chromium implicitly.
 
+## Web workbench verification
+
+**L4 — Chromium.** Run the ignored `workbench-web::web_wasm_chromium` suite with `EVORCH_WEB_UI_DIR` pointing to the built dist and `EVORCH_PRODUCT_CORE_EXE` pointing to a sealed product (with its helper bundle). The CI browser job runs the same suite. Open `/`, not the retired preview path. Verify CSP and Trusted Types, startup and reconnect, native browser text input and clipboard, drafts and receipts, and no management requests from `/#/admin`. Shared UI behavior is also covered by the dock and compact kittests.
+
+**L5 — physical devices.** Verify Android Chrome, iOS Safari, and iOS Chrome. On a long conversation, drag upward and load older messages without selecting text or losing your place. Open the keyboard, enter five lines (including Japanese IME), and confirm the composer stays visible; Send and Paste must keep focus and must not close the keyboard. In a question thread, scroll to the last part of a long question, answer it in the editing sheet, and repeat while the keyboard changes the viewport. Reload or return after app suspension and confirm the draft is restored. Chromium's viewport emulation does not replace these checks.
+
 ## In-app HTML preview (CEF)
 
 ### Building

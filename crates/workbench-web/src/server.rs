@@ -3,7 +3,6 @@
 mod idle;
 
 use crate::api;
-use crate::assets::{StaticAsset, UI_ASSETS};
 use crate::backend::WorkbenchBackend;
 use crate::config::{ConfigError, WebServerConfig};
 use crate::dist::DistFile;
@@ -56,56 +55,27 @@ pub struct WebApp {
 }
 
 impl WebApp {
-    /// Build the application with the web workbench ([`UI_ASSETS`]).
+    /// Build the application with the embedded wasm workbench.
     pub fn new<B: WorkbenchBackend>(
         config: &WebServerConfig,
         backend: Arc<B>,
     ) -> Result<Self, ConfigError> {
-        Self::with_assets(config, backend, UI_ASSETS)
+        Self::with_dist(config, backend, crate::dist_files())
     }
 
-    pub fn with_assets<B: WorkbenchBackend>(
+    /// Build the same router with a caller-provided dist, for browser and asset tests.
+    pub fn with_dist<B: WorkbenchBackend>(
         config: &WebServerConfig,
         backend: Arc<B>,
-        assets: &'static [StaticAsset],
-    ) -> Result<Self, ConfigError> {
-        Self::with_assets_and_tasks(config, backend, assets, crate::RestartTasks::default())
-    }
-
-    /// As [`Self::with_assets`], also serving the wasm UI `dist` under `/next/`. The production
-    /// constructors serve the embedded dist when [`crate::WEB_UI_ROUTE`] is on; this one is for
-    /// tests that bring their own files.
-    pub fn with_assets_and_dist<B: WorkbenchBackend>(
-        config: &WebServerConfig,
-        backend: Arc<B>,
-        assets: &'static [StaticAsset],
         dist: &'static [DistFile],
     ) -> Result<Self, ConfigError> {
-        Self::build(
-            config,
-            backend,
-            assets,
-            Some(dist),
-            crate::RestartTasks::default(),
-        )
-    }
-
-    /// As [`Self::with_assets`], tracking accepted work in `tasks` that the caller owns, so the
-    /// work of an application that is replaced is still tracked after it.
-    pub fn with_assets_and_tasks<B: WorkbenchBackend>(
-        config: &WebServerConfig,
-        backend: Arc<B>,
-        assets: &'static [StaticAsset],
-        tasks: crate::RestartTasks,
-    ) -> Result<Self, ConfigError> {
-        Self::build(config, backend, assets, crate::dist::production(), tasks)
+        Self::build(config, backend, dist, crate::RestartTasks::default())
     }
 
     fn build<B: WorkbenchBackend>(
         config: &WebServerConfig,
         backend: Arc<B>,
-        assets: &'static [StaticAsset],
-        dist: Option<&'static [DistFile]>,
+        dist: &'static [DistFile],
         tasks: crate::RestartTasks,
     ) -> Result<Self, ConfigError> {
         let policy = config.policy()?;
@@ -120,16 +90,10 @@ impl WebApp {
             shutdown: shutdown.clone(),
             tasks: tasks.clone(),
             observer: observer.clone(),
-            wasm_ui: dist.is_some(),
+            wasm_ui: !dist.is_empty(),
         });
         let output_backend = Arc::clone(&backend);
-        let state = Arc::new(AppState::new(
-            backend,
-            Arc::clone(&shared),
-            config,
-            assets,
-            dist,
-        ));
+        let state = Arc::new(AppState::new(backend, Arc::clone(&shared), config, dist));
         let router = Router::new()
             .route(
                 "/api/v1/request",
@@ -187,7 +151,7 @@ pub struct WebServer {
 }
 
 impl WebServer {
-    /// Start serving the web workbench ([`UI_ASSETS`]).
+    /// Start serving the embedded wasm workbench.
     ///
     /// Returns `Ok(None)` without binding anything when `config.enabled` is
     /// false. An enabled configuration is validated first; a bind address that
@@ -196,40 +160,7 @@ impl WebServer {
         config: WebServerConfig,
         backend: Arc<B>,
     ) -> Result<Option<Self>, WebServerError> {
-        Self::start_with_assets(config, backend, UI_ASSETS).await
-    }
-
-    pub async fn start_with_assets<B: WorkbenchBackend>(
-        config: WebServerConfig,
-        backend: Arc<B>,
-        assets: &'static [StaticAsset],
-    ) -> Result<Option<Self>, WebServerError> {
-        Self::start_with_assets_and_tasks(
-            config,
-            backend,
-            assets,
-            crate::dist::production(),
-            crate::RestartTasks::default(),
-        )
-        .await
-    }
-
-    /// As [`Self::start_with_assets`], also serving the wasm UI `dist` under `/next/` (see
-    /// [`WebApp::with_assets_and_dist`]).
-    pub async fn start_with_assets_and_dist<B: WorkbenchBackend>(
-        config: WebServerConfig,
-        backend: Arc<B>,
-        assets: &'static [StaticAsset],
-        dist: &'static [DistFile],
-    ) -> Result<Option<Self>, WebServerError> {
-        Self::start_with_assets_and_tasks(
-            config,
-            backend,
-            assets,
-            Some(dist),
-            crate::RestartTasks::default(),
-        )
-        .await
+        Self::start_with_tasks(config, backend, crate::RestartTasks::default()).await
     }
 
     /// As [`Self::start`], tracking accepted work in `tasks` that the caller owns: a server that
@@ -240,27 +171,10 @@ impl WebServer {
         backend: Arc<B>,
         tasks: crate::RestartTasks,
     ) -> Result<Option<Self>, WebServerError> {
-        Self::start_with_assets_and_tasks(
-            config,
-            backend,
-            UI_ASSETS,
-            crate::dist::production(),
-            tasks,
-        )
-        .await
-    }
-
-    async fn start_with_assets_and_tasks<B: WorkbenchBackend>(
-        config: WebServerConfig,
-        backend: Arc<B>,
-        assets: &'static [StaticAsset],
-        dist: Option<&'static [DistFile]>,
-        tasks: crate::RestartTasks,
-    ) -> Result<Option<Self>, WebServerError> {
         if !config.enabled {
             return Ok(None);
         }
-        let app = WebApp::build(&config, backend.clone(), assets, dist, tasks)?;
+        let app = WebApp::build(&config, backend.clone(), crate::dist_files(), tasks)?;
         let backend_drain = Box::pin(async move { backend.drain_for_restart().await });
         let listener = TcpListener::bind(config.bind)
             .await

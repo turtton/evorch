@@ -2,7 +2,7 @@
 //! tests", chromium half).
 //!
 //! The dist `scripts/build-web-ui.sh` wrote (its directory is `EVORCH_WEB_UI_DIR`) is served under
-//! `/next/` by the real adapter (`WebApp`'s router), in front of a scripted backend that records what
+//! `/` by the real adapter (`WebApp`'s router), in front of a scripted backend that records what
 //! the page asks. When the build embedded the same dist (`EVORCH_WEB_DIST`, as in CI) the router is
 //! the production one (`WebApp::new`, the one the core builds); otherwise the files are handed to
 //! it. A layer outside the router records every HTTP request the page makes (method,
@@ -12,7 +12,7 @@
 //! and the backend saw, never a timing:
 //!
 //! - the page starts with no policy violation, draws on its canvas and connects;
-//! - the sealed product core (`EVORCH_PRODUCT_CORE_EXE`) serves that page under `/next/`: Chromium
+//! - the sealed product core (`EVORCH_PRODUCT_CORE_EXE`) serves that page under `/`: Chromium
 //!   starts it with no policy violation, it draws its first frame and opens its event stream;
 //! - **F2**, when the snapshot is refused as stale while the stream stays open and when the
 //!   stream's last message is `ResyncRequired`: exactly one `/api/v1/events` request per
@@ -47,6 +47,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
+use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::handler::viewport::Viewport;
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures_util::StreamExt;
@@ -70,8 +71,8 @@ use workbench_protocol::events::{EventEnvelope, Subscribe};
 use workbench_protocol::handshake::ServerHello;
 use workbench_protocol::ids::ClientId;
 use workbench_web::{
-    BackendSubscription, DistFile, UI_ASSETS, WebApp, WebServerConfig, WebSession,
-    WorkbenchBackend, dist_files,
+    BackendSubscription, DistFile, WebApp, WebServerConfig, WebSession, WorkbenchBackend,
+    dist_files,
 };
 
 /// The dist, read from disk once and kept for the whole process (the server wants `'static`).
@@ -105,6 +106,7 @@ fn refused(code: &str, retry: &str) -> Value {
 }
 
 struct Subscription {
+    epoch: u64,
     after: Option<Value>,
     tx: mpsc::Sender<EventEnvelope>,
 }
@@ -112,12 +114,15 @@ struct Subscription {
 #[derive(Default)]
 struct World {
     subscriptions: Vec<Subscription>,
+    hello: Option<ServerHello>,
     /// What was asked, in order: `command:<type>` or `query:<type>`.
     requests: Vec<String>,
     /// The first snapshot has a second page, whose read is refused as stale.
     expire_second_page: bool,
     /// What the first snapshot holds (a project and a thread, for the tests that need a screen).
     items: Vec<Value>,
+    /// The newest page of committed messages returned to the canvas.
+    history: Vec<Value>,
     /// A lane detail shown over the conversation in the keyboard resize test.
     lane: Option<Value>,
     /// The review setting a `/run` inherits from the project.
@@ -125,6 +130,7 @@ struct World {
     thread_detail: Option<Value>,
     /// Every command the backend received, as the request envelope.
     commands: Vec<Value>,
+    management_requests: usize,
     /// A command waits for its reply while this is set (the reply of a message that is in flight).
     hold_commands: bool,
     /// What the receipt of a command says (`{"type": "unknown"}` unless a test changes it).
@@ -136,6 +142,7 @@ struct World {
 #[derive(Default)]
 struct Backend {
     world: Mutex<World>,
+    requests_changed: tokio::sync::Notify,
 }
 
 impl Backend {
@@ -147,6 +154,18 @@ impl Backend {
             .iter()
             .filter(|request| request.starts_with(what))
             .count()
+    }
+
+    async fn wait_for_requests(&self, what: &str, count: usize) {
+        loop {
+            let changed = self.requests_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.count(what) >= count {
+                return;
+            }
+            changed.await;
+        }
     }
 
     fn subscribes(&self) -> usize {
@@ -165,13 +184,14 @@ impl Backend {
 
     fn publish(&self, index: usize, sequence: u64, event: Value) {
         let world = self.world.lock().unwrap();
+        let subscription = &world.subscriptions[index];
         let envelope: EventEnvelope = serde_json::from_value(json!({
             "subscription_id": format!("sub-{index}"),
-            "cursor": {"core_epoch": "7", "sequence": sequence.to_string()},
+            "cursor": {"core_epoch": subscription.epoch.to_string(), "sequence": sequence.to_string()},
             "event": event,
         }))
         .unwrap();
-        world.subscriptions[index].tx.try_send(envelope).unwrap();
+        subscription.tx.try_send(envelope).unwrap();
     }
 }
 
@@ -190,11 +210,15 @@ impl WorkbenchBackend for Backend {
             .to_owned();
         {
             let mut world = self.world.lock().unwrap();
+            if request.body.admin_action().is_some() {
+                world.management_requests += 1;
+            }
             world.requests.push(format!("{kind}:{name}"));
             if kind == "command" {
                 world.commands.push(value.clone());
             }
         }
+        self.requests_changed.notify_waiters();
         if kind == "command" {
             while self.world.lock().unwrap().hold_commands {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -253,7 +277,7 @@ impl WorkbenchBackend for Backend {
             ("query", "read_committed_history") => query_reply(
                 "conversation",
                 "committed_history",
-                json!({"items": [], "snapshot_revision": "1"}),
+                json!({"items": world.history, "snapshot_revision": "1"}),
             ),
             ("query", "get_input_receipts") if world.lane.is_some() => query_reply(
                 "conversation",
@@ -275,7 +299,12 @@ impl WorkbenchBackend for Backend {
         let mut world = self.world.lock().unwrap();
         let index = world.subscriptions.len();
         let (tx, rx) = mpsc::channel(64);
+        let epoch = world.hello.as_ref().map_or_else(
+            || common::server_hello().instance_epoch.0,
+            |hello| hello.instance_epoch.0,
+        );
         world.subscriptions.push(Subscription {
+            epoch,
             after: subscribe
                 .after
                 .map(|after| serde_json::to_value(after).unwrap()),
@@ -286,7 +315,7 @@ impl WorkbenchBackend for Backend {
         let mut started = json!({
             "subscription_id": format!("sub-{index}"),
             "snapshot_id": format!("snap-{index}"),
-            "high_water": {"core_epoch": "7", "sequence": "1"},
+            "high_water": {"core_epoch": epoch.to_string(), "sequence": "1"},
             "initial_page": {"items": world.items.clone(), "snapshot_revision": "1"},
         });
         if more {
@@ -299,7 +328,13 @@ impl WorkbenchBackend for Backend {
     }
 
     async fn server_hello(&self, _context: &IngressContext) -> Result<ServerHello, WorkbenchError> {
-        Ok(common::server_hello())
+        Ok(self
+            .world
+            .lock()
+            .unwrap()
+            .hello
+            .clone()
+            .unwrap_or_else(common::server_hello))
     }
 }
 
@@ -403,7 +438,7 @@ impl Fixture {
         // the page is served by the production constructor, the router the core builds; without it
         // the files of the directory are handed to the router.
         let app = if dist_files().is_empty() {
-            WebApp::with_assets_and_dist(&config, Arc::clone(&backend), UI_ASSETS, files).unwrap()
+            WebApp::with_dist(&config, Arc::clone(&backend), files).unwrap()
         } else {
             let mut embedded: Vec<&str> = dist_files().iter().map(|file| file.path).collect();
             let mut on_disk: Vec<&str> = files.iter().map(|file| file.path).collect();
@@ -451,7 +486,7 @@ impl Fixture {
     async fn open(&self) -> Page {
         let page = self.browser.new_page("about:blank").await.unwrap();
         page.evaluate_on_new_document(PROBE).await.unwrap();
-        page.goto(format!("{}/next/", self.base)).await.unwrap();
+        page.goto(format!("{}/", self.base)).await.unwrap();
         page
     }
 
@@ -459,9 +494,7 @@ impl Fixture {
     async fn open_at(&self, hash: &str) -> Page {
         let page = self.browser.new_page("about:blank").await.unwrap();
         page.evaluate_on_new_document(PROBE).await.unwrap();
-        page.goto(format!("{}/next/{hash}", self.base))
-            .await
-            .unwrap();
+        page.goto(format!("{}/{hash}", self.base)).await.unwrap();
         page
     }
 
@@ -734,11 +767,11 @@ async fn blank_size(browser: &Browser, base: &str) -> usize {
         )
         .await
         .unwrap();
-    blank.goto(format!("{base}/next/")).await.unwrap();
+    blank.goto(format!("{base}/")).await.unwrap();
     shot(blank).await.len()
 }
 
-// Given: the dist served under /next/ by the real adapter, with the policy of the wasm UI
+// Given: the dist served under / by the real adapter, with the policy of the wasm UI
 // When: Chromium starts it
 // Then: no policy violation (CSP, Trusted Types, `style-src-attr`), no error; the page draws on its
 //       canvas and connects: a subscription, the snapshot and nothing else is asked for
@@ -769,6 +802,73 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
     );
     assert_eq!(fixture.backend.subscribes(), 1);
     assert_eq!(fixture.backend.resumed(), 0);
+    let manifest: Value = js(
+        &page,
+        r#"fetch(document.querySelector('link[rel="manifest"]').href).then(r => r.json())"#,
+    )
+    .await;
+    assert_eq!(manifest["start_url"], "/");
+    assert_eq!(manifest["scope"], "/");
+    assert_eq!(manifest["display"], "standalone");
+    let icon = manifest["icons"][0]["src"].as_str().unwrap();
+    assert_eq!(icon, "/icon.svg", "keep the installed shortcut's icon URL");
+    let icon_type: String = js(
+        &page,
+        r#"fetch("/icon.svg").then(r => r.headers.get("content-type"))"#,
+    )
+    .await;
+    assert_eq!(icon_type, "image/svg+xml");
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_admin_address_never_starts_a_management_request() {
+    // The regular app router, without a privileged principal or management fixture.
+    let fixture = Fixture::start(|_| {}, false).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.goto(format!("{}/next/#/admin", fixture.base))
+        .await
+        .unwrap();
+    assert_eq!(
+        js::<String>(&page, "location.pathname + location.hash").await,
+        "/#/admin",
+        "the preview redirect preserves a bookmarked route"
+    );
+    fixture
+        .until_http("the ordinary startup query was answered", |http| {
+            http.all()
+                .iter()
+                .any(|entry| entry.target == "/api/v1/request" && entry.end == Some(End::Finished))
+        })
+        .await;
+    // Give the page a frame to render after settling its normal connection. There is no
+    // management completion event: the desired behavior is that no operation was started.
+    let _: bool = js(
+        &page,
+        "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))",
+    )
+    .await;
+    assert_eq!(problems(&page).await, json!([]));
+    assert_eq!(fixture.backend.subscribes(), 1);
+    let management_requests = fixture.backend.world.lock().unwrap().management_requests;
+    assert_eq!(management_requests, 0);
+    let http = fixture.http.all();
+    assert!(
+        http.iter()
+            .all(|entry| !entry.target.contains("scope=management")),
+        "{http:?}"
+    );
+    for entry in http
+        .iter()
+        .filter(|entry| entry.target == "/api/v1/request")
+    {
+        let envelope: RequestEnvelope =
+            serde_json::from_str(entry.request_body.as_deref().unwrap()).unwrap();
+        assert!(envelope.body.admin_action().is_none(), "{envelope:?}");
+    }
     fixture.shutdown().await;
 }
 
@@ -848,9 +948,9 @@ impl Drop for ProductCore {
     }
 }
 
-// Given: the sealed product core, which serves the wasm UI under /next/ (V1: the real dist on the
+// Given: the sealed product core, which serves the wasm UI under / (V1: the real dist on the
 //        production router under the production policy)
-// When: Chromium starts /next/
+// When: Chromium starts /
 // Then: no policy violation (CSP, Trusted Types, `style-src-attr`), no error; the policy of the
 //       answer adds `'wasm-unsafe-eval'` and nothing else that evaluates; the page draws its first
 //       frame on its canvas and opens its event stream on the core
@@ -864,7 +964,7 @@ async fn the_product_core_serves_the_wasm_page_under_its_policy() {
     let started = std::time::Instant::now();
     let page = browser.new_page("about:blank").await.unwrap();
     page.evaluate_on_new_document(PROBE).await.unwrap();
-    page.goto(format!("{base}/next/")).await.unwrap();
+    page.goto(format!("{base}/")).await.unwrap();
     let (drawn, empty) = painted(&browser, &base, &page).await;
     // Navigation to the first frame on loopback (polled every 100 ms), for the size report.
     eprintln!(
@@ -884,7 +984,7 @@ async fn the_product_core_serves_the_wasm_page_under_its_policy() {
     assert_eq!(problems(&page).await, json!([]));
     let policy: String = js(
         &page,
-        r#"fetch("/next/").then((r) => r.headers.get("content-security-policy"))"#,
+        r#"fetch("/").then((r) => r.headers.get("content-security-policy"))"#,
     )
     .await;
     assert!(
@@ -1117,6 +1217,67 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
     assert_eq!(fixture.backend.subscribes(), 2);
     assert_eq!(fixture.backend.resumed(), 0);
     assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_restart_banner_reloads_the_same_conversation_and_keeps_its_draft() {
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let page = fixture.open_at("#/t/thr-1").await;
+    until_composer(&page).await;
+    until_connected(&page, &fixture.glue()).await;
+    click(&page, &field("composer")).await;
+    page.find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("draft through restart")
+        .await
+        .unwrap();
+    until_stored(&page, DRAFT, Some("draft through restart")).await;
+    let mut hello = common::server_hello();
+    hello.instance_epoch.0 += 1;
+    fixture.backend.world.lock().unwrap().hello = Some(hello);
+    fixture.backend.publish(
+        0,
+        2,
+        json!({"type": "projection", "payload": {"type": "subscription_closed",
+            "payload": {"reason": "core_shutting_down"}}}),
+    );
+    fixture
+        .until("the restarted core is subscribed", |backend| {
+            backend.subscribes() == 2
+        })
+        .await;
+    until_first_source_closed(&page).await;
+    until_connected(&page, &fixture.glue()).await;
+    // The mobile top bar is a 44pt touch row; Reload is at the right of the warning
+    // row below it. The kittest checks its label in both shells.
+    let _: bool = js(
+        &page,
+        "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))",
+    )
+    .await;
+    touch_at(&page, 351.0, 74.0).await;
+    fixture
+        .until_http("Reload navigates to the same page", |http| {
+            http.all()
+                .iter()
+                .filter(|entry| entry.target == "/")
+                .count()
+                == 2
+        })
+        .await;
+    fixture
+        .until("the new page opens its own session", |backend| {
+            backend.subscribes() == 3
+        })
+        .await;
+    until_hash(&page, "#/t/thr-1").await;
+    until_composer(&page).await;
+    until_value(&page, &field("composer"), "draft through restart").await;
+    assert_eq!(problems(&page).await, json!([]));
+    assert!(sent_texts(&fixture.backend).is_empty());
     fixture.shutdown().await;
 }
 
@@ -1490,6 +1651,28 @@ async fn the_composer_is_a_page_element_and_send_and_paste_keep_the_keyboard() {
         "hello from the page"
     );
 
+    // Model the DOM events of an IME, not the keyboard of a particular OS. Ctrl+Enter
+    // normally submits, so it must reach the IME without being consumed during composition.
+    let ime_owns_enter: bool = js(
+        &page,
+        r#"(() => {
+            const e = document.activeElement;
+            e.dispatchEvent(new CompositionEvent("compositionstart"));
+            const handledByIme = e.dispatchEvent(new KeyboardEvent("keydown", {
+                key: "Enter", code: "Enter", ctrlKey: true, isComposing: true,
+                bubbles: true, cancelable: true
+            }));
+            e.dispatchEvent(new CompositionEvent("compositionend"));
+            return handledByIme;
+        })()"#,
+    )
+    .await;
+    assert!(ime_owns_enter, "the composer swallowed the IME's Enter");
+    assert_eq!(
+        value(&page, &field("composer")).await,
+        "hello from the page"
+    );
+
     // Send: the textarea's words arrive as a message, the textarea is emptied, the keyboard stays.
     click(&page, &button("composer-send")).await;
     fixture
@@ -1725,10 +1908,8 @@ fn receipt_queries(http: &HttpLog) -> Vec<(String, String)> {
 }
 
 // Given: a draft typed in the composer
-// When: the page is reloaded, then the key is written by another page (the page at `/`), then the
-//       words are sent, and then sent again with the key rewritten by another tab before the send
-// Then: the key holds the plain text as typed and comes back after a reload (1, 2); it is removed
-//       by a send of the same words (3), and it stays when another tab rewrote it (3)
+// When: the page is reloaded and sends, then sends again after another tab saved different words
+// Then: plain text comes back after reload; a send removes matching text, not the other tab's text
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn a_draft_is_kept_in_the_shared_key_and_a_send_removes_it_only_when_it_is_the_same() {
@@ -1748,16 +1929,11 @@ async fn a_draft_is_kept_in_the_shared_key_and_a_send_removes_it_only_when_it_is
     until_composer(&page).await;
     until_value(&page, &field("composer"), "draft one").await;
 
-    store(&page, DRAFT, "from the old page").await;
-    page.reload().await.unwrap();
-    until_composer(&page).await;
-    until_value(&page, &field("composer"), "from the old page").await;
-
     // The same words: the send takes the key away.
     click(&page, &button("composer-send")).await;
     fixture
         .until("the first message arrives", |backend| {
-            sent_texts(backend) == ["from the old page"]
+            sent_texts(backend) == ["draft one"]
         })
         .await;
     until_stored(&page, DRAFT, None).await;
@@ -1771,15 +1947,28 @@ async fn a_draft_is_kept_in_the_shared_key_and_a_send_removes_it_only_when_it_is
         .await
         .unwrap();
     until_stored(&page, DRAFT, Some("mine")).await;
-    store(&page, DRAFT, "written by another tab").await;
+    let other = fixture.open_at("#/t/thr-1").await;
+    other.bring_to_front().await.unwrap();
+    until_composer(&other).await;
+    until_value(&other, &field("composer"), "mine").await;
+    click(&other, &field("composer")).await;
+    ctrl(&other, 'a').await;
+    other
+        .find_element(field("composer"))
+        .await
+        .unwrap()
+        .type_str("written by another tab")
+        .await
+        .unwrap();
+    until_stored(&other, DRAFT, Some("written by another tab")).await;
+    page.bring_to_front().await.unwrap();
     until_send_is_on(&page).await;
     click(&page, &button("composer-send")).await;
     fixture
         .until("the second message arrives", |backend| {
-            sent_texts(backend) == ["from the old page", "mine"]
+            sent_texts(backend) == ["draft one", "mine"]
         })
         .await;
-    quiet(1).await;
     assert_eq!(
         stored(&page, DRAFT).await.as_deref(),
         Some("written by another tab")
@@ -2283,7 +2472,7 @@ async fn the_question_editor_stays_focused_and_moves_with_the_visual_viewport() 
     page.execute(SetDeviceMetricsOverrideParams::new(390, 844, 3.0, true))
         .await
         .unwrap();
-    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+    page.goto(format!("{}/#/t/thr-1", fixture.base))
         .await
         .unwrap();
     until_composer(&page).await;
@@ -3062,7 +3251,7 @@ async fn check_composer_through_keyboard_resize(
     ))
     .await
     .unwrap();
-    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+    page.goto(format!("{}/#/t/thr-1", fixture.base))
         .await
         .unwrap();
     until_composer(&page).await;
@@ -3229,7 +3418,7 @@ async fn find_stays_visible_in_a_short_landscape_conversation() {
     page.execute(SetDeviceMetricsOverrideParams::new(844, 390, 3.0, true))
         .await
         .unwrap();
-    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+    page.goto(format!("{}/#/t/thr-1", fixture.base))
         .await
         .unwrap();
     until_composer(&page).await;
@@ -3334,7 +3523,7 @@ async fn the_composer_stands_over_the_dock_at_a_desktops_width() {
         .await
         .unwrap();
     page.evaluate_on_new_document(PROBE).await.unwrap();
-    page.goto(format!("{}/next/#/t/thr-1", fixture.base))
+    page.goto(format!("{}/#/t/thr-1", fixture.base))
         .await
         .unwrap();
     until_composer(&page).await;
@@ -3409,6 +3598,273 @@ const NEW_CONVERSATION_BUTTON: (f64, f64) = (195.0, 78.0);
 
 const NEW_CONVERSATION: &str = "evorch:new-conversation:proj-1";
 
+// `is_connected` alone can become true before the canvas has painted its enabled controls.
+// Observe WebGL draw calls from eframe and remember the first frame that had a live cut.
+fn connected_paint_probe(glue: &str) -> String {
+    format!(
+        r#"(() => {{
+            let ui;
+            import('./{glue}').then(module => {{ ui = module; }});
+            for (const Context of [WebGLRenderingContext, WebGL2RenderingContext]) {{
+                const draw = Context.prototype.drawElements;
+                Context.prototype.drawElements = function (...args) {{
+                    const result = draw.apply(this, args);
+                    if (this.canvas.id === 'evorch-canvas' && ui?.is_connected()) {{
+                        window.__paints = (window.__paints ?? 0) + 1;
+                        if (window.__readHistory) window.__paintedHistory = true;
+                        window.dispatchEvent(new Event('evorch-test-state'));
+                    }}
+                    return result;
+                }};
+            }}
+            for (const key of ['setItem', 'removeItem']) {{
+                const change = Storage.prototype[key];
+                Storage.prototype[key] = function (...args) {{
+                    const result = change.apply(this, args);
+                    window.dispatchEvent(new Event('evorch-test-state'));
+                    return result;
+                }};
+            }}
+        }})()"#
+    )
+}
+
+// Wait for a change, not for a quiet period. pushState uses Navigation's currententrychange,
+// not hashchange. The same condition check also handles events that already occurred.
+async fn wait_for_web_state(page: &Page, predicate: &str) {
+    let expression = format!(
+        r#"new Promise(resolve => {{
+            const check = () => {{
+                if (!({predicate})) return;
+                observer.disconnect();
+                window.removeEventListener('evorch-test-state', check);
+                navigation.removeEventListener('currententrychange', check);
+                resolve(true);
+            }};
+            const observer = new MutationObserver(check);
+            observer.observe(document, {{subtree: true, childList: true, attributes: true}});
+            window.addEventListener('evorch-test-state', check);
+            navigation.addEventListener('currententrychange', check);
+            check();
+        }})"#
+    );
+    let matched = page
+        .evaluate_expression(
+            EvaluateParams::builder()
+                .expression(expression)
+                .await_promise(true)
+                .return_by_value(true)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("waiting for {predicate}: {error}"))
+        .into_value::<bool>()
+        .unwrap();
+    assert!(matched, "{predicate}");
+}
+
+const MARKDOWN_PROBE: &str = r#"
+(() => {
+    const read = Response.prototype.arrayBuffer;
+    Response.prototype.arrayBuffer = async function (...args) {
+        const buffer = await read.apply(this, args);
+        if (this.url.endsWith('/api/v1/request')) {
+            const reply = JSON.parse(new TextDecoder().decode(buffer));
+            if (reply.payload?.payload?.payload?.type === 'committed_history') {
+                window.__readHistory = true;
+            }
+        }
+        return buffer;
+    };
+    window.__spoken = [];
+    SpeechSynthesis.prototype.speak = function (utterance) {
+        window.__spoken.push(utterance.text);
+        window.dispatchEvent(new Event('evorch-test-state'));
+    };
+    window.__tabKeydowns = 0;
+    window.__paintCountAtLastTab = 0;
+    window.addEventListener('keydown', event => {
+        if (event.key === 'Tab') {
+            window.__tabKeydowns++;
+            window.__paintCountAtLastTab = window.__paints ?? 0;
+            window.dispatchEvent(new Event('evorch-test-state'));
+        }
+    }, true);
+    window.addEventListener('pointerup', event => {
+        if (event.button === 2 && event.target.id === 'evorch-canvas') {
+            window.__paintCountAtContextRelease = window.__paints;
+        }
+    }, true);
+})()
+"#;
+
+// A target's own CDP record, not the arguments the workbench passed to window.open.
+async fn open_markdown_tab(fixture: &Fixture, page: &Page, destination: &str, point: (f64, f64)) {
+    use chromiumoxide::cdp::browser_protocol::target::{
+        CloseTargetParams, EventTargetCreated, EventTargetInfoChanged,
+    };
+    let mut targets = futures_util::stream::select(
+        fixture
+            .browser
+            .event_listener::<EventTargetCreated>()
+            .await
+            .unwrap()
+            .map(|event| event.target_info.clone()),
+        fixture
+            .browser
+            .event_listener::<EventTargetInfoChanged>()
+            .await
+            .unwrap()
+            .map(|event| event.target_info.clone()),
+    );
+    tap(page, point.0, point.1).await;
+    let target = loop {
+        let target = targets.next().await.expect("browser target event");
+        if target.url == destination {
+            break target;
+        }
+    };
+    assert_eq!(target.r#type, "page");
+    assert_ne!(&target.target_id, page.target_id());
+    assert!(!target.can_access_opener, "{target:?}");
+    let opened = fixture
+        .browser
+        .get_page(target.target_id.clone())
+        .await
+        .unwrap();
+    assert!(js::<bool>(&opened, "window.opener === null").await);
+    assert_eq!(js::<String>(&opened, "document.referrer").await, "");
+    assert_eq!(js::<String>(page, "location.hash").await, "#/t/thr-1");
+    fixture
+        .browser
+        .execute(CloseTargetParams::new(target.target_id))
+        .await
+        .unwrap();
+    page.bring_to_front().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn web_speaks_nothing_for_markdown_links_buttons_and_tab_navigation() {
+    use chromiumoxide::cdp::browser_protocol::input::{
+        DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
+    };
+    let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
+    let destination = |name: &str| format!("{}/link-test/{name}", fixture.base);
+    let (ordinary, bare, image) = (
+        destination("ordinary"),
+        destination("bare"),
+        destination("image.png"),
+    );
+    fixture.backend.world.lock().unwrap().history.push(json!({
+        "thread": "thr-1", "run": "run-1", "index": "1", "role": "assistant",
+        "content": {"type": "inline", "payload": {"text": format!(
+            "Link examples:\n\n[Ordinary link]({ordinary})\n\n{bare}\n\n![Image label]({image})"
+        )}}
+    }));
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(connected_paint_probe(&fixture.glue()))
+        .await
+        .unwrap();
+    page.evaluate_on_new_document(MARKDOWN_PROBE).await.unwrap();
+    page.goto(format!("{}/#/t/thr-1", fixture.base))
+        .await
+        .unwrap();
+    wait_for_web_state(&page, "window.__paintedHistory === true").await;
+    save(&page, "r1-markdown-links.png").await;
+    assert!(
+        !fixture
+            .http
+            .all()
+            .iter()
+            .any(|seen| seen.target.ends_with("image.png")),
+        "an image in Markdown must not be loaded automatically"
+    );
+    let ordinary_at = (60.0, 152.0);
+    open_markdown_tab(&fixture, &page, &ordinary, ordinary_at).await;
+
+    page.move_mouse(chromiumoxide::layout::Point::new(
+        ordinary_at.0,
+        ordinary_at.1,
+    ))
+    .await
+    .unwrap();
+    wait_for_web_state(
+        &page,
+        "document.getElementById('evorch-canvas').style.cursor === 'pointer'",
+    )
+    .await;
+    for event in [
+        DispatchMouseEventType::MousePressed,
+        DispatchMouseEventType::MouseReleased,
+    ] {
+        page.execute(
+            DispatchMouseEventParams::builder()
+                .r#type(event)
+                .x(ordinary_at.0)
+                .y(ordinary_at.1)
+                .button(MouseButton::Right)
+                .click_count(1)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    // An unrelated frame (including the one handling the button down) is not
+    // enough: the menu opens on secondary click, when the button is released.
+    wait_for_web_state(
+        &page,
+        "window.__paints > window.__paintCountAtContextRelease",
+    )
+    .await;
+    save(&page, "r1-markdown-menu.png").await;
+    open_markdown_tab(&fixture, &page, &ordinary, (111.0, 165.0)).await;
+    open_markdown_tab(&fixture, &page, &bare, (75.0, 186.0)).await;
+    open_markdown_tab(&fixture, &page, &image, (70.0, 220.0)).await;
+
+    // The link targets above prove that link clicks were handled. Change to the project screen
+    // without reloading so the speech probe still covers those clicks, then click its button.
+    let paints_before_project = js::<usize>(&page, "window.__paints").await;
+    page.evaluate("location.hash = '#/p/proj-1'").await.unwrap();
+    wait_for_web_state(
+        &page,
+        &format!("location.hash === '#/p/proj-1' && window.__paints > {paints_before_project}"),
+    )
+    .await;
+    let paints_before_button = js::<usize>(&page, "window.__paints").await;
+    tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
+    wait_for_web_state(
+        &page,
+        &format!(
+            "location.hash.startsWith('#/t/') && location.hash !== '#/t/thr-1' && \
+             document.querySelector('{}')?.getClientRects().length > 0 && \
+             window.__paints > {paints_before_button}",
+            field("composer")
+        ),
+    )
+    .await;
+
+    // Wait until all three Tab keydowns and the subsequent canvas frame have been observed.
+    for _ in 0..3 {
+        chord(&page, "Tab", "Tab", 9, 0).await;
+    }
+    wait_for_web_state(
+        &page,
+        "window.__tabKeydowns >= 3 && window.__paints > window.__paintCountAtLastTab",
+    )
+    .await;
+    assert_eq!(
+        js::<usize>(&page, "window.__spoken.length").await,
+        0,
+        "links, a button click and Tab navigation must not trigger speech"
+    );
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
 /// Where the page is, as the thread id of the conversation it shows (`#/t/<id>`).
 async fn thread_of_the_address(page: &Page) -> String {
     until_js(
@@ -3435,12 +3891,32 @@ fn created_executions(fixture: &Fixture) -> usize {
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it_in() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
-    let page = fixture.open_at("#/p/proj-1").await;
-    quiet(2).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(connected_paint_probe(&fixture.glue()))
+        .await
+        .unwrap();
+    page.goto(format!("{}/#/p/proj-1", fixture.base))
+        .await
+        .unwrap();
+    wait_for_web_state(&page, "window.__paints > 0").await;
     tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
-    let thread = thread_of_the_address(&page).await;
-    until_composer(&page).await;
+    wait_for_web_state(
+        &page,
+        &format!(
+            "location.hash.startsWith('#/t/') && document.querySelector('{}')?.getClientRects().length > 0",
+            field("composer")
+        ),
+    )
+    .await;
+    let hash: String = js(&page, "location.hash").await;
+    let thread = hash.strip_prefix("#/t/").unwrap().to_owned();
     let draft = format!("evorch:draft:{thread}");
+    let has_draft = format!("localStorage.getItem('{draft}') === 'first words'");
+    let has_words = format!(
+        "document.querySelector('{}')?.value === 'first words'",
+        field("composer")
+    );
     click(&page, &field("composer")).await;
     page.find_element(field("composer"))
         .await
@@ -3448,7 +3924,7 @@ async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it
         .type_str("first words")
         .await
         .unwrap();
-    until_stored(&page, &draft, Some("first words")).await;
+    wait_for_web_state(&page, &has_draft).await;
     assert_eq!(
         js::<Option<String>>(
             &page,
@@ -3465,32 +3941,27 @@ async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it
     fixture.backend.world.lock().unwrap().refuse_commands = true;
     click(&page, &button("composer-send")).await;
     fixture
-        .until("the first message was put to the core", |backend| {
-            backend.count("command:create_execution") == 1
-        })
+        .backend
+        .wait_for_requests("command:create_execution", 1)
         .await;
-    until_value(&page, &field("composer"), "first words").await;
+    wait_for_web_state(&page, &has_words).await;
     assert_eq!(stored(&page, &draft).await.as_deref(), Some("first words"));
 
     // Reloaded: the same tab finds the same conversation and the words.
     page.reload().await.unwrap();
-    until_composer(&page).await;
-    assert_eq!(thread_of_the_address(&page).await, thread);
-    until_value(&page, &field("composer"), "first words").await;
+    wait_for_web_state(&page, &has_words).await;
+    assert_eq!(js::<String>(&page, "location.hash").await, hash);
 
     // The core takes it in: the key and the tab's id go (the first one is no draft any more).
     fixture.backend.world.lock().unwrap().refuse_commands = false;
     click(&page, &button("composer-send")).await;
     fixture
-        .until("the first message was put to the core again", |backend| {
-            backend.count("command:create_execution") == 2
-        })
+        .backend
+        .wait_for_requests("command:create_execution", 2)
         .await;
-    until_stored(&page, &draft, None).await;
-    until_js(
+    wait_for_web_state(
         &page,
-        "the tab's id of the new conversation is gone",
-        &format!("sessionStorage.getItem('{NEW_CONVERSATION}') === null"),
+        &format!("localStorage.getItem('{draft}') === null && sessionStorage.getItem('{NEW_CONVERSATION}') === null"),
     )
     .await;
     assert_eq!(created_executions(&fixture), 2);

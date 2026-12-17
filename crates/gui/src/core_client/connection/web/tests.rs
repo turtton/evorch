@@ -1442,8 +1442,7 @@ async fn a_key_that_holds_other_words_than_the_message_stays() {
 }
 
 // Given: the same words stored by another tab
-// Then: they go with the send, as they do in the page at `/` (accepted until the old page is
-//       gone: the key is shared and says nothing of who wrote it)
+// Then: the shared key is removed; equal text from different tabs cannot be distinguished
 #[tokio::test]
 async fn the_same_words_stored_by_another_tab_go_with_the_send() {
     let (_, store, _, link) = draft_rig();

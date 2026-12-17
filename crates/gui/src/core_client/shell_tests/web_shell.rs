@@ -24,6 +24,48 @@ pub(super) fn web_screen(size: egui::Vec2, web: WebShell) -> Screen {
     web_screen_from(size, web, |_| ())
 }
 
+#[test]
+fn opening_the_lead_from_a_lane_is_navigation_not_continuation() {
+    let mut screen = web_screen_from(
+        PHONE,
+        WebShell::default().with_route(Route::Conversation(ThreadId::new("thr-4").unwrap())),
+        |shared| {
+            let lane = shared.cache.threads.get_mut("thr-4").unwrap();
+            lane.lane = true;
+            lane.lead_thread = Some(ThreadId::new("thr-1").unwrap());
+        },
+    );
+    screen.settle();
+    assert!(
+        screen
+            .harness
+            .query_by_label("Open lead conversation")
+            .is_none()
+    );
+    screen.harness.get_by_label("Show lane details").click();
+    screen.harness.run();
+    screen
+        .harness
+        .get_by_label("Open lead conversation")
+        .click();
+    let actions = screen.settle();
+    assert_eq!(
+        screen
+            .harness
+            .state()
+            .selected
+            .as_ref()
+            .map(ThreadId::as_str),
+        Some("thr-1")
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Command { .. })),
+        "opening the lead must not send a command"
+    );
+}
+
 fn web_screen_from(size: egui::Vec2, web: WebShell, patch: impl FnOnce(&mut Shared)) -> Screen {
     web_screen_with_queue(size, web, 256, patch)
 }
@@ -498,6 +540,32 @@ fn the_admin_address_says_management_is_off() {
     }
 }
 
+#[test]
+fn the_web_offers_reload_on_a_changed_core_even_after_it_connects() {
+    for size in [PHONE, DESKTOP] {
+        let mut screen = web_screen_from(size, WebShell::default(), |shared| {
+            shared.connected = true;
+            shared.reload_notice = Some(crate::core_client::ReloadNotice::CoreChanged);
+        });
+        screen.settle();
+        screen.harness.get_by_label("The core changed.");
+        screen.harness.get_by_label("Reload");
+
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.connected = false;
+            shared.reload_notice =
+                Some(crate::core_client::ReloadNotice::Incompatible { core: 1, page: 2 });
+        }
+        screen.settle();
+        screen
+            .harness
+            .get_by_label("This page does not match the core.");
+        screen.harness.get_by_label("Reload");
+        assert!(screen.harness.query_by_label("Reconnect").is_none());
+    }
+}
+
 // Given: the Inbox with two tool approvals and a question waiting in different threads
 // When: Reject is pressed once, and Approve once after the whole input was read
 // Then: each sends its decision at that one press, as the desktop does, with no second step
@@ -759,6 +827,65 @@ mod touch {
         );
         let moved = top_of(&screen, "You: Question 59") - newest;
         assert!(moved > 150.0, "the messages moved by {moved} points");
+    }
+
+    #[test]
+    fn compact_new_messages_keep_the_reading_position_until_pressed() {
+        let mut screen = long_conversation(WebShell::default().with_coarse_pointer(true));
+        let append = |screen: &Screen, index| {
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .cache
+                .history
+                .get_mut("thr-1")
+                .unwrap()
+                .push(message(index, "user", &format!("Question {index}")));
+        };
+        let end = top_of(&screen, "You: Question 59");
+        drag(
+            &mut screen,
+            egui::pos2(200.0, 280.0),
+            egui::pos2(200.0, 660.0),
+        );
+        let (reading, before) = (0..59)
+            .find_map(|index| {
+                let label = format!("You: Question {index}");
+                let top = screen.harness.query_by_label(&label)?.rect().min.y;
+                (240.0..600.0).contains(&top).then_some((label, top))
+            })
+            .expect("reading an older row");
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("New messages")
+                .is_none()
+        );
+        append(&screen, 60);
+        screen.settle();
+        assert!((top_of(&screen, &reading) - before).abs() <= 1.0);
+        screen.harness.get_by_label_contains("New messages").click();
+        screen.harness.run();
+        let latest = top_of(&screen, "You: Question 60");
+        let still_offered = screen
+            .harness
+            .query_by_label_contains("New messages")
+            .is_some();
+        assert!(
+            !still_offered && (latest - end).abs() <= 1.0,
+            "{latest} vs {end}; notice still offered: {still_offered}"
+        );
+
+        append(&screen, 61);
+        screen.settle();
+        assert!((top_of(&screen, "You: Question 61") - end).abs() <= 1.0);
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("New messages")
+                .is_none()
+        );
     }
 
     #[test]

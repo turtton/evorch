@@ -10,6 +10,7 @@ use workbench_protocol::views::ThreadState;
 
 use super::Route;
 use super::inbox::{self, Counts};
+use crate::core_client::ReloadNotice;
 use crate::core_client::cache::{Cache, Revision};
 use crate::core_client::connection::Action;
 use crate::core_client::conversation;
@@ -41,6 +42,7 @@ pub(in crate::core_client) struct Input<'a> {
     pub selection: &'a Selection,
     pub connected: bool,
     pub status: &'a str,
+    pub reload_notice: Option<ReloadNotice>,
     /// The conversation of the address is not one the core has.
     pub missing: bool,
 }
@@ -54,7 +56,12 @@ pub(in crate::core_client) fn show(
     let mut out = Output::default();
     let counts = inbox::counts(viewer.io.cache);
     top_bar(ui, viewer, &input, counts, &mut out);
-    banner(ui, viewer, &input);
+    if let Some(notice) = input.reload_notice {
+        super::reload_banner(ui, notice);
+    }
+    if !matches!(input.reload_notice, Some(ReloadNotice::Incompatible { .. })) {
+        banner(ui, viewer, &input);
+    }
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(SP_2 as i8, 0)))
         .show(ui, |ui| match input.route {

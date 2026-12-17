@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the wasm web UI (ADR 0045 plan v3 §2.6): the page, its script and style, the glue and the
-# wasm of `gui`'s `evorch-web`, each file under a name that carries the hash of its content, each
-# in its two compressed forms, and `dist-manifest.json` that lists every file with its SHA-256 and
-# one digest of them all.
+# wasm of `gui`'s `evorch-web`, plus the install manifest and icon. Canvas scripts and styles
+# are hashed, all files have both compressed forms, and `dist-manifest.json` lists every file
+# with its SHA-256 and one digest of them all.
 #
 # Usage: scripts/build-web-ui.sh <outdir>
 #   <outdir> is emptied and becomes the dist. Its absolute path is the only line on stdout:
@@ -96,6 +96,8 @@ sed -e "s|@GLUE@|$glue|g" -e "s|@WASM@|$wasm_name|g" "$repo/crates/gui/web/boot.
 boot_js=$(place "$work/boot.js" boot js)
 sed -e "s|@APP_CSS@|$app_css|g" -e "s|@APP_JS@|$app_js|g" -e "s|@BOOT_JS@|$boot_js|g" \
   "$repo/crates/gui/web/index.html" > "$out/index.html"
+# Existing installed shortcuts keep the same manifest, id (start URL) and icon URLs.
+cp "$repo/crates/gui/web/manifest.webmanifest" "$repo/crates/gui/web/icon.svg" "$out/"
 if grep -q '@[A-Z_]*@' "$out/index.html" "$out/$boot_js"; then
   die "a placeholder was left in the page"
 fi

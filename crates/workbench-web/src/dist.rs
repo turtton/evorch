@@ -5,11 +5,8 @@
 //! dist, each asset as it is (`app.<hash>.js`) and in its two compressed forms (`….br`,
 //! `….gz`). It is empty in a build that was not given a dist.
 //!
-//! The files are served under `/next/` **only when the route is on**. [`WEB_UI_ROUTE`] is on (the
-//! step that publishes the UI): the production router serves the embedded files there, and `/`
-//! stays the old web workbench. A build that embedded no dist has nothing to serve, so `/next/…`
-//! is a `404` like any other unknown path there. A test passes its own table to
-//! [`WebApp::with_assets_and_dist`](crate::WebApp::with_assets_and_dist).
+//! The router serves these files at `/`. A core without a dist serves build instructions there.
+//! Tests can supply their own table to [`WebApp::with_dist`](crate::WebApp::with_dist).
 
 use axum::body::Body;
 use axum::response::Response;
@@ -24,25 +21,14 @@ pub struct DistFile {
 
 include!(concat!(env!("OUT_DIR"), "/web_dist.rs"));
 
-/// Whether the production router serves the wasm UI under [`NEXT_PREFIX`] (when the build embedded
-/// a dist).
-pub const WEB_UI_ROUTE: bool = true;
-
-/// Where the wasm UI is served while it is not at `/`.
-pub const NEXT_PREFIX: &str = "/next/";
-
 /// Every file of the dist this binary carries, in path order. Empty without a dist.
 pub fn dist_files() -> &'static [DistFile] {
     EMBEDDED
 }
 
-/// The table the production constructors give the router.
-pub(crate) fn production() -> Option<&'static [DistFile]> {
-    (WEB_UI_ROUTE && !EMBEDDED.is_empty()).then_some(EMBEDDED)
-}
-
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const REVALIDATE: &str = "no-cache";
+const NOT_BUILT: &str = include_str!("../web-ui-not-built.html");
 
 fn content_type(path: &str) -> &'static str {
     match path.rsplit_once('.').map(|(_, extension)| extension) {
@@ -87,20 +73,44 @@ fn not_found() -> Response {
     response
 }
 
-/// Answer `GET /next/<rest>`.
+/// Answer `GET /` and requests for individual assets.
 pub(crate) fn serve(
     files: &[DistFile],
     method: &Method,
     path: &str,
     accept_encoding: Option<&str>,
 ) -> Response {
-    let Some(rest) = path.strip_prefix(NEXT_PREFIX) else {
-        return not_found();
-    };
     if method != Method::GET {
         return not_found();
     }
+    // No fragment in Location: the browser inherits the thread/inbox fragment of the old URL.
+    if matches!(path, "/next" | "/next/") {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+        response
+            .headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static("/"));
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(REVALIDATE));
+        return response;
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return not_found();
+    };
     let wanted = if rest.is_empty() { "index.html" } else { rest };
+    if wanted == "index.html" && files.is_empty() {
+        let mut response = Response::new(Body::from(NOT_BUILT));
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type(wanted)),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(REVALIDATE));
+        return response;
+    }
     // The compressed forms are not addressable: they are what a request for the plain path gets.
     if wanted.ends_with(".br") || wanted.ends_with(".gz") {
         return not_found();
@@ -133,10 +143,10 @@ pub(crate) fn serve(
     }
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if wanted == "index.html" {
-            REVALIDATE
-        } else {
-            IMMUTABLE
+        HeaderValue::from_static(match wanted {
+            // The install manifest and icon retain their stable URLs, like the page.
+            "index.html" | "manifest.webmanifest" | "icon.svg" => REVALIDATE,
+            _ => IMMUTABLE,
         }),
     );
     response

@@ -1,10 +1,10 @@
 # UI デザインガイドライン（現状の明文化）
 
-evorch のネイティブ GUI（egui、`crates/gui`）と Web UI（`crates/workbench-web/assets`）が**現在実装している**見た目の規則を書き留めた文書。後続の Web UI 再構築の前提資料として使う。
+The native GUI and the browser UI both use egui in `crates/gui`. This guide records their shared design and the browser-specific layout and input rules.
 
 - 本文は現状の実装を記録し、ここに書く値・規則は実装を読んで確認したものだけである。今後の UI 文言・操作には末尾の「UI 文言方針」を適用する。
 - 「修正候補」は現状の不統一の記録であり、直す決定ではない。
-- 見本は [`assets/ui-guidelines-mock.html`](assets/ui-guidelines-mock.html)（ブラウザで開く単体 HTML。テーマ切替あり）。部品ごとに使用トークンを注記している。mock は実装からの近似を含む（フォントは system 代替、Phosphor グリフは代替文字など）ので、値の正は本書の表と実装側とする。
+- [Historical mock](assets/ui-guidelines-mock.html): a standalone comparison with the retired JS workbench. Use the current implementation, not the mock, for Web layout and values.
 
 ## 凡例と略記
 
@@ -14,17 +14,15 @@ evorch のネイティブ GUI（egui、`crates/gui`）と Web UI（`crates/workb
 | `style.rs` | `crates/gui/src/theme/style.rs` |
 | `widgets.rs` | `crates/gui/src/theme/widgets.rs` |
 | `dock.rs`（theme） | `crates/gui/src/theme/dock.rs` |
-| `app.css` | `crates/workbench-web/assets/app.css` |
+| `app.css` (browser canvas host) | `crates/gui/web/app.css` |
 
-- ネイティブの寸法は egui の論理座標（pt 相当）。Web は CSS の px / rem（ルート 16px）。
-- ネイティブの色はすべて不透明（alpha 255）の sRGB。Web の「dark」は `@media (prefers-color-scheme: dark)` による `:root` の上書き。
+- egui uses logical points in both clients. DOM input geometry uses CSS pixels.
+- Both clients use the Rust palette.
 - 値はソース上の定義を示す。実行時に別の値で上書きされるかは個別に確認していない箇所がある（末尾「未確認事項」）。
 
 ## 1. 目的と範囲
 
-- 対象は 2 つ。ネイティブ GUI（`crates/gui`。dock 付きの多ペイン workbench）と、Web UI（`crates/workbench-web/assets` の `index.html`・`app.css`・`js/*.js`・`icon.svg`・`manifest.webmanifest`。モバイル縦画面優先の単一列）。
-- 2 つは**トークンを共有していない**。ネイティブは Rust の `Palette` 構造体と `pub const`、Web は CSS カスタムプロパティで、名前も値も別々に定義されている（§10）。
-- Web の資産は `crates/workbench-web/src/assets.rs` の固定テーブルから配信される。これ以外の Web UI 資産は確認していない。
+The native workbench uses a dock. The Web workbench reuses its theme and permitted panes, displays them in a dock at desktop sizes, and switches to a single column on smaller viewports. The HTML and CSS in `crates/gui/web` host the canvas; the Web UI itself is built from Rust and served at `/`.
 
 ## 2. 色
 
@@ -37,10 +35,7 @@ evorch のネイティブ GUI（egui、`crates/gui`）と Web UI（`crates/workb
 - 3 つとも暗色の `Visuals::dark()` を土台にする。`Theme::Light` 側にも同じ暗色スタイルを設定する（ライト配色は存在しない）。
 - パレットは `tokens.rs` の `Palette`（`Palette::graphite()` / `Palette::tokyo_night()`）。描画側は `palette()` 経由で現在の値を読む。
 
-Web（`app.css` の `:root`）:
-
-- `color-scheme: light dark`。**light** が `:root` の基本値、**dark** は `prefers-color-scheme: dark` の上書き。OS 設定に追従し、アプリ内に切替手段はない。
-- HTML の `theme-color` メタも light `#f6f7f9` / dark `#16181d`（`index.html`）。
+The Web UI uses the same dark presets; it does not switch to a separate light theme when the OS does.
 
 ### 2.2 色の役割
 
@@ -103,12 +98,7 @@ Web で変数を経由しない色: `#fff`（`.button.danger.armed` / `.button.p
 
 ### 3.2 Web
 
-- 変数化されているのは `--radius: 12px`（一覧・カード・メッセージ・受信箱サマリー等）と `--tap: 44px`（最小タップ高さ）だけ。余白は CSS 内の数値直書き（2 / 4 / 6 / 8 / 10 / 12 / 14 / 16px など）。
-- 角丸の直書き: ボタン・入力欄 10px、コード表示 8px、インラインコード 4px、チップ・トースト・件数バッジ・受信箱リンク 999px。
-- 線: 一般的な境界は `1px solid var(--border)`。カード左端 4px（意味色）、blockquote 左線 3px、フォーカス outline 3px。
-- 影: 新着メッセージボタンのみ `0 2px 8px rgb(0 0 0 / 0.2)`。
-- 動き: `prefers-reduced-motion: no-preference` のときだけ、`.button` と `.row` の背景色を 0.12s ease で遷移。
-- 代表的な寸法: 一覧行 最小高さ 60px・padding 10px 14px・gap 10px、受信箱サマリー 最小高さ 52px、カード padding 12px 14px・gap 8px（カード間 gap 10px）、画面内 gap 12px、トップバー padding 6px × max(12px, safe-area)・gap 8px、バナー padding 10px 16px。
+Use the shared Rust spacing, color, corner and stroke tokens for egui and DOM controls. The page stylesheet sizes the stage and canvas; it is not a second widget theme.
 
 ## 4. 文字
 
@@ -129,19 +119,7 @@ Web で変数を経由しない色: `#fff`（`.button.danger.armed` / `.button.p
 
 ### 4.2 Web
 
-| 項目 | 値 | 定義 |
-|---|---|---|
-| 本文フォント | `--font`: `system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif` | `app.css` `:root` |
-| 等幅 | `--mono`: `ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK JP", monospace` | 同 |
-| 本文 | 16px / line-height 1.6 | `body` |
-| トップバータイトル | 1.05rem / 650 | `.topbar-title` |
-| セクションタイトル | 0.95rem / 650 / `--muted` | `.section-title` |
-| ボタン | 0.95rem（small は 0.85rem） | `.button` / `.button.small` |
-| チップ・バッジ | 0.75rem / 600 / line-height 1.6 | `.chip` `.badge` |
-| 行サブ・時刻 | 0.82rem / 0.8rem | `.row-sub` `.row-time` |
-| Markdown 見出し | H1 1.25rem、H2 1.12rem、H3–H6 1rem、line-height 1.35 | `.md-h*` |
-| コードブロック | 0.85rem、line-height 1.45、`--mono` | `.msg-body pre` |
-| 入力欄 | 16px、line-height 1.5（iOS Safari のフォーカス時ズーム回避とコメントされている） | `.answer-input` `.composer-input` |
+The canvas uses Inter, Hack, and Phosphor; the browser provides system glyph fallback (including Japanese). Use at least `WEB_INPUT_FONT` (16 CSS px) in DOM inputs to avoid focus-induced zoom on iOS.
 
 ## 5. アイコン
 
@@ -176,12 +154,10 @@ Web:
 - コンポーザー（`crates/gui/src/core_client/conversation/composer.rs`）: 外枠は `surface_frame(SURFACE_RAISED)` に角丸 `R_2XL` 20・内側余白 (`SP_3`, `SP_2`) = (12, 8)。中の入力は手で伸ばさず、折り返した内容に合わせて高さが自動で伸びる。**入力ビューポートの高さ**は下限 `COMPOSER_MIN_HEIGHT − 2×SP_2` = 32、上限 `COMPOSER_MAX_HEIGHT` 180 で、内容が上限を超えると入力欄の内部でスクロールする。`COMPOSER_MIN_HEIGHT`（48）は外枠込みの目安値で、入力欄そのものの高さではない。入力背景は `INPUT`。
 - ペイン内の一覧の高さとページ読み込み: `crates/gui/src/core_client/features/layout.rs` を参照（数値は §9.3）。
 
-### 6.2 Web: 単一列
+### 6.2 Web: dock or single column
 
-- モバイル縦画面優先。`.view` は最大幅 760px・中央寄せ・左右 `max(12px, safe-area)`。画面は縦方向の flex（gap 12px）。サイドバー・多ペイン・タブ・モーダルは持たない（確認範囲）。
-- 固定要素: `.chrome`（トップバー + バナー、sticky・z-index 10）、`.composer`（下端に sticky・z-index 5・safe-area 考慮）、`.toast`（fixed・z-index 20）。
-- ブレークポイント: `max-width: 520px` で接続ラベルを視覚的に隠す。`min-width: 900px` でトップバーとバナーの左右 padding を 760px 列に合わせ、コンポーザーに枠と上側角丸を付ける。
-- アンカー: `scroll-padding-top` 72px、コンポーザーがあるとき `scroll-padding-bottom` 160px。
+- Use the Web dock at 900 × 600 logical points and above (both limits); otherwise show one pane at a time with a top bar and a back path. Use the Web allowlist for the default dock, menus and restored layouts.
+- Use hash routes for projects, conversations, and the cross-thread Inbox. The management address explains that management is disabled on the Web; it offers no management actions.
 
 ## 7. 状態の表現
 
@@ -232,24 +208,7 @@ Web:
 
 ### 7.3 Web
 
-| 対象 | 表現 | 定義 |
-|---|---|---|
-| 接続 | 10px の丸。既定（接続中）`--warn`、`live` `--ok`、`waiting` / `stopped` は `--danger`（この 2 つは同じ見た目） | `.conn-dot` |
-| スレッド状態チップ | `running`: `--info-soft` / `--info`。`waiting_for_user` / `waiting_for_approval`: `--warn-soft` / `--warn`。`failed`: `--danger-soft` / `--danger`。**`idle` は着色なし**（既定チップ） | `.chip.state-*`、`js/views.js` |
-| run フェーズチップ | **色分けなし**（`js/views.js` が既定の `.chip` で出す。pending / running / done / failed / cancelled など） | `RUN_PHASE`（`js/format.js`） |
-| 質問 | 質問カード（`js/cards.js` `questionCard`）: 見出しの「質問」は**無着色の `.chip`**、ブロッキング時だけ `.chip.warn`「実行を停止中」（`--warn-soft` / `--warn`）。カード左 4px 線 `--warn`。一覧行の件数表示 `.badge.question`（`js/views.js` `badges`）は `--warn-soft` / `--warn` | `.card`、`.badge.question` |
-| 承認 | 区別して使う 4 要素: ①一覧行の件数表示 `.badge.approval`（`--danger-soft` / `--danger`、`js/views.js`）、②承認カードの見出し「承認待ち」は**無着色の `.chip`**（`js/cards.js` `approvalCard`）、③同見出しのツール名 `.chip.tool`（`--danger-soft` / `--danger`）と run `.chip.muted`、④カード左 4px 線 `--danger`。受信箱リンクの件数 `.count-badge` は別（下の「件数」） | `.card.approval` |
-| 承認ボタンの状態 | 承認は**全文を画面に出すまで無効**（要約が途中までなら全文の読み込み、折り畳まれているなら「すべて表示」が必要。無効の間は理由をヒント文で示す）。有効になっても押下は二度押し確認: 最初の押下で `armed`（背景 `--danger`・前景 `#fff`、文言「もう一度押して承認」）、4 秒以内にもう一度押すと送信、フォーカスが外れると戻る。拒否はいつでも押せる | `.button.primary` `.armed`、`cards.js` `approvalReady` `confirmButton` |
-| lead 経由 | `.chip.info`、カード左線 `--info`、背景 `--surface-2` | `.card.lead-routed` |
-| 件数 | `.count-badge`: 背景 `--danger`、前景 `#fff` | |
-| ボタン | 通常: `--surface` / `--border`、hover `--surface-2`、disabled は opacity 0.5。primary: `--accent` / `--accent-text`。danger: 文字・枠 `--danger`。armed（確認待ち）: 背景 `--danger`、前景 `#fff` | `.button*` |
-| バナー | 背景 `--warn-soft`、下線 `--border` | `.banner` |
-| 受信箱サマリー | 背景 `--warn-soft`、枠 `--border` | `.attention-summary` |
-| 部分取得の注記 | `--info-soft` / `--info` | `.partial-note` |
-| トースト | 背景 `--text`、前景 `--bg`（反転）、999px | `.toast` |
-| フォーカス | 3px outline `--focus`（offset 2px、一覧行は −3px） | `:focus-visible` |
-
-Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当する専用の色・形は確認できない。形（グリフ）で状態を示す仕組みもなく、状態は日本語ラベル（`THREAD_STATE` / `RUN_PHASE`）と色で示す。
+Use the shared run, question, approval, and notice widgets. Keep connection and reload notices visible in the shell. Approve and Stop follow the same single-press interaction as the approved Web layout. Keep pending message outcomes distinct: Sending, Unconfirmed, and Not sent.
 
 ## 8. 主要コンポーネント
 
@@ -280,21 +239,9 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 ### 8.2 Web
 
-| 部品 | 規則 | 定義 |
-|---|---|---|
-| トップバー | sticky、`--surface`、下線 `--border`。戻る（`.icon-button` 44px）・タイトル（省略表示）・接続状態・受信箱リンク | `.topbar` |
-| ボタン | 最小高さ 44px、padding 8px 16px、角丸 10px、枠 1px。種類: 通常 / primary / danger / armed / small / link / option / send（最小幅 72px） | `.button*` |
-| 一覧 | `--surface`・枠・`--radius`・行間に 1px 線。行 hover `--surface-2` | `.rows` `.row` |
-| チップ / バッジ | 999px、padding 1px 8px、0.75rem / 600 | `.chip` `.badge` |
-| カード | `--surface`、枠 1px、左 4px の意味色線、`--radius`、padding 12px 14px | `.card` |
-| メッセージ | 通常: `--surface` + 枠。ユーザー: 右寄せ・最大幅 92%・`--user-bubble`・枠なし。ツール: 透明・破線・padding 4px 12px。送信中 opacity 0.85 | `.msg*` |
-| 入力欄 | 最小高さ 44px、padding 10px 12px、角丸 10px、背景 `--bg` | `.answer-input` `.composer-input` |
-| コンポーザー | 下端 sticky、`--surface`・上線。入力は内容に合わせて自動で伸び（`js/views.js`）、最大高さ 40vh（手でのリサイズなし） | `.composer` `.composer-input` |
-| 新着ボタン | 999px・`--accent`・影あり。コンポーザーの上に浮く | `.new-messages` |
-| コード | `--code-bg`、ブロック: padding 10px・角丸 8px・横スクロール。インライン: 0.88em・角丸 4px | `.msg-body pre/code` |
-| 引用 / 区切り | 引用: 左 3px `--border`・文字 `--muted`。hr: 上線 1px `--border` | `.msg-body` |
-| 折り畳み | `<details>`（run 一覧・ツール出力・lead セクション）。summary は最小高さ 44px | `.runs-details` `.tool-output` |
-| トースト | 画面上部固定（top 68px + safe-area）、中央、`--text` 地に `--bg` 文字、角丸 999px | `.toast` |
+- Keep the composer as a browser textarea. Open other text inputs in a bottom editing sheet. Keep the focused element and controls inside the visual viewport when the keyboard opens or resizes it.
+- Use DOM Send and Paste controls without taking focus from the textarea. Do not send while an IME composition is active.
+- On touch devices, dragging the conversation scrolls it instead of selecting text. Offer Copy for text that cannot be selected by long press.
 
 ## 9. トークン表
 
@@ -375,92 +322,13 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 `style_for` が設定する値（`style.rs`）: `item_spacing` (`SP_2`, `SP_1`)、`button_padding` (`SP_2`, `SP_1`)、menu / window margin `SP_2`、indent `SP_4`、`interact_size` (`INTERACT_MIN_WIDTH` 40, `INTERACT_MIN_HEIGHT` 24)、`text_edit_width` 280。`visuals_for` が設定する角丸: window `R_LG`、menu `R_MD`、widget `R_SM`。
 
-### 9.4 Web: 色（`app.css` の `:root` と dark 上書き）
+### 9.4 Web
 
-すべて `crates/workbench-web/assets/app.css` の CSS 変数。light は `:root`、dark は `@media (prefers-color-scheme: dark) { :root { … } }`。
+Browser-specific values live in `crates/gui/src/theme/tokens.rs`. `WEB_DOCK_MIN_WIDTH` and `WEB_DOCK_MIN_HEIGHT` select the shell; `WEB_INPUT_FONT` sets the minimum CSS font size of page inputs.
 
-| 変数 | light | dark | 確認した用途 |
-|---|---|---|---|
-| `--bg` | `#f6f7f9` | `#16181d` | ページ・入力欄背景、トースト前景 |
-| `--surface` | `#ffffff` | `#1f2229` | トップバー・カード・一覧・ボタン・コンポーザー |
-| `--surface-2` | `#eef0f4` | `#2a2e37` | hover・通常チップ・lead 経由カード |
-| `--text` | `#1b1e24` | `#e7e9ee` | 本文、トースト背景 |
-| `--muted` | `#59606d` | `#a3aab6` | 補助文字 |
-| `--border` | `#d5d9e0` | `#3a3f4b` | 境界線 |
-| `--accent` | `#2f5bd3` | `#7aa2ff` | リンク・primary |
-| `--accent-text` | `#ffffff` | `#0d1424` | primary の前景 |
-| `--accent-soft` | `#e3eafc` | `#24304d` | 有効な受信箱リンクの背景 |
-| `--danger` | `#b42318` | `#ff8a80` | 危険・失敗・承認・件数バッジ背景 |
-| `--danger-soft` | `#fdecea` | `#3d2222` | 承認・失敗バッジ背景 |
-| `--warn` | `#8a5a00` | `#f5c451` | 質問・警告前景、接続中のドット |
-| `--warn-soft` | `#fff4d6` | `#3b3220` | 質問・警告背景、バナー |
-| `--ok` | `#1d7a3e` | `#6fd391` | 接続 live のドットのみ |
-| `--info` | `#155e94` | `#8cc8ff` | 実行中・lead 経由・部分取得の前景 |
-| `--info-soft` | `#e1effa` | `#1d3346` | 同背景 |
-| `--code-bg` | `#f0f2f5` | `#262a33` | コード背景 |
-| `--user-bubble` | `#e3eafc` | `#24304d` | ユーザー発言の背景 |
-| `--focus` | `#1f6feb` | `#8ab4ff` | フォーカス outline |
+## 10. Native and Web differences
 
-### 9.5 Web: 色以外の変数と代表値（`app.css`）
-
-| 名前 | 値 | 意味 |
-|---|---|---|
-| `--radius` | 12px | 共通角丸 |
-| `--tap` | 44px | 最小タップ高さ |
-| `--font` / `--mono` | §4.2 | フォント |
-| `.view` の `max-width` | 760px | 本文列の幅 |
-| `--` 変数なし: 角丸 | 10px（ボタン・入力）/ 8px（コード）/ 4px（インラインコード）/ 999px（チップ） | 個別直書き |
-| トランジション | 0.12s ease（背景色。`prefers-reduced-motion: no-preference` のみ） | |
-| ブレークポイント | 520px（接続ラベル）/ 900px（列幅揃え） | |
-| z-index | chrome 10 / composer 5 / toast 20 | 固定要素の重なり |
-
-## 10. ネイティブと Web の食い違い
-
-用途に基づく参考対応であり、実装上の共有ではない。
-
-役割による索引（native のトークン名・値・用途・定義場所は §9.1・§9.3、Web は §9.4。値の一致でも同期義務でもない。対応が弱いものは備考に書く）:
-
-| 役割 | ネイティブ | Web | 備考 |
-|---|---|---|---|
-| 通常文字 / 弱い文字 | `TEXT` / `TEXT_MUTED` | `--text` / `--muted` | D4 |
-| 境界線 | `BORDER` | `--border` | D4 |
-| アクセントとその上の文字 | `ACCENT` / `ACCENT_FG` | `--accent` / `--accent-text` | D5。値は一致しない |
-| ページ・入力の背景 | `CANVAS` と `INPUT` | どちらも `--bg` に近い | D3。Web は専用の入力背景を持たない |
-| 面 / 一段上の面 | `SURFACE` / `SURFACE_RAISED` | `--surface` / `--surface-2`（コードは `--code-bg`） | D3・D27。段数が違う |
-| 失敗 / 警告 / 実行中 | `ERROR_FG` / `WARNING_FG` / `RUNNING` | `--danger` / `--warn` / `--info` | D7〜D9。状態への割当は別（§7.2・§7.3） |
-| 成功・完了 | `SUCCESS` | 汎用の同等物なし（`--ok` は接続 live のみ） | D6 |
-
-| # | 項目 | ネイティブ | Web |
-|---|---|---|---|
-| D1 | テーマの軸 | ユーザーが 3 プリセットから選ぶ。すべて暗色 | OS の light / dark に追従。選択手段なし |
-| D2 | トークンの持ち方 | Rust の `Palette` と `pub const` | CSS 変数（色と `--radius` `--tap` `--font` `--mono` のみ） |
-| D3 | 面の命名と段数 | `CANVAS` / `SURFACE` / `SURFACE_RAISED` / `OVERLAY` / `INPUT`（5 段） | `--bg` / `--surface` / `--surface-2`（3 段）。入力欄背景は `--bg`（native は専用 `INPUT`） |
-| D4 | 文字・境界の命名 | `TEXT` / `TEXT_MUTED` / `BORDER` | `--text` / `--muted` / `--border` |
-| D5 | アクセント | `ACCENT` `#346bf1`（Graphite）/ `#7aa2f7`（TokyoNight） + `ACCENT_FG` | `--accent` `#2f5bd3` / `#7aa2ff` + `--accent-text`。値はどのテーマとも一致しない |
-| D6 | 成功色 | `SUCCESS`（Done・シェルジョブ exit 0・PR passing など。§7.2） | 成功を表す変数なし。`--ok` は接続 live のみ |
-| D7 | 承認の色 | `WARNING_FG`（phase・サイドバー行とも警告色。§7.1・§7.2） | 件数の `.badge.approval`、ツール名チップ `.chip.tool`、カード左線が `--danger`（危険色）。カード見出しの「承認待ち」は無着色 `.chip`。承認ボタンは全文表示後に有効、二度押しで確定（§7.3） |
-| D8 | 質問の色 | phase と通知は `WARNING_FG`、サイドバー行は専用 `QUESTION_*`（ピンク）。§7.2 | 質問カードの左線と一覧の `.badge.question` が `--warn`。カード見出しの「質問」は無着色 `.chip`（ブロッキング時のみ `.chip.warn`）、lead 経由カードの見出しは `.chip.info` |
-| D9 | 実行中の色 | `RUNNING`（シアン系。run・シェルジョブ・plan・レーンで共通。§7.2） | `--info`（青系） |
-| D10 | 待機（Waiting）/ idle | Waiting は `WAITING`、Idle は `TEXT_MUTED` + 月グリフ | `waiting_for_*` は `--warn`、`idle` は着色なし |
-| D11 | 完了・停止・取消 | Done `SUCCESS`、Stopped `WARNING_FG`、Cancelled `TEXT_MUTED`（§7.1・§7.2） | run フェーズ（done / cancelled など）は着色なし |
-| D12 | 未読・外部作業・マージ済み | 専用トークン `UNREAD_*` `EXTERNAL_WORKING_*` `MERGED_FG` | 相当する変数・表現を確認できない |
-| D13 | 形による状態表現 | 線画グリフ・Phosphor アイコン・spinner・halo。色に頼らない設計 | 日本語ラベル + 色。グリフなし |
-| D14 | 意味色の段数 | error / warning は基本・FG・SURFACE の 3 段 | `--danger` / `--warn` / `--info` は前景 + `-soft` 背景の 2 段 |
-| D15 | 余白の単位 | 4px グリッド（4 / 8 / 12 / 16）をテストで検査 | 2〜16px の直書き。6 / 10 / 14px など 4 の倍数でない値がある |
-| D16 | 角丸 | 6 / 8 / 10 / 14 / 20 / pill。widget は 6 | `--radius` 12px、他 10 / 8 / 4 / 999px。6 と 14 と 20 はない |
-| D17 | 基準フォントサイズ | 本文 14、小 12、バッジ 11、等幅 12 | 本文 16、チップ 12（0.75rem）、等幅 13.6（0.85rem） |
-| D18 | フォント | Inter（同梱）+ Hack（等幅）+ Phosphor + システム CJK | OS のシステムフォント（`system-ui` 系） |
-| D19 | 最小操作寸法 | 行 28、アイコンボタン 24、`interact_size` 高 24 | 44px（`--tap`）、一覧行 60px |
-| D20 | 見出し階層 | H1 20 / H2 18 / H3 16 / H4 14 | Markdown 見出しのみ 1.25 / 1.12 / 1rem。画面見出しは 1.05rem / 0.95rem |
-| D21 | ウェイト | 400 / 500 / 600（可変フォント軸） | 500 / 550 / 600 / 650 |
-| D22 | フォーカス | dock タブのキーボードフォーカスは `ACCENT` outline（theme の `dock.rs`）。他の widget は theme 側で個別指定を確認していない | 全要素 `:focus-visible` 3px `--focus` |
-| D23 | 影 | window / popup: offset (0, 2) / blur 8 / 黒 α160 | `.new-messages` のみ: 0 2px 8px 黒 α0.2 |
-| D24 | 通知の形 | 種別ピル + Unread / Read + 要約の行。トースト型は未確認 | 画面上部に固定の反転色トースト + 受信箱（要対応）リスト |
-| D25 | モーダル・ダイアログ | `egui::Modal` が多数 | なし（`<details>` の折り畳みのみ） |
-| D26 | レイアウト | dock の多ペイン + 区切り線のドラッグ | 単一列（最大幅 760px）、sticky のトップバーとコンポーザー |
-| D27 | コード背景 | `SURFACE_RAISED` | `--code-bg` |
-| D28 | 動き | hover fade 0.12 秒（常時） | 背景色 0.12s ease（reduced-motion を尊重） |
-| D29 | 状態ドット | 直径 10、active は halo を足す | 直径 10（接続状態のみ）、halo なし |
+The design tokens are shared. Window, local preview, Terminal, and other desktop-only panes are not available in the browser. The browser manages the keyboard, text composition, clipboard, and system font fallback; keep these behaviors native to the browser rather than emulating them in the canvas. By user decision, the new Web UI does not include speech output (SpeechSynthesis).
 
 ## 11. 修正候補
 
@@ -474,25 +342,7 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 
 ### 11.2 Web
 
-| ID | 場所 | 内容 | 影響 |
-|---|---|---|---|
-| W1 | `app.css` `.count-badge` / `.button.danger.armed` / `.button.primary.armed` | 前景が `#fff` 直書き。dark では背景 `--danger`（`#ff8a80`）の上に白（概算のコントラスト比 約 2.3:1、手計算） | dark で件数バッジ・armed ボタンの文字が読みにくい可能性。`--accent-text` のようにテーマで変わる変数を経由していない |
-| W2 | `app.css` `--accent-soft` / `--user-bubble` | light / dark とも同値（`#e3eafc` / `#24304d`）の別変数 | 一方だけ変えると、用途の違いが意図か偶然か判別できない |
-| W3 | `icon.svg`、`index.html`、`manifest.webmanifest`、`app.css` | `#2f5bd3`（= light の `--accent`）、`#f6f7f9`（= `--bg`）、`#16181d`（= dark の `--bg`）が別ファイルに直書き。`#000` と `rgb(0 0 0 / .2)` も直書き | accent や背景を変えると 4 ファイルを揃えて直す必要がある |
-| W4 | `js/views.js`、`app.css` `.chip.state-*` | スレッド状態チップは running / waiting_* / failed だけ着色、`idle` は着色なし。run フェーズチップ（pending / done / failed / cancelled …）はすべて着色なし | 完了・失敗・取消が run 一覧で色で区別されない。同じ「失敗」が thread では `--danger`、run では無色 |
-| W5 | `app.css` `.badge.approval, .chip.tool` | 一覧の承認件数 `.badge.approval` と承認カードのツール名 `.chip.tool` が同じ danger 色（カード見出しの「承認待ち」自体は無着色） | ツール名が危険な意味の色で出る。承認が警告系（native）と逆の危険色になる |
-| W6 | `app.css` `.conn[data-state]` | `waiting` と `stopped` が同じ `--danger` | 2 つの状態が色では区別できない |
-| W7 | `app.css` 全体 | 余白・角丸が直書き。`--radius` 以外の角丸（10 / 8 / 4 / 999）、4 の倍数でない値（6 / 10 / 14px）が混在 | 値の変更が全文置換になる。ネイティブの 4px グリッドと対応づけられない |
-| W8 | `app.css` | font-size が px（本文・入力 16px）と rem（0.75〜1.8）の混在。ウェイトも 500 / 550 / 600 / 650 | 文字階層の規則が読み取りにくい |
-| W9 | `app.css` `html` / `.toast` | `scroll-padding-top: 72px`、`scroll-padding-bottom: 160px`、トースト `top: 68px` がクロームの高さを前提にした固定値 | トップバーやバナーの高さを変えると位置がずれる |
-| W10 | `app.css` `--ok` | success 色が接続ドットにしか使われていない | 完了を示す色が UI にない（D6 と同じ事実） |
-
-### 11.3 両者にまたがる
-
-| ID | 内容 | 影響 |
-|---|---|---|
-| X1 | Web の状態色の割当がネイティブと異なる（D7〜D11）。特に承認は native が警告色、Web が危険色。ネイティブ側の割当は §7.1・§7.2 に整理済みで、この項目は Web 側をどちらに合わせるかの判断だけが残る | Web 再構築時に「どちらに合わせるか」の判断が要る。割当表はネイティブ（§7.2）と Web（§7.3）で別々に管理されている |
-| X2 | native の名前・値・用途・定義場所は §9.1・§9.3 に、役割による Web との参考対応は §10 の索引にまとめた。残るのは、両者を結ぶ**共有定義**（共通の JSON・生成器・CSS 変数の共有）がないこと（D2〜D5）。この対応は値の一致でも同期義務でもない | 色を変えるたびに 2 か所を手で追う。共有定義を作るかは Web 再構築での判断 |
+Verify Web-specific layout and native browser behaviors with the checks in [Browser verification](browser.md#web-workbench-verification). A passing Chromium check does not establish that the iOS keyboard behaves the same way.
 
 ## 12. UI 文言方針
 
@@ -507,6 +357,5 @@ Web には Done / Stopped / Idle / Unread / ExternalWorking / Merged に相当�
 調査で確認しきれていない点。「存在しない」とは限らない。
 
 - ネイティブ: 全 `.rs` のハードコード色・寸法の網羅（`Color32::from_rgb` 等を grep した範囲で非テストの該当は §2.3 のもののみ。`from_rgb` 以外の生成や寸法リテラルの全件は未確認）。トースト型の通知、disabled の見た目、Markdown 本文（見出し・コード）の個別寸法、コードのシンタックス色（`egui_extras` の `CodeTheme` 依存）、widget のフォーカス表現（egui 既定のまま使っているか）。
-- Web: 他の Web UI 資産・Rust 側のマークアップ生成の有無。JS が DOM に付けるクラスのうち CSS が定義していないもの、CSS にあって JS が使っていないもの（未使用変数の厳密な検証は未実施）。
-- 色のコントラスト比は W1 の概算を除き未計算。
+- 色のコントラスト比は未計算。
 - mock（`assets/ui-guidelines-mock.html`）が実装から近似した箇所は mock 側の注記に従う。

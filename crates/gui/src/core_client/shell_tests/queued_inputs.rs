@@ -309,6 +309,37 @@ fn restore_copies_the_text_of_a_dropped_or_unknown_input_without_withdrawing() {
     }
 }
 
+#[test]
+fn a_dropped_follow_up_restored_on_the_web_survives_reloading() {
+    use crate::core_client::web_shell::{WebShell, drafts::MemoryDrafts, route::Route};
+    let width = egui::vec2(390.0, 844.0);
+    let open = || {
+        super::web_shell::web_screen(
+            width,
+            WebShell::default().with_route(Route::Conversation(ThreadId::new("thr-1").unwrap())),
+        )
+    };
+    let store = MemoryDrafts::installed();
+    let mut screen = open();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .merge_receipt(receipt("sub-b", "dropped", 0, 0));
+    screen.settle();
+    assert!(screen.composer_text().is_empty());
+    let sent = screen.press_and_read("Restore", 0, draft_of("sub-b", "dropped", 0, 0));
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(screen.composer_text(), "words of sub-b");
+    drop(screen);
+
+    store.install_again();
+    let mut reloaded = open();
+    reloaded.settle();
+    assert_eq!(reloaded.composer_text(), "words of sub-b");
+}
+
 // Given: Restore pressed, then the person types before the core answers
 // Then: the answer is not applied over what was typed
 #[test]

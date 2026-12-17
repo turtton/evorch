@@ -47,6 +47,21 @@ rustup target add wasm32-unknown-unknown
 cargo clippy -p gui --lib --bin evorch-web --target wasm32-unknown-unknown -- -D warnings
 ```
 
+The Web listener serves the wasm UI at `/` when it has been bundled. Both Nix packages (`nix build .#default` and `nix build .#evorch-core`) bundle it. For a Cargo product build, install the pinned `wasm-bindgen-cli` (same version as `wasm-bindgen` in `Cargo.lock`), Binaryen (`wasm-opt`), Brotli, and the wasm target above, then run:
+
+```sh
+scripts/product-artifact.sh build /path/to/product
+```
+
+To embed it in a development build, build the dist separately and pass its absolute path to Cargo:
+
+```sh
+scripts/build-web-ui.sh "$PWD/target/web-ui-dist"
+EVORCH_WEB_DIST="$PWD/target/web-ui-dist" cargo build -p evorch-core
+```
+
+A plain `cargo build -p evorch-core` without `EVORCH_WEB_DIST` does not build or bundle the browser UI. With Web access enabled, that binary displays **Web UI not built** at `/`; it does not serve the retired JS UI. To check a finished binary, use `evorch-core --print-web-ui-digest` (`none` means it carries no dist).
+
 ## `upstream-cargo` shell and `sccache`
 
 - In `nix develop .#upstream-cargo`, every checkout (main clone and each git worktree) builds into its own `target/` (Cargo's default, gitignored). Do not point `CARGO_TARGET_DIR` at one directory from several checkouts: same-named workspace crates overwrite each other's artifacts and cause spurious compile errors.

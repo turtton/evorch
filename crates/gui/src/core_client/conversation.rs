@@ -403,6 +403,24 @@ pub fn show(
                     pane.composer_role,
                     effects,
                 );
+                if super::web_shell::is_web(ui.ctx())
+                    && let Some(lead) = io
+                        .cache
+                        .threads
+                        .get(thread.as_str())
+                        .filter(|summary| summary.lane)
+                        .and_then(|summary| summary.lead_thread.as_ref())
+                    && ui.link("Open lead conversation").clicked()
+                {
+                    effects.push(Effect::Navigate(Navigation::SelectThread {
+                        project: io
+                            .cache
+                            .threads
+                            .get(lead.as_str())
+                            .map_or_else(|| project.clone(), |summary| summary.project.clone()),
+                        thread: lead.clone(),
+                    }));
+                }
                 if let Some((_, card)) = lane.as_ref() {
                     lane_card(ui, io.cache, card, pane.composer_role, effects);
                 }

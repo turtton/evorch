@@ -20,7 +20,7 @@
 #      files"). The injection appends bytes to the ELF; on other systems a signed binary would be
 #      damaged, so C is not run there.
 #
-# `published` (served under /next/) is refused for A (a listed file is not the one served) and C (no file).
+# `published` (served at /) is refused for A (a listed file is not the one served) and C (no file).
 #
 # Usage: scripts/tests/test_web_ui_check_mutants.sh <dist>
 #   <dist> is a dist written by scripts/build-web-ui.sh. Three release builds of the core run, each
@@ -137,7 +137,7 @@ if [[ "$(uname -s)" == Linux ]]; then
   fi
   echo "ok: core c carries the constant and an empty table"
   expect_fail c "$dist" "carries no web UI files"
-  expect_published_fail c "$dist" "/next/ answered 404, not 200"
+  expect_published_fail c "$dist" "/ answered 503, not 200"
 else
   echo "skip: core c (the constant is appended to an ELF)"
 fi

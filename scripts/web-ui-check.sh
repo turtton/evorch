@@ -1,26 +1,15 @@
 #!/usr/bin/env bash
-# What a finished core carries of the wasm web UI, and that it serves it under `/next/` and the old
-# web workbench at `/` (ADR 0045 plan v3 §2.6, K14). Each check runs on the core binary as it is
-# shipped:
+# Verify what a finished core carries and serves of the wasm UI (plan v3 §2.6, F1, K14).
 #
 #   web-ui-check.sh digest <core> <dist>
-#       (b) the core carries this dist. `<core> --print-web-ui-digest` reads the files from the
-#       very table the router would serve and prints their digest; it must be the digest that
-#       scripts/build-web-ui.sh wrote into <dist>/dist-manifest.json, and that digest must be the
-#       one of the files in <dist> (recomputed here, not read). A core built without the dist
-#       prints `none` and fails.
+#       compare the digest read from the core's embedded files to the manifest and to the
+#       digest recomputed from the files in <dist>.
 #   web-ui-check.sh none <core>
-#       the core carries no dist (`none`), as a plain `cargo build` does.
+#       check that a plain core carries no dist.
 #   web-ui-check.sh published <core> <dist>
-#       (a) the core's Web listener serves the wasm UI under `/next/` and the old web workbench at
-#       `/`. The core is started on a loopback port in a temporary directory and stopped
-#       afterwards (EVORCH_PROCESS_GUARD_BUNDLE, when the core needs one, is taken from the
-#       environment). `/` is the old index, its script and API are served, and neither the page nor
-#       any file of <dist> is served at `/`. `/next/` is the dist's index.html, under the policy of
-#       the wasm UI (`'wasm-unsafe-eval'`; `/` has none); every file the manifest of <dist> lists
-#       is returned under `/next/` with the SHA-256 it lists (the compressed forms by asking for
-#       the plain path with `Accept-Encoding`, the forms themselves are not addressable); `/next`,
-#       the manifest and what is no file of the dist answer 404.
+#       start the core on temporary loopback and compare / and each manifest file to <dist>.
+#       Check the wasm CSP, content encoding and types, the preview redirect, and 404s for
+#       removed assets and paths that are not served directly.
 set -euo pipefail
 die() { echo "web-ui-check: $*" >&2; exit 1; }
 
@@ -75,7 +64,7 @@ header_of() { # <name>: the value of that header of the last fetch, lower-cased,
 }
 
 cmd_published() { # <core> <dist>
-  local core=$1 dist=$2 address path status index plain coding sum listed count=0 want
+  local core=$1 dist=$2 address path status plain coding sum listed count=0 want type cache
   # Not local: the EXIT trap runs after this function has returned.
   dir="" pid=""
   command -v curl > /dev/null || die "curl is required"
@@ -102,24 +91,20 @@ cmd_published() { # <core> <dist>
   address=$(head -n 1 "$dir/stdout" | jq -r '.web // empty')
   [[ -n "$address" ]] || die "the core's readiness line names no web address: $(head -n 1 "$dir/stdout")"
 
-  # `/` is the old web workbench, as before, under a policy without `'wasm-unsafe-eval'`.
-  index=$(curl -s --max-time 20 -D "$dir/headers" "http://$address/")
-  grep -q '/js/app.js' <<< "$index" || die "/ is not the old web workbench's index"
-  grep -qi "^content-security-policy:.*wasm-unsafe-eval" "$dir/headers" && die "/ carries the policy of the wasm UI"
-  for path in /js/app.js /app.css /api/v1/health; do
-    status=$(status_of "http://$address$path")
-    [[ "$status" == 200 ]] || die "$path answered $status, not 200"
+  status=$(fetch "http://$address/" identity)
+  [[ "$status" == 200 ]] || die "/ answered $status, not 200"
+  cmp -s "$dir/body" "$dist/index.html" || die "/ is not the index.html of the dist"
+  grep -qi "^content-security-policy:.*script-src 'self' 'wasm-unsafe-eval'" "$dir/headers" \
+    || die "/ does not carry the policy of the wasm UI"
+  [[ "$(header_of cache-control)" == no-cache ]] || die "/ is not revalidated (cache-control $(header_of cache-control))"
+  status=$(status_of "http://$address/api/v1/health")
+  [[ "$status" == 200 ]] || die "/api/v1/health answered $status, not 200"
+  for path in /next /next/; do
+    status=$(fetch "http://$address$path" identity)
+    [[ "$status" == 307 && "$(header_of location)" == / ]] || die "$path does not redirect to / (status $status)"
   done
 
-  # `/next/` is the page of the dist, under the policy of the wasm UI and revalidated.
-  status=$(fetch "http://$address/next/" identity)
-  [[ "$status" == 200 ]] || die "/next/ answered $status, not 200"
-  cmp -s "$dir/body" "$dist/index.html" || die "/next/ is not the index.html of the dist"
-  grep -qi "^content-security-policy:.*script-src 'self' 'wasm-unsafe-eval'" "$dir/headers" \
-    || die "/next/ does not carry the policy of the wasm UI"
-  [[ "$(header_of cache-control)" == no-cache ]] || die "/next/ is not revalidated (cache-control $(header_of cache-control))"
-
-  # Every file of the manifest is returned under `/next/`, with the SHA-256 it lists. A compressed
+  # Every file of the manifest is returned under `/`, with the SHA-256 it lists. A compressed
   # form is the answer to a request for the plain path that accepts it; it is no path of its own.
   while read -r want path; do
     plain=$path coding=identity
@@ -127,32 +112,43 @@ cmd_published() { # <core> <dist>
       *.br) plain=${path%.br} coding=br ;;
       *.gz) plain=${path%.gz} coding=gzip ;;
     esac
-    status=$(fetch "http://$address/next/$plain" "$coding")
-    [[ "$status" == 200 ]] || die "/next/$plain ($coding) answered $status, not 200"
+    status=$(fetch "http://$address/$plain" "$coding")
+    [[ "$status" == 200 ]] || die "/$plain ($coding) answered $status, not 200"
+    case "$plain" in
+      *.html) type='text/html; charset=utf-8' ;;
+      *.js) type='text/javascript; charset=utf-8' ;;
+      *.css) type='text/css; charset=utf-8' ;;
+      *.wasm) type='application/wasm' ;;
+      *.webmanifest) type='application/manifest+json' ;;
+      *.svg) type='image/svg+xml' ;;
+      *) die "no expected content type for $plain" ;;
+    esac
+    [[ "$(header_of content-type)" == "$type" ]] || die "/$plain did not answer with $type"
+    case "$plain" in
+      index.html | manifest.webmanifest | icon.svg) cache=no-cache ;;
+      *) cache='public, max-age=31536000, immutable' ;;
+    esac
+    [[ "$(header_of cache-control)" == "$cache" ]] || die "/$plain did not answer with cache-control $cache"
     sum=$(sha256sum "$dir/body" | cut -d' ' -f1)
-    [[ "$sum" == "$want" ]] || die "/next/$plain ($coding) is not the file $path of the manifest (sha256 $sum, manifest $want)"
+    [[ "$sum" == "$want" ]] || die "/$plain ($coding) is not the file $path of the manifest (sha256 $sum, manifest $want)"
     if [[ "$coding" == identity ]]; then
-      [[ -z "$(header_of content-encoding)" ]] || die "/next/$plain is encoded without being asked for"
+      [[ -z "$(header_of content-encoding)" ]] || die "/$plain is encoded without being asked for"
     else
-      [[ "$(header_of content-encoding)" == "$coding" ]] || die "/next/$plain ($coding) answered content-encoding $(header_of content-encoding)"
+      [[ "$(header_of content-encoding)" == "$coding" ]] || die "/$plain ($coding) answered content-encoding $(header_of content-encoding)"
     fi
     if [[ "$path" != "$plain" ]]; then
-      status=$(status_of "http://$address/next/$path")
-      [[ "$status" == 404 ]] || die "/next/$path answered $status, not 404 (a compressed form is no path)"
+      status=$(status_of "http://$address/$path")
+      [[ "$status" == 404 ]] || die "/$path answered $status, not 404 (a compressed form is no path)"
     fi
     count=$((count + 1))
   done <<< "$listed"
 
-  # What is not a file of the dist, and nothing of the dist at `/`.
-  local missing=(/next /next/dist-manifest.json /next/absent.js /dist-manifest.json)
-  while read -r want path; do
-    [[ "$path" == index.html* ]] || missing+=("/$path")
-  done <<< "$listed"
+  local missing=(/next/dist-manifest.json /next/absent.js /dist-manifest.json /js/app.js /app.css)
   for path in "${missing[@]}"; do
     status=$(status_of "http://$address$path")
     [[ "$status" == 404 ]] || die "$path answered $status, not 404"
   done
-  echo "web-ui-check: $core serves the wasm UI under /next/ (index and all $count files of the manifest, sha256 as listed), the old web workbench at / and ${#missing[@]} paths answer 404" >&2
+  echo "web-ui-check: $core serves the wasm UI at / (index and all $count files of the manifest, sha256 as listed); ${#missing[@]} paths answer 404" >&2
 }
 
 case "${1:-}" in

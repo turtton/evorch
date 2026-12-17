@@ -418,6 +418,12 @@ pub(super) fn render_transcript(
     // when the window crosses the width between them, the message the person was reading is put
     // where it was in the view, or the view follows the end again if it was there.
     let web_layout = crate::core_client::web_shell::compact_layout(ui.ctx());
+    let notice_id = egui::Id::unique(("web-new-messages", salt));
+    let mut notice = (web_layout.is_some() && matches!(scope, Scope::Thread(_)) && !read_only)
+        .then(|| ui.data(|data| data.get_temp::<NewMessages>(notice_id).unwrap_or_default()));
+    let jump = notice
+        .as_mut()
+        .is_some_and(|notice| std::mem::take(&mut notice.jump));
     let carry_id = egui::Id::unique(("web-view-carried", salt));
     let switched = web_layout.and_then(|now| {
         let carried: WebCarry = ui.data(|data| data.get_temp(carry_id))?;
@@ -474,7 +480,11 @@ pub(super) fn render_transcript(
         .id_salt(salt)
         .stick_to_bottom(follow && !selection.as_ref().is_some_and(selection::ScrollHold::held))
         .auto_shrink([false, false]);
-    if let Some(offset) = moved_offset {
+    if jump {
+        // Like entering another layout at the end, let egui clamp to this
+        // pass's extent, not a prior estimate of the virtualized rows.
+        scroll = scroll.vertical_scroll_offset(1.0e7);
+    } else if let Some(offset) = moved_offset {
         scroll = scroll.vertical_scroll_offset(offset);
     } else if let Some(carried) = &switched {
         // An area that was used before keeps its old offset: start from the top, where the
@@ -783,6 +793,7 @@ pub(super) fn render_transcript(
         relaid && can_retry && was_above_end && !find.is_some_and(FindFrame::revealed);
     let mut window_shift = false;
     let shift = match (&view.previous, view.moved_to) {
+        _ if jump => 0.0,
         (Some((_, was)), Some(now)) if data_changed && (now - was).abs() > 0.5 => now - was,
         (Some((_, was)), Some(now))
             if realign_window && (now - was).abs() > 0.5 / ui.pixels_per_point() =>
@@ -861,6 +872,38 @@ pub(super) fn render_transcript(
         }
     }
     ui.data_mut(|data| data.insert_temp(above_end_memory, above_end));
+    if let (Some(mut notice), Scope::Thread(thread)) = (notice, scope) {
+        let newest = messages.iter().rev().find(|message| {
+            &message.thread == thread
+                && matches!(message.role, MessageRole::User | MessageRole::Assistant)
+        });
+        if let Some(newest) = newest {
+            let latest = (newest.run.clone(), newest.index);
+            if !above_end || notice.seen.is_none() {
+                notice.seen = Some(latest);
+            } else if notice
+                .seen
+                .as_ref()
+                .is_some_and(|(run, index)| run != &latest.0 || *index < latest.1)
+                && output.inner_rect.height() >= TOUCH_TARGET
+            {
+                // Overlay instead of reserving space: the notice must not move the
+                // message the reader is looking at, including on a narrow screen.
+                let rect = egui::Rect::from_center_size(
+                    output.inner_rect.center_bottom() - egui::vec2(0.0, TOUCH_TARGET * 0.5),
+                    egui::vec2(output.inner_rect.width().min(152.0), TOUCH_TARGET),
+                );
+                if ui
+                    .place(rect, egui::Button::new("New messages ↓"))
+                    .clicked()
+                {
+                    notice.jump = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(notice_id, notice));
+    }
     if let Some(compact) = web_layout
         && !shifted
     {
@@ -894,7 +937,7 @@ pub(super) fn render_transcript(
                     .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
                 || input.smooth_scroll_delta != egui::Vec2::ZERO)
     });
-    let held = find.is_some_and(FindFrame::revealed) || (held_before && !touched);
+    let held = find.is_some_and(FindFrame::revealed) || (held_before && !touched && !jump);
     ui.data_mut(|data| data.insert_temp(hold, held));
     let rerun = ui.ctx().will_discard();
     // The first frame of an area is laid out at the top before it follows the newest
@@ -1031,6 +1074,12 @@ fn data_fingerprint(
 
 pub(super) fn message_key(message: &CommittedMessage) -> String {
     format!("{}/{:?}", message.run, message.index)
+}
+
+#[derive(Clone, Default)]
+struct NewMessages {
+    seen: Option<(RunId, workbench_protocol::wire::Sequence)>,
+    jump: bool,
 }
 
 /// Where a conversation was read on the Web, for the other layout to start from.

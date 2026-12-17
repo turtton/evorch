@@ -225,16 +225,11 @@ pub(crate) async fn fallback<B: WorkbenchBackend>(
     if path.starts_with("/api/") {
         return reject(StatusCode::NOT_FOUND, ErrorCode::NotFound, "not found");
     }
-    if let Some(dist) = state.dist
-        && path.starts_with(crate::dist::NEXT_PREFIX)
-    {
-        let accept = request
-            .headers()
-            .get(http::header::ACCEPT_ENCODING)
-            .and_then(|value| value.to_str().ok());
-        return crate::dist::serve(dist, request.method(), path, accept);
-    }
-    crate::assets::serve(state.assets, request.method(), path)
+    let accept = request
+        .headers()
+        .get(http::header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok());
+    crate::dist::serve(state.dist, request.method(), path, accept)
 }
 
 /// The answer to a method a known API path does not support. Registered as the

@@ -11,14 +11,12 @@
 //! id>`, so that a page opened later can ask the core what became of it with the session it was
 //! sent in. Nothing else survives the page.
 //!
-//! **A send removes the draft it came from, as the page at `/` does.** The draft key
-//! (`evorch:draft:<thread>`, plain text, shared with the page at `/`) is written when the person
-//! edits the composer of this tab or restores a message into it. When a message goes out (after
-//! its record was tried, before the POST) the key is removed if it holds the text sent, whether or
-//! not the record could be stored and whether or not the message has attachments; if it holds
-//! other words it stays. Another tab that stored the same words loses them too: the key says
-//! nothing of who wrote it (a lead decision, accepted until the old page is gone). What the core
-//! answers never touches the key, and neither does the screen emptying its composer by itself.
+//! **Sending clears the stored draft only if it still matches the sent text.** The plain-text
+//! key (`evorch:draft:<thread>`) is written when the person edits the composer or restores a message.
+//! A send removes a matching draft before the POST (after attempting to store the pending record),
+//! even if that record cannot be stored or has attachments. Other text is left alone. Tabs share
+//! this key; identical text is indistinguishable. Neither the reply nor resetting the on-screen
+//! composer writes the key.
 //!
 //! **The first message of a new conversation (`CreateExecution`) is the one exception.** Nothing
 //! shows it while it is under way (the new conversation's screen has no bubble), so its key is not
@@ -167,8 +165,7 @@ impl<S: KvStore> Gate<S> {
     }
 
     /// Fix a command before it is sent: choose its id, serialize the whole envelope, keep it
-    /// (and write it to storage when it may outlive the page), and release the draft it came
-    /// from when that is known to be safe.
+    /// (and write it to storage when it may outlive the page), then remove a matching draft.
     pub(super) fn prepare(
         &self,
         command: &Command,
@@ -213,7 +210,7 @@ impl<S: KvStore> Gate<S> {
                 .is_ok_and(|json| self.store.set(&pending_key(submission), &json));
         }
         self.state().sent.insert(request_id.clone(), sent);
-        // As the page at `/` does at a send: the key goes when it holds the words sent. Whether the
+        // The key goes when it holds the words sent. Whether the
         // record could be stored does not matter (the words stay in the tab's sending bubble).
         // The first message of a new conversation (`CreateExecution`) is not released here: no
         // bubble shows it and nothing else keeps its words, so the key stays until the core took
