@@ -36,7 +36,7 @@ pub(super) mod explain;
 pub(super) mod read_image;
 mod selection;
 mod shell_output;
-mod touch_scroll;
+pub(super) mod touch_scroll;
 mod window;
 #[cfg(test)]
 pub(super) use window::{Metrics as WindowMetrics, metrics as window_metrics};
