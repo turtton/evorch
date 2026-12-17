@@ -59,6 +59,8 @@ struct ReviewState {
     /// Only these can have a pending decision, so only these need a generation.
     slots: Vec<ReviewSlot>,
     slot_of: HashMap<String, usize>,
+    /// The user's guidance for the `auto` reviewer that is in effect, if any.
+    review_prompt: Option<Arc<str>>,
 }
 
 impl ReviewState {
@@ -116,6 +118,7 @@ impl ReviewSettings {
                 overrides: HashMap::new(),
                 slots: Vec::new(),
                 slot_of: HashMap::new(),
+                review_prompt: None,
             }),
         }
     }
@@ -124,6 +127,17 @@ impl ReviewSettings {
     #[cfg(test)]
     pub(crate) fn fixed(approval: EscalationApproval, fallback: bool) -> Arc<Self> {
         Arc::new(Self::new(approval, fallback))
+    }
+
+    /// Poisons the lock, as a panic in another thread would.
+    #[cfg(test)]
+    pub(crate) fn poison(self: &Arc<Self>) {
+        let settings = Arc::clone(self);
+        let _ = std::thread::spawn(move || {
+            let _guard = settings.state.lock();
+            panic!("poisoning the review settings");
+        })
+        .join();
     }
 
     /// `None` when the lock is poisoned: callers refuse rather than guess.
@@ -182,6 +196,31 @@ impl ReviewSettings {
                 slot.generation += 1;
             }
         }
+    }
+
+    /// The guidance in effect. The outer `None` means the lock is poisoned: callers refuse
+    /// rather than review without knowing it.
+    pub(crate) fn review_prompt(&self) -> Option<Option<Arc<str>>> {
+        Some(self.state()?.review_prompt.clone())
+    }
+
+    /// Puts `next` in effect. A different value advances the global generation and that of every
+    /// slot, pinned or not, so a decision taken under the old guidance is refused at its
+    /// recheck; an identical value changes nothing. Returns whether it changed.
+    pub(crate) fn set_review_prompt(&self, next: Option<Arc<str>>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.review_prompt == next {
+            return false;
+        }
+        state.review_prompt = next;
+        state.global_generation += 1;
+        for slot in &mut state.slots {
+            slot.generation += 1;
+        }
+        true
     }
 
     /// Sets (`Some`) or clears (`None`) the override of `thread`. The thread's
@@ -320,11 +359,13 @@ impl AgentRuntime {
     pub fn shell_escalation_gate(
         &self,
     ) -> std::sync::Arc<crate::escalation_review::SandboxEscalationGate> {
+        let settings = self.shared.sandbox_escalation.clone();
         std::sync::Arc::new(
             crate::escalation_review::SandboxEscalationGate::new(
-                self.shared.sandbox_escalation.clone(),
+                settings.clone(),
                 Some(std::sync::Arc::new(
-                    crate::escalation_review::QuickModelReviewer::new(self.shared.model.clone()),
+                    crate::escalation_review::QuickModelReviewer::new(self.shared.model.clone())
+                        .with_review_settings(settings),
                 )),
                 self.shared.bus.clone(),
             )
@@ -339,11 +380,6 @@ impl AgentRuntime {
     pub fn with_thread_replay_web_fetch_review(self) -> Self {
         let _ = self.shared.thread_replay_web_fetch_review.set(());
         self
-    }
-
-    /// `thread` is the conversation a run was bound to when it started, not a fresh lookup.
-    pub(crate) fn escalation_snapshot(&self, thread: Option<&str>) -> Option<EscalationSnapshot> {
-        self.shared.sandbox_escalation.snapshot(thread)
     }
 
     pub(crate) fn escalation_snapshot_current(&self, expected: EscalationSnapshot) -> bool {

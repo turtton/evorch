@@ -213,6 +213,7 @@ const SANDBOX_KEYS: &[&str] = &[
     "web_tools_enabled",
     "escalation_approval",
     "escalate_to_user_on_deny",
+    "auto_review_prompt",
 ];
 const COMMENT_CHECKER_KEYS: &[&str] = &["enabled", "binary", "timeout_ms", "prompt"];
 const TOOLS_KEYS: &[&str] = &["browser", "run_js"];

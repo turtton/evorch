@@ -151,7 +151,10 @@ fn digest_of(text: &str) -> Digest {
 }
 
 async fn review_each_kind(fixture: &Fixture, model: &Arc<ScriptedModel>, kind: &str) {
-    let reviewer = QuickModelReviewer::new(model.clone());
+    review_each_kind_by(fixture, QuickModelReviewer::new(model.clone()), kind).await;
+}
+
+async fn review_each_kind_by(fixture: &Fixture, reviewer: QuickModelReviewer, kind: &str) {
     let context = Some(fixture.context(run_with(&[(
         "worktree-pr",
         SkillScope::Builtin,
@@ -301,6 +304,27 @@ async fn the_instruction_digest_names_which_instruction_was_used() {
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), 4, "each instruction has its own digest");
+}
+
+#[tokio::test]
+async fn the_instruction_digest_covers_the_whole_text_with_the_guidance_appended() {
+    for kind in ["shell_host", "file_read", "web", "upload"] {
+        let mut fixture = Fixture::new(RULES_TEXT);
+        let model = scripted(APPROVE);
+        let settings =
+            crate::sandbox_settings::ReviewSettings::fixed(config::EscalationApproval::Auto, false);
+        settings.set_review_prompt(Some(Arc::from(review_prompt_tests::COUNTEREXAMPLE)));
+        let reviewer = QuickModelReviewer::new(model.clone()).with_review_settings(settings);
+        review_each_kind_by(&fixture, reviewer, kind).await;
+        let manifest = fixture.manifest();
+        let (system, _) = received(&model).await;
+        assert!(
+            system.contains(review_prompt_tests::COUNTEREXAMPLE),
+            "{kind}"
+        );
+        assert!(system.contains("</user_guidance>"), "{kind}");
+        assert_eq!(manifest.instruction, Some(digest_of(&system)), "{kind}");
+    }
 }
 
 #[tokio::test]

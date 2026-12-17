@@ -143,7 +143,10 @@ pub(super) fn snapshot(core: &BootstrappedHost) -> SettingsSnapshot {
     }
 }
 
-async fn operation(core: &BootstrappedHost, command: SettingsCommand) -> SettingsOperationView {
+pub(super) async fn operation(
+    core: &BootstrappedHost,
+    command: SettingsCommand,
+) -> SettingsOperationView {
     let id = command.operation_id().clone();
     let settings = {
         let mut host = core.host.lock().unwrap();
