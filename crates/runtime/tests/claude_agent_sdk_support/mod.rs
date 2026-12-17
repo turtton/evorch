@@ -11,6 +11,7 @@ pub mod held;
 #[path = "../../../providers/tests/claude_agent_sdk_bridge/mock.rs"]
 pub mod mock;
 pub mod no_boundary;
+pub mod outside_catalog;
 pub mod proc_tree;
 #[path = "../../../providers/tests/claude_agent_sdk_bridge/tree.rs"]
 pub mod tree;

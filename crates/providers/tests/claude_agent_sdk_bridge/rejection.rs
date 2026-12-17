@@ -431,3 +431,68 @@ async fn the_hello_names_the_pinned_sdk_bytes() {
     assert_eq!(PROTOCOL_VERSION, 14);
     rig.session.shutdown().await.unwrap();
 }
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_after_a_host_result_is_held_and_released_once() {
+    let mut rig = rig().await;
+    rig.session
+        .send_turn(
+            "t1",
+            r#"[then-foreign] [call-tool:read_file:{"path":"a.txt"}]"#,
+        )
+        .await
+        .unwrap();
+    let frames = until(&mut rig.session, |f| {
+        matches!(f, BridgeFrame::ToolCall { .. })
+    })
+    .await;
+    let Some(BridgeFrame::ToolCall { call_id, .. }) = frames.last() else {
+        unreachable!()
+    };
+    let call_id = call_id.clone();
+    rig.session
+        .reply_tool(
+            &call_id,
+            vec![ToolContent::Text {
+                text: "approved-a".into(),
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    let (message_id, calls) = rejected(&until_held(&mut rig.session).await);
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect::<Vec<_>>(),
+        ["GetTask"]
+    );
+    assert_eq!(rig.mock.requests().len(), 2, "held after the host result");
+    for file in ["mcp-received.jsonl", "mcp-calls.jsonl"] {
+        let seen = observed(rig._dir.path(), file);
+        assert_eq!(seen.len(), 1, "only the host call reached MCP: {file}");
+        assert!(
+            seen[0].to_string().contains("read_file"),
+            "{file}: {seen:?}"
+        );
+    }
+    assert!(observed(rig._dir.path(), "mcp-released.jsonl").is_empty());
+    rig.session.release_batch(&message_id).await.unwrap();
+    until(&mut rig.session, |f| {
+        matches!(
+            f,
+            BridgeFrame::TurnResult { .. } | BridgeFrame::Fatal { .. }
+        )
+    })
+    .await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        3,
+        "one request after the release"
+    );
+    assert_eq!(observed(rig._dir.path(), "mcp-released.jsonl").len(), 1);
+    assert_eq!(observed(rig._dir.path(), "mcp-calls.jsonl").len(), 1);
+    rig.session.shutdown().await.unwrap();
+}

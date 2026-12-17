@@ -73,6 +73,9 @@ pub(super) struct HeldRejection {
     pub calls: Vec<HeldCall>,
     /// The runtime's permission to release, armed once after the pair was saved.
     pub fence: Option<crate::sdk_boundary::ReleaseFence>,
+    /// How many batches outside the catalog in a row the session has held, this one included
+    /// (in memory only): the release of the second is the last the host lets through.
+    pub streak: u8,
 }
 
 impl HeldRejection {

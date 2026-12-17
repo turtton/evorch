@@ -27,6 +27,11 @@ pub(crate) const NOT_HELD: &str = "The run holds an SDK rejection that has not b
 pub(crate) const SDK_RELEASE_DUPLICATE_TOOL_ID: &str =
     "The response after an SDK rejection repeats a tool call ID; it is not run";
 
+/// The reason when a response the SDK answered repeats a tool call ID the run already used:
+/// the calls of such a response are not run and the response is not recorded.
+pub(crate) const SDK_REUSED_TOOL_ID: &str =
+    "The SDK response repeats a tool call ID the run already used; it is not run";
+
 /// The start of the CLI's rejection text as the history stores it. The set only grows: a record
 /// written under an older entry keeps being recognised.
 pub(crate) const STORED_REJECTION_PREFIXES: &[&str] = &["<tool_use_error>"];
@@ -96,6 +101,22 @@ pub(crate) fn pending(messages: &[Message], extent: Extent) -> bool {
     })
 }
 
+/// Every tool call ID a history has used, as a call or as a result (the raw history, compacted
+/// messages included).
+pub(crate) fn used_ids(history: &[Message]) -> std::collections::HashSet<&str> {
+    history
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. }
+            | ContentBlock::ToolResult {
+                tool_call_id: id, ..
+            } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// What the response that the provider holds a rejection for must be: every tool call of the
 /// reserved name, the held IDs in the held order, nothing else, object inputs, and IDs the
 /// history has not used.
@@ -122,20 +143,12 @@ pub(crate) fn resolve(
     {
         return Err(NOT_HELD.to_owned());
     }
-    let used = |id: &str| {
-        history
-            .iter()
-            .flat_map(|message| &message.content)
-            .any(|block| match block {
-                ContentBlock::ToolUse { id: other, .. }
-                | ContentBlock::ToolResult {
-                    tool_call_id: other,
-                    ..
-                } => other == id,
-                _ => false,
-            })
-    };
-    if view.calls.iter().any(|held| used(&held.call_id)) {
+    let used = used_ids(history);
+    if view
+        .calls
+        .iter()
+        .any(|held| used.contains(held.call_id.as_str()))
+    {
         return Err(NOT_HELD.to_owned());
     }
     Ok(())
@@ -327,6 +340,40 @@ mod tests {
             input: json!("x"),
         }];
         assert!(resolve(&scalar, &view(&["a"]), &[]).is_err());
+    }
+
+    // Given: a history of calls, results and a text
+    // When: its used IDs are collected
+    // Then: the IDs of both the calls and the results are in, nothing else is, and a held batch
+    //       whose ID the history used is refused as before
+    #[test]
+    fn the_ids_a_history_used_are_those_of_its_calls_and_results() {
+        let mut history = vec![text(Role::User, "go"), calls(&["a"], "read_file")];
+        history.push(result("a", "r", false));
+        history.push(result("orphan", "r", false));
+        assert_eq!(
+            used_ids(&history),
+            ["a", "orphan"]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+        );
+        assert!(used_ids(&[text(Role::User, "a")]).is_empty());
+        assert!(
+            resolve(
+                &calls(&["orphan"], SDK_UNAVAILABLE_TOOL),
+                &view(&["orphan"]),
+                &history
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                &calls(&["new"], SDK_UNAVAILABLE_TOOL),
+                &view(&["new"]),
+                &history
+            )
+            .is_ok()
+        );
     }
 
     #[test]

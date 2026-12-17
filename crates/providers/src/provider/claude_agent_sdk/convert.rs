@@ -1259,4 +1259,82 @@ mod tests {
         );
         assert!(!results[0].is_error);
     }
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            description_overridden: false,
+            codex_nullable_closed_v1: false,
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn call(id: &str, name: &str, input: Value) -> Value {
+        json!({"type": "tool_use", "id": id, "name": name, "input": input})
+    }
+
+    fn run_step_of(content: &[Value], stop_reason: Option<&str>) -> Result<Step, ProviderError> {
+        step_of_run(content, stop_reason, &json!({}), &[spec("read")])
+    }
+
+    // Given: a batch whose calls are all outside the host catalog
+    // When: the step is built
+    // Then: it is carried under the reserved name with the model's names and inputs, and
+    // the calls it names are the batch the CLI rejects.
+    #[test]
+    fn a_batch_entirely_outside_the_catalog_is_carried_under_the_reserved_name() {
+        let step = run_step_of(
+            &[
+                call("a", "Bash", json!({"command": "ls"})),
+                call("b", "mcp__evorch__Nope", json!({})),
+                call("c", "read", json!({})),
+            ],
+            Some("tool_use"),
+        )
+        .unwrap();
+        assert_eq!(step.calls, ["a", "b", "c"]);
+        assert_eq!(
+            step.foreign
+                .iter()
+                .map(|call| (call.id.as_str(), call.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("a", "Bash"), ("b", "mcp__evorch__Nope"), ("c", "read")]
+        );
+        assert!(step.response.message.content.iter().all(|block| matches!(
+            block,
+            ContentBlock::ToolUse { name, .. } if name == crate::SDK_UNAVAILABLE_TOOL
+        )));
+    }
+
+    // Given: batches that are not of the one shape this build holds
+    // When: the step is built
+    // Then: each is refused with its own text, as before (a mixed batch, a repeated ID, an input
+    // that is not an object, a batch that did not end in a tool use).
+    #[test]
+    fn a_batch_of_another_shape_is_refused_as_before() {
+        let refused = |content: &[Value], stop: Option<&str>| {
+            detail(run_step_of(content, stop).expect_err("refused"))
+        };
+        assert!(
+            refused(
+                &[
+                    call("a", "Bash", json!({})),
+                    call("b", "mcp__evorch__read", json!({}))
+                ],
+                Some("tool_use")
+            )
+            .contains("mixes calls of the host catalog with calls outside it")
+        );
+        let shape = "not of the shape this build continues";
+        assert!(
+            refused(
+                &[call("a", "Bash", json!({})), call("a", "Task", json!({}))],
+                Some("tool_use")
+            )
+            .contains(shape)
+        );
+        assert!(refused(&[call("a", "Bash", json!("ls"))], Some("tool_use")).contains(shape));
+        assert!(refused(&[call("a", "Bash", json!({}))], Some("end_turn")).contains(shape));
+    }
 }

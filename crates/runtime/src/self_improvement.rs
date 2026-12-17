@@ -187,6 +187,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // providers/claude_agent_sdk: a record of what the backend did to a user's image
         // (re-encoded or kept); the user's input as such, not a harness fault.
         PROVIDER_USER_IMAGE_DELIVERY => Ignored,
+        // providers/claude_agent_sdk: a record of a batch outside the host catalog that the CLI
+        // rejected itself (held for its one release, or not continued); evidence only.
+        PROVIDER_TOOL_OUTSIDE_CATALOG => Ignored,
         // budget_tracker: user-configured execution limits, not harness defects.
         BUDGET_WARNING | BUDGET_EXHAUSTED => TransientOrExternal,
         // providers/cache: unchanged wire prefix but reduced provider cache retention.

@@ -1325,6 +1325,47 @@ fn plan_reply(request: &Recorded) -> Reply {
             serde_json::from_str::<Value>(&rest[..end]).ok()?,
         ))
     };
+    // `[b-foreign:<name>]` in the input of a summary boundary's first request (it carries the
+    // checkpoint): the model calls that tool, which the session does not have. Only that request
+    // answers so; the goal that carries the marker is read by every earlier request too.
+    if !request.last_is_tool_result
+        && request.last_user_text.contains("[COMPACTION CHECKPOINT ")
+        && let Some(start) = request.last_user_text.find("[b-foreign:")
+    {
+        let rest = &request.last_user_text[start + "[b-foreign:".len()..];
+        if let Some(end) = rest.find(']') {
+            return Reply::Tools(vec![(rest[..end].to_owned(), json!({"id": "1"}))]);
+        }
+    }
+    // `[reuse-first-call]` anywhere in the conversation: once the CLI has rejected a batch, the
+    // answer to the next result of a call is the first host call of the conversation again, with
+    // the same ID, name and input (a model, or a bug, that reuses an ID).
+    if request.last_is_tool_result
+        && request.body["messages"]
+            .to_string()
+            .contains("[reuse-first-call]")
+        && request
+            .tool_results
+            .last()
+            .is_some_and(|result| !result.text.starts_with("<tool_use_error>"))
+        && request
+            .tool_results
+            .iter()
+            .any(|result| result.text.starts_with("<tool_use_error>"))
+        && let Some(first) = request.body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .find(|block| {
+                block["type"] == "tool_use"
+                    && block["name"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("mcp__evorch__"))
+            })
+    {
+        return Reply::Blocks(vec![first.clone()]);
+    }
     // `[then-foreign]` anywhere in the conversation: after the results of a tool call, the model
     // calls a tool the session does not have (once; the CLI's rejection text ends it).
     if request.last_is_tool_result
@@ -1351,6 +1392,17 @@ fn plan_reply(request: &Recorded) -> Reply {
             let rest = &messages[messages.find(tag)? + tag.len()..];
             Some(rest[..rest.find(']')?].to_owned())
         };
+        // `[after-rejection-many:<a>,<b>,..]`: one call to each of these tools (a `!` names a
+        // tool of the model's own), so that the answer to a release can be a batch outside the
+        // catalog again.
+        if let Some(names) = tool_after("[after-rejection-many:") {
+            return Reply::Tools(
+                names
+                    .split(',')
+                    .map(|name| (name.to_owned(), json!({"path": "a"})))
+                    .collect(),
+            );
+        }
         if let Some(name) = tool_after("[after-rejection-two:") {
             return Reply::Tools(vec![
                 (name.clone(), json!({"path": "a"})),
