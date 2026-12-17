@@ -45,6 +45,7 @@ pub(crate) mod thread_index;
 #[cfg(test)]
 mod thread_index_tests;
 pub(crate) mod thread_retention;
+pub(crate) mod thread_root_starts;
 pub(crate) mod thread_start;
 pub(crate) mod threads;
 pub(crate) mod usage;

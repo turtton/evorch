@@ -428,7 +428,9 @@ fn archive_admission_entries_are_closed_and_do_not_reuse_live_only_exemptions() 
             text
         };
         assert!(
-            text.contains("retention_admission()") || text.contains("retention_run_admission("),
+            text.contains("retention_admission()")
+                || text.contains("retention_global_admission()")
+                || text.contains("retention_run_admission("),
             "{category} {key} must register before work"
         );
     }

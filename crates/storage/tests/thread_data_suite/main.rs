@@ -18,6 +18,7 @@ mod memory_favorite;
 mod pull_requests;
 mod thread_index_contracts;
 mod thread_retention;
+mod thread_root_starts;
 mod thread_runs;
 mod thread_start;
 mod threads;

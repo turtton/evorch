@@ -1303,9 +1303,20 @@ impl AgentRuntime {
         mut config: RunConfig,
         seed: Option<crate::restore::ChatForkSeed>,
     ) -> Result<RunId, RuntimeError> {
-        let _retention_admission = self.retention_admission();
+        // Held until the root start below is committed: online deletion cannot seal meanwhile.
+        let held = self.retention_global_admission();
         let _external = self.external_admission_guard()?;
         let _dispatch = self.dispatch_registration_guard()?;
+        // Before any write: the intake shape is judged on the config as submitted (the skill
+        // mentions are taken out of it below), and an intake root is never forked.
+        let intake = config.purpose.discord_intake();
+        if intake.is_some()
+            && (!crate::discord_intake::valid_config(&config, role, None) || seed.is_some())
+        {
+            return Err(RuntimeError::Model {
+                reason: crate::discord_intake::REFUSED.into(),
+            });
+        }
         let deleted = |deleted| RuntimeError::RunRestoreFailed {
             run_id: format!("chat:{thread_id}"),
             reason: RunRestoreFailure::ThreadDeleted(deleted),
@@ -1540,6 +1551,12 @@ impl AgentRuntime {
         // RAM-only host submissions have exactly the same validation contract.
         row.validate()
             .map_err(|error| Self::review_error(run_id, error))?;
+        // The final shape of the config, judged once more before the input is accepted.
+        if intake.is_some() && !crate::discord_intake::valid_config(&config, role, None) {
+            return Err(RuntimeError::Model {
+                reason: crate::discord_intake::REFUSED.into(),
+            });
+        }
         if let Some(store) = self.shared.run_store.get() {
             let edges = restored_source.map(|source| storage::LineageEdge {
                 child_run_id: run_id.to_string(),
@@ -1556,7 +1573,8 @@ impl AgentRuntime {
                     let now = crate::run_store::review_time_ns();
                     store
                         .handle
-                        .append_host_input_accepted(
+                        .append_host_input_accepted_with_root_start(
+                            &held,
                             std::slice::from_ref(&row),
                             edges.as_slice(),
                             consumed,
@@ -1571,6 +1589,12 @@ impl AgentRuntime {
                                 accepted_at_ns: now,
                                 status_at_ns: now,
                                 evidence_id: Some(row.id.clone()),
+                            },
+                            &storage::thread_root_start::ThreadRootStart {
+                                run_id: run_id.to_string(),
+                                thread_id: thread_id.to_owned(),
+                                intake_generation: intake.map(|generation| generation.to_string()),
+                                created_at_ns: now,
                             },
                         )
                         // The count is reported after the commit, so a refused input says nothing.

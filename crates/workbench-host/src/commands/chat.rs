@@ -10,6 +10,16 @@ use super::{
 #[cfg(test)]
 mod tests;
 
+/// The command a chat submission came from, fixed when it is dispatched, before a thread's
+/// configuration replaces the one it carried. Only an explicit send may start an intake root
+/// again after the first start of one was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubmitOrigin {
+    Send,
+    Goal,
+    Continue,
+}
+
 impl CommandService {
     /// Reject a known first-send role mismatch before committing attachments
     /// or saving the model choice. A bare binding is not a saved chat.
@@ -95,7 +105,13 @@ impl CommandService {
         submission: ChatInput,
         resume_only: bool,
     ) -> Vec<HostEvent> {
-        self.submit_chat_config(submission, resume_only, RunConfig::default(), None)
+        self.submit_chat_config(
+            submission,
+            resume_only,
+            RunConfig::default(),
+            None,
+            SubmitOrigin::Continue,
+        )
     }
 
     pub(super) fn submit_chat_config(
@@ -104,6 +120,7 @@ impl CommandService {
         resume_only: bool,
         mut initial: RunConfig,
         reserved_fork: Option<ReservedFork>,
+        origin: SubmitOrigin,
     ) -> Vec<HostEvent> {
         if self.root_recovery_pending(&submission.thread_id) {
             return vec![HostEvent::chat_rejected(
@@ -499,6 +516,25 @@ impl CommandService {
                         && !setup
                         && !lane_thread
                         && self.can_restart_stopped(&thread_id, &error) =>
+                {
+                    self.bindings.stop_marked.remove(&thread_id);
+                    self.bindings.stopped_by_us.remove(&thread_id);
+                    self.bindings.chat_runs.remove(&thread_id);
+                }
+                // The intake's first start was refused and never registered: an explicit send
+                // starts it again, as a new root.
+                Err(error)
+                    if origin == SubmitOrigin::Send
+                        && intake_thread
+                        && !lane_thread
+                        && matches!(
+                            &error,
+                            runtime::RuntimeError::RunRestoreFailed {
+                                reason: runtime::RunRestoreFailure::MissingContext,
+                                ..
+                            }
+                        )
+                        && self.runtime.failed_intake_start(run_id) =>
                 {
                     self.bindings.stop_marked.remove(&thread_id);
                     self.bindings.stopped_by_us.remove(&thread_id);

@@ -116,6 +116,7 @@ pub mod task_queue;
 pub mod thread_index;
 mod thread_ledger_fence;
 pub mod thread_retention;
+pub mod thread_root_start;
 pub mod thread_search;
 pub mod thread_start;
 pub mod threads;
@@ -168,9 +169,9 @@ pub use repo::user_questions::{
 pub use review::{AssistantReferenceRow, EvidenceAttachment, LineageEdge, ReviewEvidenceRow};
 pub use run::{RunContextReceipt, RunContextRecord, RunLedgerEntry};
 pub use writer::{
-    MutationAdmission, StateChangeObserver, Storage, StorageHandle, StorageStatistics,
-    THREAD_INDEX_LEASE_NS, ThreadIndexCounters, ThreadIndexJobStatus, UsageCommitObserver,
-    WalWaitStatus,
+    HeldGlobalAdmission, MutationAdmission, StateChangeObserver, Storage, StorageHandle,
+    StorageStatistics, THREAD_INDEX_LEASE_NS, ThreadIndexCounters, ThreadIndexJobStatus,
+    UsageCommitObserver, WalWaitStatus,
 };
 
 /// A pause point in the conversation plan write, for tests of a stop around the commit.

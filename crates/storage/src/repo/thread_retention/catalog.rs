@@ -187,6 +187,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ),
     ("host_input_receipts", ReclaimRun, "delivery receipts"),
     (
+        "thread_root_starts",
+        ReclaimRun,
+        "how the root began, recorded before it was published; the closure reaches its thread",
+    ),
+    (
         "resume_intents",
         ReclaimRun,
         "incarnation, safe-point receipt and durable input queue",

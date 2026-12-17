@@ -495,6 +495,7 @@ impl DiscordHost {
                     .flatten()
             },
             |run| runtime.is_saved_discord_intake(run),
+            |thread| recorded_starts(&runtime, thread),
         )
         .into_iter()
         .filter_map(|(name, result)| {
@@ -2069,6 +2070,7 @@ impl DiscordHost {
                     .flatten()
             },
             intake_run: &|run| runtime.is_saved_discord_intake(run),
+            started: &|thread| recorded_starts(&runtime, thread),
             observations: &self.observations,
             names: &self.names,
             reply_pause: &|binding| {
@@ -2284,6 +2286,7 @@ impl DiscordHost {
             &[workspace_state::ThreadRecord],
             &dyn Fn(&str) -> Option<storage::threads::ThreadRow>,
             &dyn Fn(&str) -> bool,
+            &dyn Fn(&str) -> Option<crate::discord_binding::StartRecords>,
         ) -> R,
     ) -> Option<R> {
         let runtime = self.runtime()?;
@@ -2304,12 +2307,14 @@ impl DiscordHost {
                 .flatten()
         };
         let intake_run = |run: &str| runtime.is_saved_discord_intake(run);
+        let started = |thread: &str| recorded_starts(&runtime, thread);
         Some(judge(
             project,
             &root,
             &document.sidebar.threads,
             &stored,
             &intake_run,
+            &started,
         ))
     }
 }
@@ -2334,38 +2339,50 @@ impl StatusSource for DiscordHost {
         intake: Option<&str>,
         hand_off: Option<(&str, &str)>,
     ) -> Result<(), String> {
-        self.with_project_threads(root, |project, root, threads, stored, intake_run| {
-            if let Some(thread) = intake {
-                intake_eligibility(thread, project, root, threads, stored, intake_run).map_err(
-                    |rejection| format!("that cannot be the intake thread: {}", rejection.text()),
-                )?;
-            }
-            if let Some((lead, intake)) = hand_off {
-                lead_eligibility(lead, intake, project, root, threads, stored, intake_run)
+        self.with_project_threads(
+            root,
+            |project, root, threads, stored, intake_run, started| {
+                if let Some(thread) = intake {
+                    intake_eligibility(thread, project, root, threads, stored, intake_run, started)
+                        .map_err(|rejection| {
+                            format!("that cannot be the intake thread: {}", rejection.text())
+                        })?;
+                }
+                if let Some((lead, intake)) = hand_off {
+                    lead_eligibility(
+                        lead, intake, project, root, threads, stored, intake_run, started,
+                    )
                     .map_err(|rejection| {
                         format!(
                             "that cannot be the conversation to hand off to: {}",
                             rejection.text()
                         )
                     })?;
-            }
-            Ok(())
-        })
+                }
+                Ok(())
+            },
+        )
         .unwrap_or_else(|| {
             Err("the project's threads cannot be read now; try again in a moment".to_owned())
         })
     }
 
     fn hand_off_candidates(&self, root: &std::path::Path, intake: &str) -> Vec<String> {
-        self.with_project_threads(root, |project, root, threads, stored, intake_run| {
-            threads
-                .iter()
-                .map(|thread| thread.id.to_string())
-                .filter(|id| {
-                    lead_eligibility(id, intake, project, root, threads, stored, intake_run).is_ok()
-                })
-                .collect()
-        })
+        self.with_project_threads(
+            root,
+            |project, root, threads, stored, intake_run, started| {
+                threads
+                    .iter()
+                    .map(|thread| thread.id.to_string())
+                    .filter(|id| {
+                        lead_eligibility(
+                            id, intake, project, root, threads, stored, intake_run, started,
+                        )
+                        .is_ok()
+                    })
+                    .collect()
+            },
+        )
         .unwrap_or_default()
     }
 
@@ -2423,10 +2440,43 @@ impl StatusSource for DiscordHost {
     }
 }
 
+/// The roots recorded for `thread` when each began, with whether it began as an intake
+/// conversation. No store records none; `None` when the record cannot be read.
+fn recorded_starts(
+    runtime: &runtime::AgentRuntime,
+    thread: &str,
+) -> Option<crate::discord_binding::StartRecords> {
+    match runtime.with_storage_reader(|db| db.thread_root_starts(thread)) {
+        Ok(starts) => Some(
+            starts
+                .unwrap_or_default()
+                .into_iter()
+                .map(|start| {
+                    let intake = start.is_intake();
+                    (start.run_id, intake)
+                })
+                .collect(),
+        ),
+        Err(_) => None,
+    }
+}
+
 /// The key the candidate ledger holds a binding's project under: its canonical root.
 fn project_key_of(binding: &DiscordBinding) -> Option<String> {
     crate::discord_binding::canonical(&binding.project_root)
         .map(|root| root.to_string_lossy().into_owned())
+}
+
+/// Take `host` out of the registry of the directory's hosts, as a core that went away is: what
+/// a test of a restart needs when something still holds the old host.
+#[cfg(test)]
+pub(super) fn forget_host_for_test(dir: &std::path::Path, host: &Arc<DiscordHost>) {
+    save_observers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(registered, weak)| {
+            registered != dir || !std::ptr::eq(weak.as_ptr(), Arc::as_ptr(host))
+        });
 }
 
 type SaveObservers = Mutex<Vec<(PathBuf, Weak<DiscordHost>)>>;
@@ -2444,7 +2494,7 @@ fn register_save_observer(dir: &std::path::Path, host: Weak<DiscordHost>) {
     observers.push((dir.to_owned(), host));
 }
 
-fn hosts_of(dir: &std::path::Path) -> Vec<Arc<DiscordHost>> {
+pub(super) fn hosts_of(dir: &std::path::Path) -> Vec<Arc<DiscordHost>> {
     save_observers()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

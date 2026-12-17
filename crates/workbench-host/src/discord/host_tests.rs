@@ -237,6 +237,8 @@ pub(super) struct Rig {
     pub(super) server: MockServer,
     pub(super) channel: Channel,
     pub(super) storage: storage::Storage,
+    storage_config: storage::StorageConfig,
+    agent_model: Arc<dyn AgentModel>,
     pub(super) runtime: AgentRuntime,
     pub(super) host: Arc<DiscordHost>,
     connects: Arc<Mutex<usize>>,
@@ -298,20 +300,26 @@ visibility = "ignore"
     }
 
     async fn new(configured: bool, auto_reply: bool) -> Self {
-        Self::build(configured, auto_reply, None, None).await
+        Self::build(configured, auto_reply, None, None, None).await
+    }
+
+    /// A rig whose runtime runs `agent`, with the Discord host and its intake authority declared
+    /// the way a core declares them.
+    pub(super) async fn with_agent_model(auto_reply: bool, agent: Arc<dyn AgentModel>) -> Self {
+        Self::build(true, auto_reply, None, None, Some(agent)).await
     }
 
     /// A rig whose database was last written by the build before the deletion ledger (schema 108):
     /// it is created, taken back one migration and given `rows` of the reply ledger, and this
     /// build opens it.
     pub(super) async fn with_earlier_ledger(auto_reply: bool, rows: &str) -> Self {
-        Self::build(true, auto_reply, None, Some(rows)).await
+        Self::build(true, auto_reply, None, Some(rows), None).await
     }
 
     /// A rig whose runtime is the production composition against a mock provider at `model`,
     /// with the Discord host installed the way the bootstrap installs it.
     pub(super) async fn with_model(auto_reply: bool, model: &str) -> Self {
-        Self::build(true, auto_reply, Some(model), None).await
+        Self::build(true, auto_reply, Some(model), None, None).await
     }
 
     async fn build(
@@ -319,6 +327,7 @@ visibility = "ignore"
         auto_reply: bool,
         model: Option<&str>,
         earlier_ledger: Option<&str>,
+        agent: Option<Arc<dyn AgentModel>>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("user")).unwrap();
@@ -367,6 +376,7 @@ visibility = "ignore"
                 .close();
             let db = rusqlite::Connection::open(&storage_config.db_path).unwrap();
             db.execute_batch(concat!(
+                include_str!("../../../storage/undo/undo_v119.sql"),
                 include_str!("../../../storage/undo/undo_v118.sql"),
                 include_str!("../../../storage/undo/undo_v117.sql"),
                 include_str!("../../../storage/undo/undo_v116.sql"),
@@ -384,11 +394,12 @@ visibility = "ignore"
         }
         let storage = storage::Storage::open(storage_config.clone()).unwrap();
         let bus = Arc::new(EventBus::new(4096));
+        let agent_model: Arc<dyn AgentModel> = agent.unwrap_or_else(|| Arc::new(NoModel));
         let runtime = match model {
             None => AgentRuntime::new(
                 bus.clone(),
                 Arc::new(tools::ToolExecutor::new(bus.clone())),
-                Arc::new(NoModel),
+                agent_model.clone(),
             ),
             Some(url) => super::host_cache_tests::composed(dir.path(), bus.clone(), url),
         }
@@ -483,6 +494,8 @@ visibility = "ignore"
             server,
             channel,
             storage,
+            storage_config,
+            agent_model,
             runtime,
             host,
             connects,
@@ -522,6 +535,42 @@ visibility = "ignore"
             connector,
         })
         .unwrap()
+    }
+
+    /// A new core over the same storage, configuration and Discord, with nothing in memory: a
+    /// runtime of its own and the one host that serves it. The old host and runtime are gone, so
+    /// only what storage holds is known.
+    pub(super) fn restart(&mut self) {
+        super::host::forget_host_for_test(&self.config_dir(), &self.host);
+        let bus = Arc::new(EventBus::new(4096));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus.clone())),
+            self.agent_model.clone(),
+        )
+        .with_run_store(RunStore::open(&self.storage_config, self.storage.handle()).unwrap());
+        let connector = Arc::new(Loopback {
+            guard: self.guard.clone(),
+            origin: self.server.uri(),
+            refuse: self.refuse.clone(),
+            gone: self.gone.clone(),
+            connects: self.connects.clone(),
+        });
+        let host = DiscordHost::open(DiscordHostParts {
+            config_dir: self.config_dir(),
+            sidebar: self.config_dir().join("sidebar.json"),
+            runtime: runtime.downgrade(),
+            storage: self.storage.handle(),
+            registry: ApprovalRegistry::for_bus(&bus),
+            clock: self.time.clone(),
+            connector,
+        })
+        .unwrap();
+        runtime.declare_discord_intake(super::host::authority_of(&host));
+        runtime.declare_discord_tools(host.clone());
+        self.host = host;
+        self.runtime = runtime;
+        assert_eq!(super::host::hosts_of(&self.config_dir()).len(), 1);
     }
 
     pub(super) async fn requests(&self) -> usize {
@@ -1201,6 +1250,7 @@ async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_not
 }
 
 mod candidates;
+mod intake_restart;
 mod ledgers;
 mod multi_source;
 pub(super) mod role_tests;

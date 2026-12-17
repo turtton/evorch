@@ -9,6 +9,10 @@
 #[path = "reclaim_questions.rs"]
 mod questions;
 
+#[cfg(test)]
+#[path = "reclaim_root_starts_tests.rs"]
+mod root_starts_tests;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +155,7 @@ const RUN_TABLES: &[(&str, &str)] = &[
     // The message rows name the header in a RESTRICT foreign key: they go first.
     ("run_message_provenance", "run_id = ?1"),
     ("run_context_provenance", "run_id = ?1"),
+    ("thread_root_starts", "run_id = ?1"),
 ];
 
 fn now_ns() -> i64 {
@@ -482,6 +487,7 @@ fn run_tables(
                 | "resume_intents"
                 | "recovery_members"
                 | "recovery_claim_members"
+                | "thread_root_starts"
         )
     {
         // A database converted from an older layout reaches this before it has the table.
