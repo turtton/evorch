@@ -3959,6 +3959,7 @@ const FLING_PROBE: &str = r#"
     window.__draws = [];
     window.__movedAt = null;
     window.__released = null;
+    window.__touchEnded = false;
     let pending = false;
     for (const Context of [WebGLRenderingContext, WebGL2RenderingContext]) {
         const draw = Context.prototype.drawElements;
@@ -3994,7 +3995,13 @@ const FLING_PROBE: &str = r#"
             window.__skew += 150;
         }
     }, { capture: true, passive: true });
-    note('pointerup', '__released');
+    // Only the touch-type `pointerup` of a real input, and then the `touchend` that follows it.
+    addEventListener('pointerup', (event) => {
+        if (event.isTrusted && event.pointerType === 'touch') window.__released = window.__draws.length;
+    }, { capture: true, passive: true });
+    addEventListener('touchend', (event) => {
+        if (event.isTrusted && window.__released !== null) window.__touchEnded = true;
+    }, { capture: true, passive: true });
     // Resolves with how many frames after the release changed the picture, once that is
     // `enough`, or after `budget` animation frames.
     window.__afterRelease = (enough, budget) => new Promise((resolve) => {
@@ -4129,6 +4136,10 @@ async fn a_flick_lifted_by_pointerup_before_touchend_goes_on_moving() {
     wait_for_web_state(&page, "window.__paintedHistory === true").await;
 
     let moved = flick(&page).await;
+    assert!(
+        js::<bool>(&page, "window.__released !== null && window.__touchEnded").await,
+        "the touch-type pointerup and the touchend after it were not both seen"
+    );
     assert!(
         moved >= 4,
         "after the lifting only {moved} frames moved the conversation"

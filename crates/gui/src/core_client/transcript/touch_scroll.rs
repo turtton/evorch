@@ -67,16 +67,17 @@ fn can_move(velocity: f32, offset: f32, end: f32) -> bool {
     (velocity < 0.0 && offset > 0.0) || (velocity > 0.0 && offset < end)
 }
 
-/// Return whether to turn off egui's kinetic step and an optional fallback offset.
+/// Return whether to turn off egui's kinetic step, an optional fallback offset, and whether the
+/// drag that stops in this pass was a mouse's (no finger touched the area).
 pub(super) fn prepare(
     ui: &Ui,
     transcript: Id,
     area: Rect,
     previous: Option<(Id, f32, f32)>,
     stable_layout: bool,
-) -> (bool, Option<f32>) {
+) -> (bool, Option<f32>, bool) {
     let Some((scroll_id, offset, end)) = previous else {
-        return (false, None);
+        return (false, None, false);
     };
     let ctx = ui.ctx();
     let key = transcript.with("touch-scroll");
@@ -102,8 +103,9 @@ pub(super) fn prepare(
     #[cfg(target_arch = "wasm32")]
     dom_time::install();
     let stamps = dom_time::stamps();
-    let (stop_native, fallback) = ui.input(|input| {
+    let (stop_native, fallback, mouse_release) = ui.input(|input| {
         let native_velocity = -input.pointer.velocity().y;
+        let mut touched = state.finger.is_some();
         let mut stop_native = stopped_at_edge;
         let mut move_y = None;
         for event in &input.raw.events {
@@ -116,6 +118,7 @@ pub(super) fn prepare(
                     ..
                 } if area.contains(pos) => {
                     stop_native = true;
+                    touched = true;
                     state.coast = 0.0;
                     state.early = None;
                     move_y = None;
@@ -223,14 +226,14 @@ pub(super) fn prepare(
         } else {
             None
         };
-        (stop_native, fallback)
+        (stop_native, fallback, released_background && !touched)
     });
     state.frame = frame;
     ui.data_mut(|data| data.insert_temp(key, state));
     if state.coast != 0.0 {
         ctx.request_repaint();
     }
-    (stop_native, fallback)
+    (stop_native, fallback, mouse_release)
 }
 
 /// A plain vertical list in a `ScrollArea` that keeps its inertia on a touch screen: the
@@ -246,13 +249,20 @@ pub(in crate::core_client) fn list<R>(
     if !web_shell::coarse_pointer(ui.ctx()) {
         return scroll.show(ui, add_contents);
     }
+    // egui hit-tests with the widgets of the previous pass: waiting for its first touch to
+    // allow dragging leaves the first press with no drag target.
+    scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+        drag: egui::scroll_area::DragScroll::Always,
+        ..Default::default()
+    });
     let key = ui.make_persistent_id(&salt);
     let memory = key.with("drag-viewport");
     let previous = ui.data(|data| data.get_temp::<(Id, f32, f32)>(memory));
     let area = ui.available_rect_before_wrap();
     let style = ui.style().clone();
-    let (stop_native, coast_offset) = prepare(ui, key, area, previous, true);
-    ui.spacing_mut().scroll.kinetic.decay_time = if stop_native {
+    let (stop_native, coast_offset, mouse_release) = prepare(ui, key, area, previous, true);
+    // A mouse on a touch device drags the list as it did, without inertia.
+    ui.spacing_mut().scroll.kinetic.decay_time = if stop_native || mouse_release {
         0.0
     } else {
         egui::style::KineticScrollStyle::default().decay_time

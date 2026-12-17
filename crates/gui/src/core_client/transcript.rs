@@ -509,7 +509,7 @@ pub(super) fn render_transcript(
             ..Default::default()
         });
         let style = ui.style().clone();
-        let (stop_native, coast_offset) =
+        let (stop_native, coast_offset, _) =
             touch_scroll::prepare(ui, transcript_id, area, previous_scroll, stable_layout);
         ui.spacing_mut().scroll.kinetic.decay_time = if stop_native {
             0.0
