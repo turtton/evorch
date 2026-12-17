@@ -5,7 +5,7 @@ use crate::escalation_review::{
     ReviewVerdict, UnsyncedCause,
 };
 use crate::network::WebCallReview;
-use crate::sandbox_settings::{EscalationSnapshot, ReviewRoute};
+use crate::sandbox_settings::{EscalationSnapshot, ReviewRoute, ReviewSettings};
 use config::EscalationApproval;
 use sandbox::approval::{ApprovalRequest, ApprovalWaitKind};
 
@@ -71,9 +71,12 @@ impl LoopState {
 
     async fn gate_web_review(&mut self, call: &Call<'_>, kind: WebCallReview) -> NetworkGate {
         let runtime = self.runtime();
-        let snapshot = runtime
+        let review_settings = runtime
             .as_ref()
-            .and_then(|runtime| runtime.escalation_snapshot(self.thread_id.as_deref()));
+            .map(|runtime| Arc::clone(&runtime.shared.sandbox_escalation));
+        let snapshot = review_settings
+            .as_ref()
+            .and_then(|settings| settings.snapshot(self.thread_id.as_deref()));
         let replay_fetch = kind == WebCallReview::Fetch
             && runtime.as_ref().is_some_and(|runtime| {
                 runtime
@@ -99,7 +102,17 @@ impl LoopState {
             ReviewRoute::Unreviewed => self
                 .allow_network_call(call, "escalation_mode", "yolo: allowed without review")
                 .with_web_review(snapshot, None),
-            ReviewRoute::Reviewer => self.review_web_automatically(call, kind, snapshot).await,
+            ReviewRoute::Reviewer => {
+                let Some(settings) = review_settings else {
+                    return self.reject_call(
+                        call,
+                        "escalation_mode",
+                        "Web review settings unavailable",
+                    );
+                };
+                self.review_web_automatically(call, kind, snapshot, settings)
+                    .await
+            }
             ReviewRoute::User => {
                 let (approval_input, upload_approval) = if kind == WebCallReview::Upload {
                     match self.collect_upload(call).await {
@@ -131,6 +144,7 @@ impl LoopState {
         call: &Call<'_>,
         kind: WebCallReview,
         snapshot: Option<EscalationSnapshot>,
+        settings: Arc<ReviewSettings>,
     ) -> NetworkGate {
         let upload = if kind == WebCallReview::Upload {
             match self.collect_upload(call).await {
@@ -150,7 +164,8 @@ impl LoopState {
             Ok(snapshot) => snapshot,
             Err(error) => return self.reject_call(call, "auto_review", &error.to_string()),
         };
-        let reviewer = QuickModelReviewer::new(Arc::clone(&self.shared.model));
+        let reviewer =
+            QuickModelReviewer::new(Arc::clone(&self.shared.model)).with_review_settings(settings);
         let review = async {
             match &upload {
                 Some((upload, _)) => {

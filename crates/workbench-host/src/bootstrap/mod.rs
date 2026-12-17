@@ -10,6 +10,8 @@
 mod agent_observation_seam;
 #[cfg(any(test, feature = "test-support"))]
 mod archive_clock_seam;
+#[cfg(test)]
+mod auto_review_prompt_tests;
 pub mod components;
 pub mod core_startup;
 #[cfg(any(test, feature = "test-support"))]
@@ -929,6 +931,7 @@ impl BootstrappedHost {
 
             if let Some(runtime) = settings_runtime.upgrade() {
                 runtime.reload_model_settings(&config);
+                runtime.apply_auto_review_prompt(&config);
             }
             Ok(())
         });
@@ -1052,6 +1055,9 @@ impl BootstrappedHost {
         areas.workspace.declare_saved().map_err(|error| {
             format!("the saved workspace access could not be declared: {error:?}")
         })?;
+        // The saved workspace access is declared, so the regions an agent can write are known:
+        // judge the user's review guidance now, before any run starts or is restored.
+        runtime.apply_auto_review_prompt(&config);
         // Install the same live collector before any deferred automatic recovery.
         let graph_collector = if let Some(collector) = planned_collector {
             collector

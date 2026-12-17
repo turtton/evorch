@@ -96,7 +96,7 @@
   {"any":93},
   {"keys":{"context_window_tokens":0,"max_injection_bytes":0,"response_headroom_tokens":0}},
   {"strings":["user","off","auto","yolo"]},
-  {"keys":{"cpu_limit":0,"escalate_to_user_on_deny":20,"escalation_approval":96,"web_tools_enabled":20}},
+  {"keys":{"auto_review_prompt":0,"cpu_limit":0,"escalate_to_user_on_deny":20,"escalation_approval":96,"web_tools_enabled":20}},
   {"keys":{"auto_on_boundaries":20,"collect_diagnostics":20,"collect_lessons":20,"daily_limit":0,"draft_dir":0,"duplicate_cooldown_secs":0,"enabled":20,"evidence_max_bytes":0,"max_candidates":0}},
   {"keys":{"enabled":20,"max_bytes":0}},
   {"keys":{"archived_delete_after_days":0,"archived_temp_file_delete_after_days":0,"auto_archive_after_days":0,"closed_lane_archive_after_days":0,"tool_body_delete_after_days":0}},

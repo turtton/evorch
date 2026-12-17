@@ -656,6 +656,17 @@ fn message(role: MessageRole, text: &str) -> Message {
 
 #[tokio::test]
 async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() {
+    review_preserves_the_normal_turn_prefix(None).await;
+}
+
+// The user's review guidance is appended to the review request only: the normal turns around it
+// stay byte-identical, so their cached prefix is still reused.
+#[tokio::test]
+async fn guided_review_preserves_the_normal_turn_prefix_and_cached_input() {
+    review_preserves_the_normal_turn_prefix(Some("Prefer to ask before pushing.")).await;
+}
+
+async fn review_preserves_the_normal_turn_prefix(guidance: Option<&str>) {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
         ScriptedResponse::text_stream("first", MODEL, ["first response"]),
         ScriptedResponse::text_stream("review", MODEL, [APPROVE]),
@@ -663,6 +674,22 @@ async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() 
     ]);
     let harness = harness(&mock.base_url(), false, Duration::from_secs(2));
     let (runtime, ctx) = inspection_run(harness.model.clone()).await;
+    let config_dir = tempfile::tempdir().expect("config dir");
+    if let Some(guidance) = guidance {
+        std::fs::write(
+            config_dir.path().join("config.toml"),
+            format!("[sandbox]\nauto_review_prompt = '''{guidance}'''\n"),
+        )
+        .expect("config");
+        let config = config::Config::load_strict(&config::LoadOptions {
+            user_config_dir: Some(config_dir.path().to_path_buf()),
+            read_env: false,
+            ..Default::default()
+        })
+        .expect("config loads");
+        runtime.apply_auto_review_prompt(&config);
+        assert_eq!(runtime.auto_review_prompt().as_deref(), Some(guidance));
+    }
     let invocation = AgentInvocationContext {
         summary_stage: Default::default(),
         sdk_boundary: None,
@@ -731,6 +758,19 @@ async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() 
             .contains("Stable normal-turn instructions")
     );
     assert!(requests[2].get("response_format").is_none());
+    let review_system = requests[1]["messages"][0]["content"].to_string();
+    if let Some(guidance) = guidance {
+        assert!(review_system.contains(guidance));
+        assert!(
+            review_system
+                .trim_end_matches('"')
+                .ends_with("</user_guidance>")
+        );
+    }
+    for normal in [&requests[0], &requests[2]] {
+        assert!(!normal.to_string().contains("user_guidance"));
+        assert!(!normal.to_string().contains("Prefer to ask before pushing."));
+    }
     assert_eq!(mock.remaining_scripts(), 0);
 }
 

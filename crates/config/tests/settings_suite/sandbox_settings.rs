@@ -86,7 +86,7 @@ fn saving_interactive_sandbox_settings_preserves_only_the_destination_limit() {
         read_env: false,
         ..Default::default()
     };
-    save_sandbox(&path, interactive).unwrap();
+    save_sandbox(&path, interactive.clone()).unwrap();
     assert_eq!(Config::load_strict(&opts).unwrap().sandbox.cpu_limit, None);
 
     std::fs::write(&path, "[sandbox]\ncpu_limit = 7\n").unwrap();
@@ -279,7 +279,7 @@ fn save_sandbox_persists_escalation_fields_and_keeps_other_sections() {
     };
 
     // When: saving only the sandbox section and reloading the document.
-    save_sandbox(&path, sandbox).expect("save sandbox");
+    save_sandbox(&path, sandbox.clone()).expect("save sandbox");
     let config = Config::load(&LoadOptions {
         user_config_dir: Some(tmp.path().join(".agents/evorch")),
         read_env: false,

@@ -15,6 +15,7 @@ mod env;
 pub mod error;
 mod include;
 pub mod load;
+mod main_file_identity;
 pub mod mcp;
 mod merge;
 mod merged_diag;
@@ -60,6 +61,7 @@ pub use load::{
     project_cpu_limit, project_main_config_path, project_role_profile, role_profile_defining_files,
     user_config_dir, user_main_config_path,
 };
+pub use main_file_identity::MainFileIdentity;
 pub use presets::{PresetOrigin, PresetStore};
 pub use prompt_sources::{AgentPromptSources, resolve_prompt_sources};
 pub use save::{
