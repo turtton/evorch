@@ -100,6 +100,25 @@ fn read_lane(runtime: &AgentRuntime, id: &str) -> Result<LaneRecord, WorkbenchEr
         .flatten()
         .ok_or_else(|| failure("lane_unavailable"))
 }
+/// Like [`read_lane`] for what a person reads before moving a lane: a lane row that cannot be
+/// decoded is told apart from a database that is momentarily unavailable, because only the
+/// first has no next step but to tell the operator.
+fn read_lane_classified(
+    runtime: &AgentRuntime,
+    read: impl FnOnce(&storage::Database) -> Result<Option<LaneRecord>, storage::StorageError>,
+) -> Result<LaneRecord, WorkbenchError> {
+    runtime
+        .with_storage_reader(read)
+        .map_err(|e| {
+            failure(if e.is_data_decode_error() {
+                "lane_records_unreadable"
+            } else {
+                "storage_unavailable"
+            })
+        })?
+        .flatten()
+        .ok_or_else(|| failure("lane_unavailable"))
+}
 fn policy(policy: event_bus::LanePolicy) -> wire::LaneManagementPolicy {
     match policy {
         event_bus::LanePolicy::Attached => wire::LaneManagementPolicy::Attached,
@@ -128,6 +147,15 @@ fn request(value: wire::LaneManagementRequest) -> rt::LaneManagementRequest {
             } => rt::LaneManagementAction::Reattach {
                 lead_thread_id: lead_thread_id.as_str().into(),
                 expected_lead_root_run_id: expected_lead_root_run_id.as_str().into(),
+            },
+            wire::LaneManagementAction::Move {
+                lead_thread_id,
+                expected_lead_root_run_id,
+                confirmed_live_lead,
+            } => rt::LaneManagementAction::Move {
+                lead_thread_id: lead_thread_id.as_str().into(),
+                expected_lead_root_run_id: expected_lead_root_run_id.as_str().into(),
+                confirmed_live_lead: confirmed_live_lead.map(|t| t.as_str().to_owned()),
             },
         },
     }
@@ -330,14 +358,18 @@ impl CommandHost {
         }
         let adapter = HumanLaneManagement::new(self.service().runtime().clone());
         let request = request(input.request);
+        // Giving a lane a lead is a person at a desktop or web surface: not a CLI, not an agent.
+        if matches!(
+            request.action,
+            rt::LaneManagementAction::Reattach { .. } | rt::LaneManagementAction::Move { .. }
+        ) && !matches!(
+            provenance.surface,
+            workbench_protocol::envelope::Surface::Desktop
+                | workbench_protocol::envelope::Surface::Web
+        ) {
+            return Err(failure("human_action_required"));
+        }
         let outcome = if matches!(request.action, rt::LaneManagementAction::Reattach { .. }) {
-            if !matches!(
-                provenance.surface,
-                workbench_protocol::envelope::Surface::Desktop
-                    | workbench_protocol::envelope::Surface::Web
-            ) {
-                return Err(failure("human_action_required"));
-            }
             // A replay is answered before validating a now-obsolete drag state.
             // A new transition cannot commit without its authoritative family guard.
             match adapter.apply(request.clone(), None) {
@@ -396,8 +428,36 @@ impl CommandHost {
         &self,
         id: &str,
     ) -> Result<wire::LaneManagementState, WorkbenchError> {
+        let lane = read_lane_classified(self.service().runtime(), |db| db.lane(id))?;
+        self.lane_management_state_of(lane)
+    }
+    /// The state of the lane that owns `thread_id`: what a drag in the sidebar knows.
+    pub(crate) fn thread_lane_management_state(
+        &self,
+        thread_id: &str,
+    ) -> Result<wire::LaneManagementState, WorkbenchError> {
+        let lane =
+            read_lane_classified(self.service().runtime(), |db| db.lane_by_thread(thread_id))?;
+        self.lane_management_state_of(lane)
+    }
+    fn lane_management_state_of(
+        &self,
+        lane: LaneRecord,
+    ) -> Result<wire::LaneManagementState, WorkbenchError> {
         let runtime = self.service().runtime();
-        let lane = read_lane(runtime, id)?;
+        let lead_execution = match lane
+            .lead_thread_id
+            .as_deref()
+            .filter(|_| lane.policy != event_bus::LanePolicy::Detached)
+        {
+            Some(lead) => Some(match runtime.lane_lead_execution(lead) {
+                Ok(rt::LeadExecution::Live) => wire::LeadExecution::Live,
+                Ok(rt::LeadExecution::Stopped) => wire::LeadExecution::Stopped,
+                Ok(rt::LeadExecution::Remote) => wire::LeadExecution::Remote,
+                Err(error) => return Err(failure(error.code)),
+            }),
+            None => None,
+        };
         let family_revision = if lane.detached_since_management_revision.is_some() {
             self.lane_sidebar_path.as_ref().and_then(|path| {
                 let _lock = FamilyLock::acquire(path).ok()?;
@@ -416,6 +476,7 @@ impl CommandHost {
                 .detached_since_management_revision
                 .map(Revision),
             family_revision,
+            lead_execution,
         })
     }
 }

@@ -17,6 +17,7 @@ use workbench_protocol::{
 struct Fixture {
     dir: test_socket_dir::SplitDir,
     storage: storage::Storage,
+    model: Arc<common::HeldModel>,
     runtime: AgentRuntime,
     host: CommandHost,
     lead: RunId,
@@ -88,6 +89,7 @@ impl Fixture {
         Self {
             dir,
             storage,
+            model: model.clone(),
             runtime,
             host,
             lead,
@@ -204,7 +206,7 @@ async fn wire_roundtrip_replay_stale_revision_and_restart_use_one_delivery_runti
         .handle_command(attach.clone(), common::web())
         .unwrap();
     let reply = lane_result(reply);
-    assert_eq!(reply.policy, LaneManagementPolicy::Summary);
+    assert_eq!(reply.policy, LaneManagementPolicy::Attached);
     assert!(
         reply.projection_pending,
         "core must not falsely ACK the GUI file"
@@ -679,5 +681,181 @@ async fn the_close_preview_is_the_ledgers_and_follows_the_close_and_detach() {
         &workbench_host::provenance::local_desktop(),
     );
     assert_eq!(unknown.unwrap_err().code, ErrorCode::NotFound);
+    f.stop().await;
+}
+
+impl Fixture {
+    /// A second root Orchestrator of the same project, for a lane to move to.
+    async fn second_lead(&self) -> RunId {
+        let run = self
+            .runtime
+            .delegate_chat(
+                "lead-2",
+                Role::Orchestrator,
+                "manage lanes too".into(),
+                RunConfig {
+                    conversation: true,
+                    interactive: true,
+                    keep_alive: true,
+                    project_root: Some(self.dir.path().into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        self.model.reached.notified().await;
+        self.storage
+            .handle()
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "lead-2".into(),
+                project_id: Some("project-1".into()),
+                project_root: Some(self.dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            }])
+            .unwrap();
+        run
+    }
+    fn move_command(&self, id: &str, to: RunId, confirmed: Option<&str>) -> Command {
+        self.command(
+            id,
+            1,
+            LaneManagementAction::Move {
+                lead_thread_id: workbench_protocol::ids::ThreadId::new("lead-2").unwrap(),
+                expected_lead_root_run_id: workbench_protocol::ids::RunId::new(to.to_string())
+                    .unwrap(),
+                confirmed_live_lead: confirmed
+                    .map(|t| workbench_protocol::ids::ThreadId::new(t).unwrap()),
+            },
+        )
+    }
+    fn thread_state(
+        &self,
+    ) -> Result<LaneManagementState, workbench_protocol::errors::WorkbenchError> {
+        self.host
+            .handle_query(
+                &workbench_protocol::ids::SessionId::new("wire").unwrap(),
+                &Query::Lanes(LanesQuery::GetThreadLaneManagement {
+                    thread_id: workbench_protocol::ids::ThreadId::new(&self.lane.thread_id)
+                        .unwrap(),
+                }),
+                &workbench_host::provenance::local_desktop(),
+            )
+            .map(|reply| match reply {
+                QueryReply::Lanes(LanesReply::LaneManagement(state)) => state,
+                other => panic!("{other:?}"),
+            })
+    }
+}
+
+// Given: a lane whose lead is running and a second root Orchestrator
+// When: a person moves it over the wire, from each surface and with and without the
+//       lead's confirmation
+// Then: only a desktop or web person moves it, a running lead only with its confirmation,
+//       a family revision is invalid, and the thread-keyed state names the new lead
+#[tokio::test]
+async fn a_lane_is_moved_over_the_wire_only_by_a_person_and_a_running_lead_only_with_confirmation()
+{
+    let mut f = Fixture::new().await;
+    let target = f.second_lead().await;
+    let before = f.thread_state().unwrap();
+    assert_eq!(
+        before.lead_thread_id.as_ref().map(|t| t.as_str()),
+        Some("lead")
+    );
+    assert_eq!(before.lead_execution, Some(LeadExecution::Live));
+    assert_eq!(before.family_revision, None);
+    assert_eq!(f.state(), before);
+
+    let cli = f.move_command("cli", target, Some("lead"));
+    assert_eq!(
+        f.host.handle_command(cli, common::cli()).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    let agent = f.move_command("agent", target, Some("lead"));
+    let agent_provenance =
+        Provenance::agent(workbench_protocol::ids::RunId::new(f.lead.to_string()).unwrap());
+    assert_eq!(
+        f.host
+            .handle_command(agent, agent_provenance)
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let mut with_family = f.move_command("family", target, Some("lead"));
+    if let Command::Lanes(LanesCommand::ManageLane(input)) = &mut with_family {
+        input.expected_family_revision = Some(LaneFamilyRevision {
+            key: workbench_protocol::ids::ThreadId::new(&f.lane.thread_id).unwrap(),
+            membership_epoch: Revision(1),
+            archive_revision: Revision(0),
+            pin_revision: Revision(0),
+        });
+    }
+    assert_eq!(
+        f.host
+            .handle_command(with_family, common::web())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+    let unconfirmed = f.move_command("unconfirmed", target, None);
+    let unconfirmed = f
+        .host
+        .handle_command(unconfirmed, common::web())
+        .unwrap_err();
+    assert_eq!(unconfirmed.code, ErrorCode::Conflict);
+    assert_eq!(unconfirmed.message, "lead_live_confirmation_required");
+    assert_eq!(f.thread_state().unwrap(), before);
+
+    let moved = lane_result(
+        f.host
+            .handle_command(f.move_command("moved", target, Some("lead")), common::web())
+            .unwrap(),
+    );
+    assert_eq!(
+        moved.lead_thread_id.as_ref().map(|t| t.as_str()),
+        Some("lead-2")
+    );
+    assert_eq!(moved.policy, LaneManagementPolicy::Attached);
+    let after = f.thread_state().unwrap();
+    assert_eq!(
+        after.lead_thread_id.as_ref().map(|t| t.as_str()),
+        Some("lead-2")
+    );
+    assert_eq!(after.lead_execution, Some(LeadExecution::Live));
+    f.runtime.cancel(target).unwrap();
+    f.runtime.wait(target).await.unwrap();
+    f.stop().await;
+}
+
+// Given: a lane whose saved row cannot be read
+// When: its management state is asked for by lane and by thread
+// Then: both are told apart from a database that is momentarily unavailable
+#[tokio::test]
+async fn an_unreadable_lane_row_is_reported_as_unreadable_not_unavailable() {
+    let f = Fixture::new().await;
+    f.storage
+        .handle()
+        .lane(&f.lane.lane_id)
+        .unwrap()
+        .expect("lane");
+    let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    db.execute(
+        "UPDATE lanes SET brief_json = 'not json' WHERE lane_id = ?1",
+        [&f.lane.lane_id],
+    )
+    .unwrap();
+    drop(db);
+    let by_thread = f.thread_state().unwrap_err();
+    assert_eq!(by_thread.message, "lane_records_unreadable");
+    let by_lane = f
+        .host
+        .handle_query(
+            &workbench_protocol::ids::SessionId::new("wire").unwrap(),
+            &Query::Lanes(LanesQuery::GetLaneManagement {
+                lane_id: workbench_protocol::lane_attention::LaneId::new(&f.lane.lane_id).unwrap(),
+            }),
+            &workbench_host::provenance::local_desktop(),
+        )
+        .unwrap_err();
+    assert_eq!(by_lane.message, "lane_records_unreadable");
     f.stop().await;
 }
