@@ -327,6 +327,11 @@ impl AgentRuntime {
     pub(crate) fn retention_admission(&self) -> Admission {
         self.shared.retention_gate.enter(None)
     }
+    /// The global admission, as the proof a writer API that attributes a root to a thread asks
+    /// for. The same registration as [`Self::retention_admission`].
+    pub(crate) fn retention_global_admission(&self) -> GlobalAdmission {
+        GlobalAdmission(self.shared.retention_gate.enter(None))
+    }
     pub(crate) fn retention_run_admission(&self, run: RunId) -> Admission {
         self.shared.retention_gate.enter(Some(format!("r:{run}")))
     }
@@ -360,6 +365,10 @@ impl AgentRuntime {
         self.shared.retention_gate.stamp(scope)
     }
 }
+
+/// The unscoped admission: the only implementation of [`storage::HeldGlobalAdmission`].
+pub(crate) struct GlobalAdmission(#[allow(dead_code)] Admission);
+impl storage::HeldGlobalAdmission for GlobalAdmission {}
 
 impl storage::MutationAdmission for Admission {
     fn persistence_failed(&mut self) {

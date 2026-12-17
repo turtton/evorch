@@ -579,7 +579,14 @@ pub(super) fn run_writer_with_index(
                 });
                 let _ = reply.send(result);
             }
-            Ok(Command::AppendHostInputAccepted(rows, edges, reference_id, receipt, reply)) => {
+            Ok(Command::AppendHostInputAccepted(
+                rows,
+                edges,
+                reference_id,
+                receipt,
+                root_start,
+                reply,
+            )) => {
                 let result = ledger_clock.write_close_if(
                     receipt.provenance == crate::HostInputProvenance::User,
                     || {
@@ -590,7 +597,11 @@ pub(super) fn run_writer_with_index(
                             )?;
                             crate::repo::review_lineage::insert(conn, &edges)?;
                             crate::repo::review_evidence::insert(conn, &rows)?;
-                            crate::repo::host_input_receipt::insert(conn, &receipt)
+                            let skipped = crate::repo::host_input_receipt::insert(conn, &receipt)?;
+                            if let Some(start) = &root_start {
+                                crate::repo::thread_root_starts::insert(conn, start)?;
+                            }
+                            Ok(skipped)
                         })
                     },
                 );
