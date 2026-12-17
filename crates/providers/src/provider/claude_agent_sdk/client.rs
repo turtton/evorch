@@ -1665,6 +1665,33 @@ async fn reclaim_for_target(
     let Some(key) = session.unsent.as_ref().map(|awaiting| awaiting.key.clone()) else {
         return Ok(());
     };
+    if session.restaged && step.boundary.is_some() {
+        let identity = &session.identity;
+        let items: Vec<&str> = [
+            (identity.profile != step.settings.profile, "profile"),
+            (identity.account != step.settings.account_id, "account"),
+            (identity.model != step.model, "model"),
+            (
+                identity.system_digest != convert::digest(&[&step.system]),
+                "instructions",
+            ),
+            (
+                identity.generation != step.generation,
+                "generation settings",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(differs, what)| differs.then_some(what))
+        .collect();
+        return Err(untouched(
+            unavailable(format!(
+                "{}: the first request after the completed summary boundary goes only to the session restaged for it ({}); it was not moved and nothing was sent",
+                step.run_id,
+                items.join(", ")
+            )),
+            session,
+        ));
+    }
     if !key.covers_projection(conversation) {
         return Err(untouched(
             unavailable(format!(
@@ -2562,6 +2589,7 @@ async fn stage(
     };
     let mut avoid = None;
     let mut guard: Option<intent::IntentGuard> = None;
+    let mut restaged = false;
     let active;
     let stopped = match taken {
         Taken::Session(mut old) => {
@@ -2693,8 +2721,19 @@ async fn stage(
                                 },
                             ));
                         }
-                        // The completion of the boundary that was held: the same checkpoint, cut
-                        // and projection, under the identity of this request.
+                        // The completion of the boundary that was held is launched only under the
+                        // owner and the identity the stopped session had: before the record is
+                        // touched or anything is started.
+                        verify_stopped_record(
+                            step,
+                            binding,
+                            &intent,
+                            &system_digest,
+                            &catalog_digest,
+                        )?;
+                        restaged = true;
+                        // The same checkpoint, cut and projection, under the identity of this
+                        // request.
                         intent.boundary_id = summary.boundary_id.to_owned();
                         run_dir
                             .write_intent(&intent)
@@ -2784,7 +2823,60 @@ async fn stage(
         guard,
         key,
         provenance,
+        restaged,
     ))
+}
+
+/// The boundary of a stopped session is completed only by a launch that the stopped session's
+/// owner could have made, under the account and settings it was started with: a record another
+/// core owns, another run's or another identity's is never restaged over.
+fn verify_stopped_record(
+    step: &Step,
+    binding: Option<&store::Binding>,
+    intent: &intent::Intent,
+    system_digest: &str,
+    catalog_digest: &str,
+) -> Result<(), ProviderError> {
+    let mismatch = |detail: String| {
+        intent_error(
+            step,
+            &intent::IntentRefusal::Mismatch {
+                held: intent.key.checkpoint.clone(),
+                detail,
+            },
+        )
+    };
+    let Some(binding) = binding else {
+        return Err(mismatch("the run's session record is gone".to_owned()));
+    };
+    let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
+    if let Err(refusal) = binding.check_ownership(&step.run_id, std::process::id(), &alive) {
+        return Err(unavailable(format!(
+            "{} cannot complete the boundary of its stopped session: {}; nothing was started",
+            step.run_id, refusal.reason
+        )));
+    }
+    let differences = intent::identity_differences(
+        binding,
+        intent,
+        &intent::StoppedIdentity {
+            run_id: &step.run_id,
+            profile: &step.settings.profile,
+            account: &step.settings.account_id,
+            model: &step.model,
+            system_digest,
+            catalog_digest,
+            max_output_tokens: step.generation.max_output_tokens,
+            effort: step.generation.effort.as_deref(),
+        },
+    );
+    if differences.is_empty() {
+        return Ok(());
+    }
+    Err(mismatch(format!(
+        "the restage is not under the run, account and settings the stopped session was started with: {}",
+        differences.join(", ")
+    )))
 }
 
 /// A live session may be replaced at a summary boundary only if it holds exactly the host

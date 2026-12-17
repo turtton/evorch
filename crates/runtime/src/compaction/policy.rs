@@ -199,6 +199,20 @@ pub(crate) struct CompactionLoopState {
     /// compaction waits on, when the history ends in one. The cut then ends before that batch,
     /// which the host draws once it is complete (see [`crate::context::AfterBatch`]).
     pub sdk_open_batch: Option<usize>,
+    /// Set only while the compaction in flight completes a boundary that stopped the run's SDK
+    /// session and was not committed. The boundary was approved when it began, so none of the
+    /// rules that hold a new compaction back (the setting, the cooldown, the per-run limit, the
+    /// same-boundary rule, the threshold, the pause of automatic compaction) applies to it.
+    pub sdk_recovery: Option<SdkRecoveryExpectation>,
+}
+
+/// What the completion of a stopped boundary was prepared for: the first request that follows it
+/// (the one the candidate session was started for) and the configuration generation that proved
+/// it, both checked again right before the checkpoint is committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SdkRecoveryExpectation {
+    pub first: crate::SdkFirstRequest,
+    pub generation: usize,
 }
 
 impl CompactionLoopState {
@@ -332,6 +346,7 @@ mod tests {
             restart_b_pending: false,
             sdk_own_summary: false,
             sdk_open_batch: None,
+            sdk_recovery: None,
         }
     }
 

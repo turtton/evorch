@@ -12,6 +12,40 @@ impl AgentRuntime {
         self.validate_history_restore_inner(record, descriptor, authority, false)
     }
 
+    /// A history whose Claude Agent SDK summary boundary stopped the session and was never
+    /// committed is not carried to a new run ID, whatever the new run would continue on: the
+    /// boundary is completed only by the run that holds its records, and a history continued
+    /// elsewhere would leave them unfinished. Judged before any run is registered or any
+    /// evidence is written.
+    pub(in crate::runtime) fn refuse_stopped_sdk_boundary(
+        &self,
+        record: &storage::RunContextRecord,
+        name: &str,
+    ) -> Result<(), RuntimeError> {
+        use crate::compaction::sdk_stopped::{self as stopped, Class};
+        let checkpoints: Vec<crate::CompactionCheckpoint> =
+            serde_json::from_str(&record.checkpoints_json).map_err(|error| {
+                RuntimeError::RunRestoreFailed {
+                    run_id: record.run_id.clone(),
+                    reason: RunRestoreFailure::CorruptContext(
+                        CorruptContextError::checkpoints_json(error),
+                    ),
+                }
+            })?;
+        let held = stopped::record(&record.run_id);
+        let reason = match stopped::classify(&record.run_id, &held, |id| {
+            checkpoints.iter().any(|checkpoint| checkpoint.id == id)
+        }) {
+            Class::Clear => return Ok(()),
+            Class::Recover(held) => stopped::held_message(&record.run_id, &held),
+            Class::Stop(reason) => reason,
+        };
+        Err(RuntimeError::RunRestoreFailed {
+            run_id: name.to_owned(),
+            reason: RunRestoreFailure::UnsupportedConfig(reason),
+        })
+    }
+
     pub(super) fn validate_retained_history_restore(
         &self,
         record: &storage::RunContextRecord,

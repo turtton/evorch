@@ -265,6 +265,12 @@ impl LoopState {
         } else {
             return true;
         };
+        // A boundary that stopped the session and was never committed is completed as that
+        // boundary: a restart's summary would replace the history a second time.
+        if let Some(reason) = crate::compaction::sdk_stopped::stopping_reason(self) {
+            self.finish_error(reason);
+            return false;
+        }
         let error = match crate::compaction::compact_restart_found(self, restart).await {
             Ok(_) => return true,
             Err(error) => error,
@@ -292,6 +298,10 @@ impl LoopState {
         let Some(restart) = self.sdk_boundary.sealed_restart() else {
             return true;
         };
+        if let Some(reason) = crate::compaction::sdk_stopped::stopping_reason(self) {
+            self.finish_error(reason);
+            return false;
+        }
         let error = match crate::compaction::compact_sealed_restart(self, restart).await {
             Ok(_) => return true,
             Err(error) => error,

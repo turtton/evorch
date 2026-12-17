@@ -1399,6 +1399,7 @@ impl AgentRuntime {
                                 fail(RunRestoreFailure::from_descriptor_decode(error))
                             })?;
                         self.validate_history_restore(&record, &descriptor, &config)?;
+                        self.refuse_stopped_sdk_boundary(&record, &name)?;
                         // A new run ID holds no SDK session: its history cannot start one. Judged
                         // before any evidence is written or an ID is registered.
                         self.refuse_finished_sdk_run(

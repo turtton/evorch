@@ -133,6 +133,66 @@ pub struct SdkBoundaryRequest<'a> {
     /// (some or all of its results may follow it), and `after` is the conversation without that
     /// batch. The session is stopped kill-first and its calls are never answered.
     pub open_batch: bool,
+    /// The boundary completes one that stopped the run's session and was not committed. Its
+    /// target is resolved on a copy of the run's affinity, so that nothing the run's later
+    /// requests decide from is pinned or recorded by the preparation.
+    pub recovery: bool,
+}
+
+/// What the first request after a completed summary boundary (B) must be, for the session that
+/// the boundary was staged for to be the one that answers it: the route and the settings that
+/// the session's identity is made of, and the tools it was given.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdkFirstRequest {
+    pub route: routing::ResolvedRoute,
+    pub max_tokens: Option<u64>,
+    pub reasoning_effort: Option<String>,
+    pub edit_tool: config::EditToolConfig,
+    pub tools: Vec<String>,
+}
+
+impl SdkFirstRequest {
+    pub(crate) fn of(
+        route: &routing::ResolvedRoute,
+        edit_tool: config::EditToolConfig,
+        chat: &providers::ChatRequest,
+    ) -> Self {
+        Self {
+            route: route.clone(),
+            max_tokens: chat.max_tokens,
+            reasoning_effort: chat.reasoning_effort.clone(),
+            edit_tool,
+            tools: chat.tools.iter().map(|tool| tool.name.clone()).collect(),
+        }
+    }
+
+    /// What differs between this request and `other`, named for the reason a refusal gives.
+    pub(crate) fn differences(&self, other: &Self) -> Vec<&'static str> {
+        [
+            (self.route != other.route, "route"),
+            (self.max_tokens != other.max_tokens, "output limit"),
+            (
+                self.reasoning_effort != other.reasoning_effort,
+                "reasoning effort",
+            ),
+            (self.edit_tool != other.edit_tool, "editing tool"),
+            (self.tools != other.tools, "tools"),
+        ]
+        .into_iter()
+        .filter_map(|(differs, what)| differs.then_some(what))
+        .collect()
+    }
+}
+
+/// The refusal of a request that is not the one the Claude Agent SDK summary boundary it follows
+/// was prepared for. Nothing was sent.
+pub(crate) fn sdk_recovery_refused(cause: &str) -> RuntimeError {
+    RuntimeError::Model {
+        reason: format!(
+            "the first request after the completed Claude Agent SDK summary boundary goes only to the request it was prepared for, and {cause}; nothing was sent"
+        ),
+    }
 }
 
 /// Why the host-summary boundary was not prepared or not adopted. The run's earlier state is
@@ -146,11 +206,21 @@ pub struct SdkBoundaryRefusal(pub String);
 /// is the one that reaches it, once [`Self::adopt`] made it the run's session.
 pub struct PreparedSdkBoundary {
     candidate: providers::provider::claude_agent_sdk::StagedCandidate,
+    first: Option<SdkFirstRequest>,
 }
 
 impl PreparedSdkBoundary {
-    pub(crate) fn new(candidate: providers::provider::claude_agent_sdk::StagedCandidate) -> Self {
-        Self { candidate }
+    pub(crate) fn new(
+        candidate: providers::provider::claude_agent_sdk::StagedCandidate,
+        first: Option<SdkFirstRequest>,
+    ) -> Self {
+        Self { candidate, first }
+    }
+
+    /// The request the candidate was started for (the identity of its session): what the
+    /// request that follows the boundary must be.
+    pub(crate) fn first_request(&self) -> Option<&SdkFirstRequest> {
+        self.first.as_ref()
     }
 
     /// Makes the session the run's own, after the host committed `checkpoint`.
@@ -300,8 +370,14 @@ pub trait AgentModel: Send + Sync {
         bus: &event_bus::EventBus,
         replay: &crate::ResponsesReplayState,
         reservation: Option<crate::ProviderReservation>,
+        first: Option<&SdkFirstRequest>,
     ) -> Result<ChatResponse, RuntimeError> {
         drop(reservation);
+        if first.is_some() {
+            return Err(sdk_recovery_refused(
+                "this model does not serve the Claude Agent SDK",
+            ));
+        }
         self.complete_streaming_with_replay(invocation, role, messages, tools, bus, replay)
             .await
     }
@@ -511,6 +587,23 @@ pub trait AgentModel: Send + Sync {
         &self,
         _request: SdkBoundaryRequest<'_>,
     ) -> Result<Option<PreparedSdkBoundary>, SdkBoundaryRefusal> {
+        Ok(None)
+    }
+
+    /// The request the first request after the completion of a stopped boundary (see
+    /// [`SdkBoundaryRequest::recovery`]) must be, as the run's records say it now: resolved on a
+    /// copy of the run's affinity, so nothing is pinned, recorded or moved. `Ok(None)` when the
+    /// destination is not the resident SDK backend; an error when the request needs anything
+    /// that would not be the stopped session's (another member, a switch, a scope change).
+    #[doc(hidden)]
+    async fn sdk_recovery_request(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+        _replay: &crate::ResponsesReplayState,
+    ) -> Result<Option<SdkFirstRequest>, RuntimeError> {
         Ok(None)
     }
 

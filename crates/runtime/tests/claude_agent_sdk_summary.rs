@@ -9,6 +9,9 @@
 mod claude_agent_sdk_support;
 #[path = "claude_agent_sdk_summary/false_checkpoint.rs"]
 mod false_checkpoint;
+#[cfg(feature = "recovery-test-support")]
+#[path = "claude_agent_sdk_summary/stopped_boundary.rs"]
+mod stopped_boundary;
 mod support;
 
 use claude_agent_sdk_support::continuity::{
@@ -5101,9 +5104,9 @@ async fn a_candidate_that_cannot_start_over_an_open_batch_refuses_the_next_reque
         .unwrap();
     let reason = until_error_reason(&mut events, run).await;
     assert!(
-        reason.contains("was stopped while it waited on tool calls")
-            && reason.contains("its boundary is not complete"),
-        "the next request is refused with the typed reason: {reason}"
+        reason.contains("stopped its Claude Agent SDK session")
+            && reason.contains("continuing the run completes the same boundary"),
+        "the next request is refused with the boundary's reason: {reason}"
     );
     rig.settle().await;
 
