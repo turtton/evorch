@@ -370,6 +370,45 @@ fn writer_barrier_busy_does_not_authorize_the_seal() {
 }
 
 #[test]
+fn a_late_index_completion_does_not_disqualify_the_clean_stop_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::StorageConfig {
+        db_path: dir.path().join("test.db"),
+        ..Default::default()
+    };
+    let db = Database::open(&config).unwrap();
+    let tx = committed(&db, "clean", 1);
+    let writer = crate::Storage::open(config).unwrap();
+    let handle = writer.handle();
+    let write_seal = |commit| {
+        handle.mutate_restart(
+            "clean".into(),
+            Some(tx.revision),
+            RestartMutation::SealCleanStop {
+                capture_digest: tx.manifest_digest.clone().unwrap(),
+                commit,
+            },
+        )
+    };
+
+    let permit = authority();
+    handle.barrier_for_clean_stop(&permit).unwrap();
+    handle.flush_usage_now().unwrap();
+    assert!(matches!(
+        write_seal(permit),
+        Err(StorageError::Serialization(reason)) if reason.contains("same-writer Barrier ACK")
+    ));
+
+    let permit = authority();
+    handle.barrier_for_clean_stop(&permit).unwrap();
+    // FIFO ordering puts the stopped index owner's still-in-flight completion
+    // after the acknowledged Barrier and before the seal.
+    handle.enqueue_index_completion_for_test();
+    assert_eq!(write_seal(permit).unwrap().phase, RestartPhase::Sealed);
+    assert_eq!(handle.barrier(), Err(StorageError::WriterClosed));
+}
+
+#[test]
 fn clean_seal_truncates_wal_before_readback_and_vacuum_preview() {
     let dir = tempfile::tempdir().unwrap();
     let config = crate::StorageConfig {
