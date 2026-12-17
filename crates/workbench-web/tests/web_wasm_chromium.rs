@@ -800,6 +800,23 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
         drawn > empty + empty / 2,
         "the canvas shows nothing: {drawn} bytes against {empty} for the blank page"
     );
+    // The canvas's WebGL context is made without MSAA (`create_context_without_msaa`): a canvas
+    // returns the context it already has for the same kind, so this reads the page's own context.
+    let antialias: Value = page
+        .evaluate(
+            "(() => { const canvas = document.getElementById('evorch-canvas'); \
+             const gl = canvas.getContext('webgl2') || canvas.getContext('webgl'); \
+             return gl ? gl.getContextAttributes().antialias : null; })()",
+        )
+        .await
+        .unwrap()
+        .into_value()
+        .unwrap();
+    assert_eq!(
+        antialias,
+        json!(false),
+        "the canvas's WebGL context is multisampled"
+    );
     assert_eq!(fixture.backend.subscribes(), 1);
     assert_eq!(fixture.backend.resumed(), 0);
     let manifest: Value = js(
@@ -818,6 +835,47 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
     )
     .await;
     assert_eq!(icon_type, "image/svg+xml");
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a browser without WebGL2 (the canvas refuses a `webgl2` context)
+// When: the wasm page starts
+// Then: eframe draws on a WebGL1 context that was made without MSAA too
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_wasm_page_without_webgl2_draws_on_a_context_without_msaa() {
+    let fixture = Fixture::start(|_| {}, false).await;
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(
+        "(() => { const get = HTMLCanvasElement.prototype.getContext; \
+         HTMLCanvasElement.prototype.getContext = function (kind, ...rest) { \
+         return kind === 'webgl2' ? null : get.call(this, kind, ...rest); }; })()",
+    )
+    .await
+    .unwrap();
+    page.goto(format!("{}/", fixture.base)).await.unwrap();
+    let (drawn, empty) = painted(&fixture.browser, &fixture.base, &page).await;
+    assert!(
+        drawn > empty + empty / 2,
+        "the canvas shows nothing: {drawn} bytes against {empty} for the blank page"
+    );
+    // The canvas keeps the context it was first given: this is the page's own WebGL1 context.
+    let antialias: Value = page
+        .evaluate(
+            "document.getElementById('evorch-canvas').getContext('webgl')\
+             ?.getContextAttributes().antialias ?? null",
+        )
+        .await
+        .unwrap()
+        .into_value()
+        .unwrap();
+    assert_eq!(
+        antialias,
+        json!(false),
+        "the WebGL1 context is multisampled"
+    );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }
