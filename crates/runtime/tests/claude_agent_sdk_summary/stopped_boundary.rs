@@ -7,6 +7,128 @@
 //! No test here waits on a clock: each one waits for an event.
 use super::*;
 
+// The no-batch fixture needs an IntentKey for the turn before the call.
+// Match the provider's length-prefixed hashes of canonical host messages.
+fn fingerprint(messages: &[Value]) -> Value {
+    use sha2::{Digest, Sha256};
+    fn digest(parts: &[String]) -> String {
+        let mut hash = Sha256::new();
+        for part in parts {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+    json!(digest(
+        &messages
+            .iter()
+            .map(|message| {
+                let mut message = message.clone();
+                message.sort_all_objects();
+                digest(&[message.to_string()])
+            })
+            .collect::<Vec<_>>()
+    ))
+}
+
+fn user(text: &str) -> Value {
+    json!(providers::Message {
+        role: providers::Role::User,
+        content: vec![providers::ContentBlock::Text { text: text.into() }],
+    })
+}
+
+async fn continue_after_inbound(open: bool, inbound: bool) {
+    let mut s = Stopped::make_light("sdk-stopped-inbound").await;
+    let mut record = stored(&s.rig, s.run);
+    let mut messages = s.raw.clone();
+    if !open {
+        // A settled SDK turn normally leaves a resumable copy, not a held intent.
+        // Model a non-resumable record with no pending calls at this turn's start.
+        messages.truncate(stored_batch(&messages).0 - 1);
+        messages.push(user("next task"));
+        let before = messages
+            .iter()
+            .filter(|m| m["role"] != "system")
+            .cloned()
+            .collect::<Vec<_>>();
+        let checkpoint = user(&format!(
+            "[COMPACTION CHECKPOINT {}]\n{NOTICE}\n",
+            s.checkpoint_id()
+        ));
+        let after = [user(GOAL), checkpoint, user("next task")];
+        let mut intent = s.read_json("intent.json");
+        let mut binding = binding_of(&s.copy);
+        binding["pending"] = json!([]);
+        intent["old_pending"] = json!([]);
+        intent["key"]["cut"] = json!(before.len());
+        intent["key"]["before_digest"] = fingerprint(&before);
+        intent["key"]["after_len"] = json!(after.len());
+        intent["key"]["after_digest"] = fingerprint(&after);
+        s.write_json("binding.json", &binding);
+        s.write_json("intent.json", &intent);
+    }
+    // Isolate restaging from delivery. In the open-batch case this is the only
+    // change to the stopped history; the intent and binding are untouched.
+    if inbound {
+        for text in [
+            "lane notifications: one",
+            "[agent-message] two",
+            "lane notifications: three",
+        ] {
+            messages.push(user(text));
+        }
+    }
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+    record.updated_at_ns += 1;
+    s.rig
+        .db
+        .as_ref()
+        .unwrap()
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+    assert_eq!(stored_messages(&s.rig, s.run), messages);
+    s.audit.drain_pending_snapshot_counting_lag();
+    s.clear_and_resume();
+    let ended = until_step_ended(&mut s.events, s.run).await;
+    let (events, lag) = s.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(
+        ended,
+        AgentRunPhase::Waiting,
+        "{:?}",
+        compaction_failures(&events)
+    );
+    assert_eq!(stored_checkpoints(&s.rig, s.run).len(), 1);
+    assert_eq!(s.rig.executed.count(), 1);
+    assert_eq!(s.rig.mock.requests().len(), s.sent + 1);
+    if inbound {
+        assert!(
+            s.rig.mock.requests()[s.sent]
+                .body
+                .to_string()
+                .contains("lane notifications: three")
+        );
+    }
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_after_stopped_open_batch() {
+    continue_after_inbound(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_after_stopped_without_batch() {
+    continue_after_inbound(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_control_stopped_without_batch() {
+    continue_after_inbound(false, false).await;
+}
+
 /// What a run that stopped its session in the middle of a turn, and could not start its
 /// candidate, leaves behind (the same set-up as the first refusal test of this file).
 struct Stopped {
