@@ -191,7 +191,7 @@ async fn same_run_policy_roundtrip_detach_and_reattach_preserve_brief_question_a
         .unwrap();
     assert_eq!(
         outcome.operation.lane.policy,
-        event_bus::LanePolicy::Summary
+        event_bus::LanePolicy::Attached
     );
     input(
         &mut h,
