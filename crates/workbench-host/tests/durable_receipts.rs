@@ -6,9 +6,11 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{
     differing_messages, host_with_project, host_with_two_projects, runtime_on_store,
-    runtime_with_store, send, web,
+    runtime_with_held_model, runtime_with_store, send, web,
 };
 use workbench_host::commands::{ChatInput, ComposerRole, HostCommand, HostEvent, RejectKind};
 use workbench_host::provenance::local_desktop;
@@ -275,4 +277,103 @@ fn a_fingerprint_that_could_not_be_stored_still_blocks_a_reapply_after_a_restart
         restarted_runtime.list_agents().is_empty(),
         "nothing was applied a second time"
     );
+}
+
+#[test]
+fn an_adopted_continue_the_final_check_refuses_is_still_an_accepted_submission() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, model, storage) = runtime_with_held_model(dir.path());
+    let mut first = host_with_project(&rt, runtime.clone(), dir.path());
+    let accepted = first
+        .handle_command(
+            Command::Conversation(ConversationCommand::SendChat(send(
+                "thread-1", "sub-1", "hello",
+            ))),
+            web(),
+        )
+        .unwrap();
+    let run: runtime::RunId = accepted.run_id.as_ref().unwrap().as_str().parse().unwrap();
+    rt.block_on(async {
+        model.reached.notified().await;
+        runtime.cancel(run).unwrap();
+        runtime.wait(run).await.unwrap();
+    });
+
+    // A new process continues the saved conversation, and the final check refuses it.
+    let restarted_runtime = runtime_on_store(dir.path(), &storage);
+    assert_eq!(
+        restarted_runtime.latest_chat_run("thread-1").unwrap(),
+        Some(run),
+        "the next message must take the cold continue path"
+    );
+    let refusal = || runtime::RuntimeError::Model {
+        reason: "injected final-check refusal".into(),
+    };
+    restarted_runtime
+        .set_registration_check_hook_for_test(Some(Arc::new(move |_| Some(refusal()))));
+    let mut restarted = host_with_project(&rt, restarted_runtime.clone(), dir.path());
+    let next = restarted
+        .handle_command(
+            Command::Conversation(ConversationCommand::SendChat(send(
+                "thread-1", "sub-2", "next",
+            ))),
+            web(),
+        )
+        .unwrap();
+
+    assert_eq!(next.run_id, accepted.run_id, "no new root was started");
+    assert_eq!(
+        restarted_runtime.admission_failure(run),
+        Some(refusal()),
+        "the refusal is readable from the run's admission"
+    );
+    let receipt = restarted_runtime
+        .host_input_receipts(&["sub-2".to_owned()])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(receipt.status, storage::HostInputStatus::Delivered);
+    assert_eq!(
+        restarted_runtime
+            .host_chat_submissions(&["sub-2".to_owned()])
+            .unwrap()
+            .len(),
+        1,
+        "the accepted submission is remembered"
+    );
+    assert!(restarted_runtime.list_agents().is_empty());
+
+    // The same message is the same submission; a different one under that id is a conflict.
+    let again = restarted
+        .handle_command(
+            Command::Conversation(ConversationCommand::SendChat(send(
+                "thread-1", "sub-2", "next",
+            ))),
+            web(),
+        )
+        .unwrap();
+    assert_eq!(again.disposition, CommandDisposition::AlreadyApplied);
+    assert_eq!(again.run_id, accepted.run_id);
+    let error = restarted
+        .handle_command(
+            Command::Conversation(ConversationCommand::SendChat(send(
+                "thread-1", "sub-2", "edited",
+            ))),
+            web(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(restarted_runtime.list_agents().is_empty());
+
+    // The owner's Continue registers the run once the check passes.
+    restarted_runtime.set_registration_check_hook_for_test(None);
+    rt.block_on(async {
+        restarted_runtime
+            .resume_chat(run, runtime::RunConfig::default())
+            .unwrap();
+        assert_eq!(restarted_runtime.list_agents().len(), 1);
+        restarted_runtime.cancel(run).unwrap();
+        restarted_runtime.wait(run).await.unwrap();
+    });
 }

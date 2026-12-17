@@ -119,17 +119,24 @@ impl AgentRuntime {
                     failure.get_or_insert(error);
                 }
             } else {
-                self.register_without_admission(
-                    run,
-                    parent,
-                    role,
-                    prompt,
-                    config,
-                    continuation,
-                    review_seed,
-                    execution,
-                    &intents,
-                );
+                // A refused launch settles its own admission and releases only
+                // its own scratch use; it does not fail the fence for the others.
+                if self
+                    .register_without_admission(
+                        run,
+                        parent,
+                        role,
+                        prompt,
+                        config,
+                        continuation,
+                        review_seed,
+                        Arc::clone(&execution),
+                        &intents,
+                    )
+                    .is_err()
+                {
+                    unstarted.push((run, execution.publication().incarnation()));
+                }
             }
         }
         drop(intents);

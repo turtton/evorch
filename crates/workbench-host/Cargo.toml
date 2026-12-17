@@ -75,7 +75,7 @@ eval = { path = "../eval", features = ["test-support"] }
 # observation gate), which the crate alone does not enable for its own tests.
 workbench-host = { path = ".", features = ["test-support"] }
 workbench-authority = { path = "../workbench-authority", features = ["test-support"] }
-runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test-support"] }
+runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test-support", "test-support"] }
 test-socket-dir = { path = "../test-socket-dir" }
 test-support = { path = "../test-support" }
 storage = { path = "../storage", features = ["test-support"] }

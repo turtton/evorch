@@ -72,6 +72,25 @@ pub(crate) struct AdmissionSnapshot {
 }
 
 impl Admission {
+    /// A record that is already settled with `error`, for a run that was never reserved.
+    fn settled(
+        parent: Option<RunId>,
+        execution: Arc<ExecutionControl>,
+        error: RuntimeError,
+    ) -> Self {
+        let (_completion, result) = watch::channel(Some(Err(error)));
+        Self {
+            queued: None,
+            parent,
+            lane_root: false,
+            cancelled: execution.cancelled(),
+            execution,
+            provider_refused: false,
+            completion: None,
+            result,
+        }
+    }
+
     pub(super) fn proves_unregistered_refusal(&self, execution: &Arc<ExecutionControl>) -> bool {
         self.provider_refused
             && Arc::ptr_eq(&self.execution, execution)
@@ -425,7 +444,8 @@ impl AgentRuntime {
         review_seed: Option<ReviewSeed>,
         execution: Arc<ExecutionControl>,
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
-    ) -> RunId {
+    ) -> Result<RunId, RuntimeError> {
+        let initial_prompt_id = config.initial_prompt_id.clone();
         let mut admissions = self
             .shared
             .admissions
@@ -440,8 +460,25 @@ impl AgentRuntime {
         let cancelled = admissions.get(&run_id).is_some_and(|admission| {
             Arc::ptr_eq(&admission.execution, &execution) && admission.cancelled
         });
-        if !cancelled {
-            self.register_run(
+        let outcome = if cancelled {
+            self.end_intent(
+                run_id,
+                &execution.publication().incarnation(),
+                if matches!(*execution.cancel_tx.borrow(), RunInterrupt::Cancel) {
+                    crate::quiesce::StopReason::Cancelled
+                } else {
+                    crate::quiesce::StopReason::OperatorStopped
+                },
+            );
+            self.drop_unstarted_host_input(run_id, initial_prompt_id.as_deref());
+            drop(continuation);
+            Err(RuntimeError::RunTerminated {
+                run_id: run_id.to_string(),
+            })
+        } else {
+            // A refusal drops its continuation inside this call, under I and A,
+            // which restores an armed reservation exactly like the cancelled arm.
+            let registered = self.register_run(
                 run_id,
                 parent,
                 role,
@@ -453,32 +490,37 @@ impl AgentRuntime {
                 intents,
                 &admissions,
             );
-        } else {
-            self.end_intent(
-                run_id,
-                &execution.publication().incarnation(),
-                if matches!(*execution.cancel_tx.borrow(), RunInterrupt::Cancel) {
-                    crate::quiesce::StopReason::Cancelled
-                } else {
-                    crate::quiesce::StopReason::OperatorStopped
-                },
-            );
-            self.drop_unstarted_host_input(run_id, config.initial_prompt_id.as_deref());
-            drop(continuation);
-        }
+            if registered.is_err() {
+                self.drop_unstarted_host_input(run_id, initial_prompt_id.as_deref());
+                if intents
+                    .get(&run_id)
+                    .and_then(|intent| intent.execution.as_ref())
+                    .is_some_and(|current| Arc::ptr_eq(current, &execution))
+                {
+                    self.end_intent(
+                        run_id,
+                        &execution.publication().incarnation(),
+                        crate::quiesce::StopReason::Terminal,
+                    );
+                }
+            }
+            registered
+        };
+        let published = outcome.clone().map(|_| ());
         if let Some(admission) = admissions.get_mut(&run_id)
             && Arc::ptr_eq(&admission.execution, &execution)
-            && let Some(completion) = admission.completion.take()
         {
-            completion.send_replace(Some(if cancelled {
-                Err(RuntimeError::RunTerminated {
-                    run_id: run_id.to_string(),
-                })
-            } else {
-                Ok(())
-            }));
+            if let Some(completion) = admission.completion.take() {
+                completion.send_replace(Some(published));
+            }
+        } else if let Err(error) = &outcome {
+            // Never reserved: leave this execution's refusal observable.
+            admissions.insert(
+                run_id,
+                Admission::settled(parent, Arc::clone(&execution), error.clone()),
+            );
         }
-        run_id
+        outcome
     }
 
     // The synchronous API reserves an ID; only successful admission registers a run.
@@ -634,8 +676,11 @@ impl AgentRuntime {
                     run_id: run_id.to_string(),
                 });
             }
+            let initial_prompt_id = config.initial_prompt_id.clone();
             if admitted.is_ok() {
-                runtime.register_run(
+                // A refusal drops the continuation inside this call, under I and
+                // A, restoring an armed reservation as the arm below does.
+                if let Err(error) = runtime.register_run(
                     run_id,
                     parent,
                     role,
@@ -646,7 +691,10 @@ impl AgentRuntime {
                     Arc::clone(&execution),
                     &intents,
                     &admissions,
-                );
+                ) {
+                    runtime.drop_unstarted_host_input(run_id, initial_prompt_id.as_deref());
+                    admitted = Err(error);
+                }
             } else {
                 if provider_refused
                     && let Some(admission) = admissions.get_mut(&run_id)
@@ -693,6 +741,11 @@ impl AgentRuntime {
                     None => crate::quiesce::StopReason::Terminal,
                 };
                 runtime.end_intent(run_id, &execution.publication().incarnation(), reason);
+            }
+            // Nothing registered for this execution, whatever refused it, so its
+            // scratch use ends here; another generation's use is not touched.
+            if admitted.is_err() {
+                runtime.release_scratch_execution(run_id, &execution.publication().incarnation());
             }
             #[cfg(test)]
             if admitted.is_ok() {

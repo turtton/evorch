@@ -269,7 +269,7 @@ fn same_tools(saved: &[String]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use serde_json::json;
@@ -277,10 +277,10 @@ mod tests {
     use super::*;
     use crate::ExecutionPolicy;
 
-    const THREAD: &str = "thread-intake";
+    pub(crate) const THREAD: &str = "thread-intake";
 
     /// Current only while `0` is set and only for the one intake thread.
-    struct Authority(AtomicBool);
+    pub(crate) struct Authority(pub(crate) AtomicBool);
 
     impl DiscordIntakeAuthority for Authority {
         fn is_current(&self, claim: IntakeClaim<'_>) -> bool {
@@ -292,7 +292,7 @@ mod tests {
         IntakeGeneration::new(7, u64::from(seed))
     }
 
-    fn intake_config() -> RunConfig {
+    pub(crate) fn intake_config() -> RunConfig {
         RunConfig {
             project_root: Some("/work/project".into()),
             purpose: RunPurpose::DiscordIntake {

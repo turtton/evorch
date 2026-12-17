@@ -300,7 +300,7 @@ impl AgentRuntime {
                     execution.clone(),
                     &indexes,
                 )
-                .ok_or_else(|| error("recovery candidate was replaced"))?;
+                .map_err(|e| error(format!("recovery candidate refused: {e}")))?;
             if candidate.entry.config.project_root != source.record.project {
                 return Err(error(
                     "project binding changed while building recovery candidate",

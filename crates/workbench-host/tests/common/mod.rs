@@ -114,6 +114,20 @@ pub fn runtime_with_store_and_bus_capacity(
     (runtime, storage)
 }
 
+/// Like [`runtime_with_store`], keeping the model so a test can wait for a run to reach it.
+pub fn runtime_with_held_model(dir: &Path) -> (AgentRuntime, Arc<HeldModel>, storage::Storage) {
+    let config = storage::StorageConfig {
+        db_path: dir.join("host.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(64));
+    let model = Arc::new(HeldModel::default());
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+    (runtime, model, storage)
+}
+
 /// Another runtime over the same store, as a second incarnation of the host would be.
 pub fn runtime_on_store(dir: &Path, storage: &storage::Storage) -> AgentRuntime {
     let config = storage::StorageConfig {
