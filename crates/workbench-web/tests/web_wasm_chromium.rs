@@ -490,6 +490,20 @@ impl Fixture {
         page
     }
 
+    /// Opens the page of the wasm UI with the probe of `open` and [`FIRST_DRAW`], so that
+    /// [`first_draw`] can wait for the canvas's first draw call. With `without_webgl2` the canvas
+    /// refuses a `webgl2` context, like a browser that has none.
+    async fn open_watching_draws(&self, without_webgl2: bool) -> Page {
+        let page = self.browser.new_page("about:blank").await.unwrap();
+        page.evaluate_on_new_document(PROBE).await.unwrap();
+        page.evaluate_on_new_document(FIRST_DRAW).await.unwrap();
+        if without_webgl2 {
+            page.evaluate_on_new_document(NO_WEBGL2).await.unwrap();
+        }
+        page.goto(format!("{}/", self.base)).await.unwrap();
+        page
+    }
+
     /// Opens the page at `hash` (`#/t/thr-1`), with the probe installed.
     async fn open_at(&self, hash: &str) -> Page {
         let page = self.browser.new_page("about:blank").await.unwrap();
@@ -738,6 +752,48 @@ async fn shot(page: Page) -> Vec<u8> {
     .unwrap()
 }
 
+/// Resolves `window.__firstDraw` with the kind and the `antialias` attribute of the context that
+/// makes the first draw call on the page's canvas: the page's own notification, so a test does
+/// not poll for a paint.
+const FIRST_DRAW: &str = r##"
+window.__firstDraw = new Promise((resolve) => {
+  for (const Kind of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+    if (!Kind) continue;
+    for (const name of ["drawElements", "drawArrays"]) {
+      const native = Kind.prototype[name];
+      Kind.prototype[name] = function (...args) {
+        if (this.canvas.id === "evorch-canvas") {
+          resolve({
+            webgl2: typeof WebGL2RenderingContext !== "undefined" && this instanceof WebGL2RenderingContext,
+            antialias: this.getContextAttributes().antialias,
+          });
+        }
+        return native.apply(this, args);
+      };
+    }
+  }
+});
+"##;
+
+/// A browser without WebGL2: the canvas answers `getContext("webgl2")` with `null`.
+const NO_WEBGL2: &str = r##"
+(() => {
+  const get = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+    return kind === "webgl2" ? null : get.call(this, kind, ...rest);
+  };
+})();
+"##;
+
+/// Waits for the first draw call on the canvas (see [`FIRST_DRAW`]).
+async fn first_draw(page: &Page) -> Value {
+    page.evaluate("window.__firstDraw")
+        .await
+        .unwrap()
+        .into_value()
+        .unwrap()
+}
+
 /// Waits until the canvas of the page shows something: its screenshot is larger than that of the
 /// same page whose scripts did not run. Returns the two sizes.
 async fn painted(browser: &Browser, base: &str, page: &Page) -> (usize, usize) {
@@ -780,25 +836,29 @@ async fn blank_size(browser: &Browser, base: &str) -> usize {
 async fn the_wasm_page_starts_under_the_policy_and_connects() {
     let fixture = Fixture::start(|_| {}, false).await;
     let started = std::time::Instant::now();
-    let page = fixture.open().await;
-    fixture
-        .until("the subscription", |backend| backend.subscribes() == 1)
-        .await;
-    fixture
-        .until("the snapshot is installed", |backend| {
-            backend.count("query:") >= 1
-        })
-        .await;
-    // Navigation to the first snapshot on loopback (polled every 100 ms), for the size report.
+    let page = fixture.open_watching_draws(false).await;
+    // The page asks its first query only after the subscription has been made; the backend
+    // notifies each request it records.
+    fixture.backend.wait_for_requests("query:", 1).await;
+    assert_eq!(
+        fixture.backend.subscribes(),
+        1,
+        "a query came before the subscription"
+    );
+    // Navigation to the first query on loopback, for the size report.
     eprintln!(
-        "wasm page: first snapshot after {} ms",
+        "wasm page: first query after {} ms",
         started.elapsed().as_millis()
     );
-    let (drawn, empty) = painted(&fixture.browser, &fixture.base, &page).await;
+    // The first draw call on the canvas names the context eframe really draws with: WebGL2 (no
+    // fallback to WebGL1 is accepted here) and made without MSAA (`create_context_without_msaa`).
+    let drawn = first_draw(&page).await;
     assert_eq!(problems(&page).await, json!([]));
-    assert!(
-        drawn > empty + empty / 2,
-        "the canvas shows nothing: {drawn} bytes against {empty} for the blank page"
+    assert_eq!(drawn["webgl2"], json!(true), "the canvas draws on {drawn}");
+    assert_eq!(
+        drawn["antialias"],
+        json!(false),
+        "the canvas draws on {drawn}"
     );
     assert_eq!(fixture.backend.subscribes(), 1);
     assert_eq!(fixture.backend.resumed(), 0);
@@ -818,6 +878,25 @@ async fn the_wasm_page_starts_under_the_policy_and_connects() {
     )
     .await;
     assert_eq!(icon_type, "image/svg+xml");
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a browser without WebGL2 (the canvas refuses a `webgl2` context)
+// When: the wasm page starts
+// Then: eframe draws on a WebGL1 context that was made without MSAA too
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn the_wasm_page_without_webgl2_draws_on_a_context_without_msaa() {
+    let fixture = Fixture::start(|_| {}, false).await;
+    let page = fixture.open_watching_draws(true).await;
+    let drawn = first_draw(&page).await;
+    assert_eq!(drawn["webgl2"], json!(false), "the canvas draws on {drawn}");
+    assert_eq!(
+        drawn["antialias"],
+        json!(false),
+        "the canvas draws on {drawn}"
+    );
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }
