@@ -74,6 +74,16 @@ pub(crate) struct RestoredState {
     pub(crate) cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
 }
 
+/// What the saved raw history of a restored run says about offering it video reading. A run
+/// that has no saved history yet is eligible.
+pub(crate) fn video_history_of(
+    state: Option<&RestoredState>,
+) -> providers::message::video::HistoryVideo {
+    state.map_or(providers::message::video::HistoryVideo::Eligible, |state| {
+        providers::message::video::classify_history(&state.messages)
+    })
+}
+
 impl RestoredState {
     pub(crate) fn attach_to(
         self,

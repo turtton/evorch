@@ -336,6 +336,7 @@ async fn compact_restart(
 fn agent_invocation(state: &LoopState) -> crate::AgentInvocationContext {
     crate::AgentInvocationContext {
         summary_stage: Default::default(),
+        video_history: providers::message::video::classify_history(&state.context.messages),
         sdk_boundary: None,
         attempts: None,
         turn: Some(state.turn.clone()),
@@ -873,6 +874,7 @@ pub(crate) async fn compact_candidate(
         purpose: event_bus::RequestPurpose::Compaction,
         cache_observation: None,
         summary_stage: crate::SummaryStage::Whole,
+        video_history: providers::message::video::classify_history(&state.context.messages),
     };
     let official = if idle_compaction || sdk {
         // The provider-side compaction would send the cut alone and an opaque result
@@ -1381,6 +1383,7 @@ pub(crate) async fn prepare_model_switch(
     }
     let invocation = crate::AgentInvocationContext {
         summary_stage: Default::default(),
+        video_history: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         btw: None,

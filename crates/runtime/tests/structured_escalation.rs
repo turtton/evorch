@@ -665,6 +665,7 @@ async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() 
     let (runtime, ctx) = inspection_run(harness.model.clone()).await;
     let invocation = AgentInvocationContext {
         summary_stage: Default::default(),
+        video_history: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         review_basis: None,

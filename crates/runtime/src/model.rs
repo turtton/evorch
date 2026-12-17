@@ -117,6 +117,11 @@ pub struct AgentInvocationContext {
     /// Which models a summary request may use. Only read for a summary without a model preference.
     #[doc(hidden)]
     pub summary_stage: SummaryStage,
+    /// What the run's raw history says about offering native video reading, for the requests
+    /// that send the run's history. Never stored; the default is the history nobody classified,
+    /// which gets neither the declaration nor a projection.
+    #[doc(hidden)]
+    pub video_history: providers::message::video::HistoryVideo,
 }
 
 /// What a host-summary boundary is staged for: the run's next Agent request as the checkpoint will
@@ -1030,6 +1035,7 @@ mod tests {
 
         let invocation = AgentInvocationContext {
             summary_stage: Default::default(),
+            video_history: Default::default(),
             sdk_boundary: None,
             model_system_destination: None,
             review_basis: None,

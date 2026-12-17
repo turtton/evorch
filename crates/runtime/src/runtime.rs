@@ -2652,6 +2652,7 @@ impl AgentRuntime {
                 if model.requires_admission() {
                     let invocation = crate::AgentInvocationContext { sdk_boundary: None,
             summary_stage: Default::default(),
+            video_history: Default::default(),
                         model_system_destination: None,
                         btw: None,
                         attempts: None,

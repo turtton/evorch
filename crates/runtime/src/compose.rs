@@ -29,6 +29,7 @@ mod image_generation;
 mod images;
 mod initial_selection;
 mod output_limits;
+pub mod video;
 pub use initial_selection::InitialProviderSelection;
 pub(crate) mod provider_capacity;
 mod stage_scan;
@@ -795,7 +796,7 @@ impl RoutedModel {
                 .capability_support(base_model_id, Capability::ToolCalling),
             CapabilitySupport::Unsupported
         );
-        let tools = if model_allows_tools && client.capabilities().tool_use {
+        let mut tools = if model_allows_tools && client.capabilities().tool_use {
             let edit_tool = crate::edit_tools::selection(
                 true,
                 Some(provider.profile.edit_tool_for(&route.model_id)),
@@ -808,13 +809,29 @@ impl RoutedModel {
         let accepts_images = self
             .accepts_images(request.after, &route.profile, base_model_id)
             .await;
+        crate::tool_input_secret::check_messages(
+            request.after.iter().enumerate(),
+            crate::tool_input_secret::Boundary::Request,
+        )?;
+        let projected = video::shape(
+            &video::RequestFacts {
+                protocol: provider.profile.api_protocol,
+                wire_model: base_model_id,
+                purpose: event_bus::RequestPurpose::Agent,
+                benchmark: false,
+                history: request.invocation.video_history,
+            },
+            &mut tools,
+            request.after,
+        )?;
+        let after = projected.as_deref().unwrap_or(request.after);
         let chat = ChatRequest {
             sdk_boundary: None,
             tool_choice: None,
             responses_replay: Some(replay_metadata(&route)),
             output_schema: None,
             model: base_model_id.to_owned(),
-            messages: images::for_model(request.after, &tools, accepts_images),
+            messages: images::for_model(after, &tools, accepts_images),
             tools,
             temperature: generation.temperature,
             max_tokens: self
@@ -1520,7 +1537,7 @@ impl RoutedModel {
                 Some(provider.profile.edit_tool_for(&route.model_id)),
             )
             .expect("resolved provider has an edit interface");
-            let tools = if model_allows_tools && client.capabilities().tool_use {
+            let mut tools = if model_allows_tools && client.capabilities().tool_use {
                 crate::edit_tools::narrow(tools, edit_tool)
             } else {
                 Vec::new()
@@ -1559,6 +1576,24 @@ impl RoutedModel {
             let accepts_images = self
                 .accepts_images(messages, &route.profile, base_model_id)
                 .await;
+            // The structure of what the run holds is checked before any projection: a native
+            // call's input is text once it is projected and would escape the check.
+            crate::tool_input_secret::check_messages(
+                messages.iter().enumerate(),
+                crate::tool_input_secret::Boundary::Request,
+            )?;
+            let projected = video::shape(
+                &video::RequestFacts {
+                    protocol: provider.profile.api_protocol,
+                    wire_model: base_model_id,
+                    purpose: invocation.purpose,
+                    benchmark: benchmark.is_some(),
+                    history: invocation.video_history,
+                },
+                &mut tools,
+                messages,
+            )?;
+            let messages = projected.as_deref().unwrap_or(messages);
             let mut request = ChatRequest {
                 // Offered to the first attempt of the invocation only, and only to the SDK backend.
                 sdk_boundary: (invocation.purpose == event_bus::RequestPurpose::Agent)
@@ -1601,10 +1636,6 @@ impl RoutedModel {
                         }),
                 }),
             };
-            crate::tool_input_secret::check_messages(
-                request.messages.iter().enumerate(),
-                crate::tool_input_secret::Boundary::Request,
-            )?;
             let scope = client
                 .resolve_responses_scope(&provider.auth, &request)
                 .await
@@ -2372,7 +2403,7 @@ impl AgentModel for RoutedModel {
                 .capability_support(base_model_id, Capability::ToolCalling),
             CapabilitySupport::Unsupported
         );
-        let tools = if model_allows_tools && client.capabilities().tool_use {
+        let mut tools = if model_allows_tools && client.capabilities().tool_use {
             crate::edit_tools::narrow(tools, provider.profile.edit_tool_for(&route.model_id))
         } else {
             Vec::new()
@@ -2380,6 +2411,23 @@ impl AgentModel for RoutedModel {
         let accepts_images = self
             .accepts_images(messages, &route.profile, base_model_id)
             .await;
+        crate::tool_input_secret::check_messages(
+            instructions.iter().chain(messages).enumerate(),
+            crate::tool_input_secret::Boundary::Compaction,
+        )?;
+        // A compaction never carries the declaration: its history is projected for any member.
+        let projected = video::shape(
+            &video::RequestFacts {
+                protocol: provider.profile.api_protocol,
+                wire_model: base_model_id,
+                purpose: event_bus::RequestPurpose::Compaction,
+                benchmark: false,
+                history: invocation.video_history,
+            },
+            &mut tools,
+            messages,
+        )?;
+        let messages = projected.as_deref().unwrap_or(messages);
         let mut request = ChatRequest {
             sdk_boundary: None,
             tool_choice: None,
@@ -2403,10 +2451,6 @@ impl AgentModel for RoutedModel {
                 cache_observation: None,
             }),
         };
-        crate::tool_input_secret::check_messages(
-            instructions.iter().chain(&request.messages).enumerate(),
-            crate::tool_input_secret::Boundary::Compaction,
-        )?;
         let scope = provider
             .client
             .resolve_responses_scope(&provider.auth, &request)

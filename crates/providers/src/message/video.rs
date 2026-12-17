@@ -565,8 +565,216 @@ pub fn textualize_batches(
         .collect())
 }
 
+/// What a run's raw history says about offering native video reading to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryVideo {
+    /// No call under a reserved name came before the first video reference (or there is
+    /// neither): a member that can read video is offered the declaration, any other member
+    /// gets the text projection of [`project_for_unsupported_member`].
+    Eligible,
+    /// An ordinary call under a reserved name was made before any video was read, as before
+    /// this feature existed: nothing is declared and nothing is projected, so the wire is the
+    /// one the run always had. This is also the value of a history nobody classified.
+    #[default]
+    Unavailable,
+}
+
+fn has_video_part(message: &Message) -> bool {
+    message.content.iter().any(|block| match block {
+        ContentBlock::ToolResult { content, .. } => content
+            .iter()
+            .any(|part| matches!(part, ToolResultContent::Video { .. })),
+        _ => false,
+    })
+}
+
+/// Whether a result of `raw` holds a typed reference to a video the host opened. Only the
+/// host creates one, when `read` opened a video file.
+#[must_use]
+pub fn has_video_reference(raw: &[Message]) -> bool {
+    raw.iter().any(has_video_part)
+}
+
+/// Classifies a run from its whole raw history, not from a window of it: the first of an
+/// ordinary call under a reserved name and a typed video reference decides. A pure function.
+#[must_use]
+pub fn classify_history(raw: &[Message]) -> HistoryVideo {
+    for message in raw {
+        if has_video_part(message) {
+            return HistoryVideo::Eligible;
+        }
+        if tool_uses(message).any(|(_, name, _)| is_reserved_name(name)) {
+            return HistoryVideo::Unavailable;
+        }
+    }
+    HistoryVideo::Eligible
+}
+
+fn native_call_text(id: &str, input: &Value) -> ContentBlock {
+    ContentBlock::Text {
+        text: format!("[native video call id={id}; not available to this model]\n{input}"),
+    }
+}
+
+fn native_result_text(id: &str, content: &[ToolResultContent], is_error: bool) -> ContentBlock {
+    let output = content
+        .iter()
+        .map(ToolResultContent::text_or_image_note)
+        .collect::<Vec<_>>()
+        .join("\n");
+    ContentBlock::Text {
+        text: format!("[native video result id={id} is_error={is_error}]\n{output}"),
+    }
+}
+
+/// Projects the native video calls of an [`HistoryVideo::Eligible`] history to text, for a
+/// member that cannot read video natively, and leaves every other block as it is.
+///
+/// * A reserved call becomes a text block holding its item, placed before the first tool call
+///   left in its message (at the call's place when none is left).
+/// * The results of a response's reserved calls are taken out of the messages that answer it
+///   (up to the next assistant message) and put, one text block each in the calls' order,
+///   into one new user message directly after the last other result of the same response
+///   (at the first taken result's place when there is none).
+/// * A video reference in any result becomes its note.
+///
+/// A response's range closes at the next assistant message, so a prefix that ends where a
+/// response's results end projects to a prefix of the projection. It never rewrites the
+/// canonical history and names no reserved item in what it produces.
+///
+/// # Errors
+/// [`VideoItemError::UnansweredCall`] for a reserved call no result answers.
+pub fn project_for_unsupported_member(
+    messages: &[Message],
+) -> Result<Vec<Message>, VideoItemError> {
+    let mut work = messages.to_vec();
+    let assistants: Vec<usize> = work
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message.role == Role::Assistant
+                && tool_uses(message).any(|(_, name, _)| is_reserved_name(name))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    // From the last response to the first, so a change never shifts a position still to come.
+    for &index in assistants.iter().rev() {
+        let calls: Vec<(String, Value)> = tool_uses(&work[index])
+            .filter(|(_, name, _)| is_reserved_name(name))
+            .map(|(id, _, input)| (id.to_owned(), input.clone()))
+            .collect();
+        let other_ids: BTreeSet<String> = tool_uses(&work[index])
+            .filter(|(_, name, _)| !is_reserved_name(name))
+            .map(|(id, _, _)| id.to_owned())
+            .collect();
+        let end = work[index + 1..]
+            .iter()
+            .position(|message| message.role == Role::Assistant)
+            .map_or(work.len(), |offset| index + 1 + offset);
+
+        let mut answers: BTreeMap<String, (Vec<ToolResultContent>, bool)> = BTreeMap::new();
+        let mut first_taken = None;
+        let mut last_other = None;
+        for position in index + 1..end {
+            let message = &mut work[position];
+            let before = message.content.len();
+            let mut kept = Vec::with_capacity(before);
+            for block in std::mem::take(&mut message.content) {
+                match block {
+                    ContentBlock::ToolResult {
+                        tool_call_id,
+                        content,
+                        is_error,
+                    } if calls.iter().any(|(id, _)| *id == tool_call_id) => {
+                        first_taken.get_or_insert(position);
+                        answers.entry(tool_call_id).or_insert((content, is_error));
+                    }
+                    other => {
+                        if matches!(&other, ContentBlock::ToolResult { tool_call_id, .. }
+                            if other_ids.contains(tool_call_id))
+                        {
+                            last_other = Some(position);
+                        }
+                        kept.push(other);
+                    }
+                }
+            }
+            message.content = kept;
+        }
+        let mut results = Vec::with_capacity(calls.len());
+        for (id, _) in &calls {
+            let (content, is_error) =
+                answers
+                    .get(id)
+                    .ok_or_else(|| VideoItemError::UnansweredCall {
+                        call_id: id.clone(),
+                    })?;
+            results.push(native_result_text(id, content, *is_error));
+        }
+        let results = Message {
+            role: Role::User,
+            content: results,
+        };
+        // Where the new message goes, in `work` before any emptied message is dropped.
+        let at = match (last_other, first_taken) {
+            (Some(position), _) => position + 1,
+            (None, Some(position)) if work[position].content.is_empty() => position,
+            (None, Some(position)) => position + 1,
+            (None, None) => end,
+        };
+        work.insert(at, results);
+        // Messages the results left empty go; the new one is never empty.
+        let mut position = end + 1;
+        while position > index + 1 {
+            position -= 1;
+            if work[position].content.is_empty() {
+                work.remove(position);
+            }
+        }
+
+        // The calls themselves.
+        let message = &mut work[index];
+        let mut kept = Vec::with_capacity(message.content.len());
+        let mut texts = Vec::with_capacity(calls.len());
+        let mut first_native = None;
+        for block in std::mem::take(&mut message.content) {
+            match &block {
+                ContentBlock::ToolUse { id, name, input } if is_reserved_name(name) => {
+                    first_native.get_or_insert(kept.len());
+                    texts.push(native_call_text(id, input));
+                }
+                _ => kept.push(block),
+            }
+        }
+        let place = kept
+            .iter()
+            .position(|block| matches!(block, ContentBlock::ToolUse { .. }))
+            .or(first_native)
+            .unwrap_or(kept.len());
+        kept.splice(place..place, texts);
+        message.content = kept;
+    }
+    for message in &mut work {
+        for block in &mut message.content {
+            if let ContentBlock::ToolResult { content, .. } = block {
+                for part in content.iter_mut() {
+                    if matches!(part, ToolResultContent::Video { .. }) {
+                        *part = ToolResultContent::Text {
+                            text: part.text_or_image_note().into_owned(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    Ok(work)
+}
+
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod converter_tests;
+
+#[cfg(test)]
+mod projection_tests;

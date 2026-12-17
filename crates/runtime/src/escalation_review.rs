@@ -761,6 +761,7 @@ impl QuickModelReviewer {
         ];
         let invocation = AgentInvocationContext {
             summary_stage: Default::default(),
+            video_history: Default::default(),
             sdk_boundary: None,
             model_system_destination: None,
             review_basis: None,

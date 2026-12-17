@@ -543,6 +543,7 @@ async fn complete_with(
                 purpose,
                 cache_observation: None,
                 summary_stage: Default::default(),
+                video_history: Default::default(),
             },
             Role::Worker,
             messages,

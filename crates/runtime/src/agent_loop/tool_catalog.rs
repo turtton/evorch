@@ -85,8 +85,14 @@ pub(crate) fn permissive_visible_specs(
 /// standard/host tools; MCP tools are registered only in disposable run forks.
 /// Preserve registry order and overlay exact provider-visible projections (run_js
 /// hints, delegate context, edit selection). Hidden builtins retain raw schemas.
+///
+/// The native video declaration closes the catalog: this build compiles it, and it is
+/// what makes a build that adds it a build whose tools can differ on the wire.
 pub(crate) fn builtin_catalog(base: &tools::ToolExecutor, effective: &[ToolSpec]) -> Vec<ToolSpec> {
-    overlay_builtin_catalog(super::tool_calls::standard_tool_specs(base), effective)
+    let mut catalog =
+        overlay_builtin_catalog(super::tool_calls::standard_tool_specs(base), effective);
+    catalog.push(providers::message::video::declaration());
+    catalog
 }
 /// Both live-build and fixture factories overlay through this exact projection.
 pub(crate) fn overlay_builtin_catalog(raw: Vec<ToolSpec>, effective: &[ToolSpec]) -> Vec<ToolSpec> {
