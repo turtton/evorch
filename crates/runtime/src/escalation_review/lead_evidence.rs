@@ -41,6 +41,7 @@ impl LeadEntry {
 #[derive(Debug, Clone)]
 pub(super) struct LeadRead {
     thread_id: String,
+    thread_root_run_id: String,
     root_run_id: String,
     entries: Vec<LeadEntry>,
 }
@@ -125,6 +126,7 @@ impl LeadRead {
             hasher.update(text.as_bytes());
         };
         part(&self.thread_id);
+        part(&self.thread_root_run_id);
         part(&self.root_run_id);
         for entry in &self.entries {
             part(&entry.evidence_id);
@@ -271,6 +273,7 @@ pub(super) fn read(store: &RunStore, lane: &LaneBriefEvidence) -> Result<LeadRea
         .collect();
     Ok(LeadRead {
         thread_id: thread_id.to_owned(),
+        thread_root_run_id: root,
         root_run_id: evidence.root_run_id,
         entries,
     })
@@ -321,6 +324,7 @@ mod tests {
     fn read_of(entries: Vec<LeadEntry>) -> LeadRead {
         LeadRead {
             thread_id: "lead".into(),
+            thread_root_run_id: "run-root".into(),
             root_run_id: "run-root".into(),
             entries,
         }

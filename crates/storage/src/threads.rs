@@ -6,7 +6,9 @@
 //! and the runtime records the threads it starts or branches with
 //! [`StorageHandle::upsert_thread_runtime`](crate::StorageHandle::upsert_thread_runtime).
 //! Both write the same rows column by column: a value the host wrote is never
-//! replaced by the runtime, and `None` never erases a stored value.
+//! replaced by the runtime, and `None` never erases a stored value. The one
+//! exception is `root_run_id`, the current conversation root: only the runtime
+//! knows it, so its value replaces the stored one even on a row the host mirrored.
 //!
 //! A run belongs to a thread through `thread_runs`, which saving a run context
 //! keeps current. Runs saved before that table existed are still resolved by

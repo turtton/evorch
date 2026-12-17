@@ -91,7 +91,12 @@ fn upsert_sql(writer: ThreadWriter) -> String {
         .iter()
         .map(|column| {
             let merged = merge.replace("{c}", column);
-            if *column == "lineage_kind" {
+            if *column == "root_run_id" && writer == ThreadWriter::Runtime {
+                // The runtime alone knows which run now roots a thread; the host mirror never
+                // supplies it. A thread the sidebar already projected must still follow its
+                // conversation to a new root, or readers of the stored root go stale.
+                "root_run_id = COALESCE(excluded.root_run_id, threads.root_run_id)".to_owned()
+            } else if *column == "lineage_kind" {
                 // A lane thread keeps its kind: the ledger owns it, not a mirror.
                 let value = merged.trim_start_matches("lineage_kind = ");
                 format!("lineage_kind = CASE WHEN threads.lineage_kind = 'lane' THEN 'lane' ELSE {value} END")

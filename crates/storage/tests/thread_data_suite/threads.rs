@@ -136,7 +136,8 @@ fn upserts_are_idempotent_and_runtime_never_overwrites_host_values() {
             ..runtime.clone()
         })
         .unwrap();
-    // Then: only the empty columns are filled, and activity never moves back.
+    // Then: only the empty columns are filled and activity never moves back, except the root:
+    // only the runtime knows the current root, so its value always lands.
     let after = database.thread("t").unwrap().unwrap();
     assert_eq!(
         (
@@ -151,7 +152,7 @@ fn upserts_are_idempotent_and_runtime_never_overwrites_host_values() {
         (
             Some("/canonical"),
             Some("Fix login"),
-            Some("run-2"),
+            Some("run-3"),
             true,
             5,
             20,
@@ -168,8 +169,10 @@ fn upserts_are_idempotent_and_runtime_never_overwrites_host_values() {
 
     // When: the host repeats its mirror.
     handle.upsert_threads_host(&[host]).unwrap();
-    // Then: the row is unchanged.
-    assert_eq!(database.thread("t").unwrap().unwrap(), after);
+    // Then: the host's own root value replaces the runtime's again and nothing else moves.
+    let mut expected = after.clone();
+    expected.root_run_id = Some("run-2".into());
+    assert_eq!(database.thread("t").unwrap().unwrap(), expected);
 }
 
 #[test]

@@ -831,3 +831,80 @@ async fn file_and_web_reviews_receive_the_lead_evidence_and_recheck_it() {
     w.chat("a newer lead input");
     assert_ne!(w.f.runtime.current_review_stamp(root), Some(stamp));
 }
+
+#[tokio::test]
+async fn a_sidebar_projected_lead_thread_that_continues_under_a_new_root_is_read_from_that_root() {
+    let mut w = World::new(brief()).await;
+    w.chat("merge #1813");
+    let lane_root = w.lane_root();
+    // The sidebar mirrors the thread without a root: the row now belongs to the host.
+    w.f.storage
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: w.thread.clone(),
+            project_id: Some("project".into()),
+            title: Some("lead".into()),
+            created_at_ns: 1,
+            updated_at_ns: 2,
+            ..Default::default()
+        }])
+        .unwrap();
+    let projected = w.store().thread(&w.thread).unwrap().unwrap();
+    assert_eq!(projected.source, storage::threads::ThreadSource::Host);
+    assert_eq!(projected.root_run_id.as_deref(), Some(w.root.as_str()));
+    let (_, before) =
+        w.f.runtime
+            .escalation_review_context(lane_root, None, None, None)
+            .unwrap();
+
+    // The same thread continues with a new root through the normal path.
+    w.f.cancel(w.lead).await;
+    let next =
+        w.f.runtime
+            .delegate_chat(
+                &w.thread,
+                Role::Orchestrator,
+                "continue".into(),
+                RunConfig {
+                    interactive: true,
+                    keep_alive: true,
+                    conversation: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    w.f.phase(next, AgentRunPhase::Waiting).await;
+    let stored = w.store().thread(&w.thread).unwrap().unwrap();
+    assert_eq!(stored.root_run_id, Some(next.to_string()));
+    assert_eq!(stored.title.as_deref(), Some("lead"));
+    assert_eq!(stored.source, storage::threads::ThreadSource::Host);
+    // The stamp taken before the change no longer holds at the re-check.
+    assert_ne!(w.f.runtime.current_review_stamp(lane_root), Some(before));
+
+    w.f.runtime
+        .send_message(next, "Merge only after the build is green".into())
+        .unwrap();
+    w.f.phase(next, AgentRunPhase::Waiting).await;
+    let model = approving(1);
+    w.decide(&model, lane_root, "inspect").await;
+    let sent = payload(&model, 0).await;
+    let inputs = texts(&lead_of(&sent)["user_inputs"]);
+    assert!(inputs.contains(&"Merge only after the build is green"));
+    // The new root continues the old one, so the thread keeps its earlier user input.
+    assert!(inputs.contains(&"merge #1813"));
+}
+
+#[tokio::test]
+async fn the_window_accepts_exactly_32_kib_and_no_more() {
+    for (extra, both_sent) in [(0, true), (1, false)] {
+        let mut w = World::new(brief()).await;
+        w.chat(&format!("{}a", "a".repeat(16 * 1024 - 1)));
+        w.chat(&format!("{}b", "b".repeat(16 * 1024 - 1 + extra)));
+        let model = approving(1);
+        w.decide(&model, w.lane_root(), "inspect").await;
+        let sent = payload(&model, 0).await;
+        let inputs = lead_of(&sent)["user_inputs"].as_array().unwrap().len();
+        assert_eq!(inputs, if both_sent { 2 } else { 1 });
+        assert_eq!(lead_of(&sent)["not_shown_older"], w.stored().len() - inputs);
+    }
+}
