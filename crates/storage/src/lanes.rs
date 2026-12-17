@@ -359,7 +359,7 @@ impl crate::Database {
 
     /// The detached lanes (no lead manages them now) that `lead_thread_id` can find again,
     /// in lane ID order: those opened from it, and those it managed last (the lead of the
-    /// most recent reattach, taken from the management receipts). A lane moved from A to B
+    /// most recent reattach or move, taken from the management receipts). A lane moved from A to B
     /// and detached there is found from B (and still from A, its origin). A read-only
     /// scan, so a client can find a detached lane again.
     ///

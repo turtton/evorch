@@ -305,19 +305,19 @@ pub(crate) fn collection_view(
         .collect()
 }
 
-/// The lead of the lane's most recent reattach (NULL when it was never reattached), from the
+/// The lead of the lane's most recent reattach or move (NULL when it never had either), from the
 /// management receipts. Correlated with the `lanes` row of the enclosing query.
-const LAST_REATTACH_LEAD: &str = "SELECT json_extract(r.request_json, \
+const LAST_ASSIGNED_LEAD: &str = "SELECT json_extract(r.request_json, \
         '$.action.payload.lead_thread_id') FROM lane_management_receipts r \
      WHERE r.lane_id = lanes.lane_id \
-       AND json_extract(r.request_json, '$.action.type') = 'reattach' \
+       AND json_extract(r.request_json, '$.action.type') IN ('reattach', 'move') \
      ORDER BY r.created_at_ns DESC, r.rowid DESC LIMIT 1";
 
 /// The leads that find `lane_id` again once it is detached: its origin thread and the lead of
 /// its latest reattach (see [`detached_lanes_for`]).
 pub(crate) fn lane_finders(conn: &Connection, lane_id: &str) -> Result<Vec<String>, StorageError> {
     let mut statement = conn.prepare(&format!(
-        "SELECT origin_thread_id, ({LAST_REATTACH_LEAD}) FROM lanes WHERE lane_id = ?1"
+        "SELECT origin_thread_id, ({LAST_ASSIGNED_LEAD}) FROM lanes WHERE lane_id = ?1"
     ))?;
     let row: Option<(String, Option<String>)> = statement
         .query_row([lane_id], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -337,7 +337,7 @@ pub(crate) fn detached_lanes_for(
 ) -> Result<Vec<LaneRecord>, StorageError> {
     let mut statement = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM lanes WHERE lead_thread_id IS NULL AND {LIVE} AND \
-         (origin_thread_id = ?1 OR ?1 = ({LAST_REATTACH_LEAD})) ORDER BY lane_id"
+         (origin_thread_id = ?1 OR ?1 = ({LAST_ASSIGNED_LEAD})) ORDER BY lane_id"
     ))?;
     statement
         .query_map([lead], from_row)?
@@ -422,12 +422,12 @@ pub(crate) fn reports(
 }
 
 /// Which management relation the lane is in: 1 from its creation, and one more for every
-/// detach and every reattach it went through (each is recorded with its own receipt, in the
+/// detach, reattach and move it went through (each is recorded with its own receipt, in the
 /// transaction that changed the lane).
 pub(crate) fn relation_epoch(conn: &Connection, lane_id: &str) -> Result<u64, StorageError> {
     let ended: i64 = conn.query_row(
         "SELECT COUNT(*) FROM lane_management_receipts WHERE lane_id = ?1 \
-         AND json_extract(request_json, '$.action.type') IN ('detach', 'reattach')",
+         AND json_extract(request_json, '$.action.type') IN ('detach', 'reattach', 'move')",
         [lane_id],
         |row| row.get(0),
     )?;

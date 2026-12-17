@@ -1,117 +1,300 @@
 use super::*;
+use crate::lane_delivery::LANE_DELIVERY_PAGE_BYTES;
+use crate::repo::lane_delivery::OutboxNotice;
 use event_bus::UserQuestion;
 use event_bus::lane::{
     LaneNotification, LaneNotificationKind, LaneNudgeState, LaneStallEpisode, QuestionResponder,
     QuestionRouting,
 };
+
+/// A decode failure of a record a strict operation must carry over is a refusal of that
+/// operation (`lane_records_unreadable`); a database failure is not damage and propagates.
+pub(super) fn strict_read<T>(result: Result<T, StorageError>) -> Result<T, StorageError> {
+    result.map_err(strict_error)
+}
+fn strict_error(error: StorageError) -> StorageError {
+    if error.is_data_decode_error() {
+        unreadable()
+    } else {
+        error
+    }
+}
+
+/// A question that now belongs to the new lead and needs a notice.
+pub(super) struct MovedQuestion {
+    question_id: String,
+    routing_revision: u64,
+}
+
+type QuestionRow = (String, String, String, bool, String, String);
+
 pub(super) fn questions(
     c: &Connection,
     old: &LaneRecord,
     new: &LaneRecord,
-) -> Result<(), StorageError> {
+    strict: bool,
+) -> Result<Vec<MovedQuestion>, StorageError> {
     use crate::repo::user_questions::NEW_FORMAT_Q;
-    let mut s=c.prepare(&format!("SELECT r.payload,q.payload FROM lane_question_routes r JOIN user_questions q ON q.id=r.question_id WHERE r.lane_id=?1 AND q.answered=0 AND q.cancelled=0 AND {NEW_FORMAT_Q} AND r.requester_run_id NOT IN (SELECT run_id FROM run_tombstones) AND r.requester_root_run_id NOT IN (SELECT run_id FROM run_tombstones) AND r.requester_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)"))?;
+    // A strict operation looks at every unanswered route of the lane (including those of
+    // an older format) so that none is passed over unseen; the others skip what the page
+    // readers skip.
+    let format_filter = if strict {
+        String::new()
+    } else {
+        format!("AND {NEW_FORMAT_Q}")
+    };
+    let mut s=c.prepare(&format!("SELECT r.question_id,r.lane_id,q.id,({NEW_FORMAT_Q}),r.payload,q.payload FROM lane_question_routes r JOIN user_questions q ON q.id=r.question_id WHERE r.lane_id=?1 AND q.answered=0 AND q.cancelled=0 {format_filter} AND r.requester_run_id NOT IN (SELECT run_id FROM run_tombstones) AND r.requester_root_run_id NOT IN (SELECT run_id FROM run_tombstones) AND r.requester_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)"))?;
     let rows = s
         .query_map([&old.lane_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok::<QuestionRow, _>((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (route, q) in rows {
-        let mut route: QuestionRouting = parse(&route)?;
-        let mut q: UserQuestion = parse(&q)?;
+        .collect::<Result<Vec<_>, _>>();
+    let rows = if strict {
+        strict_read(rows.map_err(Into::into))?
+    } else {
+        rows?
+    };
+    let mut decoded = Vec::with_capacity(rows.len());
+    for (route_id, lane_id, question_id, current_format, route, q) in rows {
+        let (route, q): (QuestionRouting, UserQuestion) = if strict {
+            if !current_format {
+                return Err(unreadable());
+            }
+            let route: QuestionRouting = strict_read(parse(&route))?;
+            let q: UserQuestion = strict_read(parse(&q))?;
+            // The row, not its payload, says which row this is.
+            if route.question_id != route_id || route.lane_id != lane_id || q.id != question_id {
+                return Err(unreadable());
+            }
+            // Nothing may be done to part of a group.
+            match crate::repo::user_questions::group_members(c, &q.group_id) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(unreadable()),
+                Err(e) => return Err(strict_error(e)),
+            }
+            (route, q)
+        } else {
+            (parse(&route)?, parse(&q)?)
+        };
+        decoded.push((route_id, question_id, route, q));
+    }
+    let mut moved = Vec::new();
+    for (route_id, question_id, mut route, mut q) in decoded {
+        let moves_to_new_lead = new.policy.is_managed()
+            && new.lead_thread_id != old.lead_thread_id
+            && matches!(&route.responder, QuestionResponder::Lead { thread_id }
+                if Some(thread_id) == old.lead_thread_id.as_ref());
         // A lead manages the lane under Attached and Summary: a pending lead question
         // stays the lead's through a switch between them, and only a lane that
-        // leaves lead management falls back to the user.
+        // leaves lead management falls back to the user. A question for the user stays
+        // the user's wherever the lane goes.
         if matches!(route.responder, QuestionResponder::Lead { .. }) && !new.policy.is_managed() {
             route.responder = QuestionResponder::User;
-            route.routing_revision = route
-                .routing_revision
-                .checked_add(1)
-                .ok_or(StorageError::OutOfRange("routing revision"))?;
+            route.routing_revision = bump(route.routing_revision)?;
+        } else if moves_to_new_lead && let Some(lead) = &new.lead_thread_id {
+            route.responder = QuestionResponder::Lead {
+                thread_id: lead.clone(),
+            };
+            route.routing_revision = bump(route.routing_revision)?;
         }
         route.management_revision = new.management_revision;
         q.responder = Some(route.responder.clone());
         q.routing_revision = route.routing_revision;
         q.management_revision = Some(route.management_revision);
+        if moves_to_new_lead {
+            // The new lead lists it in its first page slot, which must hold it.
+            if crate::repo::lane_delivery::question_page_first_slot_bytes(&q)?
+                > LANE_DELIVERY_PAGE_BYTES - 1024
+            {
+                return Err(err(LaneManagementError::QuestionExceedsPageBytes));
+            }
+            moved.push(MovedQuestion {
+                question_id: question_id.clone(),
+                routing_revision: route.routing_revision,
+            });
+        }
         let responder = match &route.responder {
             QuestionResponder::Lead { thread_id } => Some(thread_id.as_str()),
             _ => None,
         };
-        c.execute("UPDATE lane_question_routes SET responder_thread_id=?2,management_revision=?3,routing_revision=?4,payload=?5 WHERE question_id=?1",params![route.question_id,responder,route.management_revision,route.routing_revision,json(&route)?])?;
+        c.execute("UPDATE lane_question_routes SET responder_thread_id=?2,management_revision=?3,routing_revision=?4,payload=?5 WHERE question_id=?1",params![route_id,responder,route.management_revision,route.routing_revision,json(&route)?])?;
         c.execute(
             "UPDATE user_questions SET payload=?2 WHERE id=?1",
-            params![q.id, json(&q)?],
+            params![question_id, json(&q)?],
         )?;
     }
-    Ok(())
+    Ok(moved)
 }
+fn bump(revision: u64) -> Result<u64, StorageError> {
+    revision
+        .checked_add(1)
+        .ok_or(StorageError::OutOfRange("routing revision"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Restamp,
+    Retire,
+}
+/// What happens to a pending notice when the relation changes. Decided from the row's
+/// columns alone, so a payload that no longer decodes cannot block a retirement.
+fn retain(event_kind: &str, destination: &str, new: &LaneRecord, same_lead: bool) -> Fate {
+    let to_lane = destination == new.thread_id;
+    let to_lead = new.lead_thread_id.as_deref() == Some(destination);
+    match event_kind {
+        // Accepted instructions outlive the lead relation: they are the lead's
+        // already-committed words to this lane, delivered once and in order.
+        "answer" | "instruction" if to_lane => Fate::Restamp,
+        "nudge" if same_lead && to_lane => Fate::Restamp,
+        "question" | "ready" | "failed" | "closed" | "user_answered" | "intervention"
+        | "handover"
+            if same_lead && to_lead =>
+        {
+            Fate::Restamp
+        }
+        "milestone" if same_lead && new.policy == LanePolicy::Attached && to_lead => Fate::Restamp,
+        _ => Fate::Retire,
+    }
+}
+
+type NoticeRow = (String, String, String, String, Option<String>);
+
 pub(super) fn notifications(
     c: &Connection,
     old: &LaneRecord,
     new: &LaneRecord,
+    strict: bool,
 ) -> Result<(), StorageError> {
     // Tombstoned destinations are already fenced and must not be updated.
-    let mut s=c.prepare("SELECT payload FROM lane_notifications WHERE source_kind='lane' AND lane_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)")?;
+    let mut s=c.prepare("SELECT notification_id,lane_id,destination_thread_id,event_kind,receipt_prompt_id FROM lane_notifications WHERE source_kind='lane' AND lane_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)")?;
     let notices = s
-        .query_map([&old.lane_id], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let set_policy = old.policy.is_managed() && new.policy.is_managed();
-    for payload in notices {
-        let mut n: LaneNotification = parse(&payload)?;
+        .query_map([&old.lane_id], |r| {
+            Ok::<NoticeRow, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<Vec<_>, _>>();
+    let notices = if strict {
+        strict_read(notices.map_err(Into::into))?
+    } else {
+        notices?
+    };
+    let same_lead = old.policy.is_managed()
+        && new.policy.is_managed()
+        && old.lead_thread_id == new.lead_thread_id;
+    for (notification_id, lane_id, destination, event_kind, receipt) in notices {
         // Release the entire touched batch so unrelated lanes are immediately
         // retryable. Ownership, destination epoch and Stop are unchanged.
-        c.execute("UPDATE lane_delivery_destinations SET claim_epoch=claim_epoch+1,lease_token=NULL,lease_until_ns=NULL WHERE thread_id=?1 AND lease_token IS NOT NULL",[&n.destination_thread_id])?;
-        c.execute("UPDATE lane_notifications SET claim_epoch=NULL WHERE destination_thread_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones))",[&n.destination_thread_id])?;
-        let to_lane = n.destination_thread_id == new.thread_id;
-        let keep = match &n.kind {
-            // Accepted instructions outlive the lead relation: they are the lead's
-            // already-committed words to this lane, delivered once and in order.
-            LaneNotificationKind::Answer { .. } | LaneNotificationKind::Instruction { .. } => {
-                to_lane
+        c.execute("UPDATE lane_delivery_destinations SET claim_epoch=claim_epoch+1,lease_token=NULL,lease_until_ns=NULL WHERE thread_id=?1 AND lease_token IS NOT NULL",[&destination])?;
+        c.execute("UPDATE lane_notifications SET claim_epoch=NULL WHERE destination_thread_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones))",[&destination])?;
+        // A receipt the host committed is the lead's, not the notice's: a notice that
+        // points at one must be provably received, else this operation cannot know
+        // whether the lead already saw it.
+        if strict && receipt.is_some() && !receipt_proved(c, &notification_id)? {
+            return Err(unreadable());
+        }
+        match retain(&event_kind, &destination, new, same_lead) {
+            Fate::Restamp => {
+                let payload: Result<String, _> = c.query_row(
+                    "SELECT payload FROM lane_notifications WHERE notification_id=?1",
+                    [&notification_id],
+                    |r| r.get(0),
+                );
+                let payload = if strict {
+                    strict_read(payload.map_err(Into::into))?
+                } else {
+                    payload?
+                };
+                let mut n: LaneNotification = if strict {
+                    strict_read(parse(&payload))?
+                } else {
+                    parse(&payload)?
+                };
+                if strict
+                    && (n.notification_id != notification_id
+                        || n.lane_id != lane_id
+                        || n.destination_thread_id != destination)
+                {
+                    return Err(unreadable());
+                }
+                n.management_revision = new.management_revision;
+                // Same notification ID, semantic key and receipt; never duplicate input.
+                c.execute("UPDATE lane_notifications SET management_revision=?2,payload=?3 WHERE notification_id=?1",params![notification_id,new.management_revision,json(&n)?])?;
             }
-            LaneNotificationKind::Nudge { .. } => set_policy && to_lane,
-            LaneNotificationKind::Question { .. } => {
-                set_policy && Some(&n.destination_thread_id) == new.lead_thread_id.as_ref()
+            Fate::Retire => {
+                // A received notice is settled, not dropped; Detach and SetPolicy keep
+                // retiring it as before.
+                let state = if strict && receipt.is_some() {
+                    "acked"
+                } else {
+                    "obsolete"
+                };
+                c.execute(
+                    "UPDATE lane_notifications SET state=?2 WHERE notification_id=?1",
+                    params![notification_id, state],
+                )?;
             }
-            LaneNotificationKind::Ready { .. }
-            | LaneNotificationKind::Failed { .. }
-            | LaneNotificationKind::Closed { .. }
-            | LaneNotificationKind::UserAnswered { .. }
-            | LaneNotificationKind::Intervention { .. } => {
-                set_policy && Some(&n.destination_thread_id) == new.lead_thread_id.as_ref()
-            }
-            LaneNotificationKind::Milestone => set_policy && new.policy == LanePolicy::Attached,
-            _ => false,
-        };
-        if keep {
-            n.management_revision = new.management_revision;
-            // Same notification ID, semantic key and receipt; never duplicate input.
-            c.execute("UPDATE lane_notifications SET management_revision=?2,payload=?3 WHERE notification_id=?1",params![n.notification_id,new.management_revision,json(&n)?])?;
-        } else {
-            c.execute(
-                "UPDATE lane_notifications SET state='obsolete' WHERE notification_id=?1",
-                [&n.notification_id],
-            )?;
         }
     }
     Ok(())
+}
+fn receipt_proved(c: &Connection, notification_id: &str) -> Result<bool, StorageError> {
+    Ok(c.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM lane_notifications n JOIN host_input_receipts r ON r.prompt_id=n.receipt_prompt_id WHERE n.notification_id=?1 AND {})",
+            crate::repo::lane_delivery::receipt_proof_sql(
+                LaneNotification::RECEIPT_PREFIX,
+                LaneNotification::PROVENANCE_KIND
+            )
+        ),
+        [notification_id],
+        |r| r.get(0),
+    )?)
 }
 pub(super) fn episodes(
     c: &Connection,
     old: &LaneRecord,
     new: &LaneRecord,
     at: i64,
+    strict: bool,
 ) -> Result<(), StorageError> {
-    let mut s=c.prepare("SELECT payload FROM lane_stall_episodes WHERE lane_id=?1 AND management_revision=?2 AND json_extract(payload,'$.resolved_at_ns') IS NULL")?;
+    let mut s=c.prepare("SELECT episode_id,lane_id,payload FROM lane_stall_episodes WHERE lane_id=?1 AND management_revision=?2")?;
     let rows = s
         .query_map(params![old.lane_id, old.management_revision], |r| {
-            r.get::<_, String>(0)
+            Ok::<_, rusqlite::Error>((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for payload in rows {
-        let mut e: LaneStallEpisode = parse(&payload)?;
+        .collect::<Result<Vec<_>, _>>();
+    let rows = if strict {
+        strict_read(rows.map_err(Into::into))?
+    } else {
+        rows?
+    };
+    let same_lead = old.policy.is_managed()
+        && new.policy.is_managed()
+        && old.lead_thread_id == new.lead_thread_id;
+    for (episode_id, lane_id, payload) in rows {
+        let mut e: LaneStallEpisode = if strict {
+            strict_read(parse(&payload))?
+        } else {
+            parse(&payload)?
+        };
+        if e.resolved_at_ns.is_some() {
+            continue;
+        }
+        if strict && (e.episode_id != episode_id || e.lane_id != lane_id) {
+            return Err(unreadable());
+        }
         e.revision += 1;
-        if old.policy.is_managed() && new.policy.is_managed() {
+        if same_lead {
             e.management_revision = new.management_revision;
         } else {
             e.resolved_at_ns = Some(at);
@@ -121,8 +304,100 @@ pub(super) fn episodes(
         }
         c.execute(
             "UPDATE lane_stall_episodes SET management_revision=?2,payload=?3 WHERE episode_id=?1",
-            params![e.episode_id, e.management_revision, json(&e)?],
+            params![episode_id, e.management_revision, json(&e)?],
         )?;
     }
     Ok(())
+}
+
+/// Tells the new lead of every question that became its to answer, then, once, of the lane's
+/// latest report as it was at hand-over.
+pub(super) fn announce(
+    c: &Connection,
+    new: &LaneRecord,
+    moved: &[MovedQuestion],
+    at: i64,
+) -> Result<(), StorageError> {
+    let Some(lead) = new.lead_thread_id.as_deref() else {
+        return Ok(());
+    };
+    let notice = |kind| LaneNotification {
+        notification_id: String::new(),
+        lane_id: new.lane_id.clone(),
+        management_revision: new.management_revision,
+        source_thread_id: new.thread_id.clone(),
+        destination_thread_id: lead.to_owned(),
+        kind,
+        report_seq: None,
+        created_at_ns: at,
+    };
+    for question in moved {
+        crate::repo::lane_delivery::enqueue(
+            c,
+            notice(LaneNotificationKind::Question {
+                question_id: question.question_id.clone(),
+                routing_revision: question.routing_revision,
+            }),
+        )?;
+    }
+    if new.latest_report_seq == 0 {
+        return Ok(());
+    }
+    // The physical latest report, not the one a reader of the present state would show:
+    // a reference that points at nothing, or at a row that cannot be read, is damage.
+    let report = match crate::repo::lanes::latest_report(c, new) {
+        Ok(Some(report)) => report,
+        Ok(None) => return Err(unreadable()),
+        Err(e) => return Err(strict_error(e)),
+    };
+    if crate::repo::lanes::dismissed_resume_report(c, &report)? {
+        return Ok(());
+    }
+    let budget = handover_budget(&notice(LaneNotificationKind::Handover {
+        report_seq: u64::MAX,
+        status: report.status,
+        needs_human: true,
+        summary: String::new(),
+    }))?;
+    crate::repo::lane_delivery::enqueue(
+        c,
+        notice(LaneNotificationKind::Handover {
+            report_seq: report.report_seq,
+            status: report.status,
+            needs_human: report.needs_human,
+            summary: bounded_handover_summary(&report.summary, budget),
+        }),
+    )?;
+    Ok(())
+}
+
+/// Bytes of escaped summary a hand-over may carry so that its payload, at the widest ID,
+/// revision and timestamp it can ever be restamped with, stays within the outbox limit.
+/// Three bytes stay free for the ellipsis of a cut summary.
+fn handover_budget(skeleton: &LaneNotification) -> Result<usize, StorageError> {
+    let mut worst = skeleton.clone();
+    worst.notification_id = format!("ln-{}", "f".repeat(64));
+    worst.management_revision = u64::MAX;
+    worst.created_at_ns = i64::MIN;
+    4096usize
+        .checked_sub(json(&worst)?.len() + "…".len())
+        .ok_or(StorageError::LaneDeliveryConflict("notification_too_large"))
+}
+
+/// The longest prefix of `summary` that is at most 512 raw bytes, ends on a character
+/// boundary and whose JSON-escaped form is at most `budget` bytes; `…` marks a cut.
+pub(super) fn bounded_handover_summary(summary: &str, budget: usize) -> String {
+    let escaped = |s: &str| serde_json::to_string(s).map_or(usize::MAX, |j| j.len() - 2);
+    if summary.len() <= 512 && escaped(summary) <= budget {
+        return summary.to_owned();
+    }
+    let mut end = 0;
+    for (i, ch) in summary.char_indices() {
+        let next = i + ch.len_utf8();
+        if next > 512 || escaped(&summary[..next]) > budget {
+            break;
+        }
+        end = next;
+    }
+    format!("{}…", &summary[..end])
 }
