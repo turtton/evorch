@@ -224,4 +224,31 @@ GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gpg.program GIT_CONFIG_VALUE_0=false fx_in_w
 eq 'L5 existing ref and failing signature: rc' "$rc" 1
 eq 'L5 existing ref and failing signature: the ref is unchanged' "$(fx_local_oid "run/$FX_S")" "$before"
 
+# ---- L7: a failing mktemp stops the test setups before anything is written or deleted
+# PATH gets a mktemp that always fails and recording stand-ins (which do nothing) for
+# every command that writes or deletes; the setups must exit non-zero without calling one.
+guard=$FX_WORK/guard
+mkdir -p "$guard/bin" "$guard/tmp" || exit 1
+for c in mkdir touch cat tee chmod rm mv cp ln gpg git; do
+  printf '#!/bin/sh\necho "%s $*" >>"%s/calls"\nexit 99\n' "$c" "$guard" >"$guard/bin/$c"
+  chmod +x "$guard/bin/$c"
+done
+printf '#!/bin/sh\necho "mktemp $*" >>"%s/mktemp-calls"\nexit 1\n' "$guard" >"$guard/bin/mktemp"
+chmod +x "$guard/bin/mktemp"
+mktemp_fail() { # <description> <command...>
+  local d=$1
+  shift
+  : >"$guard/calls"
+  : >"$guard/mktemp-calls"
+  (cd "$guard/tmp" && PATH=$guard/bin:$PATH TMPDIR=$guard/tmp "$@" >/dev/null 2>&1)
+  rc=$?
+  [[ $rc != 0 ]] || fail "L7 $d: a failing mktemp did not fail the setup"
+  [[ -s $guard/mktemp-calls ]] || fail "L7 $d: mktemp was not even called"
+  eq "L7 $d: no write or delete command ran" "$(<"$guard/calls")" ''
+  eq "L7 $d: nothing was created" "$(find "$guard/tmp" -mindepth 1 | wc -l | tr -d ' ')" 0
+}
+# shellcheck disable=SC2016 # the inner shell expands $1
+mktemp_fail 'fixture' bash -c 'source "$1" && fx_init' _ "$FX_ROOT/scripts/tests/release_ops_fixture.sh"
+mktemp_fail 'prepush test' bash "$FX_ROOT/scripts/tests/test_release_ops_prepush.sh"
+
 finish

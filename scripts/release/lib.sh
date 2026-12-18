@@ -66,8 +66,10 @@ rel_ts_epoch() { # TS -> EPOCH; the TS must survive the round trip
   printf '%s\n' "$e"
 }
 
+# `--refmap=` turns off the configured remote.origin.fetch mappings: only the explicit
+# refspec applies, so a configured mapping can never touch a local (signed) tag.
 rel_fetch_main() {
-  git fetch --quiet --no-tags --no-write-fetch-head origin '+refs/heads/main:refs/remotes/origin/main' ||
+  git fetch --quiet --no-tags --no-write-fetch-head --refmap= origin '+refs/heads/main:refs/remotes/origin/main' ||
     { rel_err 'fetching origin/main failed'; return 2; }
 }
 rel_resolve_rev() { # REV -> 40-hex commit SHA
@@ -144,7 +146,7 @@ rel_validate_tag() {
   [[ $(rel__jf "$json" .object.type) == commit ]] || return 1
   [[ $(rel__jf "$json" .object.sha) == "$s" ]] || return 1
   reason=$(rel__jf "$json" .verification.reason)
-  if [[ $(rel__jf "$json" .verification.verified) != true ]]; then
+  if ! printf '%s' "$json" | jq -e '.verification.verified == true' >/dev/null; then
     case $reason in
       gpgverify_error | gpgverify_unavailable) rel_err "GitHub could not verify the signature ($reason)"; return 2 ;;
     esac
@@ -156,7 +158,7 @@ rel_validate_tag() {
     '-----BEGIN PGP SIGNATURE-----' | '-----BEGIN SSH SIGNATURE-----') ;;
     *) return 1 ;;
   esac
-  [[ $(rel__jf "$json" .tagger.email) == "$REL_TRUSTED_EMAIL" ]] || return 1
+  printf '%s' "$json" | jq -e --arg e "$REL_TRUSTED_EMAIL" '.tagger.email == $e' >/dev/null || return 1
 
   # Message: only the trailing part equal to the verified signature may be removed.
   rel__jraw msg "$json" .message || return 2
@@ -164,6 +166,7 @@ rel_validate_tag() {
   [[ $msg == *$'\n' ]] || return 1
   mapfile -t L <<<"${msg%$'\n'}"
   tdate=$(rel__jf "$json" .tagger.date)
+  [[ -n ${tdate//[[:space:]]/} ]] || return 1
   tepoch=$(date -u -d "$tdate" +%s 2>/dev/null) || return 1
   now=$(rel_now_epoch) || return 2
   local built_ts built_epoch name_ts name_epoch
@@ -237,7 +240,8 @@ rel_sign_push() {
     rel__drop_own "$name" "$o"
     return 1
   fi
-  if git push --no-follow-tags origin "$o:refs/tags/$name"; then return 0; fi
+  # stdout of the script is its result: the output of push and of its hooks goes to stderr.
+  if git push --no-follow-tags origin "$o:refs/tags/$name" >&2; then return 0; fi
   # The push failed. The response may have been lost, so ask the remote once.
   rr=$(rel_remote_ref "$name"); rc=$?
   case $rc in
@@ -252,7 +256,7 @@ rel_sign_push() {
       return 3
       ;;
     *)
-      rel_err "pushing $name failed and the remote state is unknown"
+      rel_fix F3 "pushing $name failed and the remote state is unknown"
       rel__drop_own "$name" "$o"
       return 1
       ;;

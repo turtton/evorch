@@ -24,12 +24,15 @@ candidates() { fx_remote_tags | grep '^refs/tags/candidate/' || true; }
 
 # ---- K1: the normal run, and the confirmation
 setup
+printf '#!/bin/sh\necho "hook banner on stdout"\ncat >/dev/null\n' >"$FX_WORK/work/.git/hooks/pre-push"
+chmod +x "$FX_WORK/work/.git/hooks/pre-push"
 mark --rev "$FX_S" --yes
 eq 'K1 rc' "$rc" 0
-has 'K1 commit' "$out" "$FX_S"
-has 'K1 subject' "$out" 'second commit'
-has 'K1 built-at' "$out" "built-at $BTS"
-eq 'K1 last line' "${out##*$'\n'}" "created candidate/$NOWTS"
+eq 'K1 the complete stdout' "$out" "created candidate/$NOWTS"
+has 'K1 commit (stderr)' "$err" "$FX_S"
+has 'K1 subject (stderr)' "$err" 'second commit'
+has 'K1 built-at (stderr)' "$err" "built-at $BTS"
+has 'K1 the hook did run (stderr)' "$err" 'hook banner on stdout'
 o=$(fx_remote_oid "candidate/$NOWTS")
 eq 'K1 local = remote' "$(fx_local_oid "candidate/$NOWTS")" "$o"
 raw=$("$FX_REAL_GIT" -C "$FX_WORK/work" cat-file tag "$o")
@@ -51,6 +54,7 @@ eq 'K1 EOF: no tag' "$(candidates)" ''
 eq 'K1 declined: nothing pushed' "$(push_calls)" 0
 mark --rev "$FX_S" <<<y
 eq 'K1 answer y: rc' "$rc" 0
+eq 'K1 answer y: the complete stdout' "$out" "created candidate/$NOWTS"
 eq 'K1 answer y: tag' "$(candidates)" "refs/tags/candidate/$NOWTS"
 
 # ---- K2, K3: the 24 hour boundary and a build time in the future
@@ -66,6 +70,7 @@ eq 'K2 B + 86400: tag' "$(candidates)" "refs/tags/candidate/$(fx_ts $((FX_BUILT 
 setup
 FAKE_NOW=$((FX_BUILT - 1)) mark --rev "$FX_S" --yes
 eq 'K3 B > now: rc' "$rc" 1
+has 'K3 F5' "$err" F5
 eq 'K3 no tag' "$(candidates)" ''
 
 # ---- K4: no accepted run tag
@@ -89,8 +94,12 @@ eq 'K4 run tag of another email' "$rc" 1
 
 # ---- K5: arguments and main
 setup
+# The commit off main has an accepted run tag, so only its reachability can refuse it.
+fx_plant "run/$FX_SIDE" "$FX_SIDE" "$(fx_run_msg "$FX_SIDE" "$BTS")" "$FX_BUILT"
 mark --rev "$FX_SIDE" --yes
 eq 'K5 not reachable from main' "$rc" 1
+has 'K5 the reason is the reachability' "$err" 'not reachable from origin/main'
+eq 'K5 nothing pushed' "$(push_calls)" 0
 mark --yes
 eq 'K5 no --rev' "$rc" 2
 mark --rev
@@ -142,6 +151,15 @@ lacks 'K7/P3 not reported as created' "$out" 'created candidate'
 eq 'K7/P3 the remote has the other object' "$(fx_remote_oid "candidate/$NOWTS")" "$o2"
 own=$(fx_local_oid "candidate/$NOWTS")
 [[ -n $own && $own != "$o2" ]] || fail 'K7/P3 the local object must be kept and different'
+
+# ---- K9: a configured remote.origin.fetch mapping never touches a local signed tag
+setup
+fx_local_tag unpushed-tag "$FX_FIRST" "$(fx_run_msg "$FX_FIRST" "$BTS")" "$FX_BUILT"
+signed=$FX_OID
+"$FX_REAL_GIT" -C "$FX_WORK/work" config --add remote.origin.fetch '+refs/heads/main:refs/tags/unpushed-tag'
+mark --rev "$FX_S" --yes
+eq 'K9 rc' "$rc" 0
+eq 'K9 the local signed tag is unchanged' "$(fx_local_oid unpushed-tag)" "$signed"
 
 # ---- K8: a second mark of the same commit
 setup

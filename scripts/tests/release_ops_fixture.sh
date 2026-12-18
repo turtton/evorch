@@ -56,7 +56,10 @@ fx_cleanup() {
 fx_ts() { "$FX_REAL_DATE" -u -d "@$1" +%Y%m%dT%H%M%SZ; }
 
 fx_init() {
-  FX_WORK=$(mktemp -d "${TMPDIR:-/tmp}/test-release-ops.XXXXXXXX")
+  # Nothing is written or deleted unless the temporary directory exists: an empty
+  # FX_WORK would turn the paths below into /bin, /work, ... (checked by L7).
+  FX_WORK=$(mktemp -d "${TMPDIR:-/tmp}/test-release-ops.XXXXXXXX") || exit 1
+  [[ -n $FX_WORK && -d $FX_WORK ]] || exit 1
   trap fx_cleanup EXIT
   FX_REAL_GIT=$(command -v git)
   FX_REAL_DATE=$(command -v date)
@@ -64,12 +67,13 @@ fx_init() {
     GIT_COMMITTER_DATE GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE
   export HOME=$FX_WORK/home GIT_CONFIG_GLOBAL=$FX_WORK/gitconfig GIT_CONFIG_NOSYSTEM=1
   # Short path: the agent sockets inside GNUPGHOME have a path length limit.
-  FX_GNUPG=$(mktemp -d "${TMPDIR:-/tmp}/gpg.XXXXXX")
+  FX_GNUPG=$(mktemp -d "${TMPDIR:-/tmp}/gpg.XXXXXX") || exit 1
+  [[ -n $FX_GNUPG && -d $FX_GNUPG ]] || exit 1
   export GNUPGHOME=$FX_GNUPG
   export FX_WORK FX_REAL_GIT FX_REAL_DATE
   export FX_BARE=$FX_WORK/remote.git FX_STATE=$FX_WORK/state FX_CALLS=$FX_WORK/calls.log
-  mkdir -p "$HOME" "$FX_WORK/bin"
-  chmod 700 "$GNUPGHOME"
+  mkdir -p "$HOME" "$FX_WORK/bin" || exit 1
+  chmod 700 "$GNUPGHOME" || exit 1
   gpg --batch --quiet --pinentry-mode loopback --passphrase '' \
     --quick-generate-key "Release Test <$FX_EMAIL>" ed25519 sign never ||
     { echo 'fixture: generating the test key failed' >&2; exit 1; }
@@ -91,15 +95,17 @@ fx_init() {
 [url "$FX_BARE"]
 	insteadOf = https://github.com/turtton/evorch.git
 EOF
-  fx_write_stubs
+  fx_write_stubs || exit 1
   export PATH=$FX_WORK/bin:$PATH
   export FAKE_NOW=$FX_NOW
 }
 
 fx_write_stubs() {
   local b=$FX_WORK/bin
+  [[ -n ${FX_WORK:-} && -d $b ]] || return 1
   cat >"$b/date" <<'EOF'
 #!/usr/bin/env bash
+[[ -x ${FX_REAL_DATE:-} ]] || exit 99
 if [[ "$*" == "-u +%s" && -n ${FAKE_NOW:-} ]]; then
   echo "$FAKE_NOW"
 else
@@ -108,6 +114,7 @@ fi
 EOF
   cat >"$b/git" <<'EOF'
 #!/usr/bin/env bash
+[[ -x ${FX_REAL_GIT:-} ]] || exit 99
 case ${1:-} in
   push)
     echo "git $*" >>"$FX_CALLS"
@@ -156,7 +163,8 @@ echo "gh $*" >>"$FX_CALLS"
 [[ ${GH_FAIL:-} == 1 ]] && { echo 'simulated: gh failed' >&2; exit 1; }
 [[ ${1:-} == api && ${2:-} == repos/turtton/evorch/git/tags/* ]] || { echo "gh stub: unexpected: $*" >&2; exit 64; }
 o=${2#repos/turtton/evorch/git/tags/}
-d=$(mktemp -d "${TMPDIR:-/tmp}/gh-stub.XXXXXXXX")
+d=$(mktemp -d "${TMPDIR:-/tmp}/gh-stub.XXXXXXXX") || exit 1
+[[ -n $d && -d $d ]] || exit 1
 trap 'rm -rf -- "$d"' EXIT
 "$FX_REAL_GIT" --git-dir="$FX_BARE" cat-file tag "$o" >"$d/raw" 2>/dev/null || { echo '{"message":"Not Found"}'; exit 1; }
 awk 'NF == 0 { exit } { print }' "$d/raw" >"$d/hdr"
@@ -200,6 +208,7 @@ EOF
 
 # A fresh remote, work clone (main with two commits) and second clone; empty state.
 fx_reset() {
+  [[ -n ${FX_WORK:-} && -d $FX_WORK ]] || exit 1
   rm -rf -- "$FX_WORK/remote.git" "$FX_WORK/work" "$FX_WORK/other" "$FX_STATE" "$FX_WORK/msgs"
   mkdir -p "$FX_STATE" "$FX_WORK/msgs"
   : >"$FX_CALLS"

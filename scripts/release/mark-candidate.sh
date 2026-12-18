@@ -8,7 +8,8 @@
 # a sandbox or an agent). Check that `ci` and `nix-build` succeeded for the commit
 # before marking it. Needs git, gh and jq.
 #
-# stdout: the commit, its subject and the run time, then `created candidate/<TS>`.
+# stdout: `created candidate/<TS>` and nothing else (the commit, its subject and the run
+#         time shown for the confirmation, and all other messages, go to stderr).
 # exit:   0 the candidate is on the remote and the accepted object is the one this run
 #         signed; 1 refused, inconsistent state or failure (nothing written except the
 #         local object this run created and deletes again; F2/F7 as in
@@ -53,7 +54,7 @@ fi
 v=$(rel_validate_tag "run/$s" "$s" run); rc=$?
 case $rc in
   0) ;;
-  1) rel_err "there is no accepted run tag run/$s"; exit 1 ;;
+  1) rel_err "there is no accepted run tag run/$s (a built-at in the future is refused too: see F5, check the clock)"; exit 1 ;;
   *) rel_fix F3 "the trust check of run/$s could not be completed"; exit 2 ;;
 esac
 read -r _ built_ts <<<"$v"
@@ -71,7 +72,7 @@ if git rev-parse -q --verify "refs/tags/$name" >/dev/null; then
 fi
 
 printf 'commit  %s\nsubject %s\nbuilt-at %s (%d hours ago)\nnew tag %s\n' \
-  "$s" "$(git log -1 --format=%s "$s")" "$built_ts" $(((now - built) / 3600)) "$name"
+  "$s" "$(git log -1 --format=%s "$s")" "$built_ts" $(((now - built) / 3600)) "$name" >&2
 if [[ $yes != true ]]; then
   printf 'Mark this commit as a release candidate? [y/N] ' >&2
   read -r answer || answer=''

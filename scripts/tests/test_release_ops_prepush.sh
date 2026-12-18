@@ -5,15 +5,18 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
 root=$PWD
-work=$(mktemp -d "${TMPDIR:-/tmp}/test-release-ops-prepush.XXXXXXXX")
+# Nothing below may run (let alone write or delete) when the temporary directory cannot
+# be made: an empty $work would turn the paths into /bin/cargo and the real cargo.
+work=$(mktemp -d "${TMPDIR:-/tmp}/test-release-ops-prepush.XXXXXXXX") || exit 1
+[[ -n $work && -d $work ]] || exit 1
 trap 'rm -rf -- "$work"' EXIT
-mkdir "$work/bin"
+mkdir "$work/bin" || exit 1
 cat >"$work/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 echo "cargo $*" >>"$CARGO_LOG"
 exit "${FAKE_CARGO_RC:-0}"
 EOF
-chmod +x "$work/bin/cargo"
+chmod +x "$work/bin/cargo" || exit 1
 export PATH=$work/bin:$PATH CARGO_LOG=$work/cargo.log
 fails=0
 fail() {

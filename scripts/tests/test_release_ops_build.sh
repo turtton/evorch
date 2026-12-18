@@ -51,7 +51,7 @@ queries=$(grep '^git ls-remote' "$FX_CALLS" | sort -u)
 eq 'B1/P1 ls-remote arguments' "$queries" "git ls-remote origin refs/tags/run/$FX_S refs/tags/run/$FX_S^{}"
 eq 'B1/P2 one push, of the checked object only' "$(grep '^git push' "$FX_CALLS")" "git push --no-follow-tags origin $o:refs/tags/run/$FX_S"
 eq 'B1/P2 followTags is on but the unpushed annotated tag was not sent' "$(fx_remote_tags)" "refs/tags/run/$FX_S"
-eq 'B1 tag.gpgSign=false does not matter' "$("$FX_REAL_GIT" config --get tag.gpgSign)" false
+eq 'B1 tag.gpgSign=false does not matter' "$("$FX_REAL_GIT" -C "$FX_WORK/work" config --get tag.gpgSign)" false
 
 # ---- B2: run again
 build
@@ -256,6 +256,28 @@ eq 'B15 local = remote' "$(fx_local_oid "run/$FX_S")" "$winner"
 eq 'B15 exactly one tag' "$(fx_remote_tags)" "refs/tags/run/$FX_S"
 eq 'B15 one push' "$(push_calls)" 1
 eq 'B15 the loser deleted nothing' "$("$FX_REAL_GIT" -C "$FX_WORK/work" cat-file -t "$winner")" tag
+
+# ---- B17: a configured remote.origin.fetch mapping never touches a local signed tag
+fx_reset
+fx_local_tag unpushed-tag "$FX_FIRST" "$(fx_run_msg "$FX_FIRST" "$BTS")" "$FX_BUILT"
+signed=$FX_OID
+"$FX_REAL_GIT" -C "$FX_WORK/work" config --add remote.origin.fetch '+refs/heads/main:refs/tags/unpushed-tag'
+build
+eq 'B17 rc' "$rc" 0
+eq 'B17 the local signed tag is unchanged' "$(fx_local_oid unpushed-tag)" "$signed"
+eq 'B17 it is still the tag object' "$("$FX_REAL_GIT" -C "$FX_WORK/work" cat-file -t "$signed")" tag
+has 'B17 the build went on' "$out" "created run/$FX_S"
+
+# ---- B18: the output of push and of its hooks never reaches stdout
+fx_reset
+printf '#!/bin/sh\necho "hook banner on stdout"\ncat >/dev/null\n' >"$FX_WORK/work/.git/hooks/pre-push"
+chmod +x "$FX_WORK/work/.git/hooks/pre-push"
+build
+eq 'B18 rc' "$rc" 0
+eq 'B18 the complete stdout' "$out" "sha $FX_S
+out $STORE
+created run/$FX_S"
+has 'B18 the hook did run (stderr)' "$err" 'hook banner on stdout'
 
 # ---- B16: what the scripts never do (static)
 code=$(cat "$FX_ROOT"/scripts/release/*.sh | grep -v '^[[:space:]]*#')
