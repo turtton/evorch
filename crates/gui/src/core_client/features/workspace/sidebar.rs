@@ -655,7 +655,7 @@ fn draw_tree(
                     );
                 });
             });
-            if !archived && let Some(held) = &held {
+            if let Some(held) = &held {
                 if held.thread == row.summary.id {
                     ui.painter().rect_filled(
                         response.rect,

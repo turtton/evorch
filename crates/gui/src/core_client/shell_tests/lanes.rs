@@ -1043,3 +1043,40 @@ fn a_lane_row_dropped_where_it_cannot_lead_says_why_and_escape_puts_it_back() {
     let (_, others) = screen.settle_lanes();
     assert!(lanes_commands(&others).is_empty());
 }
+
+// Given: thr-7, an archived root Orchestrator of the project, shown in the opened Archived
+//        section, and thr-4, a lane of the stopped lead thr-1 in the main section
+// When: the lane row is dragged onto the archived row and released
+// Then: the archived row is a drop target: the move names thr-7 and its root run
+#[test]
+fn a_lane_row_dropped_on_an_archived_root_orchestrator_is_moved_to_it() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .threads
+        .get_mut("thr-7")
+        .unwrap()
+        .archived = true;
+    screen.settle();
+    screen.harness.get_by_label_contains("Archived (").click();
+    screen.settle();
+    screen.settle_lanes();
+    screen.drag_lane_to("Migrate the lane table");
+    let (_, others) = screen.settle_lanes();
+    let [LanesCommand::ManageLane(manage)] = lanes_commands(&others)[..] else {
+        panic!("one lane command was expected: {}", others.len());
+    };
+    assert_eq!(manage.request.lane_id.as_str(), "lane-4");
+    assert!(matches!(
+        &manage.request.action,
+        workbench_protocol::lane_management::LaneManagementAction::Move {
+            lead_thread_id,
+            expected_lead_root_run_id,
+            confirmed_live_lead: None,
+        } if lead_thread_id.as_str() == "thr-7" && expected_lead_root_run_id.as_str() == "run-7"
+    ));
+}
