@@ -277,6 +277,45 @@ fn answer_fixture() -> (Fixture, LaneClaimRequest) {
     };
     (f, req)
 }
+
+#[test]
+fn failed_restore_of_a_pending_answer_preserves_the_human_close() {
+    use storage::lane_control::LaneCloseKind;
+
+    let (f, mut req) = answer_fixture();
+    let h = f.h();
+    let closed = h
+        .close_lane(control::human_close(&f, LaneCloseKind::HumanClosed))
+        .unwrap();
+    let current = || {
+        h.current_lane_close("lane-1".into())
+            .unwrap()
+            .map(|c| c.close_id)
+    };
+    assert_eq!(current().as_ref(), Some(&closed.close_id));
+
+    let observed = [40, 50].map(|now| {
+        let destinations = h.pending_lane_delivery_destinations(String::new()).unwrap();
+        assert!(destinations.contains(&req.destination_thread_id));
+        req.now_ns = now;
+        let LaneClaimResult::Claimed(claim) = h.claim_lane_deliveries(req.clone()).unwrap() else {
+            panic!("expected the pending answer");
+        };
+        let attempt = h.prepare_lane_recovery(claim.clone(), now).unwrap();
+        h.record_lane_recovery_failure(claim.clone(), attempt, now + 1)
+            .unwrap();
+        h.nack_lane_delivery(claim, LaneDeliveryNack::RestoreFailed, now + 2)
+            .unwrap();
+        current()
+    });
+    let reports = h.lane_reports("lane-1", 0, 20).unwrap();
+    assert_eq!(reports[0].reason_code.as_deref(), Some("restore_failed"));
+    assert_eq!(
+        observed,
+        [Some(closed.close_id.clone()), Some(closed.close_id)]
+    );
+}
+
 #[test]
 fn lane_failure_report_outbox_and_attempt_are_atomic_and_ready_cannot_be_overwritten() {
     for ready in [false, true] {

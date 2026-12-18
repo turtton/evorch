@@ -128,7 +128,7 @@ fn close_now(f: &Fixture) -> CloseLane {
         at_ns: 30,
     }
 }
-fn human_close(f: &Fixture, kind: LaneCloseKind) -> CloseLane {
+pub(super) fn human_close(f: &Fixture, kind: LaneCloseKind) -> CloseLane {
     CloseLane {
         closer: LaneCloser::Human {
             surface: "web".into(),

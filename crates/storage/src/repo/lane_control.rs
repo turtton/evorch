@@ -140,7 +140,7 @@ pub(crate) fn report_progress(
         && previous
             .as_ref()
             .is_none_or(|(s, _)| s != input.status.as_str());
-    // A recovery failure is a diagnostic, not work progress or a repaired target.
+    // Recovery diagnostics are not work, so they must not undo a human close.
     let recovery_failure = input.status == LaneStatus::Failed
         && input.producer == LaneReportProducer::Harness
         && matches!(
@@ -155,7 +155,7 @@ pub(crate) fn report_progress(
     input_progress(
         conn,
         lane_id,
-        true,
+        !recovery_failure,
         !recovery_failure && (transition || previous_artifact != artifact),
         at,
     )
