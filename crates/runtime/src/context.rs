@@ -519,6 +519,11 @@ impl AgentContext {
                                 source: image.path.map(|path| path.display().to_string()),
                             }),
                     )
+                    .chain(result.video.map(|video| ToolResultContent::Video {
+                        video_id: video.video_id,
+                        media_type: video.media_type,
+                        source: video.path.map(|path| path.display().to_string()),
+                    }))
                     .collect(),
                 is_error: result.is_error,
             }],

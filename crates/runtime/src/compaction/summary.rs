@@ -308,6 +308,7 @@ impl ModelSummarizer {
             purpose: event_bus::RequestPurpose::Compaction,
             cache_observation: None,
             summary_stage: stage,
+            video_history: Default::default(),
         };
         // A private bus keeps summary reasoning/text out of the conversation UI.
         // Streaming avoids the non-streaming provider's whole-request timeout.

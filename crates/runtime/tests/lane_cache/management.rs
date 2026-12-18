@@ -191,7 +191,7 @@ async fn same_run_policy_roundtrip_detach_and_reattach_preserve_brief_question_a
         .unwrap();
     assert_eq!(
         outcome.operation.lane.policy,
-        event_bus::LanePolicy::Summary
+        event_bus::LanePolicy::Attached
     );
     input(
         &mut h,
@@ -401,4 +401,323 @@ async fn public_management_tools_reject_lane_worker_child_and_non_lead_actors() 
         h.runtime.cancel(run).unwrap();
         h.runtime.wait(run).await.unwrap();
     }
+}
+
+struct MovedHost {
+    new_lead: String,
+    target: runtime::lane_delivery::LaneDeliveryTarget,
+}
+impl runtime::lane_delivery::LaneDeliveryHost for MovedHost {
+    fn resolve(
+        &self,
+        thread: &str,
+    ) -> Result<runtime::lane_delivery::LaneDeliveryTarget, storage::lane_delivery::LaneDeliveryNack>
+    {
+        if thread == self.new_lead {
+            Ok(self.target.clone())
+        } else {
+            Err(storage::lane_delivery::LaneDeliveryNack::BindingConflict)
+        }
+    }
+}
+
+/// What the lane hands over when a person moves it: a question to its old lead, or a report with
+/// no question at all.
+#[derive(Clone, Copy)]
+enum Handed {
+    Question,
+    Report,
+}
+
+struct MovedRun {
+    /// B's own requests, the first being the one before the move.
+    group: Vec<Value>,
+    /// (input tokens, cache-read tokens) of each of those requests.
+    usage: Vec<(u64, u64)>,
+    /// The text only the hand-over carries.
+    marker: String,
+    /// How many of B's requests came before the move.
+    before: usize,
+}
+
+const HANDOVER_SUMMARY: &str = "handover-summary-marker";
+
+/// A lane led by the waiting A, which then has `handed` to tell, is moved by a person to the
+/// waiting B; B then takes one ordinary message. Returns B's wire and usage once both turns end.
+async fn moved_lane_run(handed: Handed) -> MovedRun {
+    let mut h = harness(vec![text_response("a idle")], 1_000_000);
+    let config = storage::StorageConfig {
+        db_path: h._directory.path().join("move.db"),
+        ..Default::default()
+    };
+    let db = storage::Storage::open(config.clone()).unwrap();
+    h.runtime = h
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, db.handle()).unwrap());
+    let lead_config = || RunConfig {
+        interactive: true,
+        keep_alive: true,
+        conversation: true,
+        ..Default::default()
+    };
+    let a = h
+        .runtime
+        .delegate_chat(
+            "move-a",
+            Role::Orchestrator,
+            "coordinate move-a".into(),
+            lead_config(),
+        )
+        .unwrap();
+    let mut events = through_phase(&mut h.receiver, a, AgentRunPhase::Waiting).await;
+    h.mock.enqueue(vec![text_response("b idle")]);
+    let b = h
+        .runtime
+        .delegate_chat(
+            "move-b",
+            Role::Orchestrator,
+            "coordinate move-b".into(),
+            lead_config(),
+        )
+        .unwrap();
+    events.extend(through_phase(&mut h.receiver, b, AgentRunPhase::Waiting).await);
+    let lane = open(&mut h, a, "move-open", "lane that moves", &mut events).await;
+    let record = db
+        .handle()
+        .lane_by_thread(&format!("lane-thread-{lane}"))
+        .unwrap()
+        .unwrap();
+    db.handle()
+        .upsert_threads_host(&["move-a", "move-b", record.thread_id.as_str()].map(|id| {
+            storage::threads::ThreadUpsert {
+                thread_id: id.into(),
+                project_id: Some("move-project".into()),
+                project_root: Some(h._directory.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            }
+        }))
+        .unwrap();
+    h.runtime
+        .bind_lane_delivery_host(Arc::new(MovedHost {
+            new_lead: "move-b".into(),
+            target: runtime::lane_delivery::LaneDeliveryTarget {
+                root_run_id: b,
+                generation: 1,
+                authority: RunConfig {
+                    conversation: true,
+                    ..Default::default()
+                },
+            },
+        }))
+        .unwrap()
+        .abort();
+    let marker = match handed {
+        Handed::Question => {
+            input(
+                &mut h,
+                lane,
+                "ask the lead",
+                vec![
+                    call(
+                        "move-question",
+                        "ask_user",
+                        json!({"title":"moved question","questions":[{"heading":"moved question","body":"moved question","blocking":false}]}),
+                    ),
+                    text_response("asked"),
+                ],
+                &mut events,
+            )
+            .await;
+            result(&h, "move-question")["questions"][0]["question_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+        Handed::Report => {
+            // Working, so no report notice goes to A, and no question is left to move.
+            input(
+                &mut h,
+                lane,
+                "report the state",
+                vec![
+                    call(
+                        "move-report",
+                        "lane_report",
+                        json!({"status":"working","summary":HANDOVER_SUMMARY}),
+                    ),
+                    text_response("reported"),
+                ],
+                &mut events,
+            )
+            .await;
+            let reports = db.handle().lane_reports(&record.lane_id, 0, 8).unwrap();
+            assert!(
+                reports
+                    .iter()
+                    .any(|report| report.summary == HANDOVER_SUMMARY),
+                "the lane has a report"
+            );
+            assert!(
+                db.handle()
+                    .lane_questions("move-a".into(), None)
+                    .unwrap()
+                    .questions
+                    .is_empty(),
+                "and no question"
+            );
+            HANDOVER_SUMMARY.to_owned()
+        }
+    };
+    let of = |h: &Harness, marker: &str| -> Vec<Value> {
+        h.mock
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.path == Wire::ChatCompletions.path())
+            .map(|r| r.body)
+            .filter(|body| body.to_string().contains(marker))
+            .filter(|body| {
+                !body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "lane_report")
+            })
+            .collect()
+    };
+    let (a_before, b_before) = (
+        of(&h, "coordinate move-a").len(),
+        of(&h, "coordinate move-b").len(),
+    );
+
+    h.mock.enqueue(vec![text_response("b noticed")]);
+    h.runtime
+        .move_lane(
+            LaneHumanContext,
+            request(
+                &record.lane_id,
+                1,
+                LaneManagementAction::Move {
+                    lead_thread_id: "move-b".into(),
+                    expected_lead_root_run_id: b.to_string(),
+                    confirmed_live_lead: Some("move-a".into()),
+                },
+            ),
+        )
+        .unwrap();
+    // The new lead's own request, which the delivery makes, ends when it is waiting again.
+    loop {
+        let event = h.receiver.recv().await.unwrap();
+        let done = matches!(&event.kind,
+            EventKind::Provider(ProviderEvent::RequestCompleted { run_id: Some(run), .. })
+                if run == &b.to_string());
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    events.extend(through_phase(&mut h.receiver, b, AgentRunPhase::Waiting).await);
+    // The next ordinary turn of B.
+    input(
+        &mut h,
+        b,
+        "carry on",
+        vec![text_response("b carried on")],
+        &mut events,
+    )
+    .await;
+    for id in [lane, b, a] {
+        h.runtime.cancel(id).unwrap();
+        h.runtime.wait(id).await.unwrap();
+    }
+    assert_eq!(h.mock.remaining_scripts(), 0);
+
+    assert_eq!(
+        of(&h, "coordinate move-a").len(),
+        a_before,
+        "the old lead is told nothing"
+    );
+    let group = of(&h, "coordinate move-b");
+    assert_eq!(group.len(), b_before + 2, "the delivery and the next turn");
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                run_id: Some(id),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) if id == &b.to_string() => Some((*input_tokens, *cache_read_tokens)),
+            EventKind::Diagnostic(d) if d.code == "CacheRegression" => panic!("{d:?}"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage.len(), group.len());
+    MovedRun {
+        group,
+        usage,
+        marker,
+        before: b_before,
+    }
+}
+
+fn assert_moved_prefix_reused(run: &MovedRun) {
+    for pair in run.group.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    for pair in run.usage.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert!(
+            pair[1].1 >= pair[0].0,
+            "input-derived cache must reuse the sent prefix"
+        );
+    }
+}
+
+// Given: a lane led by a waiting lead A, with a question to A, and a second waiting lead B
+// When: a person moves the lane to B with A's confirmation
+// Then: B is told as appended input only, so each of its requests extends the one before and the
+//       input-derived cache reuses the whole previous input; A is sent no request
+#[tokio::test]
+async fn a_moved_lane_tells_the_new_lead_by_appended_input_and_sends_the_old_lead_nothing() {
+    let run = moved_lane_run(Handed::Question).await;
+    assert_moved_prefix_reused(&run);
+    let delivered = &run.group[run.before];
+    assert!(!run.group[run.before - 1].to_string().contains(&run.marker));
+    assert!(
+        delivered.to_string().contains(&run.marker),
+        "the question reached B"
+    );
+}
+
+// Given: a lane with a report and no unanswered question, led by a waiting lead A, and a second
+//        waiting lead B
+// When: a person moves the lane to B with A's confirmation
+// Then: the hand-over is appended to B's input exactly once, in the request the delivery makes,
+//       and is not appended again by B's next ordinary turn, which extends it as a prefix with
+//       the input-derived cache reading all of the turn before; A is sent no request
+#[tokio::test]
+async fn a_moved_lanes_handover_is_appended_once_and_the_next_turn_reuses_the_prefix() {
+    let run = moved_lane_run(Handed::Report).await;
+    assert_moved_prefix_reused(&run);
+    let count = |request: &Value| request.to_string().matches(&run.marker).count();
+    assert_eq!(
+        count(&run.group[run.before - 1]),
+        0,
+        "nothing before the move"
+    );
+    assert_eq!(
+        count(&run.group[run.before]),
+        1,
+        "told once by the delivery"
+    );
+    let delivered = run.group[run.before].to_string();
+    assert!(
+        delivered.contains(r#"\"kind\":\"handover\""#),
+        "as a notice of kind handover"
+    );
+    assert_eq!(
+        count(&run.group[run.before + 1]),
+        1,
+        "the next turn carries it as the same earlier input, not again"
+    );
 }

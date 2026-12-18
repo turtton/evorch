@@ -52,6 +52,7 @@ async fn streaming_falls_back_after_provider_retries_are_exhausted() {
     let bus = EventBus::new(32);
     let invocation = AgentInvocationContext {
         summary_stage: Default::default(),
+        video_history: Default::default(),
         sdk_boundary: None,
         model_system_destination: None,
         review_basis: None,

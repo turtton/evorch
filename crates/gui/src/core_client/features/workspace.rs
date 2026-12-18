@@ -16,6 +16,7 @@ mod discord_fields;
 mod discord_form;
 mod discord_pane;
 mod folder_picker;
+mod lane_drag;
 pub(in crate::core_client) mod learning;
 mod plan_bar;
 mod search;
@@ -290,6 +291,8 @@ struct Requests {
     project: Vec<(String, ProjectIntent)>,
     register: Option<(String, String)>,
     lanes: Vec<super::lanes::LaneIntent>,
+    /// The rows drawn while a lane is held, and what a release on each does.
+    lane_slots: Vec<lane_drag::LaneDropSlot>,
     pull_requests: Vec<super::pull_requests::PullRequestIntent>,
     reminder_hover: Option<(ProjectId, ThreadId)>,
     /// The `(thread, root)` of each Done row drawn in sight.
@@ -1998,6 +2001,7 @@ impl Feature for WorkspaceFeature {
             discord_save: _,
             config_file,
             discord_pane,
+            lane_slots: _,
         } = requests;
         if let Some(project) = discord_pane {
             self.open_discord_pane(&project);

@@ -65,6 +65,12 @@ fn models() -> Vec<ModelInput> {
 pub fn snapshot() -> SettingsSnapshot {
     SettingsSnapshot {
         include_notices: Vec::new(),
+        resident_sessions: Some(ResidentSessionsView {
+            saved: 4,
+            running: Some(10),
+            set_by: vec!["work".into()],
+            profiles: vec!["work".into(), "spare".into()],
+        }),
         revision: revision(0x22),
         applied_revision: Some(revision(0x11)),
         apply_failure: None,
@@ -326,6 +332,13 @@ pub fn samples() -> AreaSamples {
                     expected_revision: revision(0x11),
                     name: "openai".into(),
                     max_concurrent_requests: Some(3),
+                },
+            )),
+            Command::Settings(SettingsCommand::SaveResidentSessionLimit(
+                SaveResidentSessionLimit {
+                    operation_id: op("op-resident"),
+                    expected_revision: revision(0x11),
+                    max_resident_sessions: 4,
                 },
             )),
             Command::Settings(SettingsCommand::DeleteProvider(DeleteProvider {

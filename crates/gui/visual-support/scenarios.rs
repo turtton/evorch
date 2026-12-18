@@ -602,6 +602,7 @@ fn settings_snapshot(include_notices: bool) -> SettingsSnapshot {
         } else {
             Vec::new()
         },
+        resident_sessions: None,
         revision: revision.clone(),
         applied_revision: Some(revision),
         apply_failure: None,

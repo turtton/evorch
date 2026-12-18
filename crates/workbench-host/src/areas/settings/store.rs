@@ -3,8 +3,9 @@
 //! system, so callers run it on the blocking pool, never in a handler.
 use config::{
     CodexModelIntent, CodexProviderInput, Config, ConfigError, CredentialRefConfig, LoadOptions,
-    ModelEntryConfig, OpenAiCompatibleProviderInput, ProviderCredentialInput,
-    ProviderProfileConfig, ProviderTypeConfig, SubscriptionProviderInput,
+    ModelEntryConfig, OpenAiCompatibleProviderInput, ProviderBackendConfig,
+    ProviderCredentialInput, ProviderProfileConfig, ProviderTypeConfig, SubscriptionBackend,
+    SubscriptionProviderInput,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,7 +16,8 @@ use std::{
 use workbench_protocol::namespaces::settings::{
     CredentialRef, MAX_DOCUMENT_BYTES, MAX_INCLUDE_NOTICE_BYTES, MAX_INCLUDE_NOTICES, ModelInput,
     ModelKind, ModelView, OpenaiCompatibleKind, ProviderInput, ProviderKind, ProviderTemplate,
-    ProviderView, SettingsProblem, SettingsRevision, SettingsSnapshot, SubscriptionKind,
+    ProviderView, ResidentSessionsView, SettingsProblem, SettingsRevision, SettingsSnapshot,
+    SubscriptionKind,
 };
 
 /// What a new provider of each kind the screens offer starts as: credential-free, and from the
@@ -391,10 +393,12 @@ impl ConfigStore {
         let mut providers = Vec::new();
         let mut routes = crate::setup_diagnostics::UNKNOWN_ROUTES;
         let mut include_notices = Vec::new();
+        let mut resident_sessions = None;
         if problem.is_none() {
             match Config::load_unresolved_with_file_text(&self.options(), &self.path(), &document) {
                 Ok(config) => {
                     routes = super::initial_routing::diagnostic_routes(&config);
+                    resident_sessions = resident_sessions_view(&config);
                     providers = config.providers.iter().map(provider_view).collect();
                     include_notices = notices_for_includes(&self.options(), &document);
                 }
@@ -412,6 +416,7 @@ impl ConfigStore {
                 provider_templates: provider_templates(),
                 problem,
                 include_notices,
+                resident_sessions,
             },
             routes,
         )
@@ -863,6 +868,27 @@ impl ConfigStore {
         Ok(Saved {
             revision,
             models_unchanged: false,
+        })
+    }
+
+    /// Set the core-wide limit on resident Agent SDK sessions and nothing else. A limit the
+    /// saved configuration already gives writes nothing and returns `expected`. A value another
+    /// layer sets, a profile whose backend is not the Agent SDK, and a file that cannot be
+    /// edited without rewriting more than the limit are refused.
+    pub(super) fn save_resident_session_limit(
+        &self,
+        expected: &SettingsRevision,
+        limit: u32,
+    ) -> Result<SettingsRevision, SaveError> {
+        self.check_revision(expected)?;
+        let limit = std::num::NonZeroU32::new(limit).ok_or_else(|| {
+            SaveError::Invalid("the session limit must be a positive whole number".into())
+        })?;
+        if Config::load_unresolved(&self.options())?.resident_session_limit()? == limit.get() {
+            return Ok(expected.clone());
+        }
+        self.typed_save(expected, |options, path| {
+            config::LayeredSaveContext::new(options).save_resident_session_limit(path, limit)
         })
     }
 
@@ -1615,6 +1641,40 @@ fn input_name(input: &ProviderInput) -> &str {
         | ProviderInput::Codex { name, .. }
         | ProviderInput::Subscription { name, .. } => name,
     }
+}
+
+/// The session limit of the saved configuration, or `None` when no saved profile runs on the
+/// Agent SDK (or the profiles disagree, which no load accepts).
+fn resident_sessions_view(config: &Config) -> Option<ResidentSessionsView> {
+    let profiles: Vec<String> = config
+        .providers
+        .iter()
+        .filter(|(_, profile)| profile.new_run_backend() == Some(SubscriptionBackend::AgentSdk))
+        .map(|(name, _)| name.clone())
+        .collect();
+    if profiles.is_empty() {
+        return None;
+    }
+    let set_by = config
+        .providers
+        .iter()
+        .filter(|(_, profile)| {
+            matches!(
+                profile.backend,
+                Some(ProviderBackendConfig::AgentSdk {
+                    max_resident_sessions: Some(_),
+                    ..
+                })
+            )
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    Some(ResidentSessionsView {
+        saved: config.resident_session_limit().ok()?,
+        running: None,
+        set_by,
+        profiles,
+    })
 }
 
 fn provider_view((name, profile): (&String, &ProviderProfileConfig)) -> ProviderView {

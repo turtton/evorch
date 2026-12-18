@@ -1324,8 +1324,14 @@ fn apply_frame(
         enqueue(tx, shared, Action::Feature(action));
     }
     for intent in frame.lanes {
-        // A confirmation chosen from a thread's menu is drawn by the Lanes tab.
-        if matches!(intent, features::lanes::LaneIntent::Close { .. }) {
+        // A confirmation chosen from a thread's menu, and what came of a lane dropped on a lead
+        // (its confirmation or its refusal), is drawn by the Lanes tab.
+        if matches!(
+            intent,
+            features::lanes::LaneIntent::Close { .. }
+                | features::lanes::LaneIntent::Drop { .. }
+                | features::lanes::LaneIntent::DropRefused { .. }
+        ) {
             shared.features.reveal(features::FeatureId::Lanes);
         }
         if let Some(lanes) = shared.features.lanes_mut() {

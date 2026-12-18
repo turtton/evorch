@@ -1,6 +1,28 @@
 //! Destination single flight, lease fencing and durable receipt/ACK repair.
 use super::*;
 pub(crate) const LIVE_NOTICE: &str = "n.source_kind='lane' AND (n.event_kind IN ('answer','instruction') OR n.source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND EXISTS(SELECT 1 FROM lanes l WHERE l.lane_id=n.lane_id AND l.management_revision=n.management_revision AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones))";
+/// The receipt side of a delivery proof, over a notice `n` and a `host_input_receipts` row `r`
+/// joined on the notice's receipt: the receipt belongs to this notice, was delivered, names
+/// this notice and destination in its provenance, and its run and root still exist. A
+/// provenance that is not JSON proves nothing (it is not an SQL error). Shared by the claim's
+/// ACK repair and by management operations that must know a notice was received.
+pub(crate) fn receipt_proof_sql(receipt_prefix: &str, provenance_kind: &str) -> String {
+    let field = |name: &str| {
+        format!(
+            "(CASE WHEN json_valid(r.provenance_json) THEN json_extract(r.provenance_json,'$.{name}') END)"
+        )
+    };
+    format!(
+        "r.prompt_id='{receipt_prefix}'||n.notification_id AND r.status='delivered' \
+         AND {kind}='{provenance_kind}' AND {id}=n.notification_id \
+         AND {destination}=n.destination_thread_id \
+         AND r.run_id NOT IN (SELECT run_id FROM run_tombstones) \
+         AND r.root_run_id NOT IN (SELECT run_id FROM run_tombstones)",
+        kind = field("kind"),
+        id = field("notification_id"),
+        destination = field("destination_thread_id"),
+    )
+}
 /// Durable inbox of notices still live for the destination: not obsolete, not fenced by a
 /// tombstone or a newer management revision (`LIVE_NOTICE`). Acknowledged notices are
 /// included; receipt scans (`resume_forwarded_lane_answers`) rely on seeing them.
@@ -189,17 +211,11 @@ pub(crate) fn claim<N: OutboxNotice>(
          SELECT n.notification_id FROM lane_notifications n
          JOIN host_input_receipts r ON r.prompt_id=n.receipt_prompt_id
          WHERE n.destination_thread_id=?1 AND n.state='pending' AND {live_notice}
-           AND r.prompt_id='{receipt_prefix}'||n.notification_id AND r.status='delivered'
-           AND json_extract(r.provenance_json,'$.kind')='{provenance_kind}'
-           AND json_extract(r.provenance_json,'$.notification_id')=n.notification_id
-           AND json_extract(r.provenance_json,'$.destination_thread_id')=n.destination_thread_id
-           AND r.run_id NOT IN (SELECT run_id FROM run_tombstones)
-           AND r.root_run_id NOT IN (SELECT run_id FROM run_tombstones)
+           AND {receipt_proof}
            AND {repair_receipt_fence}
          ORDER BY n.notification_id LIMIT 20)",
             live_notice = N::LIVE_NOTICE,
-            receipt_prefix = N::RECEIPT_PREFIX,
-            provenance_kind = N::PROVENANCE_KIND,
+            receipt_proof = receipt_proof_sql(N::RECEIPT_PREFIX, N::PROVENANCE_KIND),
             repair_receipt_fence = N::REPAIR_RECEIPT_FENCE,
         ),
         [&request.destination_thread_id],
@@ -596,10 +612,14 @@ impl OutboxNotice for LaneNotification {
                 now_ns,
             )?;
         }
+        // A hand-over is not a causal notice: it neither advances the wake guard nor makes
+        // the lane a wake source (it never woke the lead in the first place).
         if claim.completed_root_wake
             && !matches!(
                 self.kind,
-                LaneNotificationKind::Answer { .. } | LaneNotificationKind::Nudge { .. }
+                LaneNotificationKind::Answer { .. }
+                    | LaneNotificationKind::Nudge { .. }
+                    | LaneNotificationKind::Handover { .. }
             )
             && !wake_sources.contains(&self.lane_id)
         {

@@ -143,6 +143,7 @@ fn fixture_for_runtime(
         input_selection_transition: None,
         recovery_waits: Vec::new(),
         delegate_wait_calls: Vec::new(),
+        video: Default::default(),
         foreground_completions: Vec::new(),
         last_provider_input: None,
         initial_provider_reservation: None,

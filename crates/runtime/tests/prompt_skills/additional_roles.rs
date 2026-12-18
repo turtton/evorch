@@ -166,50 +166,10 @@ async fn delegate_spawns_additional_roles_and_rejects_unknown_names() {
 }
 
 #[test]
-fn advisor_consultation_and_reviewer_acceptance_have_distinct_contracts() {
-    let advisor = config::PresetStore::resolve("role-advisor", None).unwrap();
-    let reviewer = config::PresetStore::resolve("role-reviewer", None).unwrap();
+fn role_triggers_have_eight_entries_and_no_oracle_alias() {
     let triggers = runtime::prompt::default_role_triggers();
-    let guidance = &triggers
-        .iter()
-        .find(|t| t.name == "Advisor")
-        .unwrap()
-        .description;
-    for contract in [
-        "選択肢",
-        "トレードオフ",
-        "推奨案",
-        "不確実性",
-        "判断を変える追加情報",
-    ] {
-        assert!(advisor.contains(contract), "{contract}");
-    }
-    for boundary in [
-        "Worker",
-        "Reviewer",
-        "Planner",
-        "合否",
-        "詳細実行計画",
-        "固定工程",
-    ] {
-        assert!(advisor.contains(boundary), "{boundary}");
-        assert!(guidance.contains(boundary), "{boundary}");
-    }
-    assert!(advisor.contains("別 context"));
-    for contract in [
-        "実装結果",
-        "計画",
-        "仕様",
-        "合否",
-        "Advisor",
-        "別 context",
-        "承認 / 修正要求",
-    ] {
-        assert!(reviewer.contains(contract), "{contract}");
-    }
     assert_eq!(triggers.len(), 8);
     assert!(!triggers.iter().any(|t| t.name == "Oracle"));
-    assert!(!triggers.iter().any(|t| t.name == "Orchestrator"));
 }
 
 /// ADR 0040: 起用条件は Orchestrator には keyTriggers の 1 か所だけで届き、

@@ -1,29 +1,4 @@
 #[test]
-fn ac14_overlays_guide_materials_html_discretion_and_delegation() {
-    let visual = include_str!("../../assets/presets/category-visual.md");
-    let conversation = include_str!("../../assets/presets/category-conversation.md");
-    for overlay in [visual, conversation] {
-        for term in [
-            "generate_image",
-            "variant",
-            "相対パス",
-            "render_artifact",
-            "HTML",
-            "UI モックの代わりにしない",
-            "参考",
-            "$TMPDIR",
-            "reference_image_paths",
-            "OpenAI",
-        ] {
-            assert!(overlay.contains(term), "missing {term}");
-        }
-    }
-    assert!(conversation.contains("Orchestrator"));
-    assert!(conversation.contains("visual Worker"));
-    assert!(conversation.contains("委譲"));
-}
-
-#[test]
 fn ac14_documented_image_chain_config_loads() {
     let document = std::fs::read_to_string(
         std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))

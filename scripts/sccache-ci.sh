@@ -38,7 +38,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # purpose: local limit (MiB) and the reservation of one generation (MiB).
 limit_mib() {
   case "$1" in
-    product-release) echo 152 ;;
+    product-release) echo 320 ;;
     expiry) echo 184 ;;
     runtime-debug) echo 344 ;;
     *) return 1 ;;
@@ -46,7 +46,7 @@ limit_mib() {
 }
 reserve_mib() {
   case "$1" in
-    product-release) echo 160 ;;
+    product-release) echo 328 ;;
     expiry) echo 192 ;;
     runtime-debug) echo 352 ;;
     *) return 1 ;;

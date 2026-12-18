@@ -1076,7 +1076,11 @@ pub(crate) fn set_request_limit(
 
 /// 整数のキー `key` を `wanted` にする。同じ値なら何も書き換えず、別の値ならコメントを残して
 /// 差し替え、`None` ならキーを消す。
-fn set_integer_key(table: &mut dyn toml_edit::TableLike, key: &str, wanted: Option<i64>) {
+pub(crate) fn set_integer_key(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    wanted: Option<i64>,
+) {
     let Some(wanted) = wanted else {
         table.remove(key);
         return;
@@ -1298,7 +1302,7 @@ fn checked_beside(
 
 /// Validate file-local structure only. Cross-layer model registrations and chains
 /// must be checked against the effective configuration at the save boundary.
-fn check_file_structure(text: &str) -> Result<(), ConfigError> {
+pub(crate) fn check_file_structure(text: &str) -> Result<(), ConfigError> {
     let table = toml::from_str::<toml::value::Table>(text).map_err(|error| {
         ConfigError::Migration(format!("failed to parse config before saving: {error}"))
     })?;

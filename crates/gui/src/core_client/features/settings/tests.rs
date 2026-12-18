@@ -129,6 +129,7 @@ fn snapshot_of(saved: char, applied: Option<char>, failure: Option<&str>) -> Fea
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
             include_notices: Vec::new(),
+            resident_sessions: None,
             revision: revision(saved),
             applied_revision: applied.map(revision),
             apply_failure: failure.map(str::to_owned),
@@ -835,6 +836,7 @@ fn answer_provider_read(
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
                 include_notices: Vec::new(),
+                resident_sessions: None,
                 revision: revision(saved),
                 applied_revision: Some(revision('a')),
                 apply_failure: None,
@@ -1313,6 +1315,7 @@ fn read_snapshot_noticing(
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
                 include_notices,
+                resident_sessions: None,
                 revision: revision(revision_char),
                 applied_revision: Some(revision(revision_char)),
                 apply_failure: None,
@@ -2847,6 +2850,7 @@ mod account {
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
                 include_notices: Vec::new(),
+                resident_sessions: None,
                 revision: revision('a'),
                 applied_revision: Some(revision('a')),
                 apply_failure: None,
@@ -4013,6 +4017,7 @@ mod account {
             FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
                 SettingsSnapshot {
                     include_notices: Vec::new(),
+                    resident_sessions: None,
                     revision: revision(saved),
                     applied_revision: Some(revision(applied)),
                     apply_failure: None,
@@ -4079,6 +4084,7 @@ mod codex;
 mod draft_key;
 mod initial_routing_review;
 mod openrouter;
+mod resident_limit;
 // ---- the Max concurrent requests field of a provider the form cannot write back ----
 
 const LIMIT_LABEL: &str = "Max concurrent requests";

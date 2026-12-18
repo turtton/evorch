@@ -61,6 +61,11 @@ pub trait FeatureRuntime: Send + Sync {
     /// Follows `config` at once: a reservation the new settings no longer allow is
     /// withdrawn, and a conversation that already waits is looked at again.
     fn apply_idle_compaction(&self, _config: &Config) {}
+    /// The limit on resident Claude Agent SDK sessions the running core admits new sessions
+    /// under. `None`: this core cannot tell (it has no resident sessions of its own).
+    fn resident_session_limit(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl FeatureRuntime for runtime::AgentRuntime {
@@ -104,6 +109,15 @@ impl FeatureRuntime for runtime::AgentRuntime {
 
     fn apply_idle_compaction(&self, config: &Config) {
         runtime::AgentRuntime::set_idle_compaction(self, config);
+    }
+
+    fn resident_session_limit(&self) -> Option<u32> {
+        // The limit is applied only where the Agent SDK backend is built (see
+        // `runtime::apply_resident_session_limit`).
+        #[cfg(target_os = "linux")]
+        return Some(providers::provider::claude_agent_sdk::max_resident_sessions());
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 }
 
