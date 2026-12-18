@@ -116,7 +116,7 @@ fn reattach_does_not_apply_lane_management_revision_to_a_pr_claim() {
         },
     );
     assert_eq!(result.lane.management_revision, 3);
-    assert_eq!(result.lane.policy, LanePolicy::Summary);
+    assert_eq!(result.lane.policy, LanePolicy::Attached);
     assert_eq!(pr_identity(&f, &notice.notice_id), before);
     assert_eq!(
         f.h().pr_notice(notice.notice_id.clone()).unwrap(),

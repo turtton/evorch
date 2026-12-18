@@ -409,6 +409,9 @@ pub fn queries() -> Vec<Query> {
     values.push(Query::Lanes(LanesQuery::GetLaneManagement {
         lane_id: workbench_protocol::lane_attention::LaneId::new("lane-1").unwrap(),
     }));
+    values.push(Query::Lanes(LanesQuery::GetThreadLaneManagement {
+        thread_id: thread(),
+    }));
     values.push(Query::Conversation(ConversationQuery::ListReminders(
         ListReminders {
             project: project(),
@@ -794,6 +797,7 @@ pub fn query_replies() -> Vec<QueryReply> {
                 management_revision: Revision(2),
                 detached_since_management_revision: Some(Revision(2)),
                 family_revision: None,
+                lead_execution: Some(workbench_protocol::lane_management::LeadExecution::Live),
             },
         )),
         QueryReply::Lifecycle(LifecycleReply::CoreStatus(status())),

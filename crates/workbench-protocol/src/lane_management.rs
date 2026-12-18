@@ -68,6 +68,22 @@ pub struct LaneManagementState {
     pub detached_since_management_revision: Option<Revision>,
     /// Available for a detached lane when authoritative family state is readable.
     pub family_revision: Option<LaneFamilyRevision>,
+    /// Whether the lead that manages the lane is running or waiting, stopped, or remote.
+    /// None for a detached lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_execution: Option<LeadExecution>,
+}
+/// What a person is told about the lead that manages a lane, to decide whether moving the
+/// lane needs a confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeadExecution {
+    /// Running or waiting (or not known to have stopped).
+    Live,
+    /// Done, failed or stopped; moving the lane away needs no confirmation.
+    Stopped,
+    /// A remote (federated) lead, which cannot be moved here.
+    Remote,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -86,6 +102,15 @@ pub enum LaneManagementAction {
     Reattach {
         lead_thread_id: ThreadId,
         expected_lead_root_run_id: RunId,
+    },
+    /// A person moves a managed lane to another lead (sidebar drag). It carries no family
+    /// revision: the lane stays in its project, and only the lead changes. A lead that is
+    /// running or waiting is moved away from only with `confirmed_live_lead` naming it.
+    Move {
+        lead_thread_id: ThreadId,
+        expected_lead_root_run_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_live_lead: Option<ThreadId>,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +231,13 @@ pub enum LaneManagementError {
     StorageUnavailable,
     ProjectionPending,
     InvalidInput,
+    /// The lead is running or waiting and the move was not confirmed for it.
+    LeadLiveConfirmationRequired,
+    FederatedLead,
+    /// A pending question could not be handed to the new lead whole.
+    QuestionExceedsPageBytes,
+    /// A saved record of the lane cannot be read, so nothing was changed.
+    LaneRecordsUnreadable,
 }
 #[cfg(test)]
 mod tests {
@@ -262,6 +294,55 @@ mod tests {
         let mut zero = close;
         zero.ready_seq = Some(Sequence(0));
         assert!(zero.validate().is_err());
+    }
+    #[test]
+    fn a_move_names_its_destination_and_only_a_confirmation_of_the_lead_it_leaves() {
+        let move_request = |payload: serde_json::Value| {
+            serde_json::json!({"operation_id":"op","lane_id":"lane","expected_management_revision":"1",
+                "action":{"type":"move","payload":payload}})
+        };
+        let bare =
+            move_request(serde_json::json!({"lead_thread_id":"t","expected_lead_root_run_id":"r"}));
+        let parsed: LaneManagementRequest = serde_json::from_value(bare.clone()).unwrap();
+        assert!(matches!(
+            parsed.action,
+            LaneManagementAction::Move {
+                confirmed_live_lead: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), bare);
+        let confirmed = move_request(
+            serde_json::json!({"lead_thread_id":"t","expected_lead_root_run_id":"r","confirmed_live_lead":"old"}),
+        );
+        let parsed: LaneManagementRequest = serde_json::from_value(confirmed.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), confirmed);
+        for bad in [
+            serde_json::json!({"lead_thread_id":"t"}),
+            serde_json::json!({"lead_thread_id":"t","expected_lead_root_run_id":"r","extra":1}),
+        ] {
+            assert!(serde_json::from_value::<LaneManagementRequest>(move_request(bad)).is_err());
+        }
+    }
+    #[test]
+    fn the_new_refusals_have_stable_wire_names() {
+        for (error, name) in [
+            (
+                LaneManagementError::LeadLiveConfirmationRequired,
+                "lead_live_confirmation_required",
+            ),
+            (LaneManagementError::FederatedLead, "federated_lead"),
+            (
+                LaneManagementError::QuestionExceedsPageBytes,
+                "question_exceeds_page_bytes",
+            ),
+            (
+                LaneManagementError::LaneRecordsUnreadable,
+                "lane_records_unreadable",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(error).unwrap(), name);
+        }
     }
     #[test]
     fn ingress_rejects_actor_injection_detached_policy_and_unbounded_id() {

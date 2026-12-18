@@ -138,7 +138,10 @@ impl ProtocolVersion {
     /// Version 56 adds effective archive/pin flags and sidebar tree metadata to `ThreadSummary`.
     /// Version 57 adds `InputReceipt::not_delivered`, which an earlier peer cannot decode (it denies unknown
     /// fields).
-    pub const CURRENT: Self = Self(57);
+    /// Version 58 adds `LaneManagementAction::Move`, `LaneManagementState::lead_execution`,
+    /// `LanesQuery::GetThreadLaneManagement` and four `LaneManagementError` values, which an earlier
+    /// peer cannot decode (it denies unknown variants and fields).
+    pub const CURRENT: Self = Self(58);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

@@ -1931,3 +1931,5 @@ fn a_lane_link_not_sent_when_the_connection_is_lost_is_finished_and_not_asked_af
     screen.state_mut().reads_held = false;
     assert!(link_reads(&docked_asked(&mut screen)).is_empty());
 }
+
+mod drag;

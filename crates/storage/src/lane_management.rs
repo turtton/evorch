@@ -45,6 +45,15 @@ pub enum LaneManagementAction {
         lead_thread_id: String,
         expected_lead_root_run_id: String,
     },
+    /// A person moves a managed lane to another lead. Needs a [`LaneMoveFence`].
+    Move {
+        lead_thread_id: String,
+        expected_lead_root_run_id: String,
+        /// The old lead, when the person confirmed moving the lane away from a lead
+        /// that is running or waiting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_live_lead: Option<String>,
+    },
 }
 /// Supplied by trusted ingress, never decoded from model/client JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +70,14 @@ pub enum LaneManagementActor {
 pub struct LaneAttachGuard {
     pub pinned: bool,
     pub archived: bool,
+}
+/// What the runtime observed about the old lead while it held the manual-launch and restore
+/// gates. Built only by the runtime; it is never decoded from client or model JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneMoveFence {
+    pub old_lead_thread_id: String,
+    pub old_lead_root_run_id: Option<String>,
+    pub lead_live: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneManagementResult {
@@ -90,6 +107,10 @@ pub enum LaneManagementError {
     ProjectionPending,
     InvalidInput,
     LaneNotStarted,
+    LeadLiveConfirmationRequired,
+    FederatedLead,
+    QuestionExceedsPageBytes,
+    LaneRecordsUnreadable,
 }
 impl LaneManagementError {
     pub const fn as_str(self) -> &'static str {
@@ -108,6 +129,10 @@ impl LaneManagementError {
             Self::ProjectionPending => "projection_pending",
             Self::InvalidInput => "invalid_input",
             Self::LaneNotStarted => "lane_not_started",
+            Self::LeadLiveConfirmationRequired => "lead_live_confirmation_required",
+            Self::FederatedLead => "federated_lead",
+            Self::QuestionExceedsPageBytes => "question_exceeds_page_bytes",
+            Self::LaneRecordsUnreadable => "lane_records_unreadable",
         }
     }
 }
