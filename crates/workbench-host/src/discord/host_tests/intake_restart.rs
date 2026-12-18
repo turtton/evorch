@@ -309,14 +309,19 @@ async fn an_ordinary_conversation_behind_a_refused_intake_root_is_never_reused_a
         )),
         1
     );
+    drop(service_two);
+    // The runtime now moves the stored root to Z. Model a stale pointer to X explicitly:
+    // the binding must still notice Z through its start record after restart.
     assert_eq!(
-        rig.count(&format!(
-            "SELECT COUNT(*) FROM threads WHERE thread_id = '{THREAD}' AND root_run_id = '{x}'"
-        )),
+        rusqlite::Connection::open(rig.dir.path().join("host.db"))
+            .unwrap()
+            .execute(
+                "UPDATE threads SET root_run_id = ?1 WHERE thread_id = ?2 AND root_run_id = ?3",
+                rusqlite::params![x, THREAD, z],
+            )
+            .unwrap(),
         1
     );
-
-    drop(service_two);
     rig.restart();
     rig.write_config(false, true);
 
