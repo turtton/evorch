@@ -318,3 +318,53 @@ fn a_lane_settlement_takes_the_lock_once_it_is_released() {
     releaser.join().unwrap();
     holder.join().unwrap();
 }
+
+impl World {
+    /// The first send of a new thread, as the wire sees it.
+    fn register_on_wire(&self, thread: &str) -> Result<(), WorkbenchError> {
+        let project = WireProject::new("p").unwrap();
+        let wire = WireThread::new(thread).unwrap();
+        self.area.register_thread(&NewThread {
+            project: &project,
+            thread: &wire,
+            title_hint: thread,
+            title_by_model: false,
+            project_root: None,
+            orchestrator: false,
+            fork: None,
+            review: ReviewCreation::ProjectDefault,
+            begun: false,
+        })
+    }
+}
+
+// Given: another writer holds the sidebar lock / When: a new thread is first sent
+// Then: the send is Busy with same-request advice (never StorageUnavailable), leaves no thread
+// behind, and the same request succeeds once the lock is released
+#[test]
+fn registering_a_thread_is_busy_while_the_sidebar_lock_is_held_and_succeeds_on_retry() {
+    let w = world();
+    let held = w.store.lock().unwrap();
+    let error = w.register_on_wire("first").unwrap_err();
+    assert_eq!(error.code, ErrorCode::Busy, "{error:?}");
+    assert_eq!(error.retry, RetryAdvice::SameRequest);
+    assert!(w.document().sidebar.threads.is_empty());
+    drop(held);
+    w.register_on_wire("first").unwrap();
+    assert!(
+        w.document()
+            .sidebar
+            .threads
+            .iter()
+            .any(|t| t.id == ThreadId::new("first"))
+    );
+}
+
+// Given: a sidebar file that cannot be read / Then: the send still reports StorageUnavailable
+#[test]
+fn registering_a_thread_reports_an_unreadable_sidebar_as_a_storage_failure() {
+    let w = world();
+    std::fs::write(w.store.path(), b"not a sidebar").unwrap();
+    let error = w.register_on_wire("first").unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageUnavailable, "{error:?}");
+}
