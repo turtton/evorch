@@ -8,7 +8,6 @@ use super::{SEPARATOR_MIN, Side, SidePanes, Stashed};
 use crate::core_client::shell::CoreTab;
 use crate::dock::child_path;
 use crate::panes::tab_attention::PaneAttention;
-use crate::theme::dock::{SEPARATOR_EXTRA_INTERACT_WIDTH, SEPARATOR_WIDTH};
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
@@ -22,6 +21,12 @@ pub const RAIL_WIDTH: f32 = ROW_DENSE + SP_2;
 const PEEK_MIN_WIDTH: f32 = 192.0;
 const PEEK_MAX_SHARE: f32 = 0.6;
 const FOLD_BUTTON: f32 = 22.0;
+/// The height of the row the left hide button has under the top tab bar when the tabs reach the
+/// end of the bar: the button and a little room.
+const FOLD_ROW: f32 = FOLD_BUTTON + SP_1;
+/// How much narrower than the width it had (in points) the left column's separator must have
+/// got in a frame for the pull to count.
+const PULL_MIN: f32 = 0.01;
 /// The height of the strip over a peek's tabs that holds its label and pin.
 const PEEK_HEADER: f32 = TAB_HEIGHT + 2.0 * TAB_GAP;
 
@@ -34,13 +39,93 @@ fn tab_rects_id() -> Id {
     Id::unique("side-tab-rects")
 }
 
-/// Records the rectangle of a tab button the dock has just drawn.
+/// Records the rectangle of a tab button the dock has just drawn: the part of it that shows,
+/// as a tab scrolled out of its bar is not where it would be drawn.
 pub(in crate::core_client) fn note_tab(ctx: &Context, rect: Rect) {
+    if !rect.is_positive() {
+        return;
+    }
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<TabRects>(tab_rects_id())
             .0
             .push(rect);
     });
+}
+
+/// The row the left column's tab body gave the hide button this frame, when the tabs reach the
+/// button's usual place.
+#[derive(Clone, Copy)]
+struct FoldRow(Rect);
+
+impl Default for FoldRow {
+    fn default() -> Self {
+        Self(Rect::NOTHING)
+    }
+}
+
+fn fold_row_id() -> Id {
+    Id::unique("side-fold-row")
+}
+
+/// Where the left hide button goes, read before the dock is drawn: its usual place, at the end
+/// of the left column's top tab bar, and the leaf whose body gives it a row of its own when the
+/// tabs of that bar reach it (see [`reserve_fold_row`]).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::core_client) struct FoldSlot {
+    button: Rect,
+    leaf: Rect,
+}
+
+/// The left column's own separator before the dock is drawn: the split whose first child is the
+/// column and the share of it the column has.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::core_client) struct EdgeSplit {
+    path: NodePath,
+    fraction: f32,
+}
+
+/// When the tabs of the left column's top bar reach the hide button's usual place, takes a row
+/// of its own at the top of the body of the tab being drawn, if that body is the one `slot`
+/// names. The tab bar reserves no room for the button and its tabs scroll and close under it,
+/// so the button goes under the bar instead, where nothing it could be over is.
+pub(in crate::core_client) fn reserve_fold_row(ui: &mut Ui, slot: Option<FoldSlot>) {
+    let Some(slot) = slot else {
+        return;
+    };
+    if !slot.leaf.contains(ui.max_rect().center()) {
+        return;
+    }
+    let reached = ui
+        .ctx()
+        .data(|data| data.get_temp::<TabRects>(tab_rects_id()))
+        .is_some_and(|tabs| crowded(&tabs, slot.button));
+    if !reached {
+        return;
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), FOLD_ROW), Sense::hover());
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(fold_row_id(), FoldRow(row)));
+}
+
+/// Whether a tab reaches `button`'s usual place, or the room kept round it.
+fn crowded(tabs: &TabRects, button: Rect) -> bool {
+    tabs.0.iter().any(|tab| tab.intersects(button.expand(SP_1)))
+}
+
+/// The hide button's usual place in the column `column`: at the end of its top tab bar, inside
+/// it. A column too narrow to hold it and the tabs has none.
+fn fold_button_rect(column: Rect) -> Option<Rect> {
+    if column.width() < 4.0 * FOLD_BUTTON {
+        return None;
+    }
+    let bar = TAB_HEIGHT + 2.0 * TAB_GAP;
+    Some(Rect::from_center_size(
+        pos2(
+            column.max.x - SP_1 - FOLD_BUTTON / 2.0,
+            column.min.y + bar / 2.0,
+        ),
+        vec2(FOLD_BUTTON, FOLD_BUTTON),
+    ))
 }
 
 /// The id the main dock draws with, so a tab drag in it is told from other drags.
@@ -147,7 +232,10 @@ impl SidePanes {
     /// the rails from opening one (the drop targets stay uncovered); Esc closes them, and a
     /// click settles whether one stays open (inside) or goes (outside, while held).
     pub(in crate::core_client) fn begin_frame(&mut self, ctx: &Context, dock: &DockState<CoreTab>) {
-        ctx.data_mut(|data| data.remove_temp::<TabRects>(tab_rects_id()));
+        ctx.data_mut(|data| {
+            data.remove_temp::<TabRects>(tab_rects_id());
+            data.remove_temp::<FoldRow>(fold_row_id());
+        });
         let dragging = dock_tab_dragged(ctx, dock);
         self.ui.dragging = dragging;
         if dragging {
@@ -257,10 +345,10 @@ impl SidePanes {
     }
 
     /// The button that hides an open outer column, at the end of its top tab bar. Only a
-    /// column that can be folded has one. The left column's is always drawn, as nothing else
-    /// hides it: when its tabs reach the end of the bar it stands over them, on the bar's
-    /// colour, and the tabs scroll under it. The right column's is left out then, as the
-    /// footer's button hides that column in any case.
+    /// column that can be folded has one. When the tabs reach the end of the bar the right
+    /// column's is left out, as the footer's button hides that column in any case; the left
+    /// column's has nothing else, so it moves to the row its tab body kept for it under the bar
+    /// (see [`reserve_fold_row`]) and is never over a tab.
     pub(in crate::core_client) fn show_fold_buttons(
         &self,
         ui: &mut Ui,
@@ -274,31 +362,28 @@ impl SidePanes {
             let Some(rect) = column_rect(dock, side) else {
                 continue;
             };
-            let bar = TAB_HEIGHT + 2.0 * TAB_GAP;
-            if rect.width() < 4.0 * FOLD_BUTTON {
+            let Some(usual) = fold_button_rect(rect) else {
                 continue;
-            }
-            let button = Rect::from_center_size(
-                pos2(
-                    rect.max.x - SP_1 - FOLD_BUTTON / 2.0,
-                    rect.min.y + bar / 2.0,
-                ),
-                vec2(FOLD_BUTTON, FOLD_BUTTON),
-            );
-            let tabs = ui
+            };
+            let row = ui
+                .ctx()
+                .data(|data| data.get_temp::<FoldRow>(fold_row_id()))
+                .filter(|_| side == Side::Left);
+            let reached = ui
                 .ctx()
                 .data(|data| data.get_temp::<TabRects>(tab_rects_id()))
-                .unwrap_or_default();
-            if tabs.0.iter().any(|tab| tab.intersects(button.expand(SP_1))) {
-                if side == Side::Right {
-                    continue;
-                }
-                let behind = Rect::from_min_max(
-                    pos2(button.min.x - SP_1, rect.min.y),
-                    pos2(rect.max.x, rect.min.y + bar - 1.0),
-                );
-                ui.painter().rect_filled(behind, 0.0, palette().CANVAS);
-            }
+                .is_some_and(|tabs| crowded(&tabs, usual));
+            let button = match row {
+                Some(FoldRow(row)) => Rect::from_center_size(
+                    pos2(
+                        usual.center().x.min(row.max.x - FOLD_BUTTON / 2.0),
+                        row.center().y,
+                    ),
+                    usual.size(),
+                ),
+                None if reached => continue,
+                None => usual,
+            };
             let label = format!("Hide {} panels", side.name());
             let icon = match side {
                 Side::Left => icons::ARROW_LINE_LEFT,
@@ -319,41 +404,77 @@ impl SidePanes {
         }
     }
 
-    /// Folds the left column once its separator is pulled left until the column is as narrow as
-    /// it can be, as the hide button does. Only a pull the dock itself takes as a hold of that
-    /// separator counts (the widget being dragged is the one drawn at the column's edge): a drag
-    /// that began elsewhere never folds the column, nor does one that goes right.
+    /// Where the left hide button goes and which leaf's body gives it a row when the tabs reach
+    /// it, from what the dock drew last. `None` when the column is folded or cannot be.
+    pub(in crate::core_client) fn fold_slot(&self, dock: &DockState<CoreTab>) -> Option<FoldSlot> {
+        let side = Side::Left;
+        if self.is_folded(side) || Self::can_fold(dock, side).is_err() {
+            return None;
+        }
+        let (column, _) = outer_column(dock, side);
+        let button = fold_button_rect(subtree_rect(dock, column)?)?;
+        let leaf = first_shown_leaf(dock, column)?;
+        Some(FoldSlot { button, leaf })
+    }
+
+    /// The split at the left column's own separator, before the dock is drawn; `None` when the
+    /// dock has no such split.
+    pub(in crate::core_client) fn left_edge(dock: &DockState<CoreTab>) -> Option<EdgeSplit> {
+        let (_, path) = outer_column(dock, Side::Left);
+        let path = path?;
+        match dock.node(path) {
+            Ok(Node::Horizontal(split)) => Some(EdgeSplit {
+                path,
+                fraction: split.fraction,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Folds the left column once its separator, pulled left, makes it as narrow as it can be,
+    /// as the hide button does. The separator and the junction where it crosses the column's
+    /// own top/bottom separator move the same split, so the pull is read off that split:
+    /// `before` is its share read before the dock was drawn, and a pull counts when the pointer
+    /// is dragging left and the share is smaller than it was (the share, as far as the dock
+    /// would have kept it anyway, so that its own clamping is no pull). A drag of anything else
+    /// (the body, a tab, the window's edge) leaves the share as it was, and never folds.
     pub(in crate::core_client) fn fold_on_narrowest_drag(
         &self,
         ctx: &Context,
         dock: &DockState<CoreTab>,
+        before: Option<EdgeSplit>,
         events: &mut Vec<Event>,
     ) {
         let side = Side::Left;
-        let (pointer, origin, dragging) = ctx.input(|input| {
-            (
-                input.pointer.interact_pos(),
-                input.pointer.press_origin(),
-                input.pointer.primary_down() && input.pointer.is_decidedly_dragging(),
-            )
+        let Some(before) = before else {
+            return;
+        };
+        let pulling_left = ctx.input(|input| {
+            input.pointer.primary_down()
+                && input.pointer.is_decidedly_dragging()
+                && input.pointer.delta().x < 0.0
         });
-        let pulled_left = matches!((pointer, origin), (Some(at), Some(from)) if at.x < from.x);
-        if !dragging || !pulled_left || self.is_folded(side) || Self::can_fold(dock, side).is_err()
+        if !pulling_left
+            || self.ui.dragging
+            || self.is_folded(side)
+            || Self::can_fold(dock, side).is_err()
         {
             return;
         }
-        let Some(column) = column_rect(dock, side) else {
+        let Ok(Node::Horizontal(split)) = dock.node(before.path) else {
             return;
         };
-        let held = ctx.dragged_id().and_then(|id| ctx.read_response(id));
-        // The separator the dock draws: as wide as itself and its extra reach, centred half its
-        // width past the column's edge.
-        let separator_width = SEPARATOR_WIDTH + SEPARATOR_EXTRA_INTERACT_WIDTH;
-        let on_edge = |rect: Rect| {
-            (rect.width() - separator_width).abs() < 0.5
-                && (rect.center().x - (column.max.x + SEPARATOR_WIDTH / 2.0)).abs() < 1.5
-        };
-        if held.is_some_and(|held| on_edge(held.rect)) && column.width() <= SEPARATOR_MIN + 1.0 {
+        let width = split.rect.width();
+        if width <= 0.0 {
+            return;
+        }
+        // What the dock keeps of the split either side, whatever the share says.
+        let least = (SEPARATOR_MIN / width).min(1.0);
+        let most = 1.0 - least;
+        let (least, most) = (least.min(most), most.max(least));
+        let was = before.fraction.clamp(least, most);
+        let pulled = (was - split.fraction) * width > PULL_MIN;
+        if pulled && split.fraction * width <= SEPARATOR_MIN + 1.0 {
             events.push(Event::Fold(side));
         }
     }
@@ -633,13 +754,33 @@ fn rail_button(
     response.on_hover_text(label)
 }
 
-/// The rectangle of the outermost column at `side`, from what the dock drew last frame.
-fn column_rect(dock: &DockState<CoreTab>, side: Side) -> Option<Rect> {
+/// The node of the outermost column at `side` and the split that has it as its outer child
+/// (none when the dock is not split sideways).
+fn outer_column(dock: &DockState<CoreTab>, side: Side) -> (NodePath, Option<NodePath>) {
     let mut path = NodePath::new(SurfaceIndex::main(), NodeIndex::root());
+    let mut parent = None;
     while let Ok(Node::Horizontal(_)) = dock.node(path) {
+        parent = Some(path);
         path = child_path(path, side == Side::Left);
     }
-    subtree_rect(dock, path)
+    (path, parent)
+}
+
+/// The rectangle of the outermost column at `side`, from what the dock drew last frame.
+fn column_rect(dock: &DockState<CoreTab>, side: Side) -> Option<Rect> {
+    subtree_rect(dock, outer_column(dock, side).0)
+}
+
+/// The rectangle of the first leaf, from the top, of the column at `path` that is shown with a
+/// body: one the dock has not collapsed to its tab bar, with a tab to draw.
+fn first_shown_leaf(dock: &DockState<CoreTab>, path: NodePath) -> Option<Rect> {
+    match dock.node(path).ok()? {
+        Node::Leaf(leaf) => (!leaf.collapsed && !leaf.tabs.is_empty() && leaf.rect.is_positive())
+            .then_some(leaf.rect),
+        Node::Horizontal(_) | Node::Vertical(_) => first_shown_leaf(dock, child_path(path, true))
+            .or_else(|| first_shown_leaf(dock, child_path(path, false))),
+        Node::Empty => None,
+    }
 }
 
 fn subtree_rect(dock: &DockState<CoreTab>, path: NodePath) -> Option<Rect> {

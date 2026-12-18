@@ -3,17 +3,12 @@ use egui_dock::{Style, TabBodyStyle, TabInteractionStyle, TabStyle};
 
 use super::tokens::*;
 
-/// The drawn width of a separator between two columns of the dock.
-pub const SEPARATOR_WIDTH: f32 = 1.0;
-/// What the dock adds to a separator's width for the pointer to take hold of it.
-pub const SEPARATOR_EXTRA_INTERACT_WIDTH: f32 = 6.0;
-
 pub fn dock_style(style: &egui::Style) -> Style {
     let mut dock = Style::from_egui(style);
     dock.dock_area_padding = None;
     dock.main_surface_border_stroke = Stroke::NONE;
-    dock.separator.width = SEPARATOR_WIDTH;
-    dock.separator.extra_interact_width = SEPARATOR_EXTRA_INTERACT_WIDTH;
+    dock.separator.width = 1.0;
+    dock.separator.extra_interact_width = 6.0;
     dock.separator.color_idle = palette().BORDER;
     dock.separator.color_hovered = palette().TEXT_MUTED;
     dock.separator.color_dragged = palette().ACCENT;

@@ -15,7 +15,9 @@ use crate::dock::{MIN_SIDEBAR_FRACTION, enforce_min_fraction_left_of};
 
 mod view;
 
-pub(super) use view::{DOCK_ID, Event, RailTab, SideToggles, ToggleState, note_tab};
+pub(super) use view::{
+    DOCK_ID, Event, FoldSlot, RailTab, SideToggles, ToggleState, note_tab, reserve_fold_row,
+};
 
 /// The narrowest and widest share of the width a folded column is given back.
 const MIN_SHARE: f32 = 0.05;

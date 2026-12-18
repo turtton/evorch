@@ -452,6 +452,8 @@ pub struct Viewer<'v, 'p> {
     /// The tabs a tab menu's Close asked to close in this pass, which the window closes once
     /// the docks are drawn.
     pub closes: Vec<CoreTab>,
+    /// Where the left hide button goes and which leaf's body gives it a row when tabs reach it.
+    pub(in crate::core_client) fold_slot: Option<super::side_panes::FoldSlot>,
 }
 
 /// The current root run of the selected thread, as its detail names it.
@@ -749,7 +751,7 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut CoreTab, response: &egui::Response) {
-        super::side_panes::note_tab(&response.ctx, response.rect);
+        super::side_panes::note_tab(&response.ctx, response.interact_rect);
         // egui_dock paints the title without a widget, so the tab needs its own name.
         let name = self.name(*tab);
         let label = format!("{name} tab");
@@ -784,6 +786,7 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut CoreTab) {
+        super::side_panes::reserve_fold_row(ui, self.fold_slot);
         let start = ui.ctx().output(|output| output.commands.len());
         let link_base = self.link_base(*tab).map(std::path::Path::to_path_buf);
         markdown_render::set_link_base(ui.ctx(), link_base.as_deref());
