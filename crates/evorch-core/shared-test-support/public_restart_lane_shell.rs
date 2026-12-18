@@ -98,8 +98,20 @@ pub(super) fn assert_delivery(
     })
     .unwrap();
     let manifest = db.recovery_manifests().unwrap();
+    // The successor's own clean stop captures its graph again; the public restart's capture is
+    // the one whose wait this checks.
     let parent = manifest
         .into_iter()
+        .filter(|loaded| {
+            db.restart_for_manifest(&loaded.manifest_id)
+                .unwrap()
+                .is_some_and(|restart| {
+                    matches!(
+                        restart.metadata.purpose,
+                        storage::recovery::restart::RestartPurpose::PlannedExec(_)
+                    )
+                })
+        })
         .filter_map(|m| m.record.ok())
         .flat_map(|r| r.members)
         .map(|m| {

@@ -1610,3 +1610,271 @@ async fn a_cancelled_child_restored_by_a_planned_restart_keeps_the_identity_the_
     assert_eq!(after.context_fingerprint, before.context_fingerprint);
     assert_eq!(after.context_fingerprint, saved_fingerprint);
 }
+
+/// The receipt a snapshot reference names, if it names a run context.
+fn run_context_receipt(
+    reference: Option<&crate::checkpoint::SnapshotReference>,
+) -> Option<storage::RunContextReceipt> {
+    match reference {
+        Some(crate::checkpoint::SnapshotReference::RunContext { receipt }) => Some(receipt.clone()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AfterRestore {
+    /// The restored child finishes normally.
+    Finish,
+    /// It finishes, then its run context is rewritten outside its run.
+    Tamper,
+    /// Its terminal snapshot cannot be saved.
+    TerminalSaveFails,
+}
+
+/// A waiting parent and its live chat child (interactive without keep-alive: it waits after its
+/// first turn and finishes the first turn after a restore, a restored loop being `resumed`),
+/// stopped cleanly and restored by the successor. The child then takes its turn as `after` says
+/// and the successor is stopped cleanly again. Returns the first stop's checkpoint receipt of
+/// the child, the child's durable intent before the second stop, the second capture and its
+/// exclusions.
+async fn restored_child_then_second_clean_stop(
+    after: AfterRestore,
+) -> (
+    Option<storage::RunContextReceipt>,
+    ResumeIntent,
+    RestartTransaction,
+    Vec<(String, String)>,
+    RunId,
+) {
+    let mut f = ColdFixture::new();
+    f.old.model.release.add_permits(64);
+    let bus = f.old.runtime.shared.bus.clone();
+    f.old.runtime = CancelledChild::idle_runtime(&f, bus.clone());
+    let mut events = bus.subscribe();
+    let parent_config = || crate::RunConfig {
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    };
+    let child_config = || crate::RunConfig {
+        interactive: true,
+        keep_alive: false,
+        ..Default::default()
+    };
+    let parent =
+        f.old
+            .runtime
+            .delegate_background(crate::Role::Worker, "work".into(), parent_config());
+    CancelledChild::until_waiting(&mut events, parent).await;
+    let child = f
+        .old
+        .runtime
+        .delegate_background_as_child(parent, crate::Role::Worker, "child", child_config())
+        .unwrap();
+    CancelledChild::until_waiting(&mut events, child).await;
+    let both = BTreeMap::from([
+        (parent, ResumePolicy::CoreOwned),
+        (child, ResumePolicy::CoreOwned),
+    ]);
+    let tx = f.capture_runs(both.clone(), "initial").await;
+    let first = run_context_receipt(f.old.intent(child).checkpoint.as_ref().map(|c| &c.snapshot));
+    assert!(first.is_some());
+    let seal = f.seal_capture(tx);
+    let bus = Arc::new(event_bus::EventBus::new(256));
+    f.runtime = CancelledChild::idle_runtime(&f, bus.clone());
+    let mut events = bus.subscribe();
+    let boot = f.boot(&f.runtime, 2);
+    f.runtime.adopt_clean_restart(boot, seal).unwrap();
+    let plan = f.runtime.recovery_plan().unwrap();
+    assert_eq!(plan.components.len(), 1, "{plan:?}");
+    let (startup, root) = f.startup();
+    let mut paused = f
+        .runtime
+        .prepare_component(&plan.components[0], startup, &root)
+        .unwrap();
+    f.runtime
+        .restore_relations_and_continuations(&mut paused)
+        .unwrap();
+    let reservation = f
+        .runtime
+        .reserve_automatic_activation(&plan.components[0].manifest_id)
+        .unwrap();
+    let authority = crate::CurrentRecoveryAuthority {
+        members: BTreeMap::from([(parent, parent_config()), (child, child_config())]),
+    };
+    let (runs, active) = f
+        .runtime
+        .activate_component(paused, authority, reservation)
+        .unwrap();
+    active.release();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    if after == AfterRestore::TerminalSaveFails {
+        rusqlite::Connection::open(&f.old.config.db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_done_update BEFORE UPDATE ON run_contexts WHEN NEW.terminal_phase = 'Done' BEGIN SELECT RAISE(ABORT, 'injected terminal snapshot failure'); END;
+                 CREATE TRIGGER reject_done_insert BEFORE INSERT ON run_contexts WHEN NEW.terminal_phase = 'Done' BEGIN SELECT RAISE(ABORT, 'injected terminal snapshot failure'); END;",
+            )
+            .unwrap();
+    }
+    f.runtime
+        .send_agent_message(
+            parent,
+            child,
+            event_bus::AgentMessageKind::Send,
+            "finish now",
+            None,
+        )
+        .unwrap();
+    let phase = f.runtime.wait(child).await.unwrap();
+    assert!(
+        matches!(
+            phase,
+            event_bus::AgentRunPhase::Done | event_bus::AgentRunPhase::Error
+        ),
+        "{phase:?}"
+    );
+    // The child's end wakes the parent: wait until it has run and waits again.
+    let mut parent_ran = false;
+    loop {
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            ..
+        }) = events.recv().await.unwrap().kind
+            && run_id == parent.to_string()
+        {
+            if to == event_bus::AgentRunPhase::Running {
+                parent_ran = true;
+            } else if to == event_bus::AgentRunPhase::Waiting && parent_ran {
+                break;
+            }
+        }
+    }
+    let db = f.db();
+    let intent =
+        ResumeIntent::decode(db.resume_intent(&child.to_string()).unwrap().unwrap()).unwrap();
+    assert!(!intent.active, "{intent:?}");
+    if after != AfterRestore::TerminalSaveFails {
+        // Common precondition: the intent names the child's committed terminal snapshot.
+        let bundle = db.snapshot_bundle(&child.to_string()).unwrap().unwrap();
+        assert_eq!(bundle.record.terminal_phase, "Done");
+        assert!(
+            run_context_receipt(intent.snapshot.as_ref())
+                .is_some_and(|r| r.matches(&bundle.record)),
+            "{intent:?}"
+        );
+    }
+    drop(db);
+    if after == AfterRestore::Tamper {
+        let mut changed = f.db().run_context(&child.to_string()).unwrap().unwrap();
+        changed.updated_at_ns = changed.updated_at_ns.checked_add(1).unwrap();
+        f.old
+            ._storage
+            .handle()
+            .upsert_run_context_receipt(&changed)
+            .unwrap();
+    }
+    std::mem::swap(&mut f.old.runtime, &mut f.runtime);
+    let tx = f.capture_runs_unchecked(both, "second").await;
+    let excluded: Vec<(String, String)> = rusqlite::Connection::open(&f.old.config.db_path)
+        .unwrap()
+        .prepare("SELECT run_id, reason FROM restart_excluded_members WHERE restart_id='second'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (first, intent, tx, excluded, child)
+}
+
+// Given: a parent and its live child restored by a clean stop; the child then finishes
+// When: the successor is stopped cleanly again
+// Then: both are captured and nothing is excluded; the finished child no longer carries the
+//       checkpoint it was restored with
+#[tokio::test]
+async fn a_restored_child_that_finishes_is_captured_by_the_next_clean_stop() {
+    let (_, intent, tx, excluded, _) =
+        restored_child_then_second_clean_stop(AfterRestore::Finish).await;
+    assert!(excluded.is_empty(), "{excluded:?}");
+    assert_eq!(tx.expected.len(), 2, "{tx:?}");
+    assert!(intent.checkpoint.is_none(), "{intent:?}");
+}
+
+// Given: the same graph, the finished child's run context then rewritten outside its run
+// When: the successor is stopped cleanly again
+// Then: the component is still excluded for a snapshot the intent does not name
+#[tokio::test]
+async fn a_restored_child_rewritten_outside_its_run_is_still_excluded() {
+    let (_, _, tx, excluded, child) =
+        restored_child_then_second_clean_stop(AfterRestore::Tamper).await;
+    assert!(tx.expected.is_empty(), "{tx:?}");
+    assert!(
+        excluded.contains(&(child.to_string(), "snapshot receipt not current".into())),
+        "{excluded:?}"
+    );
+}
+
+// Given: the same graph, but the restored child's terminal snapshot cannot be saved
+// When: the child ends and the successor is stopped cleanly again
+// Then: its intent keeps the checkpoint it was restored with, as before this change, and the
+//       component is still excluded
+#[tokio::test]
+async fn a_restored_child_whose_terminal_save_fails_keeps_its_checkpoint_and_is_excluded() {
+    let (first, intent, tx, excluded, child) =
+        restored_child_then_second_clean_stop(AfterRestore::TerminalSaveFails).await;
+    assert_eq!(
+        run_context_receipt(intent.checkpoint.as_ref().map(|c| &c.snapshot)),
+        first,
+        "{intent:?}"
+    );
+    assert!(tx.expected.is_empty(), "{tx:?}");
+    assert!(
+        excluded
+            .iter()
+            .any(|(run, reason)| *run == child.to_string()
+                && [
+                    "snapshot receipt not current",
+                    "terminal snapshot not current"
+                ]
+                .contains(&reason.as_str())),
+        "{excluded:?}"
+    );
+}
+
+// Given: a waiting run that recorded its own restart checkpoint at a safe point
+// When: it is stopped during that quiesce and saves its terminal snapshot
+// Then: it keeps that checkpoint, as before this change (only an inherited one is retired)
+#[tokio::test]
+async fn a_checkpoint_the_run_recorded_itself_survives_its_terminal_snapshot() {
+    let mut f = ColdFixture::new();
+    f.old.model.release.add_permits(64);
+    let bus = f.old.runtime.shared.bus.clone();
+    f.old.runtime = CancelledChild::idle_runtime(&f, bus.clone());
+    let mut events = bus.subscribe();
+    let run = f.old.runtime.delegate_background(
+        crate::Role::Worker,
+        "work".into(),
+        crate::RunConfig {
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        },
+    );
+    CancelledChild::until_waiting(&mut events, run).await;
+    f.old.runtime.request_quiesce();
+    f.old.runtime.wait_quiesced().await.unwrap();
+    let recorded = f.old.intent(run).checkpoint.expect("safe-point checkpoint");
+    f.old.runtime.stop(run, crate::StopScope::SelfOnly).unwrap();
+    assert_eq!(
+        f.old.runtime.wait(run).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    let intent = f.old.intent(run);
+    let terminal = f.db().snapshot_bundle(&run.to_string()).unwrap().unwrap();
+    assert_eq!(terminal.record.terminal_phase, "Stopped");
+    assert!(
+        run_context_receipt(intent.snapshot.as_ref()).is_some_and(|r| r.matches(&terminal.record))
+    );
+    assert_eq!(intent.checkpoint, Some(recorded));
+}

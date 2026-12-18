@@ -289,10 +289,16 @@ pub(super) fn assert_graph(
         .unwrap()
         .unwrap();
     assert!(!evidence.boundary && !consumed);
+    // The successor's own clean stop captures its graph again; this is the restart's capture.
     let record: RunRecoveryRecord = db
         .recovery_manifests()
         .unwrap()
         .into_iter()
+        .filter(|loaded| {
+            tx.components
+                .iter()
+                .any(|component| component.manifest_id == loaded.manifest_id)
+        })
         .filter_map(|loaded| loaded.record.ok())
         .flat_map(|record| record.members)
         .find_map(|member| {
