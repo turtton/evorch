@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use sandbox::{CommandSpec, Sandbox};
+use sandbox::{CommandSpec, Sandbox, WrappedCommand};
 use serde::Deserialize;
 
 use crate::error::ToolError;
@@ -17,7 +17,8 @@ use crate::output::Capture;
 use crate::result::ToolResult;
 use crate::tool::{Permissions, Tool, ToolExecutionMode};
 use crate::tools::shell_escalation::{
-    EscalationDecision, ShellAccess, ShellEscalation, ShellEscalationGate,
+    EscalationDecision, PinHost, PinnedDecision, PinnedLaunch, ShellAccess, ShellEscalation,
+    ShellEscalationGate,
 };
 
 mod guidance;
@@ -489,6 +490,7 @@ impl Shell {
             SandboxAccess::Unsandboxed => Some(ShellAccess::Host),
         };
         let mut escalated_input = None;
+        let mut pinned: Option<(PinnedLaunch, Vec<String>)> = None;
         let sandbox = if let Some(access) = access {
             if args.justification.trim().is_empty() {
                 return Ok(ToolResult::error(
@@ -512,27 +514,62 @@ impl Shell {
                     "shell escalation denied: no escalation gate configured",
                 ));
             };
-            match escalation
-                .gate
-                .decide_execution(
-                    ctx,
-                    &shell_args[1],
-                    &args.justification,
-                    super::shell_escalation::ShellExecutionContext {
-                        cwd: cwd.as_deref(),
-                        workspace_root: root.as_deref(),
-                        access,
-                        operation: super::shell_escalation::ShellOperation::Start,
-                    },
-                )
-                .await
-            {
+            let execution = super::shell_escalation::ShellExecutionContext {
+                cwd: cwd.as_deref(),
+                workspace_root: root.as_deref(),
+                access,
+                operation: super::shell_escalation::ShellOperation::Start,
+            };
+            let mut hint = None;
+            let decision = if access == ShellAccess::Host && !args.interactive {
+                // One snapshot: the gate's checks and the run use these same variables.
+                let extra_env = self
+                    .extra_env
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                match escalation
+                    .gate
+                    .decide_pinned_execution(
+                        ctx,
+                        &shell_args[1],
+                        &args.justification,
+                        execution,
+                        PinHost {
+                            sandbox: escalation.unsandboxed.as_ref(),
+                            extra_env: &extra_env,
+                        },
+                    )
+                    .await
+                {
+                    PinnedDecision::Run { launch, args: argv } => {
+                        pinned = Some((launch, argv));
+                        EscalationDecision::Approve
+                    }
+                    PinnedDecision::Gate {
+                        decision,
+                        hint: refusal_hint,
+                    } => {
+                        hint = refusal_hint;
+                        decision
+                    }
+                }
+            } else {
+                escalation
+                    .gate
+                    .decide_execution(ctx, &shell_args[1], &args.justification, execution)
+                    .await
+            };
+            match decision {
                 EscalationDecision::Approve => {
                     escalated_input = Some(jobs::EscalatedInput {
                         gate: escalation.gate,
                         command: shell_args[1].clone(),
                         justification: args.justification.clone(),
-                        cwd: cwd.clone(),
+                        // A stdin continuation is reviewed with the directory it really runs in.
+                        cwd: pinned
+                            .as_ref()
+                            .map_or_else(|| cwd.clone(), |(launch, _)| Some(launch.cwd.clone())),
                         workspace_root: root.clone(),
                         access,
                     });
@@ -542,32 +579,66 @@ impl Shell {
                 decision @ (EscalationDecision::Deny { .. }
                 | EscalationDecision::Suspended { .. }) => {
                     let (reason, guidance) = decision.denial().expect("non-approval");
-                    return Ok(ToolResult::error(format!("{reason}\n{guidance}")));
+                    return Ok(ToolResult::error(match hint {
+                        Some(hint) => format!("{reason}\n{hint}\n{guidance}"),
+                        None => format!("{reason}\n{guidance}"),
+                    }));
                 }
             }
         } else {
             Arc::clone(&self.sandbox)
         };
-        let wrapped = sandbox
-            .wrap(CommandSpec {
-                program: "sh".to_string(),
-                args: shell_args,
-                cwd,
-                extra_env: self
-                    .extra_env
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-            })
-            .map_err(|error| ToolError::SandboxUnavailable {
-                detail: error.to_string(),
-            })?;
-        wrapped
-            .preflight()
-            .map_err(|error| ToolError::SpawnFailed {
+        let (wrapped, pinned_env) = if let Some((launch, pinned_args)) = pinned {
+            // The gate fixed the program, arguments, directory and environment.
+            let wrapped = WrappedCommand {
+                program: launch.program,
+                args: pinned_args,
+                cwd: Some(launch.cwd),
+                inherit_env: false,
+                env: Vec::new(),
+            };
+            (wrapped, Some(launch.env))
+        } else {
+            #[cfg_attr(
+                dylint_lib = "evorch_lints",
+                allow(
+                    evorch_error_cause_stringified,
+                    reason = "ToolError exposes shell launch failures as final detail text"
+                )
+            )]
+            let wrapped = sandbox
+                .wrap(CommandSpec {
+                    program: "sh".to_string(),
+                    args: shell_args,
+                    cwd,
+                    extra_env: self
+                        .extra_env
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                })
+                .map_err(|error| {
+                    // error-boundary: presentation — ToolError detail is the final shell launch failure text
+                    ToolError::SandboxUnavailable {
+                        detail: error.to_string(),
+                    }
+                })?;
+            (wrapped, None)
+        };
+        #[cfg_attr(
+            dylint_lib = "evorch_lints",
+            allow(
+                evorch_error_cause_stringified,
+                reason = "ToolError exposes shell launch failures as final detail text"
+            )
+        )]
+        wrapped.preflight().map_err(|error| {
+            // error-boundary: presentation — ToolError detail is the final shell launch failure text
+            ToolError::SpawnFailed {
                 command: wrapped.program.clone(),
                 detail: error.to_string(),
-            })?;
+            }
+        })?;
         self.jobs
             .start(
                 ctx,
@@ -577,6 +648,7 @@ impl Shell {
                     timeout_ms: args.timeout_ms,
                     yield_ms: args.yield_ms,
                     escalated: escalated_input,
+                    pinned_env,
                     sandbox,
                     cpu: if access == Some(ShellAccess::Host) {
                         None

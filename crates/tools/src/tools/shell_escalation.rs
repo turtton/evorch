@@ -1,11 +1,13 @@
 //! 呼び出し単位の隔離解除を審査する境界。
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use sandbox::Sandbox;
+use sandbox::owned::OwnedCommand;
 
 use crate::ToolExecutionContext;
 
@@ -67,6 +69,74 @@ impl EscalationDecision {
             Self::Suspended { reason } => Some((reason, SUSPENSION_GUIDANCE)),
         }
     }
+}
+
+/// One environment a pinned launch runs with, fixed once by the gate. The values
+/// are raw bytes and stay out of `Debug`.
+#[derive(Clone)]
+pub struct PinnedEnv(Arc<[(OsString, OsString)]>);
+
+impl PinnedEnv {
+    pub fn new(entries: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        Self(entries.into_iter().collect())
+    }
+
+    pub fn entries(&self) -> &[(OsString, OsString)] {
+        &self.0
+    }
+
+    /// Replaces whatever the command would inherit: nothing is read from the process.
+    pub fn apply(&self, command: &mut OwnedCommand) {
+        command.env_clear();
+        command.envs(self.0.iter().map(|(key, value)| (key, value)));
+    }
+}
+
+impl std::fmt::Debug for PinnedEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PinnedEnv({} variables)", self.0.len())
+    }
+}
+
+/// The program, working directory and environment of a call the gate decided itself.
+#[derive(Debug, Clone)]
+pub struct PinnedLaunch {
+    /// Canonical absolute path.
+    pub program: String,
+    pub cwd: PathBuf,
+    pub env: PinnedEnv,
+}
+
+impl PinnedLaunch {
+    /// The command the gate's own checks and the shell job both start.
+    pub fn command(&self, args: &[String]) -> OwnedCommand {
+        let mut command = OwnedCommand::new(&self.program);
+        command.args(args).current_dir(&self.cwd);
+        self.env.apply(&mut command);
+        command
+    }
+}
+
+/// The host execution path of a shell start, for a gate that pins what it approved.
+pub struct PinHost<'a> {
+    pub sandbox: &'a dyn Sandbox,
+    /// The environment variables the shell adds to every command, read once.
+    pub extra_env: &'a [(String, String)],
+}
+
+/// What a gate decided for a host start it may run without `sh -c`.
+pub enum PinnedDecision {
+    /// Run `launch` with exactly `args`, in place of the command text.
+    Run {
+        launch: PinnedLaunch,
+        args: Vec<String>,
+    },
+    /// The ordinary decision. `hint` is agent-facing text for a refusal; it is never
+    /// part of the auditable reason in `decision`.
+    Gate {
+        decision: EscalationDecision,
+        hint: Option<&'static str>,
+    },
 }
 
 /// One direct file-tool call that needs paths outside the sandbox boundary.
@@ -143,6 +213,24 @@ pub trait ShellEscalationGate: Send + Sync {
         _access: ShellAccess,
     ) -> EscalationDecision {
         self.decide_with_cwd(ctx, command, justification, cwd).await
+    }
+
+    /// A non-interactive host start. A gate may approve it by returning the exact launch
+    /// to run; the default is the ordinary decision.
+    async fn decide_pinned_execution(
+        &self,
+        ctx: &ToolExecutionContext,
+        command: &str,
+        justification: &str,
+        execution: ShellExecutionContext<'_>,
+        _host: PinHost<'_>,
+    ) -> PinnedDecision {
+        PinnedDecision::Gate {
+            decision: self
+                .decide_execution(ctx, command, justification, execution)
+                .await,
+            hint: None,
+        }
     }
 }
 

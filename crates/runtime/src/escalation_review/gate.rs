@@ -13,7 +13,8 @@ use sandbox::approval::{ApprovalGate, ApprovalOutcome, ApprovalWaitKind};
 use tools::{
     ToolExecutionContext,
     tools::shell_escalation::{
-        EscalationDecision, FileAccessRequest, ShellAccess, ShellEscalationGate,
+        EscalationDecision, FileAccessRequest, PinHost, PinnedDecision, ShellAccess,
+        ShellEscalationGate,
     },
 };
 
@@ -27,6 +28,8 @@ use crate::{
     runtime::Shared,
     sandbox_settings::{EscalationSnapshot, ReviewRoute},
 };
+
+mod owned_repo;
 
 const HUMAN_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -66,6 +69,7 @@ pub struct SandboxEscalationGate {
     pub(super) bus: Arc<EventBus>,
     pub(super) human_timeout: Duration,
     runtime: Option<Weak<Shared>>,
+    owned_repo: owned_repo::OwnedRepoPass,
 }
 
 impl SandboxEscalationGate {
@@ -80,6 +84,7 @@ impl SandboxEscalationGate {
             bus,
             human_timeout: HUMAN_APPROVAL_TIMEOUT,
             runtime: None,
+            owned_repo: owned_repo::OwnedRepoPass::default(),
         }
     }
 
@@ -587,6 +592,18 @@ impl ShellEscalationGate for SandboxEscalationGate {
             watch,
         )
         .await
+    }
+
+    async fn decide_pinned_execution(
+        &self,
+        ctx: &ToolExecutionContext,
+        command: &str,
+        justification: &str,
+        execution: tools::tools::shell_escalation::ShellExecutionContext<'_>,
+        host: PinHost<'_>,
+    ) -> PinnedDecision {
+        self.pinned_decision(ctx, command, justification, execution, host)
+            .await
     }
 
     async fn decide_file_access(

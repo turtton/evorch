@@ -7,7 +7,8 @@ use event_bus::EventBus;
 use sandbox::{CommandSpec, DirectSandbox, Sandbox, SandboxError, WrappedCommand};
 use serde_json::{Value, json};
 use tools::tools::shell_escalation::{
-    DENIAL_GUIDANCE, EscalationDecision, ShellAccess, ShellEscalationGate,
+    DENIAL_GUIDANCE, EscalationDecision, PinHost, PinnedDecision, PinnedEnv, PinnedLaunch,
+    ShellAccess, ShellEscalationGate, ShellExecutionContext,
 };
 use tools::{ToolExecutionContext, ToolExecutor, ToolResult};
 
@@ -440,4 +441,249 @@ async fn network_only_denial_and_invalid_scope_never_spawn() {
     assert!(isolated.0.lock().expect("probe").is_empty());
     assert!(network.0.lock().expect("probe").is_empty());
     assert!(host.0.lock().expect("probe").is_empty());
+}
+
+type Pinned = Box<dyn Fn() -> PinnedDecision + Send + Sync>;
+
+/// A gate that answers `decide_pinned_execution` itself and records every route taken.
+struct PinningGate {
+    pinned: Pinned,
+    pinned_calls: Mutex<usize>,
+    ordinary_calls: Mutex<Vec<Option<PathBuf>>>,
+}
+
+impl PinningGate {
+    fn new(pinned: impl Fn() -> PinnedDecision + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            pinned: Box::new(pinned),
+            pinned_calls: Mutex::default(),
+            ordinary_calls: Mutex::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl ShellEscalationGate for PinningGate {
+    async fn decide(&self, _: &ToolExecutionContext, _: &str, _: &str) -> EscalationDecision {
+        EscalationDecision::Approve
+    }
+
+    async fn decide_execution(
+        &self,
+        _: &ToolExecutionContext,
+        _: &str,
+        _: &str,
+        execution: ShellExecutionContext<'_>,
+    ) -> EscalationDecision {
+        self.ordinary_calls
+            .lock()
+            .expect("gate lock")
+            .push(execution.cwd.map(Path::to_path_buf));
+        EscalationDecision::Approve
+    }
+
+    async fn decide_pinned_execution(
+        &self,
+        _: &ToolExecutionContext,
+        _: &str,
+        _: &str,
+        _: ShellExecutionContext<'_>,
+        _: PinHost<'_>,
+    ) -> PinnedDecision {
+        *self.pinned_calls.lock().expect("gate lock") += 1;
+        (self.pinned)()
+    }
+}
+
+fn pinned_executor(gate: Arc<PinningGate>) -> ToolExecutor {
+    let sandbox = Arc::new(ProbeSandbox::default());
+    let executor = ToolExecutor::with_standard_tools(Arc::new(EventBus::new(16)), sandbox.clone());
+    executor.set_shell_escalation(gate, sandbox);
+    executor
+}
+
+async fn run_shell(executor: &ToolExecutor, args: Value) -> ToolResult {
+    executor
+        .execute(
+            &ToolExecutionContext {
+                run_id: "run-pinned".into(),
+                thread_id: None,
+                call_id: None,
+                ..Default::default()
+            },
+            "shell",
+            "call-pinned",
+            args,
+        )
+        .await
+        .expect("tool result")
+}
+
+/// An absolute path to `name` on the test's search path, as `execvp` would find it.
+fn which(name: &str) -> String {
+    let search_path = std::env::var_os("PATH").expect("search path");
+    std::env::split_paths(&search_path)
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            path.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+        .unwrap_or_else(|| panic!("{name} in PATH"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+// Given: a gate that pins the launch / When: a host start runs / Then: exactly that program,
+// argv and environment run, with nothing inherited and no `sh -c` of the command text.
+#[tokio::test]
+async fn pinned_launch_runs_its_own_argv_and_environment_only() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let launch_cwd = cwd.path().to_path_buf();
+    let gate = PinningGate::new(move || PinnedDecision::Run {
+        launch: PinnedLaunch {
+            program: which("env"),
+            cwd: launch_cwd.clone(),
+            env: PinnedEnv::new([
+                ("OR_ONE".into(), "1".into()),
+                ("OR_TWO".into(), "two words".into()),
+            ]),
+        },
+        args: Vec::new(),
+    });
+    let executor = pinned_executor(gate.clone());
+    let result = run_shell(
+        &executor,
+        json!({
+            "command": "echo not-run; exit 7", "sandbox_access": "unsandboxed",
+            "justification": "pinned"
+        }),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.content);
+    let mut lines: Vec<&str> = result
+        .content
+        .strip_prefix("exit_code: 0\n")
+        .expect("exit 0")
+        .lines()
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["OR_ONE=1", "OR_TWO=two words"]);
+    assert_eq!(*gate.pinned_calls.lock().expect("gate lock"), 1);
+    assert!(gate.ordinary_calls.lock().expect("gate lock").is_empty());
+}
+
+// Network and interactive starts never ask for a pinned launch.
+#[tokio::test]
+async fn network_and_interactive_starts_skip_the_pinned_route() {
+    let gate = PinningGate::new(|| panic!("pinned route used"));
+    let sandbox = Arc::new(ProbeSandbox::default());
+    let executor = ToolExecutor::with_standard_tools(
+        Arc::new(EventBus::new(16)),
+        Arc::new(NetworkSandbox {
+            isolated: sandbox.clone(),
+            network: sandbox.clone(),
+        }),
+    );
+    executor.set_shell_escalation(gate.clone(), sandbox);
+    for (access, interactive) in [("network", false), ("unsandboxed", true)] {
+        let result = run_shell(
+            &executor,
+            json!({
+                "command": "printf ordinary", "sandbox_access": access,
+                "interactive": interactive, "justification": "ordinary"
+            }),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+    }
+    assert_eq!(*gate.pinned_calls.lock().expect("gate lock"), 0);
+    assert_eq!(gate.ordinary_calls.lock().expect("gate lock").len(), 2);
+}
+
+// A stdin continuation is reviewed with the directory its job really runs in: the pinned one
+// after a pinned start, the requested one otherwise.
+#[tokio::test]
+async fn stdin_review_sees_the_directory_the_start_really_used() {
+    let requested = tempfile::tempdir().expect("requested");
+    let pinned = tempfile::tempdir().expect("pinned");
+    for use_pin in [true, false] {
+        let launch_cwd = pinned.path().to_path_buf();
+        let gate = PinningGate::new(move || {
+            if use_pin {
+                PinnedDecision::Run {
+                    launch: PinnedLaunch {
+                        program: which("sh"),
+                        cwd: launch_cwd.clone(),
+                        env: PinnedEnv::new([]),
+                    },
+                    args: vec!["-c".into(), "IFS= read -r line".into()],
+                }
+            } else {
+                PinnedDecision::Gate {
+                    decision: EscalationDecision::Approve,
+                    hint: None,
+                }
+            }
+        });
+        let executor = pinned_executor(gate.clone());
+        let started = run_shell(
+            &executor,
+            json!({
+                "command": "IFS= read -r line", "cwd": requested.path(),
+                "sandbox_access": "unsandboxed", "justification": "stdin", "yield_ms": 0
+            }),
+        )
+        .await;
+        let job = started.detail.as_ref().expect("job detail")["shell_job"]["job_id"]
+            .as_str()
+            .expect("job id")
+            .to_owned();
+        let finished = run_shell(
+            &executor,
+            json!({"action": "stdin", "job_id": job, "input": "x\n", "yield_ms": 1000}),
+        )
+        .await;
+        assert!(!finished.is_error, "{}", finished.content);
+        let reviewed = gate.ordinary_calls.lock().expect("gate lock").clone();
+        let expected = if use_pin {
+            pinned.path()
+        } else {
+            requested.path()
+        };
+        assert_eq!(
+            reviewed.last().expect("stdin was reviewed").as_deref(),
+            Some(expected),
+            "pinned={use_pin}"
+        );
+    }
+}
+
+// The hint is agent-facing text: it follows the reason once, before the guidance, and a
+// refusal without a hint is unchanged.
+#[tokio::test]
+async fn refusal_hint_is_added_once_to_the_agent_result_only() {
+    for hint in [None, Some("name the repository")] {
+        let gate = PinningGate::new(move || PinnedDecision::Gate {
+            decision: EscalationDecision::Deny {
+                reason: "refused by reviewer".into(),
+            },
+            hint,
+        });
+        let executor = pinned_executor(gate);
+        let result = run_shell(
+            &executor,
+            json!({
+                "command": "gh issue create", "sandbox_access": "unsandboxed",
+                "justification": "file an issue"
+            }),
+        )
+        .await;
+        assert!(result.is_error);
+        let expected = match hint {
+            Some(hint) => format!("refused by reviewer\n{hint}\n{DENIAL_GUIDANCE}"),
+            None => format!("refused by reviewer\n{DENIAL_GUIDANCE}"),
+        };
+        assert_eq!(result.content, expected);
+    }
 }

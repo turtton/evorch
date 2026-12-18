@@ -1110,3 +1110,29 @@ async fn a_line_of_64_kib_or_more_is_replaced_in_the_live_output() {
         )
     );
 }
+
+#[tokio::test]
+async fn a_pinned_environment_cannot_start_an_interactive_job() {
+    let registry = jobs::JobRegistry::default();
+    let launch = jobs::JobLaunch {
+        wrapped: WrappedCommand {
+            program: "/bin/sh".into(),
+            args: vec![],
+            cwd: None,
+            inherit_env: false,
+            env: vec![],
+        },
+        interactive: true,
+        timeout_ms: None,
+        yield_ms: Some(1000),
+        escalated: None,
+        pinned_env: Some(crate::tools::shell_escalation::PinnedEnv::new([])),
+        sandbox: Arc::new(DirectSandbox::new_unchecked()),
+        cpu: None,
+    };
+    let error = registry
+        .start(&context("owner"), launch)
+        .await
+        .expect_err("a pinned environment is not applied to a PTY");
+    assert!(matches!(error, ToolError::InvalidArgs { .. }), "{error:?}");
+}

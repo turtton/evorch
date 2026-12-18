@@ -11,7 +11,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::io_failed;
 use crate::output::PREVIEW_BYTES;
-use crate::tools::shell_escalation::{EscalationDecision, ShellAccess, ShellEscalationGate};
+use crate::tools::shell_escalation::{
+    EscalationDecision, PinnedEnv, ShellAccess, ShellEscalationGate,
+};
 use crate::{Progress, ToolError, ToolExecutionContext, ToolResult};
 
 #[cfg(test)]
@@ -100,6 +102,8 @@ pub(super) struct JobLaunch {
     pub timeout_ms: Option<u64>,
     pub yield_ms: Option<u64>,
     pub escalated: Option<EscalatedInput>,
+    /// The exact environment of a gate-pinned launch, applied in place of any inherited one.
+    pub pinned_env: Option<PinnedEnv>,
     pub sandbox: Arc<dyn Sandbox>,
     pub cpu: Option<sandbox::ShellCpuPlacement>,
 }
@@ -261,9 +265,15 @@ impl JobRegistry {
             timeout_ms,
             yield_ms,
             escalated,
+            pinned_env,
             sandbox,
             cpu,
         } = launch;
+        if interactive && pinned_env.is_some() {
+            return Err(ToolError::InvalidArgs {
+                detail: "a pinned environment cannot start an interactive job".into(),
+            });
+        }
         let synchronous = yield_ms.is_none();
         if let Some(ms) = yield_ms {
             validate_yield(ms, "start")?;
@@ -360,7 +370,16 @@ impl JobRegistry {
                 let completion = if interactive {
                     run_pty(&wrapped, &worker, input_rx, cancel_rx, timeout, cpu).await
                 } else {
-                    run_pipe(&wrapped, &worker, input_rx, cancel_rx, timeout, cpu).await
+                    run_pipe(
+                        &wrapped,
+                        pinned_env.as_ref(),
+                        &worker,
+                        input_rx,
+                        cancel_rx,
+                        timeout,
+                        cpu,
+                    )
+                    .await
                 };
                 match completion {
                     Ok(completion) => {
