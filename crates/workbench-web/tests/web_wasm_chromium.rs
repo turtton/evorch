@@ -340,6 +340,7 @@ impl WorkbenchBackend for Backend {
 
 const PROBE: &str = r##"
 window.__problems = [];
+document.addEventListener("webglcontextcreationerror", e => window.__glError = e.statusMessage, true);
 document.addEventListener("securitypolicyviolation", (e) => window.__problems.push(`csp ${e.violatedDirective} ${e.blockedURI}`));
 window.addEventListener("error", (e) => window.__problems.push(`error ${e.message}`));
 window.addEventListener("unhandledrejection", (e) => window.__problems.push(`rejection ${e.reason}`));
@@ -1491,7 +1492,8 @@ async fn until_js(page: &Page, what: &str, expression: &str) {
     }
     let state: Value = js(
         page,
-        r#"({active: document.activeElement.outerHTML.slice(0, 120),
+        r#"({problems: window.__problems, glError: window.__glError,
+            active: document.activeElement.outerHTML.slice(0, 120),
             elements: [...document.querySelectorAll("[data-evorch-field],[data-evorch-button]")]
               .map((e) => `${e.dataset.evorchField ?? e.dataset.evorchButton}:${getComputedStyle(e).display}`)})"#,
     )
@@ -4149,16 +4151,30 @@ async fn a_flick_lifted_by_pointerup_before_touchend_goes_on_moving() {
     fixture.shutdown().await;
 }
 
-/// Where the page is, as the thread id of the conversation it shows (`#/t/<id>`).
-async fn thread_of_the_address(page: &Page) -> String {
-    until_js(
-        page,
-        "the address names a conversation",
-        r#"location.hash.startsWith('#/t/')"#,
+/// The project button is on the canvas. Both tests must tap only after a connected draw,
+/// including on a second tab, and observe the navigation and composer before typing.
+async fn open_new_conversation(fixture: &Fixture) -> (Page, String) {
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(connected_paint_probe(&fixture.glue()))
+        .await
+        .unwrap();
+    page.goto(format!("{}/#/p/proj-1", fixture.base))
+        .await
+        .unwrap();
+    page.bring_to_front().await.unwrap();
+    wait_for_web_state(&page, "window.__paints > 0").await;
+    tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
+    wait_for_web_state(
+        &page,
+        &format!(
+            "location.hash.startsWith('#/t/') && document.querySelector('{}')?.getClientRects().length > 0",
+            field("composer")
+        ),
     )
     .await;
-    let hash: String = js(page, "location.hash").await;
-    hash.trim_start_matches("#/t/").to_owned()
+    let hash: String = js(&page, "location.hash").await;
+    (page, hash.strip_prefix("#/t/").unwrap().to_owned())
 }
 
 fn created_executions(fixture: &Fixture) -> usize {
@@ -4175,26 +4191,8 @@ fn created_executions(fixture: &Fixture) -> usize {
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it_in() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
-    let page = fixture.browser.new_page("about:blank").await.unwrap();
-    page.evaluate_on_new_document(PROBE).await.unwrap();
-    page.evaluate_on_new_document(connected_paint_probe(&fixture.glue()))
-        .await
-        .unwrap();
-    page.goto(format!("{}/#/p/proj-1", fixture.base))
-        .await
-        .unwrap();
-    wait_for_web_state(&page, "window.__paints > 0").await;
-    tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
-    wait_for_web_state(
-        &page,
-        &format!(
-            "location.hash.startsWith('#/t/') && document.querySelector('{}')?.getClientRects().length > 0",
-            field("composer")
-        ),
-    )
-    .await;
-    let hash: String = js(&page, "location.hash").await;
-    let thread = hash.strip_prefix("#/t/").unwrap().to_owned();
+    let (page, thread) = open_new_conversation(&fixture).await;
+    let hash = format!("#/t/{thread}");
     let draft = format!("evorch:draft:{thread}");
     let has_draft = format!("localStorage.getItem('{draft}') === 'first words'");
     let has_words = format!(
@@ -4263,12 +4261,7 @@ async fn a_new_conversation_in_another_tab_is_a_conversation_of_its_own() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
     let mut tabs = Vec::new();
     for words in ["words of the first tab", "words of the second tab"] {
-        let page = fixture.open_at("#/p/proj-1").await;
-        page.bring_to_front().await.unwrap();
-        quiet(2).await;
-        tap(&page, NEW_CONVERSATION_BUTTON.0, NEW_CONVERSATION_BUTTON.1).await;
-        let thread = thread_of_the_address(&page).await;
-        until_composer(&page).await;
+        let (page, thread) = open_new_conversation(&fixture).await;
         assert_eq!(value(&page, &field("composer")).await, "", "{words}");
         click(&page, &field("composer")).await;
         page.find_element(field("composer"))
@@ -4286,7 +4279,10 @@ async fn a_new_conversation_in_another_tab_is_a_conversation_of_its_own() {
     first.bring_to_front().await.unwrap();
     first.reload().await.unwrap();
     until_composer(first).await;
-    assert_eq!(&thread_of_the_address(first).await, thread);
+    assert_eq!(
+        js::<String>(first, "location.hash").await,
+        format!("#/t/{thread}")
+    );
     until_value(first, &field("composer"), words).await;
     assert_eq!(problems(first).await, json!([]));
     fixture.shutdown().await;

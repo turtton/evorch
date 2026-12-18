@@ -617,6 +617,14 @@ async fn a_window_process() {
         }
         // A window whose renderer cannot be had: the pane says why and shows the page's source.
         "fallback" => {
+            // An Open can supersede the card's automatic snapshot, which may then
+            // start its own guard just as the pane reports failure. Wait for the
+            // card's final verdict first, so the process check observes the pane.
+            let artifact = serde_json::from_str(&var("EVORCH_E2E_CARD_ARTIFACT")).unwrap();
+            window
+                .card_picture(&artifact)
+                .await
+                .expect_err("no renderer");
             open_in_the_pane(&mut window).await;
             // The pane's own words come with its source. The Artifacts view shows the same source
             // beside it, so what is asked of the source is whether any of them shows it.
@@ -1099,8 +1107,9 @@ async fn a_window_without_its_renderer_shows_the_reason_and_the_source_and_start
             .unwrap();
     }
     let no_helper = support::gui_copy(dir.path(), "no-helper", true);
+    let artifact = serde_json::to_string(&env.artifacts[0].0).unwrap();
     let mut reasons = Vec::new();
-    for (name, copy, more) in [
+    for (name, copy, mut more) in [
         ("unbound", &unbound, vec![]),
         ("altered", &altered, vec![]),
         (
@@ -1109,6 +1118,7 @@ async fn a_window_without_its_renderer_shows_the_reason_and_the_source_and_start
             vec![("EVORCH_RENDERER_EXEC", "/nonexistent/evorch-renderer")],
         ),
     ] {
+        more.push(("EVORCH_E2E_CARD_ARTIFACT", artifact.as_str()));
         let mut window = GuiProcess::start(
             &env,
             &tap,

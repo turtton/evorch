@@ -689,12 +689,17 @@ impl BudgetCounters {
         self.mark_spawned(&format!("lane:{lane_id}"))
     }
 
-    pub(crate) fn queue_lane_presentation(&mut self, text: &str, lanes: Vec<String>) {
+    pub(crate) fn queue_lane_presentation(
+        &mut self,
+        text: &str,
+        lanes: Vec<String>,
+        nudge_episode_ids: Vec<String>,
+    ) {
         use sha2::{Digest, Sha256};
         self.spawn_credits
             .lane_presentations
             .push(LanePresentation {
-                nudge_episode_ids: Vec::new(),
+                nudge_episode_ids,
                 fingerprint: format!("{:x}", Sha256::digest(text)),
                 lanes,
             });

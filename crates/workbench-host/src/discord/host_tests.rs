@@ -376,6 +376,7 @@ visibility = "ignore"
                 .close();
             let db = rusqlite::Connection::open(&storage_config.db_path).unwrap();
             db.execute_batch(concat!(
+                include_str!("../../../storage/undo/undo_v120.sql"),
                 include_str!("../../../storage/undo/undo_v119.sql"),
                 include_str!("../../../storage/undo/undo_v118.sql"),
                 include_str!("../../../storage/undo/undo_v117.sql"),
@@ -1250,6 +1251,7 @@ async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_not
 }
 
 mod candidates;
+mod intake_display;
 mod intake_restart;
 mod ledgers;
 mod multi_source;

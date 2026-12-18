@@ -362,7 +362,8 @@ async fn stopped_management_and_replay_do_not_restart_or_project_old_snapshot() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn simultaneous_detach_and_double_reattach_have_one_winner_and_default_summary() {
+async fn simultaneous_detach_and_double_reattach_have_one_winner_and_restore_the_policy_before_detaching()
+ {
     let mut f = Fixture::new();
     let (lead, _) = f.lead().await;
     let lane = f.lane(lead, "cas").await;
@@ -416,7 +417,7 @@ async fn simultaneous_detach_and_double_reattach_have_one_winner_and_default_sum
         assert_eq!(wins, 1);
     }
     let current = f.storage.handle().lane(&lane.lane_id).unwrap().unwrap();
-    assert_eq!(current.policy, event_bus::LanePolicy::Summary);
+    assert_eq!(current.policy, event_bus::LanePolicy::Attached);
     assert_eq!(current.root_run_id, Some(lane.root_run_id.to_string()));
     shutdown(&f, &[lead, lane.root_run_id]).await;
 }
@@ -494,7 +495,7 @@ async fn concurrent_detach_and_reattach_commit_only_the_action_valid_for_the_rev
             if attached {
                 event_bus::LanePolicy::Detached
             } else {
-                event_bus::LanePolicy::Summary
+                event_bus::LanePolicy::Attached
             }
         );
     }

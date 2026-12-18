@@ -7,6 +7,7 @@
 //! - a rewind replaces its source, so a version group shows one member: the one no
 //!   other rewind points to (the newest of several);
 //! - a thread with no projected tree is a root.
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use workbench_protocol::{
@@ -97,21 +98,18 @@ pub(crate) enum RunState {
     Settled,
 }
 
-/// Use the observed sidebar root or, without a sidebar record, an unambiguous root.
-fn root_run<'a>(cache: &'a Cache, thread: &str) -> Option<&'a RunSummary> {
-    if let Some(tree) = cache
+/// The root the sidebar record of `thread` names: `None` without a record, `Some(None)` when
+/// the record names no root or one that is not cached.
+fn recorded_root<'a>(cache: &'a Cache, thread: &str) -> Option<Option<&'a RunSummary>> {
+    let tree = cache
         .threads
         .get(thread)
-        .and_then(|thread| thread.tree.as_deref())
-    {
-        return cache.runs.get(tree.root_run.as_ref()?.as_str());
-    }
-    let mut roots = cache
-        .runs
-        .values()
-        .filter(|run| run.thread.as_str() == thread && run.parent_run.is_none());
-    let root = roots.next()?;
-    roots.next().is_none().then_some(root)
+        .and_then(|thread| thread.tree.as_deref())?;
+    Some(
+        tree.root_run
+            .as_ref()
+            .and_then(|root| cache.runs.get(root.as_str())),
+    )
 }
 
 /// What a row shows of a thread nothing of which works, from its root run: how it ended or
@@ -129,14 +127,27 @@ fn settled_status(root: Option<&RunSummary>) -> RowStatus {
     }
 }
 
-/// How `thread`'s runs leave it (see [`RunState`]).
-pub(super) fn run_state(cache: &Cache, thread: &str) -> RunState {
-    run_state_of(cache, thread, root_run(cache, thread))
+/// How `thread`'s runs leave it, from the `root` run the caller already resolved, which the
+/// conversation view does from the root it follows (see [`RunState`]). One call scans every
+/// run; a caller that derives the state of many threads uses [`RunIndex`], which scans once.
+pub(crate) fn run_state_of(cache: &Cache, thread: &str, root: Option<&RunSummary>) -> RunState {
+    settle(cache, root, || {
+        // Subagents keep working while the root waits on them or between turns.
+        cache.runs.values().any(|run| {
+            run.thread.as_str() == thread
+                && root.is_none_or(|root| root.id != run.id)
+                && run_is_working(cache, run)
+        })
+    })
 }
 
-/// [`run_state`] for a `root` the caller already resolved, which the conversation view does
-/// from the root it follows.
-pub(crate) fn run_state_of(cache: &Cache, thread: &str, root: Option<&RunSummary>) -> RunState {
+/// The state of a thread from its `root` run. `other_works` says whether another run of the
+/// thread works; it is asked only when the root alone does not decide.
+fn settle(
+    cache: &Cache,
+    root: Option<&RunSummary>,
+    other_works: impl FnOnce() -> bool,
+) -> RunState {
     if root.is_some_and(|run| run_is_working(cache, run)) {
         return RunState::Running;
     }
@@ -145,28 +156,80 @@ pub(crate) fn run_state_of(cache: &Cache, thread: &str, root: Option<&RunSummary
         Some(RunPhase::Failed) => return RunState::Failed,
         _ => RunState::Settled,
     };
-    // Subagents keep working while the root waits on them or between turns.
-    let other_works = cache.runs.values().any(|run| {
-        run.thread.as_str() == thread
-            && root.is_none_or(|root| root.id != run.id)
-            && run_is_working(cache, run)
-    });
-    if other_works {
+    if other_works() {
         RunState::Running
     } else {
         state
     }
 }
 
-/// Threads with a run of their own that works: every run counts, a child's or
-/// a superseded root's too.
-pub(super) fn working_threads(cache: &Cache) -> HashSet<&str> {
-    cache
-        .runs
-        .values()
-        .filter(|run| run_is_working(cache, run))
-        .map(|run| run.thread.as_str())
-        .collect()
+/// What one pass needs of the runs to derive the state of every thread: the runs are scanned
+/// once, not once per thread. It answers as [`run_state_of`] does with the root of
+/// [`RunIndex::root_run`].
+pub(super) struct RunIndex<'a> {
+    cache: &'a Cache,
+    /// Threads with a run of their own that works: every run counts, a child's or a
+    /// superseded root's too.
+    working: HashSet<&'a str>,
+    /// Per thread, its only run without a parent (`None` when it has several). Built for the
+    /// first thread without a sidebar record; threads with one never need it.
+    sole_roots: OnceCell<HashMap<&'a str, Option<&'a RunSummary>>>,
+}
+
+impl<'a> RunIndex<'a> {
+    pub(super) fn new(cache: &'a Cache) -> Self {
+        let working = cache
+            .runs
+            .values()
+            .filter(|run| run_is_working(cache, run))
+            .map(|run| run.thread.as_str())
+            .collect();
+        Self {
+            cache,
+            working,
+            sole_roots: OnceCell::new(),
+        }
+    }
+
+    /// The threads with a run of their own that works.
+    pub(super) fn working_threads(&self) -> &HashSet<&'a str> {
+        &self.working
+    }
+
+    /// Use the observed sidebar root or, without a sidebar record, an unambiguous root.
+    pub(super) fn root_run(&self, thread: &str) -> Option<&'a RunSummary> {
+        if let Some(root) = recorded_root(self.cache, thread) {
+            return root;
+        }
+        let roots = self.sole_roots.get_or_init(|| {
+            let mut roots: HashMap<&str, Option<&RunSummary>> = HashMap::new();
+            for run in self
+                .cache
+                .runs
+                .values()
+                .filter(|run| run.parent_run.is_none())
+            {
+                roots
+                    .entry(run.thread.as_str())
+                    .and_modify(|root| *root = None)
+                    .or_insert(Some(run));
+            }
+            roots
+        });
+        roots.get(thread).copied().flatten()
+    }
+
+    /// How `thread`'s runs leave it (see [`RunState`]).
+    pub(super) fn run_state(&self, thread: &str) -> RunState {
+        self.run_state_of(thread, self.root_run(thread))
+    }
+
+    /// [`run_state_of`] for the `root` that [`RunIndex::root_run`] found for `thread`. Unless the
+    /// root works, which decides, it does not work, so a working run of the thread is another
+    /// one.
+    pub(super) fn run_state_of(&self, thread: &str, root: Option<&RunSummary>) -> RunState {
+        settle(self.cache, root, || self.working.contains(thread))
+    }
 }
 
 /// The tree of `project`'s threads. `unread` holds the threads whose finished work
@@ -264,7 +327,8 @@ pub fn project_tree<'a>(
         .map(|a| a.thread.as_str())
         .collect();
     // Families with a working run, across every cached thread.
-    let running_threads = working_threads(cache);
+    let index = RunIndex::new(cache);
+    let running_threads = index.working_threads();
     let running_families: HashSet<&str> = running_threads
         .iter()
         .filter_map(|id| Some(tree(id)?.family.as_ref()?.as_str()))
@@ -274,8 +338,8 @@ pub fn project_tree<'a>(
         let summary = threads[id];
         let tree = tree(id);
         let parent = display_parent(id);
-        let root = root_run(cache, id);
-        let state = run_state_of(cache, id, root);
+        let root = index.root_run(id);
+        let state = index.run_state_of(id, root);
         let running = state == RunState::Running;
         let status = if state == RunState::Failed || summary.state == ThreadState::Failed {
             RowStatus::Failed
@@ -1385,5 +1449,311 @@ mod tests {
             find(&world.tree().main, "t").status,
             RowStatus::DoneLearningFailed
         );
+    }
+
+    // The derivation a pass used before the runs were indexed: every thread scans every run.
+    // `run_state_of` is that scan, kept for the conversation view, so it is the reference.
+    fn scanned_root_run<'a>(cache: &'a Cache, thread: &str) -> Option<&'a RunSummary> {
+        if let Some(tree) = cache
+            .threads
+            .get(thread)
+            .and_then(|thread| thread.tree.as_deref())
+        {
+            return cache.runs.get(tree.root_run.as_ref()?.as_str());
+        }
+        let mut roots = cache
+            .runs
+            .values()
+            .filter(|run| run.thread.as_str() == thread && run.parent_run.is_none());
+        let root = roots.next()?;
+        roots.next().is_none().then_some(root)
+    }
+
+    fn scanned_state(cache: &Cache, thread: &str) -> RunState {
+        run_state_of(cache, thread, scanned_root_run(cache, thread))
+    }
+
+    fn assert_index_matches_scan(world: &World, case: &str) {
+        let cache = &world.cache;
+        let index = RunIndex::new(cache);
+        let scanned_working: HashSet<&str> = cache
+            .runs
+            .values()
+            .filter(|run| run_is_working(cache, run))
+            .map(|run| run.thread.as_str())
+            .collect();
+        assert_eq!(index.working_threads(), &scanned_working, "{case}: working");
+        for id in cache.threads.keys() {
+            let root = scanned_root_run(cache, id);
+            assert_eq!(
+                index.root_run(id).map(|run| &run.id),
+                root.map(|run| &run.id),
+                "{case}: root of {id}"
+            );
+            assert_eq!(
+                index.run_state(id),
+                scanned_state(cache, id),
+                "{case}: state of {id}"
+            );
+        }
+        let tree = world.tree();
+        for (row, _) in tree.main.iter().chain(&tree.archived) {
+            let state = scanned_state(cache, row.id());
+            assert_eq!(
+                row.running,
+                state == RunState::Running,
+                "{case}: {}",
+                row.id()
+            );
+            assert_eq!(
+                row.status == RowStatus::Failed,
+                state == RunState::Failed,
+                "{case}: {}",
+                row.id()
+            );
+            assert_eq!(
+                row.root,
+                scanned_root_run(cache, row.id()).map(|run| &run.id),
+                "{case}: {}",
+                row.id()
+            );
+        }
+    }
+
+    impl World {
+        fn add_run(
+            &mut self,
+            thread: &str,
+            id: &str,
+            phase: RunPhase,
+            parent: Option<&str>,
+            kind: Option<RunWaitingKind>,
+        ) -> &mut Self {
+            let mut run = run(id, thread, phase);
+            run.parent_run = parent.map(|parent| RunId::new(parent).unwrap());
+            run.waiting_kind = kind;
+            self.cache.runs.insert(id.into(), run);
+            self
+        }
+
+        fn add_shell(&mut self, run: &str, state: ShellJobState) -> &mut Self {
+            let job = shell_job(&self.cache.runs[run]);
+            self.cache.shell_jobs.insert(ShellJobView {
+                job_uid: format!("job-{run}"),
+                state,
+                ..job
+            });
+            self
+        }
+
+        fn root_is(&mut self, thread: &str, root: Option<&str>) -> &mut Self {
+            self.detail(ThreadDetail {
+                root_run: root.map(|root| RunId::new(root).unwrap()),
+                ..detail(thread)
+            })
+        }
+    }
+
+    // Given: threads whose runs are working, waiting for a shell, a human or an approval, with
+    //        a subagent, failed, cancelled, archived, with no sidebar record or with a
+    //        superseded root
+    // When: the run state is derived from the index and by scanning every run
+    // Then: both give the same state, and the state is what the thread's runs make of it
+    #[test]
+    fn the_indexed_run_state_matches_the_scan_for_every_kind_of_thread() {
+        use RunPhase::*;
+        use ShellJobState::{Completed, Running as ShellRunning};
+        let turn = Some(RunWaitingKind::TurnCompleted);
+        let ids = [
+            "running",
+            "shell-wait",
+            "human-wait",
+            "approval",
+            "subagent",
+            "sub-cancelled",
+            "sub-failed",
+            "sub-shell",
+            "archived",
+            "lone",
+            "two-roots",
+            "idle-roots",
+            "empty",
+            "superseded",
+            "ended-shell",
+        ];
+        let mut world = World::new(&ids.map(|id| (id, 1)));
+        world.add_run("running", "r-running", Running, None, None);
+        world.add_run("shell-wait", "r-shell-wait", WaitingForUser, None, None);
+        world.add_shell("r-shell-wait", ShellRunning);
+        world.add_run("human-wait", "r-human-wait", WaitingForUser, None, turn);
+        world.add_shell("r-human-wait", ShellRunning);
+        world.add_run("approval", "r-approval", WaitingForApproval, None, None);
+        world.add_run("subagent", "r-subagent", Done, None, None);
+        world.add_run("subagent", "w-subagent", Running, Some("r-subagent"), None);
+        world.add_run("sub-cancelled", "r-sub-cancelled", Cancelled, None, None);
+        world.add_run(
+            "sub-cancelled",
+            "w-sub-cancelled",
+            Running,
+            Some("r-sub-cancelled"),
+            None,
+        );
+        world.add_run("sub-failed", "r-sub-failed", Failed, None, None);
+        world.add_run(
+            "sub-failed",
+            "w-sub-failed",
+            Running,
+            Some("r-sub-failed"),
+            None,
+        );
+        world.add_run("sub-shell", "r-sub-shell", WaitingForUser, None, turn);
+        world.add_run(
+            "sub-shell",
+            "w-sub-shell",
+            WaitingForUser,
+            Some("r-sub-shell"),
+            None,
+        );
+        world.add_shell("w-sub-shell", ShellRunning);
+        world.add_run("archived", "r-archived", Done, None, None);
+        world.add_run("lone", "r-lone", Running, None, None);
+        world.add_run("two-roots", "r-two-roots-a", Done, None, None);
+        world.add_run("two-roots", "r-two-roots-b", Running, None, None);
+        world.add_run("idle-roots", "r-idle-roots-a", Done, None, None);
+        world.add_run("idle-roots", "r-idle-roots-b", Done, None, None);
+        world.add_run("superseded", "r-old", Running, None, None);
+        world.add_run("superseded", "r-new", Done, None, None);
+        world.add_run("ended-shell", "r-ended-shell", WaitingForUser, None, None);
+        world.add_shell("r-ended-shell", Completed);
+        // Only these have a sidebar record; the others find their root among their runs.
+        for id in [
+            "running",
+            "shell-wait",
+            "human-wait",
+            "approval",
+            "subagent",
+            "sub-cancelled",
+            "sub-failed",
+            "sub-shell",
+            "archived",
+            "ended-shell",
+        ] {
+            world.root_is(id, Some(&format!("r-{id}")));
+        }
+        world.root_is("superseded", Some("r-new"));
+        world.root_is("empty", None);
+        world.cache.threads.get_mut("archived").unwrap().archived = true;
+
+        assert_index_matches_scan(&world, "table");
+        let index = RunIndex::new(&world.cache);
+        let expected = [
+            ("running", RunState::Running),
+            ("shell-wait", RunState::Running),
+            ("human-wait", RunState::Settled),
+            ("approval", RunState::Running),
+            ("subagent", RunState::Running),
+            ("sub-cancelled", RunState::Stopped),
+            ("sub-failed", RunState::Failed),
+            ("sub-shell", RunState::Running),
+            ("archived", RunState::Settled),
+            ("lone", RunState::Running),
+            ("two-roots", RunState::Running),
+            ("idle-roots", RunState::Settled),
+            ("empty", RunState::Settled),
+            ("superseded", RunState::Running),
+            ("ended-shell", RunState::Settled),
+        ];
+        for (id, state) in expected {
+            assert_eq!(index.run_state(id), state, "{id}");
+        }
+    }
+
+    // Given: many random worlds of threads with random runs, shell jobs and sidebar records
+    //        (none, no root, a root of the thread, of another thread, or one that is not cached)
+    // When: the run state is derived from the index and by scanning every run
+    // Then: every thread has the same root and state, and so does every sidebar row
+    #[test]
+    fn the_indexed_run_state_matches_the_scan_in_random_worlds() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn below(&mut self, bound: usize) -> usize {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (self.0 >> 33) as usize % bound
+            }
+        }
+        use RunPhase::*;
+        let phases = [
+            Pending,
+            Running,
+            WaitingForUser,
+            WaitingForApproval,
+            Done,
+            Failed,
+            Cancelled,
+        ];
+        let kinds = [
+            None,
+            Some(RunWaitingKind::TurnCompleted),
+            Some(RunWaitingKind::BlockingQuestions),
+            Some(RunWaitingKind::ProviderCapacity),
+        ];
+        for seed in 0..300 {
+            let mut rng = Lcg(seed);
+            let ids: Vec<String> = (0..1 + rng.below(10)).map(|n| format!("t{n}")).collect();
+            let mut world = World::new(&ids.iter().map(|id| (id.as_str(), 1)).collect::<Vec<_>>());
+            let mut runs: Vec<(String, String)> = Vec::new();
+            for id in &ids {
+                for n in 0..rng.below(5) {
+                    let run_id = format!("{id}-r{n}");
+                    let parent = (n > 0 && rng.below(2) == 0).then(|| format!("{id}-r0"));
+                    world.add_run(
+                        id,
+                        &run_id,
+                        phases[rng.below(phases.len())],
+                        parent.as_deref(),
+                        kinds[rng.below(kinds.len())],
+                    );
+                    if rng.below(3) == 0 {
+                        let state =
+                            [ShellJobState::Running, ShellJobState::Completed][rng.below(2)];
+                        world.add_shell(&run_id, state);
+                        if rng.below(4) == 0 {
+                            // A job another thread claims for the run does not count as its work.
+                            let key = (RunId::new(&run_id).unwrap(), format!("job-{run_id}"));
+                            let other = ThreadId::new(&ids[rng.below(ids.len())]).unwrap();
+                            world.cache.shell_jobs.jobs.get_mut(&key).unwrap().thread = other;
+                        }
+                    }
+                    runs.push((run_id, id.clone()));
+                }
+            }
+            for id in &ids {
+                let mut own: Vec<&str> = runs
+                    .iter()
+                    .filter(|(_, thread)| thread == id)
+                    .map(|(run, _)| run.as_str())
+                    .collect();
+                own.push("not-cached");
+                let any: Vec<&str> = runs.iter().map(|(run, _)| run.as_str()).collect();
+                match rng.below(6) {
+                    0..=2 => {}
+                    3 => {
+                        world.root_is(id, None);
+                    }
+                    4 => {
+                        world.root_is(id, Some(own[rng.below(own.len())]));
+                    }
+                    _ if !any.is_empty() => {
+                        world.root_is(id, Some(any[rng.below(any.len())]));
+                    }
+                    _ => {}
+                }
+                world.cache.threads.get_mut(id.as_str()).unwrap().archived = rng.below(3) == 0;
+            }
+            assert_index_matches_scan(&world, &format!("seed {seed}"));
+        }
     }
 }

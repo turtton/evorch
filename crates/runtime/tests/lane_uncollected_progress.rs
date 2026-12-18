@@ -195,13 +195,21 @@ fn seed_uncollected(
     lane
 }
 
-async fn exercise_creation_boundary(terminal: bool) {
+async fn exercise_creation_boundary(
+    terminal: bool,
+    uncollected_lane_open_limit: Option<u32>,
+    successful_opens_before_boundary: u32,
+) {
     let dir = tempfile::tempdir().unwrap();
     let config = storage::StorageConfig {
         db_path: dir.path().join("progress.db"),
         ..Default::default()
     };
     let (store, model, runtime, mut events) = stored_runtime(&config);
+    let runtime = match uncollected_lane_open_limit {
+        Some(limit) => runtime.with_uncollected_lane_open_limit(limit),
+        None => runtime,
+    };
     let lead = runtime
         .delegate_chat(
             "progress-lead",
@@ -218,7 +226,7 @@ async fn exercise_creation_boundary(terminal: bool) {
     waiting(&mut events, lead).await;
     let lane = seed_uncollected(&store, lead, terminal);
     let mut roots = Vec::new();
-    for n in 0..100 {
+    for n in 0..successful_opens_before_boundary {
         let command = format!("open:{n}");
         runtime.send_message(lead, command.clone()).unwrap();
         waiting(&mut events, lead).await;
@@ -279,12 +287,12 @@ async fn exercise_creation_boundary(terminal: bool) {
 
 #[tokio::test]
 async fn hundred_successful_new_intents_suppress_only_the_next_open_until_collection() {
-    exercise_creation_boundary(true).await;
+    exercise_creation_boundary(true, None, 100).await;
 }
 
 #[tokio::test]
-async fn more_than_a_hundred_nonterminal_lanes_are_not_a_quantity_limit() {
-    exercise_creation_boundary(false).await;
+async fn more_nonterminal_lanes_than_the_limit_are_not_a_quantity_limit() {
+    exercise_creation_boundary(false, Some(2), 2).await;
 }
 
 /// A read the test can hold: it reports its arrival and waits for the release. Without a

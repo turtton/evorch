@@ -61,7 +61,9 @@ impl Observations {
                 crate::budget_tracker::presentation_texts(std::slice::from_ref(message)).next()
             })
         {
-            state.budget.queue_lane_presentation(body, lanes);
+            state
+                .budget
+                .queue_lane_presentation(body, lanes, Vec::new());
         }
         self.presented(state);
     }

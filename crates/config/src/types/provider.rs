@@ -705,6 +705,14 @@ impl ProviderProfileConfig {
         self.stop_at_quota_used_percent.is_some() || self.stop_below_balance_usd.is_some()
     }
 
+    /// Whether this profile has both the native and the Agent SDK client (`anthropic-subscription`
+    /// with `anthropic-messages`). Both share the one `max_concurrent_requests` bucket; this does
+    /// not depend on the backend a new run picks.
+    pub fn has_subscription_clients(&self) -> bool {
+        self.provider_type == ProviderTypeConfig::AnthropicSubscription
+            && self.api_protocol == ApiProtocolConfig::AnthropicMessages
+    }
+
     /// この profile の quota を取得できるか。種別が対応していても、新規 run が `agent-sdk` の
     /// profile (明示、または `backend` 省略の既定) は取得しない (取得は native の認証・refresh で
     /// 実サービスへ接続するため。ADR 0048: SDK の profile は native の認証を起動しない)。
@@ -2086,6 +2094,45 @@ default_model = "gpt-5"
             ModelEntryConfig::enabled("gpt-image-2").effective_kind(),
             ModelKind::ImageGeneration
         );
+    }
+
+    #[test]
+    fn only_an_anthropic_messages_subscription_has_both_subscription_clients() {
+        let provider_types = [
+            ProviderTypeConfig::Anthropic,
+            ProviderTypeConfig::AnthropicSubscription,
+            ProviderTypeConfig::OpenAi,
+            ProviderTypeConfig::OpenAiCodex,
+            ProviderTypeConfig::GithubCopilot,
+            ProviderTypeConfig::Openrouter,
+            ProviderTypeConfig::OpenAiCompatible,
+            ProviderTypeConfig::KimiSubscription,
+            ProviderTypeConfig::Cursor,
+            ProviderTypeConfig::OpenCodeGo,
+            ProviderTypeConfig::Neuralwatt,
+        ];
+        let protocols = [
+            ApiProtocolConfig::AnthropicMessages,
+            ApiProtocolConfig::OpenAiResponses,
+            ApiProtocolConfig::OpenAiCompletions,
+            ApiProtocolConfig::OpenAiCodexResponses,
+            ApiProtocolConfig::CursorAgent,
+        ];
+        for provider_type in provider_types {
+            for api_protocol in protocols {
+                let profile = ProviderProfileConfig {
+                    provider_type,
+                    api_protocol,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    profile.has_subscription_clients(),
+                    provider_type == ProviderTypeConfig::AnthropicSubscription
+                        && api_protocol == ApiProtocolConfig::AnthropicMessages,
+                    "{provider_type:?} over {api_protocol:?}"
+                );
+            }
+        }
     }
 
     #[test]

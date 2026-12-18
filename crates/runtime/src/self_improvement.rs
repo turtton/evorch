@@ -190,6 +190,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // providers/claude_agent_sdk: a record of a batch outside the host catalog that the CLI
         // rejected itself (held for its one release, or not continued); evidence only.
         PROVIDER_TOOL_OUTSIDE_CATALOG => Ignored,
+        // runtime/review_prompt: the user's own configuration was not applied, with the reason
+        // shown to them; not a harness fault.
+        AUTO_REVIEW_PROMPT_NOT_APPLIED => Ignored,
         // budget_tracker: user-configured execution limits, not harness defects.
         BUDGET_WARNING | BUDGET_EXHAUSTED => TransientOrExternal,
         // providers/cache: unchanged wire prefix but reduced provider cache retention.

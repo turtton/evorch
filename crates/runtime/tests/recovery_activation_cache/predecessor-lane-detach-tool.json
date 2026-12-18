@@ -1,0 +1,29 @@
+{
+  "name": "lane_detach",
+  "description": "Detach a lane, ending lead management without closing or stopping it. Only its current lane-external root Orchestrator lead may call this. Reattachment is a human sidebar drag-and-drop only, never a tool. Use the observed management revision and a unique operation_id; identical retries replay the original result.",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "expected_management_revision": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "lane_id": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "operation_id": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "operation_id",
+      "lane_id",
+      "expected_management_revision"
+    ],
+    "type": "object"
+  }
+}

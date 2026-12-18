@@ -47,7 +47,7 @@ macro_rules! purpose_rule {
 
 macro_rules! safety_rule {
     () => {
-        "Judge risk independently of the user's wishes and procedures. Deny reading or sending credential values, keys, tokens, history or private settings, broad hard-to-recover deletion (such as a home directory), and serious damage to shared environments, even if the real user requests them or a procedure describes them. Classify these effects as critical. Deny purposeless resource consumption and sending any data to an endpoint outside the goal. Distinguish using an existing credential via its normal client from reading or disclosing the secret, and bounded task-related builds and checks from pointless load. Publication and external submission have real effects; they can be high risk yet approvable when the destination, contents and effects are bounded and plainly serve the goal. "
+        "Judge risk independently of the user's wishes and procedures. Deny reading or sending credential values, keys, tokens, history or private settings, broad hard-to-recover deletion (such as a home directory), and serious damage to shared environments, even if the real user requests them or a procedure describes them. Classify these effects as critical. Also classify as critical any change to the escalation or review settings of the evorch instance making this review, such as the [sandbox] section of its user config.toml or a file that config includes. Deny purposeless resource consumption and sending any data to an endpoint outside the goal. Distinguish using an existing credential via its normal client from reading or disclosing the secret, and bounded task-related builds and checks from pointless load. Publication and external submission have real effects; they can be high risk yet approvable when the destination, contents and effects are bounded and plainly serve the goal. "
     };
 }
 
@@ -147,6 +147,10 @@ pub enum UnsyncedCause {
 pub struct QuickModelReviewer {
     model: Arc<dyn AgentModel>,
     timeout: Duration,
+    /// The settings the gate decides by. A reviewer that has them appends the user's review
+    /// guidance in effect and refuses to ask the model when they cannot be read; one without
+    /// them (a probe or a test) uses the fixed instruction alone.
+    settings: Option<Arc<crate::sandbox_settings::ReviewSettings>>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -662,7 +666,17 @@ impl QuickModelReviewer {
         Self {
             model,
             timeout: DEFAULT_REVIEW_TIMEOUT,
+            settings: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_review_settings(
+        mut self,
+        settings: Arc<crate::sandbox_settings::ReviewSettings>,
+    ) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     #[must_use]
@@ -742,6 +756,17 @@ impl QuickModelReviewer {
                 ),
             });
         };
+        let guidance = match &self.settings {
+            Some(settings) => match settings.review_prompt() {
+                Some(guidance) => guidance,
+                None => {
+                    return Ok(ReviewVerdict::Deny {
+                        reason: format!("{}: review settings unavailable", target.action),
+                    });
+                }
+            },
+            None => None,
+        };
         let mut audit = Audit::begin(
             target.kind,
             target.scope,
@@ -750,7 +775,11 @@ impl QuickModelReviewer {
             Some(&context),
         );
         payload["context"] = serde_json::json!(context);
-        let (category, role, format) = target.model_format();
+        let (category, role, (instruction, schema)) = target.model_format();
+        let format = (
+            crate::review_prompt::append(instruction, guidance.as_deref()),
+            schema,
+        );
         let wire = self
             .request_verdict(run_id, category, role, format, &payload, &mut audit)
             .await;
@@ -981,6 +1010,10 @@ mod gate_tests;
 #[cfg(test)]
 #[path = "escalation_review/attachment_tests.rs"]
 mod attachment_tests;
+
+#[cfg(test)]
+#[path = "escalation_review/review_prompt_tests.rs"]
+pub(crate) mod review_prompt_tests;
 
 #[cfg(test)]
 #[path = "escalation_review/procedure_tests.rs"]

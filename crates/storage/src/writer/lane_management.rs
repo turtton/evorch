@@ -24,6 +24,27 @@ impl crate::StorageHandle {
             crate::repo::lane_management::apply(c, &request, &actor, attach_guard, at_ns)
         })
     }
+    /// A person moves a managed lane to another lead, in one transaction. `fence` is what
+    /// the runtime observed of the old lead under its launch and restore gates.
+    pub fn apply_lane_move_transition(
+        &self,
+        request: LaneManagementRequest,
+        actor: LaneManagementActor,
+        attach_guard: Option<LaneAttachGuard>,
+        fence: LaneMoveFence,
+        at_ns: i64,
+    ) -> Result<LaneManagementResult, StorageError> {
+        self.thread_ledger_job(move |c| {
+            crate::repo::lane_management::apply_move(
+                c,
+                &request,
+                &actor,
+                attach_guard,
+                &fence,
+                at_ns,
+            )
+        })
+    }
     pub fn lane_family_topology_revision(&self) -> Result<u64, StorageError> {
         self.lane_job(false, crate::repo::lane_management::topology_revision)
     }

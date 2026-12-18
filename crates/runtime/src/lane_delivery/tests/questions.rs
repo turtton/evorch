@@ -17,7 +17,7 @@ fn answer_presentation_fits_the_claim_reserves() {
     };
     const {
         assert!(
-            LANE_NOTICE_HEADER.len() + LANE_NUDGE_HEADER.len()
+            LANE_NOTICE_HEADER.len() + LANE_NUDGE_HEADER.len() + LANE_HANDOVER_HEADER.len()
                 <= LANE_DELIVERY_HEADER_RESERVE_BYTES
         );
     }

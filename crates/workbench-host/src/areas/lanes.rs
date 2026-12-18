@@ -98,7 +98,7 @@ impl LanesArea {
             .as_ref()
             .ok_or_else(|| error(ErrorCode::NotFound, "the lanes service is not wired"))?;
         let reply = match q {
-            LanesQuery::GetLaneManagement { .. } => {
+            LanesQuery::GetLaneManagement { .. } | LanesQuery::GetThreadLaneManagement { .. } => {
                 return Err(error(
                     ErrorCode::InvalidRequest,
                     "answered by lane management",

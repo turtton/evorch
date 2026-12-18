@@ -114,8 +114,24 @@ fn semantic(kind: &LaneNotificationKind) -> Result<(&'static str, String), Stora
         LaneNotificationKind::Instruction { instruction_seq } => {
             ("instruction", instruction_seq.to_string())
         }
+        // One per management relation: the revision is part of the key.
+        LaneNotificationKind::Handover { .. } => ("handover", "relation".into()),
         _ => return Err(conflict("unsupported_notification")),
     })
+}
+
+/// Bytes the first slot of a `lane_questions` page takes for this question: the exact
+/// measure of a question that must fit that slot (the page keeps 1 KiB of headroom). Used
+/// where a question is created, where a page is assembled and where one is handed to a
+/// new lead, so that all three agree.
+pub(crate) fn question_page_first_slot_bytes(
+    question: &UserQuestion,
+) -> Result<usize, StorageError> {
+    let projection = UserQuestion {
+        recipient_run_ids: Vec::new(),
+        ..question.clone()
+    };
+    Ok(json(&(Vec::<UserQuestion>::new(), &projection))?.len())
 }
 
 /// The semantic key and outbox row are one write. Returns the original stable ID
@@ -410,13 +426,7 @@ fn insert_question_route(
     // Raw UTF-8 limits do not bound JSON escaping. A successfully created
     // question must fit the first slot of a lane_questions page; rejecting here
     // rolls back the question and route before an outbox notice can be queued.
-    let lead_projection = UserQuestion {
-        recipient_run_ids: Vec::new(),
-        ..question.clone()
-    };
-    if json(&(Vec::<UserQuestion>::new(), &lead_projection))?.len()
-        > LANE_DELIVERY_PAGE_BYTES - 1024
-    {
+    if question_page_first_slot_bytes(question)? > LANE_DELIVERY_PAGE_BYTES - 1024 {
         return Err(conflict("question_exceeds_page_bytes"));
     }
     save_projection(conn, question)?;
@@ -718,7 +728,9 @@ pub(crate) fn questions(
         // restores must not change this bounded, responder-only projection.
         question.recipient_run_ids.clear();
         let bytes = json(&(&page.questions, &question))?.len();
-        if page.questions.is_empty() && bytes > LANE_DELIVERY_PAGE_BYTES - 1024 {
+        if page.questions.is_empty()
+            && question_page_first_slot_bytes(&question)? > LANE_DELIVERY_PAGE_BYTES - 1024
+        {
             // Escaping may expand otherwise-valid UTF-8 source fields. Never
             // return an empty has_more page without a usable continuation.
             return Err(conflict("question_exceeds_page_bytes"));

@@ -49,6 +49,9 @@ impl CommandHost {
             LanesQuery::GetLaneManagement { lane_id } => Ok(QueryReply::Lanes(
                 LanesReply::LaneManagement(self.lane_management_state(lane_id.as_str())?),
             )),
+            LanesQuery::GetThreadLaneManagement { thread_id } => Ok(QueryReply::Lanes(
+                LanesReply::LaneManagement(self.thread_lane_management_state(thread_id.as_str())?),
+            )),
             LanesQuery::ListLanes(_)
             | LanesQuery::GetLane { .. }
             | LanesQuery::GetLaneClosePreview { .. } => self
