@@ -171,9 +171,9 @@ fn without_a_holder_the_first_eligible_profile_by_name_gets_it() {
     none.refused(5, "no place for the limit");
 }
 
-// Given: an SDK holder and a native profile that carries the key, which serde ignores
+// Given: an SDK holder and a native profile that carries the key, which the loader refuses (#1837)
 // When: the limit is saved, and when another layer makes the holder's composed backend native
-// Then: both are refused naming the native profile, and the file is byte for byte unchanged
+// Then: both are refused (the composed backend no longer loads) and the file is byte for byte unchanged
 #[test]
 fn a_key_on_a_backend_that_is_not_agent_sdk_is_never_rewritten() {
     let initial = format!(
@@ -188,7 +188,7 @@ fn a_key_on_a_backend_that_is_not_agent_sdk_is_never_rewritten() {
         )
     );
     let fixture = Fixture::new(&initial);
-    fixture.refused(6, "providers.n.backend.max_resident_sessions");
+    fixture.refused(6, "unknown field `max_resident_sessions`");
 
     let layered = Fixture::with_include(
         &sub(
@@ -198,7 +198,7 @@ fn a_key_on_a_backend_that_is_not_agent_sdk_is_never_rewritten() {
         "native.toml",
         "[providers.n]\nbackend = { type = \"native\" }\n",
     );
-    layered.refused(6, "providers.n.backend.max_resident_sessions");
+    layered.refused(6, "providers.<name>.backend");
 }
 
 // Given: a limit that an included file sets, and one that a command-line override sets
