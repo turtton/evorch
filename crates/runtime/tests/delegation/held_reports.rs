@@ -1135,8 +1135,10 @@ async fn stopping_a_root_that_a_report_woke_and_failed_keeps_later_reports_held_
         )
         .await;
     fixture.script("CHILD", &["unique held report"]).await;
+    fixture.script("STRAGGLER", &["unique late report"]).await;
     let root_gate = fixture.gate("ROOT").await;
     let child_gate = fixture.gate("CHILD").await;
+    let straggler_gate = fixture.gate("STRAGGLER").await;
     let mut events = fixture.bus.subscribe();
     let root = fixture.runtime.delegate_background(
         Role::Orchestrator,
@@ -1153,6 +1155,12 @@ async fn stopping_a_root_that_a_report_woke_and_failed_keeps_later_reports_held_
         .delegate_background_as_child(root, Role::Worker, "CHILD", RunConfig::default())
         .unwrap();
     fixture.model.wait_for_request(1).await;
+    // A second subagent keeps running past the woken root's failure and the operator's stop.
+    let straggler = fixture
+        .runtime
+        .delegate_background_as_child(root, Role::Worker, "STRAGGLER", RunConfig::default())
+        .unwrap();
+    fixture.model.wait_for_request(2).await;
     root_gate.notify_one();
     assert_eq!(
         fixture.runtime.wait(root).await.unwrap(),
@@ -1210,6 +1218,46 @@ async fn stopping_a_root_that_a_report_woke_and_failed_keeps_later_reports_held_
     // The phase stays Error; the operator stop is what refuses the wakes.
     assert!(fixture.runtime.graceful_stop_requested(root));
 
+    // A report that arrives only after the stop is held and does not wake the root either.
+    let mut after_stop = fixture.bus.subscribe();
+    straggler_gate.notify_one();
+    assert_eq!(
+        fixture.runtime.wait(straggler).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    loop {
+        if let EventKind::AgentMessage(AgentMessageEvent::Delivered {
+            message,
+            disposition,
+        }) = after_stop.recv().await.unwrap().kind
+            && message.sender_run_id == straggler.to_string()
+        {
+            assert_eq!(disposition, DeliveryDisposition::Held);
+            break;
+        }
+    }
+    // The wake decision is made right after the report is held, without spawning work, so a probe
+    // emitted afterwards bounds the events to inspect.
+    fixture.bus.emit(event_bus::Event::new(
+        LifecycleEvent::BackgroundTaskCompleted {
+            task_id: "probe-end".into(),
+        },
+    ));
+    loop {
+        match after_stop.recv().await.unwrap().kind {
+            EventKind::Lifecycle(LifecycleEvent::RootWakeRequested { .. }) => {
+                panic!("a report after the stop must not wake the root")
+            }
+            EventKind::Lifecycle(LifecycleEvent::BackgroundTaskCompleted { task_id })
+                if task_id == "probe-end" =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(fixture.runtime.automatic_wake_failure(root).is_none());
+
     // Only the operator's resume starts it again, and the report reaches it.
     fixture
         .model
@@ -1231,15 +1279,17 @@ async fn stopping_a_root_that_a_report_woke_and_failed_keeps_later_reports_held_
             },
         )
         .unwrap();
-    let _ = fixture.request_text(3).await;
+    let _ = fixture.request_text(4).await;
     root_gate.notify_one();
-    let after = fixture.model.wait_for_request(4).await;
+    let after = fixture.model.wait_for_request(5).await;
     let serialized = serde_json::to_string(&after).unwrap();
-    assert_eq!(
-        serialized.matches("unique held report").count(),
-        1,
-        "{serialized}"
-    );
+    for report in ["unique held report", "unique late report"] {
+        assert_eq!(
+            serialized.matches(report).count(),
+            1,
+            "{report}: {serialized}"
+        );
+    }
     assert_eq!(fixture.runtime.automatic_wake_failure(root), None);
     fixture.runtime.cancel(root).unwrap();
     fixture.runtime.wait(root).await.unwrap();

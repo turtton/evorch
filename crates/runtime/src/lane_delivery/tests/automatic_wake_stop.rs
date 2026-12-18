@@ -242,23 +242,29 @@ async fn a_stop_of_the_failed_wake_keeps_every_later_wake_away() {
     // Only the user lifts the stop, and the new execution carries no mark.
     // The execution the resume registered is read by its own incarnation: the run id is also
     // the one a later wake of the lead (its goal, its pending report) would register again.
-    f.runtime
-        .resume_chat(lead, host.target.authority.clone())
-        .unwrap();
-    let resumed = f.runtime.execution_snapshot(lead).unwrap();
-    assert!(
-        !resumed.is_automatic_wake(),
-        "a manual resume carries no mark"
-    );
-    let incarnation = resumed.publication().incarnation();
-    assert!(
-        f.runtime
-            .wait_incarnation(lead, &incarnation)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(!resumed.is_automatic_wake());
+    // The resume schedules no delivery of its own (MANUAL_SOURCES), so nothing else replaces the
+    // execution it registered before it is read.
+    super::integration::MANUAL_SOURCES
+        .scope((), async {
+            f.runtime
+                .resume_chat(lead, host.target.authority.clone())
+                .unwrap();
+            let resumed = f.runtime.execution_snapshot(lead).unwrap();
+            assert!(
+                !resumed.is_automatic_wake(),
+                "a manual resume carries no mark"
+            );
+            let incarnation = resumed.publication().incarnation();
+            assert!(
+                f.runtime
+                    .wait_incarnation(lead, &incarnation)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(!resumed.is_automatic_wake());
+        })
+        .await;
     assert!(!f.runtime.operator_stopped(lead));
 }
 

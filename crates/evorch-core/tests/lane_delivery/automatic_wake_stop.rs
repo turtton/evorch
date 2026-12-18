@@ -90,9 +90,17 @@ async fn the_lead_stays_stopped(core: &mut Core, lead: RunId, lane: RunId) {
     // Whether the destination answers Stopped or a nack naming the Stop, it is the Stop that held it.
     assert!(format!("{outcome:?}").contains("Stopped"), "{outcome:?}");
     assert!(!core.saw(lead, "a second report"));
+}
+
+/// The refusal the screen resynchronizes on: the target it drew has changed, nothing was stopped.
+fn assert_target_changed(result: ReplyResult) {
+    let ReplyResult::Error(error) = result else {
+        panic!("the Stop must be refused: {result:?}");
+    };
     assert_eq!(
-        core.boot.runtime.inspect_agent(lead).unwrap().phase,
-        AgentRunPhase::Error
+        error.details,
+        Some(workbench_protocol::errors::ErrorDetails::StopTargetChanged),
+        "{error:?}"
     );
 }
 
@@ -109,6 +117,10 @@ async fn a_stop_keeps_a_later_lane_report_from_waking_the_lead_until_it_is_conti
     assert_eq!(core.boot.runtime.automatic_wake_failure(lead), None);
 
     the_lead_stays_stopped(&mut core, lead, lane.root_run_id).await;
+    assert_eq!(
+        core.boot.runtime.inspect_agent(lead).unwrap().phase,
+        AgentRunPhase::Error
+    );
 
     core.boot
         .runtime
@@ -137,36 +149,39 @@ async fn a_stop_keeps_a_later_lane_report_from_waking_the_lead_until_it_is_conti
 }
 
 // Given: a lead that failed after an automatic restart, and the screen's Stop drawn for it
-// When: the lead is restarted again (its execution changes) before the Stop is sent, and the Stop is
-//       sent for the old execution, then RootOnly for what is running, then again for the Error
-// Then: the first is refused as a changed target without touching the lead; the RootOnly goes the
-//       existing way and leaves the lead stopped
+// When: another lane report restarts the lead, whose next execution is held Running, and the Stop for
+//       the execution the screen drew is sent, then the existing RootOnly Stop for what runs now
+// Then: the first is refused as a changed target and touches nothing (the lead is not marked stopped);
+//       the RootOnly is accepted, and what the lane reports next is not delivered to the stopped lead
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_for_an_old_execution_is_refused_and_the_existing_stop_then_works() {
+async fn a_stop_for_an_old_execution_is_refused_while_it_runs_and_the_existing_stop_then_works() {
     let mut core = Core::open().await;
     let (lead, lane, execution) = failed_lead(&mut core).await;
-    // Another report restarts the lead again, and the new run fails as well.
+    let held = core.hold_next_call(lead);
     report(&core, lane.root_run_id, "another report");
     reach(&mut core, &[(lane.root_run_id, AgentRunPhase::Waiting)]).await;
     core.drive(LEAD).await;
-    reach(&mut core, &[(lead, AgentRunPhase::Error)]).await;
-    let current = core
-        .boot
-        .runtime
-        .automatic_wake_failure(lead)
-        .expect("the lead failed again");
-    assert_ne!(current, execution);
-
-    let refused = stop(&core, "stop-old", lead, shown(&execution));
-    assert!(matches!(refused, ReplyResult::Error(_)), "{refused:?}");
+    // The restarted lead is inside its model call: it runs, and has no mark to stop.
+    held.entered.notified().await;
+    assert_eq!(core.boot.runtime.automatic_wake_failure(lead), None);
     assert_eq!(
-        core.boot.runtime.automatic_wake_failure(lead),
-        Some(current.clone())
+        core.boot.runtime.inspect_agent(lead).unwrap().phase,
+        AgentRunPhase::Running
     );
-    assert!(!core.boot.runtime.graceful_stop_requested(lead));
 
-    let accepted = stop(&core, "stop-current", lead, shown(&current));
+    assert_target_changed(stop(&core, "stop-old", lead, shown(&execution)));
+    assert!(!core.boot.runtime.graceful_stop_requested(lead));
+    assert_eq!(
+        core.boot.runtime.inspect_agent(lead).unwrap().phase,
+        AgentRunPhase::Running
+    );
+
+    let accepted = stop(&core, "stop-running", lead, ObservedStop::RootOnly);
     assert!(matches!(accepted, ReplyResult::Success(_)), "{accepted:?}");
+    assert!(core.boot.runtime.graceful_stop_requested(lead));
+    held.release.notify_one();
+    core.boot.runtime.wait(lead).await.ok();
+    assert_eq!(core.boot.runtime.automatic_wake_failure(lead), None);
     the_lead_stays_stopped(&mut core, lead, lane.root_run_id).await;
     core.boot.shutdown().await.unwrap();
 }
