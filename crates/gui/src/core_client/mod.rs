@@ -2309,6 +2309,8 @@ impl CoreClientScreen {
                 self.side
                     .show_fold_buttons(ui, &self.dock, &mut side_events);
                 self.side
+                    .fold_on_narrowest_drag(ui.ctx(), &self.dock, &mut side_events);
+                self.side
                     .show_peeks(ui.ctx(), dock_rect, &mut viewer, &mut side_events);
                 let closes = std::mem::take(&mut viewer.closes);
                 for dock in self.side.docks_mut() {

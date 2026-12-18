@@ -145,81 +145,68 @@ fn the_panel_and_its_confirmation_read_in_english() {
     assert!(window.query_by_label("Restart core…").is_some());
 }
 
+// Given: a core that lists other registered targets beside `current`
+// When: the restart is confirmed
+// Then: no target is offered on the Restart screen, and the one command sent restarts the
+//       `current` target at the revision shown (an update picks its target on the Update tab)
 #[test]
-fn confirmed_restart_sends_the_selected_registered_id_only() {
+fn the_restart_screen_offers_no_target_and_restarts_current() {
     use crate::core_client::features::FeatureRequest;
-    for (selected, revision) in [("fixed-id", 21), ("command-id", 31)] {
-        let catalog = |include_selected| {
-            lifecycle(RestartReply::Targets(RestartTargets {
-                core_epoch: InstanceEpoch(7),
-                revision: Revision(12),
-                targets: [("current", 11), ("fixed-id", 21), ("command-id", 31)]
-                    .into_iter()
-                    .filter(|(id, _)| include_selected || *id != selected)
-                    .map(|(id, revision)| RestartTarget {
-                        id: AdminId::new(id).unwrap(),
-                        revision: Revision(revision),
-                    })
-                    .collect(),
-                truncated: false,
-            }))
-        };
-        let mut feature = RestartFeature::default();
-        feature.reply(1, catalog(true));
-        feature.reply(2, status());
-        let mut window = window(feature);
-        window.run_steps(2);
-        let combo = window.get_by_role(Role::ComboBox);
-        assert_eq!(combo.accesskit_node().value().as_deref(), Some("current"));
-        combo.click();
-        window.run_steps(3);
-        window.get_by_role_and_label(Role::Button, selected).click();
-        window.run_steps(3);
-        window.get_by_label("Restart core…").click();
-        window.run_steps(2);
-        assert!(
-            window
-                .query_by_label_contains(&format!("target {selected}, core epoch 7"))
-                .is_some()
-        );
+    let mut feature = RestartFeature::default();
+    feature.reply(
+        1,
+        lifecycle(RestartReply::Targets(RestartTargets {
+            core_epoch: InstanceEpoch(7),
+            revision: Revision(12),
+            targets: [("current", 11), ("fixed-id", 21), ("command-id", 31)]
+                .into_iter()
+                .map(|(id, revision)| RestartTarget {
+                    id: AdminId::new(id).unwrap(),
+                    revision: Revision(revision),
+                })
+                .collect(),
+            truncated: false,
+        })),
+    );
+    feature.reply(2, status());
+    let mut window = window(feature);
+    window.run_steps(2);
+    assert!(window.query_by_role(Role::ComboBox).is_none());
+    assert!(window.query_by_label_contains("Restart target").is_none());
 
-        window.state_mut().feature.reply(3, catalog(false));
-        window.run_steps(2);
-        assert!(window.query_by_label("Restart now").is_none());
-        assert_eq!(window.state().feature.panel.selected().id(), selected);
-        assert!(window.state().frame.actions.is_empty());
-
-        window.state_mut().feature.reply(4, catalog(true));
-        window.run_steps(2);
-        window.get_by_label("Restart core…").click();
-        window.run_steps(2);
-        window.get_by_label("Restart now").click();
-        window.run_steps(2);
-        let [action] = window.state().frame.actions.as_slice() else {
-            panic!("expected just one command");
-        };
-        let FeatureRequest::Command(command) = &action.request else {
-            panic!("expected the confirmed request");
-        };
-        let Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(
-            RestartRequest::Planned(request),
-        ))) = command
-        else {
-            panic!("{command:?}");
-        };
-        assert!(request.confirmed);
-        let binding = serde_json::to_value(&request.binding).unwrap();
-        assert_eq!(
-            binding,
-            serde_json::json!({
-                "target_id": selected,
-                "expected_core_epoch": "7",
-                "target_revision": revision.to_string(),
-                "operation_id": request.binding.operation_id.as_str(),
-                "interrupt_on_timeout": false,
-            })
-        );
-    }
+    window.get_by_label("Restart core…").click();
+    window.run_steps(2);
+    assert!(
+        window
+            .query_by_label_contains("target current, core epoch 7")
+            .is_some()
+    );
+    window.get_by_label("Restart now").click();
+    window.run_steps(2);
+    let [action] = window.state().frame.actions.as_slice() else {
+        panic!("expected just one command");
+    };
+    let FeatureRequest::Command(command) = &action.request else {
+        panic!("expected the confirmed request");
+    };
+    let Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(
+        RestartRequest::Planned(request),
+    ))) = command
+    else {
+        panic!("{command:?}");
+    };
+    assert!(request.confirmed);
+    let binding = serde_json::to_value(&request.binding).unwrap();
+    assert_eq!(
+        binding,
+        serde_json::json!({
+            "target_id": "current",
+            "expected_core_epoch": "7",
+            "target_revision": "11",
+            "operation_id": request.binding.operation_id.as_str(),
+            "interrupt_on_timeout": false,
+        })
+    );
 }
 
 fn restart_command_sent(action: &crate::core_client::features::FeatureAction) -> bool {

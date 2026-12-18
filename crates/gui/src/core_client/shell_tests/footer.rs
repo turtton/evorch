@@ -1295,7 +1295,7 @@ mod quota_row {
         ProviderQuota, QuotaProvider, QuotaState, QuotaWindow,
     };
 
-    const WINDOW: egui::Vec2 = egui::vec2(960.0, 600.0);
+    const WINDOW: egui::Vec2 = egui::vec2(924.0, 600.0);
 
     struct Rig {
         quotas: Vec<ProviderQuota>,

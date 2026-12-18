@@ -4,7 +4,7 @@
 //! outcome (through [`PresetForm::failed`]) are for the caller; so is where the form sits.
 use super::{
     install::Installation,
-    preset::{self, InputError, NixFlake, Preset, Targets},
+    preset::{self, InputError, NixFlake, Preset},
 };
 use crate::theme::{
     icons,
@@ -47,7 +47,6 @@ pub struct PresetForm {
     flake: String,
     nix: String,
     nix_choices: Vec<PathBuf>,
-    targets: Targets,
     failure: Option<String>,
 }
 
@@ -61,7 +60,6 @@ impl PresetForm {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
             nix_choices,
-            targets: Targets::default(),
             failure: None,
         }
     }
@@ -79,7 +77,6 @@ impl PresetForm {
         NixFlake {
             flake: self.flake.clone(),
             nix: self.nix.clone(),
-            targets: self.targets,
         }
     }
 
@@ -90,7 +87,7 @@ impl PresetForm {
             ui.label("Installed with Nix");
         });
         ui.label(h4("Add Nix flake target"));
-        let before = (self.flake.clone(), self.nix.clone(), self.targets);
+        let before = (self.flake.clone(), self.nix.clone());
         let flake_error = preset::validate_flake(&self.flake).err();
         let nix_error = preset::validate_nix(&self.nix).err();
         egui::Grid::new("update-preset-form")
@@ -102,16 +99,9 @@ impl PresetForm {
                     let edit = text_field(ui, &mut self.flake, flake_error.is_some());
                     edit.labelled_by(label.id);
                     ui.label(
-                        egui::RichText::new(format!(
-                            "#{}",
-                            if self.targets.update {
-                                preset::PACKAGE
-                            } else {
-                                preset::CORE_PACKAGE
-                            }
-                        ))
-                        .monospace()
-                        .color(palette.TEXT_MUTED),
+                        egui::RichText::new(format!("#{}", preset::PACKAGE))
+                            .monospace()
+                            .color(palette.TEXT_MUTED),
                     )
                     .on_hover_text("Added automatically");
                 });
@@ -135,7 +125,7 @@ impl PresetForm {
                 }
             });
         self.target_rows(ui);
-        if (self.flake.clone(), self.nix.clone(), self.targets) != before {
+        if (self.flake.clone(), self.nix.clone()) != before {
             self.failure = None;
         }
         if let Some(failure) = &self.failure {
@@ -145,7 +135,7 @@ impl PresetForm {
             });
         }
         let mut event = None;
-        let valid = flake_error.is_none() && nix_error.is_none() && input_ok(self.targets);
+        let valid = flake_error.is_none() && nix_error.is_none();
         ui.horizontal(|ui| {
             let add = ui.add_enabled_ui(valid && !saving, |ui| primary_button(ui, "Add target"));
             if add.inner.clicked() {
@@ -160,28 +150,15 @@ impl PresetForm {
 
     /// What will be registered, one row each, before anything is saved: the name it is saved
     /// under (a number is added to a name that is taken) and what it builds.
-    fn target_rows(&mut self, ui: &mut egui::Ui) {
+    fn target_rows(&self, ui: &mut egui::Ui) {
         let id = Preset::NixFlake.id_base();
-        ui.checkbox(&mut self.targets.update, "Update target (GUI and core)");
+        ui.label("Update target (GUI and core)");
         ui.label(muted(format!(
             "{id} · builds {}#{}",
             self.flake,
             preset::PACKAGE
         )));
-        ui.checkbox(&mut self.targets.restart, "Restart target (core only)");
-        ui.label(muted(format!(
-            "{} · builds {}#{}",
-            Preset::NixFlake.restart_id_base(),
-            self.flake,
-            preset::CORE_PACKAGE
-        )));
-        ui.label(muted(
-            "Restart keeps the window; it works only when the new core has the same protocol version.",
-        ));
         ui.label(muted("A name that is taken gets a number."));
-        if !input_ok(self.targets) {
-            error_text(ui, &InputError::NoTarget.to_string());
-        }
     }
 
     fn nix_menu(&mut self, ui: &mut egui::Ui) {
@@ -199,10 +176,6 @@ impl PresetForm {
         });
         labeled(menu.response, "Choose nix");
     }
-}
-
-fn input_ok(targets: Targets) -> bool {
-    targets.update || targets.restart
 }
 
 fn text_field(ui: &mut egui::Ui, value: &mut String, invalid: bool) -> egui::Response {
@@ -298,11 +271,12 @@ mod tests {
         harness.get_by_label("Installed with Nix");
         harness.get_by_label("Update target (GUI and core)");
         harness.get_by_label("nix-flake · builds github:turtton/evorch#evorch-gui-cef");
-        harness.get_by_label("Restart target (core only)");
-        harness.get_by_label("nix-core · builds github:turtton/evorch#evorch");
-        harness.get_by_label(
-            "Restart keeps the window; it works only when the new core has the same protocol version.",
-        );
+        for restart in [
+            "Restart target (core only)",
+            "nix-core · builds github:turtton/evorch#evorch",
+        ] {
+            assert!(harness.query_by_label(restart).is_none(), "{restart}");
+        }
         assert_eq!(
             harness.get_by_label("Flake").value().as_deref(),
             Some("github:turtton/evorch")
@@ -320,7 +294,6 @@ mod tests {
             Some(FormEvent::Add(NixFlake {
                 flake: "github:turtton/evorch".into(),
                 nix: "/run/current-system/sw/bin/nix".into(),
-                targets: Targets::default(),
             }))
         );
     }
@@ -393,7 +366,6 @@ mod tests {
             Some(FormEvent::Add(NixFlake {
                 flake: "github:turtton/evorch".into(),
                 nix: "/usr/bin/nix".into(),
-                targets: Targets::default(),
             }))
         );
     }
@@ -407,51 +379,5 @@ mod tests {
         harness.get_by_label("Cancel").click();
         harness.run();
         assert_eq!(harness.state().borrow().event, None);
-    }
-
-    #[test]
-    fn either_target_can_be_left_out_and_with_neither_nothing_can_be_added() {
-        let mut harness = screen(&["/usr/bin/nix"]);
-        harness.run();
-        harness.get_by_label("Update target (GUI and core)").click();
-        harness.run();
-        harness.get_by_label("#evorch");
-        harness.get_by_label("Add target").click();
-        harness.run();
-        assert_eq!(
-            harness.state().borrow().event,
-            Some(FormEvent::Add(NixFlake {
-                flake: "github:turtton/evorch".into(),
-                nix: "/usr/bin/nix".into(),
-                targets: Targets {
-                    update: false,
-                    restart: true
-                },
-            })),
-            "the restart target alone"
-        );
-        harness.state().borrow_mut().event = None;
-        harness.get_by_label("Restart target (core only)").click();
-        harness.run();
-        harness.get_by_label("Choose at least one target.");
-        harness.get_by_label("Add target").click();
-        harness.run();
-        assert_eq!(harness.state().borrow().event, None);
-        harness.get_by_label("Update target (GUI and core)").click();
-        harness.run();
-        harness.get_by_label("Add target").click();
-        harness.run();
-        assert_eq!(
-            harness.state().borrow().event,
-            Some(FormEvent::Add(NixFlake {
-                flake: "github:turtton/evorch".into(),
-                nix: "/usr/bin/nix".into(),
-                targets: Targets {
-                    update: true,
-                    restart: false
-                },
-            })),
-            "the update target alone"
-        );
     }
 }

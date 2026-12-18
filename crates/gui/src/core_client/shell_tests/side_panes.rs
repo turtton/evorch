@@ -5,11 +5,14 @@ use crate::core_client::side_panes::Side;
 use egui::Key;
 use egui_kittest::kittest::NodeT;
 
+/// Hides the column of an edge: the left one with the button at the end of its top tab bar, the
+/// right one with the footer's.
 fn fold(screen: &mut Screen, side: &str) {
-    screen
-        .harness
-        .get_by_label(&format!("Toggle {side} panels"))
-        .click();
+    let label = match side {
+        "left" => "Hide left panels".to_owned(),
+        side => format!("Toggle {side} panels"),
+    };
+    screen.harness.get_by_label(&label).click();
     screen.harness.run_steps(3);
 }
 
@@ -198,7 +201,7 @@ fn both_edges_fold_and_unfold_from_the_footer() {
 
     screen.harness.get_by_label("Toggle right panels").click();
     screen.harness.run_steps(3);
-    screen.harness.get_by_label("Toggle left panels").click();
+    screen.harness.get_by_label("Show left panels").click();
     screen.harness.run_steps(3);
 
     assert!(!folded(&screen, Side::Left) && !folded(&screen, Side::Right));
@@ -206,21 +209,61 @@ fn both_edges_fold_and_unfold_from_the_footer() {
 }
 
 // Given: a dock whose left edge has no column of its own to fold (the conversation only)
-// Then: the footer button of that edge is disabled
+// Then: the edge has no hide button, and the footer's button of the right edge is disabled
 #[test]
 fn an_edge_without_a_column_to_fold_cannot_be_pressed() {
     let mut screen = started();
     screen.harness.state_mut().dock = egui_dock::DockState::new(vec![CoreTab::Conversation]);
     screen.harness.run_steps(3);
 
+    assert!(!drawn(&screen, "Hide left panels"));
     assert!(
         screen
             .harness
-            .get_by_label("Toggle left panels")
+            .get_by_label("Toggle right panels")
             .accesskit_node()
             .is_disabled()
     );
-    assert!(!drawn(&screen, "Hide left panels"));
+}
+
+// Given: the default window
+// Then: the footer has a button for the right panels only; the left column is hidden by the
+//       button at the end of its own top tab bar
+#[test]
+fn the_footer_has_no_button_for_the_left_column() {
+    let mut screen = started();
+    screen.capture("9-footer-without-left-toggle");
+
+    assert!(!drawn(&screen, "Toggle left panels"));
+    assert!(drawn(&screen, "Toggle right panels"));
+    assert!(drawn(&screen, "Hide left panels"));
+}
+
+// Given: windows wide and narrow, with the hide button drawn at the end of the top tab bar of
+//        the left column and of the right one
+// Then: each button lies wholly inside its column, not over the separator or past the window
+#[test]
+fn the_hide_buttons_stay_inside_their_columns() {
+    for width in [1440.0, 700.0] {
+        let screen = screen_of_width(width);
+        let dock = &screen.harness.state().dock;
+        for (label, tab) in [
+            ("Hide left panels", CoreTab::Projects),
+            ("Hide right panels", CoreTab::ShellJobs),
+        ] {
+            let Some(button) = screen.harness.query_by_label(label) else {
+                assert!(label.contains("right"), "{width}: {label} is drawn");
+                continue;
+            };
+            let path = dock.find_tab(&tab).expect("the tab is in the dock");
+            let column = dock.leaf(path.node_path()).expect("a leaf").rect;
+            let button = button.rect();
+            assert!(
+                column.contains_rect(button),
+                "{width}: {label} {button:?} is not inside {column:?}"
+            );
+        }
+    }
 }
 
 // Given: the left column folded and the window closed and opened again on the same file
@@ -305,7 +348,12 @@ fn a_peek_opens_in_a_dock_narrower_than_a_peek() {
     let mut screen = screen(egui::vec2(260.0, 600.0));
     screen.settle();
     screen.harness.run_steps(4);
-    fold(&mut screen, "left");
+    {
+        // The window is too narrow for the top hide button to have room beside the tabs.
+        let state = screen.harness.state_mut();
+        state.side.fold(&mut state.dock, Side::Left).unwrap();
+    }
+    screen.harness.run_steps(3);
 
     open_peek(&mut screen, "Projects", "Projects tab");
     screen.harness.run_steps(2);
@@ -459,4 +507,78 @@ fn the_rails_give_back_the_same_widths_in_any_order() {
             }
         }
     }
+}
+
+/// The sidebar's leaf and its right edge, where the separator of the left column is.
+fn sidebar_edge(screen: &Screen) -> (egui::Rect, f32) {
+    let dock = &screen.harness.state().dock;
+    let path = dock
+        .find_tab(&CoreTab::Projects)
+        .expect("the sidebar is in the dock");
+    let rect = dock.leaf(path.node_path()).expect("a leaf").rect;
+    (rect, rect.right() + 0.5)
+}
+
+/// Presses at (`from`, 300) and moves the pointer to each of `to` in turn, still pressed.
+fn pull(screen: &mut Screen, from: f32, to: &[f32]) {
+    let y = 300.0;
+    screen.harness.hover_at(egui::pos2(from, y));
+    screen.harness.run_steps(2);
+    screen.harness.drag_at(egui::pos2(from, y));
+    screen.harness.run_steps(2);
+    for x in to {
+        screen.harness.hover_at(egui::pos2(*x, y));
+        screen.harness.run_steps(2);
+    }
+}
+
+// Given: the left column at its widest default and the window wide
+// When: its separator is pulled left to the narrowest the column can be, and on past it
+// Then: the column is folded to the rail, as the hide button does it
+#[test]
+fn pulling_the_left_separator_past_the_narrowest_width_folds_the_column() {
+    let mut screen = started();
+    let (_, edge) = sidebar_edge(&screen);
+
+    pull(&mut screen, edge, &[300.0, 200.0, 160.0, 120.0]);
+
+    assert!(folded(&screen, Side::Left));
+    assert!(drawn(&screen, "Show left panels") && !drawn(&screen, "Projects tab"));
+    screen.capture("8-pulled-to-fold");
+    screen.harness.drop_at(egui::pos2(120.0, 300.0));
+    screen.harness.run_steps(3);
+    assert!(folded(&screen, Side::Left), "letting go changes nothing");
+    assert!(!folded(&screen, Side::Right));
+}
+
+// Given: the same window
+// When: the separator is pulled only as far as the narrowest width, not past it
+// Then: the column stays open at that width
+#[test]
+fn pulling_the_left_separator_to_the_narrowest_width_keeps_the_column() {
+    let mut screen = started();
+    let (rect, edge) = sidebar_edge(&screen);
+
+    pull(&mut screen, edge, &[300.0, 200.0, rect.left() + 175.0]);
+
+    assert!(!folded(&screen, Side::Left));
+    let (rect, _) = sidebar_edge(&screen);
+    assert!((rect.width() - 175.0).abs() <= 1.0, "{rect:?}");
+    screen.harness.drop_at(egui::pos2(rect.right(), 300.0));
+    screen.harness.run_steps(2);
+    assert!(!folded(&screen, Side::Left));
+}
+
+// Given: the same window
+// When: a drag begins inside the left column (not on its separator) and ends at its edge
+// Then: the column is not folded
+#[test]
+fn a_drag_that_begins_inside_the_left_column_does_not_fold_it() {
+    let mut screen = started();
+
+    pull(&mut screen, 120.0, &[100.0, 60.0, 20.0]);
+    screen.harness.drop_at(egui::pos2(20.0, 300.0));
+    screen.harness.run_steps(2);
+
+    assert!(!folded(&screen, Side::Left));
 }

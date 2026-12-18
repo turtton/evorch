@@ -321,3 +321,32 @@ fn a_close_request_met_without_a_frame_is_still_asked() {
     screen.harness.run_steps(3);
     assert!(shown(&screen, HEADING));
 }
+
+// Given: the core was stopped from the Core dialog (it took the stop) and the window is still open
+// When: the window's close button is pressed
+// Then: the question offers "Close window", not "Close window only" (the core is not left running),
+//       and it closes the window with no further stop asked
+#[test]
+fn after_the_core_was_stopped_the_window_is_simply_closed() {
+    let mut screen = started(|_| ());
+    screen.shared.lock().unwrap().clean_stop.observe(
+        StopUpdate {
+            decision: Some(StopFact::OwnerAccepted { observation: None }),
+            terminal: None,
+        },
+        false,
+    );
+    close_requested(&mut screen);
+
+    assert!(shown(&screen, HEADING));
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Close window only")
+            .is_none()
+    );
+    screen.capture("close-5-core-stopped");
+    screen.harness.get_by_label_contains("Close window").click();
+    assert!(closes(&mut screen));
+    assert_eq!(clean_stops(&mut screen), 0);
+}

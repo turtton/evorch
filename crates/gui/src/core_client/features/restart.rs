@@ -30,7 +30,7 @@ use web_time::Instant;
 use workbench_client::{
     ClientError,
     restart::{
-        intent::{BlockerSelector, TargetSelector, cancellable, stale_binding},
+        intent::{BlockerSelector, cancellable, stale_binding},
         reconnect::PlannedEvidence,
         view::{
             approval_blocked_runs, describe_diagnostic, describe_pre_attempt_refusal,
@@ -168,8 +168,8 @@ impl Feature for RestartFeature {
     }
 
     fn event(&mut self, event: &UiEvent) {
-        // A saved config file may have changed the restart targets (the Update tab's preset
-        // registers one), which are read from it each time the core is asked.
+        // A saved config file may have changed the registered targets, which are read from it
+        // each time the core is asked, and the restart binds to the revision of `current`.
         if matches!(
             event,
             UiEvent::Lifecycle(
@@ -336,7 +336,6 @@ impl Feature for RestartFeature {
                 self.confirmation(ui, ctx, &question, "Interrupt");
             }
             None => {
-                self.target_selector(ui);
                 ui.horizontal(|ui| {
                     let idle = !self.panel.restart_in_flight()
                         && self
@@ -347,7 +346,7 @@ impl Feature for RestartFeature {
                             p == workbench_protocol::namespaces::lifecycle::RestartPhase::Running
                         });
                     let restart = ui.add_enabled(
-                        idle && self.panel.selection_listed(),
+                        idle && self.panel.current_listed(),
                         egui::Button::new(icons::with_icon(
                             icons::ARROW_CLOCKWISE,
                             "Restart core…",
@@ -386,40 +385,6 @@ impl Feature for RestartFeature {
 }
 
 impl RestartFeature {
-    /// The registered targets the core listed, by ID. A path or an argv is not
-    /// shown here, and a target that has disappeared is not replaced by another.
-    fn target_selector(&mut self, ui: &mut egui::Ui) {
-        let Some(targets) = self.panel.targets().cloned() else {
-            return;
-        };
-        let selected = self.panel.selected().id().to_owned();
-        let mut chosen = None;
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Restart target")
-                .width(240.0)
-                .selected_text(selected.clone())
-                .show_ui(ui, |ui| {
-                    for target in &targets.targets {
-                        let id = target.id.as_str();
-                        if ui.selectable_label(id == selected, id).clicked() {
-                            chosen = Some(id.to_owned());
-                        }
-                    }
-                });
-        });
-        if let Some(id) = chosen
-            && let Ok(selector) = TargetSelector::parse(&id)
-        {
-            self.panel.select(selector);
-        }
-        if !self.panel.selection_listed() {
-            reason_label(ui, palette().WARNING_FG, text::target_unlisted(&selected));
-        }
-        if targets.truncated {
-            ui.label(muted(text::targets_cut_off()));
-        }
-    }
-
     fn confirmation(
         &mut self,
         ui: &mut egui::Ui,

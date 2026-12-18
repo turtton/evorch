@@ -131,9 +131,14 @@ impl CloseConfirm {
                 }
                 let unavailable = stop_unavailable(&facts, &status, self.asked);
                 ui.add_space(SP_2);
+                // A core that took a stop (from the Core dialog's Stop tab) is not left running.
+                let close_label = if status == StopStatus::Accepted {
+                    "Close window"
+                } else {
+                    "Close window only"
+                };
                 ui.horizontal(|ui| {
-                    let only =
-                        primary_button(ui, icons::with_icon(icons::SIGN_OUT, "Close window only"));
+                    let only = primary_button(ui, icons::with_icon(icons::SIGN_OUT, close_label));
                     if focus_default {
                         only.request_focus();
                     }

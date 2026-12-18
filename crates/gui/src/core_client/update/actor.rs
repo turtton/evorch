@@ -248,7 +248,8 @@ async fn save_target(client: &WorkbenchClient, input: &NixFlake) -> Result<(), S
         Some(SettingsProblem::Unreadable) => return Err(SAVE_UNREADABLE.to_owned()),
         Some(SettingsProblem::InvalidConfig) | None => {}
     }
-    let text = preset::add_targets(&snapshot.document, input).map_err(|error| error.to_string())?;
+    let text =
+        preset::add_new_target(&snapshot.document, input).map_err(|error| error.to_string())?;
     let operation_id = OperationId::new(format!("gui-update-target-{}", uuid::Uuid::new_v4()))
         .expect("a uuid is an operation id");
     let command = Command::Settings(SettingsCommand::SaveDocument(SaveDocument {

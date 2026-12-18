@@ -917,9 +917,8 @@ pub struct DiscordMark<'a> {
 /// Which part of a project row was clicked this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProjectRowClicks {
-    /// The caret: fold or unfold the project's threads.
+    /// The caret or the title: fold or unfold the project's threads. Neither changes the pane.
     pub toggle: bool,
-    pub select: bool,
     pub search: bool,
     pub new_thread: bool,
     pub settings: bool,
@@ -1063,7 +1062,7 @@ pub fn project_row_response(ui: &mut Ui, view: ProjectRowView<'_>) -> (ProjectRo
                 response
             };
             let response = response.on_hover_text(hover_root.unwrap_or("…"));
-            clicks.select = response.clicked();
+            clicks.toggle |= response.clicked();
             title_response = Some(response);
         });
     });

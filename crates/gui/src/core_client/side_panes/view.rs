@@ -4,7 +4,7 @@
 use egui::{Align, Context, Id, Key, Layout, Order, Popup, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use egui_dock::{AllowedSplits, DockArea, DockState, Node, NodeIndex, NodePath, SurfaceIndex};
 
-use super::{Side, SidePanes, Stashed};
+use super::{SEPARATOR_MIN, Side, SidePanes, Stashed};
 use crate::core_client::shell::CoreTab;
 use crate::dock::child_path;
 use crate::panes::tab_attention::PaneAttention;
@@ -21,6 +21,8 @@ pub const RAIL_WIDTH: f32 = ROW_DENSE + SP_2;
 const PEEK_MIN_WIDTH: f32 = 192.0;
 const PEEK_MAX_SHARE: f32 = 0.6;
 const FOLD_BUTTON: f32 = 22.0;
+/// How far past the narrowest width a column's separator is pulled for the column to fold.
+const FOLD_PAST_NARROWEST: f32 = 24.0;
 /// The height of the strip over a peek's tabs that holds its label and pin.
 const PEEK_HEADER: f32 = TAB_HEIGHT + 2.0 * TAB_GAP;
 
@@ -72,7 +74,6 @@ pub(in crate::core_client) struct ToggleState {
 
 #[derive(Default)]
 pub(in crate::core_client) struct SideToggles {
-    pub left: ToggleState,
     pub right: ToggleState,
 }
 
@@ -80,6 +81,8 @@ pub(in crate::core_client) struct SideToggles {
 pub(super) struct Interaction {
     sides: [SideState; 2],
     dragging: bool,
+    /// The edge whose separator the pressed pointer took hold of, until it is let go.
+    separator_drag: Option<Side>,
     /// The width the dock would have with both columns open, from the last frame: 0 until
     /// one is drawn.
     pub(super) dock_width: f32,
@@ -139,7 +142,6 @@ impl SidePanes {
             },
         };
         SideToggles {
-            left: state(Side::Left),
             right: state(Side::Right),
         }
     }
@@ -296,8 +298,11 @@ impl SidePanes {
                 Side::Left => icons::ARROW_LINE_LEFT,
                 Side::Right => icons::ARROW_LINE_RIGHT,
             };
+            // The button's padding would make it wider than the room it is given and reach over
+            // the column's edge: it is exactly `button`, which lies inside the column.
             let response = ui
                 .scope_builder(UiBuilder::new().max_rect(button), |ui| {
+                    ui.spacing_mut().button_padding = vec2(0.0, 0.0);
                     ui.add(ghost(icon_text(icon)).min_size(button.size()))
                 })
                 .inner;
@@ -305,6 +310,46 @@ impl SidePanes {
             if response.on_hover_text(label).clicked() {
                 events.push(Event::Fold(side));
             }
+        }
+    }
+
+    /// Folds the left column once its separator is pulled to the narrowest the column can be and
+    /// on past it, as the hide button does. Only a press that began on the separator counts: a
+    /// drag that began elsewhere in the column never folds it.
+    pub(in crate::core_client) fn fold_on_narrowest_drag(
+        &mut self,
+        ctx: &Context,
+        dock: &DockState<CoreTab>,
+        events: &mut Vec<Event>,
+    ) {
+        let side = Side::Left;
+        let (down, pressed, pointer, origin) = ctx.input(|input| {
+            (
+                input.pointer.primary_down(),
+                input.pointer.primary_pressed(),
+                input.pointer.interact_pos(),
+                input.pointer.press_origin(),
+            )
+        });
+        let column = column_rect(dock, side)
+            .filter(|_| down && !self.is_folded(side) && Self::can_fold(dock, side).is_ok());
+        let Some(column) = column else {
+            self.ui.separator_drag = None;
+            return;
+        };
+        if pressed {
+            let separator = Rect::from_min_max(
+                pos2(column.max.x - 1.0, column.min.y),
+                pos2(column.max.x + 2.0, column.max.y),
+            );
+            self.ui.separator_drag = origin.filter(|at| separator.contains(*at)).map(|_| side);
+        }
+        if self.ui.separator_drag == Some(side)
+            && column.width() <= SEPARATOR_MIN + 1.0
+            && pointer.is_some_and(|at| at.x < column.min.x + SEPARATOR_MIN - FOLD_PAST_NARROWEST)
+        {
+            self.ui.separator_drag = None;
+            events.push(Event::Fold(side));
         }
     }
 

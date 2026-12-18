@@ -228,11 +228,6 @@ impl WorkspaceFeature {
                             view.collapsed_projects.remove(&project.id);
                         }
                     }
-                    if clicks.select {
-                        requests
-                            .navigations
-                            .push(Navigation::SelectProject(project.id.clone()));
-                    }
                     if clicks.new_thread {
                         requests
                             .navigations
