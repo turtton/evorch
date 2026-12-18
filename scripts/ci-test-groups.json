@@ -1,7 +1,7 @@
 {
   "groups": {
     "runtime": {
-      "shards": 10,
+      "shards": 5,
       "packages": [
         "runtime",
         "evorch",
@@ -33,7 +33,7 @@
       ]
     },
     "storage-tools": {
-      "shards": 3,
+      "shards": 2,
       "packages": [
         "storage",
         "reminder-schedule",
@@ -51,7 +51,7 @@
       "allow_empty_suites": []
     },
     "support": {
-      "shards": 2,
+      "shards": 1,
       "packages": [
         "config",
         "providers",
