@@ -194,8 +194,12 @@ struct PinCarry {
 
 impl Drop for PinCarry {
     fn drop(&mut self) {
-        self.to
-            .restore_route_pins(&self.run, &self.from.route_pins(&self.run));
+        // Only what the live model lacks is written: a reload did not replace it (the usual case)
+        // when it already holds the same pins, and writing them again would change nothing.
+        let pins = self.from.route_pins(&self.run);
+        if self.to.route_pins(&self.run) != pins {
+            self.to.restore_route_pins(&self.run, &pins);
+        }
     }
 }
 /// How many times a run is reminded of shell jobs nobody has looked at before it is
