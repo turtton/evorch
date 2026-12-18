@@ -314,11 +314,17 @@ fn more_menu(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, input: &Input<'_>, out: &
             });
             if let Some(stop) = stop {
                 let label = conversation::stop_run_label(&stop);
-                let item = ui.add_enabled(
-                    !viewer.io.sync_shown,
-                    egui::Button::new(icons::with_icon(icons::STOP, label))
-                        .min_size(vec2(ui.available_width(), TOUCH_TARGET)),
-                );
+                // Named by what it stops, so a press that began on the item of another run or
+                // scope is not a click of this one.
+                let item = ui
+                    .push_id(conversation::stop_target(&stop), |ui| {
+                        ui.add_enabled(
+                            !viewer.io.sync_shown,
+                            egui::Button::new(icons::with_icon(icons::STOP, label))
+                                .min_size(vec2(ui.available_width(), TOUCH_TARGET)),
+                        )
+                    })
+                    .inner;
                 accessible(&item, label);
                 if item.clicked() {
                     viewer
@@ -727,15 +733,13 @@ fn threads(
             let tone = attention.colors(&p).map(|(_, tone)| tone);
             // Only a root that an automatic wake restarted and that failed again is marked: a
             // plain failure is drawn as it was. The summary of the thread never says Failed (it
-            // says Idle), so the root decides; a question or an approval keeps its place.
-            let restarted = matches!(
-                state,
-                crate::theme::tokens::ThreadRunPhase::Idle
-                    | crate::theme::tokens::ThreadRunPhase::Error
-            ) && crate::core_client::features::workspace::restarted_automatically(
-                cache,
-                id.as_str(),
-            );
+            // says Idle, or Running while subagents work), so the root decides; a question or an
+            // approval keeps its place.
+            let restarted = !state.needs_user()
+                && crate::core_client::features::workspace::restarted_automatically(
+                    cache,
+                    id.as_str(),
+                );
             let state = if restarted {
                 crate::theme::tokens::ThreadRunPhase::Error
             } else {

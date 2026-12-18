@@ -3444,52 +3444,124 @@ fn the_top_bars_more_list_stops_the_run_and_keeps_the_draft() {
     assert_eq!(dom.value("composer"), "keep these words");
 }
 
+// Given: Stop run in the top bar's More list, drawn for the execution exec-1 of a root that failed
+//        after an automatic restart, and the pointer went down on it
+// When: another execution failed (the same words on the item), then the pointer is released
+// Then: nothing is sent; a fresh press sends the StopChat of exec-2
+#[test]
+fn the_top_bars_stop_run_is_bound_to_the_execution_it_was_drawn_for() {
+    use workbench_protocol::{commands::ObservedStop, namespaces::ExecutionCommand};
+
+    let set_execution = |screen: &mut Screen, execution: &str| {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .cache
+            .runs
+            .get_mut("run-1")
+            .unwrap()
+            .automatic_wake_failure = Some(RunId::new(execution).unwrap());
+    };
+    let web = WebShell::default()
+        .with_coarse_pointer(true)
+        .with_route(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+    let mut screen = web_screen_from(PHONE, web, |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+        shared.cache.questions.clear();
+        shared.cache.approvals.clear();
+        let run = shared.cache.runs.get_mut("run-1").unwrap();
+        run.phase = RunPhase::Failed;
+        run.automatic_wake_failure = Some(RunId::new("exec-1").unwrap());
+    });
+    screen.settle();
+    screen.harness.get_by_label("More").click();
+    screen.harness.run_steps(3);
+    let at = screen.harness.get_by_label("Stop run").rect().center();
+    screen.harness.event(egui::Event::PointerMoved(at));
+    screen.harness.run_steps(2);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    screen.harness.event(button(true));
+    screen.harness.run_steps(1);
+    set_execution(&mut screen, "exec-2");
+    screen.harness.run_steps(2);
+    screen.harness.event(button(false));
+    let sent = screen.settle();
+    assert!(commands(&sent).is_empty(), "{:?}", commands(&sent));
+
+    // The release closes the list as any click inside it does; a fresh press needs it open again.
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("More").click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Stop run").click();
+    let sent = screen.settle();
+    let commands = commands(&sent);
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [Command::Execution(ExecutionCommand::StopChat(stop))]
+                if stop.expected == ObservedStop::AutomaticWakeFailure {
+                    execution: RunId::new("exec-2").unwrap()
+                }
+        ),
+        "{commands:?}"
+    );
+}
+
 // Given: the threads of a project on a phone; one root failed after an automatic restart, another
 //        failed plainly
-// Then: only the first row says "Failed · restarted automatically"; the plain failure is drawn as before
+// Then: only the first row says "Failed · restarted automatically"; the plain failure is drawn as before.
+//       So does the row of a thread whose subagents still work (its summary says Running), as the
+//       sidebar does.
 #[test]
 fn the_narrow_list_marks_only_a_failure_after_an_automatic_restart() {
     use egui_kittest::kittest::NodeT;
-    let mut screen = web_screen_from(
-        PHONE,
-        WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
-        |shared| {
-            shared.cache.approvals.clear();
-            shared.cache.questions.clear();
-            shared.cache.threads.get_mut("thr-1").unwrap().state =
-                workbench_protocol::views::ThreadState::Idle;
-            let run = shared.cache.runs.get_mut("run-1").unwrap();
-            run.phase = RunPhase::Failed;
-            run.automatic_wake_failure =
-                Some(workbench_protocol::ids::RunId::new("exec-1").unwrap());
-        },
-    );
-    screen.settle();
-    screen.harness.run_steps(4);
-    screen
-        .harness
-        .get_by_label("Fix login redirect, Failed · restarted automatically");
-    assert!(
+    use workbench_protocol::views::ThreadState;
+    for state in [ThreadState::Idle, ThreadState::Running] {
+        let mut screen = web_screen_from(
+            PHONE,
+            WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+            |shared| {
+                shared.cache.approvals.clear();
+                shared.cache.questions.clear();
+                shared.cache.threads.get_mut("thr-1").unwrap().state = state;
+                let run = shared.cache.runs.get_mut("run-1").unwrap();
+                run.phase = RunPhase::Failed;
+                run.automatic_wake_failure =
+                    Some(workbench_protocol::ids::RunId::new("exec-1").unwrap());
+            },
+        );
+        screen.settle();
+        screen.harness.run_steps(4);
         screen
             .harness
-            .query_all_by_label_contains("restarted automatically")
-            .count()
-            > 0
-    );
-    let plain = screen
-        .harness
-        .query_all_by_label_contains("Migrate the lane table")
-        .next()
-        .expect("the row of the plain failure");
-    assert!(
-        !plain
-            .accesskit_node()
-            .label()
-            .unwrap_or_default()
-            .contains("restarted"),
-        "{:?}",
-        plain.accesskit_node().label()
-    );
+            .get_by_label("Fix login redirect, Failed · restarted automatically");
+        assert!(
+            screen
+                .harness
+                .query_all_by_label_contains("restarted automatically")
+                .count()
+                > 0,
+            "{state:?}"
+        );
+        let plain = screen
+            .harness
+            .query_all_by_label_contains("Migrate the lane table")
+            .next()
+            .expect("the row of the plain failure");
+        assert!(
+            !plain
+                .accesskit_node()
+                .label()
+                .unwrap_or_default()
+                .contains("restarted"),
+            "{state:?}: {:?}",
+            plain.accesskit_node().label()
+        );
+    }
 }
 
 // Given: a phone and a desktop width, with the reason the core refused a Stop kept for the banner
