@@ -8,6 +8,7 @@ struct Model {
     official: u8,
     summarizing: Notify,
     release: Notify,
+    fail_next: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -73,6 +74,14 @@ impl AgentModel for Model {
             self.summarizing.notify_one();
             self.release.notified().await;
         } else {
+            if self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RuntimeError::Model {
+                    reason: "injected provider rejection".into(),
+                });
+            }
             self.requests.lock().unwrap().push(messages.to_vec());
         }
         CompletingModel
@@ -614,4 +623,50 @@ async fn saved_compaction_that_lost_to_a_newer_save_reports_it_and_publishes_not
         fixture.runtime.inspect_agent(run).unwrap().phase,
         AgentRunPhase::Stopped
     );
+}
+
+#[tokio::test]
+async fn a_saved_compaction_refuses_the_stop_of_an_automatic_wake_failure_without_a_trace() {
+    let model = Arc::new(Model::default());
+    let fixture = configured(model.clone(), 16_384);
+    let run = seed(&fixture).await;
+    model
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    fixture
+        .runtime
+        .continue_goal(run, "fails".into(), RunConfig::default())
+        .unwrap();
+    fixture.runtime.wait_admission(run).await.unwrap();
+    assert_eq!(
+        fixture.runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Error
+    );
+    fixture.runtime.mark_automatic_wake_for_test(run);
+    let incarnation = fixture
+        .runtime
+        .automatic_wake_failure(run)
+        .expect("the failed execution is marked");
+    assert!(!fixture.runtime.operator_stopped(run));
+
+    let job = compact(&fixture.runtime, run);
+    model.summarizing.notified().await;
+    assert!(matches!(
+        fixture.runtime.stop(run, StopScope::SelfOnly),
+        Err(RuntimeError::CompactionInFlight { .. })
+    ));
+    assert_eq!(
+        fixture.runtime.automatic_wake_failure(run),
+        Some(incarnation),
+        "the refused Stop left the mark"
+    );
+    assert!(
+        !fixture.runtime.operator_stopped(run),
+        "and latched nothing"
+    );
+
+    model.release.notify_one();
+    job.await.unwrap().unwrap();
+    fixture.runtime.stop(run, StopScope::SelfOnly).unwrap();
+    assert_eq!(fixture.runtime.automatic_wake_failure(run), None);
 }

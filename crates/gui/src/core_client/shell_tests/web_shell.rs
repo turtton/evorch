@@ -1966,6 +1966,17 @@ fn the_compact_lane_settles_after_keyboard_height_changes_without_another_input(
                         1,
                         "first Stop tap at {width}×{h}, open={open}",
                     );
+                    // The press switched the button off for a moment (see `primary_action::lock`); the
+                    // layout is compared again once it is back, so frames pass until it is.
+                    for _ in 0..30 {
+                        screen.harness.step();
+                        if dom
+                            .button("composer-send")
+                            .is_some_and(|button| button.enabled)
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -3431,6 +3442,80 @@ fn the_top_bars_more_list_stops_the_run_and_keeps_the_draft() {
         1
     );
     assert_eq!(dom.value("composer"), "keep these words");
+}
+
+// Given: the threads of a project on a phone; one root failed after an automatic restart, another
+//        failed plainly
+// Then: only the first row says "Failed · restarted automatically"; the plain failure is drawn as before
+#[test]
+fn the_narrow_list_marks_only_a_failure_after_an_automatic_restart() {
+    use egui_kittest::kittest::NodeT;
+    let mut screen = web_screen_from(
+        PHONE,
+        WebShell::default().with_route(Route::Threads(ProjectId::new("proj-1").unwrap())),
+        |shared| {
+            shared.cache.approvals.clear();
+            shared.cache.questions.clear();
+            shared.cache.threads.get_mut("thr-1").unwrap().state =
+                workbench_protocol::views::ThreadState::Idle;
+            let run = shared.cache.runs.get_mut("run-1").unwrap();
+            run.phase = RunPhase::Failed;
+            run.automatic_wake_failure =
+                Some(workbench_protocol::ids::RunId::new("exec-1").unwrap());
+        },
+    );
+    screen.settle();
+    screen.harness.run_steps(4);
+    screen
+        .harness
+        .get_by_label("Fix login redirect, Failed · restarted automatically");
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains("restarted automatically")
+            .count()
+            > 0
+    );
+    let plain = screen
+        .harness
+        .query_all_by_label_contains("Migrate the lane table")
+        .next()
+        .expect("the row of the plain failure");
+    assert!(
+        !plain
+            .accesskit_node()
+            .label()
+            .unwrap_or_default()
+            .contains("restarted"),
+        "{:?}",
+        plain.accesskit_node().label()
+    );
+}
+
+// Given: a phone and a desktop width, with the reason the core refused a Stop kept for the banner
+// When: the banner's Dismiss is pressed on the phone
+// Then: the phone shows the reason and Dismiss, which clears it; the desktop has no banner (its
+//       footer says the reason)
+#[test]
+fn the_phone_says_why_a_stop_was_refused_until_it_is_dismissed() {
+    const REASON: &str = "The conversation changed before Stop was pressed";
+    let mut screen = web_screen_from(
+        PHONE,
+        WebShell::default().with_route(Route::Conversation(ThreadId::new("thr-1").unwrap())),
+        |shared| shared.stop_notice = Some(REASON.into()),
+    );
+    screen.settle();
+    screen.harness.get_by_label_contains(REASON);
+    screen.harness.get_by_label("Dismiss").click();
+    screen.harness.run_steps(3);
+    assert!(screen.shared.lock().unwrap().stop_notice.is_none());
+    assert!(screen.harness.query_by_label_contains(REASON).is_none());
+
+    let mut screen = web_screen_from(DESKTOP, WebShell::default(), |shared| {
+        shared.stop_notice = Some(REASON.into());
+    });
+    screen.settle();
+    assert!(screen.harness.query_by_label("Dismiss").is_none());
 }
 
 // Given: a phone on the Inbox, which keeps the thread selected on an earlier screen, whose run works

@@ -943,6 +943,7 @@ fn run_summary(phase: RunPhase, kind: Option<RunWaitingKind>) -> RunSummary {
         phase,
         waiting_kind: kind,
         idle_compact_due_at: None,
+        automatic_wake_failure: None,
         context: None,
         revision: Revision(7),
     }
@@ -1129,6 +1130,166 @@ async fn a_finished_turn_reaches_every_view_of_the_run_as_its_wait_reason() {
     );
     assert_eq!(detail()[0].summary.waiting_kind, None);
     assert_eq!(cut(&p).waiting_kind, None);
+}
+
+// Given: a chat root that an automatic wake started and whose model call then fails
+// When: its pages are read the ways a client can (the live event, the run list, a snapshot and
+//       the execution area's detail), and the root is stopped
+// Then: all four carry the execution that failed, only on that root, and none once it is stopped
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_automatic_wake_reaches_every_view_of_the_run_until_it_is_stopped() {
+    use crate::areas::execution::ExecutionArea;
+    use workbench_protocol::namespaces::execution::{RunDetailsQuery, RunScope};
+    use workbench_protocol::queries::ThreadQuery;
+
+    struct FailsOnRelease {
+        gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        arrived: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl AgentModel for FailsOnRelease {
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "test-model".into()
+        }
+        async fn complete(
+            &self,
+            _: &AgentInvocationContext,
+            _: Role,
+            _: &[Message],
+            _: &[ToolSpec],
+        ) -> Result<ChatResponse, RuntimeError> {
+            self.arrived.notify_one();
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.await.ok();
+            }
+            Err(RuntimeError::Model {
+                reason: "injected failure".into(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("failed-wake.db"),
+        ..Default::default()
+    };
+    let store = storage::Storage::open(config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(256));
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let model = Arc::new(FailsOnRelease {
+        gate: Mutex::new(Some(gate)),
+        arrived: tokio::sync::Notify::new(),
+    });
+    let runtime = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        model.clone(),
+    )
+    .with_sequential_run_ids()
+    .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+    store
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "thread".into(),
+            project_id: Some("project".into()),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }])
+        .unwrap();
+    let handle = tokio::runtime::Handle::current();
+    let p = Projection::new(runtime.clone(), &handle, Default::default());
+    p.configure_projects(
+        vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())],
+        Default::default(),
+    )
+    .unwrap();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let run = runtime
+        .delegate_chat(
+            "thread",
+            Role::Worker,
+            "hello".into(),
+            runtime::RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                project_root: Some(dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let id = RunId::new(run.to_string()).unwrap();
+    // The runtime marks the execution before it can publish its failure; the seam does it
+    // while the request is still in flight.
+    model.arrived.notified().await;
+    runtime.mark_automatic_wake_for_test(run);
+    release.send(()).unwrap();
+    let event = loop {
+        if let UiEvent::Execution(ExecutionEvent::RunChanged { run }) =
+            sub.recv().await.unwrap().event
+            && run.id == id
+            && run.phase == RunPhase::Failed
+        {
+            break run;
+        }
+    };
+    let shown = runtime
+        .automatic_wake_failure(run)
+        .and_then(|execution| RunId::new(execution).ok());
+    assert!(shown.is_some());
+    assert_eq!(event.automatic_wake_failure, shown);
+
+    let thread = ThreadId::new("thread").unwrap();
+    let listed = match p
+        .query(&Query::Execution(ExecutionQuery::ListRuns(ThreadQuery {
+            thread: thread.clone(),
+            page: PageRequest {
+                limit: 10,
+                cursor: None,
+            },
+        })))
+        .unwrap()
+    {
+        QueryReply::Execution(ExecutionReply::Runs(page)) => page.items,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(listed, vec![event.clone()]);
+    let cut = |p: &Projection| {
+        p.subscribe_with_snapshot(&all(None))
+            .unwrap()
+            .started
+            .initial_page
+            .unwrap()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                SnapshotItem::Run(summary) if summary.id == id => Some(summary),
+                _ => None,
+            })
+            .expect("the run is in the snapshot")
+    };
+    assert_eq!(cut(&p), event);
+    let execution = ExecutionArea::with_runtime(runtime.clone());
+    let detail = || {
+        let q = ExecutionQuery::ListRunDetails(RunDetailsQuery {
+            thread: thread.clone(),
+            scope: RunScope::Roots,
+            page: PageRequest {
+                limit: 10,
+                cursor: None,
+            },
+        });
+        match execution.query(&Query::Execution(q.clone()), &q) {
+            Ok(QueryReply::Execution(ExecutionReply::RunDetails(page))) => page.items,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(detail()[0].summary.automatic_wake_failure, shown);
+
+    runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    assert_eq!(detail()[0].summary.automatic_wake_failure, None);
+    assert_eq!(cut(&p).automatic_wake_failure, None);
 }
 
 /// Diagnostic only: wall time is reported, never a correctness assertion.
@@ -2857,6 +3018,7 @@ async fn shell_output_timer_delivers_a_terminal_tail_without_another_bus_event()
             phase: RunPhase::Running,
             waiting_kind: None,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             context: None,
             revision: Revision(1),
         },
@@ -3001,6 +3163,7 @@ async fn composing_tick_coalesces_text_without_refreshing_and_completion_clears_
                 phase: RunPhase::Running,
                 waiting_kind: None,
                 idle_compact_due_at: None,
+                automatic_wake_failure: None,
                 context: None,
                 revision: Revision(1),
             },
@@ -4017,6 +4180,7 @@ async fn mixed_fragment_bursts_become_one_replacement_per_tick_without_refreshin
             phase: RunPhase::Running,
             waiting_kind: None,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             context: None,
             revision: Revision(1),
         },

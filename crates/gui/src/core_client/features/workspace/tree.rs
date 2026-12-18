@@ -112,6 +112,22 @@ fn recorded_root<'a>(cache: &'a Cache, thread: &str) -> Option<Option<&'a RunSum
     )
 }
 
+/// Whether the root of `thread` failed again after an automatic wake restarted it (and no Stop
+/// has completed since): the one state the narrow Web list marks apart from a plain failure.
+/// The root is the one [`RunIndex::root_run`] finds; a list that asks for every row has no use
+/// for the index, since a thread with a sidebar record never scans the runs.
+pub(crate) fn restarted_automatically(cache: &Cache, thread: &str) -> bool {
+    let root = recorded_root(cache, thread).unwrap_or_else(|| {
+        let mut roots = cache
+            .runs
+            .values()
+            .filter(|run| run.thread.as_str() == thread && run.parent_run.is_none());
+        roots.next().filter(|_| roots.next().is_none())
+    });
+    root.and_then(crate::core_client::conversation::auto_restart_failure)
+        .is_some()
+}
+
 /// What a row shows of a thread nothing of which works, from its root run: how it ended or
 /// why it waits. A wait the core gave no reason for, and a thread that never ran, show nothing.
 fn settled_status(root: Option<&RunSummary>) -> RowStatus {
@@ -342,7 +358,14 @@ pub fn project_tree<'a>(
         let state = index.run_state_of(id, root);
         let running = state == RunState::Running;
         let status = if state == RunState::Failed || summary.state == ThreadState::Failed {
-            RowStatus::Failed
+            if root
+                .and_then(crate::core_client::conversation::auto_restart_failure)
+                .is_some()
+            {
+                RowStatus::FailedAutoRestart
+            } else {
+                RowStatus::Failed
+            }
         } else if running {
             RowStatus::Running
         } else {
@@ -713,6 +736,7 @@ mod tests {
             phase,
             waiting_kind: None,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             revision: Revision(1),
         }
     }

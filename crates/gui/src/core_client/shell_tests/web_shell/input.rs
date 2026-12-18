@@ -275,7 +275,7 @@ fn a_full_web_queue_returns_the_unsent_message_to_the_composer() {
 
 // Given: nothing typed, on a conversation whose run works, then on one that is done
 // Then: the button of the page is Stop and pressing it stops the run and sends no message; once
-//       the run is done it is a Send that is off, and pressing it sends nothing
+//       the run is done it is Continue (a press resumes the conversation, and sends no message)
 #[test]
 fn the_button_is_stop_or_an_off_send_while_the_composer_is_empty() {
     let (mut screen, dom, _) = typing(DESKTOP);
@@ -294,9 +294,22 @@ fn the_button_is_stop_or_an_off_send_while_the_composer_is_empty() {
         .get_mut("run-1")
         .unwrap()
         .phase = workbench_protocol::views::RunPhase::Done;
-    screen.harness.run_steps(3);
-    let send = dom.button("composer-send").unwrap();
-    assert!(!send.enabled && send.label == "Send");
+    // The button changed its role, so it is off for a moment (see `primary_action::lock_on_change`).
+    for _ in 0..30 {
+        screen.harness.run_steps(1);
+        if dom
+            .button("composer-send")
+            .is_some_and(|button| button.enabled)
+        {
+            break;
+        }
+    }
+    let resume = dom.button("composer-send").unwrap();
+    assert!(resume.enabled && !resume.danger && resume.label == "Continue");
+    assert_eq!(
+        resume.icon,
+        Some(crate::core_client::web_shell::dom::Icon::Play)
+    );
     dom.press_button("composer-send");
     screen.harness.run_steps(3);
     assert!(screen.sent_chats().is_empty());
@@ -1073,4 +1086,176 @@ fn a_press_on_queue_is_not_read_as_a_press_on_stop() {
     assert_eq!(dom.button(COMPOSER_SEND).unwrap().label, "Stop");
     assert_eq!(screen.stops_sent(), 0);
     assert!(screen.sent_chats().is_empty());
+}
+
+/// A root that an automatic wake restarted and that failed again, on the Web's page button.
+mod auto_restart {
+    use workbench_protocol::{commands::ObservedStop, namespaces::ExecutionCommand};
+
+    use super::*;
+
+    /// Everything the screen has sent so far.
+    fn sent(screen: &mut Screen) -> Vec<Command> {
+        let mut sent = Vec::new();
+        while let Ok(action) = screen.actions.try_recv() {
+            if let Action::Command { command, .. } = action {
+                sent.push(command);
+            }
+        }
+        sent
+    }
+
+    fn set_run(screen: &mut Screen, phase: RunPhase, execution: Option<&str>) {
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.cache.approvals.clear();
+            shared.cache.questions.clear();
+            shared.cache.threads.get_mut("thr-1").unwrap().state =
+                workbench_protocol::views::ThreadState::Idle;
+            let run = shared.cache.runs.get_mut("run-1").unwrap();
+            run.phase = phase;
+            run.automatic_wake_failure = execution.map(|id| RunId::new(id).unwrap());
+        }
+        screen.harness.run_steps(3);
+    }
+
+    /// The page button once the moment it was off for (a role that changed) has passed.
+    fn settled_button(screen: &mut Screen, dom: &FakeDom) -> dom::fake::ButtonState {
+        for _ in 0..30 {
+            screen.harness.step();
+            if dom
+                .button(COMPOSER_SEND)
+                .is_some_and(|button| button.enabled)
+            {
+                break;
+            }
+        }
+        dom.button(COMPOSER_SEND).unwrap()
+    }
+
+    fn failed_after_a_restart(execution: &str) -> (Screen, FakeDom) {
+        let (mut screen, dom, _) = typing(DESKTOP);
+        set_run(&mut screen, RunPhase::Failed, Some(execution));
+        let button = settled_button(&mut screen, &dom);
+        assert!(button.label == "Stop" && button.danger && button.enabled);
+        let _ = sent(&mut screen);
+        (screen, dom)
+    }
+
+    // Given: the page button of a root that failed after an automatic restart
+    // When: it is pressed, and Esc reaches the page's composer
+    // Then: it is Stop and sends one StopChat naming the execution shown; Esc sends nothing
+    #[test]
+    fn the_page_button_stops_the_shown_execution_and_escape_does_not() {
+        let (mut screen, dom) = failed_after_a_restart("exec-1");
+        dom.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+        screen.harness.run_steps(3);
+        assert!(sent(&mut screen).is_empty());
+        dom.press_button(COMPOSER_SEND);
+        screen.harness.run_steps(3);
+        let commands = sent(&mut screen);
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Command::Execution(ExecutionCommand::StopChat(stop))]
+                    if stop.expected_root.as_str() == "run-1"
+                        && stop.expected == ObservedStop::AutomaticWakeFailure {
+                            execution: RunId::new("exec-1").unwrap()
+                        }
+            ),
+            "{commands:?}"
+        );
+    }
+
+    // Given: a root that failed plainly
+    // When: the page button is pressed
+    // Then: it is Continue, with the play icon, and sends the one ContinueChat the header sent
+    #[test]
+    fn the_page_button_continues_a_plain_failure() {
+        let (mut screen, dom, _) = typing(DESKTOP);
+        set_run(&mut screen, RunPhase::Failed, None);
+        let button = settled_button(&mut screen, &dom);
+        assert!(button.label == "Continue" && !button.danger);
+        assert_eq!(button.icon, Some(dom::Icon::Play));
+        let _ = sent(&mut screen);
+        dom.press_button(COMPOSER_SEND);
+        screen.harness.run_steps(3);
+        let commands = sent(&mut screen);
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Command::Conversation(ConversationCommand::ContinueChat(chat))]
+                    if chat.thread.as_str() == "thr-1"
+            ),
+            "{commands:?}"
+        );
+    }
+
+    // Given: the page button drawn for exec-1, the pointer went down on it
+    // When: another execution failed (the same word, Stop, on the button), then the pointer is released
+    // Then: nothing is sent; pressing what is shown now sends the StopChat of exec-2
+    #[test]
+    fn a_release_after_the_target_changed_is_not_a_press() {
+        let (mut screen, dom) = failed_after_a_restart("exec-1");
+        dom.pointer_down(COMPOSER_SEND);
+        set_run(&mut screen, RunPhase::Failed, Some("exec-2"));
+        dom.release(COMPOSER_SEND);
+        let _ = settled_button(&mut screen, &dom);
+        screen.harness.run_steps(3);
+        assert!(sent(&mut screen).is_empty());
+
+        // Down and release on the same target is a press.
+        dom.pointer_down(COMPOSER_SEND);
+        dom.release(COMPOSER_SEND);
+        screen.harness.run_steps(3);
+        let commands = sent(&mut screen);
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Command::Execution(ExecutionCommand::StopChat(stop))]
+                    if stop.expected == ObservedStop::AutomaticWakeFailure {
+                        execution: RunId::new("exec-2").unwrap()
+                    }
+            ),
+            "{commands:?}"
+        );
+    }
+
+    // Given: a click on the page button (no pointer down before it) whose frame has not been drawn
+    // When: what the button acts on changes before that frame, with the same word on it
+    //       (Stop of exec-1 then Stop of exec-2; Continue of one root then of the next)
+    // Then: the click is dropped and nothing is sent
+    #[test]
+    fn a_click_waiting_for_its_frame_is_dropped_when_the_target_changes() {
+        let (mut screen, dom) = failed_after_a_restart("exec-1");
+        dom.press_button(COMPOSER_SEND);
+        // Another execution failed before the frame that makes the command.
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared
+                .cache
+                .runs
+                .get_mut("run-1")
+                .unwrap()
+                .automatic_wake_failure = Some(RunId::new("exec-2").unwrap());
+        }
+        screen.harness.run_steps(3);
+        assert!(sent(&mut screen).is_empty());
+
+        // The same word, Continue, for another thread.
+        let (mut screen, dom, _) = typing(DESKTOP);
+        set_run(&mut screen, RunPhase::Failed, None);
+        let _ = settled_button(&mut screen, &dom);
+        let _ = sent(&mut screen);
+        dom.press_button(COMPOSER_SEND);
+        {
+            let state = screen.harness.state_mut();
+            state.selected = Some(ThreadId::new("thr-7").unwrap());
+        }
+        screen.harness.run_steps(3);
+        assert!(
+            sent(&mut screen).is_empty(),
+            "the press of thr-1's Continue must not continue another thread"
+        );
+    }
 }

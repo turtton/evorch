@@ -88,6 +88,9 @@ pub enum StopExpectation {
     RootOnly,
     /// The root is stopped; these are every live descendant (IDs as the client wrote them).
     Subagents(Vec<String>),
+    /// The root was woken automatically and ended in `Failed` again; the string is the
+    /// execution the client showed.
+    AutomaticWakeFailure(String),
 }
 
 /// Every state-changing request the command services execute.

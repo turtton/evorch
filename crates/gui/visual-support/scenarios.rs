@@ -99,6 +99,18 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         required: &["Failed", "Message"],
     },
     ScenarioSpec {
+        id: "failed-auto-restart",
+        required: &[
+            "Failed \u{b7} restarted automatically",
+            "Thread status: Failed, restarted automatically",
+            "Stop",
+        ],
+    },
+    ScenarioSpec {
+        id: "failed-auto-restart-stopped",
+        required: &["Failed", "Continue"],
+    },
+    ScenarioSpec {
         id: "shell-output",
         required: &["Shell output · job-1 · Running", SHELL_TAIL, "Message"],
     },
@@ -731,6 +743,19 @@ impl Built {
             .history_page("thr-1", page(history), false);
     }
 
+    /// thr-1 whose root failed: after an automatic restart (`restarted`, so the core reports the
+    /// execution and Stop is offered) or as a plain failure (Continue is offered).
+    fn show_failed_root(&mut self, restarted: bool) {
+        let mut shared = self.shared.lock().expect("the fixture is not poisoned");
+        let run = shared
+            .cache
+            .runs
+            .get_mut("run-1")
+            .expect("the fixture has run-1");
+        run.phase = workbench_protocol::views::RunPhase::Failed;
+        run.automatic_wake_failure = restarted.then(|| RunId::new("run-1-restart").expect("an id"));
+    }
+
     /// A first turn whose calls fold once the person writes again, and a second turn whose
     /// calls stay in sight with one that failed.
     fn show_tool_calls(&mut self) {
@@ -1327,6 +1352,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     }
     if id == "tool-calls" {
         built.show_tool_calls();
+    }
+    if matches!(id, "failed-auto-restart" | "failed-auto-restart-stopped") {
+        built.show_failed_root(id == "failed-auto-restart");
     }
     if id == "shell-output" {
         built.show_shell_output();

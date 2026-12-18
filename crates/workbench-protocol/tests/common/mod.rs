@@ -523,6 +523,7 @@ pub fn run_summary() -> RunSummary {
         phase: RunPhase::WaitingForUser,
         waiting_kind: Some(RunWaitingKind::BlockingQuestions),
         idle_compact_due_at: Some(UnixMillis(1_793_799_734_000)),
+        automatic_wake_failure: None,
         context: Some(RunContextUsage {
             used_tokens: 3_000,
             window_tokens: 12_000,

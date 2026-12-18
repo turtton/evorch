@@ -191,6 +191,11 @@ pub enum ObservedStop {
     /// live descendant of the root (grandchildren included, the root excluded) the client counted.
     /// The order carries no meaning; it is never empty and has no duplicates.
     Subagents { live_descendants: Vec<RunId> },
+    /// The root was woken automatically and ended in `Failed` again, and the Stop keeps it from
+    /// being woken again. `execution` is the root's current execution the client showed
+    /// (`RunSummary::automatic_wake_failure`); a different one, or a root that is no longer in
+    /// that state, is refused with `ErrorDetails::StopTargetChanged`.
+    AutomaticWakeFailure { execution: RunId },
 }
 
 impl StopChat {

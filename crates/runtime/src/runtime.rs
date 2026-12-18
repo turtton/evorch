@@ -2098,6 +2098,15 @@ impl AgentRuntime {
         } else {
             execution
         };
+        if matches!(
+            &continuation,
+            RunContinuation::Resume {
+                automatic: true,
+                ..
+            }
+        ) {
+            execution.mark_automatic_wake();
+        }
         let cancellation_generation = intents
             .get(&run_id)
             .map(|intent| Arc::clone(&intent.cancellation_generation))
@@ -2170,6 +2179,9 @@ impl AgentRuntime {
                     .startup_failure
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+                // A diagnostic registration never carries the automatic-wake mark: the wake
+                // did not start a run, so there is no automatically restarted failure to show.
+                execution.clear_automatic_wake();
                 // The diagnostic registration may itself be refused by the final
                 // check. Its reason belongs to the admission; the caller still
                 // receives the startup error. Nothing registered, so this
@@ -3927,14 +3939,24 @@ impl AgentRuntime {
             .operator_stops
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Executions this Stop latched: once it fully succeeds none is an automatic wake
+        // failure any more, whichever path (or race with an Error) brought it here.
+        let mut latched: Vec<Arc<ExecutionControl>> = Vec::new();
         for &target in targets {
             if paused.contains_key(&target) {
                 operator_stops.insert(target);
+                latched.extend(
+                    paused
+                        .get(&target)
+                        .and_then(|(_, execution)| execution.clone()),
+                );
                 continue;
             }
             if let Some(admission) = admissions.get_mut(&target)
                 && admission.result.borrow().is_none()
             {
+                latched.push(Arc::clone(&admission.execution));
+                latched.extend(runs.get(&target).map(|entry| Arc::clone(&entry.execution)));
                 admission.cancelled = true;
                 if runs.get(&target).is_some_and(|entry| {
                     entry.completion_relay.may_relay()
@@ -3960,10 +3982,12 @@ impl AgentRuntime {
                 if entry.archived_waiting.is_some() {
                     if *entry.phase_rx.borrow() == AgentRunPhase::Waiting {
                         archived.push((target, Arc::clone(&entry.execution)));
+                        latched.push(Arc::clone(&entry.execution));
                         operator_stops.insert(target);
                     }
                     continue;
                 }
+                latched.push(Arc::clone(&entry.execution));
                 if entry.completion_relay.may_relay() {
                     entry
                         .execution
@@ -4008,6 +4032,11 @@ impl AgentRuntime {
             }
             if let Err(error) = self.persist_lane_delivery_stop(target) {
                 failure.get_or_insert(error);
+            }
+        }
+        if failure.is_none() {
+            for execution in &latched {
+                execution.clear_automatic_wake();
             }
         }
         failure.map_or(Ok(()), Err)
@@ -4491,11 +4520,41 @@ impl AgentRuntime {
                             .then_some(crate::run::WaitingObservation::ProviderCapacity),
                         _ => None,
                     },
+                    automatic_wake_failure: automatic_wake_failure_of(entry),
                 }
             })
             .collect();
         summaries.sort_by_key(|summary| summary.run_id);
         summaries
+    }
+
+    /// The incarnation of `run`, when it is a registered root that an automatic wake restarted,
+    /// that ended in `Error` and that no Stop has completed since. A read only: the host
+    /// accepts a Stop of that shape against exactly this value. An admission whose result is
+    /// still undecided (even one already asked to cancel) answers `None`.
+    pub fn automatic_wake_failure(&self, run: RunId) -> Option<String> {
+        self.deny_deleted_run(&run.to_string()).ok()?;
+        let admissions = self
+            .shared
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runs = lock_runs(&self.shared.runs);
+        if admissions
+            .get(&run)
+            .is_some_and(|admission| admission.result.borrow().is_none())
+        {
+            return None;
+        }
+        runs.get(&run).and_then(automatic_wake_failure_of)
+    }
+
+    /// Marks the registered execution of `run` as started by an automatic wake.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_automatic_wake_for_test(&self, run: RunId) {
+        if let Some(entry) = lock_runs(&self.shared.runs).get(&run) {
+            entry.execution.mark_automatic_wake();
+        }
     }
 
     /// run の位相・会話履歴件数・workspace 情報を返す。
@@ -5015,6 +5074,16 @@ fn unknown_run(run_id: RunId) -> RuntimeError {
     RuntimeError::UnknownRun {
         run_id: run_id.to_string(),
     }
+}
+
+/// The entry's incarnation when it is a registered root, ended in `Error`, that an automatic
+/// wake started and no Stop has completed on.
+fn automatic_wake_failure_of(entry: &RunEntry) -> Option<String> {
+    (entry.parent.is_none()
+        && entry.archived_waiting.is_none()
+        && *entry.phase_rx.borrow() == AgentRunPhase::Error
+        && entry.execution.is_automatic_wake())
+    .then(|| entry.execution.publication().incarnation())
 }
 
 pub(crate) fn lock_runs(runs: &Mutex<RunRegistry>) -> MutexGuard<'_, RunRegistry> {

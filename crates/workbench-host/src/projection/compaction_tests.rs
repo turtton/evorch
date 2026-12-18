@@ -318,6 +318,7 @@ async fn progress_alone_never_reloads_the_models() {
             phase: RunPhase::Running,
             waiting_kind: None,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             context: None,
             revision: Revision(1),
         },

@@ -1205,8 +1205,8 @@ fn is_disabled(screen: &Screen, label: &str) -> bool {
 // Given: thr-1 whose root waits on the person, then the same thread with its root done
 // When: the draft is empty, blank and a message
 // Then: a working root offers the one button as Stop while the draft is empty or blank and as
-//       Queue once it has words, each with its hover words; a finished root offers a Send that
-//       follows the draft and neither Stop nor Queue
+//       Queue once it has words, each with its hover words; a finished root offers a Send while
+//       the draft has words and Continue while it has none, and neither Stop nor Queue
 #[test]
 fn send_and_queue_follow_the_draft_and_the_run() {
     let mut screen = composer();
@@ -1235,9 +1235,12 @@ fn send_and_queue_follow_the_draft_and_the_run() {
     assert!(!is_disabled(&screen, "Send"));
     screen.shared.lock().unwrap().drafts.clear();
     screen.harness.run_steps(2);
-    assert!(is_disabled(&screen, "Send"));
+    // With nothing to send, a finished root offers the header's old Continue on the same button.
+    assert!(screen.harness.query_by_label("Send").is_none());
+    assert!(!is_disabled(&screen, "Continue"));
     screen.type_message("  ");
-    assert!(is_disabled(&screen, "Send"));
+    assert!(screen.harness.query_by_label("Send").is_none());
+    assert!(!is_disabled(&screen, "Continue"));
 }
 
 // Given: thr-1 whose root is done, with a draft typed
@@ -2223,4 +2226,253 @@ fn the_more_menu_stops_the_run_and_keeps_the_draft() {
         "{commands:?}"
     );
     assert_eq!(screen.draft("thr-1"), "keep these words");
+}
+
+/// A root that an automatic wake restarted and that failed again, as the core reports it.
+mod auto_restart {
+    use workbench_protocol::commands::ObservedStop;
+
+    use super::*;
+
+    const EXECUTION: &str = "exec-1";
+
+    /// thr-1 whose root failed; `marked` says the core reports an automatic restart.
+    fn failed(marked: bool) -> Screen {
+        let mut screen = composer();
+        set_failed(&mut screen, marked.then_some(EXECUTION));
+        // The role changed (Stop of a working root, then of a failed one): the button is off for a moment.
+        screen.harness.run_steps(8);
+        screen
+    }
+
+    fn set_failed(screen: &mut Screen, execution: Option<&str>) {
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            // Nothing waits on the person, so that the strip says what the root did.
+            shared.cache.approvals.clear();
+            shared.cache.questions.clear();
+            shared.cache.threads.get_mut("thr-1").unwrap().state =
+                workbench_protocol::views::ThreadState::Idle;
+            let run = shared.cache.runs.get_mut("run-1").unwrap();
+            run.phase = RunPhase::Failed;
+            run.automatic_wake_failure = execution.map(|id| RunId::new(id).unwrap());
+        }
+        screen.harness.run_steps(2);
+    }
+
+    /// A press and a release of the pointer on `label`, then two frames: the button is still off
+    /// for the moment a press switches it off (a click of the harness runs until it is on again).
+    fn tap(screen: &mut Screen, label: &str) {
+        let at = screen.harness.get_by_label(label).rect().center();
+        screen.harness.event(egui::Event::PointerMoved(at));
+        screen.harness.run_steps(1);
+        for pressed in [true, false] {
+            screen.harness.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            screen.harness.run_steps(1);
+        }
+        // The frame that took the click switched the button off after it was drawn.
+        screen.harness.run_steps(1);
+    }
+
+    fn the_stop(execution: &str) -> ObservedStop {
+        ObservedStop::AutomaticWakeFailure {
+            execution: RunId::new(execution).unwrap(),
+        }
+    }
+
+    // Given: thr-1 whose root failed after an automatic restart, and one whose root failed plainly
+    // Then: the strip says "Failed · restarted automatically" only for the first; the round
+    //       button is Stop (no tooltip word of Esc) for the first and Continue for the second;
+    //       the header has no Continue, and no second Stop button appears
+    #[test]
+    fn the_mark_and_the_buttons_follow_what_the_core_reports() {
+        let mut screen = failed(true);
+        screen
+            .harness
+            .get_by_label("Failed · restarted automatically");
+        assert_eq!(screen.harness.query_all_by_label("Stop").count(), 1);
+        assert!(screen.harness.query_by_label("Continue").is_none());
+        screen.harness.get_by_label("Stop").hover();
+        screen.harness.run_steps(6);
+        screen.harness.get_by_label(
+            "Stop the run so it is not restarted automatically. Its subagents keep running until stopped separately.",
+        );
+
+        let screen = failed(false);
+        assert!(screen.harness.query_all_by_label("Failed").count() > 0);
+        assert!(
+            screen
+                .harness
+                .query_by_label("Failed · restarted automatically")
+                .is_none()
+        );
+        assert!(screen.harness.query_by_label("Stop").is_none());
+        assert_eq!(screen.harness.query_all_by_label("Continue").count(), 1);
+    }
+
+    // Given: the root failed after an automatic restart
+    // When: the round button is pressed
+    // Then: one StopChat names the thread, the root and the execution shown; the button is off for
+    //       a moment, so that a second press of a double tap adds nothing
+    #[test]
+    fn the_round_button_stops_what_is_shown_once() {
+        let mut screen = failed(true);
+        tap(&mut screen, "Stop");
+        assert!(is_disabled(&screen, "Stop"));
+        tap(&mut screen, "Stop");
+        let commands = screen.commands();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Command::Execution(ExecutionCommand::StopChat(target))]
+                    if target.thread.as_str() == "thr-1"
+                        && target.expected_root.as_str() == "run-1"
+                        && target.expected == the_stop(EXECUTION)
+            ),
+            "{commands:?}"
+        );
+    }
+
+    // Given: the root failed after an automatic restart, the composer focused
+    // When: Esc is pressed; then the More menu's Stop run
+    // Then: Esc sends nothing; Stop run sends the same StopChat as the round button
+    #[test]
+    fn escape_does_not_stop_it_but_the_more_menu_does() {
+        let mut screen = failed(true);
+        screen.type_message("draft");
+        screen.press(Key::Escape);
+        assert!(screen.commands().is_empty());
+        screen.shared.lock().unwrap().drafts.clear();
+        screen.harness.get_by_label("More").click();
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label("Stop run").click();
+        let commands = screen.commands();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Command::Execution(ExecutionCommand::StopChat(target))]
+                    if target.expected == the_stop(EXECUTION)
+            ),
+            "{commands:?}"
+        );
+    }
+
+    // Given: the root failed plainly
+    // When: the round button is pressed
+    // Then: the ContinueChat the header's Continue sent goes out, once
+    #[test]
+    fn the_round_button_continues_a_plain_failure() {
+        let mut screen = failed(false);
+        tap(&mut screen, "Continue");
+        assert!(is_disabled(&screen, "Continue"));
+        let commands = screen.commands();
+        let [Command::Conversation(ConversationCommand::ContinueChat(chat))] = commands.as_slice()
+        else {
+            panic!("one continuation: {commands:?}");
+        };
+        assert_eq!(
+            (chat.project.as_str(), chat.thread.as_str()),
+            ("proj-1", "thr-1")
+        );
+        assert_eq!(chat.model_preference, None);
+    }
+
+    // Given: Stop shown for an automatic restart
+    // When: the mark goes (the core cleared it) so that the button becomes Continue, and when a
+    //       draft appears and goes
+    // Then: the change of role is off for a moment; the change by the draft is not
+    #[test]
+    fn a_change_of_role_locks_the_button_and_a_draft_does_not() {
+        let mut screen = failed(true);
+        assert!(!is_disabled(&screen, "Stop"));
+        set_failed(&mut screen, None);
+        assert!(is_disabled(&screen, "Continue"));
+        screen.harness.run_steps(8);
+        assert!(!is_disabled(&screen, "Continue"));
+        screen.type_message("words");
+        assert!(!is_disabled(&screen, "Send"));
+        screen.shared.lock().unwrap().drafts.clear();
+        screen.harness.run_steps(2);
+        assert!(!is_disabled(&screen, "Continue"));
+    }
+
+    // Given: the pointer went down on Stop of an automatic restart
+    // When: what is shown changes (the run works again, or another execution failed) before the
+    //       pointer is released
+    // Then: the release is no click: nothing is sent; pressing what is shown now sends it
+    #[test]
+    fn a_press_that_began_on_another_target_is_not_a_click() {
+        for after in [None, Some("exec-2")] {
+            let mut screen = failed(true);
+            let at = screen.harness.get_by_label("Stop").rect().center();
+            screen.harness.event(egui::Event::PointerMoved(at));
+            screen.harness.run_steps(2);
+            screen.harness.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            screen.harness.run_steps(1);
+            match after {
+                Some(execution) => set_failed(&mut screen, Some(execution)),
+                None => {
+                    let mut shared = screen.shared.lock().unwrap();
+                    let run = shared.cache.runs.get_mut("run-1").unwrap();
+                    run.phase = RunPhase::Running;
+                    run.automatic_wake_failure = None;
+                    drop(shared);
+                    screen.harness.run_steps(2);
+                }
+            }
+            screen.harness.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            screen.harness.run_steps(2);
+            assert!(screen.commands().is_empty(), "after {after:?}");
+        }
+    }
+
+    // Given: Stop run of the More menu, drawn for an automatic restart
+    // When: the pointer went down on it, then what is shown changed to a working root, then it was released
+    // Then: nothing is sent
+    #[test]
+    fn the_more_menu_item_is_bound_to_what_it_was_drawn_for() {
+        let mut screen = failed(true);
+        screen.harness.get_by_label("More").click();
+        screen.harness.run_steps(3);
+        let at = screen.harness.get_by_label("Stop run").rect().center();
+        screen.harness.event(egui::Event::PointerMoved(at));
+        screen.harness.run_steps(2);
+        screen.harness.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.harness.run_steps(1);
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            let run = shared.cache.runs.get_mut("run-1").unwrap();
+            run.phase = RunPhase::Running;
+            run.automatic_wake_failure = None;
+        }
+        screen.harness.run_steps(2);
+        screen.harness.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.harness.run_steps(2);
+        assert!(screen.commands().is_empty());
+    }
 }

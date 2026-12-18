@@ -26,6 +26,8 @@ const ANSWER: &str = "core delivery lead answer";
 #[derive(Default)]
 struct Model {
     finishing: Mutex<HashSet<String>>,
+    /// A run listed here fails every model call it makes.
+    failing: Mutex<HashSet<String>>,
     scripted: Mutex<HashMap<String, ContentBlock>>,
     /// Every message each run was sent, serialized, in request order.
     texts: Mutex<HashMap<String, Vec<String>>>,
@@ -46,6 +48,11 @@ impl AgentModel for Model {
             .entry(invocation.run_id.clone())
             .or_default()
             .push(serde_json::to_string(messages).unwrap());
+        if self.failing.lock().unwrap().contains(&invocation.run_id) {
+            return Err(RuntimeError::Model {
+                reason: "injected failure".into(),
+            });
+        }
         let scripted = self.scripted.lock().unwrap().remove(&invocation.run_id);
         let finish = self.finishing.lock().unwrap().contains(&invocation.run_id);
         let tool = scripted.or_else(|| {
@@ -284,6 +291,9 @@ impl Core {
             .any(|request| request.contains(needle))
     }
 }
+
+#[path = "lane_delivery/automatic_wake_stop.rs"]
+mod automatic_wake_stop;
 
 fn brief() -> event_bus::LaneBrief {
     event_bus::LaneBrief {

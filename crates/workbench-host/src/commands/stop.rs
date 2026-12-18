@@ -72,11 +72,26 @@ impl CommandService {
         expected_root: String,
         expected: StopExpectation,
     ) -> Vec<HostEvent> {
-        let Some(run_id) = self
-            .chat_root(&thread_id)
-            .filter(|root| root.to_string() == expected_root)
-        else {
-            return Self::stop_target_changed(thread_id);
+        let bound = self.chat_root(&thread_id);
+        let run_id = if matches!(expected, StopExpectation::AutomaticWakeFailure(_)) {
+            // The runtime's binding must name this thread whether or not the host binds a
+            // root (a lane delivery after a restart wakes a root the host has not bound yet);
+            // a host binding to another root is refused, never bypassed.
+            match expected_root.parse::<RunId>() {
+                Ok(root)
+                    if bound.is_none_or(|bound| bound == root)
+                        && self.runtime.thread_of_live_run(root).as_deref()
+                            == Some(thread_id.as_str()) =>
+                {
+                    root
+                }
+                _ => return Self::stop_target_changed(thread_id),
+            }
+        } else {
+            match bound {
+                Some(root) if root.to_string() == expected_root => root,
+                _ => return Self::stop_target_changed(thread_id),
+            }
         };
         let stop_marked = self.bindings.stop_marked.contains(&thread_id);
         let inspected = self.runtime.inspect_agent(run_id);
@@ -128,6 +143,15 @@ impl CommandService {
                 self.runtime
                     .stop_subtree_observed(run_id, &shown)
                     .map(|()| runtime::StopScope::Subtree)
+            }
+            StopExpectation::AutomaticWakeFailure(shown) => {
+                // Read only: a refusal here has touched nothing, a restart preparation included.
+                if self.runtime.automatic_wake_failure(run_id).as_deref() != Some(shown.as_str()) {
+                    return Self::stop_target_changed(thread_id);
+                }
+                // The very call RootOnly makes.
+                self.stop_for_host(run_id, runtime::StopScope::SelfOnly)
+                    .map(|()| runtime::StopScope::SelfOnly)
             }
         };
         match result {
@@ -242,3 +266,6 @@ impl CommandService {
         }]
     }
 }
+
+#[cfg(test)]
+mod tests;

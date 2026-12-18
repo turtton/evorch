@@ -159,7 +159,7 @@ pub(super) fn status(
     };
     if disclosure(ui, label, *open, |ui| {
         phase_circle(ui, phase);
-        ui.label(muted(phase.map_or("New", phase_label)));
+        ui.label(muted(super::status_label(cache, thread, root, phase)));
         ui.label(muted(&wall));
     }) {
         *open = !*open;

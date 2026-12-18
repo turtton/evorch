@@ -3003,9 +3003,10 @@ mod run_tabs {
     }
 
     // Given: thr-1's root was stopped while run-1a still runs
-    // When: Stop agents is pressed, then the root is done instead
-    // Then: the thread shows Stopped and one StopChat for thr-1 is sent; a finished
-    //       root offers neither Stop nor Stop agents
+    // When: the round button, then Stop agents of the More menu are pressed, then the root is done
+    // Then: the thread shows Stopped, the round button is Continue (it sends the header's old
+    //       ContinueChat), one StopChat for thr-1 is sent by Stop agents; a finished root offers
+    //       neither Stop nor Stop agents
     #[test]
     fn a_stopped_root_with_running_subagents_offers_stop_agents() {
         let mut screen = with_subagent();
@@ -3021,6 +3022,10 @@ mod run_tabs {
         screen.capture("stopped");
         screen.harness.get_by_label("Stopped");
         assert!(screen.harness.query_by_label("Stop").is_none());
+        screen.harness.get_by_label("Continue");
+        assert!(screen.harness.query_by_label("Stop agents").is_none());
+        screen.harness.get_by_label("More").click();
+        screen.harness.run_steps(3);
         screen.harness.get_by_label("Stop agents").click();
         let sent = screen.settle_runs();
         let commands: Vec<_> = sent

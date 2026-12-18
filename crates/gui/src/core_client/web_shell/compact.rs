@@ -43,6 +43,8 @@ pub(in crate::core_client) struct Input<'a> {
     pub selection: &'a Selection,
     pub connected: bool,
     pub status: &'a str,
+    /// Why the core refused the last Stop of a conversation, until it is dismissed.
+    pub stop_notice: Option<&'a str>,
     pub reload_notice: Option<ReloadNotice>,
     /// The conversation of the address is not one the core has.
     pub missing: bool,
@@ -63,6 +65,7 @@ pub(in crate::core_client) fn show(
     if !matches!(input.reload_notice, Some(ReloadNotice::Incompatible { .. })) {
         banner(ui, viewer, &input);
     }
+    stop_notice_banner(ui, viewer, &input);
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(SP_2 as i8, 0)))
         .show(ui, |ui| match input.route {
@@ -247,6 +250,33 @@ fn banner(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, input: &Input<'_>) {
                         ui.add_sized([TOUCH_TARGET, TOUCH_TARGET], egui::Button::new("Reconnect"));
                     if button.clicked() {
                         viewer.effects.push(Effect::send(Action::Reconnect));
+                    }
+                });
+            });
+        });
+}
+
+/// Says why the last Stop was refused. The one column has no footer, so the reason would otherwise
+/// not be seen; it stays until it is dismissed, a command is sent or the connection is lost.
+fn stop_notice_banner(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, input: &Input<'_>) {
+    let Some(notice) = input.stop_notice else {
+        return;
+    };
+    let p = palette();
+    egui::Panel::top("web-stop-notice")
+        .frame(
+            egui::Frame::new()
+                .fill(p.WARNING_SURFACE)
+                .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_2 as i8)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(notice).color(p.WARNING_FG)).wrap());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button =
+                        ui.add_sized([TOUCH_TARGET, TOUCH_TARGET], egui::Button::new("Dismiss"));
+                    if button.clicked() {
+                        viewer.effects.push(Effect::DismissStopNotice);
                     }
                 });
             });
@@ -692,11 +722,32 @@ fn threads(
             }
             .resolve();
             let tone = attention.colors(&p).map(|(_, tone)| tone);
-            let label = format!("{}, {}", thread.title, phase_label(state));
+            // Only a root that an automatic wake restarted and that failed again is marked: a
+            // plain failure is drawn as it was. The summary of the thread never says Failed (it
+            // says Idle), so the root decides; a question or an approval keeps its place.
+            let restarted = matches!(
+                state,
+                crate::theme::tokens::ThreadRunPhase::Idle
+                    | crate::theme::tokens::ThreadRunPhase::Error
+            ) && crate::core_client::features::workspace::restarted_automatically(
+                cache,
+                id.as_str(),
+            );
+            let state = if restarted {
+                crate::theme::tokens::ThreadRunPhase::Error
+            } else {
+                state
+            };
+            let state_text = if restarted {
+                "Failed · restarted automatically"
+            } else {
+                phase_label(state)
+            };
+            let label = format!("{}, {}", thread.title, state_text);
             let response = touch_row(ui, ("thread", &thread.id), &label, tone, |ui| {
                 ui.label(icon_text(icons::CARET_RIGHT));
                 ui.label(
-                    egui::RichText::new(phase_label(state))
+                    egui::RichText::new(state_text)
                         .size(FONT_SMALL)
                         .color(phase_color(state)),
                 );

@@ -274,6 +274,7 @@ impl AgentRuntime {
                     restored: Box::new(restored),
                     handoff: None,
                     after_stop: None,
+                    automatic: false,
                 }
             } else {
                 source

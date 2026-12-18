@@ -1,12 +1,15 @@
 //! The one round button at the right end of the composer.
 //!
-//! It is Stop, Stop agents, Queue or Send, whichever the thread and the draft call for:
+//! It is Stop, Continue, Stop agents, Queue or Send, whichever the thread and the draft call for:
 //!
 //! | | the draft is empty | the draft has words or files |
 //! |---|---|---|
 //! | the run works | Stop | Queue |
-//! | only subagents work | Stop agents (with their count) | Send |
-//! | nothing works | Send (off) | Send |
+//! | it failed after an automatic restart | Stop (so it is not restarted again) | Send |
+//! | it stopped, with or without subagents still working | Continue | Send |
+//! | no run to continue | Send (off) | Send |
+//!
+//! Stopping only subagents is in the More menu (and, on the desktop, Escape).
 //!
 //! The accessible name is the same word the buttons had before (Stop, Stop agents, Queue, Send);
 //! the picture only replaces the text.
@@ -29,21 +32,34 @@ const DESKTOP_SIDE: f32 = 32.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Primary {
     Stop,
+    /// Stops a root that an automatic wake restarted and that failed again, so that nothing
+    /// restarts it once more. Drawn and named as Stop; Escape does not press it.
+    StopAutoRestart,
     StopAgents(usize),
+    /// Resumes the conversation without a new message (what the header's Continue did).
+    Continue,
     Queue,
     Send,
 }
 
 impl Primary {
     /// What the button stops or sends for this state of the thread and the draft.
-    pub(super) fn choose(stop: Option<&StopChat>, has_content: bool, queues: bool) -> Self {
-        if !has_content && let Some(stop) = stop {
-            return match &stop.expected {
-                ObservedStop::RootOnly => Self::Stop,
-                ObservedStop::Subagents { live_descendants } => {
-                    Self::StopAgents(live_descendants.len())
+    pub(super) fn choose(
+        stop: Option<&StopChat>,
+        has_content: bool,
+        queues: bool,
+        continuable: bool,
+    ) -> Self {
+        if !has_content {
+            match stop.map(|stop| &stop.expected) {
+                Some(ObservedStop::RootOnly) => return Self::Stop,
+                Some(ObservedStop::AutomaticWakeFailure { .. }) => return Self::StopAutoRestart,
+                _ if continuable => return Self::Continue,
+                Some(ObservedStop::Subagents { live_descendants }) => {
+                    return Self::StopAgents(live_descendants.len());
                 }
-            };
+                None => {}
+            }
         }
         if queues { Self::Queue } else { Self::Send }
     }
@@ -51,7 +67,8 @@ impl Primary {
     /// The accessible name and, on the Web, the whole of the page button's text.
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Stop => "Stop",
+            Self::Stop | Self::StopAutoRestart => "Stop",
+            Self::Continue => "Continue",
             Self::StopAgents(_) => "Stop agents",
             Self::Queue => "Queue",
             Self::Send => "Send",
@@ -59,7 +76,10 @@ impl Primary {
     }
 
     pub(super) fn stops(self) -> bool {
-        matches!(self, Self::Stop | Self::StopAgents(_))
+        matches!(
+            self,
+            Self::Stop | Self::StopAutoRestart | Self::StopAgents(_)
+        )
     }
 
     pub(super) fn badge(self) -> Option<usize> {
@@ -75,6 +95,11 @@ impl Primary {
                 "Stop the run (Esc). Its subagents keep running until stopped separately."
                     .to_owned()
             }
+            Self::StopAutoRestart => {
+                "Stop the run so it is not restarted automatically. Its subagents keep running until stopped separately."
+                    .to_owned()
+            }
+            Self::Continue => "Resume the conversation without a new message".to_owned(),
             Self::StopAgents(1) => "Stop the running subagent (Esc)".to_owned(),
             Self::StopAgents(count) => format!("Stop all {count} running subagents (Esc)"),
             Self::Queue => "Queue as a follow-up (Enter)".to_owned(),
@@ -84,7 +109,8 @@ impl Primary {
 
     fn glyph(self) -> &'static str {
         match self {
-            Self::Stop | Self::StopAgents(_) => icons::STOP,
+            Self::Stop | Self::StopAutoRestart | Self::StopAgents(_) => icons::STOP,
+            Self::Continue => icons::PLAY,
             Self::Queue => icons::QUEUE,
             Self::Send => icons::PAPER_PLANE_RIGHT,
         }
@@ -93,7 +119,8 @@ impl Primary {
     pub(super) fn web_icon(self) -> crate::core_client::web_shell::dom::Icon {
         use crate::core_client::web_shell::dom::Icon;
         match self {
-            Self::Stop | Self::StopAgents(_) => Icon::Stop,
+            Self::Stop | Self::StopAutoRestart | Self::StopAgents(_) => Icon::Stop,
+            Self::Continue => Icon::Play,
             Self::Queue => Icon::Queue,
             Self::Send => Icon::Send,
         }
@@ -134,6 +161,27 @@ pub(super) fn locked(ui: &Ui, thread: &ThreadId) -> bool {
     true
 }
 
+/// The button's role changed while the draft stayed as it was, between the roles that act on the
+/// run (Stop became Continue, or the other way round): it is off for a moment, so that a second
+/// press of a double tap, or a click aimed at what was there a moment ago, lands on nothing.
+pub(super) fn lock_on_change(ui: &Ui, thread: &ThreadId, has_content: bool, primary: Primary) {
+    let id = egui::Id::unique(("composer-primary-role", thread.as_str()));
+    let before = ui.data_mut(|data| {
+        let before = data.get_temp::<(bool, Primary)>(id);
+        data.insert_temp(id, (has_content, primary));
+        before
+    });
+    let acts_on_the_run = |primary: Primary| primary.stops() || primary == Primary::Continue;
+    if before.is_some_and(|(was_content, was)| {
+        was_content == has_content
+            && was != primary
+            && acts_on_the_run(was)
+            && acts_on_the_run(primary)
+    }) {
+        lock(ui, thread);
+    }
+}
+
 /// A round button of the composer: `glyph` in a circle of `side`, named `label` for assistive
 /// technology and `tooltip` for the pointer. Stops are drawn in the colours of an error, the
 /// button that sends in the accent, and one that is off in muted colours.
@@ -143,6 +191,7 @@ pub(super) fn round_button(
     (glyph, label, tooltip): (&str, &str, &str),
     (enabled, stops, accent): (bool, bool, bool),
     badge: Option<usize>,
+    target: &str,
 ) -> egui::Response {
     let sense = if enabled {
         Sense::click()
@@ -150,11 +199,12 @@ pub(super) fn round_button(
         Sense::hover()
     };
     // A press has to find the same widget on the frame it is released: the id does not depend on
-    // how many widgets the row drew before this one.
+    // how many widgets the row drew before this one, and it names what the button acts on, so a
+    // press that began on the button of one run or thread is not a click of another's.
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
     let response = ui.interact(
         rect,
-        egui::Id::unique("core-client-composer-primary"),
+        egui::Id::unique(("core-client-composer-primary", target)),
         sense,
     );
     let p = palette();
@@ -208,7 +258,13 @@ pub(super) fn round_button(
 }
 
 /// The button of the composer for `primary`, as the desktop and the Web's canvas draw it.
-pub(super) fn show(ui: &mut Ui, primary: Primary, enabled: bool, side: f32) -> egui::Response {
+pub(super) fn show(
+    ui: &mut Ui,
+    primary: Primary,
+    enabled: bool,
+    side: f32,
+    target: &str,
+) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
         round_button(
             ui,
@@ -216,6 +272,7 @@ pub(super) fn show(ui: &mut Ui, primary: Primary, enabled: bool, side: f32) -> e
             (primary.glyph(), primary.label(), &primary.tooltip()),
             (enabled, primary.stops(), true),
             primary.badge(),
+            target,
         )
     })
     .inner
@@ -243,15 +300,27 @@ mod tests {
         let agents = stop(ObservedStop::Subagents {
             live_descendants: vec![RunId::new("run-b").unwrap(), RunId::new("run-c").unwrap()],
         });
-        for (stop, has_content, queues, expected) in [
-            (Some(&root), false, true, Primary::Stop),
-            (Some(&root), true, true, Primary::Queue),
-            (Some(&agents), false, false, Primary::StopAgents(2)),
-            (Some(&agents), true, false, Primary::Send),
-            (None, false, false, Primary::Send),
-            (None, true, false, Primary::Send),
+        let auto = stop(ObservedStop::AutomaticWakeFailure {
+            execution: RunId::new("run-e").unwrap(),
+        });
+        for (stop, has_content, queues, continuable, expected) in [
+            (Some(&root), false, true, false, Primary::Stop),
+            (Some(&root), true, true, false, Primary::Queue),
+            (Some(&auto), false, false, false, Primary::StopAutoRestart),
+            (Some(&auto), true, false, false, Primary::Send),
+            // A stopped root with subagents left continues; stopping them is in the More menu.
+            (Some(&agents), false, false, true, Primary::Continue),
+            (Some(&agents), false, false, false, Primary::StopAgents(2)),
+            (Some(&agents), true, false, true, Primary::Send),
+            (None, false, false, true, Primary::Continue),
+            (None, true, false, true, Primary::Send),
+            (None, false, false, false, Primary::Send),
+            (None, true, false, false, Primary::Send),
         ] {
-            assert_eq!(Primary::choose(stop, has_content, queues), expected);
+            assert_eq!(
+                Primary::choose(stop, has_content, queues, continuable),
+                expected
+            );
         }
     }
 
@@ -261,11 +330,19 @@ mod tests {
     fn the_accessible_names_are_the_old_words() {
         let names = [
             Primary::Stop,
+            Primary::StopAutoRestart,
             Primary::StopAgents(3),
+            Primary::Continue,
             Primary::Queue,
             Primary::Send,
         ]
         .map(Primary::label);
-        assert_eq!(names, ["Stop", "Stop agents", "Queue", "Send"]);
+        assert_eq!(
+            names,
+            ["Stop", "Stop", "Stop agents", "Continue", "Queue", "Send"]
+        );
+        // Escape is not how this Stop is pressed, so its tooltip does not offer it.
+        assert!(!Primary::StopAutoRestart.tooltip().contains("Esc"));
+        assert!(Primary::Stop.tooltip().contains("Esc"));
     }
 }

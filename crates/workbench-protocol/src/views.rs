@@ -211,6 +211,13 @@ pub struct RunSummary {
     /// never made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_compact_due_at: Option<UnixMillis>,
+    /// Present only on the root of a conversation whose current registered execution was
+    /// started by an automatic wake (a lane delivery, an agent message or a reminder), ended in
+    /// `Failed`, and that no Stop has completed since. The value is the opaque id of that
+    /// execution, so a client can name exactly what it showed. Held in memory only: it does not
+    /// survive a restart and carries no count or time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_wake_failure: Option<RunId>,
     pub revision: Revision,
 }
 
