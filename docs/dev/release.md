@@ -43,7 +43,7 @@ A tag is accepted only when all of the following hold (`rel_validate_tag` in `sc
 2. The GitHub tag API returns a tag object whose SHA, tag name, object type (commit) and object SHA match the expected values.
 3. `verification.verified` is `true`.
 4. The signature is OpenPGP or SSH. S/MIME signatures are rejected.
-5. The tagger email exactly matches the trusted email, the constant `REL_TRUSTED_EMAIL` in `scripts/release/lib.sh`.
+5. The tagger email exactly matches `top.gear7509@turtton.net` (`REL_TRUSTED_EMAIL` in `scripts/release/lib.sh`).
 6. The message matches the format in section 4, and its `sha` is the target commit. For a run tag, the name is `run/<SHA>` and the tagger date equals built-at, which is not in the future. For a candidate tag, the tagger date equals the TS in the name, and built-at + 24 hours ≤ tagger date ≤ now.
 
 The result is 0 (accepted), 1 (rejected) or 2 (the query failed; the check stopped without a verdict).
@@ -68,7 +68,7 @@ Run these commands on the operator's host terminal. Do not run them from a sandb
 **Before first use**
 
 - `origin` points to `github.com/turtton/evorch`, over `https://`, `git@` or `ssh://`, with or without `.git`. The check uses the configured URL, not an `insteadOf` rewrite.
-- The committer email is verified on the GitHub account, and the signing key has that email as an identity and is registered to the account.
+- The committer email is verified on the GitHub account, and the signing key is registered to the account. For GPG, the signing key also has that email as an identity.
 - `gpg.format` is unset, `openpgp`, or `ssh`. The signing key is configured.
 - Before marking a candidate, the commit's `ci` and `nix-build` checks are `success`.
 
@@ -77,7 +77,7 @@ Run these commands on the operator's host terminal. Do not run them from a sandb
 1. Checks the arguments, `origin` and the signing setup.
 2. Fetches `main` with `git fetch --no-tags --no-write-fetch-head origin +refs/heads/main:refs/remotes/origin/main`. It accepts only a commit reachable from `main` and resolves it to a 40-digit SHA. `.`, `path:…`, tree IDs and other non-commit values are rejected.
 3. Checks the existing run tag, if any, on the remote and locally. If it passes, the script reports `exists` and builds nothing.
-4. Builds `github:turtton/evorch/<SHA>#default` with `nix build --no-link --print-out-paths`. The working tree is not used. The build time, in UTC epoch seconds, is built-at.
+4. Builds `github:turtton/evorch/<SHA>#default` with `nix build --no-link --print-out-paths`. The working tree is not used. Immediately after the build succeeds, records the current UTC time as built-at in the TS format from section 4.
 5. Creates the signed annotated tag `run/<SHA>` with `git tag -s` and the tagger date set to built-at. Then pushes it with `git push --no-follow-tags origin "<signed object>:refs/tags/run/<SHA>"`. The push never uses force.
 6. Checks the pushed tag with `rel_validate_tag`. The result must be accepted, and the accepted object must be the one this run created.
 
