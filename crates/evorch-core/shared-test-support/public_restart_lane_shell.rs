@@ -89,6 +89,7 @@ fn results<'a>(request: &'a Value, call: &str) -> Vec<&'a str> {
 
 pub(super) fn assert_delivery(
     env: &IsolatedEnv,
+    first_epoch: u64,
     [lead, lane, worker]: [&MockProvider; 3],
     [root, lane_run, child]: [&str; 3],
 ) {
@@ -98,15 +99,6 @@ pub(super) fn assert_delivery(
     })
     .unwrap();
     let manifest = db.recovery_manifests().unwrap();
-    // The successor's own clean stop captures its graph again; the first stop's capture (the
-    // oldest core epoch) is the one whose wait this checks.
-    let first_epoch = db
-        .restart_transactions()
-        .unwrap()
-        .iter()
-        .map(|restart| restart.metadata.old_epoch)
-        .min()
-        .expect("the first stop's restart");
     let parent = manifest
         .into_iter()
         .filter(|loaded| {
