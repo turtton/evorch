@@ -1048,6 +1048,13 @@ fn write_snapshot_gated(
         runtime.execution_hook(crate::runtime::HookPoint::SnapshotCommitted, &execution);
     }
     let reference = crate::checkpoint::SnapshotReference::RunContext { receipt };
+    // A committed terminal snapshot ends the restart boundary this run inherited with its
+    // restore. A checkpoint the loop recorded itself stays: the restart that asked for it
+    // judges the run as before.
+    let retire_inherited_checkpoint = matches!(terminal_phase, "Done" | "Error" | "Stopped")
+        && !state
+            .recorded_restart_checkpoint
+            .load(std::sync::atomic::Ordering::Acquire);
     runtime
         .shared
         .quiesce
@@ -1061,6 +1068,9 @@ fn write_snapshot_gated(
                     .inputs
                     .retain(|input| !state.consumed_intent_inputs.contains(&input.id));
                 intent.snapshot = Some(reference.clone());
+                if retire_inherited_checkpoint {
+                    intent.checkpoint = None;
+                }
                 intent.tool_intent = descriptor.interrupted_tool_calls.clone();
                 intent.provider_input = state.last_provider_input.clone();
                 intent.boundary_pending = state.boundary_pending;

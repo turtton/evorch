@@ -202,6 +202,9 @@ fn unobserved_jobs_reminder(jobs: &[String]) -> String {
 
 pub(crate) struct LoopState {
     pub(crate) intent_activity_failed: std::sync::atomic::AtomicBool,
+    /// Whether this loop recorded a restart checkpoint itself. Any other checkpoint in its
+    /// intent came with the capture that restored it.
+    pub(crate) recorded_restart_checkpoint: std::sync::atomic::AtomicBool,
     pub(crate) clean_retired: bool,
     pub(crate) tool_descriptions: Option<crate::tool_descriptions::FrozenToolDescriptions>,
     pub(crate) recovery_waits: Vec<crate::quiesce::DurableWait>,
@@ -390,6 +393,7 @@ impl LoopState {
             mcp_lease: None,
             clean_retired: false,
             intent_activity_failed: std::sync::atomic::AtomicBool::new(false),
+            recorded_restart_checkpoint: std::sync::atomic::AtomicBool::new(false),
             inherited_mcp_snapshot: None,
             mcp_cancellation: None,
             task,

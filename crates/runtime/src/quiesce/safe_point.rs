@@ -385,7 +385,10 @@ impl LoopState {
                     intent.route_pins = self.shared.model.route_pins(&self.task.run_id.to_string());
                 },
             )
-            .map_err(storage)
+            .map_err(storage)?;
+        self.recorded_restart_checkpoint
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn record_intent_terminal(&self) {

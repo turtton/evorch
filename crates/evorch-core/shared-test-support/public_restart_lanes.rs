@@ -1204,6 +1204,7 @@ fn drive_exit_with(
     if with_shell {
         shell::assert_delivery(
             &env,
+            old_epoch.get(),
             [&lead, &lane, &worker],
             [
                 root.as_str(),
