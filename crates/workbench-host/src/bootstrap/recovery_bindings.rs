@@ -46,7 +46,7 @@ pub fn load_with_sidebar(
         })
         .unwrap_or_default();
     let mut bindings = BTreeMap::new();
-    for (project, root) in projects.entries() {
+    for (_, root) in projects.entries() {
         let mut cursor = None;
         loop {
             let page = db.threads_in_project(&root.to_string_lossy(), cursor.as_ref(), 200)?;
@@ -73,7 +73,7 @@ pub fn load_with_sidebar(
                     ThreadBinding {
                         root: run,
                         project_root: Some(root.clone()),
-                        goal_project: Some(project.as_str().to_owned()),
+                        goal_project: None,
                     },
                 );
             }
@@ -153,6 +153,14 @@ mod tests {
         for thread in ["archived", "superseded", "bad-root", "unregistered"] {
             assert!(current.get(thread).is_none());
         }
+        assert!(
+            (0..201).all(|i| current
+                .get(&format!("thread-{i:03}"))
+                .unwrap()
+                .goal_project
+                .is_none()),
+            "a restored thread is not a goal"
+        );
         projects.remove(&workbench_protocol::ids::ProjectId::new("allowed").unwrap());
         assert!(
             load(&config, &projects)

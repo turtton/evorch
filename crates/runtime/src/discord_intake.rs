@@ -30,6 +30,11 @@ pub(crate) const RENEWAL_REQUIRED: &str = "discord_intake_authority_renewal_requ
 pub(crate) const REFUSED: &str =
     "A Discord intake conversation cannot be started, restored or derived this way.";
 
+/// Whether `error` is the intake check refusing a registration of an intake run.
+pub(crate) fn refused_by_check(intake: bool, error: &crate::RuntimeError) -> bool {
+    intake && matches!(error, crate::RuntimeError::Model { reason } if reason == REFUSED)
+}
+
 /// What the runtime asks the host before it accepts or serves an intake run. The generation is
 /// the intake's (its project, thread, bot and credential), not any one source's: a source that
 /// comes or goes leaves a running intake conversation current.

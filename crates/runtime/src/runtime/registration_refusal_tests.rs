@@ -23,6 +23,8 @@ pub(crate) fn injected() -> RuntimeError {
 enum AdmitOutcome {
     Admit,
     Refuse,
+    /// Refuses with the very words of the intake check.
+    RefuseAsTheIntakeCheck,
     Panic,
 }
 
@@ -69,6 +71,9 @@ impl crate::AgentModel for RefusalModel {
             AdmitOutcome::Admit => Ok(()),
             AdmitOutcome::Refuse => Err(RuntimeError::Model {
                 reason: "provider refused admission".into(),
+            }),
+            AdmitOutcome::RefuseAsTheIntakeCheck => Err(RuntimeError::Model {
+                reason: REFUSED.into(),
             }),
             AdmitOutcome::Panic => panic!("provider admission exploded"),
         }
@@ -275,11 +280,22 @@ impl World {
             .status
     }
 
-    fn assert_host_input_dropped(&mut self, prompt: &str) {
+    fn receipt_reason(&self, prompt: &str) -> Option<String> {
+        self.runtime
+            .host_input_receipts(&[prompt.to_string()])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .reason
+    }
+
+    /// `prompt` was dropped for `reason`, in the receipt and in the notice.
+    fn assert_host_input_dropped(&mut self, prompt: &str, reason: &str) {
         assert_eq!(
             self.receipt_status(prompt),
             storage::HostInputStatus::Dropped
         );
+        assert_eq!(self.receipt_reason(prompt).as_deref(), Some(reason));
         assert!(
             self.events
                 .drain_pending_snapshot()
@@ -287,8 +303,8 @@ impl World {
                 .any(|event| matches!(
                     event.kind,
                     event_bus::EventKind::Lifecycle(
-                        LifecycleEvent::HostInputDropped { prompt_id, .. }
-                    ) if prompt_id == prompt
+                        LifecycleEvent::HostInputDropped { prompt_id, reason: notified, .. }
+                    ) if prompt_id == prompt && notified.as_deref() == Some(reason)
                 )),
             "no HostInputDropped notice for {prompt}"
         );
@@ -335,7 +351,7 @@ async fn a_synchronous_final_refusal_is_a_settled_failure_of_its_own_admission()
     w.assert_checked_once(run);
     w.assert_unregistered();
     w.assert_intent_retired(run, &incarnation);
-    w.assert_host_input_dropped(PROMPT);
+    w.assert_host_input_dropped(PROMPT, storage::INTAKE_UNVERIFIED);
     w.assert_other_generation_still_protected(run);
 }
 
@@ -445,9 +461,14 @@ async fn an_asynchronous_admission_that_does_not_register_releases_only_its_own_
         if !matches!(failure, Failure::StopWhileAdmitting) {
             w.assert_intent_retired(run, &incarnation);
         }
-        if matches!(failure, Failure::FinalCheck) {
-            w.assert_host_input_dropped(PROMPT);
-        }
+        w.assert_host_input_dropped(
+            PROMPT,
+            if matches!(failure, Failure::FinalCheck) {
+                storage::INTAKE_UNVERIFIED
+            } else {
+                "spawn_failed"
+            },
+        );
         w.assert_other_generation_still_protected(run);
     }
 }
@@ -626,4 +647,80 @@ async fn an_adopted_input_stays_delivered_and_is_not_replayed_when_the_final_che
     );
     second.runtime.cancel(run).unwrap();
     second.runtime.wait(run).await.unwrap();
+}
+
+/// What the refused execution reports, whichever check refused it: the error is the same,
+/// and only the reason recorded for the input differs (U0b-B01).
+async fn assert_refused_with(w: &mut World, run: RunId, error: &RuntimeError, prompt_reason: &str) {
+    assert_eq!(&w.runtime.wait(run).await.unwrap_err(), error);
+    w.assert_unregistered();
+    w.assert_host_input_dropped(PROMPT, prompt_reason);
+}
+
+#[tokio::test]
+async fn an_intake_refused_before_registration_is_dropped_as_unverified() {
+    let mut w = World::new(false, true);
+    w.authority.0.store(false, Ordering::SeqCst);
+    let run = w
+        .runtime
+        .delegate_chat(THREAD, Role::Orchestrator, "intake".into(), intake_chat())
+        .unwrap();
+    let refused = RuntimeError::Model {
+        reason: REFUSED.into(),
+    };
+    assert_refused_with(&mut w, run, &refused, storage::INTAKE_UNVERIFIED).await;
+    // The check that judges the registration was never reached.
+    assert_eq!(w.probe.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_provider_refusal_in_the_words_of_the_intake_check_is_not_an_unverified_intake() {
+    let mut w = World::new(true, true);
+    *w.model.admit_outcome.lock().unwrap() = AdmitOutcome::RefuseAsTheIntakeCheck;
+    let run = w
+        .runtime
+        .delegate_chat(THREAD, Role::Orchestrator, "intake".into(), intake_chat())
+        .unwrap();
+    w.model.admit_entered.notified().await;
+    w.model.admit_release.add_permits(1);
+    let refused = RuntimeError::Model {
+        reason: REFUSED.into(),
+    };
+    assert_refused_with(&mut w, run, &refused, "spawn_failed").await;
+}
+
+#[tokio::test]
+async fn an_injected_final_refusal_is_not_an_unverified_intake() {
+    // An intake run refused by the injected hook, with a reason of its own.
+    let mut w = World::new(false, true);
+    w.refuse_by_injection(false);
+    let run = w
+        .runtime
+        .delegate_chat(THREAD, Role::Orchestrator, "intake".into(), intake_chat())
+        .unwrap();
+    assert_refused_with(&mut w, run, &injected(), "spawn_failed").await;
+
+    // An ordinary run refused in the very words of the intake check: it is no intake run.
+    let mut w = World::new(false, true);
+    let refused = RuntimeError::Model {
+        reason: REFUSED.into(),
+    };
+    let injected_as_intake = refused.clone();
+    w.runtime
+        .set_registration_check_hook_for_test(Some(Arc::new(move |_: RunId| {
+            Some(injected_as_intake.clone())
+        })));
+    let run = w
+        .runtime
+        .delegate_chat(
+            THREAD,
+            Role::Worker,
+            "work".into(),
+            RunConfig {
+                initial_prompt_id: Some(PROMPT.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_refused_with(&mut w, run, &refused, "spawn_failed").await;
 }

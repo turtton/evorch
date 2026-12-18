@@ -161,6 +161,60 @@ fn the_queue_shows_previews_and_the_buttons_of_each_state() {
     assert_eq!(screen.harness.get_all_by_label("Restore").count(), 2);
 }
 
+// Given: dropped follow-ups of thr-1: one the intake check refused with its words kept, one
+//        refused whose words the core does not hold, and one dropped without a reason
+// Then: both refused rows say they were not delivered; only the ones with words offer Restore
+#[test]
+fn a_refused_follow_up_says_so_and_offers_restore_only_when_its_words_are_kept() {
+    let mut screen = screen_from(
+        egui::vec2(1440.0, 900.0),
+        super::super::local::LocalPanes::new(
+            Arc::new(crate::diff::FixtureDiffSource::empty()),
+            None,
+        ),
+        |shared| {
+            let refused = |id: &str, preview: Option<&str>| {
+                let mut value = json!({
+                    "submission_id": id, "thread": "thr-1", "run": "run-1", "state": "dropped",
+                    "revision": "1",
+                    "sent_by": {"actor": "human", "surface": "desktop", "client_id": "c-1"},
+                    "not_delivered": "intake_unverified",
+                });
+                if let Some(text) = preview {
+                    value["preview"] = json!({
+                        "text": text, "truncated": false, "image_count": 0, "attachment_count": 0,
+                    });
+                }
+                view::<InputReceipt>(value)
+            };
+            shared
+                .cache
+                .merge_receipt(refused("sub-kept", Some("words kept")));
+            shared.cache.merge_receipt(refused("sub-bare", None));
+            shared
+                .cache
+                .merge_receipt(receipt("sub-plain", "dropped", 0, 0));
+        },
+    );
+    screen.settle();
+
+    assert_eq!(
+        screen
+            .harness
+            .get_all_by_label_contains("Not delivered \u{2014} the intake could not be verified")
+            .count(),
+        2
+    );
+    assert_eq!(
+        screen
+            .harness
+            .get_all_by_label_contains("Follow-up dropped")
+            .count(),
+        1
+    );
+    assert_eq!(screen.harness.get_all_by_label("Restore").count(), 2);
+}
+
 // Given: dropped and unknown inputs in the queue, but no accepted input
 // Then: Send sooner is absent; after an accepted input appears it is shown and sends the
 //       same next-turn delivery command as the header action

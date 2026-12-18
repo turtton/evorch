@@ -361,6 +361,98 @@ async fn a_follow_up_that_waits_for_its_slot_keeps_the_sent_prefix_and_the_cache
     }
 }
 
+// Given: a subscription profile (SDK-capable by its configuration) with a limit of one slot, which
+// the test holds; run B has a follow-up waiting for it and run C then starts and waits too.
+// When: the slot is returned.
+// Then: the requests reach the provider in the order they began to wait, B's follow-up and then
+// C's first request, and both runs finish their turn, whichever of the two reports first.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_waiting_on_an_sdk_capable_profile_reach_the_provider_in_arrival_order() {
+    let mut setup = open(true, |config| {
+        config
+            .providers
+            .get_mut("fixture")
+            .unwrap()
+            .max_concurrent_requests = std::num::NonZeroU32::new(1);
+    })
+    .await;
+    assert!(
+        setup.capacity.serves_in_order("fixture"),
+        "a subscription profile over Anthropic Messages hands out its slots in order"
+    );
+    setup.provider.enqueue(vec![cache::answer()]);
+    let run_b = setup.start_chat("t1", 1, None);
+    setup.turn_done(run_b).await;
+    assert_eq!(setup.provider.requests().len(), 1);
+
+    let held = setup
+        .capacity
+        .try_acquire("fixture")
+        .expect("the slot is free");
+    setup
+        .provider
+        .enqueue(vec![cache::answer(), cache::answer()]);
+    setup
+        .core
+        .runtime
+        .send_message(run_b, "B-AFTER-WAIT".into())
+        .unwrap();
+    setup.waiting(run_b).await;
+    let run_c = setup.start_chat("t2", 2, None);
+    setup.waiting(run_c).await;
+    assert_eq!(
+        setup.provider.requests().len(),
+        1,
+        "nothing is sent while the profile is full"
+    );
+
+    drop(held);
+    let (id_b, id_c) = (run_b.to_string(), run_c.to_string());
+    let (mut b_done, mut c_done) = (false, false);
+    while !(b_done && c_done) {
+        let event = setup.harness.receiver.recv().await.unwrap();
+        let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            &event.kind
+        else {
+            continue;
+        };
+        let done = if run_id == &id_b {
+            &mut b_done
+        } else if run_id == &id_c {
+            &mut c_done
+        } else {
+            continue;
+        };
+        match to {
+            AgentRunPhase::Waiting => *done = true,
+            AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
+                panic!("run {run_id} ended instead of finishing its turn: {event:?}")
+            }
+            _ => {}
+        }
+    }
+
+    let requests = setup.provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1].to_string().contains("B-AFTER-WAIT"),
+        "the first request after the slot returned is B's follow-up"
+    );
+    assert!(
+        !requests[2].to_string().contains("B-AFTER-WAIT"),
+        "the next one is C's first request"
+    );
+    assert_eq!(setup.capacity.in_use("fixture"), 0);
+    setup.provider.assert_drained();
+    setup
+        .core
+        .runtime
+        .stop(run_c, runtime::StopScope::SelfOnly)
+        .unwrap();
+    setup.core.runtime.wait(run_c).await.unwrap();
+    setup.finish(run_b).await;
+}
+
 // Given: a pool [fixture, other] whose first member is full; `other` differs from `fixture` in
 // its model family (so its System carries `family-gpt.md` rather than `family-generic.md`),
 // its output limit and its file-editing tool, so the two are told apart on the wire.

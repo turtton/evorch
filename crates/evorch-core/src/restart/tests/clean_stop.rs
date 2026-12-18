@@ -119,6 +119,54 @@ async fn clean_stop_retires_parked_chat_without_terminal_intent() {
 }
 
 #[tokio::test]
+async fn clean_stop_records_a_reason_for_every_goal_and_unbound_exclusion() {
+    for case in ["submit goal", "goal context", "runtime goal", "unbound"] {
+        let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+        let core = RestartCoordinator::new(&host);
+        let run = chat(&host, "parked").await;
+        {
+            let mut guard = host.host.lock().unwrap();
+            let service = guard.service_mut();
+            match case {
+                "submit goal" => {
+                    service
+                        .bindings
+                        .goal_projects
+                        .insert("parked".into(), "project".into());
+                }
+                "goal context" => service.bind_goal_context("parked", "project", &run.to_string()),
+                "unbound" => service.bindings.chat_runs.clear(),
+                _ => {}
+            }
+            service.publish_lane_bindings();
+        }
+        if case == "runtime goal" {
+            host.runtime
+                .create_thread_goal("parked", run, "objective".into(), vec!["criterion".into()])
+                .unwrap();
+        }
+        let meta = metadata(&host);
+        let operation = core
+            .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+            .unwrap();
+        let result = operation.finished().await;
+        assert!(
+            matches!(result, CleanStopProgress::Sealed { .. }),
+            "{case}: {result:?}"
+        );
+        let reason = rusqlite::Connection::open(&host.storage_config().db_path)
+            .unwrap()
+            .query_row(
+                "SELECT reason FROM restart_excluded_members WHERE run_id=?1",
+                [run.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap_or_else(|error| panic!("{case}: no exclusion row: {error}"));
+        assert!(!reason.is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
 async fn clean_stop_seals_after_a_non_audit_secret_rejection() {
     clean_stop_with_secret_rejection(false).await;
 }

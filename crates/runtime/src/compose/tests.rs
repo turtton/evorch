@@ -37,6 +37,7 @@ mod run_backend;
 mod sdk_boundary;
 mod sdk_recovery;
 mod setup_required;
+mod slot_mode;
 mod speed;
 mod structured;
 mod switch;

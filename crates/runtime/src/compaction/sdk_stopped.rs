@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use event_bus::CompactionReason;
 use providers::provider::claude_agent_sdk::{StoppedBoundary, UnsentError};
+use providers::{ContentBlock, Role};
 
 use super::policy::{CompactionLoopState, SdkRecoveryExpectation};
 use crate::agent_loop::LoopState;
@@ -148,6 +149,106 @@ fn prefix(run: &str, held: &StoppedBoundary) -> String {
         "{run} cannot go on: the summary boundary {} (checkpoint {})",
         held.boundary_id, held.checkpoint
     )
+}
+
+/// The refusal of a stopped boundary whose saved history cannot be completed with the input
+/// that was saved after it. Unlike [`before_commit`], trying again does not help: the saved
+/// input stays in the history.
+fn tail_refused(run: &str, held: &StoppedBoundary, why: &str) -> String {
+    format!(
+        "{} cannot be completed with the input saved after it ({why}). Nothing was committed: the run's history and session record are unchanged and no tool was run again. Continuing the run, with or without a new message, does not change this; the saved input stays in the run's history.",
+        prefix(run, held)
+    )
+}
+
+/// Where input saved after the stopped boundary begins, when the boundary is to be rebuilt
+/// without it: the raw index of its first message. `cut` is the number of non-System messages
+/// the boundary stopped on.
+///
+/// `Ok(None)`: nothing follows the boundary, or only tool results (the existing path, which
+/// this does not touch). `Err`: the boundary cannot be completed with what follows it, with why.
+/// Only index and shape are read here, so nothing can panic on a history that does not fit.
+pub(crate) fn tail_of(
+    context: &crate::AgentContext,
+    cut: usize,
+) -> Result<Option<usize>, &'static str> {
+    let visible = context.visible_indexed();
+    let non_system = |message: &providers::Message| message.role != Role::System;
+    let count = visible
+        .iter()
+        .filter(|(_, message)| non_system(message))
+        .count();
+    if count < cut {
+        return Err("the history is shorter than the one the boundary stopped on");
+    }
+    if count == cut {
+        return Ok(None);
+    }
+    let Some(position) = visible
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, message))| non_system(message))
+        .nth(cut)
+        .map(|(position, _)| position)
+    else {
+        return Err("the history is shorter than the one the boundary stopped on");
+    };
+    let results_only = |message: &providers::Message| {
+        message.role == Role::User
+            && !message.content.is_empty()
+            && message
+                .content
+                .iter()
+                .all(|block| matches!(block, ContentBlock::ToolResult { .. }))
+    };
+    if visible[position..]
+        .iter()
+        .filter(|(_, message)| non_system(message))
+        .all(|(_, message)| results_only(message))
+    {
+        return Ok(None);
+    }
+    let start = visible[position].0;
+    // The cut must be a position of the raw history the boundary can continue from: not a
+    // summary, a drawn column or a message a replay scope dropped.
+    let continues = context.messages.get(start..).is_some_and(|raw| {
+        raw.len() == visible.len() - position
+            && visible[position..]
+                .iter()
+                .zip(raw)
+                .enumerate()
+                .all(|(offset, ((index, shown), raw))| *index == start + offset && shown == raw)
+    }) && context
+        .latest_checkpoint()
+        .is_none_or(|checkpoint| start >= checkpoint.range.1);
+    if !continues {
+        return Err("the history does not continue the boundary's at the position it records");
+    }
+    // Only what the SDK delivers as a user input: text and images. Anything else would be
+    // committed and then refused by the new session.
+    let plain = context.messages[start..]
+        .iter()
+        .filter(|message| non_system(message))
+        .all(|message| {
+            message.role == Role::User
+                && message.content.iter().all(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Text { .. } | ContentBlock::Image { .. }
+                    )
+                })
+        });
+    if !plain {
+        return Err(
+            "the input saved after it is not user input alone (tool results, model output or other blocks are mixed in)",
+        );
+    }
+    if let Some(first) = super::open_batch_index(context)
+        && super::sdk_result_section::match_batch(&context.messages[..start], first).is_err()
+    {
+        return Err("a tool batch it waited on had no complete results before it");
+    }
+    Ok(Some(start))
 }
 
 fn destination_message(run: &str, held: &StoppedBoundary, cause: &str) -> String {
@@ -318,14 +419,22 @@ pub(crate) async fn recover(state: &mut LoopState, held: &StoppedBoundary) -> Re
             return Recovery::Stopped(selection_message(&run, held, why));
         }
     }
+    let tail = match tail_of(&state.context, held.cut) {
+        Ok(tail) => tail,
+        Err(why) => return Recovery::Stopped(tail_refused(&run, held, why)),
+    };
     state.compaction.sdk_recovery = Some(SdkRecoveryExpectation {
         first: first.clone(),
         generation: address(&generation),
+        tail,
     });
     let result = super::compact_now(state, CompactionReason::Automatic).await;
     state.compaction.sdk_recovery = None;
     let recovered = Recovered { first, generation };
     match result {
+        Err(super::CompactionError::StoppedTail(why)) => {
+            Recovery::Stopped(tail_refused(&run, held, &why))
+        }
         Ok(_) => Recovery::Recovered(Box::new(recovered)),
         Err(error) if error.is_tool_input_secret() => Recovery::Secret,
         Err(_) if committed(state, &held.checkpoint) => Recovery::Committed(Box::new(recovered)),

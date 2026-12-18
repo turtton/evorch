@@ -1250,6 +1250,7 @@ async fn a_stop_that_lands_during_the_credential_check_before_the_post_sends_not
 }
 
 mod candidates;
+mod intake_display;
 mod intake_restart;
 mod ledgers;
 mod multi_source;
