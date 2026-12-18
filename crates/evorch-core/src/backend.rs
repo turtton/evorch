@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use workbench_authority::IngressContext;
-use workbench_host::{CommandHost, projection::Projection};
+use workbench_host::{CommandHost, ingress::DeferredCommand, projection::Projection};
 use workbench_protocol::namespaces::LifecycleReply;
 use workbench_protocol::{
     envelope::*, errors::*, events::*, handshake::*, ids::*, wire::InstanceEpoch,
@@ -308,11 +308,15 @@ impl HostBackend {
     // HTTP checks the original correlation id before its final egress hook.
     fn raw_request(&self, request: RequestEnvelope, context: IngressContext) -> ReplyEnvelope {
         let id = request.request_id.clone();
+        // Held until the reply is built.
+        let mut deferred = None;
         let outcome = self
             .admit(&request.body, &context)
             .and_then(|admitted| match admitted {
                 Admitted::Pong(nonce) => Ok(ReplyPayload::Pong { nonce }),
-                Admitted::Go(provenance) => self.dispatch(request, provenance, &context),
+                Admitted::Go(provenance) => {
+                    self.dispatch(request, provenance, &context, &mut deferred)
+                }
             });
         ReplyEnvelope {
             request_id: id,
@@ -351,6 +355,7 @@ impl HostBackend {
         request: RequestEnvelope,
         provenance: Provenance,
         context: &IngressContext,
+        deferred: &mut Option<DeferredCommand>,
     ) -> Result<ReplyPayload, WorkbenchError> {
         let RequestEnvelope {
             request_id,
@@ -358,14 +363,18 @@ impl HostBackend {
             body,
         } = request;
         match body {
-            RequestBody::Command(command) => Self::run_command(
-                &self.host,
-                &session_id,
-                &request_id,
-                command,
-                provenance,
-                context,
-            ),
+            RequestBody::Command(command) => {
+                let (reply, job) = Self::run_command(
+                    &self.host,
+                    &session_id,
+                    &request_id,
+                    command,
+                    provenance,
+                    context,
+                );
+                *deferred = job;
+                reply
+            }
             RequestBody::Query(query) => {
                 let host = self.host.lock().unwrap();
                 // A thread search reads storage: prepare it under the lock,
@@ -409,7 +418,10 @@ impl HostBackend {
         command: workbench_protocol::commands::Command,
         provenance: Provenance,
         context: &IngressContext,
-    ) -> Result<ReplyPayload, WorkbenchError> {
+    ) -> (
+        Result<ReplyPayload, WorkbenchError>,
+        Option<DeferredCommand>,
+    ) {
         let mut guard = host.lock().unwrap();
         // Reserving a NEW thread is not a claim. Existing owner rows,
         // including released rows, remain fenced; no automatic takeover.
@@ -427,7 +439,7 @@ impl HostBackend {
         } else {
             reply
         };
-        reply.map(ReplyPayload::Command)
+        (reply.map(ReplyPayload::Command), deferred)
     }
     /// A Web `SendChat` or `CreateExecution`. It may wait for the sidebar lock, and the host mutex
     /// is held while it does, so the whole command runs on the blocking pool and is awaited here:
@@ -440,6 +452,8 @@ impl HostBackend {
         context: IngressContext,
     ) -> ReplyEnvelope {
         let id = request.request_id.clone();
+        // Held until the reply is built, like in `raw_request`.
+        let _deferred;
         let outcome = match self.admit(&request.body, &context) {
             Err(e) => Err(e),
             Ok(Admitted::Pong(nonce)) => Ok(ReplyPayload::Pong { nonce }),
@@ -464,7 +478,10 @@ impl HostBackend {
                     )
                 });
                 match job.await {
-                    Ok(outcome) => outcome,
+                    Ok((outcome, job)) => {
+                        _deferred = job;
+                        outcome
+                    }
                     Err(failure) if failure.is_panic() => {
                         std::panic::resume_unwind(failure.into_panic())
                     }
