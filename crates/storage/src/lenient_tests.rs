@@ -501,3 +501,79 @@ fn a_thread_whose_reminder_aggregate_does_not_decode_is_left_out() {
     assert_eq!(counts.value.keys().collect::<Vec<_>>(), ["a"]);
     assert_eq!(counts.value["a"].active, 1);
 }
+
+#[test]
+fn the_receipt_headers_carry_the_reason_an_input_was_dropped() {
+    // Given: a dropped input with a reason, and an accepted one without.
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    receipt(conn, "refused", "run", &r#"{"kind":"user"}"#, 1);
+    receipt(conn, "accepted", "run", &r#"{"kind":"user"}"#, 2);
+    conn.execute(
+        "UPDATE host_input_receipts SET status='dropped', reason=?1 WHERE prompt_id='refused'",
+        [crate::INTAKE_UNVERIFIED],
+    )
+    .unwrap();
+
+    // When / Then: both reads return it.
+    let strict = database.host_input_receipt_headers("run").unwrap();
+    let lenient = database.host_input_receipt_headers_lenient("run").unwrap();
+    assert_eq!(lenient.skipped, 0);
+    assert_eq!(strict, lenient.value);
+    let reasons: Vec<_> = strict
+        .iter()
+        .map(|header| (header.prompt_id.as_str(), header.reason.as_deref()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [("refused", Some("intake_unverified")), ("accepted", None)]
+    );
+}
+
+fn root_start(conn: &Connection, run: &dyn rusqlite::ToSql, thread: &str) {
+    conn.execute(
+        "INSERT INTO thread_root_starts(run_id, thread_id, intake_generation, created_at_ns) \
+         VALUES (?1, ?2, NULL, 1)",
+        params![run, thread],
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_root_starts_of_a_page_of_threads_are_read_apart_and_a_damaged_row_is_counted() {
+    // Given: two threads with recorded roots, one more thread's start whose run is a BLOB, and
+    // a thread outside the page.
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    root_start(conn, &"run-a1", "a");
+    root_start(conn, &"run-a2", "a");
+    root_start(conn, &"run-b1", "b");
+    root_start(conn, &blob(), "b");
+    root_start(conn, &"run-c1", "c");
+    let page: Vec<String> = ["a", "b", "none"].map(str::to_owned).into();
+
+    // When
+    let starts = database.thread_root_starts_of_lenient(&page).unwrap();
+
+    // Then: the order of a thread's runs is not part of the answer.
+    assert_eq!(starts.skipped, 1);
+    let mut found: Vec<_> = starts
+        .value
+        .into_iter()
+        .map(|(thread, mut runs)| {
+            runs.sort();
+            (thread, runs)
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            (
+                "a".to_owned(),
+                vec!["run-a1".to_owned(), "run-a2".to_owned()]
+            ),
+            ("b".to_owned(), vec!["run-b1".to_owned()]),
+        ]
+    );
+}

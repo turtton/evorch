@@ -590,6 +590,7 @@ pub fn receipt() -> InputReceipt {
         revision: Revision(8),
         sent_by: human(),
         preview: None,
+        not_delivered: None,
     }
 }
 

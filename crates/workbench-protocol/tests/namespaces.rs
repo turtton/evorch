@@ -537,6 +537,8 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 55 added `ThreadCleanupFeature::closed_lane_archive_after_days`, which a version 54 peer cannot decode, so a
 // version 55 client refuses a version 54 core at the handshake.
 // Version 56 adds effective archive/pin flags and sidebar tree metadata to thread summaries.
+// Version 57 added `InputReceipt::not_delivered`, which a version 56 peer cannot decode, so a version 57 client
+// refuses a version 56 core at the handshake.
 // Version 58 added the lane Move action, the lead execution state and the thread-keyed lane management query,
 // which a version 56 or 57 peer cannot decode, so a version 58 client refuses a version 57 core at the handshake.
 #[test]

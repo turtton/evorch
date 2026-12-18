@@ -8,7 +8,7 @@ use common::*;
 use workbench_protocol::{
     ids::{RunId, SubmissionId, ThreadId},
     namespaces::conversation::{InputDraft, MAX_INPUT_DRAFT_BYTES},
-    views::{InputPreview, InputReceipt, InputReceiptState},
+    views::{InputPreview, InputReceipt, InputReceiptState, NotDeliveredReason},
 };
 
 fn preview(text: &str, images: u32, attachments: u32) -> InputPreview {
@@ -69,6 +69,42 @@ fn a_preview_round_trips_and_only_an_editable_state_may_carry_it() {
                 .is_err()
         );
         assert!(receipt_in(state, None).validate().is_ok());
+    }
+}
+
+#[test]
+fn a_reason_a_dropped_input_was_not_delivered_round_trips_and_is_optional() {
+    let dropped = InputReceipt {
+        not_delivered: Some(NotDeliveredReason::IntakeUnverified),
+        ..receipt_in(InputReceiptState::Dropped, None)
+    };
+    assert!(dropped.validate().is_ok());
+    let wire = serde_json::to_value(&dropped).unwrap();
+    assert_eq!(wire["not_delivered"], "intake_unverified");
+    assert_eq!(
+        serde_json::from_value::<InputReceipt>(wire).unwrap(),
+        dropped
+    );
+    // Without the reason the field is absent, and a receipt without the field reads as None.
+    let plain = serde_json::to_value(receipt_in(InputReceiptState::Dropped, None)).unwrap();
+    assert!(plain.get("not_delivered").is_none());
+    let back: InputReceipt = serde_json::from_value(plain).unwrap();
+    assert_eq!(back.not_delivered, None);
+}
+
+#[test]
+fn only_a_dropped_input_carries_a_reason_it_was_not_delivered() {
+    for state in [
+        InputReceiptState::Accepted,
+        InputReceiptState::Withdrawn,
+        InputReceiptState::Delivered,
+        InputReceiptState::Unknown,
+    ] {
+        let receipt = InputReceipt {
+            not_delivered: Some(NotDeliveredReason::IntakeUnverified),
+            ..receipt_in(state, None)
+        };
+        assert!(receipt.validate().is_err(), "{state:?}");
     }
 }
 
