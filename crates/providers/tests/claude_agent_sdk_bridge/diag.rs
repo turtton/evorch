@@ -210,16 +210,7 @@ pub fn cli_starts(config: &Path) -> Vec<String> {
 /// sandbox to mount it (an argument that names `/session/auth`), and otherwise is the real one.
 /// Whatever was checked before is then not what is mounted.
 pub fn swapping_bwrap(dir: &Path, store: &Path, decoy: &Path) -> PathBuf {
-    let on_path = |name: &str| {
-        std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    };
-    let real = on_path("bwrap").unwrap_or_else(|| {
-        PathBuf::from("/nix/store/lqndphylsxqwbwm804n473pb4sqb98sh-bubblewrap-0.11.2/bin/bwrap")
-    });
+    let real = real_bwrap();
     // The launcher starts bwrap with an empty environment: every program is named in full.
     let mv = on_path("mv").expect("mv");
     let script = dir.join("bwrap");
@@ -233,6 +224,150 @@ pub fn swapping_bwrap(dir: &Path, store: &Path, decoy: &Path) -> PathBuf {
     std::fs::write(&script, text).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn real_bwrap() -> PathBuf {
+    on_path("bwrap").unwrap_or_else(|| {
+        PathBuf::from("/nix/store/lqndphylsxqwbwm804n473pb4sqb98sh-bubblewrap-0.11.2/bin/bwrap")
+    })
+}
+
+/// A process of a launch that is outside the process group the guard kills, made by a `bwrap`
+/// wrapper just before it runs the real one, and kept alive by the test until it lets go.
+///
+/// The race of #1888 is between the end of such a process (the namespace's processes of the
+/// real launch are outside the group, too, and stop a moment after the group kill) and the
+/// removal of the area they write to. That moment is below a millisecond and cannot be held
+/// open from a test, so this makes the same situation with a member of the tree that outlives
+/// the group kill and ends on an event the test holds: its holder (`hold`, a FIFO the test
+/// keeps open for writing) is closed.
+///
+/// The wrapper acts only for the launch whose `--bind` source is `check_config`, and hands the
+/// helper's `/proc/self/stat` to the test through `ready` (a FIFO the wrapper reads) before it
+/// runs bwrap. So when `report` is readable the helper has called `setsid()`, has `hold` open
+/// for reading, and is a direct child of the wrapper (which becomes bwrap by `exec`, and is the
+/// root of the tree the host takes). Nothing is waited for by time.
+pub struct Lingering {
+    holder: std::fs::File,
+    report: PathBuf,
+    bwrap: PathBuf,
+}
+
+/// The helper of a [`Lingering`] as it recorded itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Helper {
+    /// The wrapper (the root of the launch's tree once it runs bwrap).
+    pub wrapper: u32,
+    pub pid: u32,
+    pub ppid: u32,
+    pub sid: u32,
+    /// `/proc/<pid>/stat` field 22, to tell the helper from a process that reused its PID.
+    pub start: u64,
+}
+
+impl Lingering {
+    /// `aux` is a private directory of the test, apart from the run's; `check_config` is the host
+    /// path of the config directory of the check (`<run>/session/v/config`), the source of the
+    /// `--bind` that only the check's launch has.
+    pub fn new(aux: &Path, check_config: &Path) -> Self {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let (hold, ready, report) = (aux.join("hold"), aux.join("ready"), aux.join("report"));
+        for fifo in [&hold, &ready] {
+            mkfifoat(CWD, fifo, Mode::RUSR | Mode::WUSR).expect("mkfifo");
+        }
+        // Read-write: the open does not wait for a reader, and the helper's own read-only open
+        // finds a writer. The descriptor is close-on-exec, so no child of the test inherits it.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&hold)
+            .expect("open the hold fifo");
+        let real = real_bwrap();
+        // The launcher starts bwrap with an empty environment: every program is named in full.
+        let setsid = on_path("setsid").expect("setsid");
+        let wrapper = aux.join("bwrap");
+        let text = format!(
+            "#!/bin/sh\n\
+             for argument in \"$@\"; do\n\
+             \x20 if [ \"$argument\" = \"{check}\" ]; then\n\
+             \x20   \"{setsid}\" /bin/sh -c 'read -r stat </proc/self/stat && printf \"%s\\n\" \"$stat\" && exec >/dev/null && read -r _ <&3' lingering >\"{ready}\" 3<\"{hold}\" </dev/null 2>/dev/null &\n\
+             \x20   read -r record <\"{ready}\" || exit 97\n\
+             \x20   printf '%s %s\\n' \"$$\" \"$record\" >\"{report}\" || exit 97\n\
+             \x20   break\n\
+             \x20 fi\n\
+             done\n\
+             exec \"{real}\" \"$@\"\n",
+            check = check_config.display(),
+            setsid = setsid.display(),
+            ready = ready.display(),
+            hold = hold.display(),
+            report = report.display(),
+            real = real.display(),
+        );
+        std::fs::write(&wrapper, text).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            holder,
+            report,
+            bwrap: wrapper,
+        }
+    }
+
+    /// The program to launch the sandbox with.
+    pub fn bwrap(&self) -> PathBuf {
+        self.bwrap.clone()
+    }
+
+    /// What the helper recorded. A missing record is a failure of the test, never an empty one.
+    pub fn report(&self) -> Helper {
+        let text = std::fs::read_to_string(&self.report)
+            .unwrap_or_else(|e| panic!("the helper's record is not readable: {e}"));
+        let (wrapper, stat) = text
+            .trim_end()
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("the helper's record is malformed: {text:?}"));
+        let pid = stat.split(' ').next().unwrap();
+        // The command name can hold spaces and parentheses: the fields count from the last ')'.
+        let after = &stat[stat.rfind(')').expect("the stat has a command name") + 1..];
+        let fields: Vec<&str> = after.split_whitespace().collect();
+        // `fields[0]` is stat field 3 (the state).
+        let field = |number: usize| fields[number - 3];
+        Helper {
+            wrapper: wrapper.parse().unwrap(),
+            pid: pid.parse().unwrap(),
+            ppid: field(4).parse().unwrap(),
+            sid: field(6).parse().unwrap(),
+            start: field(22).parse().unwrap(),
+        }
+    }
+
+    /// Whether the helper still runs: its `stat` is there with the same start time, and it is
+    /// not a zombie or dead.
+    pub fn runs(&self, helper: &Helper) -> bool {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{}/stat", helper.pid)) else {
+            return false;
+        };
+        let Some(close) = text.rfind(')') else {
+            return false;
+        };
+        let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
+        let state = fields.first().copied().unwrap_or("X");
+        let start: Option<u64> = fields.get(19).and_then(|s| s.parse().ok());
+        start == Some(helper.start) && !matches!(state, "Z" | "X" | "x")
+    }
+
+    /// Lets the helper go: it ends when the hold is closed.
+    pub fn release(self) {
+        drop(self.holder);
+    }
 }
 
 /// A marker of the kind a failing child could print: made now, so no source file holds it.
