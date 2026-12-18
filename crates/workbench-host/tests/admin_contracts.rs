@@ -98,6 +98,8 @@ struct Facade {
     connections: Mutex<Vec<(&'static str, InstanceEpoch)>>,
     await_recovery: AtomicBool,
     bind_recovery: AtomicBool,
+    /// Replaces the default empty `Undisposed` reply.
+    undisposed: Mutex<Option<Result<owned_graphs::UndisposedGraphs, WorkbenchError>>>,
 }
 impl Facade {
     fn new(intent: &AdminIntent) -> Arc<Self> {
@@ -110,6 +112,7 @@ impl Facade {
             connections: Mutex::new(vec![]),
             await_recovery: AtomicBool::new(false),
             bind_recovery: AtomicBool::new(false),
+            undisposed: Mutex::new(None),
         })
     }
 }
@@ -136,8 +139,16 @@ impl AdminFacade for Facade {
             .lock()
             .unwrap()
             .push(("query", connection.epoch()));
+        let undisposed = self.undisposed.lock().unwrap().clone();
         Box::pin(async move {
             if matches!(q, LifecycleQuery::OwnedGraphs(_)) {
+                if let Some(reply) = undisposed {
+                    return reply.map(|snapshot| {
+                        LifecycleReply::OwnedGraphs(owned_graphs::OwnedGraphsReply::Undisposed(
+                            snapshot,
+                        ))
+                    });
+                }
                 Ok(LifecycleReply::OwnedGraphs(
                     owned_graphs::OwnedGraphsReply::Undisposed(owned_graphs::UndisposedGraphs {
                         count: Revision(0),
@@ -835,6 +846,56 @@ async fn reused_operation_id_with_different_contents_conflicts_without_second_ef
     );
     h.shutdown().await;
     assert_eq!(h.facade.effects.load(Ordering::SeqCst), 1);
+}
+/// The collector's own refusal reaches the caller; only an inventory it can
+/// read, and that is not empty, is the generic binding conflict.
+#[tokio::test]
+async fn an_unobservable_inventory_refuses_with_its_own_error_and_a_blocker_with_conflict() {
+    let h = Harness::new(&request("unobservable"));
+    let unobservable = WorkbenchError::new(
+        ErrorCode::StorageUnavailable,
+        "live graph observation unavailable",
+        RetryAdvice::Never,
+    );
+    *h.facade.undisposed.lock().unwrap() = Some(Err(unobservable.clone()));
+    let refused = h
+        .submit(request("unobservable"))
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (refused.code, refused.message),
+        (unobservable.code, unobservable.message)
+    );
+    assert!(h.port.memory.lock().unwrap().rows.is_empty());
+    assert_eq!(h.facade.effects.load(Ordering::SeqCst), 0);
+    assert_eq!(h.facade.inspections.load(Ordering::SeqCst), 0);
+
+    *h.facade.undisposed.lock().unwrap() = Some(Ok(owned_graphs::UndisposedGraphs {
+        count: Revision(1),
+        references: vec![owned_graphs::GraphReference {
+            graph_id: id("graph"),
+            restart_tx_id: id("tx"),
+            capture_id: id("capture"),
+            revision: Revision(1),
+        }],
+        snapshot_revision: Revision(1),
+        truncated: false,
+        over_limit_count: Revision(0),
+        incomplete_disposals: owned_graphs::IncompleteDisposals::empty(),
+    }));
+    let blocked = h
+        .submit(request("blocked"))
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(blocked.code, ErrorCode::Conflict);
+    assert!(h.port.memory.lock().unwrap().rows.is_empty());
+    assert_eq!(h.facade.effects.load(Ordering::SeqCst), 0);
+    assert_eq!(h.facade.inspections.load(Ordering::SeqCst), 0);
+    h.shutdown().await;
 }
 #[tokio::test]
 async fn missing_owned_collection_and_old_epoch_fail_before_audit() {

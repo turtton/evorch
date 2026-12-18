@@ -483,6 +483,9 @@ impl AdminService {
             let query=LifecycleQuery::OwnedGraphs(workbench_protocol::namespaces::lifecycle::owned_graphs::OwnedGraphsQuery::Undisposed);
             match tokio::time::timeout(audit::ADMIN_IO_ACK_BUDGET,collector.query(&query, &connection)).await{
     Ok(Ok(LifecycleReply::OwnedGraphs(workbench_protocol::namespaces::lifecycle::owned_graphs::OwnedGraphsReply::Undisposed(snapshot)))) if snapshot.validate().is_ok() && snapshot.count.get()==0 =>Some(snapshot.snapshot_revision),
+    // The collector's own refusal (e.g. observation unavailable) is the reason; every other
+    // outcome, including a blocker, an invalid snapshot or a timeout, stays the binding conflict.
+    Ok(Err(e))=>{let _=reply.send(Err(self.refusal(&request.context,action,e)));return;}
     _=>{let _=reply.send(Err(conflict()));return;}
    }
         } else {
