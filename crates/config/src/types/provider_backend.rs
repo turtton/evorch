@@ -99,7 +99,7 @@ impl SubscriptionBackend {
 }
 
 /// Inference backend of the profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ProviderBackendConfig {
     /// Legacy self-implemented OAuth Messages communication.
@@ -124,6 +124,49 @@ pub enum ProviderBackendConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_resident_sessions: Option<std::num::NonZeroU32>,
     },
+}
+
+/// Deserialization shape of [`ProviderBackendConfig`], which deserializes through it by hand (so
+/// the schema is still derived from the enum itself). serde's internally tagged enums accept
+/// extra keys on a unit variant even under `deny_unknown_fields`, so `native` is spelled as an
+/// empty struct variant here: a key such as `max_resident_sessions` on `native` is then rejected
+/// at load instead of being silently ignored. Keep the variants and fields in step with
+/// [`ProviderBackendConfig`].
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+enum ProviderBackendWire {
+    Native {},
+    AgentSdk {
+        #[serde(default)]
+        offline_mock: Option<AgentSdkOfflineMock>,
+        #[serde(default)]
+        live: Option<AgentSdkLive>,
+        #[serde(default)]
+        max_resident_sessions: Option<std::num::NonZeroU32>,
+    },
+}
+
+impl From<ProviderBackendWire> for ProviderBackendConfig {
+    fn from(wire: ProviderBackendWire) -> Self {
+        match wire {
+            ProviderBackendWire::Native {} => Self::Native,
+            ProviderBackendWire::AgentSdk {
+                offline_mock,
+                live,
+                max_resident_sessions,
+            } => Self::AgentSdk {
+                offline_mock,
+                live,
+                max_resident_sessions,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderBackendConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ProviderBackendWire::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// `max_resident_sessions` を省略したときの上限。
