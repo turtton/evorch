@@ -1124,6 +1124,37 @@ fn a_card_says_when_the_run_waits_for_a_provider_slot() {
     );
 }
 
+// Given: a running run whose request waits in line for a resident SDK session place
+// When: the card's state is chosen
+// Then: the status names the SDK session slot, apart from a provider slot, and only a running run
+//       shows it
+#[test]
+fn a_card_says_when_the_run_waits_for_an_sdk_session_slot() {
+    let mut cache = Cache::default();
+    cache.runs.insert(
+        "run-a".into(),
+        cached_run("run-a", "running", Some("resident_session")),
+    );
+    let run = detail("active", "running", "live");
+    let waiting = card::shown(&run, &cache);
+    assert_eq!(waiting.phase, crate::theme::tokens::ThreadRunPhase::Running);
+    assert_eq!(
+        card::status_text(&run, waiting),
+        "Waiting for SDK session slot"
+    );
+
+    cache.runs.insert(
+        "run-a".into(),
+        cached_run("run-a", "done", Some("resident_session")),
+    );
+    let done = card::shown(&run, &cache);
+    assert_ne!(
+        card::status_text(&run, done),
+        "Waiting for SDK session slot",
+        "only a running run shows the wait"
+    );
+}
+
 // Given: runs that finished a turn, ask a question (one or two), wait on an approval
 //        the run's own detail does not carry, wait for another reason, and finished
 // When: the cards are drawn

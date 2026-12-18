@@ -1148,13 +1148,15 @@ fn run_with(phase: RunPhase, waiting_kind: Option<RunWaitingKind>) -> RunSummary
 
 // Given: a run that waits, with each reason the core can carry, and one with none
 // When: it is put on the wire and read back
-// Then: the reason is named by two snake_case values and left out when there is none, an
+// Then: the reason is named by snake_case values and left out when there is none, an
 //       unknown reason is refused, and the phase names (the approval's too) are unchanged
 #[test]
-fn a_waiting_reason_is_two_named_values_and_absent_otherwise() {
+fn a_waiting_reason_is_a_named_value_and_absent_otherwise() {
     for (kind, name) in [
         (RunWaitingKind::TurnCompleted, "turn_completed"),
         (RunWaitingKind::BlockingQuestions, "blocking_questions"),
+        (RunWaitingKind::ProviderCapacity, "provider_capacity"),
+        (RunWaitingKind::ResidentSession, "resident_session"),
     ] {
         let run = run_with(RunPhase::WaitingForUser, Some(kind));
         let wire = serde_json::to_value(&run).unwrap();

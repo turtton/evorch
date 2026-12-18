@@ -4494,6 +4494,21 @@ impl AgentRuntime {
         )
     }
 
+    /// What a `Running` run is waiting for, if its model request is queued for a resident SDK
+    /// place or blocked on a provider slot.
+    fn waiting_observation_of_running(
+        &self,
+        run_id: &RunId,
+    ) -> Option<crate::run::WaitingObservation> {
+        let run = run_id.to_string();
+        if providers::provider::claude_agent_sdk::resident_waiting(&run) {
+            Some(crate::run::WaitingObservation::ResidentSession)
+        } else {
+            self.waiting_for_provider_slot(&run)
+                .then_some(crate::run::WaitingObservation::ProviderCapacity)
+        }
+    }
+
     /// 登録済み run の要約を ID 順で返す。
     pub fn list_agents(&self) -> Vec<AgentSummary> {
         let runs = lock_runs(&self.shared.runs);
@@ -4514,10 +4529,10 @@ impl AgentRuntime {
                     // still `Waiting`: a value left by an earlier wait is never shown.
                     waiting: match phase {
                         AgentRunPhase::Waiting => entry.waiting,
-                        // A running run whose Agent request is blocked on a provider slot.
-                        AgentRunPhase::Running => self
-                            .waiting_for_provider_slot(&run_id.to_string())
-                            .then_some(crate::run::WaitingObservation::ProviderCapacity),
+                        // A running run whose Agent request is queued for a resident SDK place
+                        // (checked first: it holds no request slot while it waits), or blocked
+                        // on a provider slot.
+                        AgentRunPhase::Running => self.waiting_observation_of_running(run_id),
                         _ => None,
                     },
                     automatic_wake_failure: automatic_wake_failure_of(entry),
@@ -5319,6 +5334,97 @@ mod review_provenance_tests {
         let granted = waiter.await.unwrap();
         assert_eq!(shown(&runtime).waiting, None);
         drop(granted);
+        runtime.cancel(run).unwrap();
+    }
+
+    // Given: a running run whose request is queued for a resident SDK place, and (second case)
+    //        also blocked on a slot of its provider
+    // When: the agents are listed
+    // Then: the queue is shown as `ResidentSession`, and takes precedence over the provider slot;
+    //       once the run leaves the queue the provider slot shows, and then nothing
+    #[tokio::test]
+    async fn a_resident_queue_wait_is_shown_and_ranks_before_a_provider_slot_wait() {
+        use crate::compose::provider_capacity::WaitReport;
+        use providers::provider::claude_agent_sdk::{
+            Admission, ResidentPermit, admit_or_queue, resident_waiting, set_max_resident_sessions,
+        };
+
+        let capacity = crate::ProviderCapacity::new();
+        capacity.set_limit_for_test("a", 1);
+        let runtime = bare_runtime().with_provider_capacity(capacity.clone());
+        let bus = runtime.event_bus().clone();
+        let mut events = bus.subscribe();
+        let run = runtime.delegate_background(Role::Worker, "x".into(), RunConfig::default());
+        let id = run.to_string();
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(
+                &event.kind,
+                event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                    run_id,
+                    to: AgentRunPhase::Running,
+                    ..
+                }) if run_id == &id
+            ) {
+                break;
+            }
+        }
+        let shown = || {
+            runtime
+                .list_agents()
+                .into_iter()
+                .find(|agent| agent.run_id == run)
+                .unwrap()
+        };
+
+        set_max_resident_sessions(1);
+        let holder = ResidentPermit::counted();
+        let Admission::Queued(ticket) = admit_or_queue(&id) else {
+            panic!("the table is full");
+        };
+        assert!(resident_waiting(&id));
+        let waiting = shown();
+        assert_eq!(
+            waiting.waiting,
+            Some(crate::run::WaitingObservation::ResidentSession)
+        );
+        assert!(
+            serde_json::to_value(&waiting)
+                .unwrap()
+                .get("waiting")
+                .is_none(),
+            "the summary an agent reads does not carry it"
+        );
+
+        let held = capacity.try_acquire("a").unwrap();
+        let waiter = {
+            let (capacity, bus, id) = (capacity.clone(), bus.clone(), id.clone());
+            tokio::spawn(async move {
+                let report = WaitReport {
+                    run_id: &id,
+                    bus: &bus,
+                };
+                capacity.acquire("a", Some(report)).await
+            })
+        };
+        while !capacity.is_waiting(&id) {
+            drop(events.recv().await.unwrap());
+        }
+        assert_eq!(
+            shown().waiting,
+            Some(crate::run::WaitingObservation::ResidentSession),
+            "the resident queue ranks first"
+        );
+
+        drop(ticket);
+        assert_eq!(
+            shown().waiting,
+            Some(crate::run::WaitingObservation::ProviderCapacity)
+        );
+        drop(held);
+        let granted = waiter.await.unwrap();
+        assert_eq!(shown().waiting, None);
+        drop((granted, holder));
         runtime.cancel(run).unwrap();
     }
 

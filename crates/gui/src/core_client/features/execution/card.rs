@@ -184,6 +184,8 @@ pub(super) struct Shown {
     pub questions: usize,
     /// A running run whose model request waits for a free slot of its provider.
     pub provider_slot: bool,
+    /// A running run whose model request waits in line for a resident Claude Agent SDK place.
+    pub resident_slot: bool,
 }
 
 /// A live run is shown as the core's projection holds it now, which also carries an approval
@@ -213,10 +215,13 @@ pub(super) fn shown(run: &RunDetail, cache: &Cache) -> Shown {
     };
     let provider_slot = summary.phase == RunPhase::Running
         && summary.waiting_kind == Some(RunWaitingKind::ProviderCapacity);
+    let resident_slot = summary.phase == RunPhase::Running
+        && summary.waiting_kind == Some(RunWaitingKind::ResidentSession);
     Shown {
         phase,
         questions,
         provider_slot,
+        resident_slot,
     }
 }
 
@@ -225,6 +230,8 @@ pub(super) fn status_text(run: &RunDetail, shown: Shown) -> String {
         "Waiting for recovery".to_owned()
     } else if shown.provider_slot {
         "Waiting for provider slot".to_owned()
+    } else if shown.resident_slot {
+        "Waiting for SDK session slot".to_owned()
     } else {
         phase_label(shown.phase).to_owned()
     };
