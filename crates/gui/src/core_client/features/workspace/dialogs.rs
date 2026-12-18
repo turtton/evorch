@@ -138,10 +138,11 @@ fn add_project(
     close: &mut bool,
 ) {
     ui.label(h3("New project"));
-    field(ui, &mut forms.register_name, NAME_LABEL);
     if let Some(folder) = forms.choosing.take() {
         forms.register_path = folder.to_string_lossy().into_owned();
+        forms.default_name_from(&folder);
     }
+    field(ui, &mut forms.register_name, NAME_LABEL);
     let path = ui
         .horizontal(|ui| {
             let width = (ui.available_width() - ROW_DENSE - SP_2).max(80.0);

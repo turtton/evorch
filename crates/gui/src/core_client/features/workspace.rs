@@ -173,12 +173,33 @@ pub enum ProjectIntent {
 #[derive(Debug, Default)]
 struct ProjectForms {
     register_name: String,
+    /// The name a picked folder filled in, while the field still holds it: another pick may
+    /// replace it, a name the person typed is never replaced.
+    register_name_default: Option<String>,
     register_path: String,
     /// The folder chooser opened from the New project dialog, until it answers.
     choosing: folder_picker::Choosing,
     rename: String,
     directory: String,
     directory_approved: bool,
+}
+
+impl ProjectForms {
+    /// A picked folder names the project after itself unless the person already chose a name.
+    fn default_name_from(&mut self, folder: &std::path::Path) {
+        let Some(name) = folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let untouched = self.register_name.trim().is_empty()
+            || self.register_name_default.as_deref() == Some(self.register_name.as_str());
+        if untouched {
+            self.register_name.clone_from(&name);
+            self.register_name_default = Some(name);
+        }
+    }
 }
 
 /// A request waiting to leave with the next frame.
@@ -373,6 +394,8 @@ pub struct WorkspaceFeature {
     /// The Discord pane: the project it shows and the stop it asks about.
     discord_pane: discord_pane::Pane,
     forms: ProjectForms,
+    /// The project just registered, whose new chat is opened once the sidebar lists it.
+    open_new_chat: Option<ProjectId>,
     host: folder_picker::Host,
     /// What the last project operation did, once the core said it was applied.
     confirmation: Option<String>,
@@ -458,6 +481,21 @@ impl WorkspaceFeature {
     /// The outcome of the last project operation, when the core applied it.
     pub fn confirmation(&self) -> Option<&str> {
         self.confirmation.as_deref()
+    }
+
+    fn open_new_chat_once_listed(&mut self, ctx: &mut FeatureContext<'_>) {
+        let Some(project) = &self.open_new_chat else {
+            return;
+        };
+        if self
+            .model
+            .project_list(ctx.cache())
+            .iter()
+            .any(|listed| &listed.id == project)
+        {
+            ctx.navigate(Navigation::NewConversation(project.clone()));
+            self.open_new_chat = None;
+        }
     }
 
     /// The user asked to register the directory `path` as a project named `name`. A leading
@@ -1495,6 +1533,8 @@ impl WorkspaceFeature {
                             "the directory was already registered".into()
                         });
                         self.forms.register_name.clear();
+                        self.forms.register_name_default = None;
+                        self.open_new_chat = applied.project.clone();
                         self.forms.register_path.clear();
                         self.forms.choosing = folder_picker::Choosing::default();
                         if self.dialog == Some(Dialog::AddProject) {
@@ -1928,12 +1968,14 @@ impl Feature for WorkspaceFeature {
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, _visibility: Visibility) {
+        self.open_new_chat_once_listed(ctx);
         self.observe_threads(ctx.cache(), ctx.selection());
         self.sync_discord_cards(ctx.cache());
         self.reminders.maintain(ctx, &mut self.next_tag);
     }
 
     fn disconnected(&mut self) {
+        self.open_new_chat = None;
         self.reminders.reset();
         self.discord_form.disconnected();
     }
@@ -3764,6 +3806,183 @@ mod tests {
             Some("/picked/dir")
         );
         assert_eq!(choose_with(None, "/typed").as_deref(), Some("/typed"));
+    }
+
+    fn pick_folder(harness: &mut egui_kittest::Harness<'static, Screen>, folder: &str) {
+        use egui_kittest::kittest::Queryable;
+        harness.state_mut().feature.host.picker = std::sync::Arc::new(Answers(Some(folder.into())));
+        harness.get_by_label("Select folder").click();
+        harness.run();
+    }
+
+    fn name_field(harness: &egui_kittest::Harness<'static, Screen>) -> Option<String> {
+        use egui_kittest::kittest::Queryable;
+        harness.get_by_label("Project name").value()
+    }
+
+    // Given: the New project modal
+    // When: a folder is picked
+    // Then: the project name shows the folder's name and the path the folder, a name the person
+    //       changed stays through a later pick, and an untouched default follows the later pick
+    #[test]
+    fn a_picked_folder_names_the_project_until_the_name_is_changed() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = screen(false);
+        harness.state_mut().feature.dialog = Some(Dialog::AddProject);
+        harness.run();
+        assert_eq!(name_field(&harness).as_deref(), Some(""));
+
+        pick_folder(&mut harness, "/work/my-repo");
+        assert_eq!(name_field(&harness).as_deref(), Some("my-repo"));
+        if std::env::var_os("EVORCH_CORE_CLIENT_CAPTURE").is_some() {
+            crate::theme::install(&harness.ctx);
+            harness.run();
+            let mut path =
+                std::path::PathBuf::from(std::env::var("EVORCH_CORE_CLIENT_CAPTURE").unwrap());
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            path.set_file_name(format!("{stem}-new-project-picked.png"));
+            harness.render().unwrap().save(path).unwrap();
+        }
+        assert_eq!(
+            harness.get_by_label("Project path").value().as_deref(),
+            Some("/work/my-repo")
+        );
+
+        pick_folder(&mut harness, "/work/other-repo");
+        assert_eq!(
+            name_field(&harness).as_deref(),
+            Some("other-repo"),
+            "a default the person did not touch follows the folder"
+        );
+
+        harness.get_by_label("Project name").focus();
+        harness.run();
+        harness.get_by_label("Project name").type_text("-renamed");
+        harness.run();
+        assert_eq!(name_field(&harness).as_deref(), Some("other-repo-renamed"));
+        pick_folder(&mut harness, "/work/third");
+        assert_eq!(
+            name_field(&harness).as_deref(),
+            Some("other-repo-renamed"),
+            "an edited name is kept"
+        );
+
+        harness.get_by_label("Add").click();
+        harness.run();
+        assert_eq!(
+            registrations(harness.state()),
+            [("other-repo-renamed".to_owned(), "/work/third".to_owned())]
+        );
+    }
+
+    /// What the workspace feature navigates to in a pass over `cache`.
+    fn navigations_of(feature: &mut WorkspaceFeature, cache: &Cache) -> Vec<Navigation> {
+        let mut frame = super::super::FeatureFrame::default();
+        let mut data = super::super::DataInbox::default();
+        let selection = showing(None);
+        let mut ctx = FeatureContext {
+            feature: FeatureId::Workspace,
+            view: super::super::FeatureView {
+                reads_held: false,
+                connected: true,
+                capabilities: &[],
+                cache,
+                selection: &selection,
+            },
+            frame: &mut frame,
+            data: &mut data,
+        };
+        feature.maintain(
+            &mut ctx,
+            Visibility {
+                available: true,
+                expanded: false,
+                minimized: false,
+            },
+        );
+        frame.navigation
+    }
+
+    // Given: a folder picked in the New project modal and the project created from it
+    // When: the core applies the registration and the sidebar lists the new project
+    // Then: a new chat for that project opens once, and the modal closes
+    #[test]
+    fn a_created_project_opens_a_new_chat_once_it_is_listed() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = screen(false);
+        harness.state_mut().feature.dialog = Some(Dialog::AddProject);
+        harness.run();
+        pick_folder(&mut harness, "/work/my-repo");
+        harness.get_by_label("Add").click();
+        harness.run();
+        let (tag, name, path) = harness
+            .state()
+            .frame
+            .actions
+            .iter()
+            .find_map(|action| match &action.request {
+                super::super::FeatureRequest::Command(Command::Workspace(
+                    WorkspaceCommand::RegisterProject(register),
+                )) => Some((action.tag, register.name.clone(), register.path.clone())),
+                _ => None,
+            })
+            .expect("the registration was sent");
+        assert_eq!((name.as_str(), path.as_str()), ("my-repo", "/work/my-repo"));
+
+        let created = ProjectId::new("project-1").unwrap();
+        harness.state_mut().feature.reply(
+            tag,
+            command_reply(WorkspaceResult::Applied(Applied {
+                revision: Revision(1),
+                changed: true,
+                project: Some(created.clone()),
+            })),
+        );
+        harness.run();
+        assert!(
+            harness.query_by_label("New project").is_none(),
+            "the modal closed"
+        );
+
+        let mut cache = Cache::default();
+        let state = harness.state_mut();
+        assert!(
+            navigations_of(&mut state.feature, &cache).is_empty(),
+            "the chat of a project the sidebar does not list yet is not opened"
+        );
+        cache
+            .projects
+            .insert("project-1".into(), project("project-1", "my-repo"));
+        assert_eq!(
+            navigations_of(&mut state.feature, &cache),
+            [Navigation::NewConversation(created)]
+        );
+        assert!(
+            navigations_of(&mut state.feature, &cache).is_empty(),
+            "the chat is opened once"
+        );
+    }
+
+    // Given: a registration the core refused, and one that named no project
+    // When: the answers arrive and the sidebar lists projects
+    // Then: no chat opens
+    #[test]
+    fn a_refused_registration_opens_no_chat() {
+        let mut feature = WorkspaceFeature::default();
+        let mut cache = Cache::default();
+        cache.projects.insert("p".into(), project("p", "evorch"));
+        feature.register_project("repo", "/work/repo");
+        let (tag, _) = only_command(feature.take_outbox());
+        feature.on_reply(
+            tag,
+            command_reply(WorkspaceResult::Rejected(WorkspaceRejection::InvalidPath {
+                reason: "the path is not absolute".into(),
+            })),
+        );
+        feature.register_project("repo", "/work/repo");
+        let (tag, _) = only_command(feature.take_outbox());
+        feature.on_reply(tag, command_reply(applied(false)));
+        assert!(navigations_of(&mut feature, &cache).is_empty());
     }
 
     // Given: a folder chooser that has not answered yet

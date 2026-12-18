@@ -4083,6 +4083,7 @@ mod account {
 mod codex;
 mod draft_key;
 mod initial_routing_review;
+mod onboarding;
 mod openrouter;
 mod resident_limit;
 // ---- the Max concurrent requests field of a provider the form cannot write back ----
