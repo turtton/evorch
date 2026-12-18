@@ -599,6 +599,13 @@ impl Shell {
             };
             (wrapped, Some(launch.env))
         } else {
+            #[cfg_attr(
+                dylint_lib = "evorch_lints",
+                allow(
+                    evorch_error_cause_stringified,
+                    reason = "ToolError exposes shell launch failures as final detail text"
+                )
+            )]
             let wrapped = sandbox
                 .wrap(CommandSpec {
                     program: "sh".to_string(),
@@ -610,17 +617,28 @@ impl Shell {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone(),
                 })
-                .map_err(|error| ToolError::SandboxUnavailable {
-                    detail: error.to_string(),
+                .map_err(|error| {
+                    // error-boundary: presentation — ToolError detail is the final shell launch failure text
+                    ToolError::SandboxUnavailable {
+                        detail: error.to_string(),
+                    }
                 })?;
             (wrapped, None)
         };
-        wrapped
-            .preflight()
-            .map_err(|error| ToolError::SpawnFailed {
+        #[cfg_attr(
+            dylint_lib = "evorch_lints",
+            allow(
+                evorch_error_cause_stringified,
+                reason = "ToolError exposes shell launch failures as final detail text"
+            )
+        )]
+        wrapped.preflight().map_err(|error| {
+            // error-boundary: presentation — ToolError detail is the final shell launch failure text
+            ToolError::SpawnFailed {
                 command: wrapped.program.clone(),
                 detail: error.to_string(),
-            })?;
+            }
+        })?;
         self.jobs
             .start(
                 ctx,
