@@ -409,7 +409,7 @@ pub(crate) fn headers_for_run(
     run_id: &str,
 ) -> Result<Vec<crate::host_input::HostInputReceiptHeader>, StorageError> {
     let mut statement = conn.prepare_cached(
-        "SELECT prompt_id, run_id, status FROM host_input_receipts WHERE run_id=?1
+        "SELECT prompt_id, run_id, status, reason FROM host_input_receipts WHERE run_id=?1
         AND json_extract(provenance_json,'$.kind')='user'
         AND run_id NOT IN (SELECT run_id FROM run_tombstones)
         AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
@@ -420,16 +420,18 @@ pub(crate) fn headers_for_run(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
         ))
     })?;
     rows.map(|row| {
-        let (prompt_id, run_id, status) = row?;
+        let (prompt_id, run_id, status, reason) = row?;
         let status = HostInputStatus::parse(&status)
             .ok_or_else(|| StorageError::Serialization("invalid host input status".into()))?;
         Ok(crate::host_input::HostInputReceiptHeader {
             prompt_id,
             run_id,
             status,
+            reason,
         })
     })
     .collect()
@@ -448,7 +450,7 @@ pub(crate) fn headers_for_run_lenient(
     let mut skipped = Skipped::default();
     let mut headers = Vec::new();
     let mut statement = conn.prepare_cached(
-        "SELECT prompt_id, run_id, status, json_valid(provenance_json) \
+        "SELECT prompt_id, run_id, status, json_valid(provenance_json), reason \
          FROM host_input_receipts WHERE run_id=?1
         AND CASE WHEN json_valid(provenance_json) \
                  THEN json_extract(provenance_json,'$.kind')='user' ELSE 1 END
@@ -458,9 +460,17 @@ pub(crate) fn headers_for_run_lenient(
     )?;
     let mut rows = statement.query([run_id])?;
     while let Some(row) = rows.next()? {
-        let columns: rusqlite::Result<(String, String, String, bool)> =
-            (|| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))();
-        let Some((prompt_id, run_id, status, valid)) =
+        let columns: rusqlite::Result<(String, String, String, bool, Option<String>)> = (|| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })(
+        );
+        let Some((prompt_id, run_id, status, valid, reason)) =
             skipped.row(columns.map_err(StorageError::from))?
         else {
             continue;
@@ -477,6 +487,7 @@ pub(crate) fn headers_for_run_lenient(
                 prompt_id,
                 run_id,
                 status,
+                reason,
             })
         })();
         if let Some(header) = skipped.row(header)? {

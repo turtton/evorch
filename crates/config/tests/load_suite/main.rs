@@ -3,6 +3,7 @@
 //! One integration-test binary for the former per-file targets below; each
 //! test is now named `<old_file>::<test>`.
 
+mod auto_review_prompt;
 mod chain_migration_precedence;
 mod discord;
 mod eval_overlay;

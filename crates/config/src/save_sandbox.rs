@@ -22,6 +22,14 @@ pub(crate) fn save_sandbox_in_scope(
     if let Some(limit) = doc.get("sandbox").and_then(|item| item.get("cpu_limit")) {
         section.insert("cpu_limit", limit.clone());
     }
+    // The guidance is edited by hand in the file, not through these settings; keep the entry
+    // that is already there.
+    if let Some(prompt) = doc
+        .get("sandbox")
+        .and_then(|item| item.get("auto_review_prompt"))
+    {
+        section.insert("auto_review_prompt", prompt.clone());
+    }
     section.insert(
         "web_tools_enabled",
         toml_edit::value(sandbox.web_tools_enabled),

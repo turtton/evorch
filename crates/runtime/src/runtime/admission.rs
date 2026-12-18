@@ -5,6 +5,33 @@ mod queued_restart;
 pub(super) use queued_restart::QueuedLaunch;
 
 pub(super) type Admissions = Mutex<HashMap<RunId, Admission>>;
+
+/// Why the first input of a run that never started was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnstartedDrop {
+    SpawnFailed,
+    /// The final registration check refused a Discord intake run.
+    IntakeUnverified,
+}
+
+impl UnstartedDrop {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::SpawnFailed => "spawn_failed",
+            Self::IntakeUnverified => storage::INTAKE_UNVERIFIED,
+        }
+    }
+
+    /// The kind for a `register_run` error: only the intake check of the final registration
+    /// is told apart. A provider refusal never reaches this call.
+    fn of_registration(intake: bool, error: &RuntimeError) -> Self {
+        if crate::discord_intake::refused_by_check(intake, error) {
+            Self::IntakeUnverified
+        } else {
+            Self::SpawnFailed
+        }
+    }
+}
 /// Host-owned lane producers can still be waiting before a RunEntry exists.
 #[derive(Default)]
 pub(super) struct LaneAdmissions {
@@ -324,7 +351,19 @@ impl AgentRuntime {
         config: &RunConfig,
         error: RuntimeError,
     ) {
-        self.drop_unstarted_host_input(run_id, config.initial_prompt_id.as_deref());
+        self.fail_admission_dropping(run_id, parent, config, error, UnstartedDrop::SpawnFailed);
+    }
+
+    /// [`Self::fail_admission`] recording `drop` as why the first input never started.
+    pub(super) fn fail_admission_dropping(
+        &self,
+        run_id: RunId,
+        parent: Option<RunId>,
+        config: &RunConfig,
+        error: RuntimeError,
+        drop: UnstartedDrop,
+    ) {
+        self.drop_unstarted_host_input(run_id, config.initial_prompt_id.as_deref(), drop);
         let execution = self.reserve_admission(run_id, parent);
         let mut admissions = self
             .shared
@@ -446,6 +485,7 @@ impl AgentRuntime {
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
     ) -> Result<RunId, RuntimeError> {
         let initial_prompt_id = config.initial_prompt_id.clone();
+        let intake = config.purpose.discord_intake().is_some();
         let mut admissions = self
             .shared
             .admissions
@@ -470,7 +510,11 @@ impl AgentRuntime {
                     crate::quiesce::StopReason::OperatorStopped
                 },
             );
-            self.drop_unstarted_host_input(run_id, initial_prompt_id.as_deref());
+            self.drop_unstarted_host_input(
+                run_id,
+                initial_prompt_id.as_deref(),
+                UnstartedDrop::SpawnFailed,
+            );
             drop(continuation);
             Err(RuntimeError::RunTerminated {
                 run_id: run_id.to_string(),
@@ -490,8 +534,12 @@ impl AgentRuntime {
                 intents,
                 &admissions,
             );
-            if registered.is_err() {
-                self.drop_unstarted_host_input(run_id, initial_prompt_id.as_deref());
+            if let Err(error) = &registered {
+                self.drop_unstarted_host_input(
+                    run_id,
+                    initial_prompt_id.as_deref(),
+                    UnstartedDrop::of_registration(intake, error),
+                );
                 if intents
                     .get(&run_id)
                     .and_then(|intent| intent.execution.as_ref())
@@ -678,6 +726,7 @@ impl AgentRuntime {
                 });
             }
             let initial_prompt_id = config.initial_prompt_id.clone();
+            let intake = config.purpose.discord_intake().is_some();
             if admitted.is_ok() {
                 // A refusal drops the continuation inside this call, under I and
                 // A, restoring an armed reservation as the arm below does.
@@ -693,7 +742,11 @@ impl AgentRuntime {
                     &intents,
                     &admissions,
                 ) {
-                    runtime.drop_unstarted_host_input(run_id, initial_prompt_id.as_deref());
+                    runtime.drop_unstarted_host_input(
+                        run_id,
+                        initial_prompt_id.as_deref(),
+                        UnstartedDrop::of_registration(intake, &error),
+                    );
                     admitted = Err(error);
                 }
             } else {
@@ -707,7 +760,11 @@ impl AgentRuntime {
                     // after returning the snapshot and attempting end_intent.
                     admission.provider_refused = true;
                 }
-                runtime.drop_unstarted_host_input(run_id, config.initial_prompt_id.as_deref());
+                runtime.drop_unstarted_host_input(
+                    run_id,
+                    config.initial_prompt_id.as_deref(),
+                    UnstartedDrop::SpawnFailed,
+                );
                 // Release before notifying waiters; retries must observe the durable seed.
                 drop(continuation);
             }
@@ -809,14 +866,19 @@ impl AgentRuntime {
 
     /// No loop will append this input. A restored prompt was already delivered
     /// in its snapshot transaction, so the accepted-only update leaves it alone.
-    pub(super) fn drop_unstarted_host_input(&self, run_id: RunId, prompt_id: Option<&str>) {
+    pub(super) fn drop_unstarted_host_input(
+        &self,
+        run_id: RunId,
+        prompt_id: Option<&str>,
+        drop: UnstartedDrop,
+    ) {
         if let Some(prompt_id) = prompt_id {
             self.settle_host_inputs(
                 run_id,
                 &[storage::HostInputTransition::new(
                     prompt_id,
                     storage::HostInputStatus::Dropped,
-                    Some("spawn_failed"),
+                    Some(drop.reason()),
                 )],
             );
         }

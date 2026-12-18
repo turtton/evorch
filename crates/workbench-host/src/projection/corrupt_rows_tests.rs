@@ -6,6 +6,7 @@
 use super::*;
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, EventKind, EventReceiver};
 use rusqlite::params;
+use workbench_protocol::envelope::Surface;
 
 const CODE: &str = event_bus::event::diagnostic_codes::WORKBENCH_MODEL_ROW_SKIPPED;
 
@@ -387,4 +388,80 @@ async fn a_single_row_read_that_fails_for_another_reason_still_resynchronizes() 
             .await
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_root_start_is_counted_and_leaves_a_refused_input_shown() {
+    // Given: a refused input of a start only the record of starts attributes to thread-a,
+    // beside a damaged record of starts.
+    let world = World::new();
+    let mut diagnostics = world.bus.subscribe();
+    let handle = world.store.handle();
+    handle
+        .append_host_input_accepted(
+            &[],
+            &[],
+            None,
+            &storage::HostInputReceipt {
+                provenance: storage::HostInputProvenance::User,
+                prompt_id: "sub-1".into(),
+                run_id: "run-a2".into(),
+                root_run_id: "run-a2".into(),
+                text: "words".into(),
+                status: storage::HostInputStatus::Accepted,
+                reason: None,
+                accepted_at_ns: 1,
+                status_at_ns: 1,
+                evidence_id: None,
+            },
+        )
+        .unwrap();
+    handle
+        .record_host_chat_submission(
+            &storage::HostChatSubmission {
+                submission_id: "sub-1".into(),
+                fingerprint: "digest".into(),
+                run_id: "run-a2".into(),
+                provenance_json: serde_json::to_string(&Provenance::human(
+                    Surface::Web,
+                    workbench_protocol::ids::ClientId::new("web-1").unwrap(),
+                ))
+                .unwrap(),
+                accepted_at_ns: 1,
+            },
+            None,
+        )
+        .unwrap();
+    handle
+        .transition_host_inputs(&[storage::HostInputTransition::new(
+            "sub-1",
+            storage::HostInputStatus::Dropped,
+            Some(storage::INTAKE_UNVERIFIED),
+        )])
+        .unwrap();
+    let sql = world.sql();
+    for (run, thread) in [
+        (Box::new("run-a2") as Box<dyn rusqlite::ToSql>, "thread-a"),
+        (Box::new(blob()), "thread-a"),
+    ] {
+        sql.execute(
+            "INSERT INTO thread_root_starts(run_id,thread_id,intake_generation,created_at_ns) \
+             VALUES (?1, ?2, NULL, 1)",
+            params![run, thread],
+        )
+        .unwrap();
+    }
+    drop(sql);
+
+    // When
+    world.p.refresh().unwrap();
+
+    // Then: the record that decodes attributes the input, the damaged one is told once.
+    world.models(|models| {
+        let receipt = &models.receipts["sub-1"];
+        assert_eq!(receipt.thread.as_str(), "thread-a");
+        assert!(receipt.not_delivered.is_some());
+    });
+    let told = skip_diagnostics(&mut diagnostics, &world.bus, "marker-1").await;
+    assert_eq!(told, [skipped("thread_runs", 1, None)]);
 }

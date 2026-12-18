@@ -13,12 +13,16 @@ use std::path::{Path, PathBuf};
 use crate::env;
 use crate::error::ConfigError;
 use crate::include;
+use crate::main_file_identity::MainFileIdentity;
 use crate::merge::deep_merge;
 use crate::migrate;
 use crate::types::Config;
 
 /// ユーザ層のメイン設定ファイル名。
 const USER_MAIN_FILE: &str = "config.toml";
+
+/// The `[sandbox]` key whose value only the main user file may set.
+const AUTO_REVIEW_PROMPT_KEY: &str = "auto_review_prompt";
 
 /// プロジェクト層の設定ディレクトリ名。
 pub const PROJECT_CONFIG_DIR: &str = ".agents/evorch";
@@ -416,6 +420,7 @@ impl Config {
     ) -> Result<Config, ConfigError> {
         let mut merged = migrate::Layer::current(builtin_layer()?);
 
+        let mut main_prompt = MainPrompt::default();
         if standalone {
             // The text is the only file: an `include` list is checked for its shape and
             // nothing else, so no other file is ever opened.
@@ -423,10 +428,11 @@ impl Config {
                 read_file_migrated(Path::new("config.toml"), &BTreeMap::new(), source)?
             {
                 include::take_directive(&mut layer.value)?;
+                main_prompt.value = main_file_prompt(&layer.value);
                 merged.merge(layer);
             }
         } else if let Some(dir) = opts.user_config_dir.clone().or_else(user_config_dir) {
-            merge_user_layer(&mut merged, &dir, opts, source, unlisted)?;
+            main_prompt = merge_user_layer(&mut merged, &dir, opts, source, unlisted)?;
         }
         // From here on a failure is reported from safe information if an included file was
         // merged (see `merged_diag`).
@@ -510,6 +516,13 @@ impl Config {
         } else {
             sandbox.remove("cpu_limit");
         }
+        // The review guidance comes from the main user file only, never from an included file, the
+        // project, the environment or the command line.
+        if let Some(prompt) = main_prompt.value {
+            sandbox.insert(AUTO_REVIEW_PROMPT_KEY.to_owned(), prompt);
+        } else {
+            sandbox.remove(AUTO_REVIEW_PROMPT_KEY);
+        }
         let core = merged
             .get_mut("core")
             .and_then(toml::Value::as_table_mut)
@@ -541,6 +554,9 @@ impl Config {
             ConfigError::Migration(format!("failed to deserialize merged config: {err}"))
         })?;
         config.discord_closed = discord_closed;
+        if config.sandbox.auto_review_prompt.is_some() {
+            config.auto_review_prompt_source = main_prompt.source;
+        }
         diag.check(config.core.restart.validate())?;
         diag.check(config.self_improvement.validate())?;
         diag.check(config.storage.validate())?;
@@ -662,11 +678,25 @@ fn merge_user_layer(
     opts: &LoadOptions,
     source: &mut FileSource<'_>,
     unlisted: &mut include::Unlisted,
-) -> Result<(), ConfigError> {
+) -> Result<MainPrompt, ConfigError> {
     let main = dir.join(USER_MAIN_FILE);
     let mut directive = None;
-    if let Some(mut layer) = read_file_migrated(&main, &opts.file_overrides, source)? {
+    let mut prompt = MainPrompt::default();
+    let mut read_id = None;
+    if let Some(mut layer) = read_layer_with_id(
+        &main,
+        &opts.file_overrides,
+        source,
+        false,
+        Some(&mut read_id),
+    )? {
         directive = include::take_directive(&mut layer.value)?;
+        prompt.value = main_file_prompt(&layer.value);
+        if prompt.value.is_some()
+            && let Some(id) = read_id
+        {
+            prompt.source = MainFileIdentity::bind(&main, id);
+        }
         merged.merge(layer);
     }
     let (resolution, legacy) = resolve_user_includes(dir, opts, directive.as_deref())?;
@@ -679,7 +709,19 @@ fn merge_user_layer(
         source.included_read = true;
         merged.merge(layer);
     }
-    Ok(())
+    Ok(prompt)
+}
+
+/// What the main user file says about `sandbox.auto_review_prompt`, and the file it was read from.
+#[derive(Default)]
+struct MainPrompt {
+    value: Option<toml::Value>,
+    source: Option<MainFileIdentity>,
+}
+
+/// The raw value of the key; a missing section or key is simply no value.
+fn main_file_prompt(layer: &toml::Value) -> Option<toml::Value> {
+    layer.get("sandbox")?.get(AUTO_REVIEW_PROMPT_KEY).cloned()
 }
 
 /// Expands the `include` list of the main file in `dir` (names and metadata only) and logs
@@ -946,6 +988,23 @@ struct FileSource<'a> {
     included_read: bool,
 }
 
+/// Reads a file, recording its identity from the descriptor the text comes from (fstat on the
+/// same open file) when the caller asks for it.
+fn read_disk_text(
+    path: &Path,
+    read_id: Option<&mut Option<(u64, u64)>>,
+) -> std::io::Result<String> {
+    use std::io::Read;
+    let Some(read_id) = read_id else {
+        return std::fs::read_to_string(path);
+    };
+    let mut file = std::fs::File::open(path)?;
+    *read_id = crate::main_file_identity::file_id(&file.metadata()?);
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// Read a layer, preserving the migration-free contract of `file_overrides`.
 fn read_file_migrated(
     path: &Path,
@@ -971,6 +1030,18 @@ fn read_layer(
     source: &mut FileSource<'_>,
     included: bool,
 ) -> Result<Option<migrate::Layer>, ConfigError> {
+    read_layer_with_id(path, file_overrides, source, included, None)
+}
+
+/// [`read_layer`] that also reports the `(device, inode)` of the file it read from disk, taken
+/// from the same descriptor the text was read through. An override or replacement reports none.
+fn read_layer_with_id(
+    path: &Path,
+    file_overrides: &BTreeMap<PathBuf, toml::Value>,
+    source: &mut FileSource<'_>,
+    included: bool,
+    read_id: Option<&mut Option<(u64, u64)>>,
+) -> Result<Option<migrate::Layer>, ConfigError> {
     if let Some(value) = file_overrides.get(path) {
         return Ok(Some(migrate::Layer::current(value.clone())));
     }
@@ -979,7 +1050,7 @@ fn read_layer(
         source.consumed = true;
         text.to_owned()
     } else {
-        match std::fs::read_to_string(path) {
+        match read_disk_text(path, read_id) {
             Ok(content) => content,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),

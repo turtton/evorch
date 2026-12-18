@@ -163,7 +163,26 @@ impl<'ast> Visit<'ast> for SaveScopeGuard {
     }
 }
 
+/// Cheap necessary condition for `SaveScopeGuard::check_path` to match anything, so
+/// `syn::parse_file` (slow in debug across thousands of files) can be skipped.
+/// Every guarded pattern needs one of these substrings in the source: paths are
+/// joined identifier segments, so a pattern spanning `::` needs both sides present
+/// (`config::save_*` / `config::delete_*` need `config` and the callee name, which
+/// `use config::{..}` trees also keep, hence no `config::` prefix here).
+fn may_violate(source: &str) -> bool {
+    source.contains("StandaloneSaveContext")
+        || (source.contains("SaveScope") && source.contains("Standalone"))
+        || (source.contains("config")
+            && (source.contains("save_")
+                || source.contains("delete_provider")
+                || source.contains("delete_role_profile")
+                || source.contains("preview_role_profiles_bindings")))
+}
+
 fn violations(source: &str) -> syn::Result<Vec<String>> {
+    if !may_violate(source) {
+        return Ok(Vec::new());
+    }
     let file = syn::parse_file(source)?;
     let mut guard = SaveScopeGuard::default();
     guard.visit_file(&file);
