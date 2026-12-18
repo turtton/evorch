@@ -6,6 +6,7 @@
 //! three Worker-branch strings with the constants below, which are written out here and not read
 //! from the product, so a change of the product's wording fails these tests instead of following it.
 #![allow(dead_code)]
+pub mod plan_omit;
 pub mod swap_model;
 
 use providers::ToolSpec;
@@ -88,8 +89,9 @@ fn new_category_description(old: &str) -> String {
     old.replacen(AFTER, &format!(" {MODULE_FIX_CRITERION}{AFTER}"), 1)
 }
 
-/// What the successor sends: the recorded definition with the three Worker-branch strings replaced.
-pub fn expected_successor(e: Effective) -> ToolSpec {
+/// What the build that added `module-fix` sends: the recorded definition with the three Worker-branch
+/// strings replaced.
+pub fn module_fix_successor(e: Effective) -> ToolSpec {
     let mut spec = recorded(e);
     let branch = worker_branch(&mut spec.input_schema);
     assert_eq!(branch["description"], OLD_WORKER_GUIDANCE);
@@ -104,6 +106,14 @@ pub fn expected_successor(e: Effective) -> ToolSpec {
     branch["description"] = json!(NEW_WORKER_GUIDANCE);
     branch["properties"]["category"]["enum"] = json!(NEW_WORKER_ENUM);
     branch["properties"]["category"]["description"] = json!(new_category_description(&old));
+    spec
+}
+
+/// What the current build sends: the `module-fix` build's `delegate` with its plan wording replaced
+/// (`plan_omit`).
+pub fn expected_successor(e: Effective) -> ToolSpec {
+    let mut spec = module_fix_successor(e);
+    plan_omit::rewrite(&mut spec);
     spec
 }
 
@@ -162,7 +172,9 @@ pub fn assert_delegate_transition(old: &[ToolSpec], new: &[ToolSpec], e: Effecti
         }
     }
     assert_ne!(delegate_of(old), delegate_of(new));
-    assert_eq!(delegate_of(old).description, delegate_of(new).description);
+    let mut old_description = delegate_of(old).clone();
+    plan_omit::rewrite(&mut old_description);
+    assert_eq!(old_description.description, delegate_of(new).description);
 }
 
 fn rewrite(value: &mut Value, old_category: &str) {
@@ -194,6 +206,7 @@ pub fn take_rewritten(expected: &mut [ToolSpec]) {
     for tool in expected.iter_mut().filter(|tool| tool.name == "delegate") {
         rewrite(&mut tool.input_schema, &old);
     }
+    plan_omit::take_rewritten(expected);
 }
 
 /// The same for tools as sent on the wire, in the chat (`function.parameters`) and the flat form.
@@ -212,6 +225,7 @@ pub fn take_rewritten_wire(expected: &mut Value) {
             rewrite(&mut function["parameters"], &old);
         }
     }
+    plan_omit::take_rewritten_wire(expected);
 }
 
 /// The catalog the product builds from its presets; `user_presets_dir` replaces them with a copy.

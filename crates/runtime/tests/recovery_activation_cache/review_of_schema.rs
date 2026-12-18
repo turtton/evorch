@@ -37,8 +37,11 @@ pub(super) fn assert_transition(
     // Without the plan sentence, so only the review_of guidance can make the texts differ.
     let without_plan = delegate
         .description
-        .strip_suffix(plan_link_tools::DELEGATE_PLAN_SENTENCE)
-        .expect("the plan link sentence is the last change");
+        .strip_suffix(&format!(
+            " {}",
+            crate::module_fix_delegate_fixture::plan_omit::NEW_PLAN_SENTENCE
+        ))
+        .expect("the plan sentence is the last change");
     assert_ne!(old_delegate.description, without_plan);
     let mut expected = plan_link_tools::without_plan_link(&delegate.input_schema);
     assert!(

@@ -72,7 +72,7 @@ pub(super) fn assert_transition(
     assert!(after.contains("own scratch directory"));
     // Everything but that one description is the previous build's `delegate`.
     assert_eq!(old_schema, new_schema);
-    assert_eq!(old_delegate.description, new_delegate.description);
+    assert_eq!(rewritten[0].description, new_delegate.description);
     super::output_attachment_schema::assert_tools_only(wire, requests, boundary, recorded, new);
 }
 

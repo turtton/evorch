@@ -13,9 +13,9 @@
 //!   accepted: once per response however many tool calls it holds. Failed or interrupted
 //!   requests, retries, compaction requests and children's responses are none.
 //! - The plan **changed** when its committed `(plan identity, revision)` differs from the last
-//!   one seen at a request boundary: a model edit, an automatic leaf of a delegated run or a
-//!   lane, an end-of-turn reconcile that changed a leaf. A read, a refused or no-op update and
-//!   a link refresh that changes no leaf do not.
+//!   one seen at a request boundary: a model edit, an automatic leaf of a lane, a followed
+//!   leaf's change of state, an end-of-turn reconcile that changed a leaf. A read, a refused or
+//!   no-op update and a link refresh that changes no leaf do not.
 //! - A **stalled plan** is one unchanged for [`STALLED_AFTER_RESPONSES`] responses that has a
 //!   leaf which is not completed and is the root's own business: kept by hand, or followed by a
 //!   delegated run or a lane that has ended without finishing. A leaf whose source is still

@@ -74,8 +74,11 @@ pub(super) fn assert_transition(
         before.description,
         after
             .description
-            .strip_suffix(plan_link_tools::DELEGATE_PLAN_SENTENCE)
-            .expect("the plan link sentence is the last change")
+            .strip_suffix(&format!(
+                " {}",
+                crate::module_fix_delegate_fixture::plan_omit::NEW_PLAN_SENTENCE
+            ))
+            .expect("the plan sentence is the last change")
     );
     let after_schema = plan_link_tools::without_plan_link(&after.input_schema);
     let old_without_task = team_removal::without_retired_task(&before.input_schema);
