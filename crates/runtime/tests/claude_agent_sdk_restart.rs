@@ -1136,6 +1136,7 @@ const PREDECESSOR: StopRecord<'static> = StopRecord {
     excluded: &[],
 };
 
+#[allow(clippy::too_many_arguments)]
 async fn seal_chat(
     old: &runtime::AgentRuntime,
     runs: &[RunId],
@@ -1933,10 +1934,13 @@ struct HeldWait {
     /// restored request, which ends the wait.
     restored_child_input: Option<String>,
     /// What the test does to the child's copy while the core is down.
-    edit_copy: Option<Box<dyn Fn(&std::path::Path)>>,
+    edit_copy: Option<CopyEdit>,
     /// What the test looks at in the stopping runtime right after its quiesce.
-    after_quiesced: Option<Box<dyn Fn(&runtime::AgentRuntime)>>,
+    after_quiesced: Option<QuiescedCheck>,
 }
+
+type CopyEdit = Box<dyn Fn(&std::path::Path)>;
+type QuiescedCheck = Box<dyn Fn(&runtime::AgentRuntime)>;
 
 /// The `wait` the parent stays in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
