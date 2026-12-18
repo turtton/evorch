@@ -1295,15 +1295,84 @@ async fn an_unprepared_clean_stop_retires_an_idle_sdk_session_without_releasing_
     );
 }
 
-/// A real conversation, a real clean stop, then the product's own cold start:
-/// the live collector must already hold what the cold recovery adopted when
-/// the first restart can be asked, whatever became of the component.
+/// Marks the child process of the cold-collector fixture below and names its home.
+const COLD_FIXTURE_HOME: &str = "EVORCH_TEST_COLD_COLLECTOR_HOME";
+/// The provider and routes the clean-stopped checkpoint was written under
+/// (`restart_model`: profile and model are both `restart-fixture`), so the cold
+/// recovery can route its automatic attempt instead of quarantining the graph.
+const COLD_FIXTURE_CONFIG: &str = r#"
+[providers.restart-fixture]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:1/v1"
+api_key_env = "UNUSED_FIXED_MODEL_KEY"
+models = ["restart-fixture"]
+default_model = "restart-fixture"
+[[routing.routes.orchestrator]]
+profile = "restart-fixture"
+[[routing.routes.worker]]
+profile = "restart-fixture"
+[compaction]
+context_window_tokens = 1000000
+"#;
+
+/// A real conversation, a real clean stop, then the product's own cold start that
+/// reaches the automatic reservation: the live collector must hold what the cold
+/// recovery adopted, and must still be observable after that first attempt.
+///
+/// The startup project's model catalog lives in `$XDG_CACHE_HOME/evorch` and cannot
+/// be injected, so the test re-runs itself in a child process whose environment and
+/// catalog are private to the fixture; nothing of the host's catalog is read.
 #[tokio::test]
 async fn a_product_cold_start_after_a_real_clean_stop_leaves_the_collector_in_step_with_storage() {
     use crate::lifecycle::shutdown_watchdog::test_clock::TestClock;
     use crate::recovery_service::CoreGraphRecovery;
+    use storage::recovery::RecoveryClaimState;
+    use storage::recovery::restart::RestartDisposition;
 
-    let (dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let Some(home) = std::env::var_os(COLD_FIXTURE_HOME).map(std::path::PathBuf::from) else {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let cache = home.path().join("cache/evorch");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::copy(
+            test_support::model_catalog_dir().join("models-dev.json"),
+            cache.join("models-dev.json"),
+        )
+        .unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(COLD_FIXTURE_HOME, home.path())
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("XDG_CACHE_HOME", home.path().join("cache"))
+            .env("UNUSED_FIXED_MODEL_KEY", "fixture-key")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/evorch-test-bus",
+            )
+            .env("NO_PROXY", "127.0.0.1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // A filter that matched nothing also exits 0; require the one test to have run.
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    assert_eq!(
+        std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from),
+        Some(home.join("cache"))
+    );
+    assert!(home.join("cache/evorch/models-dev.json").is_file());
+
+    let (dir, mut host) =
+        boot_configured_composition(Arc::new(Model::default()), true, Some(COLD_FIXTURE_CONFIG))
+            .await;
     let root = dir.path().canonicalize().unwrap();
     let core = RestartCoordinator::new(&host);
     chat(&host, "parked").await;
@@ -1339,34 +1408,63 @@ async fn a_product_cold_start_after_a_real_clean_stop_leaves_the_collector_in_st
     .await
     .unwrap();
     let collector = cold.graph_collector().clone();
-    assert!(
-        collector.snapshot().is_err(),
-        "nothing is observed before the seal is adopted"
-    );
+    // Judged last: it is only a statement about the moment before the seal is adopted.
+    let before_adoption = collector.snapshot().map(|snapshot| snapshot.count);
     let hook = CoreGraphRecovery::for_cold_product(instance, TestClock::default().observer());
     cold.activate_cold_product(&hook).await.unwrap();
 
-    let epoch = collector.epoch();
+    let epoch = collector.epoch().expect("the collector is bound");
     let (graphs, headers) = storage::Database::read_owned_graphs(&storage, |db| {
         Ok((db.owned_graph_snapshots()?, db.recovery_graph_headers()?))
     })
     .unwrap();
-    assert!(
-        graphs.iter().any(|g| g.adopted_epoch == epoch.map(|e| e.0)),
+    let adopted: Vec<_> = graphs
+        .iter()
+        .filter(|g| g.adopted_epoch == Some(epoch.0))
+        .collect();
+    assert_eq!(
+        adopted.len(),
+        1,
         "the seal was adopted under the collector's epoch"
     );
-    let stored =
-        workbench_host::bootstrap::recovery_disposal::collect_undisposed(&graphs, &headers, epoch)
-            .unwrap();
-    let snapshot = collector.snapshot().unwrap();
-    assert_eq!(snapshot.count, stored.count);
-    assert_eq!(snapshot.references.len(), stored.references.len());
-    let admitted = collector.admit(
-        epoch.unwrap(),
-        snapshot.snapshot_revision,
-        &mut || Ok(()),
-        |_| Arc::new(|| false),
+    // Activation only follows `reserve_automatic_activation`, so this graph went
+    // through the reservation that used to close the observation for good.
+    let graph = adopted[0];
+    assert_eq!(
+        graph.cas.component.disposition,
+        RestartDisposition::Activated,
+        "{:?}",
+        graph.cas.component.reason
     );
-    assert_eq!(admitted.is_ok(), stored.count.0 == 0);
+    assert!(
+        matches!(
+            graph.cas.claim.as_ref().map(|claim| &claim.state),
+            Some(RecoveryClaimState::Activated)
+        ),
+        "{:?}",
+        graph.cas.claim
+    );
+    let stored = workbench_host::bootstrap::recovery_disposal::collect_undisposed(
+        &graphs,
+        &headers,
+        Some(epoch),
+    )
+    .unwrap();
+    assert_eq!(stored.count.0, 0, "an activated graph is disposed of");
+
+    let snapshot = collector
+        .snapshot()
+        .unwrap_or_else(|error| panic!("observation after the automatic reservation: {error:?}"));
+    assert_eq!(snapshot.count, stored.count);
+    assert!(snapshot.references.is_empty());
+    collector
+        .admit(epoch, snapshot.snapshot_revision, &mut || Ok(()), |_| {
+            Arc::new(|| false)
+        })
+        .unwrap_or_else(|error| panic!("restart admission after cold activation: {error:?}"));
+    assert!(
+        before_adoption.is_err(),
+        "nothing is observed before the seal is adopted"
+    );
     cold.shutdown().await.unwrap();
 }

@@ -776,6 +776,20 @@ mod tests {
         assert_eq!(stored, 1, "the quarantined graph is undisposed in storage");
         let snapshot = collector.snapshot().unwrap();
         assert_eq!(snapshot.count.0, stored);
+        let adopted =
+            storage::Database::read_owned_graphs(&storage, |db| db.owned_graph_snapshots())
+                .unwrap();
+        let adopted: Vec<_> = adopted
+            .iter()
+            .filter(|g| g.adopted_epoch == epoch.map(|epoch| epoch.0))
+            .collect();
+        assert_eq!(adopted.len(), 1, "one graph was adopted and quarantined");
+        assert_eq!(snapshot.references.len(), 1);
+        assert_eq!(
+            snapshot.references[0].revision,
+            workbench_protocol::wire::Revision(adopted[0].cas.component.revision),
+            "the reference names the quarantined component's stored revision"
+        );
         let refused = collector.admit(
             epoch.unwrap(),
             snapshot.snapshot_revision,
