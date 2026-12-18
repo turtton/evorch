@@ -1,5 +1,6 @@
 use super::*;
 mod approvals;
+mod automatic_wake_stop;
 mod cancel_window;
 pub(super) use cancel_window::CancelWindowHooks;
 #[cfg(target_os = "linux")]

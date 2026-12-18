@@ -631,10 +631,17 @@ async fn a_stop_refused_for_a_changed_target_rereads_the_session_and_is_not_sent
     let mut state = shared.lock().unwrap();
     assert_eq!(state.drafts["first-0"].text, "keep me");
     assert_eq!(state.status, STOP_TARGET_CHANGED);
+    // The one-column Web has no footer: the same reason is kept for its banner.
+    assert_eq!(state.stop_notice.as_deref(), Some(STOP_TARGET_CHANGED));
     state.begin_session(cache, caps, &delivered, Vec::new());
     assert_eq!(
         state.status, STOP_TARGET_CHANGED,
         "the reason survives the new session"
+    );
+    assert_eq!(
+        state.stop_notice.as_deref(),
+        Some(STOP_TARGET_CHANGED),
+        "the banner stays until it is dismissed"
     );
     assert_eq!(state.refusal_notice, None);
     let (cache, caps, delivered) = new_cut();

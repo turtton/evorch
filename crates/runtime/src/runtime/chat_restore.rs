@@ -28,6 +28,8 @@ pub(super) enum RunContinuation {
         restored: Box<RestoredState>,
         handoff: Option<RunHandoff>,
         after_stop: Option<ResumeFence>,
+        /// The runtime requested this resume (a wake), not the user.
+        automatic: bool,
     },
 }
 
@@ -1127,6 +1129,7 @@ impl AgentRuntime {
                 restored: Box::new(restored),
                 handoff,
                 after_stop,
+                automatic: matches!(continuation, ChatContinuation::Wake),
             }
         } else if let Some(mut handoff) = handoff {
             handoff.restored = Some(restored);

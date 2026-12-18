@@ -21,11 +21,22 @@ const LEAD: &str = "lead";
 const REPORT: &str = "core delivery report summary";
 const ANSWER: &str = "core delivery lead answer";
 
+#[derive(Clone)]
+struct Held {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 /// A run with a scripted tool call makes it once, a run listed in `finishing` ends its turn
 /// with `finish`, and every other turn only says it is idle and waits.
 #[derive(Default)]
 struct Model {
     finishing: Mutex<HashSet<String>>,
+    /// A run listed here fails every model call it makes.
+    failing: Mutex<HashSet<String>>,
+    /// A run listed here holds its next model call until released: it has `entered` it once the
+    /// call is made (the run is then Running) and goes on when `release` is notified.
+    held: Mutex<HashMap<String, Held>>,
     scripted: Mutex<HashMap<String, ContentBlock>>,
     /// Every message each run was sent, serialized, in request order.
     texts: Mutex<HashMap<String, Vec<String>>>,
@@ -46,6 +57,16 @@ impl AgentModel for Model {
             .entry(invocation.run_id.clone())
             .or_default()
             .push(serde_json::to_string(messages).unwrap());
+        let held = self.held.lock().unwrap().remove(&invocation.run_id);
+        if let Some(held) = held {
+            held.entered.notify_one();
+            held.release.notified().await;
+        }
+        if self.failing.lock().unwrap().contains(&invocation.run_id) {
+            return Err(RuntimeError::Model {
+                reason: "injected failure".into(),
+            });
+        }
         let scripted = self.scripted.lock().unwrap().remove(&invocation.run_id);
         let finish = self.finishing.lock().unwrap().contains(&invocation.run_id);
         let tool = scripted.or_else(|| {
@@ -278,12 +299,29 @@ impl Core {
         }
     }
 
+    /// Holds the next model call of `run`; see [`Model::held`].
+    fn hold_next_call(&self, run: RunId) -> Held {
+        let held = Held {
+            entered: Arc::default(),
+            release: Arc::default(),
+        };
+        self.model
+            .held
+            .lock()
+            .unwrap()
+            .insert(run.to_string(), held.clone());
+        held
+    }
+
     fn saw(&self, run: RunId, needle: &str) -> bool {
         self.model.texts.lock().unwrap()[&run.to_string()]
             .iter()
             .any(|request| request.contains(needle))
     }
 }
+
+#[path = "lane_delivery/automatic_wake_stop.rs"]
+mod automatic_wake_stop;
 
 fn brief() -> event_bus::LaneBrief {
     event_bus::LaneBrief {

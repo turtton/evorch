@@ -543,6 +543,9 @@ pub fn tree_row_lead(
 pub enum RowStatus {
     Running,
     Failed,
+    /// [`Self::Failed`], for a root that an automatic wake restarted and that failed again: a
+    /// restart mark stands before the warning.
+    FailedAutoRestart,
     /// The root run finished its turn and waits for the next message.
     Idle,
     /// The root run waits for the answer to a blocking question.
@@ -564,7 +567,11 @@ impl RowStatus {
             Self::Asking => Some(ThreadRunPhase::Question),
             Self::Done => Some(ThreadRunPhase::Done),
             Self::Stopped => Some(ThreadRunPhase::Stopped),
-            Self::Running | Self::Failed | Self::DoneLearningFailed | Self::Other => None,
+            Self::Running
+            | Self::Failed
+            | Self::FailedAutoRestart
+            | Self::DoneLearningFailed
+            | Self::Other => None,
         }
     }
 }
@@ -586,7 +593,7 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
     };
     let mark = if matches!(status, RowStatus::Running) {
         None
-    } else if matches!(status, RowStatus::Failed) {
+    } else if matches!(status, RowStatus::Failed | RowStatus::FailedAutoRestart) {
         let response = ui.add(
             egui::Label::new(
                 RichText::new(icons::WARNING)
@@ -595,6 +602,20 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
             )
             .sense(Sense::hover()),
         );
+        // The row lays out from its trailing edge: what is added after the triangle stands before it.
+        if status == RowStatus::FailedAutoRestart {
+            let restarted = ui.add(
+                egui::Label::new(
+                    RichText::new(icons::ARROW_CLOCKWISE)
+                        .size(FONT_SMALL + 2.0)
+                        .color(palette().ERROR_FG),
+                )
+                .sense(Sense::hover()),
+            );
+            let label = "Thread status: Failed, restarted automatically";
+            restarted.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), label));
+            restarted.on_hover_text(label);
+        }
         Some((response, "Thread status: Failed"))
     } else if let Some(label) = unread {
         let (rect, response) =
@@ -1697,6 +1718,7 @@ mod tests {
             "Thread status: Done",
             "Thread status: Stopped — send a message or /continue to resume",
             "Thread status: Failed",
+            "Thread status: Failed, restarted automatically",
             "Thread status: Unread report",
             super::LEARNING_FAILED_NOTE,
             super::QUESTION_NOTE,
@@ -1745,6 +1767,33 @@ mod tests {
             ))
             .is_empty()
         );
+    }
+
+    // Given: a row whose root failed again after an automatic restart, and one that failed plainly
+    // When: drawn
+    // Then: the restart mark stands with its own hover words, and the red triangle of a failure
+    //       is there as it was; the plain failure has no restart mark
+    #[test]
+    fn a_failure_after_an_automatic_restart_adds_the_restart_mark() {
+        let marked = trailing(
+            RowStatus::FailedAutoRestart,
+            Attention::default(),
+            Attention::default(),
+        );
+        assert_eq!(
+            marks(&marked),
+            [
+                "Thread status: Failed",
+                "Thread status: Failed, restarted automatically",
+            ]
+            .map(str::to_owned)
+        );
+        let plain = trailing(
+            RowStatus::Failed,
+            Attention::default(),
+            Attention::default(),
+        );
+        assert_eq!(marks(&plain), ["Thread status: Failed"]);
     }
 
     // Given: a settled row with an unread report, and a failed one

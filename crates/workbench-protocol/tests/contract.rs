@@ -241,6 +241,8 @@ fn a_stop_must_name_the_root_and_scope_it_showed_and_a_malformed_set_is_invalid(
         json!({"thread": "t", "expected_root": "r"}),
         json!({"thread": "t", "expected": {"type": "root_only"}}),
         json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents"}}),
+        // A Stop of an automatic wake failure names the execution it showed.
+        json!({"thread": "t", "expected_root": "r", "expected": {"type": "automatic_wake_failure"}}),
         // A set that is empty, repeats a run or contains the root is not a Stop anybody saw.
         json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents", "payload": {"live_descendants": []}}}),
         json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents", "payload": {"live_descendants": ["a", "a"]}}}),
@@ -262,6 +264,7 @@ fn a_stop_with_either_scope_round_trips_and_the_set_is_order_free() {
     for payload in [
         json!({"thread": "t", "expected_root": "r", "expected": {"type": "root_only"}}),
         json!({"thread": "t", "expected_root": "r", "expected": {"type": "subagents", "payload": {"live_descendants": ["b", "a"]}}}),
+        json!({"thread": "t", "expected_root": "r", "expected": {"type": "automatic_wake_failure", "payload": {"execution": "e"}}}),
     ] {
         let request = decode(stop_chat_request(payload.clone())).expect("a valid Stop decodes");
         let RequestBody::Command(Command::Execution(ExecutionCommand::StopChat(stop))) =

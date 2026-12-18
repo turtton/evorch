@@ -69,7 +69,12 @@ pub struct ButtonState {
     pub icon: Option<super::Icon>,
     pub danger: bool,
     pub badge: Option<usize>,
+    pub target: Option<String>,
     pressed: bool,
+    /// What the button was drawn for when it was pressed (see the page's `Events::pressed_target`).
+    pressed_target: Option<String>,
+    /// What the button was drawn for when the pointer went down on it.
+    down_target: Option<Option<String>>,
     /// The name the button showed when it was pressed (see the page's `Events::pressed_as`).
     pressed_as: String,
     drawn: bool,
@@ -200,6 +205,7 @@ impl FakeDom {
             if button.enabled && !button.shown.is_negative() {
                 button.pressed = true;
                 button.pressed_as.clone_from(&button.label);
+                button.pressed_target.clone_from(&button.target);
                 if let Some(target) = &button.paste_into
                     && let Some(field) = inner.fields.get_mut(target)
                     && field.live
@@ -213,6 +219,29 @@ impl FakeDom {
                 }
             }
         });
+    }
+
+    /// The pointer went down on the page's button: what it was drawn for is what the person meant.
+    pub fn pointer_down(&self, key: &str) {
+        self.with(|inner| {
+            let button = inner.buttons.get_mut(key).expect("the button was drawn");
+            button.down_target = Some(button.target.clone());
+        });
+    }
+
+    /// The pointer is released on the page's button after [`Self::pointer_down`]. It is a press
+    /// only if the button is still drawn for what the pointer went down on.
+    pub fn release(&self, key: &str) {
+        let same = self.with(|inner| {
+            let button = inner.buttons.get_mut(key).expect("the button was drawn");
+            button
+                .down_target
+                .take()
+                .is_none_or(|down| down == button.target)
+        });
+        if same {
+            self.press_button(key);
+        }
     }
 
     pub fn set_clipboard(&self, text: &str) {
@@ -312,7 +341,10 @@ impl DomHost for FakeDom {
                     icon: None,
                     danger: false,
                     badge: None,
+                    target: None,
                     pressed: false,
+                    pressed_target: None,
+                    down_target: None,
                     pressed_as: String::new(),
                     drawn: true,
                 });
@@ -325,9 +357,14 @@ impl DomHost for FakeDom {
             button.icon = spec.icon;
             button.danger = spec.danger;
             button.badge = spec.badge;
+            button.target = spec.target.map(str::to_owned);
             button.drawn = true;
             let pressed = std::mem::take(&mut button.pressed);
-            pressed && spec.paste_into.is_none() && button.pressed_as == spec.label
+            let pressed_target = button.pressed_target.take();
+            pressed
+                && spec.paste_into.is_none()
+                && button.pressed_as == spec.label
+                && pressed_target.as_deref() == spec.target
         })
     }
 

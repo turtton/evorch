@@ -8,6 +8,7 @@ tokio::task_local! {
     pub(super) static AFTER_RECEIPT_BARRIER: Arc<tokio::sync::Barrier>;
     pub(super) static AFTER_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
 }
+mod automatic_wake_stop;
 mod binding;
 mod chat_resume;
 thread_local! {

@@ -108,6 +108,7 @@ mod tests {
             phase,
             waiting_kind,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             context: None,
             revision: workbench_protocol::wire::Revision(1),
         }

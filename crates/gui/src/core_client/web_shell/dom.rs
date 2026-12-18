@@ -117,6 +117,7 @@ pub enum Icon {
     Queue,
     Stop,
     Paste,
+    Play,
 }
 
 /// A button of the page that does not take the keyboard from the field that has it (its
@@ -139,6 +140,9 @@ pub struct ButtonSpec<'a> {
     pub danger: bool,
     /// A count on the corner of the button.
     pub badge: Option<usize>,
+    /// What a press of the button acts on (the run or thread it was drawn for). A press whose
+    /// button was drawn for another target by the time the command is made is dropped.
+    pub target: Option<&'a str>,
 }
 
 /// A key of an element that a pane asks for.
@@ -505,6 +509,7 @@ pub fn button(ui: &mut Ui, spec: Button<'_>, size: egui::Vec2) -> bool {
         icon: spec.icon,
         danger: spec.danger,
         badge: spec.badge,
+        target: spec.target,
     })
 }
 
@@ -518,6 +523,7 @@ pub struct Button<'a> {
     pub icon: Option<Icon>,
     pub danger: bool,
     pub badge: Option<usize>,
+    pub target: Option<&'a str>,
 }
 
 /// The line height of the page's inputs, as a multiple of their font size.

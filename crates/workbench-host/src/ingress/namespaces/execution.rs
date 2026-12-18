@@ -37,6 +37,9 @@ impl CommandHost {
                             .map(|run| run.as_str().to_owned())
                             .collect(),
                     ),
+                    ObservedStop::AutomaticWakeFailure { execution } => {
+                        StopExpectation::AutomaticWakeFailure(execution.as_str().to_owned())
+                    }
                 },
             },
             ExecutionCommand::StopRun(stop) => HostCommand::StopRun {

@@ -155,6 +155,10 @@ pub struct Shared {
     /// The reason the core refused a Stop, kept across the session read that follows it so the
     /// window still says it once that session replaces the status (see `begin_session`).
     pub refusal_notice: Option<String>,
+    /// Why the core refused the last Stop (a changed target or a failed one), shown by the
+    /// one-column Web, which has no footer to say it. Kept across a new session; cleared by Dismiss,
+    /// by the next command and by a lost connection.
+    pub stop_notice: Option<String>,
     /// The last connection/session failure, shown only on hover until recovery.
     pub status_detail: Option<String>,
     /// Why the page in a browser has to be reloaded, while it does (see [`ReloadNotice`]).
@@ -321,6 +325,7 @@ impl Shared {
     /// a collapsed/minimized feature cannot retain core-derived bodies or textures.
     fn disconnect(&mut self) {
         self.refusal_notice = None;
+        self.stop_notice = None;
         for action in std::mem::take(&mut self.held_queries) {
             self.features.refuse(&action, "disconnected");
         }
@@ -2252,6 +2257,7 @@ impl CoreClientScreen {
                         selection: &selection,
                         connected: s.connected,
                         status: &s.status,
+                        stop_notice: s.stop_notice.as_deref(),
                         reload_notice: s.reload_notice,
                         missing,
                     },
@@ -2875,6 +2881,7 @@ fn apply_effect(
                 }
             }
             shell::Effect::Reveal(feature) => shared.features.reveal(feature),
+            shell::Effect::DismissStopNotice => shared.stop_notice = None,
             shell::Effect::Open(shell::CoreTab::Plan) => shell::focus_beside(
                 dock,
                 shell::CoreTab::Plan,
