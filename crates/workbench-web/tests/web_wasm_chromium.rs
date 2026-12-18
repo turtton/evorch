@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, watch};
 use workbench_authority::IngressContext;
 use workbench_protocol::envelope::{ReplyEnvelope, RequestEnvelope};
 use workbench_protocol::errors::WorkbenchError;
@@ -142,7 +142,24 @@ struct World {
 #[derive(Default)]
 struct Backend {
     world: Mutex<World>,
-    requests_changed: tokio::sync::Notify,
+    /// Notified after every change of `world` that a test waits for: a request is recorded, a
+    /// subscription is made.
+    requests_changed: Notify,
+}
+
+/// Waits until `done` holds, woken by `changed`, which the owner of the state notifies after each
+/// change. The notification is registered before `done` looks, so a change between the look and
+/// the wait is not lost.
+async fn wait_for_change(changed: &Notify, mut done: impl FnMut() -> bool) {
+    loop {
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if done() {
+            return;
+        }
+        notified.await;
+    }
 }
 
 impl Backend {
@@ -157,15 +174,7 @@ impl Backend {
     }
 
     async fn wait_for_requests(&self, what: &str, count: usize) {
-        loop {
-            let changed = self.requests_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.count(what) >= count {
-                return;
-            }
-            changed.await;
-        }
+        wait_for_change(&self.requests_changed, || self.count(what) >= count).await;
     }
 
     fn subscribes(&self) -> usize {
@@ -310,6 +319,7 @@ impl WorkbenchBackend for Backend {
                 .map(|after| serde_json::to_value(after).unwrap()),
             tx,
         });
+        self.requests_changed.notify_waiters();
         // The first read has a second page when the test wants it refused as stale.
         let more = world.expire_second_page;
         let mut started = json!({
@@ -350,7 +360,9 @@ window.__sse = [];
   const Native = window.EventSource, close = Native.prototype.close, seen = new Map();
   Native.prototype.close = function () {
     seen.get(this)?.closes.push(this.readyState);
-    return close.call(this);
+    const result = close.call(this);
+    window.dispatchEvent(new Event("evorch-test-state"));
+    return result;
   };
   window.EventSource = new Proxy(Native, {
     construct(target, args) {
@@ -364,7 +376,10 @@ window.__sse = [];
 })();
 "##;
 
-async fn launch_browser(profile: &std::path::Path) -> Browser {
+/// Launches the browser. The receiver turns `true` when the connection to it has ended (Chromium
+/// exited or crashed), which no wait of a test could otherwise tell from a wait for an event that
+/// is yet to come.
+async fn launch_browser(profile: &std::path::Path) -> (Browser, watch::Receiver<bool>) {
     let mut config = BrowserConfig::builder()
         .new_headless_mode()
         .user_data_dir(profile)
@@ -398,8 +413,12 @@ async fn launch_browser(profile: &std::path::Path) -> Browser {
     let (browser, mut handler) = Browser::launch(config.build().unwrap())
         .await
         .expect("launch Chrome or Chromium (set CHROME to its executable)");
-    tokio::spawn(async move { while handler.next().await.is_some() {} });
-    browser
+    let (gone_tx, gone) = watch::channel(false);
+    tokio::spawn(async move {
+        while handler.next().await.is_some() {}
+        let _ = gone_tx.send(true);
+    });
+    (browser, gone)
 }
 
 struct Fixture {
@@ -410,6 +429,7 @@ struct Fixture {
     base: String,
     dir: PathBuf,
     browser: Browser,
+    browser_gone: watch::Receiver<bool>,
     _profile: tempfile::TempDir,
 }
 
@@ -471,7 +491,7 @@ impl Fixture {
             }
         });
         let profile = tempfile::tempdir().unwrap();
-        let browser = launch_browser(profile.path()).await;
+        let (browser, browser_gone) = launch_browser(profile.path()).await;
         Self {
             backend,
             http,
@@ -480,6 +500,7 @@ impl Fixture {
             base,
             dir,
             browser,
+            browser_gone,
             _profile: profile,
         }
     }
@@ -523,28 +544,31 @@ impl Fixture {
             .expect("the glue file")
     }
 
+    /// Waits for a condition of the backend, which notifies each request and subscription it
+    /// records. There is no deadline: a condition that never comes is the runner's to end (the
+    /// slow-timeout of nextest), except that the browser going away is reported with what the
+    /// backend saw.
     async fn until(&self, what: &str, done: impl Fn(&Backend) -> bool) {
-        for _ in 0..600 {
-            if done(&self.backend) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut gone = self.browser_gone.clone();
+        tokio::select! {
+            () = wait_for_change(&self.backend.requests_changed, || done(&self.backend)) => {}
+            _ = gone.wait_for(|gone| *gone) => panic!(
+                "the browser went away before: {what}; requests: {:?}",
+                self.backend.world.lock().unwrap().requests
+            ),
         }
-        panic!(
-            "never happened: {what}; requests: {:?}",
-            self.backend.world.lock().unwrap().requests
-        );
     }
 
-    /// Waits for a condition of the HTTP log (what the adapter saw).
+    /// Waits for a condition of the HTTP log (what the adapter saw), which notifies each change.
     async fn until_http(&self, what: &str, done: impl Fn(&HttpLog) -> bool) {
-        for _ in 0..600 {
-            if done(&self.http) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut gone = self.browser_gone.clone();
+        tokio::select! {
+            () = wait_for_change(&self.http.1, || done(&self.http)) => {}
+            _ = gone.wait_for(|gone| *gone) => panic!(
+                "the browser went away before: {what}; http: {:?}",
+                self.http.all()
+            ),
         }
-        panic!("never happened: {what}; http: {:?}", self.http.all());
     }
 
     async fn shutdown(self) {
@@ -577,8 +601,9 @@ struct Seen {
     end: Option<End>,
 }
 
+/// What the adapter saw, and a notification for each change of it.
 #[derive(Default)]
-struct HttpLog(Mutex<Vec<Seen>>);
+struct HttpLog(Mutex<Vec<Seen>>, Notify);
 
 impl HttpLog {
     fn all(&self) -> Vec<Seen> {
@@ -607,6 +632,7 @@ impl HttpLog {
 
     fn update(&self, index: usize, change: impl FnOnce(&mut Seen)) {
         change(&mut self.0.lock().unwrap()[index]);
+        self.1.notify_waiters();
     }
 }
 
@@ -682,7 +708,10 @@ fn begin(log: &HttpLog, request: &Request) -> usize {
         refusal: None,
         end: None,
     });
-    seen.len() - 1
+    let index = seen.len() - 1;
+    drop(seen);
+    log.1.notify_waiters();
+    index
 }
 
 async fn record(State(log): State<Arc<HttpLog>>, request: Request, next: Next) -> Response {
@@ -796,17 +825,40 @@ async fn first_draw(page: &Page) -> Value {
         .unwrap()
 }
 
+/// Counts the draw calls on the canvas in `window.__canvasDraws` and announces each one with
+/// `evorch-test-state`, so that a test waits for the next picture instead of polling for it.
+const COUNT_DRAWS: &str = r##"
+window.__canvasDraws = 0;
+for (const Kind of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+  if (!Kind) continue;
+  for (const name of ["drawElements", "drawArrays"]) {
+    const native = Kind.prototype[name];
+    Kind.prototype[name] = function (...args) {
+      const result = native.apply(this, args);
+      if (this.canvas.id === "evorch-canvas") {
+        window.__canvasDraws++;
+        window.dispatchEvent(new Event("evorch-test-state"));
+      }
+      return result;
+    };
+  }
+}
+"##;
+
 /// Waits until the canvas of the page shows something: its screenshot is larger than that of the
-/// same page whose scripts did not run. Returns the two sizes.
+/// same page whose scripts did not run. Returns the two sizes. The page has [`COUNT_DRAWS`]
+/// installed: a screenshot that shows too little is taken again after the canvas draws again.
 async fn painted(browser: &Browser, base: &str, page: &Page) -> (usize, usize) {
     let empty = blank_size(browser, base).await;
-    let mut drawn = shot(page.clone()).await;
-    for _ in 0..100 {
+    let mut drawn;
+    loop {
+        // Counted before the screenshot, so that a draw during it is not missed.
+        let counted: u64 = js(page, "window.__canvasDraws").await;
+        drawn = shot(page.clone()).await;
         if drawn.len() > empty + empty / 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        drawn = shot(page.clone()).await;
+        wait_for_web_state(page, &format!("window.__canvasDraws > {counted}")).await;
     }
     if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
@@ -1041,13 +1093,14 @@ async fn the_product_core_serves_the_wasm_page_under_its_policy() {
     let core = ProductCore::start().await;
     let base = format!("http://{}", core.address);
     let profile = tempfile::tempdir().unwrap();
-    let browser = launch_browser(profile.path()).await;
+    let (browser, _gone) = launch_browser(profile.path()).await;
     let started = std::time::Instant::now();
     let page = browser.new_page("about:blank").await.unwrap();
     page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(COUNT_DRAWS).await.unwrap();
     page.goto(format!("{base}/")).await.unwrap();
     let (drawn, empty) = painted(&browser, &base, &page).await;
-    // Navigation to the first frame on loopback (polled every 100 ms), for the size report.
+    // Navigation to the first frame on loopback, for the size report.
     eprintln!(
         "wasm page of the product core: first frame after {} ms",
         started.elapsed().as_millis()
@@ -1121,40 +1174,24 @@ async fn sources(page: &Page) -> Vec<(usize, u64)> {
 
 /// Waits until the first event source was closed by the client.
 async fn until_first_source_closed(page: &Page) {
-    for _ in 0..100 {
-        if sources(page)
-            .await
-            .first()
-            .is_some_and(|(closes, state)| *closes >= 1 && *state == 2)
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!(
-        "the client never closed its first event source: {:?}",
-        sources(page).await
-    );
+    until_js(
+        page,
+        "the client closes its first event source",
+        "window.__sse[0] !== undefined && window.__sse[0].closes.length >= 1
+            && window.__sse[0].state() === 2",
+    )
+    .await;
 }
 
 /// Waits until the page has installed a session. An action made before is refused and its input
 /// kept, so a message is sent only after this.
 async fn until_connected(page: &Page, glue: &str) {
-    for _ in 0..100 {
-        let connected = page
-            .evaluate(format!(
-                r#"import("./{glue}").then((ui) => ui.is_connected())"#
-            ))
-            .await
-            .unwrap()
-            .into_value::<bool>()
-            .unwrap();
-        if connected {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the page never installed a session");
+    settle(
+        page,
+        "the page installs a session",
+        &format!(r#"import("./{glue}").then((ui) => ({WAIT_IN_PAGE})(() => ui.is_connected()))"#),
+    )
+    .await;
 }
 
 /// The sources of the page are the requests of the stream, and only the first was closed.
@@ -1477,28 +1514,89 @@ async fn until_send_is_on(page: &Page) {
     .await;
 }
 
-async fn until_js(page: &Page, what: &str, expression: &str) {
-    for _ in 0..300 {
-        if page
-            .evaluate(expression)
-            .await
-            .ok()
-            .and_then(|v| v.into_value::<bool>().ok())
-            == Some(true)
-        {
-            return;
+/// A function of the page that takes `check`, a function that says whether the awaited state is
+/// there, and returns a promise that is resolved once it is. `check` is tried at once and then
+/// whenever the page announces a change: a mutation of the document, an input, focus, scroll or
+/// resize event, the viewport changing, the address changing, a test probe's `evorch-test-state`,
+/// and each animation frame, because a script's write to a property (a field's `value`, a
+/// `scrollTop`) is announced by none of the others. A `check` that throws has not held yet.
+const WAIT_IN_PAGE: &str = r##"(check) => new Promise((resolve) => {
+    let finished = false, frame = 0;
+    const holds = () => { try { return check() === true; } catch { return false; } };
+    const listeners = [[window, ["input", "change", "focusin", "focusout", "scroll", "resize",
+        "popstate", "hashchange", "storage", "visibilitychange", "evorch-test-state"]],
+        [window.visualViewport, ["resize", "scroll"]], [window.navigation, ["currententrychange"]]]
+        .filter(([target]) => target);
+    const test = () => {
+        if (finished || !holds()) return;
+        finished = true;
+        observer.disconnect();
+        cancelAnimationFrame(frame);
+        for (const [target, names] of listeners) {
+            for (const name of names) target.removeEventListener(name, test, true);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        resolve(true);
+    };
+    const observer = new MutationObserver(test);
+    observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    for (const [target, names] of listeners) {
+        for (const name of names) target.addEventListener(name, test, true);
     }
-    let state: Value = js(
+    const tick = () => { test(); if (!finished) frame = requestAnimationFrame(tick); };
+    tick();
+})"##;
+
+/// Evaluates `promise`, an expression of a promise that settles when the awaited state is there
+/// (see [`WAIT_IN_PAGE`]), and returns when it does. There is no deadline: a state that never comes
+/// is the runner's to end (the slow-timeout of nextest). A page that navigates meanwhile is waited
+/// on in its new document. Any other failure of the evaluation (the page crashed or was closed) is
+/// reported with the state of the page.
+async fn settle(page: &Page, what: &str, promise: &str) {
+    loop {
+        let evaluated = page
+            .evaluate_expression(
+                EvaluateParams::builder()
+                    .expression(promise)
+                    .await_promise(true)
+                    .return_by_value(true)
+                    .build()
+                    .unwrap(),
+            )
+            .await;
+        let Err(error) = evaluated else { return };
+        let reason = error.to_string();
+        if reason.contains("navigated")
+            || reason.contains("destroyed")
+            || reason.contains("Cannot find context")
+        {
+            let _ = page.wait_for_navigation().await;
+            continue;
+        }
+        let state = page
+            .evaluate(
+                r#"({problems: window.__problems, glError: window.__glError,
+                    sources: window.__sse?.map((e) => ({closes: e.closes.length, state: e.state()})),
+                    active: document.activeElement.outerHTML.slice(0, 120),
+                    elements: [...document.querySelectorAll("[data-evorch-field],[data-evorch-button]")]
+                      .map((e) => `${e.dataset.evorchField ?? e.dataset.evorchButton}:${getComputedStyle(e).display}`)})"#,
+            )
+            .await
+            .map_or_else(
+                |error| format!("unreadable: {error}"),
+                |state| state.value().map_or_else(String::new, ToString::to_string),
+            );
+        panic!("never happened: {what}: {promise}; failed: {reason}; page: {state}");
+    }
+}
+
+/// Waits until `expression` is true in the page (see [`WAIT_IN_PAGE`] for what wakes the check).
+async fn until_js(page: &Page, what: &str, expression: &str) {
+    settle(
         page,
-        r#"({problems: window.__problems, glError: window.__glError,
-            active: document.activeElement.outerHTML.slice(0, 120),
-            elements: [...document.querySelectorAll("[data-evorch-field],[data-evorch-button]")]
-              .map((e) => `${e.dataset.evorchField ?? e.dataset.evorchButton}:${getComputedStyle(e).display}`)})"#,
+        what,
+        &format!("({WAIT_IN_PAGE})(() => ({expression}))"),
     )
     .await;
-    panic!("never happened: {what}: {expression}; page: {state}");
 }
 
 /// The element of the page that stands for field `key`, as a selector.
