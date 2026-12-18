@@ -141,7 +141,9 @@ impl ProtocolVersion {
     /// Version 58 adds `LaneManagementAction::Move`, `LaneManagementState::lead_execution`,
     /// `LanesQuery::GetThreadLaneManagement` and four `LaneManagementError` values, which an earlier
     /// peer cannot decode (it denies unknown variants and fields).
-    pub const CURRENT: Self = Self(58);
+    /// Version 59 adds the settings command `save_resident_session_limit` and `SettingsSnapshot::resident_sessions`,
+    /// which an earlier peer cannot decode (it denies unknown variants and fields).
+    pub const CURRENT: Self = Self(59);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

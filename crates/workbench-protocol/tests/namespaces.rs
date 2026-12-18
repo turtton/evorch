@@ -541,9 +541,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // refuses a version 56 core at the handshake.
 // Version 58 added the lane Move action, the lead execution state and the thread-keyed lane management query,
 // which a version 56 or 57 peer cannot decode, so a version 58 client refuses a version 57 core at the handshake.
+// Version 59 added the settings command `save_resident_session_limit` and `SettingsSnapshot::resident_sessions`, which a
+// version 58 peer cannot decode, so a version 59 client refuses a version 58 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(58));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(59));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -603,6 +605,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(55),
         ProtocolVersion(56),
         ProtocolVersion(57),
+        ProtocolVersion(58),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

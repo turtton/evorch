@@ -55,6 +55,7 @@ mod provider_form;
 mod provider_policy;
 mod providers;
 mod request_limit;
+mod resident_limit;
 mod roles;
 mod routing;
 mod rows;
@@ -175,6 +176,8 @@ pub struct SettingsFeature {
     provider_saving: Option<PendingProviderSave>,
     /// The Max concurrent requests field of the selected provider the form cannot write back.
     limit_edit: Option<request_limit::LimitEdit>,
+    /// The Max resident sessions field, shown in the form of each Agent SDK profile.
+    resident_edit: Option<resident_limit::ResidentEdit>,
     /// A provider save that worked, until a snapshot asked after it arrives.
     saved_write: Option<SavedWrite>,
     form_serial: u64,
@@ -237,6 +240,7 @@ impl Default for SettingsFeature {
             form: None,
             provider_saving: None,
             limit_edit: None,
+            resident_edit: None,
             saved_write: None,
             form_serial: 0,
             features: FeatureOptions::default(),
@@ -436,6 +440,7 @@ impl SettingsFeature {
         self.confirm_delete = None;
         self.confirm_close = false;
         self.limit_edit = None;
+        self.resident_edit = None;
         // Typed and not saved in Compaction is dropped with the modal: the next one is made from
         // the saved values. A save still running keeps the draft its answer is for.
         self.compaction_close();
@@ -488,6 +493,7 @@ impl SettingsFeature {
         self.saving.remove(id);
         self.quiet_refreshes.remove(id);
         self.finish_request_limit_save(id, false);
+        self.finish_resident_limit_save(id, false);
         self.provider_quoted.remove(id);
         if let Some((epoch, save)) = self.modal_saves.remove(id)
             && epoch == self.modal_epoch
@@ -620,6 +626,7 @@ impl SettingsFeature {
                 .is_some_and(|save| save.id == id && save.with_sign_in);
             self.finish_provider_save(&id, state == OperationState::Ready, revision.clone());
             self.finish_request_limit_save(&id, state == OperationState::Ready);
+            self.finish_resident_limit_save(&id, revision.is_some());
         }
         match state {
             OperationState::Pending => {}
@@ -632,6 +639,9 @@ impl SettingsFeature {
                         std::mem::take(&mut self.status)
                     }
                     (SettingsOperationKind::Refresh, _) => String::new(),
+                    (SettingsOperationKind::SaveResidentSessionLimit, None) => {
+                        "Session limit saved and applied to the running core.".into()
+                    }
                     (_, Some(_)) if current_save.is_some() => String::new(),
                     (_, Some(save)) => save.job.notice(),
                     (
@@ -675,6 +685,15 @@ impl SettingsFeature {
             }
             OperationState::Failed { code } => {
                 self.status = match message.as_deref() {
+                    // The file holds the limit; only applying it failed, and a reload retries.
+                    _ if kind == SettingsOperationKind::SaveResidentSessionLimit
+                        && revision.is_some() =>
+                    {
+                        let why = message.as_deref().unwrap_or_default();
+                        format!(
+                            "The session limit was saved, but applying it failed: {why} Reload models to try again."
+                        )
+                    }
                     // The core words why it does not keep the sign-in the save named.
                     Some(said) if sign_in_save && code != ErrorCode::StaleRevision => {
                         said.to_owned()
@@ -784,6 +803,10 @@ impl SettingsFeature {
                     .insert(id.clone(), delete.expected_revision.clone());
             }
             SettingsCommand::SaveProviderRequestLimit(save) => {
+                self.provider_quoted
+                    .insert(id.clone(), save.expected_revision.clone());
+            }
+            SettingsCommand::SaveResidentSessionLimit(save) => {
                 self.provider_quoted
                     .insert(id.clone(), save.expected_revision.clone());
             }
@@ -1041,6 +1064,7 @@ impl Feature for SettingsFeature {
                         }
                         self.finish_provider_save(&id, false, None);
                         self.finish_request_limit_save(&id, false);
+                        self.finish_resident_limit_save(&id, false);
                     }
                 }
             },

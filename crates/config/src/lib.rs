@@ -30,6 +30,7 @@ mod save_codex;
 mod save_context;
 mod save_discord;
 mod save_feature_settings;
+mod save_resident;
 mod save_role_profiles;
 mod save_routing;
 mod save_sandbox;

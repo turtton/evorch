@@ -61,6 +61,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "save_document",
     "save_provider",
     "save_provider_request_limit",
+    "save_resident_session_limit",
     "delete_provider",
     "reload_models",
     "save_feature_settings",
@@ -415,6 +416,27 @@ pub struct SettingsSnapshot {
     /// bounded, secret-free sentences, kept apart from `problem`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_notices: Vec<String>,
+    /// The core-wide limit on resident Claude Agent SDK sessions. `None` when no saved profile
+    /// runs on the Agent SDK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_sessions: Option<ResidentSessionsView>,
+}
+
+/// The limit on resident Claude Agent SDK sessions: the value the saved file gives and the one
+/// the running core uses, which differ after a save until the models are reloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentSessionsView {
+    /// The limit the saved file gives: the value a profile sets, else the default (10).
+    pub saved: u32,
+    /// The limit the running core uses, read when the snapshot is answered. `None`: cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<u32>,
+    /// The profiles that set the limit in the saved file; saving changes each of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_by: Vec<String>,
+    /// The saved profiles that run on the Agent SDK and so share the limit.
+    pub profiles: Vec<String>,
 }
 
 impl SettingsSnapshot {
@@ -432,6 +454,7 @@ pub enum SettingsOperationKind {
     SaveDocument,
     SaveProvider,
     SaveProviderRequestLimit,
+    SaveResidentSessionLimit,
     DeleteProvider,
     ReloadModels,
     SaveFeatureSettings,
@@ -458,7 +481,7 @@ pub struct SettingsOperationView {
     pub operation: OperationView,
     pub kind: SettingsOperationKind,
     /// The revision a `Ready` save wrote (`reload_models`: the one it applied).
-    /// On a failed `resolve_initial_routing`, present only if the file was already written.
+    /// On a failed `resolve_initial_routing` or `save_resident_session_limit`, present only if the file was already written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<SettingsRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1007,6 +1030,31 @@ fn check_request_limit(limit: Option<u32>) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Set the limit on resident Claude Agent SDK sessions (one value for the whole core) and apply
+/// it: the file is written, then the models are reloaded, in one operation. The reload applies
+/// the whole saved file, other saved changes included. A limit the saved configuration already
+/// has writes nothing (the reload still runs when the saved file is not applied). `revision` of
+/// a failed operation is present only when this operation wrote the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveResidentSessionLimit {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub max_resident_sessions: u32,
+}
+
+impl SaveResidentSessionLimit {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if self.max_resident_sessions == 0 {
+            return Err(invalid(
+                "max_resident_sessions",
+                "must be a positive whole number",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteProvider {
@@ -1036,6 +1084,7 @@ pub enum SettingsCommand {
     SaveDocument(SaveDocument),
     SaveProvider(Box<SaveProvider>),
     SaveProviderRequestLimit(SaveProviderRequestLimit),
+    SaveResidentSessionLimit(SaveResidentSessionLimit),
     DeleteProvider(DeleteProvider),
     ReloadModels(ReloadModels),
     SaveFeatureSettings(SaveFeatureSettings),
@@ -1065,6 +1114,7 @@ impl SettingsCommand {
             Self::SaveDocument(c) => &c.operation_id,
             Self::SaveProvider(c) => &c.operation_id,
             Self::SaveProviderRequestLimit(c) => &c.operation_id,
+            Self::SaveResidentSessionLimit(c) => &c.operation_id,
             Self::DeleteProvider(c) => &c.operation_id,
             Self::ReloadModels(c) => &c.operation_id,
             Self::SaveFeatureSettings(c) => &c.operation_id,
@@ -1089,6 +1139,7 @@ impl SettingsCommand {
             Self::SaveDocument(_) => SettingsOperationKind::SaveDocument,
             Self::SaveProvider(_) => SettingsOperationKind::SaveProvider,
             Self::SaveProviderRequestLimit(_) => SettingsOperationKind::SaveProviderRequestLimit,
+            Self::SaveResidentSessionLimit(_) => SettingsOperationKind::SaveResidentSessionLimit,
             Self::DeleteProvider(_) => SettingsOperationKind::DeleteProvider,
             Self::ReloadModels(_) => SettingsOperationKind::ReloadModels,
             Self::SaveFeatureSettings(_) => SettingsOperationKind::SaveFeatureSettings,
@@ -1126,6 +1177,7 @@ impl SettingsCommand {
                 c.validate()
             }
             Self::SaveProviderRequestLimit(c) => c.validate(),
+            Self::SaveResidentSessionLimit(c) => c.validate(),
             Self::DeleteProvider(c) => check_line("name", &c.name, MAX_NAME_BYTES, false),
             Self::SaveFeatureSettings(c) => c.changes.validate(),
             Self::FetchProviderModels(c) => c.validate(),
@@ -1422,6 +1474,27 @@ impl SettingsReply {
                 for notice in &snapshot.include_notices {
                     check_line("include_notice", notice, MAX_INCLUDE_NOTICE_BYTES, false)?;
                 }
+                if let Some(resident) = &snapshot.resident_sessions {
+                    if resident.saved == 0 || resident.running == Some(0) {
+                        return Err(invalid(
+                            "resident_sessions",
+                            "a session limit is a positive whole number",
+                        ));
+                    }
+                    check_count(
+                        "resident_sessions.profiles",
+                        resident.profiles.len(),
+                        MAX_PROVIDERS,
+                    )?;
+                    check_count(
+                        "resident_sessions.set_by",
+                        resident.set_by.len(),
+                        MAX_PROVIDERS,
+                    )?;
+                    for name in resident.profiles.iter().chain(&resident.set_by) {
+                        check_line("resident_sessions.name", name, MAX_NAME_BYTES, false)?;
+                    }
+                }
                 check_count(
                     "provider_templates",
                     snapshot.provider_templates.len(),
@@ -1604,6 +1677,7 @@ mod tests {
         let revision = SettingsRevision::from_bytes(&[0x22; 32]);
         let unknown = SettingsSnapshot {
             include_notices: Vec::new(),
+            resident_sessions: None,
             revision: revision.clone(),
             applied_revision: None,
             apply_failure: Some("a project did not load".into()),
@@ -1623,6 +1697,7 @@ mod tests {
 
         let known = SettingsSnapshot {
             include_notices: Vec::new(),
+            resident_sessions: None,
             applied_revision: Some(revision.clone()),
             apply_failure: None,
             ..unknown
@@ -1642,6 +1717,47 @@ mod tests {
             serde_json::from_value::<SettingsEvent>(wire).unwrap(),
             event
         );
+    }
+
+    // Given: the session-limit command and snapshot view
+    // When: a zero limit is sent, or a snapshot carries a zero saved or running limit
+    // Then: the command and the reply are refused, and positive values are accepted
+    #[test]
+    fn a_resident_session_limit_is_a_positive_whole_number() {
+        let save = |limit| {
+            SettingsCommand::SaveResidentSessionLimit(SaveResidentSessionLimit {
+                operation_id: OperationId::new("op").unwrap(),
+                expected_revision: SettingsRevision::from_bytes(&[0; 32]),
+                max_resident_sessions: limit,
+            })
+        };
+        assert!(save(0).validate().is_err());
+        assert!(save(1).validate().is_ok());
+        assert!(save(u32::MAX).validate().is_ok());
+
+        let reply = |saved, running| {
+            SettingsReply::Settings(Box::new(SettingsSnapshot {
+                revision: SettingsRevision::from_bytes(&[1; 32]),
+                applied_revision: None,
+                apply_failure: None,
+                document: String::new(),
+                providers: vec![],
+                provider_templates: vec![],
+                problem: None,
+                include_notices: vec![],
+                resident_sessions: Some(ResidentSessionsView {
+                    saved,
+                    running,
+                    set_by: vec![],
+                    profiles: vec!["claude".into()],
+                }),
+            }))
+        };
+        let limits = WireLimits::default();
+        assert!(reply(4, Some(10)).validate(&limits).is_ok());
+        assert!(reply(4, None).validate(&limits).is_ok());
+        assert!(reply(0, Some(10)).validate(&limits).is_err());
+        assert!(reply(4, Some(0)).validate(&limits).is_err());
     }
 
     #[test]

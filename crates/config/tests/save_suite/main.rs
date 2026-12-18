@@ -12,6 +12,7 @@ mod save_feature_settings;
 mod save_model_attributes;
 mod save_model_kinds;
 mod save_provider;
+mod save_resident_sessions;
 mod save_routing;
 mod save_routing_and_agents;
 mod save_scope_callers;
