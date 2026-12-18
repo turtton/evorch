@@ -7,7 +7,7 @@ use super::quota_stop::{review, reviewer_model, rule};
 use super::*;
 use crate::{ProviderCapacity, SdkFirstRequest};
 
-fn verified(model: &mut RoutedModel) {
+pub(super) fn verified(model: &mut RoutedModel) {
     model.verification = tokio::sync::OnceCell::new_with(Some(
         model
             .providers
@@ -17,13 +17,13 @@ fn verified(model: &mut RoutedModel) {
     ));
 }
 
-fn on_sdk(model: &mut RoutedModel, profile: &str) {
+pub(super) fn on_sdk(model: &mut RoutedModel, profile: &str) {
     let profile = &mut model.providers.get_mut(profile).unwrap().profile;
     profile.new_run_backend = Some(config::SubscriptionBackend::AgentSdk);
     profile.backend_explicit = true;
 }
 
-fn invocation(run: &str) -> AgentInvocationContext {
+pub(super) fn invocation(run: &str) -> AgentInvocationContext {
     AgentInvocationContext {
         run_id: run.to_owned(),
         purpose: event_bus::RequestPurpose::Agent,
@@ -31,7 +31,7 @@ fn invocation(run: &str) -> AgentInvocationContext {
     }
 }
 
-fn work() -> Vec<Message> {
+pub(super) fn work() -> Vec<Message> {
     vec![Message {
         role: MessageRole::User,
         content: vec![ContentBlock::Text {
@@ -48,7 +48,7 @@ fn route(index: usize) -> routing::ResolvedRoute {
     }
 }
 
-fn cool_down(model: &RoutedModel, run: &str, index: usize) {
+pub(super) fn cool_down(model: &RoutedModel, run: &str, index: usize) {
     model.record_cooldown(
         &route(index),
         routing::FailureKind::Quota,
@@ -59,7 +59,7 @@ fn cool_down(model: &RoutedModel, run: &str, index: usize) {
 }
 
 /// What a run's records say of where it stands: its pins and the backend it was recorded on.
-fn records(model: &RoutedModel, run: &str) -> String {
+pub(super) fn records(model: &RoutedModel, run: &str) -> String {
     format!("{:?}", model.route_pins(run))
 }
 
@@ -228,6 +228,7 @@ async fn a_recovered_first_request_is_sent_only_as_it_was_prepared() {
                     &crate::ResponsesReplayState::default(),
                     None,
                     first.as_ref(),
+                    &crate::MainCall::default(),
                 )
                 .await
         }
@@ -327,6 +328,7 @@ async fn a_recovered_first_request_never_reaches_another_backend() {
             &crate::ResponsesReplayState::default(),
             None,
             Some(&first),
+            &crate::MainCall::default(),
         )
         .await
         .unwrap_err()

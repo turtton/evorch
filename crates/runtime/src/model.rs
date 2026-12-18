@@ -144,6 +144,86 @@ pub struct SdkBoundaryRequest<'a> {
     pub recovery: bool,
 }
 
+/// Whether anything of a main call's invocation was put on the wire. `Unknown` for a model that
+/// does not report it (nothing is then assumed); `Unsent` from the start of a routed invocation
+/// until the moment right before `structured::send`; `Sent` from then on, never again `Unsent`.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct SendMark(std::sync::atomic::AtomicU8);
+
+impl SendMark {
+    const UNSENT: u8 = 1;
+    const SENT: u8 = 2;
+
+    /// The routed invocation began and nothing was sent yet.
+    pub fn mark_unsent(&self) {
+        self.0
+            .fetch_max(Self::UNSENT, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The request is about to be put on the wire. Irreversible.
+    pub fn mark_sent(&self) {
+        self.0
+            .fetch_max(Self::SENT, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A routed invocation that sent nothing: the only state in which the run's "a provider
+    /// request started" flag may be restored.
+    pub fn unsent(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::UNSENT
+    }
+}
+
+/// Resolves while the run's quiesce coordinator wants an acknowledgement from the run, so that a
+/// request that waits for a resident SDK place can leave the wait (see
+/// `compose::resident_launch`). Never resolves for a call that cannot withdraw.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ResidentYield(
+    std::sync::Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>,
+);
+
+impl ResidentYield {
+    /// A yield that resolves when the future `signal` makes returns.
+    pub fn new<F, Fut>(signal: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self(std::sync::Arc::new(move || Box::pin(signal())))
+    }
+
+    /// Resolves when an acknowledgement is wanted from the run.
+    pub async fn requested(&self) {
+        (self.0)().await;
+    }
+}
+
+impl std::fmt::Debug for ResidentYield {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResidentYield")
+    }
+}
+
+/// What a run's main model call tells the routed model that serves it. Not part of any request:
+/// it never reaches a provider.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct MainCall {
+    /// Set only when the call may leave a wait for a resident SDK place (not a release round, not
+    /// a recovered request).
+    pub resident_yield: Option<ResidentYield>,
+    /// Whether anything of the invocation was sent.
+    pub send: SendMark,
+}
+
+impl MainCall {
+    /// Whether the invocation was routed and nothing of it was sent.
+    pub fn unsent(&self) -> bool {
+        self.send.unsent()
+    }
+}
+
 /// What the first request after a completed summary boundary (B) must be, for the session that
 /// the boundary was staged for to be the one that answers it: the route and the settings that
 /// the session's identity is made of, and the tools it was given.
@@ -363,7 +443,8 @@ pub trait AgentModel: Send + Sync {
     }
 
     /// [`Self::complete_streaming_with_replay`] for a request that may hold the slot chosen
-    /// with it. The default frees the slot and sends through the existing method.
+    /// with it. The default frees the slot and sends through the existing method, and leaves
+    /// `call` as it is: a model that does not report it keeps the send mark `Unknown`.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     async fn complete_streaming_with_replay_reserved(
@@ -376,6 +457,7 @@ pub trait AgentModel: Send + Sync {
         replay: &crate::ResponsesReplayState,
         reservation: Option<crate::ProviderReservation>,
         first: Option<&SdkFirstRequest>,
+        _call: &MainCall,
     ) -> Result<ChatResponse, RuntimeError> {
         drop(reservation);
         if first.is_some() {

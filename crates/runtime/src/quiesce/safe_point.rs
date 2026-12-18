@@ -72,14 +72,7 @@ impl LoopState {
                     .checkpoint_gate
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let generation = {
-                    let inner = runtime.shared.quiesce.lock();
-                    (inner.requested
-                        && !inner.cancelling
-                        && !inner.shutting_down
-                        && !matches!(inner.phase, QuiesceState::Failed { .. }))
-                    .then_some(inner.generation)
-                };
+                let generation = runtime.shared.quiesce.ack_generation();
                 if let Some(generation) = generation
                     && !runtime
                         .shared

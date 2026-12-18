@@ -78,6 +78,7 @@ impl AgentModel for DelegateSwapModel {
         replay: &runtime::ResponsesReplayState,
         reservation: Option<runtime::ProviderReservation>,
         first: Option<&runtime::SdkFirstRequest>,
+        call: &runtime::MainCall,
     ) -> Result<ChatResponse, RuntimeError> {
         let tools = self.tools(tools);
         self.inner
@@ -90,6 +91,7 @@ impl AgentModel for DelegateSwapModel {
                 replay,
                 reservation,
                 first,
+                call,
             )
             .await
     }

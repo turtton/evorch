@@ -28,6 +28,24 @@ pub(super) struct GateModel {
     pub(super) gate_prepare: std::sync::atomic::AtomicBool,
     pub(super) prepare_entered: Notify,
     pub(super) prepare_release: Semaphore,
+    /// What the next main calls do, in order, before the model answers as it always does.
+    pub(super) script: Mutex<std::collections::VecDeque<ScriptStep>>,
+    /// Signalled when a scripted call waits for a place.
+    pub(super) script_entered: Notify,
+    /// Route pins the model reports for every run.
+    pub(super) pins: Mutex<Vec<crate::RoutePinRecord>>,
+}
+
+/// One scripted main call of [`GateModel`].
+pub(super) enum ScriptStep {
+    /// A routed call that asks the loop to switch before it sent anything.
+    SwitchUnsent,
+    /// A routed call that sent its request, stored its input, and asks the loop to switch.
+    SwitchSent,
+    /// A routed call that waits for a resident place until its yield fires, then leaves.
+    Wait,
+    /// A routed call that wrote a route pin and goes on to answer.
+    Pin,
 }
 #[async_trait::async_trait]
 impl AgentModel for GateModel {
@@ -97,6 +115,62 @@ impl AgentModel for GateModel {
     fn checkpoint_provider_input(&self, _: &str) -> Option<ProviderInput> {
         self.input.lock().unwrap().clone()
     }
+    fn route_pins(&self, _: &str) -> Vec<crate::RoutePinRecord> {
+        self.pins.lock().unwrap().clone()
+    }
+    async fn complete_streaming_with_replay_reserved(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        _: &EventBus,
+        _: &crate::ResponsesReplayState,
+        reservation: Option<crate::ProviderReservation>,
+        _: Option<&crate::SdkFirstRequest>,
+        call: &crate::MainCall,
+    ) -> Result<ChatResponse, RuntimeError> {
+        drop(reservation);
+        let step = self.script.lock().unwrap().pop_front();
+        let Some(step) = step else {
+            return self.complete(invocation, role, messages, tools).await;
+        };
+        call.send.mark_unsent();
+        let switch = || RuntimeError::ModelSwitch {
+            selected: "test/test".into(),
+            resummarize: false,
+            member: None,
+            last_failure: None,
+        };
+        match step {
+            ScriptStep::SwitchUnsent => Err(switch()),
+            ScriptStep::SwitchSent => {
+                call.send.mark_sent();
+                self.record_input(invocation, messages, tools);
+                Err(switch())
+            }
+            ScriptStep::Wait => {
+                self.script_entered.notify_one();
+                let resident_yield = call
+                    .resident_yield
+                    .as_ref()
+                    .expect("a main call that may withdraw");
+                resident_yield.requested().await;
+                Err(RuntimeError::ResidentWithdrawn)
+            }
+            ScriptStep::Pin => {
+                call.send.mark_sent();
+                self.pins.lock().unwrap().push(crate::RoutePinRecord {
+                    chain: "chain".into(),
+                    position: 0,
+                    profile: "test".into(),
+                    model: "test".into(),
+                    attributes: config::ModelAttributes::default(),
+                });
+                self.complete(invocation, role, messages, tools).await
+            }
+        }
+    }
     async fn complete(
         &self,
         invocation: &AgentInvocationContext,
@@ -105,28 +179,7 @@ impl AgentModel for GateModel {
         tools: &[ToolSpec],
     ) -> Result<ChatResponse, RuntimeError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        *self.input.lock().unwrap() = Some(ProviderInput {
-            profile: "test".into(),
-            protocol: model::ApiProtocol::OpenAiCompletions,
-            edit_tool: config::EditToolConfig::Edit,
-            affinity_key: invocation.run_id.clone(),
-            replay: None,
-            request: ChatRequest {
-                sdk_boundary: None,
-                model: "test".into(),
-                messages: messages.to_vec(),
-                tools: tools.to_vec(),
-                tool_choice: None,
-                temperature: None,
-                max_tokens: None,
-                reasoning_effort: None,
-                service_tier: None,
-                output_schema: None,
-                observation: None,
-                responses_replay: None,
-                access_program: None,
-            },
-        });
+        self.record_input(invocation, messages, tools);
         self.entered.notify_one();
         self.release.acquire().await.unwrap().forget();
         Ok(ChatResponse {
@@ -180,6 +233,37 @@ impl Tool for GateRead {
     }
 }
 impl GateModel {
+    /// What the provider's request stored for the checkpoint, as a sent request would.
+    fn record_input(
+        &self,
+        invocation: &AgentInvocationContext,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) {
+        *self.input.lock().unwrap() = Some(ProviderInput {
+            profile: "test".into(),
+            protocol: model::ApiProtocol::OpenAiCompletions,
+            edit_tool: config::EditToolConfig::Edit,
+            affinity_key: invocation.run_id.clone(),
+            replay: None,
+            request: ChatRequest {
+                sdk_boundary: None,
+                model: "test".into(),
+                messages: messages.to_vec(),
+                tools: tools.to_vec(),
+                tool_choice: None,
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                service_tier: None,
+                output_schema: None,
+                observation: None,
+                responses_replay: None,
+                access_program: None,
+            },
+        });
+    }
+
     pub(super) fn new(admission: bool, count: usize) -> Self {
         Self {
             admission,
@@ -196,6 +280,9 @@ impl GateModel {
             gate_prepare: std::sync::atomic::AtomicBool::new(false),
             prepare_entered: Notify::new(),
             prepare_release: Semaphore::new(0),
+            script: Mutex::default(),
+            script_entered: Notify::new(),
+            pins: Mutex::default(),
         }
     }
 }
