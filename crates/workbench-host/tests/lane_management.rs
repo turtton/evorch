@@ -828,10 +828,11 @@ async fn a_lane_is_moved_over_the_wire_only_by_a_person_and_a_running_lead_only_
 
 // Given: a lane whose saved row cannot be read
 // When: its management state is asked for by lane and by thread
-// Then: both are told apart from a database that is momentarily unavailable
+// Then: both, and the move command, are told apart from a database that is momentarily
+//       unavailable
 #[tokio::test]
 async fn an_unreadable_lane_row_is_reported_as_unreadable_not_unavailable() {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
     f.storage
         .handle()
         .lane(&f.lane.lane_id)
@@ -857,5 +858,17 @@ async fn an_unreadable_lane_row_is_reported_as_unreadable_not_unavailable() {
         )
         .unwrap_err();
     assert_eq!(by_lane.message, "lane_records_unreadable");
+    // The command that would move it reads the row the same way.
+    let target = f.second_lead().await;
+    let moved = f
+        .host
+        .handle_command(
+            f.move_command("unreadable-move", target, Some("lead")),
+            common::web(),
+        )
+        .unwrap_err();
+    assert_eq!(moved.message, "lane_records_unreadable");
+    f.runtime.cancel(target).unwrap();
+    f.runtime.wait(target).await.unwrap();
     f.stop().await;
 }

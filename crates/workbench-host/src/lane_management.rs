@@ -63,7 +63,16 @@ impl HumanLaneManagement {
         request: rt::LaneManagementRequest,
         guard: Option<rt::LaneAttachGuard>,
     ) -> Result<rt::LaneManagementOutcome, WorkbenchError> {
-        read_lane(&self.runtime, &request.lane_id)?;
+        if matches!(
+            request.action,
+            rt::LaneManagementAction::Move { .. } | rt::LaneManagementAction::Reattach { .. }
+        ) {
+            // The two that give a lane a lead tell an unreadable lane row from a database
+            // that is momentarily unavailable; every other action reads it as before.
+            read_lane_classified(&self.runtime, |db| db.lane(&request.lane_id))?;
+        } else {
+            read_lane(&self.runtime, &request.lane_id)?;
+        }
         self.runtime
             .manage_lane_from_host(rt::LaneHumanContext, request, guard)
             .map_err(|e| failure(e.code))
@@ -380,7 +389,9 @@ impl CommandHost {
                         .as_ref()
                         .ok_or_else(|| failure("storage_unavailable"))?;
                     let _lock = FamilyLock::acquire(path)?;
-                    let lane = read_lane(self.service().runtime(), &request.lane_id)?;
+                    let lane = read_lane_classified(self.service().runtime(), |db| {
+                        db.lane(&request.lane_id)
+                    })?;
                     let (revision, guard) = family(self.service().runtime(), path, &lane)?;
                     if input.expected_family_revision.as_ref() != Some(&revision) {
                         return Err(failure("stale_family_revision"));
