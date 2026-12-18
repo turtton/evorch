@@ -1043,7 +1043,7 @@ fn a_lane_row_dropped_on_a_root_orchestrator_is_moved_to_it() {
 }
 
 // Given: the same lane
-// When: it is dropped on a thread that has not started (a refusal told in the Lanes tab),
+// When: it is dropped on a thread whose root run is unknown (a refusal told in the Lanes tab),
 //       and when a drag is ended with Escape
 // Then: no command is sent; the refusal's reason is shown and Escape sends nothing
 #[test]
@@ -1057,7 +1057,7 @@ fn a_lane_row_dropped_where_it_cannot_lead_says_why_and_escape_puts_it_back() {
     assert!(lanes_commands(&others).is_empty());
     screen
         .harness
-        .get_by_label("The destination has not started yet.");
+        .get_by_label("The destination's root run is not known yet; refresh and drag again.");
 
     let mut screen = self::screen(egui::vec2(1440.0, 900.0));
     screen.mark_lane("thr-4");
@@ -1081,6 +1081,134 @@ fn a_lane_row_dropped_where_it_cannot_lead_says_why_and_escape_puts_it_back() {
     screen.harness.run_steps(3);
     let (_, others) = screen.settle_lanes();
     assert!(lanes_commands(&others).is_empty());
+}
+
+impl Screen {
+    /// thr-2, a root Orchestrator that manages no lane, whose root run-2 works: its sidebar
+    /// record names `named` as its root, and the cache holds run-2's summary when `cached`.
+    fn thr_2_works(&mut self, named: Option<&str>, cached: bool) {
+        let mut shared = self.shared.lock().unwrap();
+        if cached {
+            shared.cache.runs.insert(
+                "run-2".into(),
+                view(
+                    json!({"id": "run-2", "thread": "thr-2", "role": "orchestrator",
+                    "phase": "running", "revision": "4"}),
+                ),
+            );
+        }
+        shared
+            .cache
+            .threads
+            .get_mut("thr-2")
+            .and_then(|thread| thread.tree.as_mut())
+            .expect("thr-2 has a sidebar record")
+            .root_run = named.map(|root| RunId::new(root).unwrap());
+    }
+}
+
+/// The one lane command of a drop on thr-2: a move of lane-4 that names thr-2 and `root`.
+fn assert_moved_to_thr_2(others: &[Action], root: &str) {
+    let [LanesCommand::ManageLane(manage)] = lanes_commands(others)[..] else {
+        panic!("one lane command was expected: {}", others.len());
+    };
+    assert_eq!(manage.request.lane_id.as_str(), "lane-4");
+    assert!(matches!(
+        &manage.request.action,
+        workbench_protocol::lane_management::LaneManagementAction::Move {
+            lead_thread_id,
+            expected_lead_root_run_id,
+            confirmed_live_lead: None,
+        } if lead_thread_id.as_str() == "thr-2" && expected_lead_root_run_id.as_str() == root
+    ));
+}
+
+// Given: thr-2, a new thread that manages no lane, whose root Orchestrator run-2 works and is
+//        cached, while its sidebar record names no root yet
+// When: the lane row is dragged onto thr-2's row and released
+// Then: the drop is not refused as "not started": the move names thr-2 and its root run-2, and
+//       when the core finds the root replaced, the person reads the core's words for it
+#[test]
+fn a_lane_row_dropped_on_a_working_root_that_its_record_does_not_name_yet_is_moved_to_it() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen.thr_2_works(None, true);
+    screen.settle();
+    screen.settle_lanes();
+    screen.drag_lane_to("Refactor storage writer");
+    let (_, others) = screen.settle_lanes();
+    assert_moved_to_thr_2(&others, "run-2");
+    assert!(
+        screen
+            .harness
+            .query_by_label("The destination has not started yet.")
+            .is_none()
+    );
+
+    // The core's refusal, as the connection frames it, is told in the words of the move.
+    let mut refusal = crate::core_client::features::FeatureError::new(
+        "core refused the request: Conflict: invalid_attach_target",
+    );
+    refusal.code = Some(workbench_protocol::errors::ErrorCode::Conflict);
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Lanes,
+        command_tag(&others),
+        FeatureReply::Command(Err(refusal)),
+    );
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label(
+        "The destination is not an eligible root Orchestrator or its root was replaced; \
+         refresh and drag again.",
+    );
+}
+
+// Given: thr-2, a new thread that manages no lane, whose sidebar record names its working root
+//        run-2 while the cache does not hold run-2's summary yet
+// When: the lane row is dragged onto thr-2's row and released
+// Then: the move names thr-2 and the root its record names
+#[test]
+fn a_lane_row_dropped_on_a_root_whose_summary_is_not_cached_is_moved_to_the_recorded_root() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen.thr_2_works(Some("run-2"), false);
+    screen.settle();
+    screen.settle_lanes();
+    screen.drag_lane_to("Refactor storage writer");
+    let (_, others) = screen.settle_lanes();
+    assert_moved_to_thr_2(&others, "run-2");
+}
+
+// Given: thr-2, whose sidebar record names no root and whose cached runs do not make one (two
+//        runs without a parent)
+// When: the lane row is dropped on it
+// Then: no command is sent, and the refusal does not say it has not started: it says the root is
+//       not known yet and what to do
+#[test]
+fn a_lane_row_dropped_on_a_root_that_cannot_be_told_is_not_called_unstarted() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen.thr_2_works(None, true);
+    screen.shared.lock().unwrap().cache.runs.insert(
+        "run-2b".into(),
+        view(
+            json!({"id": "run-2b", "thread": "thr-2", "role": "orchestrator",
+            "phase": "done", "revision": "4"}),
+        ),
+    );
+    screen.settle();
+    screen.settle_lanes();
+    screen.drag_lane_to("Refactor storage writer");
+    let (_, others) = screen.settle_lanes();
+    assert!(lanes_commands(&others).is_empty());
+    assert!(
+        screen
+            .harness
+            .query_by_label("The destination has not started yet.")
+            .is_none()
+    );
+    screen
+        .harness
+        .get_by_label("The destination's root run is not known yet; refresh and drag again.");
 }
 
 // Given: thr-7, an archived root Orchestrator of the project, shown in the opened Archived

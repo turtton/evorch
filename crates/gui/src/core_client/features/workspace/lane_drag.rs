@@ -16,7 +16,8 @@ pub(super) const SAME_PROJECT: &str = "A lane can only be attached within the sa
 pub(super) const LANE_ROOT: &str = "A lane root cannot lead another lane.";
 pub(super) const NOT_ORCHESTRATOR: &str =
     "The destination must be a root Orchestrator, not a Worker or other role.";
-pub(super) const NOT_STARTED: &str = "The destination has not started yet.";
+pub(super) const ROOT_UNKNOWN: &str =
+    "The destination's root run is not known yet; refresh and drag again.";
 pub(super) const UNPIN: &str = "Unpin the detached lane before attaching it.";
 
 /// The lane held in the air: what the sidebar showed of it when it was picked up.
@@ -45,7 +46,7 @@ pub(super) enum Verdict {
 pub(super) struct Candidate<'a> {
     pub project: &'a ProjectId,
     pub is_lane: bool,
-    /// The root run of the thread, once it started.
+    /// The root run of the thread, when this window can tell which it is.
     pub root: Option<&'a RunId>,
     /// The role of that run, when the cache holds it.
     pub role: Option<RunRole>,
@@ -62,7 +63,7 @@ pub(super) fn drop_verdict(drag: &LaneDrag, target: &ThreadId, row: &Candidate<'
         return Verdict::Refused(LANE_ROOT);
     }
     if row.root.is_none() {
-        return Verdict::Refused(NOT_STARTED);
+        return Verdict::Refused(ROOT_UNKNOWN);
     }
     if row.role.is_some_and(|role| role != RunRole::Orchestrator) {
         return Verdict::Refused(NOT_ORCHESTRATOR);
@@ -194,7 +195,8 @@ mod tests {
             title: "the lane".into(),
         }
     }
-    /// A row of project `p` that started, is no lane and is an Orchestrator, changed by `edit`.
+    /// A row of project `p` whose root is known, is no lane and is an Orchestrator, changed by
+    /// `edit`.
     struct Row {
         project: ProjectId,
         is_lane: bool,
@@ -220,10 +222,10 @@ mod tests {
 
     // Given: a held lane
     // When: each kind of row is asked whether it may lead it
-    // Then: only a root Orchestrator of the same project that started does, and the lane itself
-    //       and its lead are not offered
+    // Then: only a root Orchestrator of the same project with a known root does, and the lane
+    //       itself and its lead are not offered
     #[test]
-    fn only_a_started_root_orchestrator_of_the_same_project_may_lead_the_lane() {
+    fn only_a_root_orchestrator_of_the_same_project_with_a_known_root_may_lead_the_lane() {
         let managed = drag(LaneObserved::Lead(thread("old")), false);
         assert_eq!(verdict(&managed, "new", |_| {}), Verdict::Eligible);
         assert_eq!(verdict(&managed, "lane", |_| {}), Verdict::Skip);
@@ -238,7 +240,7 @@ mod tests {
         );
         assert_eq!(
             verdict(&managed, "new", |c| c.root = None),
-            Verdict::Refused(NOT_STARTED)
+            Verdict::Refused(ROOT_UNKNOWN)
         );
         assert_eq!(
             verdict(&managed, "new", |c| c.role = Some(RunRole::Worker)),
