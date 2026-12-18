@@ -145,10 +145,7 @@ pub fn compose_provider(
     factory: &FactoryOptions,
 ) -> Result<ComposedProvider, RoutingError> {
     let profile = ProviderProfile::try_from((name, profile_config))?;
-    let (client, subscription) = if profile.provider_type
-        == model::ProviderType::AnthropicSubscription
-        && profile.api_protocol == model::ApiProtocol::AnthropicMessages
-    {
+    let (client, subscription) = if profile_config.has_subscription_clients() {
         let clients = build_subscription_clients(
             &profile,
             Arc::clone(credential_store),
