@@ -2872,6 +2872,13 @@
     "SandboxConfig": {
       "type": "object",
       "properties": {
+        "auto_review_prompt": {
+          "description": "Free-form guidance the `auto` reviewer of shell, file, web and upload calls receives after\nits fixed instruction (at most 4096 bytes). Only the main user `config.toml` sets it; the\nsame key in an included file, the project configuration, the environment or the command\nline is discarded. It cannot relax the rules on secrets, on changes to the escalation or\nreview settings, or on lead-thread evidence, and it is not applied when the file lies in a\nlocation an agent can write.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cpu_limit": {
           "description": "Aggregate CPU quota in logical cores for sandbox shells. Omission uses a host default.",
           "type": [

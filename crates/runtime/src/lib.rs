@@ -85,6 +85,7 @@ mod recovery_cache_test_support;
 pub mod repository;
 mod request_turn;
 pub mod restore;
+mod review_prompt;
 pub mod rules;
 pub mod run;
 mod run_ids;

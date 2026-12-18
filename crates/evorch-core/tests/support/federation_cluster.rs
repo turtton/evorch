@@ -266,26 +266,50 @@ impl RealCluster {
 
     /// Type `text` into the lane's thread as the cluster's user does.
     pub async fn human_input(&self, client: &WorkbenchClient, submission: &str, text: &str) {
+        use workbench_client::ClientError;
         use workbench_protocol::commands::{Command, ComposerRole, SendChat};
+        use workbench_protocol::errors::{ErrorCode, RetryAdvice};
         use workbench_protocol::ids::{ProjectId, SubmissionId, ThreadId};
         use workbench_protocol::namespaces::ConversationCommand;
-        client
-            .command(Command::Conversation(ConversationCommand::SendChat(
-                SendChat {
-                    project: ProjectId::new(REMOTE_PROJECT).unwrap(),
-                    thread: ThreadId::new(self.lane_thread()).unwrap(),
-                    submission_id: SubmissionId::new(submission).unwrap(),
-                    composer_role: ComposerRole::Worker,
-                    text: text.into(),
-                    skills: Vec::new(),
-                    attachments: Vec::new(),
-                    model_preference: None,
-                    fork_seed: None,
-                    thread_review: None,
-                },
-            )))
-            .await
-            .unwrap();
+        let command = Command::Conversation(ConversationCommand::SendChat(SendChat {
+            project: ProjectId::new(REMOTE_PROJECT).unwrap(),
+            thread: ThreadId::new(self.lane_thread()).unwrap(),
+            submission_id: SubmissionId::new(submission).unwrap(),
+            composer_role: ComposerRole::Worker,
+            text: text.into(),
+            skills: Vec::new(),
+            attachments: Vec::new(),
+            model_preference: None,
+            fork_seed: None,
+            thread_review: None,
+        }));
+        loop {
+            match client.command(command.clone()).await {
+                Ok(_) => return,
+                // Registration and model selection can both lose the sidebar lock
+                // before admission. Neither code alone identifies that contention.
+                Err(ClientError::Server(error))
+                    if error.retry == RetryAdvice::SameRequest
+                        && matches!(
+                            (error.code, error.message.as_str()),
+                            (
+                                ErrorCode::Busy,
+                                "the shared sidebar is being saved; send again"
+                            ) | (
+                                ErrorCode::StorageUnavailable,
+                                "workspace: the shared sidebar is locked by another process"
+                            )
+                        ) => {}
+                Err(error) => panic!("send {submission}: {error:?}"),
+            }
+            // Wait for the holder, not a sidebar update (readers lock too).
+            // Drop our lock before resubmitting the same chat and submission id.
+            let path = self.root.join("sidebar.json.lock");
+            tokio::task::spawn_blocking(move || std::fs::File::open(path)?.lock_shared())
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 }
 

@@ -736,3 +736,110 @@ async fn a_human_approval_of_a_web_call_is_void_only_after_a_change_of_that_thre
         fixture.finish().await;
     }
 }
+
+// Given: an automatic Web or upload review, with and without the user's guidance in effect
+// When: the review is sent / Then: the instruction is the fixed one, or the whole fixed one with the
+// guidance after it, for every route
+#[tokio::test]
+async fn web_and_upload_reviews_send_the_fixed_instruction_with_any_guidance_after_it() {
+    use crate::escalation_review::review_prompt_tests::{COUNTEREXAMPLE, assert_sent, system_text};
+    use crate::escalation_review::{UPLOAD_REVIEW_INSTRUCTION, WEB_REVIEW_INSTRUCTION};
+    let config_dir = tempfile::tempdir().unwrap();
+    for guidance in [None, Some(COUNTEREXAMPLE)] {
+        for name in ["web_fetch", "browser_navigate", "browser_upload_file"] {
+            let mut fixture =
+                Execution::new(Some(true), true, true, ApprovalPolicy::allow_all()).await;
+            fixture.runtime.set_sandbox_escalation(Auto, false);
+            if let Some(guidance) = guidance {
+                fixture.runtime.apply_auto_review_prompt(
+                    &crate::review_prompt::tests::config_with_prompt(config_dir.path(), guidance),
+                );
+            }
+            let input = if name == "browser_upload_file" {
+                json!({"ref":"e7","paths":[fixture.workspace.path().join("report.txt")]})
+            } else {
+                json!({"url":URL})
+            };
+            let (ok, events) = fixture
+                .invoke(name, input, None, DuringApproval::Keep)
+                .await;
+            assert!(ok, "{name}: {events:?}");
+            let requests = fixture.model.observed().await;
+            assert_eq!(requests.len(), 1, "{name}");
+            let baseline = match name {
+                "web_fetch" => WEB_REVIEW_INSTRUCTION.to_owned(),
+                "browser_navigate" => WEB_REVIEW_INSTRUCTION.replacen(
+                    "Review one web_fetch request.",
+                    "Review one browser_navigate request.",
+                    1,
+                ),
+                _ => UPLOAD_REVIEW_INSTRUCTION.to_owned(),
+            };
+            assert_sent(&system_text(&requests[0]), &baseline, guidance);
+            fixture.finish().await;
+        }
+    }
+}
+
+// Given: a Web review in progress / When: the guidance in effect changes / Then: the call is
+// refused instead of dispatched on the old review
+#[tokio::test]
+async fn a_changed_guidance_voids_a_web_review_that_is_pending() {
+    let mut fixture = Execution::new(None, true, true, ApprovalPolicy::allow_all()).await;
+    fixture.runtime.set_sandbox_escalation(Auto, false);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gated = Arc::new(ScriptedModel::gated(
+        [Ok(text_response(
+            r#"{"approve":true,"reason":"ok","risk_level":"low","scope_match":"full"}"#,
+            FinishReason::Stop,
+        ))],
+        release.clone(),
+    ));
+    fixture.state.shared.model = gated.clone();
+    let config_dir = tempfile::tempdir().unwrap();
+    let input = json!({"url":URL});
+    let runtime = &fixture.runtime;
+    let state = &mut fixture.state;
+    let gate = state.gate_network_tool("web_fetch", "fetch", &input);
+    let change = async {
+        gated.wait_for_request(0).await;
+        runtime.apply_auto_review_prompt(&crate::review_prompt::tests::config_with_prompt(
+            config_dir.path(),
+            "Be stricter.",
+        ));
+        release.notify_one();
+    };
+    let (result, ()) = tokio::join!(gate, change);
+    let NetworkGate::Reject(result) = result else {
+        panic!("a review decided under other guidance must not dispatch");
+    };
+    assert!(
+        result
+            .content
+            .contains("Web review settings changed during review"),
+        "{}",
+        result.content
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
+    fixture.finish().await;
+}
+
+// Given: a Web call whose runtime is gone / When: it is reviewed / Then: it is refused without
+// asking the model (the tool policy, which reads the same runtime, refuses first)
+#[tokio::test]
+async fn a_web_review_without_a_runtime_is_refused_before_the_model() {
+    let mut fixture = Execution::new(Some(true), true, true, ApprovalPolicy::allow_all()).await;
+    fixture.runtime.set_sandbox_escalation(Auto, false);
+    fixture.state.shared.runtime = std::sync::Weak::new();
+    let input = json!({"url":URL});
+    let result = fixture
+        .state
+        .gate_network_tool("web_fetch", "fetch", &input)
+        .await;
+    let NetworkGate::Reject(result) = result else {
+        panic!("must refuse");
+    };
+    assert!(result.is_error);
+    assert!(fixture.model.observed().await.is_empty());
+    fixture.finish().await;
+}

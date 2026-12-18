@@ -81,7 +81,7 @@ prefix="evorch-ci-sccache-v1-product-release-Linux-X64-$tool-sc0.18.0-g"
 [[ "$(sed -n 's/^prefix=//p' <<< "$out")" == "$prefix" ]] || fail "plan: prefix: $out"
 [[ "$(sed -n 's/^key=//p' <<< "$out")" == "${prefix}500" ]] || fail "plan: key: $out"
 [[ "$(sed -n 's/^dir=//p' <<< "$out")" == "$d/tmp/evorch-sccache/product-release" ]] || fail "plan: dir: $out"
-[[ "$(sed -n 's/^size=//p' <<< "$out")" == "152M" ]] || fail "plan: size: $out"
+[[ "$(sed -n 's/^size=//p' <<< "$out")" == "320M" ]] || fail "plan: size: $out"
 [[ "$(sed -n 's/^version=//p' <<< "$out")" == "0.18.0" ]] || fail "plan: version: $out"
 sc "$d" "$script" plan nonsense > /dev/null 2>&1 && fail "plan: an unknown purpose was accepted"
 # The expiry purpose has its own key, directory and limit.
@@ -103,11 +103,11 @@ prefix="evorch-ci-sccache-v1-runtime-debug-Linux-X64-$tool-sc0.18.0-g"
 d="$work/start"
 mkdir -p "$d"
 echo '{"stats":{}}' > "$d/stats.json"
-sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" SCCACHE_CACHE_SIZE=152M "$script" start product-release > /dev/null 2>&1 \
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" SCCACHE_CACHE_SIZE=320M "$script" start product-release > /dev/null 2>&1 \
   || fail "start: the server was not accepted"
-grep -qF "start dir=$d/tmp/evorch-sccache/product-release size=152M" "$d/log" || fail "start: the server did not receive its directory and limit: $(cat "$d/log")"
+grep -qF "start dir=$d/tmp/evorch-sccache/product-release size=320M" "$d/log" || fail "start: the server did not receive its directory and limit: $(cat "$d/log")"
 [[ -d "$d/tmp/evorch-sccache/product-release" ]] || fail "start: the directory was not created"
-sc "$d" SCCACHE_DIR="$d/tmp/elsewhere" SCCACHE_CACHE_SIZE=152M "$script" start product-release > /dev/null 2>&1 \
+sc "$d" SCCACHE_DIR="$d/tmp/elsewhere" SCCACHE_CACHE_SIZE=320M "$script" start product-release > /dev/null 2>&1 \
   && fail "start: another directory was accepted"
 sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" SCCACHE_CACHE_SIZE=10G "$script" start product-release > /dev/null 2>&1 \
   && fail "start: a server with the default limit was accepted"
@@ -132,7 +132,7 @@ stats_json 40 7 7 3 > "$d/stats.json"
 sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" "$script" finish product-release > /dev/null 2>&1 || fail "finish: failed"
 r="$d/tmp/sccache-product-release-result.json"
 jq -e '.known == true and .hits == 40 and .misses == 7 and .writes == 7 and .not_cacheable == 3 and .not_compile == 2
-  and .stopped == true and .stop_error == "" and .size_bytes >= 12345 and .limit_bytes == 159383552 and .reserve_bytes == 167772160' "$r" > /dev/null || fail "finish: result: $(cat "$r")"
+  and .stopped == true and .stop_error == "" and .size_bytes >= 12345 and .limit_bytes == 335544320 and .reserve_bytes == 343932928' "$r" > /dev/null || fail "finish: result: $(cat "$r")"
 [[ "$(grep -c '' "$d/log")" == 2 && "$(sed -n 1p "$d/log")" == "sccache --show-stats --stats-format=json" && "$(sed -n 2p "$d/log")" == "sccache --stop-server" ]] \
   || fail "finish: the statistics must be read, then the server stopped: $(cat "$d/log")"
 grep -q 'new entries written: 7' "$d/summary" || fail "finish: the summary lacks the writes"
@@ -225,7 +225,7 @@ gate_case() { # <name> <result json> <list lines file> <want save> <want listing
   cat "$d/err" "$d/summary" > "$d/diag"
   gate_diag="$d/diag"
 }
-good='{"known":true,"hits":1,"misses":2,"not_cacheable":0,"not_compile":0,"writes":2,"write_errors":0,"read_errors":0,"stopped":true,"stop_error":"","size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}'
+good='{"known":true,"hits":1,"misses":2,"not_cacheable":0,"not_compile":0,"writes":2,"write_errors":0,"read_errors":0,"stopped":true,"stop_error":"","size_bytes":1000,"limit_bytes":335544320,"reserve_bytes":343932928}'
 entries() { # <id:gen ...>: JSON lines of main entries of the current toolchain
   local e
   for e in "$@"; do
@@ -251,7 +251,7 @@ gate_case newer-exists "$good" "$work/newer.lines" false yes > /dev/null
 gate_case same-key "$good" "$work/same.lines" false yes > /dev/null
 gate_case stop-unconfirmed "$(jq -c '.stopped = false | .stop_error = "sccache --stop-server failed: x"' <<< "$good")" "$work/none.lines" false no
 gate_case no-writes "$(jq -c '.writes = 0' <<< "$good")" "$work/none.lines" false no > /dev/null
-gate_case unknown-stats '{"known":false,"stopped":true,"stop_error":"","size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}' "$work/none.lines" false no > /dev/null
+gate_case unknown-stats '{"known":false,"stopped":true,"stop_error":"","size_bytes":1000,"limit_bytes":335544320,"reserve_bytes":343932928}' "$work/none.lines" false no > /dev/null
 gate_case unmeasured "$(jq -c '.size_bytes = null | .size_error = "du of x failed: boom"' <<< "$good")" "$work/none.lines" false no
 out=$(cat "$gate_diag")
 grep -q 'could not be measured.*boom' <<< "$out" || fail "gate: an unmeasured directory must say why it is not saved: $out"
@@ -261,8 +261,8 @@ gate_case unmeasured-multiline "$multi" "$work/none.lines" false no
 out=$(cat "$gate_diag")
 grep -qxF 'sccache-ci: not a save candidate: the size of the directory could not be measured: du of x failed: first second third' <<< "$out" \
   || fail "gate: a multi-line reason must be one line in the log: $out"
-gate_case too-big "$(jq -c ".size_bytes = $((160 * mib + 1))" <<< "$good")" "$work/none.lines" false no > /dev/null
-gate_case exactly-reserved "$(jq -c ".size_bytes = $((160 * mib))" <<< "$good")" "$work/none.lines" true yes > /dev/null
+gate_case too-big "$(jq -c ".size_bytes = $((328 * mib + 1))" <<< "$good")" "$work/none.lines" false no > /dev/null
+gate_case exactly-reserved "$(jq -c ".size_bytes = $((328 * mib))" <<< "$good")" "$work/none.lines" true yes > /dev/null
 gate_case list-fails "$good" "$work/none.lines" false yes gh-fails
 out=$(cat "$gate_diag")
 grep -q 'could not be listed' <<< "$out" || fail "gate: a failed listing must be the reason: $out"

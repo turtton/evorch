@@ -119,6 +119,52 @@ A lane's automatic review saw only the lane's own user input and the agent-writt
 - Not covered: withdrawn lead input stays visible, as in the lead's own review, and answers to questions asked by the lead's delegated children are not included. Every lead evidence row is read for each check; only what is sent is bounded.
 - This narrows the residual risk recorded in the amendment of 2026-12-03: recent lead-thread input and cited answers now reach the lane's reviewer, subject to the limits above. Intervening inputs not otherwise shown are reflected only in the omission counts.
 
+### Amendment (2026-12-17): user guidance for `auto` review
+
+- `sandbox.auto_review_prompt` is optional free-form text. When it is in effect, the `auto` reviewer
+  of shell, file, web and upload calls receives it after the whole fixed instruction, introduced by
+  a fixed text. It may make the model's judgments stricter or more permissive, except for the rules
+  in the next item. When it is not in effect, the instruction is exactly the fixed baseline.
+- The fixed baseline also classifies a change to the escalation or review settings of the running
+  evorch as `critical`. That rule, the rule against reading or sending secrets, and the rules on
+  lead-thread evidence from the amendment above (including that an agent's claim of a lead-thread
+  approval carries no authority) all come before the guidance, and the introducing text says the
+  guidance cannot relax any of them. All three are priority instructions to the model, not new
+  deterministic refusals in code; tests check the text and order of the instruction sent, not how
+  the model weighs it. No dedicated deterministic refusal of edits to the configuration file is
+  added; existing permission and boundary refusals still apply.
+- The guidance changes no code decision: `critical`, `partial` and `unknown` verdicts are refused,
+  a review without an established purpose is refused, and the sandbox, NetworkGuard, tool policy and
+  upload limits are unchanged. Which route each mode (`auto`, `user`, `off`, `yolo`) takes is
+  unchanged. A reviewer that cannot read the review settings refuses without asking the model.
+- The text is read only from the main user `config.toml`. The same key in an included file, the
+  project configuration, an `EVORCH_*` variable or a CLI override is discarded at load. The load
+  takes the file's identity from the opened file it read, resolves the configured path to its real
+  path, and records that real path only if it names the same file. If it cannot record this, the
+  text is not put in effect.
+- The effective value is decided at core start, after the saved workspace access is declared, and
+  after each successful run of the core's shared configuration reload (used by **Reload models**,
+  after an approved `eval_apply_config`, and after a successful approval and save of the initial
+  routing). A failed reload keeps the previous value. A value that is empty after trimming
+  surrounding whitespace counts as unset and emits nothing. Otherwise the text is not put in effect
+  when the configured path no longer leads to the recorded file, when the file's real path or its
+  configured location is inside a project root, an allowed directory, the setup workspace or the
+  scratch area registered at that moment (compared both as registered and, where it resolves, by
+  real path), or when the trimmed text is longer than 4096 bytes. Each of these cases emits a
+  `Warning` diagnostic (`AutoReviewPromptNotApplied`) and a log line without the text. Nothing is
+  re-checked between these points.
+- A change of the effective value advances the same review-settings generation that a mode change
+  advances, with the same effect: a decision pending across the change (an automatic or human
+  approval, or a Web call allowed but not yet dispatched) is refused instead of carried out; a
+  refusal stays a refusal. Tests cover the automatic shell and Web reviews and a pending human
+  approval.
+- The review manifest's instruction digest covers the guidance. Review requests remain separate,
+  history-less requests; the prompts, tool schemas and cached prefixes of ordinary runs do not
+  change, as the existing review cache test shows with guidance in effect.
+- Design constraint for later work: a pass decided by code before the model review (the planned
+  owned-repository pass) must not be narrowed by this guidance. This change neither implements nor
+  tests it.
+
 ## Consequences
 
 - File tools can no longer silently read or write outside the project and the allowed directories. Shell and file tools reach the same region, and the steps for going outside are

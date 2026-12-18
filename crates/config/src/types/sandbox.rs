@@ -19,7 +19,7 @@ pub enum EscalationApproval {
     Yolo,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
     /// Aggregate CPU quota in logical cores for sandbox shells. Omission uses a host default.
@@ -31,6 +31,14 @@ pub struct SandboxConfig {
     pub escalation_approval: EscalationApproval,
     #[serde(default)]
     pub escalate_to_user_on_deny: bool,
+    /// Free-form guidance the `auto` reviewer of shell, file, web and upload calls receives after
+    /// its fixed instruction (at most 4096 bytes). Only the main user `config.toml` sets it; the
+    /// same key in an included file, the project configuration, the environment or the command
+    /// line is discarded. It cannot relax the rules on secrets, on changes to the escalation or
+    /// review settings, or on lead-thread evidence, and it is not applied when the file lies in a
+    /// location an agent can write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_review_prompt: Option<String>,
 }
 
 impl Default for SandboxConfig {
@@ -40,6 +48,7 @@ impl Default for SandboxConfig {
             web_tools_enabled: true,
             escalation_approval: EscalationApproval::default(),
             escalate_to_user_on_deny: false,
+            auto_review_prompt: None,
         }
     }
 }

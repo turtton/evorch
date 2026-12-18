@@ -398,6 +398,57 @@ mod tests {
         assert!(ProviderProfile::try_from(("codex", &config)).is_ok());
     }
 
+    // Given: every provider type over every protocol / When: converted to a ProviderProfile
+    // Then: the config's `has_subscription_clients` agrees with the typed pair composition
+    //       checks, so the request-slot order and the client set are decided by one rule
+    #[test]
+    fn the_configs_subscription_client_rule_matches_the_typed_profile() {
+        use config::{ApiProtocolConfig as Protocol, ProviderTypeConfig as Kind};
+
+        let kinds = [
+            Kind::Anthropic,
+            Kind::AnthropicSubscription,
+            Kind::OpenAi,
+            Kind::OpenAiCodex,
+            Kind::GithubCopilot,
+            Kind::Openrouter,
+            Kind::OpenAiCompatible,
+            Kind::KimiSubscription,
+            Kind::Cursor,
+            Kind::OpenCodeGo,
+            Kind::Neuralwatt,
+        ];
+        let protocols = [
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiCompletions,
+            Protocol::OpenAiCodexResponses,
+            Protocol::CursorAgent,
+        ];
+        let mut converted_subscription = false;
+        for provider_type in kinds {
+            for api_protocol in protocols {
+                let config = config::ProviderProfileConfig {
+                    provider_type,
+                    api_protocol,
+                    ..valid_config()
+                };
+                let Ok(profile) = ProviderProfile::try_from(("p", &config)) else {
+                    continue;
+                };
+                let typed = profile.provider_type == model::ProviderType::AnthropicSubscription
+                    && profile.api_protocol == model::ApiProtocol::AnthropicMessages;
+                assert_eq!(
+                    config.has_subscription_clients(),
+                    typed,
+                    "{provider_type:?} over {api_protocol:?}"
+                );
+                converted_subscription |= typed;
+            }
+        }
+        assert!(converted_subscription, "the subscription pair converts");
+    }
+
     // Given: ベースURLが空の設定 / When: ProviderProfile に変換する / Then: InvalidProfile を返す
     #[test]
     fn provider_profile_rejects_empty_base_url() {

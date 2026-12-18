@@ -174,6 +174,11 @@ pub struct Config {
     #[serde(skip)]
     #[schemars(skip)]
     pub discord_closed: Vec<ClosedDiscordBinding>,
+    /// The file `sandbox.auto_review_prompt` was read from, when the load could confirm it. Not
+    /// part of the text; without it the guidance is not put in effect.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub auto_review_prompt_source: Option<crate::main_file_identity::MainFileIdentity>,
     /// Core federation (ADR 0050). Trusted user configuration only, and off by default.
     pub federation: FederationConfig,
 }
@@ -209,6 +214,7 @@ impl Default for Config {
             issue_submission: IssueSubmissionConfig::default(),
             discord: DiscordConfig::default(),
             discord_closed: Vec::new(),
+            auto_review_prompt_source: None,
             federation: FederationConfig::default(),
         }
     }
