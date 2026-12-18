@@ -235,6 +235,17 @@ impl LanesFeature {
         }
     }
 
+    /// A success on the tag whose unknown outcome is on screen takes that notice away; a notice
+    /// that has since been replaced or dismissed is left alone.
+    pub(super) fn clear_unknown_notice(&mut self, tag: u64) {
+        let unknown = self.unknown_notice.take_if(|(unknown, _)| *unknown == tag);
+        if let Some((_, text)) = unknown
+            && self.move_notice.as_ref() == Some(&text)
+        {
+            self.move_notice = None;
+        }
+    }
+
     /// The answer to the move or reattach command that was sent.
     pub(super) fn move_command_answered(
         &mut self,
@@ -248,6 +259,7 @@ impl LanesFeature {
             .is_some_and(|flow| flow.generation == generation);
         match result {
             Ok(()) => {
+                self.clear_unknown_notice(tag);
                 if mine {
                     self.moving = None;
                 }
@@ -256,7 +268,9 @@ impl LanesFeature {
                 // The same tag answers again with what the core resolved.
                 self.pending
                     .insert(tag, Pending::MoveCommand { generation, label });
-                self.move_notice = Some(failure(label, &error));
+                let text = failure(label, &error);
+                self.unknown_notice = Some((tag, text.clone()));
+                self.move_notice = Some(text);
                 if mine {
                     self.moving = None;
                 }

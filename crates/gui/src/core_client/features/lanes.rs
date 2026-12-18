@@ -359,6 +359,9 @@ pub struct LanesFeature {
     /// Why the last move or reattach was not applied. Only a new move and its dismissal end it:
     /// a read, a failed list or another thread does not.
     move_notice: Option<String>,
+    /// The tag of a move or reattach whose outcome was not known and the text it left in
+    /// `move_notice`: the same tag answering with success takes exactly that text away.
+    unknown_notice: Option<(u64, String)>,
     /// The generation the next dialog opens with.
     close_generation: u64,
     status: String,
@@ -1395,13 +1398,16 @@ impl LanesFeature {
         };
         match (pending, reply) {
             (Pending::Reattach { .. }, FeatureReply::Command(Ok(_))) => {
+                self.clear_unknown_notice(tag);
                 self.status = "Reattach lane: accepted".to_owned();
                 self.refresh_after_command();
             }
             (Pending::Reattach { lane, new }, FeatureReply::Command(Err(error))) => {
                 self.move_notice = Some(if error.outcome_unknown {
                     self.pending.insert(tag, Pending::Reattach { lane, new });
-                    failure("Reattach lane", &error)
+                    let text = failure("Reattach lane", &error);
+                    self.unknown_notice = Some((tag, text.clone()));
+                    text
                 } else {
                     management_refusal_text(&error.message, &lane, &new)
                         .unwrap_or_else(|| failure("Reattach lane", &error))

@@ -392,6 +392,47 @@ fn a_move_whose_outcome_is_unknown_says_so_and_is_not_sent_again() {
     assert!(commands(&asked(&mut screen)).is_empty());
 }
 
+// Given: a move whose outcome was unknown and whose notice is on screen
+// When: the same tag answers with success
+// Then: the notice of the unknown outcome is gone
+#[test]
+fn a_move_that_turns_out_applied_takes_the_unknown_outcome_notice_away() {
+    let mut screen = dragged(Some("lead"), lead("lead"), managed_state("stopped", 3));
+    lanes_of(&mut screen).enqueue_sidebar(dropped("thread-l1", lead("lead")));
+    let sent = asked(&mut screen);
+    let tag = sent.last().unwrap().tag;
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
+    );
+    assert!(lanes_of(&mut screen).move_notice.is_some());
+    answer(&mut screen, tag, ok_command());
+    assert_eq!(lanes_of(&mut screen).move_notice, None);
+}
+
+// Given: a move whose outcome was unknown, and a notice since put in its place
+// When: the same tag answers with success
+// Then: the newer notice stays
+#[test]
+fn a_late_success_leaves_a_newer_notice_alone() {
+    let mut screen = dragged(Some("lead"), lead("lead"), managed_state("stopped", 3));
+    lanes_of(&mut screen).enqueue_sidebar(dropped("thread-l1", lead("lead")));
+    let sent = asked(&mut screen);
+    let tag = sent.last().unwrap().tag;
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
+    );
+    lanes_of(&mut screen).move_notice = Some("a newer notice".to_owned());
+    answer(&mut screen, tag, ok_command());
+    assert_eq!(
+        lanes_of(&mut screen).move_notice.as_deref(),
+        Some("a newer notice")
+    );
+}
+
 // Given: the Reattach button of a detached lane
 // When: the core refuses, in the state read and in the command
 // Then: the words are the shared ones in `move_notice`, which a failed read of the lists does not
