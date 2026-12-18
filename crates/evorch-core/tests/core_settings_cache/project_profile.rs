@@ -23,9 +23,12 @@
 use super::*;
 
 use std::path::PathBuf;
+use workbench_protocol::errors::{ErrorCode, RetryAdvice};
 use workbench_protocol::namespaces::settings::{SetProjectRoleProfile, SettingsRevision};
 
 const SECOND_MODEL: &str = "mock-model-b";
+/// How often one send may meet the sidebar lock held by another service before it is a failure.
+const MAX_SIDEBAR_RETRIES: u32 = 16;
 
 fn token(name: &str) -> String {
     format!("conversation-token-{name}")
@@ -197,24 +200,50 @@ impl World {
             fork_seed: None,
             thread_review: None,
         };
-        let run: runtime::RunId = {
-            let mut host = self.core.host.lock().unwrap();
-            if fresh {
-                host.reserve_new_chat_thread(&send).unwrap();
+        let command = Command::Conversation(
+            workbench_protocol::namespaces::ConversationCommand::SendChat(send.clone()),
+        );
+        // The core's own auto-archive worker locks the shared sidebar from time to time, and
+        // reserving a thread or choosing the model for a send does not wait for it: it answers
+        // `Busy` with `SameRequest`, which asks the caller to send the same request again.
+        let mut reserved = !fresh;
+        let mut retries = 0;
+        let reply = loop {
+            let outcome = {
+                let mut host = self.core.host.lock().unwrap();
+                let reservation = if reserved {
+                    Ok(())
+                } else {
+                    host.reserve_new_chat_thread(&send)
+                };
+                reserved = reservation.is_ok();
+                reservation.and_then(|()| host.handle_command(command.clone(), local_desktop()))
+            };
+            match outcome {
+                Ok(reply) => break reply,
+                Err(error)
+                    if error.code == ErrorCode::Busy
+                        && error.retry == RetryAdvice::SameRequest
+                        && error.message == "the shared sidebar is being saved; send again" =>
+                {
+                    retries += 1;
+                    assert!(
+                        retries <= MAX_SIDEBAR_RETRIES,
+                        "the sidebar lock stayed busy through {MAX_SIDEBAR_RETRIES} sends to {thread}"
+                    );
+                }
+                Err(error) => panic!("send to {thread}: {error:?}"),
             }
-            host.handle_command(
-                Command::Conversation(
-                    workbench_protocol::namespaces::ConversationCommand::SendChat(send),
-                ),
-                local_desktop(),
-            )
-            .unwrap()
-            .run_id
-            .unwrap()
-            .as_str()
-            .parse()
-            .unwrap()
+            // Wait for the holder, not for a sidebar update: it may only read. The host mutex
+            // is free here, and the lock is dropped before the same chat and submission id are
+            // sent again.
+            let path = self.root.join("user").join("sidebar.json.lock");
+            tokio::task::spawn_blocking(move || std::fs::File::open(path)?.lock_shared())
+                .await
+                .unwrap()
+                .unwrap();
         };
+        let run: runtime::RunId = reply.run_id.unwrap().as_str().parse().unwrap();
         cache::through(&mut self.h.receiver, run, AgentRunPhase::Waiting).await;
         run
     }
