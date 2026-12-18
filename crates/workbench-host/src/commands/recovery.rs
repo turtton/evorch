@@ -118,11 +118,8 @@ impl CommandService {
                     .thread_roots
                     .insert(thread.clone(), root.clone());
             }
-            if let Some(project) = &binding.goal_project {
-                self.bindings
-                    .goal_projects
-                    .insert(thread.clone(), project.clone());
-            }
+            // Recovery publishes a conversation root, never a goal mark: restart
+            // collection treats `goal_projects` as "this thread is a goal".
         }
         self.publish_lane_bindings();
         drop(guard);
