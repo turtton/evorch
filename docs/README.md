@@ -7,7 +7,6 @@ documents in this directory.
 
 - [Mission](product/mission.md): mission, vision, principles and glossary
 - [Product overview](product/overview.md): what evorch is, target users, agent design, non-goals
-- [Roadmap](product/roadmap.md): the v0.1 – v0.9 roadmap and its success criteria
 
 ## Using evorch
 
@@ -84,8 +83,3 @@ that are missing belong to removed ADRs.
 - [Developer documents](dev/README.md): the development environment, compatibility and
   verification records, measurements and design notes
 - [Architecture](dev/architecture.md) and the [design rationale by area](dev/design-rationale.md)
-- [Technology re-evaluation (2026-08)](dev/research/re-evaluation-2026-08.md)
-- Clarifications: [cache policy 2026-09-17](dev/clarifications/cache-policy-2026-09-17.md),
-  [2026-09-23](dev/clarifications/cache-policy-2026-09-23.md),
-  [2026-10-03](dev/clarifications/cache-policy-2026-10-03.md),
-  [durable execution vocabulary](dev/clarifications/durable-execution-vocabulary-2026-09-18.md)

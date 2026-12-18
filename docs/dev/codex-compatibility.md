@@ -217,7 +217,7 @@ events. The raw body is not kept. Its summary reads
 and the usage-limit code appends `ChatGPT plan usage limit reached.` (no address;
 the GUI offers Manage usage only in the Account card and the quota details).
 Routing classes are listed in
-[Failures and cooldowns](../providers.md#failures-and-cooldowns). Direct-admission
+[Failures and cooldowns](providers.md#failures-and-cooldowns). Direct-admission
 answers before the stream opens (`{"detail": …}` with 401, 403 or 503) carry no
 code and keep the status classification; `detail` is not shown.
 

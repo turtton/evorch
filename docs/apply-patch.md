@@ -39,7 +39,7 @@ The first matching rule wins:
 1. The model entry's `edit_tool`. A `+fast` ID is treated as an ordinary
    literal model ID (exact match only); `speed` and `daybreak` route attributes
    do not affect `edit_tool` selection. See
-   [Migrating from `+fast`](providers.md#migrating-from-the-legacy-fast-suffix).
+   [Migrating from `+fast`](config/evorch-core.md#manual-migration-from-fast).
 2. The profile's `edit_tool`.
 3. The default: `apply-patch` when the provider type is `openai` or
    `openai-codex` and the model ID is `gpt-<N>` with N ≥ 5, where N is the
@@ -114,7 +114,7 @@ never rewrites them, so the cached prompt prefix is kept.
 
 Moving a run to a member or model with the other editing interface is a model
 switch boundary, like any change of member (see
-[Compaction across a switch](providers.md#compaction-across-a-switch)), even
+[Compaction across a switch](dev/providers.md#compaction-across-a-switch)), even
 when the profile and model family stay the same. This applies to chain
 fallback, an explicit model change, and a settings reload that changes the
 selected profile/model's `edit_tool` override.

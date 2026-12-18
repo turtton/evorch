@@ -1,6 +1,6 @@
 # Product Overview
 
-[Mission, vision and principles](mission.md) / [MVP roadmap](roadmap.md)
+[Mission, vision and principles](mission.md)
 
 ## What it is
 

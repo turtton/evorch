@@ -343,7 +343,7 @@ This guidance appears in the following three places.
 ### Root structure (`Config`)
 
 ```toml
-version = 2          # schema version (currently 2; ADR 0014; a larger or missing one goes through migration)
+version = 3          # schema version (currently 3; ADR 0014; a smaller or missing one goes through migration)
 include = []         # user main file only. List of files to read (see "Include" above). Not part of the effective settings
 
 [providers.<profile-name>]   # the map key is the profile name

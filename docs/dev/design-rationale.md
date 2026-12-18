@@ -31,7 +31,7 @@ history. Decisions are in the [ADRs](../adr/), and the overall product direction
 - Provider は Agent Runtime と完全に分離する。Agent SDK を中心に据えず、Claude / OpenAI / ChatGPT Codex / GitHub Copilot 等を普通の Model Provider として扱う。pi と同様に Provider ≠ API Protocol とする。
 - provider attempt の観測イベントの失敗 payload には、診断情報（レスポンス本文・credential）を意図的に含めない（bus/storage に流れるため）。
 
-関連: [ADR 0003](../adr/0003-cache-first-context-engine.md)、[ADR 0004](../adr/0004-provider-routing-separation.md)、[ADR 0013](../adr/0013-model-catalog.md)、[ADR 0020](../adr/0020-canonical-message-normalization.md)、[ADR 0030](../adr/0030-role-model-chains.md)、[サブスクリプション系 provider の再評価](research/re-evaluation-2026-08.md)
+関連: [ADR 0003](../adr/0003-cache-first-context-engine.md)、[ADR 0004](../adr/0004-provider-routing-separation.md)、[ADR 0013](../adr/0013-model-catalog.md)、[ADR 0020](../adr/0020-canonical-message-normalization.md)、[ADR 0030](../adr/0030-role-model-chains.md)
 
 ## Context engine
 
@@ -39,7 +39,7 @@ history. Decisions are in the [ADRs](../adr/), and the overall product direction
 - Cache-aware wait: tool call 自体を cache TTL より長く block させない（Senpi の cache-aware wait を runtime primitive にする）。
 - Memory は、cache を壊さないため session 途中で stable prefix に挿入せず、次の task boundary から利用する（Relevant Memory Retrieval → Memory Snapshot → Stable Prefix）。
 
-関連: [ADR 0003](../adr/0003-cache-first-context-engine.md)、[ADR 0004](../adr/0004-provider-routing-separation.md)、[ADR 0030](../adr/0030-role-model-chains.md)、[ADR 0032](../adr/0032-project-allowed-directories.md)、cache 方針の補足（[2026-09-17](clarifications/cache-policy-2026-09-17.md)、[2026-09-23](clarifications/cache-policy-2026-09-23.md)、[2026-10-03](clarifications/cache-policy-2026-10-03.md)）
+関連: [ADR 0003](../adr/0003-cache-first-context-engine.md)、[ADR 0004](../adr/0004-provider-routing-separation.md)、[ADR 0030](../adr/0030-role-model-chains.md)、[ADR 0032](../adr/0032-project-allowed-directories.md)
 
 ## GUI workbench
 
