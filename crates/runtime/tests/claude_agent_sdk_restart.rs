@@ -7211,6 +7211,77 @@ async fn a_sealed_parents_restart_summary_that_meets_a_full_table_is_refused() {
     restarted.rig.settle().await;
 }
 
+/// Reads the bus until `tool` completes, and returns its output.
+async fn until_tool_output(events: &mut event_bus::EventReceiver, tool: &str) -> String {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let event_bus::EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
+            tool_name,
+            output,
+            ..
+        }) = &event.kind
+            && tool_name == tool
+        {
+            return output.clone().unwrap_or_default();
+        }
+    }
+}
+
+// Given: `max_resident_sessions = 1` held by an Orchestrator, and a child of it whose first request
+//        waits for a place
+// When: the parent reads its thread with `thread_read`, and then the child's wait expires
+// Then: the read shows the child as `waiting: "resident_session"` (a child that is not in line
+//       carries no such field); after the stall the child ends in `Error` naming
+//       `max_resident_sessions`, and the parent's `wait` on it reports the child
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_in_line_for_a_place_is_read_as_waiting_and_a_stall_ends_it_in_error() {
+    let rig = Rig::start_observing_mcp_configured(resident_limit(1))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat_as(runtime::Role::Orchestrator, THREAD, "start");
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let child = rig
+        .runtime
+        .delegate_background_as_child(parent, runtime::Role::Worker, "child task", run_config())
+        .unwrap();
+    until_queued_for_place(&rig, &mut events, child).await;
+
+    rig.runtime
+        .send_message(
+            parent,
+            format!(r#"go [call-tool:thread_read:{{"thread":"{THREAD}"}}]"#),
+        )
+        .unwrap();
+    let read = until_tool_output(&mut events, "thread_read").await;
+    let overview: Value = serde_json::from_str(&read).unwrap_or_else(|_| panic!("{read}"));
+    let entry = overview["child_runs"]["latest"]
+        .as_array()
+        .and_then(|runs| {
+            runs.iter()
+                .find(|entry| entry["run_id"] == child.to_string())
+        })
+        .unwrap_or_else(|| panic!("the child is listed: {read}"));
+    assert_eq!(entry["waiting"], "resident_session", "{entry}");
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+
+    sdk::expire_resident_waits_for_tests();
+    until_phase_error(&mut events, child).await;
+    rig.runtime
+        .send_message(parent, Waiting::Runs.instruction(child))
+        .unwrap();
+    let waited = until_tool_output(&mut events, "wait").await;
+    assert!(waited.contains(&child.to_string()), "{waited}");
+    let after = rig.runtime.list_agents();
+    let child_entry = after.iter().find(|agent| agent.run_id == child).unwrap();
+    assert_eq!(child_entry.phase, AgentRunPhase::Error);
+    assert_eq!(child_entry.waiting, None);
+
+    rig.runtime.cancel(parent).unwrap();
+    rig.runtime.wait(parent).await.unwrap();
+    rig.settle().await;
+}
+
 // Given: a chat that answered and whose session stopped (its copy stays), with the only resident
 //        place held by someone else, and new input that waits in line when a clean stop runs
 //        that, as a build that excluded the run for another reason would, leaves the run out
