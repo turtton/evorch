@@ -420,7 +420,8 @@ pub fn open_window_with(
         actions.clone(),
         Some(connect.project),
         Some(connect.thread),
-    );
+    )
+    .without_first_run_onboarding();
     let mut builder = Harness::builder()
         .with_accessibility_check(false)
         .allow_missing_glyphs()

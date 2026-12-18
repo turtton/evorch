@@ -17,6 +17,11 @@ pub(super) enum Onboarding {
 }
 
 impl SettingsFeature {
+    #[cfg(feature = "test-support")]
+    pub(in crate::core_client) fn skip_onboarding(&mut self) {
+        self.onboarding = Onboarding::Finished;
+    }
+
     /// The snapshot is read before anything shows it, once, to decide the onboarding.
     pub(super) fn onboarding_reads_snapshot(&self) -> bool {
         self.onboarding == Onboarding::Undecided

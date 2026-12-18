@@ -677,7 +677,8 @@ impl Desktop {
             outbox,
             Some(project),
             Some(ThreadId::new(thread).unwrap()),
-        );
+        )
+        .without_first_run_onboarding();
         let harness = Harness::builder()
             // egui_dock 0.23 draws its separators as unnamed splitters.
             .with_accessibility_check(false)
@@ -708,6 +709,7 @@ impl Desktop {
     ) -> Self {
         let thread = Arc::new(Mutex::new(None::<String>));
         let asked = Arc::new(Mutex::new(Vec::new()));
+        shared.lock().unwrap().skip_first_run_onboarding();
         let harness = {
             let (shared, thread, asked) = (shared.clone(), thread.clone(), asked.clone());
             Harness::builder()
