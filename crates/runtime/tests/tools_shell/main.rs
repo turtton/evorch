@@ -10,6 +10,7 @@ mod escalation_execution;
 mod file_tool_boundary;
 mod identical_tool_calls;
 mod malformed_tool_arguments;
+mod owned_repo_pass;
 mod planner_scratch;
 mod progress_tool_calls;
 mod run_js_dispatch;

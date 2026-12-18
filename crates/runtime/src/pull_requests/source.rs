@@ -87,7 +87,7 @@ const ENV_REMOVE: &[&str] = &[
 
 /// Variables that keep `gh` non-interactive and quiet. The token is never read or set here:
 /// `gh` uses its own authentication.
-const ENV_SET: &[(&str, &str)] = &[
+pub(crate) const ENV_SET: &[(&str, &str)] = &[
     ("GH_PROMPT_DISABLED", "1"),
     ("GH_PAGER", "cat"),
     ("PAGER", "cat"),

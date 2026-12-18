@@ -433,6 +433,10 @@ pub const DIAGNOSTIC_SITE_PREFIX: &str = "site=";
 /// distinct from the plain `approved` verdict of a reviewed approval.
 pub const ESCALATION_VERDICT_YOLO: &str = "approved without review (yolo mode)";
 
+/// `ESCALATION_REVIEW` verdict recorded when the `auto` gate let a `gh` write to a
+/// repository the account owns run without asking the reviewing model (ADR 0033).
+pub const ESCALATION_VERDICT_OWNED_REPO: &str = "approved without model review (owned repository)";
+
 /// Stable diagnostic codes shared by execution producers and consumers.
 ///
 /// Every `DiagnosticEvent` producer names its code through these constants, and

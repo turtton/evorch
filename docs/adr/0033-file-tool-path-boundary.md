@@ -9,6 +9,8 @@ Amended on 2026-12-03: the default `auto` escalation review judges the scope and
 
 Amended on 2026-12-17: lane reviews also receive user evidence stored for the lead thread (see "Amendment (2026-12-17)").
 
+Amended on 2026-12-18: in `auto`, an owned-repository pass approves three `gh` commands without model review (see "Amendment (2026-12-18): owned-repository pass in `auto`").
+
 ## Context
 
 `shell` and `git_diff` run inside the sandbox. `read`, `write`, `edit`, and `grep` run in the host process with the user's own permissions.
@@ -164,6 +166,116 @@ A lane's automatic review saw only the lane's own user input and the agent-writt
 - Design constraint for later work: a pass decided by code before the model review (the planned
   owned-repository pass) must not be narrowed by this guidance. This change neither implements nor
   tests it.
+
+### Amendment (2026-12-18): owned-repository pass in `auto`
+
+In `auto` mode, code approves a shell start without asking the reviewing model when the call is one of three GitHub CLI
+commands that write to a repository the authenticated account owns: `gh issue create`, `gh issue comment` and
+`gh pr comment`. Every other call, including `gh pr merge`, takes the review described in the amendment of 2026-12-03.
+
+**When the pass is tried.** The pass is tried only on Linux and only when all of these hold:
+
+- The thread's effective mode is `auto`.
+- The call is a shell start with `sandbox_access: "unsandboxed"`.
+- The call is not interactive.
+- The consecutive-denial suspension is not active.
+
+Network access, the other modes and stdin continuations always take the normal route.
+
+**What the command must be.** The command must be one simple command. Its words may use only:
+
+- unquoted letters, digits and `_@%+=:,./-`, plus `#` anywhere except at the start of a word;
+- single-quoted text;
+- double-quoted text without `$`, backquote or backslash.
+
+Anything else takes the normal route: operators, redirections, substitutions, variables, assignments, globs, `~`, comments,
+and text the parser cannot read. The first word must be literally `gh`.
+
+Only these options are accepted:
+
+- `issue create`: `--title` and `--body` (both required), `--label`;
+- the two comment commands: `--body` (required);
+- all three: `--repo`.
+
+Any other option takes the normal route. This covers the options that read files or open an editor or a browser, and the
+options that edit or delete earlier comments. A call also takes the normal route when the redactor that cleans review
+reasons matches any of these:
+
+- the command text;
+- any final argument after quotes are removed and joined;
+- all final arguments joined together.
+
+**The repository is named.** The command names the repository in one of these ways:
+
+- `--repo OWNER/REPO` or `--repo github.com/OWNER/REPO`;
+- for a comment, a `https://github.com/OWNER/REPO/issues/N` or `…/pull/N` address as the target.
+
+A comment target must be a number or such an address. When both an address and `--repo` are given, they must agree. A
+command without a repository is never resolved from the working directory; it takes the normal route. If such a call,
+otherwise eligible for the pass, ends in a denial, the result returned to the agent suggests naming the repository with
+`--repo`. This holds whatever caused the denial: the reviewer's refusal, a review error, a refusal after asking the user,
+or a change of settings or context during the review. A suspended call gets no suggestion. The suggestion is kept apart
+from the denial reason: it is written neither to that reason nor to the audit record, and it does not lift any other
+stated reason.
+
+**Ownership, checked on every call.** Ownership needs two calls, made in this order, and both must succeed:
+
+1. `gh api --hostname github.com user`, which gives the authenticated login;
+2. `gh api --hostname github.com repos/OWNER/REPO`.
+
+If the first call fails, the check ends there and the call takes the normal route.
+
+The repository is owned when the second answer reports its current full name as `OWNER/REPO` (ignoring ASCII case) and
+either of these holds:
+
+- the owner is a user whose login equals the authenticated login;
+- the owner is an organization and `permissions.admin` is `true`.
+
+A collaborator without admin rights is not an owner. A name that now redirects to another repository is not owned.
+Nothing is cached.
+
+**Deadline and output.** The calls share one 10-second decision deadline, set before the first launch. A result that
+is ready only at or after the deadline is not used, even when the command succeeded. The deadline does not bound cleanup.
+After a failure or the deadline, the child is asked to stop and then always waited for, whether or not the stop request
+worked. The decision returns after that wait.
+
+Each call accepts at most 64 KiB of standard output; it reads at most 64 KiB plus one byte, only to detect a longer
+output. Standard input and standard error are not connected. The call goes to the normal route in each of these cases:
+
+- any failure or timeout, or an oversized or unreadable answer;
+- a launch or a wait that cannot confirm the child was reaped;
+- no spawn ledger;
+- an effective `GH_HOST` other than `github.com`.
+
+The pass never refuses a call.
+
+**What runs.** The environment is captured once: the core's inherited variables, the variables the runtime adds to every
+shell, the scratch `TMPDIR`, and fixed variables that keep `gh` non-interactive and turn off its update notices and
+telemetry. Values are kept as raw bytes, so non-UTF-8 values pass unchanged. Both checks and the run use exactly this
+environment, with nothing inherited at launch. They also use the same absolute `gh` path, found once on that `PATH`, and
+`/` as the working directory. If the environment or the path cannot be fixed this way, the call takes the normal route.
+
+An approved call runs a fixed argument vector instead of passing the command text to `sh -c`. The vector is built from
+the parsed values: the explicitly named repository as `--repo=github.com/OWNER/REPO`, the issue or pull request number,
+and the title, body and labels. The tool result has the same form as any other shell start. A later stdin continuation
+of that job is reviewed as usual, with the directory it really runs in.
+
+The `escalation_review` record of an approved call contains only the pass, the command kind (with the number for
+comments) and the repository; it holds no title, body or environment value. When the pass was tried but not used, the
+record names only the class of the reason. The pass neither counts as a denial nor resets the denial streak. A custom
+review prompt (`sandbox.auto_review_prompt`) only shapes model reviews; it neither widens nor narrows this pass.
+
+**What the pass does not establish.**
+
+- That the repository is still owned, or the account is the same, when the command runs. The pass uses the explicitly
+  named repository and number in the fixed argument vector and confirmed ownership of that name at check time.
+- That no probe process outlives the decision. A child whose reap cannot be confirmed sends the call to the normal route.
+- That the `gh` program and its configuration are genuine. The pass trusts the host's `gh`, as the core already does for
+  pull request tracking ([ADR 0043](0043-pull-request-integration.md)) and as any approved unsandboxed shell does.
+- That `issue`, `pr` and `api` reach `gh`'s built-in commands rather than aliases or extensions. This is how `gh` resolves
+  names (observed with gh 2.106.1). It is not checked on each call.
+- That the title, body and labels fit the purpose or leak nothing. Beyond the known-pattern check, their content is not
+  reviewed.
 
 ## Consequences
 

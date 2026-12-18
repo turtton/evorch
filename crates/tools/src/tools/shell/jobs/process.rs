@@ -2,6 +2,7 @@
 use super::super::io_failed;
 use super::{Completion, Input, Job, JobGroup};
 use crate::ToolError;
+use crate::tools::shell_escalation::PinnedEnv;
 use sandbox::WrappedCommand;
 use sandbox::ledger::ChildKind;
 use sandbox::owned::{OwnedChild, OwnedGroup, OwnedPtyChild};
@@ -12,6 +13,7 @@ use tokio::sync::{mpsc, watch};
 
 pub(super) async fn run_pipe(
     wrapped: &WrappedCommand,
+    pinned_env: Option<&PinnedEnv>,
     job: &Arc<Job>,
     mut input: mpsc::Receiver<Input>,
     mut cancel: watch::Receiver<bool>,
@@ -27,6 +29,9 @@ pub(super) async fn run_pipe(
         });
     }
     let mut command = wrapped.to_owned_command();
+    if let Some(env) = pinned_env {
+        env.apply(&mut command);
+    }
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
