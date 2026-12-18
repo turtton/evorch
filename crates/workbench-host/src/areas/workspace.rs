@@ -29,6 +29,7 @@ use super::AreaHandles;
 use crate::areas::ProjectionSource;
 use crate::bootstrap::BootstrapError;
 use crate::queries::{Pager, revision};
+use crate::send_lock::{self, SendLockBudget, SendLockSite};
 pub(crate) use online_retention::OnlineSnapshot;
 pub(crate) use review::ReviewCreation;
 use runtime::AgentRuntime;
@@ -146,6 +147,8 @@ pub struct NewThread<'a> {
     /// Whether the conversation already began (a root, a chat run or a saved root exists).
     /// Only read when `review` states something: a begun thread is no reservation to retry.
     pub(crate) begun: bool,
+    /// The wait for the sidebar lock of a user's send; `None` is a single attempt.
+    pub(crate) lock_budget: Option<&'a SendLockBudget<'a>>,
 }
 
 /// The `workspace` service, reached from `ingress/namespaces/workspace.rs` as
@@ -436,8 +439,9 @@ impl WorkspaceArea {
         &self,
         thread: &str,
         explicit: Option<&runtime::ModelPreference>,
+        lock_budget: Option<&SendLockBudget<'_>>,
     ) -> Result<runtime::ModelPreferenceUpdate, WorkbenchError> {
-        self.choose_send(thread, explicit, None)
+        self.choose_send(thread, explicit, None, lock_budget)
     }
 
     pub(crate) fn choose_send(
@@ -445,6 +449,7 @@ impl WorkspaceArea {
         thread: &str,
         explicit: Option<&runtime::ModelPreference>,
         lease: Option<&SidebarArchiveLease>,
+        lock_budget: Option<&SendLockBudget<'_>>,
     ) -> Result<runtime::ModelPreferenceUpdate, WorkbenchError> {
         let Some(service) = self.inner.as_ref() else {
             return Ok(explicit.cloned().map_or(
@@ -460,14 +465,15 @@ impl WorkspaceArea {
         let lock = if let Some(lease) = lease {
             &lease.lock
         } else {
-            owned = service.store.lock().map_err(|error| match error {
-                StoreError::Busy => WorkbenchError::new(
-                    ErrorCode::Busy,
-                    "the shared sidebar is being saved; send again",
-                    RetryAdvice::SameRequest,
-                ),
-                error => internal(&error.to_string()),
-            })?;
+            owned = send_lock::acquire(&service.store, lock_budget, SendLockSite::ModelChoice)
+                .map_err(|error| match error {
+                    StoreError::Busy => WorkbenchError::new(
+                        ErrorCode::Busy,
+                        "the shared sidebar is being saved; send again",
+                        RetryAdvice::SameRequest,
+                    ),
+                    error => internal(&error.to_string()),
+                })?;
             &owned
         };
         let mut document = service
@@ -829,12 +835,14 @@ impl Service {
         }
         // The projects a layout is arranged over, read before the sidebar lock.
         let layout_base = self.layout_base();
-        // Not waited for: this may run on an async worker holding the host mutex, so contention is
-        // reported as Busy and the same request is sent again, as `choose_send` does.
-        let lock = self.store.lock().map_err(|error| match error {
-            StoreError::Busy => review::CreateError::Busy,
-            error => review::CreateError::Other(error.to_string()),
-        })?;
+        // Only a user's send carries a budget and retries a busy lock; every other caller, which
+        // may hold the host mutex on an async worker, gets Busy at once and sends the same request
+        // again, as `choose_send` does.
+        let lock = send_lock::acquire(&self.store, new.lock_budget, SendLockSite::Register)
+            .map_err(|error| match error {
+                StoreError::Busy => review::CreateError::Busy,
+                error => review::CreateError::Other(error.to_string()),
+            })?;
         let mut document = self.store.read(&lock).map_err(|e| e.to_string())?;
         document.prune_threads(&*deleted);
         if let Some(existing) = document.sidebar.threads.iter().find(|t| t.id == id) {
@@ -1006,14 +1014,23 @@ impl Service {
     }
 
     fn read(&self) -> Result<SidebarDocument, WorkbenchError> {
-        let lock = self.store.lock().map_err(|error| match error {
-            StoreError::Busy => WorkbenchError::new(
-                ErrorCode::Busy,
-                "the shared sidebar is being saved; read it again",
-                RetryAdvice::SameRequest,
-            ),
-            error => internal(&error.to_string()),
-        })?;
+        self.read_with(None)
+    }
+
+    /// [`Self::read`], waiting for the lock within a user's send budget when there is one.
+    fn read_with(
+        &self,
+        lock_budget: Option<&SendLockBudget<'_>>,
+    ) -> Result<SidebarDocument, WorkbenchError> {
+        let lock = send_lock::acquire(&self.store, lock_budget, SendLockSite::AttachmentWorkspace)
+            .map_err(|error| match error {
+                StoreError::Busy => WorkbenchError::new(
+                    ErrorCode::Busy,
+                    "the shared sidebar is being saved; read it again",
+                    RetryAdvice::SameRequest,
+                ),
+                error => internal(&error.to_string()),
+            })?;
         let mut document = self
             .store
             .read(&lock)

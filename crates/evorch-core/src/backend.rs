@@ -15,6 +15,8 @@ use workbench_protocol::{
 use workbench_web::{BackendSubscription, WebSession, WorkbenchBackend};
 
 mod endpoint;
+#[cfg(test)]
+mod web_send_tests;
 
 pub struct HostBackend {
     pub host: Arc<Mutex<CommandHost>>,
@@ -306,62 +308,77 @@ impl HostBackend {
     // HTTP checks the original correlation id before its final egress hook.
     fn raw_request(&self, request: RequestEnvelope, context: IngressContext) -> ReplyEnvelope {
         let id = request.request_id.clone();
-        let mut deferred = None;
-        let outcome = (|| {
-            surface_gate(&context, &request.body)?;
-            if let Some(action) = request.body.admin_action() {
-                self.authorize_management(&context, action)?;
-                return Err(error(
-                    ErrorCode::UnsupportedCapability,
-                    "management facade not registered",
-                ));
-            }
-            let provenance = context.provenance().clone();
-            if self.closing.load(Ordering::SeqCst) {
-                return Err(error(ErrorCode::Busy, "core is draining"));
-            }
-            request.body.validate(&self.hello.limits)?;
-            if let RequestBody::Control(Control::Ping { nonce }) = &request.body {
-                return Ok(ReplyPayload::Pong { nonce: *nonce });
-            }
-            let mut host = self.host.lock().unwrap();
-            match request.body {
-                RequestBody::Command(command) => {
-                    // Reserving a NEW thread is not a claim. Existing owner rows,
-                    // including released rows, remain fenced; no automatic takeover.
-                    let (reply, archive_waiting) = host.handle_verified_request_preparing_archive(
-                        &request.session_id,
-                        &id,
-                        command,
-                        provenance,
-                        Some(&context),
-                    );
+        let outcome = self
+            .admit(&request.body, &context)
+            .and_then(|admitted| match admitted {
+                Admitted::Pong(nonce) => Ok(ReplyPayload::Pong { nonce }),
+                Admitted::Go(provenance) => self.dispatch(request, provenance, &context),
+            });
+        ReplyEnvelope {
+            request_id: id,
+            result: match outcome {
+                Ok(payload) => ReplyResult::Success(payload),
+                Err(e) => ReplyResult::Error(e),
+            },
+        }
+    }
+    /// What a request must pass before the host is asked: none of it waits.
+    fn admit(
+        &self,
+        body: &RequestBody,
+        context: &IngressContext,
+    ) -> Result<Admitted, WorkbenchError> {
+        surface_gate(context, body)?;
+        if let Some(action) = body.admin_action() {
+            self.authorize_management(context, action)?;
+            return Err(error(
+                ErrorCode::UnsupportedCapability,
+                "management facade not registered",
+            ));
+        }
+        let provenance = context.provenance().clone();
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(error(ErrorCode::Busy, "core is draining"));
+        }
+        body.validate(&self.hello.limits)?;
+        if let RequestBody::Control(Control::Ping { nonce }) = body {
+            return Ok(Admitted::Pong(*nonce));
+        }
+        Ok(Admitted::Go(provenance))
+    }
+    fn dispatch(
+        &self,
+        request: RequestEnvelope,
+        provenance: Provenance,
+        context: &IngressContext,
+    ) -> Result<ReplyPayload, WorkbenchError> {
+        let RequestEnvelope {
+            request_id,
+            session_id,
+            body,
+        } = request;
+        match body {
+            RequestBody::Command(command) => Self::run_command(
+                &self.host,
+                &session_id,
+                &request_id,
+                command,
+                provenance,
+                context,
+            ),
+            RequestBody::Query(query) => {
+                let host = self.host.lock().unwrap();
+                // A thread search reads storage: prepare it under the lock,
+                // release the lock, then run it. Provenance and validation
+                // above and the transport's provenance are the same as for
+                // every other query.
+                if let Some(prepared) = host.prepare_thread_search(&query, &provenance) {
                     drop(host);
-                    deferred = archive_waiting;
-                    let reply = if let Some(job) = &mut deferred {
-                        job.finish(&self.host, reply)
-                    } else {
-                        reply
-                    };
-                    reply.map(ReplyPayload::Command)
+                    return prepared?.run().map(ReplyPayload::Query);
                 }
-                RequestBody::Query(query) => {
-                    // A thread search reads storage: prepare it under the lock,
-                    // release the lock, then run it. Provenance and validation
-                    // above and the transport's provenance are the same as for
-                    // every other query.
-                    if let Some(prepared) = host.prepare_thread_search(&query, &provenance) {
-                        drop(host);
-                        return prepared?.run().map(ReplyPayload::Query);
-                    }
-                    // The transport's provenance, as for commands: never a surface
-                    // or owner the request body names.
-                    host.handle_verified_query(
-                        &request.session_id,
-                        &query,
-                        &provenance,
-                        Some(&context),
-                    )
+                // The transport's provenance, as for commands: never a surface
+                // or owner the request body names.
+                host.handle_verified_query(&session_id, &query, &provenance, Some(context))
                     .map(|reply| {
                         ReplyPayload::Query(match reply {
                             workbench_protocol::queries::QueryReply::Lifecycle(
@@ -376,20 +393,91 @@ impl HostBackend {
                             reply => reply,
                         })
                     })
-                }
-                RequestBody::Control(_) => Err(error(
-                    ErrorCode::InvalidRequest,
-                    "control requires connection scope",
-                )),
             }
-        })();
-        let result = match outcome {
-            Ok(p) => ReplyResult::Success(p),
-            Err(e) => ReplyResult::Error(e),
+            RequestBody::Control(_) => Err(error(
+                ErrorCode::InvalidRequest,
+                "control requires connection scope",
+            )),
+        }
+    }
+    /// A command under the host mutex, then its deferred completion without it. Needs nothing but
+    /// the host, so the Web path can run it whole on the blocking pool.
+    fn run_command(
+        host: &Arc<Mutex<CommandHost>>,
+        session_id: &SessionId,
+        id: &RequestId,
+        command: workbench_protocol::commands::Command,
+        provenance: Provenance,
+        context: &IngressContext,
+    ) -> Result<ReplyPayload, WorkbenchError> {
+        let mut guard = host.lock().unwrap();
+        // Reserving a NEW thread is not a claim. Existing owner rows,
+        // including released rows, remain fenced; no automatic takeover.
+        let (reply, archive_waiting) = guard.handle_verified_request_preparing_archive(
+            session_id,
+            id,
+            command,
+            provenance,
+            Some(context),
+        );
+        drop(guard);
+        let mut deferred = archive_waiting;
+        let reply = if let Some(job) = &mut deferred {
+            job.finish(host, reply)
+        } else {
+            reply
+        };
+        reply.map(ReplyPayload::Command)
+    }
+    /// A Web `SendChat` or `CreateExecution`. It may wait for the sidebar lock, and the host mutex
+    /// is held while it does, so the whole command runs on the blocking pool and is awaited here:
+    /// never abandoned, never aborted. The checks before the host is asked wait for nothing and
+    /// stay on the caller's task. A job that panics panics this task too, which the tracked task of
+    /// the request reports exactly as a panic in the command did before.
+    async fn send_on_blocking_pool(
+        &self,
+        request: RequestEnvelope,
+        context: IngressContext,
+    ) -> ReplyEnvelope {
+        let id = request.request_id.clone();
+        let outcome = match self.admit(&request.body, &context) {
+            Err(e) => Err(e),
+            Ok(Admitted::Pong(nonce)) => Ok(ReplyPayload::Pong { nonce }),
+            Ok(Admitted::Go(provenance)) => {
+                let RequestEnvelope {
+                    request_id,
+                    session_id,
+                    body,
+                } = request;
+                let RequestBody::Command(command) = body else {
+                    unreachable!("only a command is sent here");
+                };
+                let host = self.host.clone();
+                let job = tokio::task::spawn_blocking(move || {
+                    Self::run_command(
+                        &host,
+                        &session_id,
+                        &request_id,
+                        command,
+                        provenance,
+                        &context,
+                    )
+                });
+                match job.await {
+                    Ok(outcome) => outcome,
+                    Err(failure) if failure.is_panic() => {
+                        std::panic::resume_unwind(failure.into_panic())
+                    }
+                    Err(failure) => panic!("the send job was cancelled: {failure}"),
+                }
+            }
         };
         ReplyEnvelope {
             request_id: id,
-            result,
+            result: match outcome {
+                Ok(payload) => ReplyResult::Success(payload),
+                Err(e) => ReplyResult::Error(e),
+            },
         }
     }
     pub fn subscription(
@@ -499,6 +587,9 @@ impl WorkbenchBackend for HostBackend {
         provenance: IngressContext,
     ) -> ReplyEnvelope {
         if request.body.admin_action().is_none() {
+            if is_user_send(&request.body) {
+                return self.send_on_blocking_pool(request, provenance).await;
+            }
             return self.raw_request(request, provenance);
         }
         let request_id = request.request_id.clone();
@@ -571,6 +662,23 @@ impl WorkbenchBackend for HostBackend {
         }
         Ok(hello)
     }
+}
+
+/// What passed the checks before the host: a ping is answered, anything else goes on.
+enum Admitted {
+    Pong(workbench_protocol::wire::Nonce),
+    Go(Provenance),
+}
+
+/// The commands that take the sidebar lock with a wait of their own (`SendChat`, `CreateExecution`).
+fn is_user_send(body: &RequestBody) -> bool {
+    use workbench_protocol::{commands::Command, namespaces::ConversationCommand};
+    matches!(
+        body,
+        RequestBody::Command(Command::Conversation(
+            ConversationCommand::SendChat(_) | ConversationCommand::CreateExecution(_)
+        ))
+    )
 }
 
 /// A relay that declared the federation surface may send only federation traffic, and the

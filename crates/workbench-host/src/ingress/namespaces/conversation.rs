@@ -74,7 +74,9 @@ impl CommandHost {
             ConversationCommand::StartSetup(start) => {
                 return self.start_setup(start, provenance, context);
             }
-            ConversationCommand::SendChat(send) => return self.send_chat(&send, provenance),
+            ConversationCommand::SendChat(send) => {
+                return self.send_chat_waiting(&send, provenance);
+            }
             ConversationCommand::BranchThread {
                 project,
                 thread,
@@ -144,7 +146,7 @@ impl CommandHost {
                 ConversationResult::ProjectResolved { project }
             }
             ConversationCommand::CreateExecution(chat) => {
-                return self.send_chat(&chat, provenance);
+                return self.send_chat_waiting(&chat, provenance);
             }
             ConversationCommand::CreateGoal(mut goal) => {
                 let review = goal.thread_review.take();
@@ -158,6 +160,7 @@ impl CommandHost {
                     None,
                     false,
                     crate::areas::workspace::ReviewCreation::from_wire(review.as_ref()),
+                    None,
                 )?;
                 return self.handle_command(
                     workbench_protocol::commands::Command::Execution(ExecutionCommand::SubmitGoal(

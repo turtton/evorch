@@ -7,6 +7,7 @@ use std::{
     path::PathBuf,
 };
 
+use crate::send_lock::{self, SendLockBudget, SendLockSite};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustix::fs::{FlockOperation, OFlags, flock};
 use sandbox::attachments::{AttachmentRoot, PrivateDirectory};
@@ -67,15 +68,28 @@ impl AttachmentAuthorizer {
         Ok(())
     }
 
-    fn manual_archive_check(&self, thread: &str) -> Result<Vec<String>, WorkbenchError> {
+    fn manual_archive_check(
+        &self,
+        thread: &str,
+        lock_budget: Option<&SendLockBudget<'_>>,
+    ) -> Result<Vec<String>, WorkbenchError> {
         self.check_not_deleted(thread)?;
         let id = workspace_state::ThreadId::new(thread);
         let mut ancestor_lanes = Vec::new();
         if let Some(path) = &self.sidebar {
             let store = workspace_state::SidebarStore::new(path.clone());
-            let lock = store
-                .lock()
-                .map_err(|_| error(ErrorCode::Busy, "attachment sidebar is busy; retry"))?;
+            let lock = send_lock::acquire(&store, lock_budget, SendLockSite::AttachmentArchive)
+                .map_err(|failure| match (failure, lock_budget) {
+                    // A user's send tells a held lock from a lock that cannot be taken. The other
+                    // callers have always answered Busy to both.
+                    (workspace_state::StoreError::Busy, _) | (_, None) => {
+                        error(ErrorCode::Busy, "attachment sidebar is busy; retry")
+                    }
+                    (_, Some(_)) => error(
+                        ErrorCode::StorageUnavailable,
+                        "attachment sidebar unavailable",
+                    ),
+                })?;
             let document = store.read(&lock).map_err(|_| {
                 error(
                     ErrorCode::StorageUnavailable,
@@ -100,12 +114,16 @@ impl AttachmentAuthorizer {
         Ok(ancestor_lanes)
     }
 
-    pub(crate) fn check_uploaded_send(&self, thread: &str) -> Result<(), WorkbenchError> {
-        self.manual_archive_check(thread).map(|_| ())
+    pub(crate) fn check_uploaded_send(
+        &self,
+        thread: &str,
+        lock_budget: Option<&SendLockBudget<'_>>,
+    ) -> Result<(), WorkbenchError> {
+        self.manual_archive_check(thread, lock_budget).map(|_| ())
     }
 
     pub fn check(&self, thread: &str) -> Result<(), WorkbenchError> {
-        let mut ancestor_lanes = self.manual_archive_check(thread)?;
+        let mut ancestor_lanes = self.manual_archive_check(thread, None)?;
         let closed = self
             .runtime
             .with_storage_reader(|db| {

@@ -233,7 +233,7 @@ impl CommandHost {
                 fork_seed: None,
                 thread_review: None,
             };
-            let reply = self.send_chat(&send, provenance)?;
+            let reply = self.send_chat(&send, provenance, None)?;
             let run = reply
                 .run_id
                 .as_ref()
@@ -261,6 +261,7 @@ impl CommandHost {
                     None,
                     false,
                     crate::areas::workspace::ReviewCreation::ProjectDefault,
+                    None,
                 )?;
             }
             let run = self.service.start_invocation_run(InvocationRun {

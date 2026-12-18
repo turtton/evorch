@@ -516,20 +516,74 @@ mod tests {
     /// A lead with an attached lane, saved in the sidebar, whose lane a human
     /// closed at `at_ns`, with the archive decided at once (not projected yet).
     fn lane_closed_at(plan: &RetentionPlan, at_ns: i64) -> (storage::Storage, String) {
-        use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
-        use storage::lanes::{LaneBrief, LanePolicy, NewLane};
         let storage = storage::Storage::open(storage::StorageConfig {
             db_path: plan.db_path.clone(),
             ..Default::default()
         })
         .unwrap();
-        let handle = storage.handle();
         let project = plan
             .ownership_root
             .parent()
             .unwrap()
             .to_string_lossy()
             .into_owned();
+        let lane = close_lane_in(
+            &storage.handle(),
+            project,
+            ("lane", "lane-thread", "open"),
+            at_ns,
+        );
+        (storage, lane)
+    }
+
+    /// The ledger part of [`lane_closed_at`] on an open writer; `ids` are the lane id, its thread and
+    /// its creation key.
+    pub(super) fn close_lane_in(
+        handle: &storage::StorageHandle,
+        project: String,
+        ids: (&str, &str, &str),
+        at_ns: i64,
+    ) -> String {
+        use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+        let lane_id = ids.0;
+        let lane = open_lane_in(handle, project, ids);
+        let context = handle.lane_close_context(lane.clone()).unwrap();
+        handle
+            .close_lane(CloseLane {
+                closer: LaneCloser::Human {
+                    surface: "web".into(),
+                    client_id: None,
+                },
+                kind: LaneCloseKind::Discarded,
+                lane_id: lane.clone(),
+                ready_seq: None,
+                expected_management_revision: context.management_revision,
+                expected_request_revision: context.request_revision,
+                note: "ending this lane".into(),
+                verification_id: None,
+                at_ns,
+            })
+            .unwrap();
+        // The close only starts the grace; the sweep decides the archive (here at the close time),
+        // which leaves the projection pending as an unprojected close used to.
+        assert_eq!(
+            handle
+                .archive_due_lane_close(at_ns, at_ns)
+                .unwrap()
+                .as_deref(),
+            Some(lane_id)
+        );
+        lane
+    }
+
+    /// A lead and one attached lane of it in the ledger, not closed; returns the lane id.
+    pub(super) fn open_lane_in(
+        handle: &storage::StorageHandle,
+        project: String,
+        ids: (&str, &str, &str),
+    ) -> String {
+        use storage::lanes::{LaneBrief, LanePolicy, NewLane};
+        let (lane_id, thread_id, creation_key) = ids;
         handle
             .upsert_run_context(&storage::RunContextRecord {
                 run_id: "run-1".into(),
@@ -555,13 +609,13 @@ mod tests {
                 ..Default::default()
             }])
             .unwrap();
-        let lane = handle
+        handle
             .create_lane(NewLane {
-                lane_id: "lane".into(),
-                thread_id: "lane-thread".into(),
+                lane_id: lane_id.into(),
+                thread_id: thread_id.into(),
                 origin_thread_id: "lead".into(),
                 origin_run_id: "run-1".into(),
-                creation_key: "open".into(),
+                creation_key: creation_key.into(),
                 brief: LaneBrief {
                     verification_requirements: Default::default(),
                     objective: "implement".into(),
@@ -579,34 +633,8 @@ mod tests {
                 at_ns: 1,
             })
             .unwrap()
-            .lane;
-        let context = handle.lane_close_context(lane.lane_id.clone()).unwrap();
-        handle
-            .close_lane(CloseLane {
-                closer: LaneCloser::Human {
-                    surface: "web".into(),
-                    client_id: None,
-                },
-                kind: LaneCloseKind::Discarded,
-                lane_id: lane.lane_id.clone(),
-                ready_seq: None,
-                expected_management_revision: context.management_revision,
-                expected_request_revision: context.request_revision,
-                note: "ending this lane".into(),
-                verification_id: None,
-                at_ns,
-            })
-            .unwrap();
-        // The close only starts the grace; the sweep decides the archive (here at the close time),
-        // which leaves the projection pending as an unprojected close used to.
-        assert_eq!(
-            handle
-                .archive_due_lane_close(at_ns, at_ns)
-                .unwrap()
-                .as_deref(),
-            Some("lane")
-        );
-        (storage, lane.lane_id)
+            .lane
+            .lane_id
     }
 
     /// The lead and its closed lane in the sidebar, with the close projected the
@@ -696,4 +724,6 @@ mod tests {
         drop(acquire_leases(&plan, Duration::ZERO, &scratch).unwrap());
         assert!(lane.exists());
     }
+
+    mod send_lock_measure;
 }
