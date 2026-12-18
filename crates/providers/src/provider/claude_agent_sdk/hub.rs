@@ -2873,6 +2873,9 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
 pub struct StoppedBoundary {
     pub boundary_id: String,
     pub checkpoint: String,
+    /// The number of host messages (System excluded) before the checkpoint the boundary stopped
+    /// on: where input saved after it begins.
+    pub cut: usize,
     /// Why the boundary can no longer be completed, when the run's session record is not the one
     /// it stopped. Such a record is reported and never completed.
     pub refusal: Option<String>,
@@ -2900,6 +2903,7 @@ pub fn stopped_boundary(run_id: &str) -> Result<Option<StoppedBoundary>, UnsentE
     Ok(stopped.map(|stopped| StoppedBoundary {
         boundary_id: stopped.intent.boundary_id,
         checkpoint: stopped.intent.key.checkpoint,
+        cut: stopped.intent.key.cut,
         refusal: stopped.refusal.map(str::to_owned),
     }))
 }
