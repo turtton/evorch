@@ -120,6 +120,9 @@ pub(crate) fn collect(
                 let reminder_counts = db.reminder_counts_lenient(&page_ids)?;
                 skips.add(SkipKind::Reminder, None, reminder_counts.skipped);
                 let reminder_counts = reminder_counts.value;
+                let root_starts = db.thread_root_starts_of_lenient(&page_ids)?;
+                skips.add(SkipKind::ThreadRuns, None, root_starts.skipped);
+                let mut root_starts = root_starts.value;
                 for row in page.threads {
                     let Some(project_id) = row
                         .project_id
@@ -222,6 +225,8 @@ pub(crate) fn collect(
                     );
                     let runs = db.runs_of_thread_lenient(thread_key)?;
                     skips.add(SkipKind::ThreadRuns, Some(thread_key), runs.skipped);
+                    let saved: std::collections::HashSet<String> =
+                        runs.value.iter().map(|run| run.run_id.clone()).collect();
                     for run in runs.value {
                         // A run whose saved row cannot be read has no stored summary; its
                         // questions and inputs are read on their own.
@@ -256,73 +261,14 @@ pub(crate) fn collect(
                                 m.questions.insert(question.id, view);
                             }
                         }
-                        let receipts = db.host_input_receipt_headers_lenient(&run.run_id)?;
-                        skips.add(SkipKind::Receipt, Some(thread_key), receipts.skipped);
-                        let receipts = receipts.value;
-                        let ids: Vec<_> = receipts.iter().map(|r| r.prompt_id.clone()).collect();
-                        // A submission that cannot be read leaves its receipt without the
-                        // provenance it is shown with, so the receipt is not shown.
-                        let submissions = db.host_chat_submissions_lenient(&ids)?;
-                        skips.add(SkipKind::Submission, Some(thread_key), submissions.skipped);
-                        let submissions = submissions.value;
-                        // Only inputs a person can still edit or restore show a preview;
-                        // no other state, and no word of any input, is selected here.
-                        let queued: Vec<_> = receipts
-                            .iter()
-                            .filter(|r| super::input_draft::is_queued(r.status))
-                            .map(|r| r.prompt_id.clone())
-                            .collect();
-                        let previews = db.host_input_previews_lenient(&queued)?;
-                        skips.add(SkipKind::Preview, Some(thread_key), previews.skipped);
-                        let previews = previews.value;
-                        for receipt in receipts {
-                            let Some(sent_by) = submissions.iter().find_map(|s| match s {
-                                storage::HostChatSubmissionState::Live(s)
-                                    if s.submission_id == receipt.prompt_id =>
-                                {
-                                    serde_json::from_str::<Provenance>(&s.provenance_json)
-                                        .ok()
-                                        .filter(|p| p.validate().is_ok())
-                                }
-                                _ => None,
-                            }) else {
-                                continue;
-                            };
-                            if let (Ok(submission_id), Ok(run)) = (
-                                SubmissionId::new(&receipt.prompt_id),
-                                RunId::new(&receipt.run_id),
-                            ) {
-                                let mut view = InputReceipt {
-                                    submission_id,
-                                    thread: ThreadId::new(&row.thread_id).unwrap(),
-                                    run: Some(run),
-                                    state: match receipt.status {
-                                        storage::HostInputStatus::Accepted => {
-                                            InputReceiptState::Accepted
-                                        }
-                                        storage::HostInputStatus::Withdrawn => {
-                                            InputReceiptState::Withdrawn
-                                        }
-                                        storage::HostInputStatus::Delivered => {
-                                            InputReceiptState::Delivered
-                                        }
-                                        storage::HostInputStatus::Dropped => {
-                                            InputReceiptState::Dropped
-                                        }
-                                        storage::HostInputStatus::Unknown => {
-                                            InputReceiptState::Unknown
-                                        }
-                                    },
-                                    revision: Revision(0),
-                                    sent_by,
-                                    preview: previews
-                                        .iter()
-                                        .find(|p| p.submission_id == receipt.prompt_id)
-                                        .map(super::input_draft::preview_view),
-                                };
-                                view.revision = revision(&view);
-                                m.receipts.insert(receipt.prompt_id, view);
-                            }
+                        collect_receipts(db, &mut skips, &mut m, thread_key, &run.run_id, false)?;
+                    }
+                    // A refused input's run that no saved record names is attributed to the thread
+                    // by the record of how its roots began (U0b-B02). That is attribution only:
+                    // it holds no words of the input and shows no way to restore it (U0b-B08).
+                    for run in root_starts.remove(thread_key).unwrap_or_default() {
+                        if !saved.contains(&run) {
+                            collect_receipts(db, &mut skips, &mut m, thread_key, &run, true)?;
                         }
                     }
                 }
@@ -598,6 +544,94 @@ pub(crate) fn approval_view(a: &ApprovalSnapshot) -> Option<ApprovalView> {
                 agent_run_id: None,
             }),
     })
+}
+
+/// Adds the receipts of `run_id`, a run of `thread_key`, to `m`.
+///
+/// With `refused_only` the run is one that the thread's saved runs do not name: it is
+/// attributed to the thread by the record of how the thread's roots began, which names no
+/// membership, so no words of it are read and only an input the intake check refused is
+/// shown (U0b-B02, U0b-B08).
+fn collect_receipts(
+    db: &storage::Database,
+    skips: &mut ReadSkips,
+    m: &mut Models,
+    thread_key: &str,
+    run_id: &str,
+    refused_only: bool,
+) -> Result<(), storage::StorageError> {
+    let receipts = db.host_input_receipt_headers_lenient(run_id)?;
+    skips.add(SkipKind::Receipt, Some(thread_key), receipts.skipped);
+    let mut receipts = receipts.value;
+    if refused_only {
+        receipts.retain(refused_by_intake);
+    }
+    let ids: Vec<_> = receipts.iter().map(|r| r.prompt_id.clone()).collect();
+    // A submission that cannot be read leaves its receipt without the
+    // provenance it is shown with, so the receipt is not shown.
+    let submissions = db.host_chat_submissions_lenient(&ids)?;
+    skips.add(SkipKind::Submission, Some(thread_key), submissions.skipped);
+    let submissions = submissions.value;
+    // Only inputs a person can still edit or restore show a preview;
+    // no other state, and no word of any input, is selected here.
+    let queued: Vec<_> = if refused_only {
+        Vec::new()
+    } else {
+        receipts
+            .iter()
+            .filter(|r| super::input_draft::is_queued(r.status))
+            .map(|r| r.prompt_id.clone())
+            .collect()
+    };
+    let previews = db.host_input_previews_lenient(&queued)?;
+    skips.add(SkipKind::Preview, Some(thread_key), previews.skipped);
+    let previews = previews.value;
+    for receipt in receipts {
+        let Some(sent_by) = submissions.iter().find_map(|s| match s {
+            storage::HostChatSubmissionState::Live(s) if s.submission_id == receipt.prompt_id => {
+                serde_json::from_str::<Provenance>(&s.provenance_json)
+                    .ok()
+                    .filter(|p| p.validate().is_ok())
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        if let (Ok(submission_id), Ok(run)) = (
+            SubmissionId::new(&receipt.prompt_id),
+            RunId::new(&receipt.run_id),
+        ) {
+            let mut view = InputReceipt {
+                submission_id,
+                thread: ThreadId::new(thread_key).unwrap(),
+                run: Some(run),
+                state: match receipt.status {
+                    storage::HostInputStatus::Accepted => InputReceiptState::Accepted,
+                    storage::HostInputStatus::Withdrawn => InputReceiptState::Withdrawn,
+                    storage::HostInputStatus::Delivered => InputReceiptState::Delivered,
+                    storage::HostInputStatus::Dropped => InputReceiptState::Dropped,
+                    storage::HostInputStatus::Unknown => InputReceiptState::Unknown,
+                },
+                revision: Revision(0),
+                sent_by,
+                preview: previews
+                    .iter()
+                    .find(|p| p.submission_id == receipt.prompt_id)
+                    .map(super::input_draft::preview_view),
+                not_delivered: refused_by_intake(&receipt)
+                    .then_some(NotDeliveredReason::IntakeUnverified),
+            };
+            view.revision = revision(&view);
+            m.receipts.insert(receipt.prompt_id, view);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the input never started because the Discord intake check refused its run.
+fn refused_by_intake(receipt: &storage::host_input::HostInputReceiptHeader) -> bool {
+    receipt.status == storage::HostInputStatus::Dropped
+        && receipt.reason.as_deref() == Some(storage::INTAKE_UNVERIFIED)
 }
 
 #[cfg(test)]

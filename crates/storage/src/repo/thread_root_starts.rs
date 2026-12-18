@@ -1,8 +1,11 @@
 //! How each conversation root began, recorded before the run was published (migration v119).
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::StorageError;
+use crate::lenient::{Lenient, Skipped};
 use crate::thread_root_start::ThreadRootStart;
 
 /// The caller owns the transaction, so the record commits with the input that started the root.
@@ -54,4 +57,28 @@ pub(crate) fn start_of(
             row,
         )
         .optional()?)
+}
+
+/// The runs recorded as new roots of each of `thread_ids`, in no particular order, without the
+/// rows that do not decode (counted). One statement serves a page of threads.
+pub(crate) fn starts_of_threads_lenient(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<Lenient<HashMap<String, Vec<String>>>, StorageError> {
+    let ids = serde_json::to_string(thread_ids)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let mut skipped = Skipped::default();
+    let mut found: HashMap<String, Vec<String>> = HashMap::new();
+    let mut statement = conn.prepare_cached(
+        "SELECT thread_id, run_id FROM thread_root_starts \
+         WHERE thread_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut rows = statement.query([ids])?;
+    while let Some(row) = rows.next()? {
+        let decoded: rusqlite::Result<(String, String)> = (|| Ok((row.get(0)?, row.get(1)?)))();
+        if let Some((thread, run)) = skipped.row(decoded.map_err(StorageError::from))? {
+            found.entry(thread).or_default().push(run);
+        }
+    }
+    Ok(skipped.finish(found))
 }

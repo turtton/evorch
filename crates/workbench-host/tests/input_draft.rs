@@ -72,6 +72,10 @@ impl Fixture {
 
     /// An accepted input on `run-1` with the edit data of `words`, as the host stores it.
     fn accept(&self, id: &str, receipt_text: &str, edit: Option<(&str, u32, u32)>) {
+        self.accept_on("run-1", id, receipt_text, edit);
+    }
+
+    fn accept_on(&self, run: &str, id: &str, receipt_text: &str, edit: Option<(&str, u32, u32)>) {
         let handle = self.store.handle();
         handle
             .append_host_input_accepted(
@@ -81,8 +85,8 @@ impl Fixture {
                 &storage::HostInputReceipt {
                     provenance: storage::HostInputProvenance::User,
                     prompt_id: id.into(),
-                    run_id: "run-1".into(),
-                    root_run_id: "run-1".into(),
+                    run_id: run.into(),
+                    root_run_id: run.into(),
                     text: receipt_text.into(),
                     status: storage::HostInputStatus::Accepted,
                     reason: None,
@@ -100,7 +104,7 @@ impl Fixture {
                 &storage::HostChatSubmission {
                     submission_id: id.into(),
                     fingerprint: format!("digest-{id}"),
-                    run_id: "run-1".into(),
+                    run_id: run.into(),
                     provenance_json: serde_json::to_string(&web()).unwrap(),
                     accepted_at_ns: 1,
                 },
@@ -121,10 +125,14 @@ impl Fixture {
     }
 
     fn receipts(&self) -> Vec<InputReceipt> {
+        self.receipts_of("thread-1")
+    }
+
+    fn receipts_of(&self, thread: &str) -> Vec<InputReceipt> {
         let reply = self
             .query(Query::Conversation(ConversationQuery::GetInputReceipts(
                 ThreadQuery {
-                    thread: ThreadId::new("thread-1").unwrap(),
+                    thread: ThreadId::new(thread).unwrap(),
                     page: Default::default(),
                 },
             )))
@@ -381,4 +389,184 @@ fn what_a_chat_sent_with_attachments_keeps_is_its_words_and_counts_without_the_p
         assert_eq!(preview[0].preview, *words, "{id}");
         assert!(!preview[0].preview_truncated);
     }
+}
+
+// An input the Discord intake check refused: dropped before its run existed (U0b PR B).
+impl Fixture {
+    /// The record of how `thread` began a root with `run`, as the runtime writes it.
+    fn started(&self, thread: &str, run: &str) {
+        self.sql(&format!(
+            "INSERT INTO thread_root_starts(run_id,thread_id,intake_generation,created_at_ns) \
+             VALUES ('{run}','{thread}',NULL,1)"
+        ));
+    }
+
+    /// A run of `thread` the store holds a saved context of.
+    fn saved_run(&self, thread: &str, run: &str) {
+        self.store
+            .handle()
+            .upsert_run_context(&storage::RunContextRecord {
+                run_id: run.into(),
+                role: "worker".into(),
+                name: format!("chat:Worker:{thread}"),
+                parent_run_id: None,
+                config_json: "{}".into(),
+                messages_json: "[]".into(),
+                checkpoints_json: "[]".into(),
+                terminal_phase: "done".into(),
+                restorable: false,
+                updated_at_ns: 1,
+                host_inputs_json: "[]".into(),
+            })
+            .unwrap();
+    }
+
+    fn drop_for(&self, id: &str, reason: &str) {
+        self.store
+            .handle()
+            .transition_host_inputs(&[storage::HostInputTransition::new(
+                id,
+                storage::HostInputStatus::Dropped,
+                Some(reason),
+            )])
+            .unwrap();
+    }
+
+    fn refused(&self, run: &str, id: &str) {
+        self.accept_on(run, id, "words", Some(("words", 0, 0)));
+        self.drop_for(id, storage::INTAKE_UNVERIFIED);
+    }
+
+    fn not_delivered_of(&self, thread: &str) -> Vec<(String, bool)> {
+        let mut shown: Vec<_> = self
+            .receipts_of(thread)
+            .into_iter()
+            .map(|r| (r.submission_id.to_string(), r.not_delivered.is_some()))
+            .collect();
+        shown.sort();
+        shown
+    }
+}
+
+// Given: the root X of a thread, recorded as its start, whose input the intake check refused
+// Then: the receipt says so, and keeps its words
+#[test]
+fn a_refused_root_input_shows_why_it_was_not_delivered() {
+    let f = Fixture::new();
+    f.started("thread-1", "run-1");
+    f.refused("run-1", "sub-1");
+
+    let receipt = f.receipt("sub-1");
+    assert_eq!(receipt.state, InputReceiptState::Dropped);
+    assert_eq!(
+        receipt.not_delivered,
+        Some(workbench_protocol::views::NotDeliveredReason::IntakeUnverified)
+    );
+    assert_eq!(receipt.preview.unwrap().text, "words");
+    // The words are readable as for any dropped input.
+    let draft = f.draft("sub-1").unwrap();
+    assert_eq!(
+        (draft.state, draft.text.as_str()),
+        (InputReceiptState::Dropped, "words")
+    );
+}
+
+// Given: a thread started twice, the first start refused and the second saved and delivered
+// Then: the first refusal is still shown, and the delivered input carries no reason
+#[test]
+fn a_later_start_that_was_accepted_does_not_hide_an_earlier_refusal() {
+    let f = Fixture::new();
+    f.started("thread-1", "run-1");
+    f.started("thread-1", "run-2");
+    f.saved_run("thread-1", "run-2");
+    f.refused("run-1", "sub-1");
+    f.accept_on("run-2", "sub-2", "words", Some(("words", 0, 0)));
+    f.move_to("sub-2", storage::HostInputStatus::Delivered);
+
+    assert_eq!(
+        f.not_delivered_of("thread-1"),
+        [("sub-1".to_owned(), true), ("sub-2".to_owned(), false)]
+    );
+}
+
+// Given: a start that no saved record names, refused, beside a saved root refused too
+// Then: both are shown; the unsaved one shows no words and gives none
+#[test]
+fn a_refused_start_that_only_its_own_record_attributes_is_shown_without_its_words() {
+    let f = Fixture::new();
+    f.thread("thread-2", "run-2");
+    f.started("thread-1", "run-1");
+    f.started("thread-1", "run-3");
+    f.refused("run-1", "sub-1");
+    f.refused("run-3", "sub-3");
+
+    assert_eq!(
+        f.not_delivered_of("thread-1"),
+        [("sub-1".to_owned(), true), ("sub-3".to_owned(), true)]
+    );
+    assert!(f.receipt("sub-1").preview.is_some());
+    assert_eq!(f.receipt("sub-3").preview, None);
+    // Its words are not given to the thread's owner, nor is its existence to another thread.
+    assert_eq!(f.draft("sub-3").unwrap_err().code, ErrorCode::NotFound);
+    let foreign = f.draft_in("thread-2", "sub-3").unwrap_err();
+    let missing = f.draft_in("thread-2", "missing").unwrap_err();
+    assert_eq!(foreign.code, ErrorCode::NotFound);
+    assert_eq!(foreign.message, missing.message);
+    assert!(f.receipts_of("thread-2").is_empty());
+
+    // A deleted thread shows nothing and gives nothing.
+    f.sql("INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('thread-1','family',1)");
+    f.sql("INSERT INTO run_tombstones(run_id,thread_id,family_key) VALUES ('run-1','thread-1','family')");
+    f.sql("INSERT INTO run_tombstones(run_id,thread_id,family_key) VALUES ('run-3','thread-1','family')");
+    assert!(f.receipts().is_empty());
+    assert_eq!(f.draft("sub-3").unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(f.draft("sub-1").unwrap_err().code, ErrorCode::NotFound);
+}
+
+// Given: a refusal that was recorded for another thread's start
+// Then: it is shown there and not here
+#[test]
+fn a_refusal_belongs_only_to_the_thread_its_start_names() {
+    let f = Fixture::new();
+    f.thread("thread-2", "run-2");
+    f.started("thread-2", "run-9");
+    f.refused("run-9", "sub-z");
+
+    assert_eq!(f.not_delivered_of("thread-2"), [("sub-z".to_owned(), true)]);
+    assert!(f.receipts().is_empty());
+}
+
+// Given: starts whose inputs were dropped for another reason, or are still accepted
+// Then: an unsaved start shows none of them; a saved root shows its drop without a reason
+#[test]
+fn only_a_refusal_is_attributed_by_a_start_alone() {
+    let f = Fixture::new();
+    f.started("thread-1", "run-1");
+    f.started("thread-1", "run-3");
+    f.started("thread-1", "run-4");
+    f.accept_on("run-1", "sub-1", "words", Some(("words", 0, 0)));
+    f.drop_for("sub-1", "spawn_failed");
+    f.accept_on("run-3", "sub-3", "words", Some(("words", 0, 0)));
+    f.accept_on("run-4", "sub-4", "words", Some(("words", 0, 0)));
+    f.drop_for("sub-4", "spawn_failed");
+
+    assert_eq!(
+        f.not_delivered_of("thread-1"),
+        [("sub-1".to_owned(), false)]
+    );
+}
+
+// Given: a damaged record of a start beside a healthy one
+// Then: the healthy refusal is still shown
+#[test]
+fn a_damaged_start_record_does_not_hide_a_refusal() {
+    let f = Fixture::new();
+    f.started("thread-1", "run-3");
+    f.sql(
+        "INSERT INTO thread_root_starts(run_id,thread_id,intake_generation,created_at_ns) \
+         VALUES (x'ff00fe','thread-1',NULL,1)",
+    );
+    f.refused("run-3", "sub-3");
+
+    assert_eq!(f.not_delivered_of("thread-1"), [("sub-3".to_owned(), true)]);
 }

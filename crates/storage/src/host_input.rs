@@ -70,7 +70,12 @@ pub struct HostInputReceiptHeader {
     pub prompt_id: String,
     pub run_id: String,
     pub status: HostInputStatus,
+    pub reason: Option<String>,
 }
+
+/// The `Dropped` reason of an input whose run was refused by the Discord intake check,
+/// so it never started.
+pub const INTAKE_UNVERIFIED: &str = "intake_unverified";
 
 /// A committed human submission or confirmed reminder delivery.
 /// Texts larger than 16 KiB are read by ID through the ordinary receipt API.

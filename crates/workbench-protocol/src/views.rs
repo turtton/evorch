@@ -485,6 +485,17 @@ pub struct InputReceipt {
     /// holds no editable words of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<InputPreview>,
+    /// Why a dropped input never reached a run, when the core knows. Only on `Dropped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_delivered: Option<NotDeliveredReason>,
+}
+
+/// Why the core dropped an input without delivering it to a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotDeliveredReason {
+    /// The check that the Discord intake is still the user's current one refused the run.
+    IntakeUnverified,
 }
 
 /// Longest preview of an input, in bytes.
@@ -976,6 +987,12 @@ impl ApprovalView {
 impl InputReceipt {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.sent_by.validate()?;
+        if self.not_delivered.is_some() && self.state != InputReceiptState::Dropped {
+            return Err(ValidationError::OutOfRange {
+                field: "not_delivered",
+                reason: "only a dropped input has a reason it was not delivered",
+            });
+        }
         if let Some(preview) = &self.preview {
             if !matches!(
                 self.state,
