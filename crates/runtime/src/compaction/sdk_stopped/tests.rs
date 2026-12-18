@@ -20,6 +20,7 @@ fn held(refusal: Option<&str>) -> StoppedBoundary {
     StoppedBoundary {
         boundary_id: "boundary-1".into(),
         checkpoint: "ckpt-1".into(),
+        cut: 3,
         refusal: refusal.map(str::to_owned),
     }
 }
@@ -94,6 +95,7 @@ fn boundary_drift_names_each_difference() {
     let expected = SdkRecoveryExpectation {
         first: first("model-a"),
         generation: 7,
+        tail: None,
     };
     let (same, other) = (first("model-a"), first("model-b"));
     let drift =
@@ -204,6 +206,189 @@ fn a_recovered_boundary_holds_every_compaction_until_its_first_request_is_answer
             };
             assert!(take_recovered(outcome, &mut state).is_err());
             assert!(!state.restart_b_pending);
+        }
+    }
+}
+
+mod tail {
+    use super::super::*;
+    use crate::context::{AfterBatch, CompactionCheckpoint, DrawnColumn, SdkProjection};
+    use providers::{Message, ToolResultContent};
+
+    fn say(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    fn call(id: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: "read".into(),
+                input: serde_json::json!({}),
+            }],
+        }
+    }
+
+    fn result_block(id: &str) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_call_id: id.into(),
+            content: vec![ToolResultContent::Text {
+                text: "done".into(),
+            }],
+            is_error: false,
+        }
+    }
+
+    fn result(id: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![result_block(id)],
+        }
+    }
+
+    fn user(text: &str) -> Message {
+        say(Role::User, text)
+    }
+
+    fn context(messages: Vec<Message>) -> crate::AgentContext {
+        let mut context = crate::AgentContext::new(crate::RunId::new(1), agents::Role::Worker);
+        context.messages = messages;
+        context
+    }
+
+    fn checkpointed(
+        messages: Vec<Message>,
+        range: (usize, usize),
+        projection: Option<SdkProjection>,
+    ) -> crate::AgentContext {
+        let mut context = context(messages);
+        context.apply_checkpoint(CompactionCheckpoint {
+            id: "ckpt-1".into(),
+            summary: user("[COMPACTION CHECKPOINT ckpt-1]"),
+            range,
+            protects_history: true,
+            sdk_projection: projection,
+        });
+        context
+    }
+
+    fn drawn(first: usize, last: usize) -> SdkProjection {
+        SdkProjection {
+            after_batch: Some(AfterBatch {
+                first,
+                room: 1_000,
+                drawn: Some(DrawnColumn {
+                    last,
+                    text: "the column".into(),
+                }),
+            }),
+            ..Default::default()
+        }
+    }
+
+    // Given: the histories a stopped boundary can be found in, and the cut it recorded
+    // When: the input saved after it is looked for
+    // Then: plain user input after the cut (and after a drawn column) gives the raw index it
+    //       begins at, System messages are not counted, nothing after the cut and tool results
+    //       alone are the existing path, and a cut inside a checkpoint, a summary, a column or
+    //       beyond the history, input mixed with tool results or other blocks, model output and
+    //       a plain input after a batch with no complete results are refused with a reason
+    #[test]
+    fn the_input_saved_after_a_stopped_boundary_is_told_apart() {
+        let goal = || user("goal");
+        let answer = || say(Role::Assistant, "answer");
+        let anthropic = ContentBlock::Anthropic {
+            block: serde_json::json!({"type": "thinking"}),
+            prefix_hash: None,
+        };
+        let image = ContentBlock::Image {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+        };
+        let text = ContentBlock::Text { text: "x".into() };
+        let sys = || say(Role::System, "system");
+
+        // (a) after a checkpoint, a plain input
+        let after = checkpointed(
+            vec![sys(), goal(), answer(), user("next"), user("plain")],
+            (1, 3),
+            None,
+        );
+        assert_eq!(tail_of(&after, 2), Ok(Some(4)));
+        // (b) the cut is the summary, or inside the range the checkpoint replaced
+        assert!(tail_of(&after, 0).is_err());
+        assert!(tail_of(&after, 1).is_ok(), "the next input is the tail");
+        // (c) the cut is a drawn column, (c') the input after it is not
+        let column = checkpointed(
+            vec![sys(), goal(), call("c1"), result("c1"), user("plain")],
+            (1, 2),
+            Some(drawn(2, 3)),
+        );
+        assert!(
+            tail_of(&column, 1).is_err(),
+            "the column is not a raw message"
+        );
+        assert_eq!(tail_of(&column, 2), Ok(Some(4)));
+        // (d) the history is shorter than the cut, (e) nothing follows it
+        let plain = context(vec![sys(), goal(), answer(), user("plain")]);
+        assert!(tail_of(&plain, 9).is_err());
+        assert_eq!(tail_of(&plain, 3), Ok(None));
+        assert_eq!(tail_of(&plain, 2), Ok(Some(3)));
+        // (f) only tool results follow: the existing path
+        let results = context(vec![sys(), goal(), call("c1"), result("c1")]);
+        assert_eq!(tail_of(&results, 2), Ok(None));
+        // (g) results and plain input, in two messages or in one
+        let mixed = context(vec![sys(), goal(), call("c1"), result("c1"), user("plain")]);
+        assert!(tail_of(&mixed, 2).is_err());
+        let one = context(vec![
+            sys(),
+            goal(),
+            answer(),
+            Message {
+                role: Role::User,
+                content: vec![text.clone(), result_block("c1")],
+            },
+        ]);
+        assert!(tail_of(&one, 2).is_err());
+        // (g') text with a block the SDK cannot deliver as user input; an image is delivered
+        let other = context(vec![
+            goal(),
+            answer(),
+            Message {
+                role: Role::User,
+                content: vec![text.clone(), anthropic],
+            },
+        ]);
+        assert!(tail_of(&other, 2).is_err());
+        let pictured = context(vec![
+            goal(),
+            answer(),
+            Message {
+                role: Role::User,
+                content: vec![text, image],
+            },
+        ]);
+        assert_eq!(tail_of(&pictured, 2), Ok(Some(2)));
+        // (h) model output after the cut
+        let output = context(vec![goal(), answer(), user("x"), answer()]);
+        assert!(tail_of(&output, 2).is_err());
+        // (i) plain input after a batch that has no complete results, (j) after one that has
+        let open = context(vec![goal(), call("c1"), user("plain")]);
+        assert!(tail_of(&open, 2).is_err());
+        let complete = context(vec![goal(), call("c1"), result("c1"), user("plain")]);
+        assert_eq!(tail_of(&complete, 3), Ok(Some(3)));
+        // (k) a System message in between is neither counted nor the start of the tail
+        let between = context(vec![goal(), answer(), sys(), user("plain")]);
+        assert_eq!(tail_of(&between, 2), Ok(Some(3)));
+        // A cut anywhere, including far beyond the history, is judged and never panics.
+        for context in [&after, &column, &plain, &one, &open, &complete, &between] {
+            for cut in 0..12 {
+                let _ = tail_of(context, cut);
+            }
         }
     }
 }

@@ -447,9 +447,9 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
     set_project_trust(&mut a, &mut b, TrustLevel::Approved).await;
 
     eprintln!("STAGE Unpin in B");
-    // Unpin in B.
+    // Drive B first: a detail reply can queue the unpin for its next frame.
     click(&mut b, "★", 0).await;
-    both(&mut a, &mut b, |w| {
+    both(&mut b, &mut a, |w| {
         shows(w, "first v2") && !shows(w, "★") && !pinned(w, "t1")
     })
     .await;
@@ -524,7 +524,20 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
     click(&mut a, "Archived (1)", 0).await;
     until(&mut a, |w| shows(w, "first v2")).await;
     click(&mut a, "Restore", 0).await;
-    both(&mut a, &mut b, |w| shows(w, "first v2")).await;
+    // The archived row already shows the title. Keep drawing A until the
+    // restore has actually reached the core and returned in the projection.
+    both(&mut a, &mut b, |w| {
+        shows(w, "first v2")
+            && w.state()
+                .shared
+                .lock()
+                .unwrap()
+                .cache
+                .threads
+                .get("t1")
+                .is_some_and(|thread| !thread.archived)
+    })
+    .await;
     let document = SidebarStore::new(config.join("sidebar.json"))
         .read_unlocked()
         .unwrap();
