@@ -601,10 +601,21 @@ impl OutboxNotice for LaneNotification {
         if source.thread_id == self.destination_thread_id
             && !matches!(self.kind, LaneNotificationKind::Instruction { .. })
         {
+            // Input that already existed when the close was made (a pending Answer,
+            // replayed after a restore) is not new input: it leaves the close standing.
+            let predates_close = conn
+                .query_row(
+                    "SELECT json_extract(c.payload,'$.at_ns') FROM lanes l JOIN lane_closes c ON c.close_id=l.current_close_id WHERE l.lane_id=?1",
+                    [&self.lane_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten()
+                .is_some_and(|closed_at| self.created_at_ns <= closed_at);
             crate::repo::lane_control::input_progress(
                 conn,
                 &self.lane_id,
-                true,
+                !predates_close,
                 matches!(
                     self.kind,
                     LaneNotificationKind::Intervention { .. } | LaneNotificationKind::Answer { .. }

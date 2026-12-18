@@ -316,6 +316,88 @@ fn failed_restore_of_a_pending_answer_preserves_the_human_close() {
     );
 }
 
+/// Closes the lane as a human at `closed_at` with an Answer already pending, restores
+/// successfully and accepts the Answer. Returns the close before and after acceptance.
+fn accept_pending_answer_after_human_close(closed_at: i64) -> (Option<String>, Option<String>) {
+    use storage::lane_control::LaneCloseKind;
+
+    let (f, req) = answer_fixture();
+    let h = f.h();
+    let mut close = control::human_close(&f, LaneCloseKind::HumanClosed);
+    close.at_ns = closed_at;
+    let closed = h.close_lane(close).unwrap();
+    let current = || {
+        h.current_lane_close("lane-1".into())
+            .unwrap()
+            .map(|c| c.close_id)
+    };
+    assert_eq!(current().as_ref(), Some(&closed.close_id));
+    let LaneClaimResult::Claimed(claim) = h.claim_lane_deliveries(req).unwrap() else {
+        panic!("expected the pending answer");
+    };
+    let mut write = snapshot();
+    write.record.run_id = "run-1".into();
+    assert!(h.accept_lane_delivery(claim, write, 41).unwrap().is_some());
+    (Some(closed.close_id), current())
+}
+
+// Given: a human closed the lane while an Answer was already pending
+// When: a later restore succeeds and the Answer is accepted
+// Then: the pre-close Answer is not new input, so the human close stands
+#[test]
+fn accepting_an_answer_pending_before_a_human_close_preserves_the_close() {
+    // The fixture's Answer is created at 3.
+    let (before, after) = accept_pending_answer_after_human_close(30);
+    assert!(before.is_some());
+    assert_eq!(after, before);
+}
+
+// Given: a human closed the lane before the Answer was given
+// When: the Answer is accepted
+// Then: it is new input and clears the close
+#[test]
+fn accepting_an_answer_given_after_a_human_close_clears_the_close() {
+    let (before, after) = accept_pending_answer_after_human_close(2);
+    assert!(before.is_some());
+    assert_eq!(after, None);
+}
+
+// Given: a human closed the lane
+// When: a run ends in error and the runtime reports runtime_failed
+// Then: the diagnostic is recorded and counted, and the close stands; an ordinary
+//       failure report still clears it
+#[test]
+fn a_runtime_failed_report_preserves_the_human_close() {
+    use storage::lane_control::LaneCloseKind;
+
+    let f = setup();
+    let h = f.h();
+    let closed = h
+        .close_lane(control::human_close(&f, LaneCloseKind::HumanClosed))
+        .unwrap();
+    let current = || {
+        h.current_lane_close("lane-1".into())
+            .unwrap()
+            .map(|c| c.close_id)
+    };
+    let mut failed = report(LaneStatus::Failed);
+    failed.artifact_revision = None;
+    failed.failure_episode = Some("harness:run-1:1:crash".into());
+    failed.producer = LaneReportProducer::Harness;
+    failed.reason_code = Some(storage::lane_delivery::RUNTIME_FAILED.into());
+    h.append_lane_report_with_delivery("lane-1".into(), 1, failed, 40)
+        .unwrap();
+    let reports = h.lane_reports("lane-1", 0, 20).unwrap();
+    assert_eq!(reports[0].reason_code.as_deref(), Some("runtime_failed"));
+    assert_eq!(current(), Some(closed.close_id));
+
+    let mut ordinary = report(LaneStatus::Failed);
+    ordinary.failure_episode = Some("genuine-worker-failure".into());
+    h.append_lane_report_with_delivery("lane-1".into(), 1, ordinary, 50)
+        .unwrap();
+    assert_eq!(current(), None);
+}
+
 #[test]
 fn lane_failure_report_outbox_and_attempt_are_atomic_and_ready_cannot_be_overwritten() {
     for ready in [false, true] {

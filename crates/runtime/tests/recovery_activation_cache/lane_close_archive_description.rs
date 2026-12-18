@@ -9,6 +9,21 @@ use providers::ToolSpec;
 
 const OLD: &str = "Archives the lane thread and its descendants (not the lead), pauses their PR monitoring, and allows idle scratch and attachments to be collected.";
 const NEW: &str = "At once, pauses the lane thread's PR monitoring and auto-fix, holds the user's reminders and cancels undelivered agent reminders. After the closed-lane archive grace period set by the user (never, when that setting is off), archives the lane thread and its descendants (not the lead), which also pauses their PR monitoring, and lets idle scratch and attachments be collected.";
+/// The sentence on what clears a close, as the previous build had it, and the sentences that
+/// followed it once recovery diagnostics and pre-close input stopped lifting a close.
+const CLEAR_OLD: &str = "after new lane input, a new report or a brief or management change the close is cleared and the same arguments are rejected as stale_request (never closed again silently).";
+const CLEAR_NEW: &str = "after new lane input, a new report or a brief or management change the close is cleared and the same arguments are rejected as stale_request (never closed again silently). Two things leave a standing close in place: runtime recovery or failure diagnostics (Harness reports restore_failed, chat_resume_required, activated_claim_requires_chat_resume, setup_required, runtime_failed), which are still recorded and visible, and input that already existed when the close was made (such as a pending Answer delivered after a restore).";
+
+/// The same for the `lane_list` description.
+const LIST_OLD: &str =
+    "a new input or report to the lane clears the close and it is listed again by default.";
+const LIST_NEW: &str = "a new input or report to the lane clears the close and it is listed again by default; runtime recovery or failure diagnostics and input that already existed when the close was made (such as a pending Answer delivered after a restore) leave the close standing.";
+
+fn rewrite_text(text: &str) -> String {
+    text.replacen(OLD, NEW, 1)
+        .replacen(CLEAR_OLD, CLEAR_NEW, 1)
+        .replacen(LIST_OLD, LIST_NEW, 1)
+}
 
 fn predecessor_tool() -> ToolSpec {
     let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
@@ -35,14 +50,16 @@ pub(super) fn legacy_call() -> ScriptedResponse {
 }
 
 fn rewrite_description(name: &str, description: &str) -> Option<String> {
-    if name != "lane_close" {
-        return None;
-    }
+    let recorded = match name {
+        "lane_close" => description.contains(OLD) && description.contains(CLEAR_OLD),
+        "lane_list" => description.contains(LIST_OLD),
+        _ => return None,
+    };
     assert!(
-        description.contains(OLD),
+        recorded,
         "recorded {name} description does not match its predecessor"
     );
-    Some(description.replacen(OLD, NEW, 1))
+    Some(rewrite_text(description))
 }
 
 /// A catalog recorded before this change, taken as the successor has `lane_close`.
@@ -57,8 +74,8 @@ pub(super) fn take_rewritten(expected: &mut [ToolSpec]) {
 fn rewrite_value(value: &mut Value) {
     match value {
         Value::String(text) => {
-            if text.contains(OLD) {
-                *text = text.replacen(OLD, NEW, 1);
+            if text.contains(OLD) || text.contains(LIST_OLD) {
+                *text = rewrite_text(text);
             }
         }
         Value::Array(items) => items.iter_mut().for_each(rewrite_value),
@@ -131,7 +148,7 @@ pub(super) fn assert_transition(
     assert_eq!(
         rewrite_description("lane_close", &old_close.description).as_deref(),
         Some(new_close.description.as_str()),
-        "the description changed by the one sentence"
+        "the description changed by the archive grace and the close-clearing sentences"
     );
     // Everything but that one description is the previous build's `lane_close`.
     let mut unchanged = new_close.clone();
