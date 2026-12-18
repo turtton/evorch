@@ -1113,9 +1113,20 @@ fn a_handover_summary_is_cut_to_fit_the_outbox_at_the_widest_restamp() {
         );
         assert!(len(&f) <= 4096, "restamp {n}");
     }
+    // The restamp that carries the revision from 999 to 1000 adds the last digit.
     f.c()
         .execute("UPDATE lanes SET management_revision=999", [])
-        .ok();
+        .unwrap();
+    f.apply(
+        "policy-1000",
+        999,
+        LaneManagementAction::SetPolicy {
+            policy: ManagedLanePolicy::Summary,
+        },
+    );
+    assert_eq!(f.lane_revision(), 1000);
+    assert!(len(&f) <= 4096, "restamp at 1000");
+    assert_eq!(f.notices("target", "handover")[0].management_revision, 1000);
     let summary = effects::bounded_handover_summary(&"é\u{1}\"".repeat(400), 300);
     assert!(summary.ends_with('…'));
     assert!(serde_json::to_string(&summary).unwrap().len() - 2 <= 300 + "…".len());
