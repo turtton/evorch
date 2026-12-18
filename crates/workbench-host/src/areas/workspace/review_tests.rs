@@ -338,28 +338,19 @@ impl World {
     }
 }
 
-// Given: another holder takes the sidebar lock for an instant / When: a new thread is first sent
-// Then: the send waits for it and succeeds instead of reporting a storage failure
+// Given: another writer holds the sidebar lock / When: a new thread is first sent
+// Then: the send is Busy with same-request advice (never StorageUnavailable), leaves no thread
+// behind, and the same request succeeds once the lock is released
 #[test]
-fn registering_a_thread_waits_for_a_briefly_held_sidebar_lock() {
+fn registering_a_thread_is_busy_while_the_sidebar_lock_is_held_and_succeeds_on_retry() {
     let w = world();
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let path = w.store.path().to_owned();
-    let holder = std::thread::spawn(move || {
-        let store = SidebarStore::new(path);
-        let _lock = store.lock().unwrap();
-        held_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-    });
-    held_rx.recv().unwrap();
-    // Released from the side once the send has started; either order succeeds.
-    let releaser = std::thread::spawn(move || {
-        release_tx.send(()).unwrap();
-    });
+    let held = w.store.lock().unwrap();
+    let error = w.register_on_wire("first").unwrap_err();
+    assert_eq!(error.code, ErrorCode::Busy, "{error:?}");
+    assert_eq!(error.retry, RetryAdvice::SameRequest);
+    assert!(w.document().sidebar.threads.is_empty());
+    drop(held);
     w.register_on_wire("first").unwrap();
-    releaser.join().unwrap();
-    holder.join().unwrap();
     assert!(
         w.document()
             .sidebar
@@ -367,17 +358,6 @@ fn registering_a_thread_waits_for_a_briefly_held_sidebar_lock() {
             .iter()
             .any(|t| t.id == ThreadId::new("first"))
     );
-}
-
-// Given: the sidebar lock stays held past the bounded wait / Then: the send is Busy with
-// same-request advice, never StorageUnavailable
-#[test]
-fn registering_a_thread_is_busy_when_the_sidebar_lock_stays_held() {
-    let w = world();
-    let _held = w.store.lock().unwrap();
-    let error = w.register_on_wire("first").unwrap_err();
-    assert_eq!(error.code, ErrorCode::Busy, "{error:?}");
-    assert_eq!(error.retry, RetryAdvice::SameRequest);
 }
 
 // Given: a sidebar file that cannot be read / Then: the send still reports StorageUnavailable

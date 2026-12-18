@@ -142,7 +142,7 @@ pub(super) enum CreateError {
     DefaultChanged,
     /// The thread exists and is not a reservation this request can be a retry of.
     Conflict,
-    /// Another writer kept the sidebar lock past the bounded wait; the same request may be sent again.
+    /// Another writer holds the sidebar lock right now; the same request may be sent again.
     Busy,
     Other(String),
 }
@@ -242,23 +242,18 @@ impl Service {
     /// The sidebar lock, tried a bounded number of times: another writer holds it for an instant.
     /// The pause is a wait on a file lock, which cannot signal its release.
     fn lock_bounded(&self) -> Result<workspace_state::SidebarLock, String> {
-        self.lock_retrying().map_err(|error| match error {
-            StoreError::Busy => "the shared sidebar stayed busy; try again".into(),
-            error => error.to_string(),
-        })
-    }
-
-    /// The bounded wait of [`Self::lock_bounded`], with the lock's own error kept: still
-    /// [`StoreError::Busy`] once the bound is spent, so a caller can tell it from a real failure.
-    pub(super) fn lock_retrying(&self) -> Result<workspace_state::SidebarLock, StoreError> {
         let mut attempts = 0;
         loop {
             match self.store.lock() {
+                Ok(lock) => return Ok(lock),
                 Err(StoreError::Busy) if attempts + 1 < LOCK_ATTEMPTS => {
                     attempts += 1;
                     std::thread::sleep(LOCK_RETRY);
                 }
-                result => return result,
+                Err(StoreError::Busy) => {
+                    return Err("the shared sidebar stayed busy; try again".into());
+                }
+                Err(error) => return Err(error.to_string()),
             }
         }
     }

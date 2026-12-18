@@ -829,7 +829,9 @@ impl Service {
         }
         // The projects a layout is arranged over, read before the sidebar lock.
         let layout_base = self.layout_base();
-        let lock = self.lock_retrying().map_err(|error| match error {
+        // Not waited for: this may run on an async worker holding the host mutex, so contention is
+        // reported as Busy and the same request is sent again, as `choose_send` does.
+        let lock = self.store.lock().map_err(|error| match error {
             StoreError::Busy => review::CreateError::Busy,
             error => review::CreateError::Other(error.to_string()),
         })?;
