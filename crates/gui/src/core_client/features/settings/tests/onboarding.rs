@@ -5,6 +5,9 @@ use super::*;
 use crate::core_client::features::execution::tests::screen_with_capabilities;
 use crate::core_client::features::{Capability, FeatureRequest};
 use workbench_protocol::conversation::{ConversationQuery, ConversationReply};
+use workbench_protocol::namespaces::auth::{
+    AuthCommand, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply, AuthResult, AuthStatus,
+};
 use workbench_protocol::namespaces::settings::SettingsProblem;
 
 const REGISTRATION_SCREEN: &str = "No provider profiles.";
@@ -20,6 +23,19 @@ fn onboarding_screen() -> Harness<'static, Screen> {
             Capability::Commands,
             Capability::Queries,
             Capability::SetupAssistant,
+        ],
+    )
+}
+
+fn restartable_onboarding_screen() -> Harness<'static, Screen> {
+    screen_with_capabilities(
+        Box::<SettingsFeature>::default(),
+        None,
+        &[
+            Capability::Commands,
+            Capability::Queries,
+            Capability::SetupAssistant,
+            Capability::SafeRestart,
         ],
     )
 }
@@ -69,6 +85,27 @@ fn serve(
                         started_without_providers,
                     },
                 ))),
+                FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
+                    FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
+                        revision: Revision(1),
+                        slots: Vec::new(),
+                    }))))
+                }
+                FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(
+                    refresh,
+                ))) => FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Auth(
+                    AuthResult::Operation(AuthOperationView {
+                        operation: OperationView {
+                            operation_id: refresh.operation_id.clone(),
+                            state: OperationState::Ready,
+                            revision: Revision(1),
+                            result: None,
+                        },
+                        kind: AuthOperationKind::RefreshStatus,
+                        profile: None,
+                        message: None,
+                    }),
+                )))),
                 _ => continue,
             };
             answer(screen, action.tag, reply);
@@ -133,6 +170,33 @@ fn after_the_first_provider_a_core_started_without_providers_asks_for_a_restart(
     assert!(screen.query_by_label(START).is_none());
 }
 
+// Given: the restart notice of a core that started without providers, on a core that can restart
+// When: "Restart now" is pressed
+// Then: the screen asks the window to restart the core (the intent the Restart tab serves) and
+//       Model Settings closes
+#[test]
+fn the_restart_notice_leads_to_the_core_restart() {
+    let mut screen = restartable_onboarding_screen();
+    serve(&mut screen, &core_with('a', &[]), true);
+    settings_changed(&mut screen);
+    serve(&mut screen, &core_with('b', &["local"]), true);
+    screen.get_by_label(RESTART_NOTICE);
+    screen.get_by_label("Restart now").click();
+    assert!(
+        asked(&mut screen)
+            .iter()
+            .all(|action| !matches!(action.request, FeatureRequest::Command(_))),
+        "the restart is the window's, not a command of the settings"
+    );
+
+    let state = screen.state_mut();
+    assert!(matches!(
+        state.frame.settings.as_slice(),
+        [SettingsIntent::RestartCore]
+    ));
+    assert_eq!(feature(&mut screen).modal_tab(), None);
+}
+
 // Given: settings that already hold a provider
 // When: the window reads the settings
 // Then: no screen opens by itself, and nothing opens after later changes either
@@ -166,9 +230,9 @@ fn a_file_with_a_problem_is_not_a_fresh_state() {
 // Given: the registration screen opened by the onboarding
 // When: the person closes it without registering anything, and a reconnect reads the settings
 //       again with still no provider
-// Then: it is not opened again in this session, and a provider added later opens no assistant
+// Then: the screen is not opened again by itself in this session
 #[test]
-fn a_dismissed_onboarding_is_not_offered_again_in_the_session() {
+fn a_dismissed_providers_screen_is_not_reopened_by_itself() {
     let mut screen = onboarding_screen();
     serve(&mut screen, &core_with('a', &[]), false);
     screen.get_by_label(REGISTRATION_SCREEN);
@@ -183,11 +247,29 @@ fn a_dismissed_onboarding_is_not_offered_again_in_the_session() {
     serve(&mut screen, &core_with('a', &[]), false);
     assert_eq!(feature(&mut screen).modal_tab(), None);
     assert!(screen.query_by_label(REGISTRATION_SCREEN).is_none());
+}
 
+// Given: the registration screen opened by the onboarding and closed without registering
+// When: the person opens Model Settings again and registers the first provider
+// Then: the Settings assistant is shown
+#[test]
+fn a_first_provider_registered_after_closing_the_screen_opens_the_assistant() {
+    let mut screen = onboarding_screen();
+    serve(&mut screen, &core_with('a', &[]), false);
+    screen.get_by_label(REGISTRATION_SCREEN);
+    screen.get_by_label("Close").click();
+    screen.run_steps(3);
+    assert!(screen.query_by_label(REGISTRATION_SCREEN).is_none());
+
+    feature(&mut screen).open_modal(SettingsTab::Providers);
+    screen.run();
     settings_changed(&mut screen);
     serve(&mut screen, &core_with('b', &["local"]), false);
-    assert_eq!(feature(&mut screen).modal_tab(), None);
-    assert!(screen.query_by_label(ASSISTANT).is_none());
+    screen.get_by_label(ASSISTANT);
+    assert!(
+        screen.query_by_label(START).is_some(),
+        "the assistant can be started with the new provider"
+    );
 }
 
 // Given: the onboarding finished with the Settings assistant opened

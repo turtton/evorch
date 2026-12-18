@@ -1135,7 +1135,6 @@ impl Feature for SettingsFeature {
         }
         // The snapshot is read for whatever shows it: the Config file tab, or the Model Settings
         // modal over any tab. What was started is looked up whether or not anything shows it.
-        self.onboarding_maintain();
         let shown = visibility.is_visible()
             || self.modal.is_some()
             || wanted

@@ -1,8 +1,9 @@
 //! First-run onboarding: a window whose first settings snapshot lists no provider (and no
 //! problem with the file) opens the Providers screen by itself, and the first provider saved
-//! there opens the Settings assistant. It is decided once per window session: providers that
-//! exist, a screen the person closed, or a finished onboarding are never offered again, and a
-//! reconnect does not start it over.
+//! there opens the Settings assistant. The Providers screen opens by itself only once per
+//! window session (existing providers, a problem with the file, a closed screen, a finished
+//! onboarding and a reconnect never open it again), while the wait for the first provider
+//! outlives that screen: one registered later in the session still opens the assistant once.
 use super::*;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -10,7 +11,8 @@ pub(super) enum Onboarding {
     /// The first snapshot of this session is not read yet.
     #[default]
     Undecided,
-    /// The Providers screen was opened for the person; the first provider is awaited.
+    /// The Providers screen was opened for the person; the first provider is awaited, whether
+    /// or not the screen is still open. It is never opened by itself again.
     AwaitingProvider,
     /// Nothing more to offer in this session.
     Finished,
@@ -45,17 +47,6 @@ impl SettingsFeature {
                 self.open_setup();
             }
             Onboarding::AwaitingProvider | Onboarding::Finished => {}
-        }
-    }
-
-    /// The screen was closed before a provider was saved (and none is being saved): the person
-    /// declined, so the onboarding ends.
-    pub(super) fn onboarding_maintain(&mut self) {
-        if self.onboarding == Onboarding::AwaitingProvider
-            && self.modal.is_none()
-            && !self.running()
-        {
-            self.onboarding = Onboarding::Finished;
         }
     }
 }
