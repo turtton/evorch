@@ -477,6 +477,9 @@ impl ReviewContext {
 /// [`Audit::conclude`] or, when the review is dropped after sending (an
 /// interrupted tool call), as `cancelled`.
 pub(super) struct Audit {
+    // Live evaluation only; never part of the production manifest.
+    #[cfg(test)]
+    pub(super) model_error: Option<crate::RuntimeError>,
     attempts: AttemptLog,
     sink: Option<ManifestSink>,
     manifest: ReviewManifest,
@@ -494,6 +497,8 @@ impl Audit {
     ) -> Self {
         Self {
             attempts: AttemptLog::default(),
+            #[cfg(test)]
+            model_error: None,
             sink: context.and_then(|context| context.audit.sink.clone()),
             manifest: ReviewManifest {
                 version: MANIFEST_VERSION,

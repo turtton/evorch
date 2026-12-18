@@ -120,12 +120,16 @@ struct Rig {
 
 impl Rig {
     fn new(base: &str) -> Self {
+        Self::with_stored_account(base, "test-account")
+    }
+
+    fn with_stored_account(base: &str, account: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let store =
             Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
         store
             .set(
-                "test-account",
+                account,
                 &Secret::from(
                     mock_openai::codex_auth::siwc_record_for(
                         base,
@@ -286,6 +290,33 @@ fn sorted_send_ids(sends: &[SendRecord]) -> Vec<&str> {
 
 fn outcomes(sends: &[SendRecord]) -> Vec<SendOutcome> {
     sends.iter().map(|send| send.outcome).collect()
+}
+
+// Given: no sign-in for this profile / When: scope resolution fails before any
+// attempt / Then: the log identifies the sign-in problem without a model send.
+#[tokio::test]
+async fn missing_sign_in_is_diagnosed_before_any_attempt() {
+    let server = MockServer::start().await;
+    let rig = Rig::with_stored_account(&server.uri(), "other-account");
+    let mut audit = Rig::audit();
+    let sent = rig.call(&key(1), &mut audit).await.unwrap();
+    assert!(sent.attempts.is_empty() && sent.sends.is_empty());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let message = evaluation_error(sent.wire.err().expect("missing sign-in"), &audit);
+    assert!(message.contains("escalation review model failed"));
+    assert!(message.contains("sign in again"), "{message}");
+}
+
+#[test]
+fn model_error_chain_is_redacted_before_logging() {
+    let mut audit = Rig::audit();
+    let key = format!("sk-{}", "a".repeat(40));
+    audit.model_error = Some(crate::RuntimeError::Model {
+        reason: format!("request failed: {key}"),
+    });
+    let message = evaluation_error(ReviewError::Model, &audit);
+    assert!(message.contains("request failed"));
+    assert!(!message.contains(&key));
 }
 
 // Given: a 200 / When: the planned call is made / Then: one forwarded 200 under the attempt log's

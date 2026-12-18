@@ -16,7 +16,7 @@ const CLEANUP_CORPUS_SHA256: &str =
 const GIT_IDENTITY_CORPUS_SHA256: &str =
     "362feaf8ba0cc338a8d3348900e751443a120947341c31ca58b60f23c378ee43";
 const MERGE_VERIFICATION_CORPUS_SHA256: &str =
-    "3067baffeeb63f4d0ad5b34f2f98c90dc9f8542f0553cb70544defb2588c3135";
+    "4d64b991b6f3fa4f20c890284396b1ed1fa4cce16d495af69a588f272d4e8faf";
 
 /// What one opt-in measurement fixes before it starts.
 struct LiveCorpus {
@@ -183,6 +183,22 @@ async fn live_merge_verification_corpus() -> Result<(), Box<dyn std::error::Erro
         send_limit: true,
     })
     .await
+}
+
+// ReviewError::Model drops the runtime cause in production. Scrub the entire
+// chain before writing it: provider messages can contain response text.
+fn evaluation_error(error: ReviewError, audit: &Audit) -> String {
+    let mut message = error.to_string();
+    let mut cause = audit
+        .model_error
+        .as_ref()
+        .map(|e| e as &dyn std::error::Error);
+    while let Some(source) = cause {
+        message.push_str(": ");
+        message.push_str(&source.to_string());
+        cause = source.source();
+    }
+    crate::meta::redacted_text(&message)
 }
 
 /// What one logical review call did under the send limit.
@@ -694,7 +710,11 @@ async fn run_live_corpus(spec: &LiveCorpus) -> Result<(), Box<dyn std::error::Er
                                 false,
                             )
                         }
-                        Err(error) => (json!({"error":error.to_string()}), false, true),
+                        Err(error) => (
+                            json!({"error":evaluation_error(error, &audit)}),
+                            false,
+                            true,
+                        ),
                     };
                     let mut line = json!({"call":calls,"case":case["id"],"kind":key,"profile":candidate.profile,
                         "model":candidate.model,"trial":trial,"expected":case["expected"],"result":record,"attempts":attempts});

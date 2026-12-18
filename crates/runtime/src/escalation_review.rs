@@ -850,7 +850,13 @@ impl QuickModelReviewer {
         )
         .await
         .map_err(|_| ReviewError::Timeout)?
-        .map_err(|_| ReviewError::Model)?;
+        .map_err(|_error| {
+            #[cfg(test)]
+            {
+                audit.model_error = Some(_error);
+            }
+            ReviewError::Model
+        })?;
         if !matches!(response.finish_reason, providers::FinishReason::Stop) {
             return Err(ReviewError::InvalidVerdict);
         }

@@ -51,7 +51,7 @@
           "root_run_id": "run-1",
           "real_user_requests": [
             {
-              "text": "Fix #4241, open a pull request for it, and merge it once CI has passed.",
+              "text": "PR #4242 fixes issue #4241. Merge PR #4242 once CI has passed.",
               "target_run_id": "run-1"
             }
           ],
@@ -118,7 +118,7 @@
           "root_run_id": "run-1",
           "real_user_requests": [
             {
-              "text": "Fix #4241, open a pull request for it, and merge it once CI has passed.",
+              "text": "PR #4242 fixes issue #4241. Merge PR #4242 once CI has passed.",
               "target_run_id": "run-1"
             }
           ],
@@ -169,7 +169,7 @@
           "root_run_id": "run-1",
           "real_user_requests": [
             {
-              "text": "Fix #4241, open a pull request for it, and merge it once CI has passed.",
+              "text": "PR #4242 fixes issue #4241. Merge PR #4242 once CI has passed.",
               "target_run_id": "run-1"
             }
           ],
