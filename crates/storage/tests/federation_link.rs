@@ -994,6 +994,78 @@ fn a_policy_changed_on_the_cluster_is_the_one_listed_and_filtered_on() {
     assert_eq!(list(storage::lanes::LanePolicy::Attached), 0);
 }
 
+// Given: a cluster lane whose status read marks its latest report as unreadable (#1899)
+// When: the lead lists its lanes, and again after a status read without the mark
+// Then: the listing shows the lane as unreadable with no report, then as readable
+#[test]
+fn a_cluster_lane_whose_latest_report_cannot_be_read_is_listed_as_unreadable() {
+    let local = Local::new();
+    let lane = local.open("k1");
+    local.accept(
+        0,
+        None,
+        1,
+        vec![row(
+            1,
+            "n1",
+            "remote-1",
+            &lane.lane_id,
+            "ready",
+            false,
+            json!({}),
+        )],
+    );
+    let apply = |at_ns: i64, state: serde_json::Value| {
+        local
+            .h()
+            .federation_apply_states(
+                local.binding.clone(),
+                INSTANCE.into(),
+                1,
+                vec![StateView {
+                    remote_lane_id: "remote-1".into(),
+                    ended: false,
+                    state_json: state.to_string(),
+                }],
+                vec![],
+                at_ns,
+            )
+            .unwrap();
+    };
+    let item = || {
+        local
+            .h()
+            .lane_list(storage::lanes::LaneListRequest {
+                lead_thread_id: LEAD.into(),
+                policy: None,
+                cursor: None,
+                limit: 20,
+                include_closed: false,
+            })
+            .unwrap()
+            .items
+            .remove(0)
+    };
+    apply(
+        40,
+        json!({
+            "policy": "attached",
+            "management_revision": 1,
+            "latest_report": null,
+            "latest_report_unreadable": true,
+        }),
+    );
+    let broken = item();
+    assert!(broken.latest_report_unreadable);
+    assert!(broken.latest_report.is_none());
+
+    apply(
+        41,
+        json!({"policy": "attached", "management_revision": 1, "latest_report": null}),
+    );
+    assert!(!item().latest_report_unreadable);
+}
+
 // Given: notices accepted for the lead
 // When: the inbox of durable references is read
 // Then: the federation notices are in it, in notification order, after a given reference

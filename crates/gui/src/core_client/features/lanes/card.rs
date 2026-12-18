@@ -12,8 +12,8 @@ use workbench_protocol::{
 use crate::panes::lane_widgets::{
     ABOUT_ROUTING, CONTINUE_LEAD, CONTINUE_LEAD_HOVER, RESUME_HOVER, RESUME_NOTIFICATIONS,
     attention_tag_label, brief_body, close_record_badge, held_line, held_short, needs_you_badge,
-    policy_badge, policy_word, review_line, review_short, routing_notice, routing_short,
-    status_badge_noting,
+    policy_badge, policy_word, report_unreadable_badge, review_line, review_short, routing_notice,
+    routing_short, status_badge_noting,
 };
 use crate::theme::icons;
 use crate::theme::text::muted;
@@ -104,6 +104,9 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
             }
             (None, Some(status)) => {
                 status_badge_noting(ui, status, ready_note.as_deref());
+            }
+            (None, None) if summary.latest_report_unreadable => {
+                report_unreadable_badge(ui);
             }
             (None, None) => {
                 ui.label(muted("no report yet"));

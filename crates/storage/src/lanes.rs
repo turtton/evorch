@@ -249,6 +249,10 @@ pub struct LaneListRequest {
     pub include_closed: bool,
 }
 
+/// A lane whose latest report row no longer decodes (another build's row, or damage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatestReportUnreadable;
+
 /// One entry of a `lane_list` page. Bounded: the brief is shown by its objective's
 /// first bytes and its workspace declaration (for comparing branches and worktrees).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -415,6 +419,23 @@ impl crate::Database {
             return Ok(None);
         };
         crate::repo::lanes::current_report(&self.conn, &lane)
+    }
+
+    /// [`Self::lane_current_report`] at a per-lane isolation boundary (#1899): the same liveness
+    /// read first, so an unknown or deleted lane is `Ok(Ok(None))`; then a latest report that no
+    /// longer decodes is `Ok(Err(LatestReportUnreadable))` for this lane alone, logged.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails, the lane row does not decode, or reading the
+    /// report fails other than by decoding.
+    pub fn lane_current_report_isolated(
+        &self,
+        lane_id: &str,
+    ) -> Result<Result<Option<LaneReport>, LatestReportUnreadable>, crate::StorageError> {
+        let Some(lane) = crate::repo::lanes::get(&self.conn, lane_id)? else {
+            return Ok(Ok(None));
+        };
+        crate::repo::lanes::current_report_isolated(&self.conn, &lane)
     }
 
     /// The reports around a question group of a lane, bounded (see [`QuestionGroupReports`]).

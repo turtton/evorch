@@ -687,3 +687,78 @@ fn a_users_answer_reaches_the_journal_with_its_text_and_revision() {
     assert_eq!(body["routing_revision"], route.routing_revision);
     assert_eq!(body["question"]["routing_revision"], route.routing_revision);
 }
+
+/// A later report row that does not decode becomes the lane's latest (reports are immutable).
+fn break_latest_report(c: &Cluster, lane_id: &str) {
+    c.sql()
+        .execute_batch(&format!(
+            "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
+                 summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
+             SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
+                 'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{lane_id}';
+             UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='{lane_id}';"
+        ))
+        .unwrap();
+}
+
+// Given: two lanes of one peer, the first one's latest report row no longer decodes (#1899)
+// When: the peer reads both states in one request
+// Then: both come back; the broken one carries a null report and the unreadable mark, the other
+//       one its report and no mark
+#[test]
+fn a_status_read_keeps_the_other_lanes_when_one_latest_report_cannot_be_decoded() {
+    let c = Cluster::new();
+    let broken = c.open(PEER, "fed-lane-1", "open-1");
+    let healthy = c.open(PEER, "fed-lane-2", "open-2");
+    c.report(&broken, LaneStatus::Ready, 'a', "first");
+    c.report(&healthy, LaneStatus::Ready, 'b', "second");
+    break_latest_report(&c, &broken);
+
+    let page = c
+        .h()
+        .federation_lane_states(
+            PEER.into(),
+            c.instance.clone(),
+            vec![broken.clone(), healthy.clone()],
+            1 << 20,
+        )
+        .expect("one undecodable report must not fail the whole status read");
+    assert_eq!(page.lanes.len(), 2);
+    assert!(page.unknown.is_empty() && page.deferred.is_empty());
+    let state = |i: usize| -> Value { serde_json::from_str(&page.lanes[i].state_json).unwrap() };
+
+    let (bad, good) = (state(0), state(1));
+    assert_eq!(bad["latest_report"], Value::Null, "{bad}");
+    assert_eq!(bad["latest_report_unreadable"], true, "{bad}");
+    assert!(bad.get("policy").is_some() && bad.get("management_revision").is_some());
+    assert!(bad.get("pending_lead_questions").is_some());
+    assert!(bad.get("deleted").is_none());
+    assert_eq!(good["latest_report"]["report_seq"], 1, "{good}");
+    assert!(good.get("latest_report_unreadable").is_none(), "{good}");
+}
+
+// Given: two lanes with reports, and a database failure (not a decode failure) on the report rows
+// When: the states are read
+// Then: the read still fails; only a report that cannot be decoded is isolated per lane
+#[test]
+fn a_database_failure_reading_a_report_still_fails_the_status_read() {
+    let c = Cluster::new();
+    let first = c.open(PEER, "fed-lane-1", "open-1");
+    let second = c.open(PEER, "fed-lane-2", "open-2");
+    c.report(&first, LaneStatus::Ready, 'a', "first");
+    c.report(&second, LaneStatus::Ready, 'b', "second");
+    c.sql()
+        .execute_batch("ALTER TABLE lane_reports RENAME COLUMN artifact_refs_json TO x;")
+        .unwrap();
+
+    let err = c
+        .h()
+        .federation_lane_states(
+            PEER.into(),
+            c.instance.clone(),
+            vec![first, second],
+            1 << 20,
+        )
+        .unwrap_err();
+    assert!(!err.is_data_decode_error(), "{err:?}");
+}

@@ -110,6 +110,11 @@ pub struct LaneSummary {
     pub last_activity_at: UnixMillis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_report_status: Option<LaneReportStatus>,
+    /// The lane reported, but its latest report is stored in a form this core cannot read, so
+    /// `latest_report_status` is absent although this is not "no report yet". Only this lane is
+    /// affected. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub latest_report_unreadable: bool,
     /// The close that stands now; absent when none, once a Report lifted it, and for a
     /// detached lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]

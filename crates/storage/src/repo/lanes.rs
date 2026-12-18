@@ -11,7 +11,7 @@ use crate::lanes::{
     LANE_OBJECTIVE_PREVIEW_MAX_BYTES, LANE_REPORTS_PAGE_MAX, LANE_START_SEED_MAX_BYTES, LaneBrief,
     LaneCreation, LaneListItem, LaneListPage, LaneListRequest, LanePolicy, LaneRecord, LaneReport,
     LaneReportAppended, LaneReportInput, LaneReportProducer, LaneScope, LaneStatus, LaneUpdate,
-    NewLane,
+    LatestReportUnreadable, NewLane,
 };
 use event_bus::{
     LANE_LIST_PAGE_MAX, LANE_LIST_PAGE_MAX_BYTES, LaneValidationError, LaneValidationKind,
@@ -524,9 +524,6 @@ pub(crate) fn current_report(
         report => Ok(report),
     }
 }
-
-/// A lane whose latest report row no longer decodes (another build's row, or damage).
-pub(crate) struct LatestReportUnreadable;
 
 /// [`current_report`] at a per-lane isolation boundary (listings, collection view, attention,
 /// inspect): a decode failure is `Ok(Err(..))` for this lane alone, logged; a database failure
@@ -1211,7 +1208,11 @@ fn remote_item(
         created_at_ns: lane.created_at_ns,
         last_activity_at_ns: lane.activity_ns,
         latest_report,
-        latest_report_unreadable: false,
+        // The mark the cluster put into the state it sent (#1899); absent or false is readable.
+        latest_report_unreadable: current
+            .get("latest_report_unreadable")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         execution: Some(serde_json::to_value(execution).unwrap_or(serde_json::Value::Null)),
     })
 }

@@ -36,7 +36,7 @@ use super::{
 };
 use crate::panes::lane_widgets::{
     MEANING, STALE_NOTICE, already_closed_notice, closed_notice, not_recorded, policy_badge,
-    policy_word, status_badge,
+    policy_word, report_unreadable_badge, status_badge,
 };
 use crate::theme::icons;
 use crate::theme::text::{h3, medium, muted};
@@ -977,6 +977,9 @@ impl LanesFeature {
         ui.push_id(("detached", lane.as_str()), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Detached: {}", detached.objective_preview));
+                if detached.latest_report_unreadable {
+                    report_unreadable_badge(ui);
+                }
                 if self.reattach.is_none()
                     && ui
                         .add(ghost("Reattach"))
@@ -1100,6 +1103,8 @@ impl LanesFeature {
                     ui.label(muted(start_label(lane.start)));
                     if let Some(status) = lane.latest_report_status {
                         status_badge(ui, status);
+                    } else if lane.latest_report_unreadable {
+                        report_unreadable_badge(ui);
                     }
                     if let Some(current) = &lane.current_close {
                         close::badge(ui, current);

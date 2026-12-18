@@ -145,7 +145,9 @@ impl ProtocolVersion {
     /// which an earlier peer cannot decode (it denies unknown variants and fields).
     /// Version 60 adds `RunSummary::automatic_wake_failure` and `ObservedStop::AutomaticWakeFailure`, which an earlier
     /// peer cannot decode (it denies unknown fields and variants).
-    pub const CURRENT: Self = Self(60);
+    /// Version 61 adds `LaneSummary::latest_report_unreadable`, which an earlier peer cannot decode (it
+    /// denies unknown fields).
+    pub const CURRENT: Self = Self(61);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

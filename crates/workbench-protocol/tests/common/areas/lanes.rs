@@ -24,6 +24,17 @@ fn summary() -> Value {
     })
 }
 
+fn unreadable_summary() -> Value {
+    json!({
+        "lane_id": "lane-5", "thread_id": "thread-6", "lead_thread_id": "thread-1",
+        "policy": "attached", "management_revision": "1", "brief_revision": "1",
+        "objective_preview": "report that cannot be read", "root_run": "run-10",
+        "generation": "1", "start": "started", "last_activity_at": "1700000000003",
+        "latest_report_unreadable": true,
+        "revision": "12"
+    })
+}
+
 fn close_preview() -> Value {
     json!({
         "lane_id": "lane-1", "thread_id": "thread-2", "objective": "build the thing",
@@ -76,7 +87,7 @@ pub fn samples() -> AreaSamples {
         query_replies: vec![
             de::<QueryReply>(
                 json!({"type": "lanes", "payload": {"type": "lanes", "payload": {
-                "items": [summary()], "snapshot_revision": "9"}}}),
+                "items": [summary(), unreadable_summary()], "snapshot_revision": "9"}}}),
             ),
             de::<QueryReply>(
                 json!({"type": "lanes", "payload": {"type": "lane", "payload": detail()}}),
