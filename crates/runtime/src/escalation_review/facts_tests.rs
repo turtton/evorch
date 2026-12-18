@@ -25,8 +25,8 @@ use tools::tools::shell_escalation::{
 
 use super::{LinkAnchor, PullRequestInput};
 use crate::escalation_review::{
-    QuickModelReviewer, ReviewManifest, ReviewRunContext, SandboxEscalationGate, review_context,
-    review_context_with_facts,
+    Lead, QuickModelReviewer, ReviewManifest, ReviewRunContext, SandboxEscalationGate,
+    review_context, review_context_with_facts,
     support::{ScriptedModel, text_response},
 };
 use crate::pull_requests::{
@@ -721,8 +721,15 @@ async fn facts_never_change_the_evidence_stamp() {
     harness.source.push_ok(&key(1), harness.passing(1, 'c'));
     let input = PullRequestInput::refreshed(Some(&harness.service), &harness.ctx.run_id).await;
     assert!(input.facts.is_some());
-    let (_, with_facts) =
-        review_context_with_facts(harness.run.clone(), None, input.facts.clone(), None).unwrap();
+    let (_, with_facts) = review_context_with_facts(
+        harness.run.clone(),
+        None,
+        input.facts.clone(),
+        None,
+        Lead::NotApplicable,
+        None,
+    )
+    .unwrap();
 
     assert_eq!(with_facts, plain);
     assert_eq!(harness.run.stamp(), before);

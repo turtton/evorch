@@ -39,6 +39,30 @@ pub use registration::{Registration, RegistrationProgress};
 pub use work::ThreadIndexCounters;
 pub(crate) use work::{Env, IndexRuntime};
 
+#[cfg(test)]
+impl super::StorageHandle {
+    pub(crate) fn enqueue_index_completion_for_test(&self) {
+        let work = work::Work {
+            lease_epoch: 1,
+            target: crate::thread_index::IndexTarget {
+                run_id: "finished-extraction".into(),
+                source_revision: 1,
+                extractor_version: 1,
+                accounting_version: 1,
+            },
+            work_generation: 1,
+            retention_at_ns: 0,
+            request: None,
+        };
+        self.0
+            .send(super::Command::Index(IndexCommand::Extracted(Box::new((
+                work,
+                Err(work::ExtractFailure::Transient),
+            )))))
+            .unwrap();
+    }
+}
+
 /// Lease length of a long-lived (GUI) owner and how often it is renewed.
 pub const THREAD_INDEX_LEASE_NS: i64 = 30_000_000_000;
 const HEARTBEAT: Duration = Duration::from_secs(10);
@@ -546,6 +570,14 @@ fn env<'a>(conn: &'a Connection, config: &'a StorageConfig) -> Env<'a> {
 }
 
 impl IndexJob {
+    /// Receive read-only extractor output without writing it. Committing the
+    /// result requires a separate due-work step on the writer.
+    pub(super) fn record_extraction(&mut self, extracted: work::Extracted) {
+        self.in_flight = false;
+        self.rt.ready = Some(extracted);
+        notify_observer(self);
+    }
+
     /// Applies the startup settings before any discovery so new rows get the
     /// current extractor/accounting versions.
     pub(super) fn new(conn: &Connection, config: &StorageConfig) -> Self {
@@ -1070,11 +1102,7 @@ pub(super) fn handle(
         IndexCommand::JobStatus(reply) => {
             let _ = reply.send(Ok(job.status(Instant::now())));
         }
-        IndexCommand::Extracted(extracted) => {
-            job.in_flight = false;
-            job.rt.ready = Some(*extracted);
-            notify_observer(job);
-        }
+        IndexCommand::Extracted(extracted) => job.record_extraction(*extracted),
         #[cfg(test)]
         IndexCommand::Block(release) => {
             let _ = release.recv();

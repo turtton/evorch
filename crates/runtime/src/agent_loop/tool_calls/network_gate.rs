@@ -238,6 +238,7 @@ impl LoopState {
             self.task.run_id,
             self.shared.rules.as_deref(),
             facts.facts.clone(),
+            None,
         )?;
         let sink = ManifestSink::new(
             Arc::clone(&self.shared.bus),

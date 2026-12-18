@@ -30,6 +30,8 @@ use std::sync::Arc;
 use event_bus::{Event, EventBus};
 use runtime::{AgentRuntime, Role, RunConfig, RunId};
 
+use chat::SubmitOrigin;
+
 use crate::lane::{BindingTable, ThreadBinding, memory_boundary};
 
 pub use goal::render_entry_prompt;
@@ -581,9 +583,13 @@ impl CommandService {
             } => self.goal_control(|runtime| {
                 runtime.set_goal_checks_paused(&thread_id, &goal_id, paused)
             }),
-            HostCommand::SendChat(submission) => {
-                self.submit_chat_config(submission, false, RunConfig::default(), reserved_fork)
-            }
+            HostCommand::SendChat(submission) => self.submit_chat_config(
+                submission,
+                false,
+                RunConfig::default(),
+                reserved_fork,
+                SubmitOrigin::Send,
+            ),
             HostCommand::ContinueChat(continuation) => {
                 self.automatic_resume = continuation.automatic;
                 let events = self.submit_chat(

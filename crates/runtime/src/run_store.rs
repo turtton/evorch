@@ -40,6 +40,9 @@ pub struct RunStore {
     pub(crate) restore_gate: Mutex<()>,
     #[cfg(test)]
     pub(crate) fail_child_snapshot_query: std::sync::atomic::AtomicBool,
+    /// How many times the input-receipt query ran, for tests that show a path never reads it.
+    #[cfg(test)]
+    pub(crate) acceptance_reads: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(feature = "test-support")]
@@ -425,6 +428,8 @@ impl RunStore {
             restore_gate: Mutex::new(()),
             #[cfg(test)]
             fail_child_snapshot_query: Default::default(),
+            #[cfg(test)]
+            acceptance_reads: Default::default(),
         })
     }
 
@@ -482,6 +487,9 @@ impl RunStore {
         &self,
         run_ids: &[String],
     ) -> Result<Vec<storage::ReviewEvidenceRow>, StorageError> {
+        #[cfg(test)]
+        self.acceptance_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.database
             .lock()
             .map_err(|e| StorageError::Io(e.to_string()))?
@@ -561,17 +569,23 @@ impl RunStore {
     }
 }
 
-/// Rebuild only explicitly recorded ancestry, never inferred message roles or summaries.
-pub(crate) fn materialize_review_context(
+/// The explicitly recorded lineage of a run and the stored evidence targeting it.
+/// Input receipts are not read here.
+pub(crate) struct LineageEvidence {
+    pub(crate) root_run_id: String,
+    pub(crate) lineage: Vec<String>,
+    pub(crate) rows: Vec<storage::ReviewEvidenceRow>,
+}
+
+/// Read the lineage of `run_id` (its ancestors, then itself), the single root it
+/// has, and the stored evidence of that lineage in `created_at_ns, id` order.
+pub(crate) fn review_lineage_evidence(
     store: &RunStore,
-    run_id: RunId,
-) -> Result<crate::escalation_review::ReviewRunContext, StorageError> {
-    use crate::escalation_review::{ReviewRunContext, SharedUserRequests};
-    let id = run_id.to_string();
-    let mut lineage = store.review_lineage_ancestors(&id)?;
-    lineage.push(id.clone());
+    run_id: &str,
+) -> Result<LineageEvidence, StorageError> {
+    let mut lineage = store.review_lineage_ancestors(run_id)?;
+    lineage.push(run_id.to_owned());
     let rows = store.review_evidence_for_lineage(&lineage)?;
-    let acceptances = store.review_attachment_acceptances_for_lineage(&lineage)?;
     let mut roots = Vec::new();
     for ancestor in &lineage {
         if store.review_lineage_edges(ancestor)?.is_empty() {
@@ -583,7 +597,25 @@ pub(crate) fn materialize_review_context(
             "review lineage has no unique root".into(),
         ));
     }
-    let root_run_id = roots.remove(0);
+    Ok(LineageEvidence {
+        root_run_id: roots.remove(0),
+        lineage,
+        rows,
+    })
+}
+
+/// Rebuild only explicitly recorded ancestry, never inferred message roles or summaries.
+pub(crate) fn materialize_review_context(
+    store: &RunStore,
+    run_id: RunId,
+) -> Result<crate::escalation_review::ReviewRunContext, StorageError> {
+    use crate::escalation_review::{ReviewRunContext, SharedUserRequests};
+    let LineageEvidence {
+        root_run_id,
+        lineage,
+        rows,
+    } = review_lineage_evidence(store, &run_id.to_string())?;
+    let acceptances = store.review_attachment_acceptances_for_lineage(&lineage)?;
     if lineage.len() == 1 && rows.is_empty() && store.review_lane(&root_run_id, None)?.is_none() {
         return Err(StorageError::Serialization(
             "review lineage is unavailable for legacy run".into(),

@@ -508,6 +508,8 @@ fn review_manifest(run_id: &str) -> ReviewManifest {
                     bytes: 42,
                 },
             }),
+            lead_thread: None,
+            lead_evidence_unavailable: false,
         }),
         outcome: Outcome {
             status: OutcomeStatus::Decided,

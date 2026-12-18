@@ -377,3 +377,61 @@ fn an_adopted_continue_the_final_check_refuses_is_still_an_accepted_submission()
         restarted_runtime.wait(run).await.unwrap();
     });
 }
+
+// Given: a chat whose first input fails to commit with the record of how its root began
+// When: the same submission is sent again once the failure is gone
+// Then: the first answer is a failure and records no fingerprint, the resend is accepted rather
+//       than a conflict, and the input has exactly one receipt
+#[test]
+fn a_chat_refused_while_its_root_is_recorded_is_accepted_when_the_same_submission_is_sent_again() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, _storage) = runtime_with_store(dir.path());
+    let mut host = host_with_project(&rt, runtime, dir.path());
+    let database = rusqlite::Connection::open(dir.path().join("host.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER reject_root_start BEFORE INSERT ON thread_root_starts
+             BEGIN SELECT RAISE(ABORT, 'injected root start failure'); END;",
+        )
+        .unwrap();
+    let chat = || ChatInput {
+        submission_id: "sub-1".into(),
+        project_root: Some(dir.path().to_path_buf()),
+        composer_role: ComposerRole::Worker,
+        attachments: Vec::new(),
+        thread_id: "thread-1".into(),
+        text: "hello".into(),
+        skills: Vec::new(),
+        model_preference: runtime::ModelPreferenceUpdate::RoleDefault,
+        fork_seed: None,
+        thread_review: None,
+    };
+
+    let refused = host.submit_local(HostCommand::SendChat(chat()), &local_desktop());
+    database
+        .execute_batch("DROP TRIGGER reject_root_start")
+        .unwrap();
+    let again = host.submit_local(HostCommand::SendChat(chat()), &local_desktop());
+
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [HostEvent::ChatRejected { kind: RejectKind::Failed, reason, .. }]
+                if reason.contains("injected root start failure")
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        matches!(again.as_slice(), [HostEvent::ChatAccepted { .. }]),
+        "{again:?}"
+    );
+    let receipts: i64 = database
+        .query_row(
+            "SELECT COUNT(*) FROM host_input_receipts WHERE prompt_id = 'sub-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipts, 1);
+}

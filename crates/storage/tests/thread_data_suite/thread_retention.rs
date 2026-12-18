@@ -4182,3 +4182,40 @@ fn scheduled_reminder_holds_the_whole_family_in_startup_retention() {
         FinalizeOutcome::Confirmed(_)
     ));
 }
+
+// Given: an archived thread with a stored root, a saved run and a root that only its start
+//        record names (the input was accepted but the run was never saved), and another thread
+//        with its own start record
+// When: the thread's family is confirmed and reclaimed
+// Then: all three runs are tombstoned and every start record of the thread goes with them,
+//       while the other thread's record stays
+#[test]
+fn a_root_that_only_its_start_record_names_is_deleted_with_its_thread() {
+    let f = Fixture::new();
+    f.thread("T", None, Some("x1"), None);
+    f.run("x1", None, Some("T"), "chat:Orchestrator:T");
+    f.run("y", None, Some("T"), "chat:Orchestrator:T");
+    f.sql(
+        "INSERT INTO thread_root_starts(run_id, thread_id, intake_generation, created_at_ns) VALUES \
+         ('x1', 'T', NULL, 1), ('x2', 'T', 'i0000000000000001-1', 2), ('y', 'T', NULL, 3), \
+         ('o1', 'other', NULL, 4)",
+    );
+    confirm_all(&f, &["T"]);
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM run_tombstones WHERE run_id IN ('x1', 'x2', 'y')"),
+        3
+    );
+    let storage = Storage::open(config(&f.path)).unwrap();
+
+    bounded_steps(&storage);
+
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM thread_root_starts WHERE thread_id = 'T'"),
+        0
+    );
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM thread_root_starts WHERE run_id = 'o1'"),
+        1
+    );
+    assert_eq!(f.count("SELECT COUNT(*) FROM run_contexts"), 0);
+}

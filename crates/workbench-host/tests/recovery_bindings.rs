@@ -127,6 +127,18 @@ async fn recovery_publishes_only_on_success_and_never_overwrites_a_newer_binding
         runtime::RunId::new(42)
     );
     assert!(!host.service().root_recovery_pending("t"));
+    // Recovery publishes the conversation root only. A goal mark would make the
+    // next restart collection treat the restored thread as a goal.
+    assert!(host.service().bindings.goal_projects.is_empty());
+    assert!(host.service().bindings.goal_runs.is_empty());
+    assert_eq!(
+        host.service()
+            .lane_bindings()
+            .get("t")
+            .unwrap()
+            .goal_project,
+        None
+    );
     host.service_mut()
         .bindings
         .chat_runs

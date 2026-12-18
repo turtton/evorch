@@ -232,6 +232,7 @@ enum Command {
         Vec<crate::LineageEdge>,
         Option<String>,
         crate::HostInputReceipt,
+        Option<crate::thread_root_start::ThreadRootStart>,
         ReplyTx<u32>,
     ),
     TransitionHostInputs(
@@ -475,6 +476,13 @@ impl StorageHandle {
 pub trait MutationAdmission: Send {
     fn persistence_failed(&mut self);
 }
+
+/// Marks the runtime's global (unscoped) retention admission.
+///
+/// A writer API that attributes a new root to a thread takes `&dyn HeldGlobalAdmission`, so the
+/// caller states that it holds that admission for the whole call. The trait cannot check the
+/// claim: only that admission may implement it.
+pub trait HeldGlobalAdmission {}
 type AdmissionFactory = dyn Fn(Option<String>) -> Box<dyn MutationAdmission> + Send + Sync;
 #[derive(Default)]
 struct RequestAdmissions(std::sync::OnceLock<Arc<AdmissionFactory>>);
@@ -1257,6 +1265,41 @@ impl StorageHandle {
                 edges.to_vec(),
                 consumed_reference_id.map(String::from),
                 receipt.clone(),
+                None,
+                reply,
+            )
+        })
+    }
+
+    /// [`Self::append_host_input_accepted`] for the first input of a new conversation root: the
+    /// record of how the root began (`start`) commits in the same transaction, so a refused
+    /// input leaves no record and an accepted one always has it.
+    ///
+    /// `_held` is the caller's statement that it holds the runtime's global retention admission
+    /// for the whole call, from before it inspected the thread to attribute the root until this
+    /// call returns. Online deletion cannot seal while that admission is held, so a family cannot
+    /// be confirmed between the inspection and this commit. The writer's own admission stays
+    /// scoped to `r:<run>` and keeps a failed write of this run.
+    ///
+    /// # Errors
+    /// As [`Self::append_host_input_accepted`]; a tombstoned thread or run also fails and
+    /// nothing is written then.
+    pub fn append_host_input_accepted_with_root_start(
+        &self,
+        _held: &dyn HeldGlobalAdmission,
+        rows: &[crate::ReviewEvidenceRow],
+        edges: &[crate::LineageEdge],
+        consumed_reference_id: Option<&str>,
+        receipt: &crate::HostInputReceipt,
+        start: &crate::thread_root_start::ThreadRootStart,
+    ) -> Result<u32, StorageError> {
+        self.request(|reply| {
+            Command::AppendHostInputAccepted(
+                rows.to_vec(),
+                edges.to_vec(),
+                consumed_reference_id.map(String::from),
+                receipt.clone(),
+                Some(start.clone()),
                 reply,
             )
         })

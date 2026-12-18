@@ -81,6 +81,8 @@ pub(crate) enum CompactionError {
     SdkBoundary(#[from] providers::sdk_boundary::BoundaryError),
     #[error("cannot prepare durable context boundary: {0}")]
     UnsentBoundary(#[from] providers::provider::claude_agent_sdk::UnsentError),
+    #[error("the input saved after the stopped boundary cannot follow it: {0}")]
+    StoppedTail(String),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
     #[error(transparent)]
@@ -470,6 +472,16 @@ async fn compact_now_inner(
     let mut operation =
         progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
     let mut candidate = state.context.clone();
+    // The completion of a stopped boundary is built from the history it stopped on: input saved
+    // after it is set aside here and put back once the checkpoint and projection are made.
+    let tail_at = state
+        .compaction
+        .sdk_recovery
+        .as_ref()
+        .and_then(|expected| expected.tail);
+    let held_tail = tail_at
+        .filter(|start| *start <= candidate.messages.len())
+        .map(|start| candidate.messages.split_off(start));
     let previous_compaction = state.compaction.clone();
     let mut events = Vec::new();
     let mut cancel = state.channels.cancel_rx.clone();
@@ -529,6 +541,30 @@ async fn compact_now_inner(
             return Err(error);
         }
     };
+    if let Some(start) = tail_at {
+        let refusal = match held_tail {
+            Some(tail) if candidate.messages.len() == start => {
+                candidate.messages.extend(tail);
+                // The same check as the window check of the candidate itself, made with the
+                // input that follows the boundary: the first request after it must fit.
+                let tokens = estimate_tokens(&candidate.visible_messages())
+                    .saturating_add(state.estimated_tool_tokens());
+                let (window, _) = state.resolved_context_window();
+                (tokens >= window).then(|| {
+                    format!(
+                        "with it the first request after the boundary does not fit the context window (about {tokens} tokens of {window})"
+                    )
+                })
+            }
+            _ => Some("the history changed while the boundary was prepared".to_owned()),
+        };
+        if let Some(why) = refusal {
+            let error = CompactionError::StoppedTail(why);
+            failure_diagnostic(state, reason, &error.to_string());
+            state.compaction = previous_compaction;
+            return Err(error);
+        }
+    }
     // The session that takes the run over is ready (and holds nothing) before the history is
     // replaced; the host's commit is the switch, and the session is adopted only after it.
     let staged = if sdk_summary {

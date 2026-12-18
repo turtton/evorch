@@ -1,5 +1,9 @@
 use super::*;
 
+/// The recovery edge is the step before the one that reads the root-start record: this test
+/// walks the recovery step alone.
+const RECOVERY_END: usize = RUN_STEPS.len() - 1;
+
 #[test]
 fn recovery_edge_paging_charges_at_most_the_component_size_per_node() {
     for count in [0_u32, 1, 2, 513, 1025] {
@@ -15,18 +19,19 @@ fn recovery_edge_paging_charges_at_most_the_component_size_per_node() {
              SELECT 'live','run-'||i,'old',0,1,'{}' FROM n", [count],
         ).unwrap();
         let mut position = Position {
-            step: (RUN_STEPS.len() - 1) as u32,
+            step: (RUN_STEPS.len() - 2) as u32,
             after: 0,
         };
         let mut charged = 0;
         let mut neighbors = BTreeSet::new();
         loop {
             let limit = charged + 3;
-            match expand_node(
+            match expand_node_range(
                 &db.conn,
                 NodeKind::Run,
                 "run-0",
                 position,
+                RECOVERY_END,
                 &mut charged,
                 limit,
                 &mut |neighbor| {
@@ -54,14 +59,15 @@ fn recovery_edge_paging_charges_at_most_the_component_size_per_node() {
             .execute("UPDATE recovery_manifests SET superseded=1", [])
             .unwrap();
         let mut charged = 0;
-        let result = expand_node(
+        let result = expand_node_range(
             &db.conn,
             NodeKind::Run,
             "run-0",
             Position {
-                step: (RUN_STEPS.len() - 1) as u32,
+                step: (RUN_STEPS.len() - 2) as u32,
                 after: 0,
             },
+            RECOVERY_END,
             &mut charged,
             u64::MAX,
             &mut |_| panic!("retired history is not a live edge"),

@@ -11,6 +11,7 @@ mod registration;
 mod resume;
 mod resume_races;
 mod review_authority;
+mod root_start;
 mod saved_compaction;
 mod sdk_finished;
 mod shell_handles;

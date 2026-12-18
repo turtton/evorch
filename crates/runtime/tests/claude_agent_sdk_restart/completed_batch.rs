@@ -31,6 +31,12 @@ async fn held() -> Held {
 
 /// A run whose last step made `count` calls (one or two), held for approval in turn.
 async fn held_with(count: usize) -> Held {
+    held_marked(count, "").await
+}
+
+/// [`held_with`] for a goal that starts with `marker` (a marker of the mock that only B, which
+/// carries the checkpoint, answers).
+async fn held_marked(count: usize, marker: &str) -> Held {
     let mut registry = None;
     let configure = gate_on_read(&mut registry);
     let rig = Rig::start_observing_mcp_with(configure)
@@ -45,7 +51,7 @@ async fn held_with(count: usize) -> Held {
             THREAD,
             runtime::Role::Worker,
             format!(
-                r#"go [{}:{READ}:{{"path":"a.txt"}}]"#,
+                r#"go {marker}[{}:{READ}:{{"path":"a.txt"}}]"#,
                 if count == 1 { "call-tool" } else { "call-two" }
             ),
             run_config(),
@@ -1164,4 +1170,170 @@ async fn a_cold_boot_over_a_batch_with_a_result_missing_is_refused_and_not_summa
 #[tokio::test(flavor = "multi_thread")]
 async fn a_planned_restart_over_a_batch_with_a_result_missing_is_refused_and_not_summarized() {
     assert_forged_history_refused(How::Planned, 2, without_the_second_result).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// B after a restart answered with a batch outside the catalog (ADR 0048, "Calls outside the
+// catalog"): held and released only once B's answer is saved and acknowledged, or refused.
+// ---------------------------------------------------------------------------------------------
+
+/// A goal whose first step (before the stop) reads and whose B, the only request that carries the
+/// checkpoint, answers with a call of a tool the new session does not have.
+const B_OUTSIDE: &str = "[b-foreign:!GetTask] ";
+
+// Given: the real stop after a finished read, whose B (the restart's first request, sent once)
+//        is answered with a call the new session does not have
+// When: the CLI rejects it
+// Then: B's answer is saved and acknowledged before the release, which is held at the mock until
+//       checked; the release goes to the new session; the stored read is not run again and the
+//       new session's MCP server saw no call; the wire keeps B, the pair and the release as a
+//       prefix, reading them from the cache; and the chat resumes from its own copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_on_the_first_request_after_a_restart_is_held_and_released_once()
+ {
+    use claude_agent_sdk_support::outside_catalog::{
+        assert_continues_with, assert_no_diag_in_wire, assert_pairs_kept, details, outside,
+        reserved_pairs, run_diagnostics,
+    };
+    let held = held_marked(1, B_OUTSIDE).await;
+    let sent_before = held.sent_before;
+    // B is the request after the stop, the release the one after it. The hold is set before the
+    // restart: the restart resumes the run by itself, and the mock refuses a request that has
+    // already arrived.
+    held.rig.mock.hold_response(sent_before + 2);
+    let mut restarted = restart(held, How::Cold, Catalog::Same, Changes::default()).await;
+    let run = restarted.run;
+    assert!(restarted.refusal.is_none(), "{:?}", restarted.refusal);
+    restarted.rig.mock.wait_requests(sent_before + 2).await;
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+    let held_record = binding_of(&copy);
+    assert!(
+        held_record["awaiting"].is_null(),
+        "B's answer is acknowledged before the release: {held_record}"
+    );
+    let new_session = held_record["session_id"].as_str().unwrap().to_owned();
+    let new_dir = copy.join("stage").join(&new_session);
+    // The new session's MCP server listed the host's tools as the host ships them.
+    let new_lists = mcp_lists(&new_dir);
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(list, &mcp_tools(&restarted.new_tools));
+    }
+    assert!(observed(&new_dir, "mcp-calls.jsonl").is_empty());
+    assert!(observed(&new_dir, "mcp-received.jsonl").is_empty());
+    assert_eq!(observed(&new_dir, "mcp-released.jsonl").len(), 1);
+    let pairs = reserved_pairs(&stored_messages(restarted.rig.dir.path(), run));
+    assert_eq!(pairs.len(), 1, "the pair is saved before the release");
+    restarted.rig.mock.release();
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "a question after the batch",
+    )
+    .await;
+    let wire = restarted.rig.mock.requests();
+    assert_eq!(wire.len(), sent_before + 3, "B, its release, the next turn");
+    let (b, release, next) = (
+        &wire[sent_before],
+        &wire[sent_before + 1],
+        &wire[sent_before + 2],
+    );
+    assert_eq!(b.message_count, 1, "B opens the new session alone");
+    let instructions = instruction_blocks(b);
+    assert_eq!(instructions.len(), 1);
+    assert_continues_with(b, release, &pairs, &instructions);
+    assert_continues_with(release, next, &pairs, &instructions);
+    assert_pairs_kept(next, &pairs);
+    assert_no_diag_in_wire(&wire[sent_before..]);
+    assert_eq!(
+        restarted.rig.executed.calls(),
+        [(READ.to_owned(), json!({"path": "a.txt"}))],
+        "the stored read ran once, before the stop, and nothing since"
+    );
+    let record = binding_of(&copy);
+    assert!(record["awaiting"].is_null() && !record["sdk"].is_null());
+    assert_eq!(record["transition"]["method"], "host_summary");
+    assert_eq!(record["transition"]["checkpoint"], format!("ckpt-{run}-0"));
+    let all = run_diagnostics(&mut restarted.audit, run);
+    let seen: Vec<String> = details(&outside(all))
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with(
+            "outcome=held reason=none origin=boundary input=turn position=empty streak=1 "
+        ),
+        "{seen:?}"
+    );
+    // The chat resumes from its own copy: the same session, nothing run, the prefix kept.
+    let (last, executed) = (wire.last().unwrap().clone(), restarted.rig.executed.count());
+    sdk::suspend_all().await;
+    restarted.rig.settle().await;
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "a question after the resume",
+    )
+    .await;
+    let after = restarted.rig.mock.requests();
+    assert_eq!(after.len(), wire.len() + 1);
+    let resumed = after.last().unwrap();
+    assert_eq!(
+        claude_agent_sdk_support::no_boundary::owner_of(resumed),
+        claude_agent_sdk_support::no_boundary::owner_of(&last),
+        "the same SDK session"
+    );
+    assert_continues_with(&last, resumed, &pairs, &instructions);
+    assert_eq!(restarted.rig.executed.count(), executed, "nothing was run");
+    finish(restarted).await;
+}
+
+// Given: the same stop, and a catalog that changed with the restart (the new session lists the
+//        current tools), whose B is answered with a call the new session does not have
+// When: the host reads B's answer
+// Then: it is not held (a boundary's first request over a recorded catalog change is not one the
+//       host releases): the run ends with the fixed text, the reason code and the name within the
+//       bounds of the design, and the reason that B's outcome is unknown; B is not sent again, the
+//       stored read is not run again, and no input is continued afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_outside_the_catalog_on_the_first_request_after_a_restart_that_changed_the_catalog_ends_the_run()
+ {
+    use claude_agent_sdk_support::outside_catalog::assert_reason_shape;
+    let held = held_marked(1, B_OUTSIDE).await;
+    let sent_before = held.sent_before;
+    let mut restarted = restart(held, How::Cold, Catalog::Changed, Changes::default()).await;
+    let run = restarted.run;
+    assert!(restarted.refusal.is_none(), "{:?}", restarted.refusal);
+    until_phase(&mut restarted.events, run, AgentRunPhase::Error).await;
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was lost");
+    let reason = error_reason(&seen);
+    assert_reason_shape(&reason, "catalog_change", "GetTask", true);
+    assert!(reason.contains("unknown outcome"), "{reason}");
+    restarted.rig.settle().await;
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        sent_before + 1,
+        "B was sent once and nothing after it"
+    );
+    assert_eq!(
+        restarted.rig.executed.calls(),
+        [(READ.to_owned(), json!({"path": "a.txt"}))],
+        "the stored read was not run again"
+    );
+    assert!(
+        restarted
+            .process
+            .runtime
+            .send_message(run, "again".into())
+            .is_err()
+    );
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before + 1);
 }
