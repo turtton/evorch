@@ -265,7 +265,7 @@ impl<'a> ProviderState<'a> {
     ) -> Decision {
         use FormState::*;
         let state = self.form;
-        let clean = match state {
+        let form_clean = match state {
             Written | Empty | Saved { draft: None, .. } => true,
             Unknown { has_form, .. } => !has_form,
             New { edited, .. }
@@ -275,7 +275,8 @@ impl<'a> ProviderState<'a> {
                 ..
             } => !edited,
             Orphan => false,
-        } && !activity.limit_edited;
+        };
+        let clean = form_clean && !activity.limit_edited;
         if matches!(op, Operation::CloseWithoutConfirmation) {
             return if clean {
                 Decision::Allow
@@ -420,7 +421,9 @@ impl<'a> ProviderState<'a> {
                         .is_some_and(|list| list.providers.iter().any(|view| view.name == name))
             }
             Operation::Discard => {
-                form.is_some() && (!clean || matches!(state, New { .. } | Gone { .. }))
+                // The form's Discard drops the form only; a typed limit is dropped by its own
+                // Discard button, so it does not enable this one.
+                form.is_some() && (!form_clean || matches!(state, New { .. } | Gone { .. }))
             }
             Operation::Reconcile => {
                 matches!(

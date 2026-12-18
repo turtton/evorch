@@ -7,7 +7,12 @@ use crate::theme::text::{muted, section};
 use crate::theme::widgets::info_mark;
 use workbench_protocol::namespaces::settings::{ResidentSessionsView, SaveResidentSessionLimit};
 
-const HELP: &str = "How many Agent SDK sessions the core keeps at once. When it is full, new sessions do not start until one ends; running sessions are never stopped.";
+const HELP: &str = "How many Agent SDK sessions the core keeps at once. When it is full, a new session is refused right away and can be started again once one ends; running sessions are never stopped.";
+
+/// Always shown beside the save action: the reload also re-reads settings files whose changes
+/// the screen cannot tell are waiting, so they are applied with the limit.
+const RELOAD_NOTE: &str =
+    "Saving reloads the settings, so any other saved changes are applied to the running core too.";
 
 const REASON: &str = "Enter a whole number from 1 to 4294967295.";
 
@@ -200,6 +205,7 @@ impl SettingsFeature {
                 action = Some(ResidentAction::Reopen);
             }
         }
+        ui.label(muted(RELOAD_NOTE));
         ui.horizontal(|ui| {
             ui.add_enabled_ui(dirty && editable, |ui| {
                 let save = ui.button(icons::with_icon(

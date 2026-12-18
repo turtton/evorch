@@ -8,6 +8,8 @@ const FIELD: &str = "Max resident sessions";
 const SAVE: &str = "Save and apply session limit";
 const DISCARD: &str = "Discard session limit";
 const REOPEN: &str = "Reopen session limit with the latest settings";
+const RELOAD_NOTE: &str =
+    "Saving reloads the settings, so any other saved changes are applied to the running core too.";
 const REFUSED: &str = "Enter a whole number from 1 to 4294967295.";
 
 fn claude(name: &str) -> ProviderView {
@@ -404,6 +406,10 @@ fn the_field_waits_for_the_provider_form_and_warns_about_other_saved_changes() {
         &screen,
         "Other saved changes are waiting for a reload"
     ));
+    assert!(
+        shows(&screen, RELOAD_NOTE),
+        "the save action always says the reload applies other saved changes"
+    );
 
     type_resident(&mut screen, "4");
     assert!(
@@ -453,6 +459,44 @@ fn the_field_waits_for_the_provider_form_and_warns_about_other_saved_changes() {
         &screen,
         "Other saved changes are waiting for a reload. Saving this limit reloads the settings and applies them too."
     ));
+}
+
+// Given: only the session limit is edited, the provider form is not
+// When: the provider form's footer is shown
+// Then: its Discard stays off (it has nothing of the form to drop) while "Discard session limit"
+//       is on; once the form is edited too, the footer Discard is on and drops the form but
+//       leaves the typed limit
+#[test]
+fn the_form_discard_does_not_count_the_typed_limit() {
+    let mut screen = loaded_with_resident(resident(10, Some(10), &[]));
+    type_resident(&mut screen, "4");
+    assert!(
+        screen
+            .get_by_label("Discard")
+            .accesskit_node()
+            .is_disabled(),
+        "a typed limit alone must not enable the form's Discard"
+    );
+    assert!(!screen.get_by_label(DISCARD).accesskit_node().is_disabled());
+
+    edit_provider(&mut screen);
+    assert!(
+        !screen
+            .get_by_label("Discard")
+            .accesskit_node()
+            .is_disabled(),
+        "an edited form enables its Discard"
+    );
+    screen.get_by_label("Discard").click();
+    screen.run_steps(4);
+    assert!(
+        screen
+            .get_by_label("Discard")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(screen.query_all_by_value("4").next().is_some());
+    assert!(!screen.get_by_label(DISCARD).accesskit_node().is_disabled());
 }
 
 fn settings_command_of(
