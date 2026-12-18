@@ -1144,3 +1144,18 @@ fn old_start_seed_ignores_requires_ownership_without_reemitting_it() {
             .is_none()
     );
 }
+
+#[test]
+fn a_decode_failure_is_lane_records_unreadable_and_a_database_failure_stays_unavailable() {
+    let decode = storage::StorageError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        "not json".into(),
+    ));
+    assert_eq!(LaneError::from(decode).code, "lane_records_unreadable");
+    let busy = storage::StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        None,
+    ));
+    assert_eq!(LaneError::from(busy).code, "storage_unavailable");
+}

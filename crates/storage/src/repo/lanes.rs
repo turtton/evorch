@@ -293,7 +293,7 @@ pub(crate) fn collection_view(
                 [&lane.lane_id],
                 |row| row.get(0),
             )?;
-            let latest_report = current_report(conn, &lane)?;
+            let latest_report = current_report_isolated(conn, &lane)?.ok().flatten();
             Ok(crate::lanes::LaneCollectionEntry {
                 lane_id: lane.lane_id,
                 management_revision: lane.management_revision,
@@ -522,6 +522,31 @@ pub(crate) fn current_report(
     match latest_report(conn, lane)? {
         Some(report) if dismissed_resume_report(conn, &report)? => Ok(None),
         report => Ok(report),
+    }
+}
+
+/// A lane whose latest report row no longer decodes (another build's row, or damage).
+pub(crate) struct LatestReportUnreadable;
+
+/// [`current_report`] at a per-lane isolation boundary (listings, collection view, attention,
+/// inspect): a decode failure is `Ok(Err(..))` for this lane alone, logged; a database failure
+/// still fails the whole read (see `StorageError::is_data_decode_error`).
+pub(crate) fn current_report_isolated(
+    conn: &Connection,
+    lane: &LaneRecord,
+) -> Result<Result<Option<LaneReport>, LatestReportUnreadable>, StorageError> {
+    match current_report(conn, lane) {
+        Ok(report) => Ok(Ok(report)),
+        Err(e) if e.is_data_decode_error() => {
+            tracing::warn!(
+                lane_id = %lane.lane_id,
+                report_seq = lane.latest_report_seq,
+                error = %e,
+                "lane latest report cannot be decoded; shown as unreadable"
+            );
+            Ok(Err(LatestReportUnreadable))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1123,7 +1148,9 @@ fn item(
     request_revision: u64,
     closed: bool,
 ) -> Result<LaneListItem, StorageError> {
-    let latest_report = current_report(conn, &lane)?;
+    let read = current_report_isolated(conn, &lane)?;
+    let latest_report_unreadable = read.is_err();
+    let latest_report = read.ok().flatten();
     Ok(LaneListItem {
         objective_preview: preview(&lane.brief.objective),
         workspace: lane.brief.workspace,
@@ -1139,6 +1166,7 @@ fn item(
         created_at_ns: lane.created_at_ns,
         last_activity_at_ns: lane.last_activity_at_ns,
         latest_report,
+        latest_report_unreadable,
         execution: None,
     })
 }
@@ -1183,6 +1211,7 @@ fn remote_item(
         created_at_ns: lane.created_at_ns,
         last_activity_at_ns: lane.activity_ns,
         latest_report,
+        latest_report_unreadable: false,
         execution: Some(serde_json::to_value(execution).unwrap_or(serde_json::Value::Null)),
     })
 }

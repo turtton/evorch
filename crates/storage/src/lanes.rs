@@ -272,6 +272,11 @@ pub struct LaneListItem {
     pub created_at_ns: i64,
     pub last_activity_at_ns: i64,
     pub latest_report: Option<LaneReport>,
+    /// The lane's latest report is stored but no longer readable, so `latest_report` is absent
+    /// although the lane reported. Only this lane is affected: operations that need the report
+    /// refuse with `lane_records_unreadable`. Omitted when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub latest_report_unreadable: bool,
     /// Only for a lane running on a cluster core: where its link stands and why it may not
     /// progress (a stopped binding, operations waiting or of unknown outcome).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -286,6 +291,7 @@ pub struct LaneCollectionEntry {
     pub brief_revision: u64,
     /// A close (by the lead, a human or a discard) currently stands.
     pub closed: bool,
+    /// Also `None` when the latest report cannot be decoded (the lane is then not terminal).
     pub latest_report: Option<LaneReport>,
 }
 

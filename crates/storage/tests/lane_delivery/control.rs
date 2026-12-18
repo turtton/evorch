@@ -13,6 +13,8 @@ mod inspect_lanes;
 mod management;
 #[path = "plan_link.rs"]
 mod plan_link;
+#[path = "unreadable_report.rs"]
+mod unreadable_report;
 use storage::lane_control::*;
 fn rejected<T: std::fmt::Debug>(r: Result<T, StorageError>, reason: LaneOperationError) {
     assert!(
