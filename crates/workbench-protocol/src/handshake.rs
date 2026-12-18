@@ -143,7 +143,9 @@ impl ProtocolVersion {
     /// peer cannot decode (it denies unknown variants and fields).
     /// Version 59 adds the settings command `save_resident_session_limit` and `SettingsSnapshot::resident_sessions`,
     /// which an earlier peer cannot decode (it denies unknown variants and fields).
-    pub const CURRENT: Self = Self(59);
+    /// Version 61 adds `LaneSummary::latest_report_unreadable`, which an earlier peer cannot decode (it
+    /// denies unknown fields).
+    pub const CURRENT: Self = Self(61);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
