@@ -820,3 +820,79 @@ fn a_generic_failure_class_is_not_a_chat_resume_suppression_and_resume_still_res
             .is_none()
     );
 }
+
+const SDK_BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
+const SDK_RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
+
+/// One failed wake of a lane root, whose refusal the runtime may have named.
+fn refused_failure(refusal: Option<&'static str>) -> (Fixture, LaneRecoveryFailure) {
+    let (f, req) = answer_fixture();
+    let LaneClaimResult::Claimed(c) = f.h().claim_lane_deliveries(req).unwrap() else {
+        panic!()
+    };
+    let mut attempt = f.h().prepare_lane_recovery(c.clone(), 10).unwrap();
+    attempt.restore_refusal = refusal;
+    let failure = f.h().record_lane_recovery_failure(c, attempt, 11).unwrap();
+    (f, failure)
+}
+
+// Given: a failed wake with a named refusal, an unnamed one, and one whose reason is far too long
+// When: the failure is recorded
+// Then: the named refusal is in the report's summary, the unnamed one has the generic summary
+//       (which no longer points to Resume), a long reason is cut at a character boundary and
+//       still records, and none of it changes what the attempt counts as
+#[test]
+fn a_named_refusal_is_in_the_failed_report_and_changes_nothing_else() {
+    let long: &'static str = Box::leak("あ".repeat(700).into_boxed_str());
+    let (_, plain) = refused_failure(None);
+    for refusal in [None, Some(SDK_BLOCKED), Some(SDK_RELEASING), Some(long)] {
+        let (f, failure) = refused_failure(refusal);
+        assert_eq!(failure.episode.attempts, plain.episode.attempts);
+        assert_eq!(failure.episode.state, plain.episode.state);
+        assert_eq!(
+            failure.episode.last_failure_class,
+            plain.episode.last_failure_class
+        );
+        let reports = f.h().lane_reports("lane-1", 0, 20).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.status, LaneStatus::Failed);
+        assert_eq!(report.reason_code.as_deref(), Some("restore_failed"));
+        assert!(!report.needs_human);
+        match refusal {
+            None => assert_eq!(
+                report.summary,
+                storage::lane_delivery::RESTORE_FAILED_SUMMARY
+            ),
+            Some(reason) => {
+                assert_eq!(
+                    report.summary,
+                    storage::lane_delivery::restore_refused_summary("run-1", reason)
+                );
+                assert!(report.summary.contains("open a new lane."));
+                assert!(report.summary.len() <= 1024, "{}", report.summary.len());
+            }
+        }
+        assert!(!report.summary.contains("explicitly Resume"));
+        assert!(!report.summary.contains("close the lane"));
+    }
+}
+
+// Given: the Failed report of each SDK refusal
+// When: the lane's attention items are read, whose summary is a preview of 256 bytes
+// Then: the whole of the reason is in the preview
+#[test]
+fn the_whole_sdk_reason_is_in_the_attention_preview() {
+    for reason in [SDK_BLOCKED, SDK_RELEASING] {
+        let (f, _) = refused_failure(Some(reason));
+        let filter = storage::lane_control::LaneAttentionFilter {
+            lead_thread_id: "lead".into(),
+            project_id: None,
+        };
+        let items = f.db().lane_attention(filter, None, 20).unwrap().items;
+        assert!(
+            items.iter().any(|item| item.summary.contains(reason)),
+            "{items:?}"
+        );
+    }
+}

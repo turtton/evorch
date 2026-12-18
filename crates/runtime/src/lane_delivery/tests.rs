@@ -24,6 +24,7 @@ mod move_lane;
 mod questions;
 mod reminder_tools;
 mod scratch;
+mod sdk_finished;
 mod setup_required;
 mod stalled;
 mod stop_before_ack;
@@ -169,6 +170,12 @@ struct Model {
     /// Runs whose admission is refused because their provider is not set up.
     refuse_setup: Mutex<HashSet<String>>,
     setup_refusals: AtomicUsize,
+    /// Runs whose continuation the router sends to the SDK backend.
+    sdk_runs: Mutex<HashSet<String>>,
+    /// Runs whose continuation cannot be routed at all.
+    route_errors: Mutex<HashSet<String>>,
+    /// The run of every admission, in order.
+    admitted: Mutex<Vec<String>>,
     fail_after: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     block_next: AtomicBool,
     hold_admission: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -188,6 +195,10 @@ impl AgentModel for Model {
         _: Role,
     ) -> Result<(), RuntimeError> {
         self.admits.fetch_add(1, Ordering::SeqCst);
+        self.admitted
+            .lock()
+            .unwrap()
+            .push(invocation.run_id.clone());
         if self
             .refuse_setup
             .lock()
@@ -214,6 +225,24 @@ impl AgentModel for Model {
     }
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "test".into()
+    }
+    fn continuation_uses_sdk(
+        &self,
+        invocation: &AgentInvocationContext,
+        _: Role,
+        _: &[crate::RoutePinRecord],
+    ) -> Result<bool, RuntimeError> {
+        if self
+            .route_errors
+            .lock()
+            .unwrap()
+            .contains(&invocation.run_id)
+        {
+            return Err(RuntimeError::Model {
+                reason: "injected routing failure".into(),
+            });
+        }
+        Ok(self.sdk_runs.lock().unwrap().contains(&invocation.run_id))
     }
     async fn complete(
         &self,
