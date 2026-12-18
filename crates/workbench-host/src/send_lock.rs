@@ -149,22 +149,27 @@ mod tests {
     // left, and nothing is left at the deadline
     #[test]
     fn the_deadline_is_fixed_by_the_first_busy_and_never_moves() {
+        // The contract values are written out here, not read from the constants.
+        let budget = Duration::from_millis(200);
         let t0 = Instant::now();
         let mut deadline = None;
-        assert_eq!(next_pause(t0, &mut deadline), Some(SEND_LOCK_STEP));
-        assert_eq!(deadline, Some(t0 + SEND_LOCK_BUDGET));
-        let near = t0 + SEND_LOCK_BUDGET - Duration::from_millis(5);
+        assert_eq!(
+            next_pause(t0, &mut deadline),
+            Some(Duration::from_millis(10))
+        );
+        assert_eq!(deadline, Some(t0 + budget));
+        let near = t0 + budget - Duration::from_millis(5);
         assert_eq!(
             next_pause(near, &mut deadline),
             Some(Duration::from_millis(5))
         );
-        assert_eq!(next_pause(t0 + SEND_LOCK_BUDGET, &mut deadline), None);
+        assert_eq!(next_pause(t0 + budget, &mut deadline), None);
         assert_eq!(
-            next_pause(t0 + SEND_LOCK_BUDGET * 3, &mut deadline),
+            next_pause(t0 + budget * 3, &mut deadline),
             None,
             "a later call does not make a new deadline"
         );
-        assert_eq!(deadline, Some(t0 + SEND_LOCK_BUDGET));
+        assert_eq!(deadline, Some(t0 + budget));
     }
 
     // Given: another file descriptor holds the lock / When: a call without a budget asks for it

@@ -15,7 +15,8 @@ use workbench_protocol::ids::{ProjectId as WireProject, SubmissionId, ThreadId a
 use workbench_protocol::namespaces::ConversationCommand;
 use workspace_state::{SidebarDocument, SidebarLock, SidebarStore, ThreadRecord};
 
-struct Quick;
+/// Answers at once and keeps what the model was sent.
+struct Quick(tokio::sync::mpsc::UnboundedSender<Vec<Message>>);
 #[async_trait::async_trait]
 impl AgentModel for Quick {
     fn selected_model(&self, _: runtime::Role, _: Option<&str>) -> String {
@@ -25,9 +26,10 @@ impl AgentModel for Quick {
         &self,
         _: &AgentInvocationContext,
         _: runtime::Role,
-        _: &[Message],
+        messages: &[Message],
         _: &[ToolSpec],
     ) -> Result<ChatResponse, RuntimeError> {
+        self.0.send(messages.to_vec()).unwrap();
         Ok(ChatResponse {
             message: Message {
                 role: Role::Assistant,
@@ -116,6 +118,7 @@ impl Holder {
 struct World {
     dir: test_socket_dir::SplitDir,
     core: BootstrappedHost,
+    sent_to_model: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<Message>>>,
 }
 impl World {
     /// Project `p` with the thread `old` saved; no retention worker is running.
@@ -133,6 +136,7 @@ impl World {
         ));
         doc.sidebar.refresh_derived();
         store.write(&store.lock().unwrap(), &doc).unwrap();
+        let (to_world, sent_to_model) = tokio::sync::mpsc::unbounded_channel();
         let core = BootstrappedHost::open_with_test_seams(
             BootstrapOptions {
                 config_dir: dir.path().into(),
@@ -140,13 +144,17 @@ impl World {
                 ownership_root: dir.sockets().into(),
             },
             TestSeams {
-                model: Arc::new(Quick),
+                model: Arc::new(Quick(to_world)),
                 sandbox: Arc::new(Direct),
             },
         )
         .await
         .unwrap();
-        Self { dir, core }
+        Self {
+            dir,
+            core,
+            sent_to_model: sent_to_model.into(),
+        }
     }
     fn store(&self) -> SidebarStore {
         SidebarStore::new(self.dir.path().join("sidebar.json"))
@@ -216,7 +224,19 @@ impl World {
 
 fn accepted(reply: Result<CommandReply, WorkbenchError>) {
     let reply = reply.expect("the send is accepted");
+    assert_eq!(reply.disposition, CommandDisposition::Accepted, "{reply:?}");
     assert!(reply.run_id.is_some(), "{reply:?}");
+}
+
+/// Waits for the model's first request and returns the attachment file it was told of.
+async fn attachment_the_model_received(world: &World) -> Vec<u8> {
+    let sent = world.sent_to_model.lock().await.recv().await.unwrap();
+    let user = sent.iter().rfind(|m| m.role == Role::User).unwrap();
+    let [ContentBlock::Text { text }] = user.content.as_slice() else {
+        panic!("{user:?}")
+    };
+    let path: String = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    std::fs::read(path).unwrap()
 }
 
 /// Takes the lock before the first attempt of `site` and gives it back at the first `Busy`, which
@@ -303,6 +323,7 @@ async fn an_attachment_send_waits_at_the_archive_check() {
     let probe = held_until_first_busy(&world.store(), Site::AttachmentArchive);
     world.wait_with(&probe);
     accepted(world.send(World::chat("old", vec![id])).await);
+    assert_eq!(attachment_the_model_received(&world).await, b"attached");
     assert_eq!(
         probe.calls(),
         [
@@ -323,6 +344,7 @@ async fn an_attachment_send_waits_at_the_workspace_check() {
     let probe = held_until_first_busy(&world.store(), Site::AttachmentWorkspace);
     world.wait_with(&probe);
     accepted(world.send(World::chat("old", vec![id])).await);
+    assert_eq!(attachment_the_model_received(&world).await, b"attached");
     assert_eq!(
         probe.calls(),
         [
@@ -483,6 +505,7 @@ async fn an_attachment_check_that_cannot_lock_is_unavailable_only_for_a_send() {
     assert_eq!(probe.calls(), [Call::Before(Site::AttachmentArchive)]);
     let error = authorizer.check_uploaded_send("old", None).unwrap_err();
     assert_eq!(error.code, ErrorCode::Busy);
+    assert_eq!(error.retry, RetryAdvice::Never);
     assert_eq!(error.message, "attachment sidebar is busy; retry");
     assert_eq!(probe.calls().len(), 1, "no wait without a budget");
 }
@@ -535,6 +558,7 @@ async fn callers_other_than_a_user_send_are_still_turned_away_at_once() {
     };
     let error = authorizer.check("old").unwrap_err();
     assert_eq!(error.code, ErrorCode::Busy);
+    assert_eq!(error.retry, RetryAdvice::Never);
     assert_eq!(probe.calls(), [], "none of them consulted the wait");
     drop(held);
 }

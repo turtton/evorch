@@ -138,8 +138,11 @@ fn run_trials(
                 if i == warmup {
                     println!("MEASURE_TID {scenario} {}", tid());
                     // A traced marker: the sections this tid holds after it are the measured ones.
-                    let mark = std::env::temp_dir().join("measure-mark");
-                    std::fs::File::create(mark).unwrap().lock_shared().unwrap();
+                    let mark_dir = tempfile::tempdir().unwrap();
+                    std::fs::File::create(mark_dir.path().join("measure-mark"))
+                        .unwrap()
+                        .lock_shared()
+                        .unwrap();
                 }
                 let begin = Instant::now();
                 let outcome = measured(i);
@@ -385,7 +388,12 @@ async fn measure_uncontended_send() {
 struct Timed {
     first: std::sync::Mutex<Option<Instant>>,
     spent: std::sync::Mutex<Option<Instant>>,
-    started: mpsc::Sender<()>,
+    started: mpsc::Sender<Seen>,
+}
+/// What the measuring thread waits for: the first `Busy` of the send, or the end of the send.
+enum Seen {
+    FirstBusy,
+    SendFinished,
 }
 impl crate::send_lock::SendLockWait for Timed {
     fn after_busy(
@@ -396,7 +404,7 @@ impl crate::send_lock::SendLockWait for Timed {
         let mut first = self.first.lock().unwrap();
         if first.is_none() {
             *first = Some(Instant::now());
-            self.started.send(()).unwrap();
+            self.started.send(Seen::FirstBusy).unwrap();
         }
         drop(first);
         let next = crate::send_lock::Sleep.after_busy(site, deadline);
@@ -444,13 +452,19 @@ async fn measure_contended_send() {
         };
         let held = store.lock().unwrap();
         let host = fx.core.host.clone();
+        let finished = timed.started.clone();
         let sender = std::thread::spawn(move || {
-            host.lock().unwrap().handle_command(
+            let answer = host.lock().unwrap().handle_command(
                 Command::Conversation(ConversationCommand::SendChat(input)),
                 crate::provenance::local_desktop(),
-            )
+            );
+            finished.send(Seen::SendFinished).unwrap();
+            answer
         });
-        first_busy.recv().unwrap();
+        assert!(
+            matches!(first_busy.recv().unwrap(), Seen::FirstBusy),
+            "the send finished without meeting the held lock"
+        );
         // The sender holds the host mutex from here until it answers.
         if fx.core.host.try_lock().is_ok() {
             skipped += 1;

@@ -125,6 +125,10 @@ fn send(thread: &str, number: usize) -> RequestEnvelope {
 fn run_of(reply: &ReplyEnvelope) -> String {
     match &reply.result {
         ReplyResult::Success(ReplyPayload::Command(reply)) => {
+            assert_eq!(
+                reply.disposition,
+                workbench_protocol::commands::CommandDisposition::Accepted
+            );
             reply.run_id.as_ref().unwrap().as_str().to_owned()
         }
         other => panic!("send was not accepted: {other:?}"),
