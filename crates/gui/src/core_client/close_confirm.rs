@@ -126,7 +126,11 @@ impl CloseConfirm {
                         );
                     });
                 } else {
-                    ui.label(muted("The core keeps running unless you stop it."));
+                    ui.label(muted(if status == StopStatus::Accepted {
+                        "The core accepted the stop request."
+                    } else {
+                        "The core keeps running unless you stop it."
+                    }));
                     facts_rows(ui, &facts);
                 }
                 let unavailable = stop_unavailable(&facts, &status, self.asked);

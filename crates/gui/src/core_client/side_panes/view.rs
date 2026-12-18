@@ -8,6 +8,7 @@ use super::{SEPARATOR_MIN, Side, SidePanes, Stashed};
 use crate::core_client::shell::CoreTab;
 use crate::dock::child_path;
 use crate::panes::tab_attention::PaneAttention;
+use crate::theme::dock::{SEPARATOR_EXTRA_INTERACT_WIDTH, SEPARATOR_WIDTH};
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
@@ -21,8 +22,6 @@ pub const RAIL_WIDTH: f32 = ROW_DENSE + SP_2;
 const PEEK_MIN_WIDTH: f32 = 192.0;
 const PEEK_MAX_SHARE: f32 = 0.6;
 const FOLD_BUTTON: f32 = 22.0;
-/// How far past the narrowest width a column's separator is pulled for the column to fold.
-const FOLD_PAST_NARROWEST: f32 = 24.0;
 /// The height of the strip over a peek's tabs that holds its label and pin.
 const PEEK_HEADER: f32 = TAB_HEIGHT + 2.0 * TAB_GAP;
 
@@ -81,8 +80,6 @@ pub(in crate::core_client) struct SideToggles {
 pub(super) struct Interaction {
     sides: [SideState; 2],
     dragging: bool,
-    /// The edge whose separator the pressed pointer took hold of, until it is let go.
-    separator_drag: Option<Side>,
     /// The width the dock would have with both columns open, from the last frame: 0 until
     /// one is drawn.
     pub(super) dock_width: f32,
@@ -260,8 +257,10 @@ impl SidePanes {
     }
 
     /// The button that hides an open outer column, at the end of its top tab bar. Only a
-    /// column that can be folded has one, and only while the tabs leave the end of the bar
-    /// free: it covers no tab, and the footer's button hides the column in any case.
+    /// column that can be folded has one. The left column's is always drawn, as nothing else
+    /// hides it: when its tabs reach the end of the bar it stands over them, on the bar's
+    /// colour, and the tabs scroll under it. The right column's is left out then, as the
+    /// footer's button hides that column in any case.
     pub(in crate::core_client) fn show_fold_buttons(
         &self,
         ui: &mut Ui,
@@ -291,7 +290,14 @@ impl SidePanes {
                 .data(|data| data.get_temp::<TabRects>(tab_rects_id()))
                 .unwrap_or_default();
             if tabs.0.iter().any(|tab| tab.intersects(button.expand(SP_1))) {
-                continue;
+                if side == Side::Right {
+                    continue;
+                }
+                let behind = Rect::from_min_max(
+                    pos2(button.min.x - SP_1, rect.min.y),
+                    pos2(rect.max.x, rect.min.y + bar - 1.0),
+                );
+                ui.painter().rect_filled(behind, 0.0, palette().CANVAS);
             }
             let label = format!("Hide {} panels", side.name());
             let icon = match side {
@@ -313,42 +319,41 @@ impl SidePanes {
         }
     }
 
-    /// Folds the left column once its separator is pulled to the narrowest the column can be and
-    /// on past it, as the hide button does. Only a press that began on the separator counts: a
-    /// drag that began elsewhere in the column never folds it.
+    /// Folds the left column once its separator is pulled left until the column is as narrow as
+    /// it can be, as the hide button does. Only a pull the dock itself takes as a hold of that
+    /// separator counts (the widget being dragged is the one drawn at the column's edge): a drag
+    /// that began elsewhere never folds the column, nor does one that goes right.
     pub(in crate::core_client) fn fold_on_narrowest_drag(
-        &mut self,
+        &self,
         ctx: &Context,
         dock: &DockState<CoreTab>,
         events: &mut Vec<Event>,
     ) {
         let side = Side::Left;
-        let (down, pressed, pointer, origin) = ctx.input(|input| {
+        let (pointer, origin, dragging) = ctx.input(|input| {
             (
-                input.pointer.primary_down(),
-                input.pointer.primary_pressed(),
                 input.pointer.interact_pos(),
                 input.pointer.press_origin(),
+                input.pointer.primary_down() && input.pointer.is_decidedly_dragging(),
             )
         });
-        let column = column_rect(dock, side)
-            .filter(|_| down && !self.is_folded(side) && Self::can_fold(dock, side).is_ok());
-        let Some(column) = column else {
-            self.ui.separator_drag = None;
+        let pulled_left = matches!((pointer, origin), (Some(at), Some(from)) if at.x < from.x);
+        if !dragging || !pulled_left || self.is_folded(side) || Self::can_fold(dock, side).is_err()
+        {
+            return;
+        }
+        let Some(column) = column_rect(dock, side) else {
             return;
         };
-        if pressed {
-            let separator = Rect::from_min_max(
-                pos2(column.max.x - 1.0, column.min.y),
-                pos2(column.max.x + 2.0, column.max.y),
-            );
-            self.ui.separator_drag = origin.filter(|at| separator.contains(*at)).map(|_| side);
-        }
-        if self.ui.separator_drag == Some(side)
-            && column.width() <= SEPARATOR_MIN + 1.0
-            && pointer.is_some_and(|at| at.x < column.min.x + SEPARATOR_MIN - FOLD_PAST_NARROWEST)
-        {
-            self.ui.separator_drag = None;
+        let held = ctx.dragged_id().and_then(|id| ctx.read_response(id));
+        // The separator the dock draws: as wide as itself and its extra reach, centred half its
+        // width past the column's edge.
+        let separator_width = SEPARATOR_WIDTH + SEPARATOR_EXTRA_INTERACT_WIDTH;
+        let on_edge = |rect: Rect| {
+            (rect.width() - separator_width).abs() < 0.5
+                && (rect.center().x - (column.max.x + SEPARATOR_WIDTH / 2.0)).abs() < 1.5
+        };
+        if held.is_some_and(|held| on_edge(held.rect)) && column.width() <= SEPARATOR_MIN + 1.0 {
             events.push(Event::Fold(side));
         }
     }

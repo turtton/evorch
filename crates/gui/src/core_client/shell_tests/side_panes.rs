@@ -526,8 +526,13 @@ fn pull(screen: &mut Screen, from: f32, to: &[f32]) {
     screen.harness.run_steps(2);
     screen.harness.drag_at(egui::pos2(from, y));
     screen.harness.run_steps(2);
+    pull_on(screen, to);
+}
+
+/// Moves the pointer on to each of `to` in turn, with the press held.
+fn pull_on(screen: &mut Screen, to: &[f32]) {
     for x in to {
-        screen.harness.hover_at(egui::pos2(*x, y));
+        screen.harness.hover_at(egui::pos2(*x, 300.0));
         screen.harness.run_steps(2);
     }
 }
@@ -552,21 +557,121 @@ fn pulling_the_left_separator_past_the_narrowest_width_folds_the_column() {
 }
 
 // Given: the same window
-// When: the separator is pulled only as far as the narrowest width, not past it
-// Then: the column stays open at that width
+// When: the separator is pulled left only until the column is as narrow as it can be
+// Then: the column is folded as soon as it reaches that width, not after a further pull
 #[test]
-fn pulling_the_left_separator_to_the_narrowest_width_keeps_the_column() {
+fn pulling_the_left_separator_to_the_narrowest_width_folds_the_column() {
     let mut screen = started();
     let (rect, edge) = sidebar_edge(&screen);
 
-    pull(&mut screen, edge, &[300.0, 200.0, rect.left() + 175.0]);
+    pull(&mut screen, edge, &[300.0, 200.0]);
+    assert!(!folded(&screen, Side::Left), "wider than the narrowest");
+    pull_on(&mut screen, &[rect.left() + 175.0]);
+
+    assert!(folded(&screen, Side::Left));
+    assert!(!folded(&screen, Side::Right));
+}
+
+// Given: the same window
+// When: the separator is pulled left but stops a little wider than the narrowest width
+// Then: the column stays open at the width it was pulled to
+#[test]
+fn pulling_the_left_separator_short_of_the_narrowest_width_keeps_the_column() {
+    let mut screen = started();
+    let (rect, edge) = sidebar_edge(&screen);
+
+    pull(&mut screen, edge, &[300.0, 200.0, rect.left() + 200.0]);
 
     assert!(!folded(&screen, Side::Left));
     let (rect, _) = sidebar_edge(&screen);
-    assert!((rect.width() - 175.0).abs() <= 1.0, "{rect:?}");
+    assert!((rect.width() - 200.0).abs() <= 1.0, "{rect:?}");
     screen.harness.drop_at(egui::pos2(rect.right(), 300.0));
     screen.harness.run_steps(2);
     assert!(!folded(&screen, Side::Left));
+}
+
+// Given: the same window
+// When: the pointer takes hold of the separator at the inner end of its drawn area, at the outer
+//       end of it, and a little past it where egui still gives the pointer the separator, then
+//       pulls left to the narrowest width
+// Then: the separator moves with it and the column is folded, wherever it was taken hold of
+#[test]
+fn the_left_separator_folds_the_column_wherever_it_is_taken_hold_of() {
+    for offset in [-2.5, 3.5, 6.0] {
+        let mut screen = started();
+        let (rect, _) = sidebar_edge(&screen);
+        let from = rect.right() + offset;
+
+        pull(&mut screen, from, &[from - 60.0]);
+        let (pulled, _) = sidebar_edge(&screen);
+        assert!(
+            pulled.width() < rect.width() - 30.0,
+            "{offset}: the separator moved: {rect:?} then {pulled:?}"
+        );
+        pull_on(&mut screen, &[200.0, 120.0]);
+
+        assert!(folded(&screen, Side::Left), "{offset}: folded");
+    }
+}
+
+// Given: the same window
+// When: the pointer is pressed on the conversation, well off the separator, and pulled left past
+//       the column's narrowest width
+// Then: neither the column's width nor its fold changes
+#[test]
+fn a_press_away_from_the_separator_does_not_fold_the_column() {
+    let mut screen = started();
+    let (rect, _) = sidebar_edge(&screen);
+
+    pull(&mut screen, rect.right() + 40.0, &[300.0, 200.0, 120.0]);
+
+    assert!(!folded(&screen, Side::Left));
+    let (after, _) = sidebar_edge(&screen);
+    assert_eq!(after.width(), rect.width());
+}
+
+// Given: the left column's top tab bar with more tabs than fit in it, so that they reach the end
+//        of the bar
+// Then: the hide button is still drawn at the end of the bar, inside the column, and pressing
+//       it folds the column (nothing else of the left column does)
+#[test]
+fn the_left_hide_button_stays_when_the_tabs_overflow_the_bar() {
+    let mut screen = screen_of_width(900.0);
+    {
+        let state = screen.harness.state_mut();
+        let projects = state
+            .dock
+            .find_tab(&CoreTab::Projects)
+            .expect("the sidebar is in the dock");
+        state
+            .dock
+            .set_focused_node_and_surface(projects.node_path());
+        for tab in [
+            CoreTab::Questions,
+            CoreTab::Plan,
+            CoreTab::Context,
+            CoreTab::Discord,
+            CoreTab::Inbox,
+        ] {
+            state.dock.push_to_focused_leaf(tab);
+        }
+    }
+    screen.harness.run_steps(4);
+
+    let (column, _) = sidebar_edge(&screen);
+    let button = screen.harness.get_by_label("Hide left panels").rect();
+    let last_tab = screen.harness.get_by_label_contains("Inbox").rect();
+    assert!(
+        last_tab.right() > button.left(),
+        "the tabs reach the button: {last_tab:?} {button:?}"
+    );
+    assert!(column.contains_rect(button), "{button:?} in {column:?}");
+    screen.capture("10-tabs-overflow-the-left-bar");
+
+    screen.harness.get_by_label("Hide left panels").click();
+    screen.harness.run_steps(3);
+
+    assert!(folded(&screen, Side::Left));
 }
 
 // Given: the same window

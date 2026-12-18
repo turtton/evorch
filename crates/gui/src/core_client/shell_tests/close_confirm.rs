@@ -345,6 +345,11 @@ fn after_the_core_was_stopped_the_window_is_simply_closed() {
             .query_by_label_contains("Close window only")
             .is_none()
     );
+    assert!(shown(&screen, "The core accepted the stop request."));
+    assert!(!shown(
+        &screen,
+        "The core keeps running unless you stop it."
+    ));
     screen.capture("close-5-core-stopped");
     screen.harness.get_by_label_contains("Close window").click();
     assert!(closes(&mut screen));
