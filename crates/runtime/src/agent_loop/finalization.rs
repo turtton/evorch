@@ -119,7 +119,7 @@ impl LoopState {
             && let Err(error) = runtime.record_lane_harness_failure(
                 self.task.run_id,
                 &self.lane_failure_episode,
-                "runtime_failed",
+                storage::lane_delivery::RUNTIME_FAILED,
                 self.interrupted() != Some(crate::InterruptKind::Cancel),
             )
         {

@@ -152,10 +152,15 @@ pub(crate) fn report_progress(
                     | crate::lane_delivery::SETUP_REQUIRED
             )
         );
+    // A run that ended in error is a terminal diagnostic: it still counts as work
+    // progress, but it must not undo a human close either.
+    let runtime_failure = input.status == LaneStatus::Failed
+        && input.producer == LaneReportProducer::Harness
+        && input.reason_code.as_deref() == Some(crate::lane_delivery::RUNTIME_FAILED);
     input_progress(
         conn,
         lane_id,
-        !recovery_failure,
+        !(recovery_failure || runtime_failure),
         !recovery_failure && (transition || previous_artifact != artifact),
         at,
     )

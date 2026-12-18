@@ -284,6 +284,8 @@ pub const CHAT_RESUME_REQUIRED: &str = "chat_resume_required";
 pub const ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME: &str = "activated_claim_requires_chat_resume";
 /// Failure class and report `reason_code` of a wake whose provider is not set up.
 pub const SETUP_REQUIRED: &str = "setup_required";
+/// `reason_code` of the Failed Harness report a run that ended in error leaves on its lane.
+pub const RUNTIME_FAILED: &str = "runtime_failed";
 /// Summary of the Failed report of a restore failure whose cause the runtime did not name.
 pub const RESTORE_FAILED_SUMMARY: &str = "Runtime recovery failed; inspect the recovery episode.";
 /// Longest part of a refusal reason that goes into [`restore_refused_summary`], so the whole
