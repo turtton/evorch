@@ -13,8 +13,9 @@ grill backlog の「リリース・更新形態」「Diagnostics の Issue 化�
 ### リリース形態
 
 - **nix flake が前提**（オペレータの開発環境）。flake によるビルド・実行を第一の導入経路とする
-- バイナリ配布は **GitHub Releases**（`gh release` 運用）。v0.1 ではこれ以外の配布チャネルは用意しない
-- バージョニングは semver。自動更新機能は持たず CHANGELOG で管理
+- バイナリ配布は **GitHub Releases**（`gh release` 運用）。最初のリリースでは、これ以外の配布チャネルは用意しない
+- バージョニングは CalVer `YYYY.M.D`（ゼロ詰めなし）。版は公開日（UTC）に CI が決め、v tag は候補 commit に付ける。公開後の bump PR で workspace の版と CHANGELOG.md を更新する。自動更新機能は持たない。手順と実装状況は [docs/dev/release.md](../dev/release.md)
+- 公開する commit は、ホストでビルドして署名付き run tag を付け、24 時間以上使ってから署名付き candidate tag を付けたもの。tag の信頼は GitHub の署名検証と tagger email で判定する
 - 将来的な Homebrew / cargo install 等は必要になった時点で追加
 
 ### Diagnostics Issue 化
@@ -30,3 +31,4 @@ grill backlog の「リリース・更新形態」「Diagnostics の Issue 化�
 ## 改訂履歴
 
 - 2026-12-03: 「Diagnostics Issue 化」と Consequences を、設定可能な投稿モードと内容制約に更新。利用者の回答（question-a23ddd8bf443f72dbed145ccbede6aa0）による。
+- 2026-12-18: semver を CalVer に変更し、候補の選び方を追加（ユーザー決定）

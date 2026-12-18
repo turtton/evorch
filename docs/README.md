@@ -77,4 +77,6 @@ that are missing belong to removed ADRs.
 - [Publication decisions](dev/publication.md): license status, contribution policy, the scope of the English-language change and the distribution plan
 - [Developer documents](dev/README.md): the development environment, compatibility and
   verification records, measurements and design notes
+- [Release procedure](dev/release.md): CalVer versions, signed run and candidate tags, the
+  trust checks for tags, and the local release steps
 - [Architecture](dev/architecture.md) and the [design rationale by area](dev/design-rationale.md)
