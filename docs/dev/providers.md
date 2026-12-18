@@ -1,6 +1,9 @@
-# Claude and Cursor providers: compatibility and verification
+# Provider behavior notes
 
-The development part of [Claude and Cursor providers](../providers.md): provider error compatibility and verification records.
+Notes for developers on how provider requests behave: transient overload recovery, failure
+classification and cooldowns, billing checks for subscription accounts, compaction when a run
+moves to another model, and OpenAI Chat Completions details. The list of supported providers is in
+[Providers](../providers.md).
 
 ## Transient overload recovery
 
@@ -96,3 +99,131 @@ following notice is sent as ordered text parts. What was and was not checked:
   Neuralwatt. No live endpoint was tested either.
 
 Revisit this format if an endpoint is confirmed to reject array content.
+
+## Billing and Extra Usage
+
+Extra Usage lets a plan account spend beyond its allowance. evorch cannot read
+that setting reliably. Check it on the account's subscription page yourself
+and turn it **off**, for each account you set up, and check again when you change
+the profile or the account. At run time a launch is refused unless the service
+reports that the overflow is off, and a run is stopped, before
+anything more is sent for it, as soon as the service reports that overflow is or
+may be in use; the error names what was reported and what to check. An ordinary
+nearly-used-allowance notice does not stop a run.
+
+## Failures and cooldowns
+
+
+Each failed request records its failure kind and a short error detail in the
+`RequestFailed` event. The detail is redacted (the profile's credential and
+any secret-shaped text become `***`) and limited to 1 KiB, so a quota message
+remains visible in the transcript and diagnostics after the run ends.
+
+Failures are classified for routing as follows:
+
+| Failure | Kind | Cooldown scope | Duration |
+| --- | --- | --- | --- |
+| HTTP 402 | quota | whole profile | `Retry-After`, else `quota_secs` |
+| Kimi subscription HTTP 403 whose body reports a usage limit | quota | whole profile | `Retry-After`, else `quota_secs` |
+| Codex non-`off` Daybreak HTTP 403 / stream 400 with exact code `access_program_not_enabled` *(shape is source-derived and unverified)* | auth | that `(profile, model, speed, daybreak)` member only | lifetime of the run's health (not persisted) |
+| Codex `subscription_sharing_usage_limit_exceeded` (HTTP 429 or in the stream) | quota | whole profile | `quota_secs` (the reset time is not inferred) |
+| Codex `subscription_sharing_usage_unavailable`, `subscription_sharing_user_unavailable` (HTTP 503) | server, retried a bounded number of times | none | — |
+| Codex `subscription_sharing_user_not_eligible`, `subscription_sharing_route_not_supported`, `chatpass_v2_scope_not_authorized`, `chatpass_v2_invalid_authorization_context` (HTTP 403), `subscription_sharing_invalid_user` (HTTP 401) | auth; the sign-in is kept | whole profile | fixed 60 seconds (not configurable) |
+| Codex `subscription_sharing_unsupported_capability` (HTTP 400) | other; not retried with the same body | none | — |
+| Other HTTP 401 / 403 | auth | whole profile | fixed 60 seconds (not configurable) |
+| HTTP 429 / rate-limit response | rate limited | that `(profile, model)` across all attributes | `Retry-After`, else `rate_limit_secs` |
+| HTTP 5xx, timeout, other | — | none | — |
+
+Cooldown health is kept per run ID, so a failure skips the affected candidate
+only within that run. A Codex (Sign in with ChatGPT) error line reads
+`ChatGPT plan: <code> (HTTP <status> | in stream[, param <p>][, request <id>])`;
+the usage-limit code adds `ChatGPT plan usage limit reached.` General auth failures ignore `Retry-After` and
+`routing.cooldown`; the profile becomes eligible again when the fixed deadline
+passes, but expiration does not trigger an automatic retry. If a later request
+reaches the profile and fails with auth again, a new 60-second deadline is
+recorded from that failure (an existing later deadline is never shortened).
+Cooldowns are not carried to other runs, including new and continued runs; a
+continued run inherits only the root route pin. Reconfiguring the model resets
+health. A `CooldownStarted` event records the target, cause, and duration;
+there is no matching end event.
+
+The default periods can be changed under `[routing]`; a role profile's
+`routing` table accepts the same keys:
+
+```toml
+[routing.cooldown]
+quota_secs = 1800      # default: 30 minutes
+rate_limit_secs = 30   # default: 30 seconds
+```
+
+
+## Compaction across a switch
+
+Moving a run to another member discards the provider's prompt cache, so the
+switch is also where the history is prepared for the new member. Before the
+first request is sent there:
+
+- A checkpoint made by official compaction (an opaque Codex blob) is
+  re-summarized from raw history when the new member cannot replay it. A Codex
+  blob is replayed only to the endpoint and Sign in with ChatGPT account that
+  made it; a blob made before the Sign in with ChatGPT update, or for another
+  account, is re-summarized once when the run continues. The blob itself is
+  never read or forwarded.
+- A change of editing interface (`apply_patch` versus `edit` and `write`)
+  always summarizes the old history as text, **even without a checkpoint**.
+  This includes editing calls after an existing checkpoint, so the next
+  agent request never replays the old interface's calls raw. It applies to
+  fallback, explicit model changes, and settings reloads that change the
+  override for the same profile/model. Each such fallback adds one summary
+  invocation (and a model call when using the model summarizer). Same-interface
+  fallback does not add this summary, and a first request without earlier
+  history does not summarize. See
+  [apply_patch](../apply-patch.md#history-and-model-switches).
+- The history is compacted when it is above the new member's context window
+  × `[compaction].threshold`.
+
+These use the existing `ModelSwitch` compaction boundary before the next agent
+request. Later requests preserve and reuse the new prefix; a restored run
+whose pinned member is unavailable goes through the same steps. Settings
+reloads retain the prior editing interface. If that record is absent after a
+restart/resume, an opaque checkpoint triggers a conservative re-summary; with
+no checkpoint, only an earlier incompatible `apply_patch`/`edit`/`write`
+`ToolUse` triggers one. Incompatible visible editing calls are checked even
+when a prior-interface record exists, so a failed re-summary remains a required
+boundary on resume. Model-switch checkpoints and compactions derived from them
+persist an optional `protects_history` marker: later compaction operates on
+the projected history and cannot re-expose the replaced raw calls/results.
+Ordinary checkpoints omit this marker and retain their existing serialized
+bytes and compaction input.
+
+Summaries use official compaction when the run's member supports it, then the
+chain, then the structural summary, which needs no model. Ordinary structural
+summaries are lossy; when recovering a protected checkpoint, structural fallback
+explicitly retains its readable body verbatim, independently of recent-message
+selection. If that body exceeds the summary byte limit or the prepared context
+cannot fit the target window, preparation stops without committing the candidate
+checkpoint, replay scope/floor, or context-usage baseline. The previous durable
+context remains available for retry; hidden raw tool batches are never restored
+as a fallback.
+A summary skips members whose window cannot hold its input and never moves
+the run's pin. Without `agents.roles.compactor` models, the running role's chain
+summarizes, from the run's pinned member. With them, an ordinary model summary
+is tried on the run's pinned member first; if that fails, on the compactor's
+models in order, then on the rest of the running role's chain in its fallback
+order from the pin, and only then falls back to the structural summary. Every
+candidate is its own request, sent once (the router neither retries it nor falls
+back by itself, though a failure still records its cooldown), with its own
+summary timeouts, and a timeout, an
+empty summary or a cut-off one counts as that candidate's failure. A re-summary
+before a model switch, an explicitly chosen model and the idle compaction of a
+waiting run are not affected. The compactor is never started as an agent:
+
+```toml
+[agents.roles.compactor]
+models = [{ route = "claude" }, { route = "moonshotai/kimi-k3" }]
+```
+
+Version 2 files are migrated when loaded: `logical_model` becomes a
+single-entry `models` list, and a route candidate's `reasoning_effort` moves to
+the chain entries that use that route. The first saved change rewrites the file
+as version 3.
