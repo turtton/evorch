@@ -3,11 +3,6 @@
 evorch is an AI-native agent harness and workbench written in Rust. This index lists the
 documents in this directory.
 
-## Product
-
-- [Mission](product/mission.md): mission, vision, principles and glossary
-- [Product overview](product/overview.md): what evorch is, target users, agent design, non-goals
-
 ## Using evorch
 
 - [Configuration reference and evorch-core](config/evorch-core.md) (JSON Schema:

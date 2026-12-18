@@ -1,7 +1,5 @@
 # Architecture（アーキテクチャ）
 
-[product overview](../product/overview.md)
-
 ## 全体構造
 
 ```text

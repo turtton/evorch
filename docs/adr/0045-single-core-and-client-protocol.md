@@ -231,7 +231,7 @@ New mechanisms required:
 
 ## Related
 
-- [Mission principle 6](../product/mission.md): the GUI sits on the headless agent kernel.
+- Mission principle 6 (the product mission document, since removed): the GUI sits on the headless agent kernel.
 - [ADR 0003](0003-cache-first-context-engine.md): cache-first context engine (stability within a run).
 - [ADR 0005](0005-headless-kernel-and-gui-separation.md): headless agent kernel and GUI separation.
 - [ADR 0008](0008-threat-model-phased-adoption.md): threat model (credential isolation and leak prevention).
