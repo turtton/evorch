@@ -29,3 +29,8 @@ toml = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
+
+[features]
+# Test-only: lets a measurement attach providers' single-use send limit to its Codex clients.
+# Nothing in a product build, and no configuration, can name it.
+test-support = ["providers/test-support"]

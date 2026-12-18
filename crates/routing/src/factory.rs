@@ -189,6 +189,11 @@ pub struct FactoryOptions {
     /// endpoint, so a test can serve several Codex profiles from several mock servers. Never set by
     /// production code; no config or environment value reaches it.
     pub codex_profile_base_url_for_tests: bool,
+    /// Test-only: every Codex client built from these options sends through these single-use
+    /// slots (the live review check of #1848). Compiled only with `test-support`.
+    #[cfg(feature = "test-support")]
+    pub codex_live_send_limit:
+        Option<Arc<providers::provider::codex::live_send_limit::LiveSendLimit>>,
     /// The user configuration directory: a Claude subscription profile with no sign-in material
     /// in its configuration is a managed profile below it (ADR 0048, sign-in). `None` (libraries,
     /// tests) has no managed profile, and such a profile refuses its runs.
@@ -588,6 +593,11 @@ fn build_codex(
         .map_err(RoutingError::CodexAccount)?;
     let client = CodexClient::new(config, Arc::new(account)).map_err(RoutingError::CodexClient)?;
     let client = client.with_catalog_cache(options.codex_catalog_cache());
+    #[cfg(feature = "test-support")]
+    let client = match &options.codex_live_send_limit {
+        Some(limit) => client.with_live_send_limit(Arc::clone(limit)),
+        None => client,
+    };
     Ok(Box::new(client.with_profile(&profile.name)))
 }
 
