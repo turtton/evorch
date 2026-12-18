@@ -1,91 +1,234 @@
 # Model routing guide
 
-This guide helps you choose which model to give each evorch role. Start from
-the work a role does, then pick the model that suits that work among the models
-you can actually use. It is a reference for choosing, not a list of settings:
-what your installed evorch accepts is always the final word.
+This guide explains the roles and categories evorch uses, recommends a model tier for each, and
+gives configuration examples. The installed evorch decides what it accepts; this guide is a
+reference for choosing.
 
-evorch asks a model to do very different jobs. A model that is excellent at
-long, tool-heavy implementation may be wasted on reading code, and a fast,
-inexpensive model may be a poor judge of someone else's work. Splitting the
-roles lets each job use a model that fits it. Nothing requires you to split
-them: one model for every role is a perfectly good start.
+## Roles
 
-## What each role needs
+| Role | Job | Recommended tier |
+| --- | --- | --- |
+| Orchestrator | Breaks a request down, delegates, combines results and decides when to stop. Rarely implements. | Strong |
+| Explorer | Finds the relevant places in local code and reports them briefly with evidence. | Fast |
+| Planner | Turns a requirement into boundaries, an order of dependencies and checks that can be verified. | Strong |
+| Worker | Changes code, uses tools, runs tests and repairs failures. Uses categories (below). | Balanced to strong |
+| Reviewer | Checks a plan or an implementation against the requirements and looks for counterexamples. | Strong |
+| Advisor | Compares hypotheses and trade-offs before a decision. It runs nothing and gives no pass/fail verdict. | Strong |
+| WebResearcher | Collects outside material, cross-checks sources and summarizes. It does not search local code. | Balanced |
+| MultimodalLooker | Reads images and screens, and separates what it observes from what it guesses. Needs image input. | Balanced, with image input |
+| Evaluator | Compares configurations with real threads and evaluation results. | Strong |
 
-| Role | What it does | What to look for in a model |
-|---|---|---|
-| Orchestrator | Breaks a request down, delegates, combines the results and decides when to stop. It rarely implements anything itself. | Steady judgment and tool choice over a long context. |
-| Explorer | Finds the relevant places in local code and reports them briefly with evidence. | Fast and inexpensive reading and searching. Deep reasoning is not the priority. |
-| Planner | Turns a requirement into implementation boundaries, an order of dependencies and conditions that can be verified. | Reasoning and the ability to notice what is missing. Prefer these over speed. |
-| Worker | Changes code, uses tools, runs tests and repairs failures. | Reliable tool use and recovery from failures. See the `quick` category below. |
-| Reviewer | Checks a plan or an implementation against the requirements on its own and looks for counterexamples. | Strong reasoning. For a final review, a different model family from the Worker's is preferable when you have one, but you have to configure it; it is not automatic. |
-| Advisor | Compares hypotheses, options and trade-offs before a decision. It runs nothing and does not give pass/fail verdicts. | Analytical strength. It is not a replacement for a Reviewer. |
-| WebResearcher | Collects outside material, cross-checks sources and summarizes. It is different from searching local code. | Good with sources and summaries. |
-| MultimodalLooker | Reads images and screens, and separates what is observed from what is guessed. | Image input and visual understanding. It does not generate images. |
-| Evaluator | Compares configurations using real threads and evaluation results. | Reading evidence, making reproducible comparisons and using the evaluation tools correctly. |
+## Worker categories
 
-### The `quick` category
+A category is a Worker assignment for one kind of job. If a category has no models, the Worker's
+own chain is used.
 
-`quick` is not a role. It is a category of the Worker, meant for routine work
-whose steps and pass conditions are already settled. That makes it a good place
-to try a lower-latency, lower-cost model.
+| Category | Use for | Recommended tier |
+| --- | --- | --- |
+| `quick` | Routine work whose steps and pass conditions are already settled. Also used for some internal judgments (such as allowing a web or upload request, titles and learning), so do not lower quality too far. | Fast |
+| `wide` | Changes that span several modules. | Strong |
+| `focused` | Hard changes in one area that need careful reasoning. | Strong |
+| `module-fix` | A settled fix inside one responsibility, where the owning module and its tests are known. | Balanced |
+| `visual` | Work that depends on screens or images. | Balanced, with image input |
+| `writing` | Documents and text. | Balanced |
+| `research` | Investigation that reads and summarizes many sources. | Balanced |
 
-Be careful, though: the Worker's `quick` assignment is also used for other
-internal jobs, such as reviewing whether a web or upload request should be
-allowed, generating thread titles and learning. Do not give up the quality of
-those judgments only to save cost or time.
+## Reviewer and Advisor categories
 
-### Reviewers
+- Reviewer `plan-review`: reviews a plan before work starts. Use a strong model that is not the
+  Planner's model when you can.
+- Reviewer default: the final review of an implementation. For a Worker that is a different family
+  from the reviewer, set the final-review candidates on the Worker, so the work is checked by a
+  different model family. evorch does not choose a different family by itself.
+- Advisor `requirements`: clarifies requirements and open questions.
+- Advisor `optimization`: lowers cost, latency or complexity while keeping the constraints, and
+  separates cause hypotheses by the next check to run.
 
-A review of a plan and a final review of an implementation are different jobs.
-A final review of a Worker's work uses the final-review candidates configured
-on the Worker's side, not an automatically chosen different model. evorch
-compares route names only: if a candidate has the same route name as one in the
-Worker's effective chain, it warns and still uses it. A different route name
-can point to the same model without a warning; evorch does not infer model
-families. Choosing a different model family for the final review is therefore
-a recommendation that you set up yourself, and evorch does not guarantee it.
-Shell and file-access permission reviews use the Reviewer's `tool-execution`
-category. When a second model family is available, configure it as the
-Worker's final-review candidate so that the review does not share the Worker's
-blind spots.
+Shell and file-permission reviews use the internal Reviewer category `tool-execution`; it is not
+configured in this guide.
 
 ## Choosing in practice
 
-- Start with one model that you can use well and assign it to every role. Split
-  the roles later, when a particular job is too slow, too expensive or not good
-  enough.
-- Spend on the roles where mistakes are costly or hard to notice: Planner,
-  Reviewer and Worker. Save on the roles that mostly read or search: Explorer,
-  and sometimes WebResearcher.
-- Prefer models you have verified, such as ones you have used successfully or
-  measured, over a model that only sounds suited on paper.
-- Only models that are available in your setup can be chosen. If a model or
-  provider is missing, pick the closest alternative that you do have.
-- A role you have already configured stays as it is. Setting up routing for the
-  missing roles never overwrites your existing choices.
+- Start with one model you use well for every role, then split roles where a job is too slow,
+  too expensive or not good enough.
+- Spend on roles where mistakes are costly or hard to notice: Planner, Reviewer and Worker.
+  Save on roles that mostly read or search: Explorer and WebResearcher.
+- Prefer models you have verified over models that only look suitable.
+- A model or provider you cannot reach cannot be chosen. Pick the closest one you can use.
+- Roles you already configured stay as they are.
 
-## One author's configuration, as an example
+## Configuration
 
-This is one person's setup, shown as an example of how the roles can be
-divided. It is not a recommendation and your needs may differ.
+Providers are registered as described in [Providers](providers.md). The routing and role
+settings below are in the configuration file. The full reference is
+[evorch-core](config/evorch-core.md).
 
-- A Claude-family model, used through a Claude subscription, serves the
-  Orchestrator, the default Worker, the Advisor and the Evaluator.
-- A GPT/Codex-family model, used through a Codex subscription, serves the
-  Explorer, the Planner, the default Reviewer, the WebResearcher and the
-  MultimodalLooker.
-- The `quick` category of the Worker uses a GPT-family model, while the default
-  Worker is a Claude-family model.
-- The final-review candidates set for the Claude-family default Worker are
-  GPT-family models, so its work is checked by a different family. The author
-  configured this on purpose; evorch would have used the same family if it had
-  been set that way.
+- `[providers.<name>]`: `type`, `models` and `default_model`.
+- `[routing.routes.<name>]`: an ordered list of candidates `{ profile, model }`. Fallback tries
+  them from the top.
+- `[agents.<role>]`: `models = [{ route = "...", reasoning_effort = "..." }]`. The chain falls back
+  in order. Worker categories are `[agents.worker.categories.<name>]`, Reviewer categories are
+  `[agents.reviewer.categories.<name>]`, and WebResearcher, Planner, Advisor, MultimodalLooker and
+  Evaluator are under `[agents.roles.<name>]`.
+- `reasoning_effort` values depend on the model. Examples use `medium`, `high`, `xhigh` and `max`.
 
-If you have no subscription, the same two families can also be used through the
-Anthropic API (Claude) and the OpenAI API (GPT/Codex). That is an alternative
-for you, not part of this author's setup.
+### Example 1: GPT and Claude
 
-This is only one arrangement. A single provider works as well. The best
-assignment for you depends on the models you can reach and on what you measure.
+This is the author's current arrangement, shown as an example, not a recommendation.
+
+```toml
+version = 3
+
+[providers.claude]
+type = "anthropic-subscription"
+models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+default_model = "claude-opus-5-5"
+
+[providers.codex]
+type = "openai-codex"
+models = ["gpt-6-sol", "gpt-6-astra", "gpt-5.6-terra", "gpt-5.6-luna"]
+default_model = "gpt-6-sol"
+
+[routing.routes]
+claude-opus = [{ profile = "claude", model = "claude-opus-5-5" }]
+claude-sonnet = [{ profile = "claude", model = "claude-sonnet-5-5" }]
+claude-fable = [{ profile = "claude", model = "claude-fable-5-2" }]
+gpt-sol = [{ profile = "codex", model = "gpt-6-sol" }]
+gpt-astra = [{ profile = "codex", model = "gpt-6-astra" }]
+gpt-terra = [{ profile = "codex", model = "gpt-5.6-terra" }]
+gpt-luna = [{ profile = "codex", model = "gpt-5.6-luna" }]
+
+[agents.orchestrator]
+models = [{ route = "claude-opus", reasoning_effort = "high" }, { route = "gpt-sol", reasoning_effort = "medium" }]
+
+[agents.explorer]
+models = [{ route = "gpt-terra", reasoning_effort = "medium" }, { route = "gpt-luna", reasoning_effort = "medium" }]
+
+[agents.worker]
+models = [{ route = "claude-opus", reasoning_effort = "high" }]
+
+[agents.worker.categories.quick]
+models = [{ route = "gpt-luna", reasoning_effort = "medium" }]
+
+[agents.worker.categories.wide]
+models = [{ route = "claude-sonnet", reasoning_effort = "high" }]
+
+[agents.worker.categories.focused]
+models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
+
+[agents.worker.categories.visual]
+models = [{ route = "claude-opus", reasoning_effort = "high" }]
+
+[agents.worker.categories.writing]
+models = [{ route = "claude-sonnet", reasoning_effort = "medium" }]
+
+[agents.worker.categories.research]
+models = [{ route = "gpt-terra", reasoning_effort = "medium" }]
+
+[agents.reviewer]
+models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
+
+[agents.reviewer.categories.plan-review]
+models = [{ route = "claude-fable", reasoning_effort = "xhigh" }]
+
+[agents.roles.web_researcher]
+models = [{ route = "gpt-terra", reasoning_effort = "medium" }]
+
+[agents.roles.planner]
+models = [{ route = "gpt-astra", reasoning_effort = "xhigh" }, { route = "claude-opus", reasoning_effort = "max" }]
+
+[agents.roles.advisor]
+models = [{ route = "claude-fable", reasoning_effort = "xhigh" }]
+
+[agents.roles.multimodal_looker]
+models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
+
+[agents.roles.evaluator]
+models = [{ route = "claude-opus", reasoning_effort = "xhigh" }]
+```
+
+### Example 2: GPT and open-weight models (first pass)
+
+This is a first-pass assignment for GPT plus open-weight models. The open-weight models (Kimi, GLM
+and DeepSeek) are served through OpenCode Go for now. Every `<...>` value is a placeholder: replace
+it with the exact model ID you confirm. The repository's OpenCode Go tests use `kimi-k3` as an
+example ID. Strong models go to the Orchestrator, Planner and Reviewer; fast models go to Explorer
+and `quick`.
+
+```toml
+version = 3
+
+[providers.gpt]
+type = "openai-codex"
+models = ["<GPT-6.3-Astra ID>", "<GPT-6.2-Sol ID>", "<GPT-6.1-Terra ID>", "<GPT-6-luna ID>"]
+default_model = "<GPT-6.2-Sol ID>"
+
+[providers.opencode-go]                     # Kimi, GLM and DeepSeek through OpenCode Go (for now)
+type = "opencode-go"
+credential = { type = "env", var = "OPENCODE_API_KEY" }
+models = ["<Kimi K3.1 Pro ID>", "<Kimi K2.8 ID>", "<GLM-5.4 ID>", "<GLM-5.3 ID>", "<GLM-5.3-Flash ID>", "<DeepSeek V4.1 Flash-1214 ID>"]
+default_model = "<Kimi K3.1 Pro ID>"
+
+[routing.routes]
+gpt-astra = [{ profile = "gpt", model = "<GPT-6.3-Astra ID>" }]
+gpt-sol = [{ profile = "gpt", model = "<GPT-6.2-Sol ID>" }]
+gpt-terra = [{ profile = "gpt", model = "<GPT-6.1-Terra ID>" }]
+gpt-luna = [{ profile = "gpt", model = "<GPT-6-luna ID>" }]
+kimi-pro = [{ profile = "opencode-go", model = "<Kimi K3.1 Pro ID>" }]
+kimi-k2 = [{ profile = "opencode-go", model = "<Kimi K2.8 ID>" }]
+glm-54 = [{ profile = "opencode-go", model = "<GLM-5.4 ID>" }]
+glm-53 = [{ profile = "opencode-go", model = "<GLM-5.3 ID>" }]
+glm-53-flash = [{ profile = "opencode-go", model = "<GLM-5.3-Flash ID>" }]
+deepseek-flash = [{ profile = "opencode-go", model = "<DeepSeek V4.1 Flash-1214 ID>" }]
+
+[agents.orchestrator]
+models = [{ route = "kimi-pro", reasoning_effort = "high" }, { route = "gpt-sol", reasoning_effort = "medium" }]
+
+[agents.explorer]
+models = [{ route = "deepseek-flash", reasoning_effort = "medium" }, { route = "gpt-luna", reasoning_effort = "medium" }]
+
+[agents.worker]
+models = [{ route = "gpt-sol", reasoning_effort = "high" }]
+
+[agents.worker.categories.quick]
+models = [{ route = "glm-53-flash", reasoning_effort = "medium" }]
+
+[agents.worker.categories.wide]
+models = [{ route = "kimi-k2", reasoning_effort = "high" }]
+
+[agents.worker.categories.focused]
+models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
+
+[agents.worker.categories.module-fix]
+models = [{ route = "glm-54", reasoning_effort = "high" }]
+
+[agents.worker.categories.visual]
+models = [{ route = "gpt-sol", reasoning_effort = "high" }]
+
+[agents.worker.categories.writing]
+models = [{ route = "glm-53", reasoning_effort = "medium" }]
+
+[agents.worker.categories.research]
+models = [{ route = "gpt-terra", reasoning_effort = "medium" }]
+
+[agents.reviewer]
+models = [{ route = "gpt-astra", reasoning_effort = "xhigh" }]
+
+[agents.reviewer.categories.plan-review]
+models = [{ route = "kimi-pro", reasoning_effort = "xhigh" }]
+
+[agents.roles.web_researcher]
+models = [{ route = "gpt-terra", reasoning_effort = "medium" }]
+
+[agents.roles.planner]
+models = [{ route = "gpt-astra", reasoning_effort = "xhigh" }]
+
+[agents.roles.advisor]
+models = [{ route = "kimi-pro", reasoning_effort = "max" }]
+
+[agents.roles.multimodal_looker]
+models = [{ route = "gpt-sol", reasoning_effort = "high" }]
+
+[agents.roles.evaluator]
+models = [{ route = "gpt-astra", reasoning_effort = "xhigh" }]
+```
