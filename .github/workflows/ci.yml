@@ -166,6 +166,10 @@ jobs:
         run: |
           scripts/tests/test_apt_verify_cache.sh
           scripts/tests/test_apt_install.sh
+      # The local release scripts (run/<SHA> and candidate/<TS> tags) and the
+      # tag-only pre-push skip. Temporary repositories, keys and stubs; no network.
+      - name: Release scripts
+        run: for t in scripts/tests/test_release_ops_*.sh; do "$t" || exit 1; done
 
   # Whole-workspace lint. `gui` links no CEF; `evorch-renderer` and `browser-cef`
   # (its `cef` feature) do. A job that runs setup-cef links CEF; only a job that

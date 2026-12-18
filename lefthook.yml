@@ -6,5 +6,7 @@ pre-commit:
 
 pre-push:
   jobs:
+    # A push of tags only (stdin: one line per ref) skips the clippy; see the script.
     - name: Workspace clippy
-      run: cargo clippy --workspace --all-targets -- -D warnings
+      use_stdin: true
+      run: scripts/pre-push-clippy.sh
