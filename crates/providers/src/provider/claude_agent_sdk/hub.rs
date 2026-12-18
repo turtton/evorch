@@ -660,10 +660,12 @@ fn ended() -> MutexGuard<'static, Option<HashMap<String, End>>> {
 pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Result<usize> {
     let swept = sweep_stale_sessions(base);
     // A core that is installed is not stopping: matters for a second core in one process (tests).
-    {
+    let released = {
         let _slots = table();
         RESTART_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
+        handed().take()
+    };
+    drop(released);
     *HOST.write().unwrap_or_else(PoisonError::into_inner) = Some(HostServices {
         ledger,
         work_root: base.join(std::process::id().to_string()),
@@ -1076,14 +1078,18 @@ impl RunSession {
     /// held on disk goes before the next session reuses the run's names: the bridge is dropped
     /// (its relay unlinks its socket) and the scratch directory removed. Doing that here, and not
     /// on the drop task, is what keeps the old relay from unlinking the new session's socket. The
-    /// run's copy and binding stay.
+    /// run's copy and binding stay. Returns the count of the confirmed-gone tree, for the run to
+    /// keep (see [`hand_over`]).
     ///
     /// # Errors
     /// See [`RetireError`]; the session is then dropped and reaped by its own drop.
-    pub(super) async fn retire_for_member_switch(mut self: Box<Self>) -> Result<(), RetireError> {
+    pub(super) async fn retire_for_member_switch(
+        mut self: Box<Self>,
+    ) -> Result<Option<super::resident::ResidentPermit>, RetireError> {
         self.retire_for_boundary().await?;
+        let permit = self.take_permit();
         self.finish_retirement().await;
-        Ok(())
+        Ok(permit)
     }
 
     /// What follows a confirmed retirement: the bridge is dropped (its relay unlinks its socket)
@@ -1108,11 +1114,12 @@ impl RunSession {
     /// The session is not a boundary's, the record cannot be read or written, the tree cannot be
     /// taken whole, or the tree is not confirmed gone. Nothing is then removed; the session is
     /// dropped and reaped by its own drop, and the record (if written) names what was seen.
+    /// Returns the count of the confirmed-gone tree, for the run to keep (see [`hand_over`]).
     pub(super) async fn reclaim_unsent(
         mut self: Box<Self>,
         key: IntentKey,
         source: &dyn ProcSource,
-    ) -> Result<(), ReclaimError> {
+    ) -> Result<Option<super::resident::ResidentPermit>, ReclaimError> {
         let Some(transition) = self
             .transition
             .clone()
@@ -1140,8 +1147,9 @@ impl RunSession {
                 return Err(error.into());
             }
         }
+        let permit = self.take_permit();
         self.finish_retirement().await;
-        Ok(())
+        Ok(permit)
     }
 
     /// Stops the session's processes for good but keeps the run's copy, recording that
@@ -1339,6 +1347,22 @@ const END_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Another request of the same run is still working on its session, or the end of the run did not
 /// finish within [`END_WAIT_LIMIT`].
 pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
+    take_as(run_id, None).await
+}
+
+/// [`take`] for the request that [`prepare_launch`] marked: the only take the marker lets by, and
+/// the one that removes it. A run that has no session slot gives [`Taken::Absent`].
+///
+/// # Errors
+/// As [`take`], and the marker is not the guard's.
+pub(super) async fn take_prepared(guard: &PrepareGuard) -> Result<(Reservation, Taken), String> {
+    take_as(&guard.run, Some(guard)).await
+}
+
+async fn take_as(
+    run_id: &str,
+    owner: Option<&PrepareGuard>,
+) -> Result<(Reservation, Taken), String> {
     remember_runtime();
     let attempt = async {
         loop {
@@ -1346,7 +1370,7 @@ pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
             let done = ENDING_DONE.notified();
             tokio::pin!(done);
             done.as_mut().enable();
-            match try_take(run_id) {
+            match try_take(run_id, owner) {
                 Ok(taken) => return Ok(taken),
                 Err(
                     Refusal::Busy(message) | Refusal::Deleted(message) | Refusal::Stopping(message),
@@ -1360,7 +1384,7 @@ pub(super) async fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
         .unwrap_or_else(|_| Err(format!("{run_id} is still being ended")))
 }
 
-fn try_take(run_id: &str) -> Result<(Reservation, Taken), Refusal> {
+fn try_take(run_id: &str, owner: Option<&PrepareGuard>) -> Result<(Reservation, Taken), Refusal> {
     let mut guard = table();
     if RESTART_STOP.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(Refusal::Stopping(stopping_error(run_id)));
@@ -1372,7 +1396,25 @@ fn try_take(run_id: &str) -> Result<(Reservation, Taken), Refusal> {
         .as_ref()
         .is_some_and(|runs| runs.contains_key(run_id))
     {
+        // The marker stays: the owner takes again when the end is done.
         return Err(Refusal::Ending);
+    }
+    {
+        let mut marks = prepared();
+        let marked = marks.as_ref().and_then(|marks| marks.get(run_id)).copied();
+        match (marked, owner) {
+            (Some(id), Some(owner)) if owner.run == run_id && owner.id == id => {
+                if let Some(marks) = marks.as_mut() {
+                    marks.remove(run_id);
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(Refusal::Busy(format!(
+                    "{run_id} already has a request in flight"
+                )));
+            }
+        }
     }
     let slots = guard.get_or_insert_with(HashMap::new);
     let taken = match slots.remove(run_id) {
@@ -1398,6 +1440,121 @@ fn try_take(run_id: &str) -> Result<(Reservation, Taken), Refusal> {
         },
         taken,
     ))
+}
+
+/// The runs that a request is preparing a launch for (see [`prepare_launch`]), with the owner's
+/// ID. Not a [`Slot`]: no other code of the hub (the record of a session, a stop, an end) sees it.
+/// Locked only while [`table`] is held (table, then this).
+static PREPARED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static NEXT_PREPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn prepared() -> MutexGuard<'static, Option<HashMap<String, u64>>> {
+    PREPARED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The proof that its request owns the run's preparation marker. Dropping it removes the marker
+/// if it is still this guard's, so a refused, failed, cancelled or abandoned launch never leaves
+/// one, and a stale guard never removes the marker of a later one.
+pub(super) struct PrepareGuard {
+    run: String,
+    id: u64,
+}
+
+impl PrepareGuard {
+    pub(super) fn run_id(&self) -> &str {
+        &self.run
+    }
+}
+
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        let _slots = table();
+        if let Some(marks) = prepared().as_mut()
+            && marks.get(&self.run) == Some(&self.id)
+        {
+            marks.remove(&self.run);
+        }
+    }
+}
+
+/// Marks `run_id` as being prepared for a launch, in the same locked step that checks it: only a
+/// run with no slot (no session, no request, no stop in progress; an end that is being carried
+/// out included), that is not deleted, not stopping with the core, not already marked and holding
+/// no handed-over place. Every other take of the run is refused ("already has a request in
+/// flight") until the guard takes or drops. `None` for any other run: its request takes today's
+/// path, a single try.
+pub(super) fn prepare_launch(run_id: &str) -> Option<PrepareGuard> {
+    let slots = table();
+    if RESTART_STOP.load(std::sync::atomic::Ordering::SeqCst) || is_deleted(run_id) {
+        return None;
+    }
+    if slots
+        .as_ref()
+        .is_some_and(|slots| slots.contains_key(run_id))
+        || handed()
+            .as_ref()
+            .is_some_and(|handed| handed.contains_key(run_id))
+    {
+        return None;
+    }
+    let mut marks = prepared();
+    let marks = marks.get_or_insert_with(HashMap::new);
+    if marks.contains_key(run_id) {
+        return None;
+    }
+    let id = NEXT_PREPARED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    marks.insert(run_id.to_owned(), id);
+    Some(PrepareGuard {
+        run: run_id.to_owned(),
+        id,
+    })
+}
+
+/// The places that a run keeps for its next launch after its session was stopped with its tree
+/// confirmed gone (a member switch, a reclaim of a summary boundary's unsent session), by run.
+/// A leaf lock: nothing else is locked while it is held, and a place is never dropped under it
+/// (a drop dispatches the resident queue); the order is table, [`PREPARED`], this.
+static HANDED: Mutex<Option<HashMap<String, super::resident::ResidentPermit>>> = Mutex::new(None);
+
+fn handed() -> MutexGuard<'static, Option<HashMap<String, super::resident::ResidentPermit>>> {
+    HANDED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps `permit` for the run's next launch, so that a waiter never takes the place of a run that
+/// is only changing its session. Registered under the table's lock and only while the run still
+/// holds its slot (`Busy`) and its end has not begun, the checks [`take`] makes and the pending
+/// end besides: the step that hands over runs on a task that a cancel only aborts, so it can
+/// arrive after the end of the run, and then nothing may outlive the run. A refused permit, and
+/// one that this replaces, are dropped after the lock is released.
+pub(super) fn hand_over(run_id: &str, permit: super::resident::ResidentPermit) {
+    let discarded = {
+        let slots = table();
+        let holds_slot = slots
+            .as_ref()
+            .is_some_and(|slots| matches!(slots.get(run_id), Some(Slot::Busy)));
+        if holds_slot
+            && !RESTART_STOP.load(std::sync::atomic::Ordering::SeqCst)
+            && !is_deleted(run_id)
+            && !run_end_pending(run_id)
+        {
+            handed()
+                .get_or_insert_with(HashMap::new)
+                .insert(run_id.to_owned(), permit)
+        } else {
+            Some(permit)
+        }
+    };
+    drop(discarded);
+}
+
+/// The place handed over for `run_id`, if any.
+pub(super) fn take_handed(run_id: &str) -> Option<super::resident::ResidentPermit> {
+    handed().as_mut().and_then(|handed| handed.remove(run_id))
+}
+
+/// Returns the place handed over for `run_id`, if any.
+fn drop_handed(run_id: &str) {
+    drop(take_handed(run_id));
 }
 
 impl Reservation {
@@ -1905,11 +2062,15 @@ fn end_run(run_id: &str, end: End, keep: bool) {
             }
         })
         .or_insert(end);
+    let handed_place;
     let (slot, stopping) = {
         let mut guard = table();
         // Removed with the slot, under its lock: a session put back after this finds no slot
         // and publishes nothing, and a fork that began before this is withdrawn below.
         forget_fork_point(run_id);
+        // The place the run kept for its next launch goes with it, in the same step, so that a
+        // hand-over that comes after finds the end and is refused (see [`hand_over`]).
+        handed_place = handed().as_mut().and_then(|handed| handed.remove(run_id));
         let slots = guard.as_mut();
         // A stop of the core still has an owner for this run: its marker stays (no end of the
         // directory runs before the owner is done) and the end waits in `ENDED` for the owner's
@@ -1930,6 +2091,7 @@ fn end_run(run_id: &str, end: End, keep: bool) {
         }
     };
     withdraw_auxiliary(run_id);
+    drop(handed_place);
     if slot.is_some() || stopping {
         // The session's own drop ends the copy once its processes are confirmed gone; it marks
         // the end itself, before `mark` is let go.
@@ -2125,6 +2287,9 @@ pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary
     let (reservation, taken) = take(run_id).await.map_err(|_| CloseError::Busy {
         run_id: run_id.to_owned(),
     })?;
+    // The request goes to a destination that is not the SDK: the place the run kept for its
+    // next SDK launch is returned. Only after the take: a request that is in flight holds it.
+    drop_handed(run_id);
     let mut reclaimed = None;
     if let Taken::Session(session) = taken {
         if let Some(started) = session.started.as_ref() {
@@ -2261,6 +2426,7 @@ fn sweep_stale_sessions(base: &Path) -> std::io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::resident::{self, ResidentPermit};
     use super::*;
 
     // Given: a run whose refused attempt was noted, and another run
@@ -2379,7 +2545,7 @@ mod tests {
 
         release_run(run_id);
         assert!(
-            matches!(try_take(run_id), Err(Refusal::Ending)),
+            matches!(try_take(run_id, None), Err(Refusal::Ending)),
             "the slot is not given while the end is pending"
         );
         let request = tokio::spawn(async move { take(run_id).await.map(|(slot, _)| slot) });
@@ -2496,7 +2662,7 @@ mod tests {
         let run_id = "run-asked-after-its-deletion";
         forget_run(run_id);
 
-        assert!(matches!(try_take(run_id), Err(Refusal::Deleted(_))));
+        assert!(matches!(try_take(run_id, None), Err(Refusal::Deleted(_))));
         assert!(take(run_id).await.is_err());
         let (withdraw, _) = tokio::sync::watch::channel(false);
         assert!(register_auxiliary(run_id, std::sync::Arc::new(withdraw)).is_err());
@@ -2543,13 +2709,13 @@ mod tests {
         let (reservation, _) = take(held).await.unwrap();
 
         let stopping = begin_restart_stop();
-        assert!(is_stopping_refusal(try_take("stop-u1-new")));
-        assert!(is_stopping_refusal(try_take(held)));
+        assert!(is_stopping_refusal(try_take("stop-u1-new", None)));
+        assert!(is_stopping_refusal(try_take(held, None)));
         assert!(take("stop-u1-new").await.is_err());
         let stop = stopping.finish(far()).await;
         assert!(holds_stopping_marker(held));
         assert!(
-            is_stopping_refusal(try_take(held)),
+            is_stopping_refusal(try_take(held, None)),
             "a marker is not lent either"
         );
         assert_eq!(stop.unconfirmed().keys().collect::<Vec<_>>(), [held]);
@@ -2628,6 +2794,351 @@ mod tests {
         assert!(!run_end_pending(run_id), "the end is done");
         assert!(!record.exists(), "the owner's release ended the run");
         drop(stop);
+    }
+
+    fn marked(run_id: &str) -> bool {
+        prepared()
+            .as_ref()
+            .is_some_and(|marks| marks.contains_key(run_id))
+    }
+
+    // Given: a run with no slot that a request prepared a launch for
+    // When: a plain take of the run asks, and then the owner takes
+    // Then: the plain take is refused as a request in flight and leaves the marker; the owner's
+    //       take finds no session, removes the marker and holds the slot
+    #[tokio::test]
+    async fn h1_a_prepared_run_refuses_every_take_but_its_owners() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let run = "h1-run";
+        let guard = prepare_launch(run).expect("a run with no slot is prepared");
+        let refused = take(run).await.err().expect("a plain take is refused");
+        assert!(
+            refused.contains("already has a request in flight"),
+            "{refused}"
+        );
+        assert!(marked(run), "a refusal leaves the owner's marker");
+        let (reservation, taken) = take_prepared(&guard).await.unwrap();
+        assert!(matches!(taken, Taken::Absent));
+        assert!(!marked(run), "the owner's take removes the marker");
+        assert!(take(run).await.is_err(), "and the slot is held now");
+        drop((reservation, guard));
+        assert!(take(run).await.is_ok(), "the slot is free again");
+    }
+
+    // Given: one run with no slot
+    // When: two requests prepare it at the same time
+    // Then: exactly one gets the guard
+    #[test]
+    fn h2_two_concurrent_preparations_give_one_guard() {
+        let run = "h2-run";
+        let barrier = std::sync::Barrier::new(2);
+        let guards: Vec<Option<PrepareGuard>> = std::thread::scope(|scope| {
+            let two: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        prepare_launch(run)
+                    })
+                })
+                .collect();
+            two.into_iter()
+                .map(|joined| joined.join().unwrap())
+                .collect()
+        });
+        assert_eq!(guards.iter().flatten().count(), 1);
+    }
+
+    // Given: runs that are in flight, handed a place, deleted, or stopping with the core
+    // When: a request prepares each
+    // Then: none is prepared (each takes today's path), and no marker is left
+    #[tokio::test]
+    async fn h3_a_run_that_is_busy_handed_deleted_or_stopping_is_not_prepared() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        install_base();
+        let _reset = LatchReset;
+        let busy = "h3-busy";
+        let (slot, _) = take(busy).await.unwrap();
+        assert!(prepare_launch(busy).is_none());
+
+        let handed_run = "h3-handed";
+        let (held, _) = take(handed_run).await.unwrap();
+        hand_over(handed_run, ResidentPermit::counted());
+        drop(held);
+        assert!(
+            prepare_launch(handed_run).is_none(),
+            "a handed place is the run's own"
+        );
+        drop_handed(handed_run);
+        assert!(prepare_launch(handed_run).is_some());
+
+        let deleted_run = "h3-deleted";
+        forget_run(deleted_run);
+        assert!(prepare_launch(deleted_run).is_none());
+
+        let stopping = begin_restart_stop();
+        assert!(prepare_launch("h3-new").is_none(), "the core is stopping");
+        let stop = stopping.finish(far()).await;
+        assert!(
+            prepare_launch(busy).is_none(),
+            "a marker of a stop is not a slot to prepare"
+        );
+        assert!(!marked(busy) && !marked("h3-new") && !marked(deleted_run));
+        drop((stop, slot));
+    }
+
+    // Given: a guard that was dropped and a later guard of the same run
+    // When: the stale guard is used and dropped again (forged with the old ID)
+    // Then: it removes nothing of the later marker, and it cannot take the run's slot
+    #[tokio::test]
+    async fn h4_and_h5_a_stale_or_foreign_guard_neither_takes_nor_removes_a_marker() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let run = "h4-run";
+        let first = prepare_launch(run).unwrap();
+        let (run_of_first, id_of_first) = (first.run.clone(), first.id);
+        drop(first);
+        assert!(!marked(run));
+        let second = prepare_launch(run).unwrap();
+        let stale = PrepareGuard {
+            run: run_of_first,
+            id: id_of_first,
+        };
+        let refused = take_prepared(&stale)
+            .await
+            .err()
+            .expect("the ID is not the marker's");
+        assert!(refused.contains("already has a request in flight"));
+        drop(stale);
+        assert!(marked(run), "a stale guard removes nothing");
+        assert!(take_prepared(&second).await.is_ok());
+        let other = prepare_launch("h4-other").unwrap();
+        let foreign = PrepareGuard {
+            run: "h4-other".to_owned(),
+            id: other.id + 1000,
+        };
+        assert!(take("h4-other").await.is_err());
+        assert!(take_prepared(&foreign).await.is_err());
+        std::mem::forget(foreign);
+        assert!(
+            marked("h4-other"),
+            "the owner's marker stays until its guard drops"
+        );
+        drop(other);
+        assert!(!marked("h4-other"));
+    }
+
+    // Given: a run whose end is being carried out, and a request prepared for it
+    // When: the owner takes (paused time) before the end is done, and again after the end, and
+    //       once more with an end that never completes
+    // Then: the marker survives the wait; the take succeeds after the end; the wait limit
+    //       refuses it, and the marker is removed when the guard drops
+    #[tokio::test(start_paused = true)]
+    async fn h6_the_marker_survives_an_end_in_progress_and_the_wait_limit() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let run = "h6-run";
+        let ending = EndingMark::begin(run);
+        let guard = prepare_launch(run).expect("an end in progress is not a slot");
+        let reservation = {
+            let mut waiting = std::pin::pin!(take_prepared(&guard));
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            assert!(marked(run), "the marker survives the wait for the end");
+            drop(ending);
+            let (reservation, taken) = waiting.await.unwrap();
+            assert!(matches!(taken, Taken::Absent));
+            reservation
+        };
+        drop((reservation, guard));
+
+        let stuck = "h6-stuck";
+        let _never_done = EndingMark::begin(stuck);
+        let guard = prepare_launch(stuck).unwrap();
+        let refused = take_prepared(&guard).await.err().unwrap();
+        assert!(refused.contains("still being ended"), "{refused}");
+        assert!(marked(stuck));
+        drop(guard);
+        assert!(!marked(stuck));
+    }
+
+    // Given: a prepared launch with a place, refused because the run was deleted meanwhile
+    // When: the launch is dropped
+    // Then: the marker is removed and the place is returned exactly once
+    #[tokio::test]
+    async fn h7_a_refused_launch_returns_its_marker_and_its_place_once() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let run = "h7-run";
+        let before = resident::resident_trees();
+        let guard = prepare_launch(run).unwrap();
+        let place = ResidentPermit::counted();
+        forget_run(run);
+        assert!(matches!(
+            take_prepared(&guard).await.err().as_deref(),
+            Some(text) if text.contains("was deleted")
+        ));
+        assert_eq!(resident::resident_trees(), before + 1);
+        drop((guard, place));
+        assert!(!marked(run));
+        assert_eq!(resident::resident_trees(), before);
+    }
+
+    /// A run that holds its slot, a place handed over for it and a waiter behind a full table.
+    async fn handed_run(run: &str) -> (Reservation, resident::Ticket) {
+        install_base();
+        resident::set_max_resident_sessions(1);
+        let (reservation, _) = take(run).await.unwrap();
+        hand_over(run, ResidentPermit::admit().unwrap());
+        let resident::Admission::Queued(waiter) = resident::admit_or_queue("h8-waiter") else {
+            panic!("the table is full");
+        };
+        (reservation, waiter)
+    }
+
+    // Given: a place handed over for a run that is still Busy
+    // When: it is taken back, and the run is prepared
+    // Then: the place comes once, and a run holding one is not prepared
+    #[tokio::test]
+    async fn h8_1_a_handed_place_is_taken_once() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let run = "h8-1";
+        let (reservation, mut waiter) = handed_run(run).await;
+        drop(reservation);
+        assert!(
+            prepare_launch(run).is_none(),
+            "the run holds a handed place"
+        );
+        let place = take_handed(run).expect("handed over");
+        assert!(take_handed(run).is_none(), "once");
+        assert!(prepare_launch(run).is_some());
+        assert!(
+            resident::resident_waiting("h8-waiter"),
+            "the place was not freed"
+        );
+        drop(place);
+        assert!(
+            !resident::resident_waiting("h8-waiter"),
+            "it went to the waiter"
+        );
+        drop(waiter.wait().await.unwrap());
+    }
+
+    // Given: a place handed over for a run, and a waiter behind it
+    // When: the run ends (release, finish, deletion), each on its own run
+    // Then: the end takes the entry in its slot section, the place is returned once (outside the
+    //       lock) and the waiter is granted exactly once
+    #[tokio::test]
+    async fn h8_2_each_end_of_a_run_returns_its_handed_place() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        for (name, end) in [
+            ("release", release_run as fn(&str)),
+            ("finish", finish_run as fn(&str)),
+            ("forget", forget_run as fn(&str)),
+        ] {
+            let run = format!("h8-2-{name}");
+            let (reservation, mut waiter) = handed_run(&run).await;
+            assert_eq!(resident::resident_trees(), 1);
+            end(&run);
+            assert!(
+                take_handed(&run).is_none(),
+                "{name}: no entry outlives the run"
+            );
+            let place = waiter.wait().await.unwrap();
+            assert_eq!(
+                resident::resident_trees(),
+                1,
+                "{name}: granted exactly once"
+            );
+            drop(place);
+            assert_eq!(resident::resident_trees(), 0, "{name}");
+            drop(reservation);
+            wait_retired().await;
+        }
+    }
+
+    // Given: a run whose end came first, a deleted run, a core that is stopping, and a run with
+    //        no slot
+    // When: a step that was still running hands a place over to each
+    // Then: every hand-over is refused: no entry is left, and the place is returned once
+    #[tokio::test]
+    async fn h8_3_a_late_hand_over_after_the_end_is_refused() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        install_base();
+        let _reset = LatchReset;
+        let count = |extra: usize| resident::resident_trees() == extra;
+
+        let ended = "h8-3-ended";
+        let (reservation, _) = take(ended).await.unwrap();
+        release_run(ended);
+        hand_over(ended, ResidentPermit::counted());
+        assert!(
+            take_handed(ended).is_none() && count(0),
+            "the end came first"
+        );
+        drop(reservation);
+        wait_retired().await;
+
+        let deleted_run = "h8-3-deleted";
+        forget_run(deleted_run);
+        hand_over(deleted_run, ResidentPermit::counted());
+        assert!(take_handed(deleted_run).is_none() && count(0));
+
+        hand_over("h8-3-no-slot", ResidentPermit::counted());
+        assert!(take_handed("h8-3-no-slot").is_none() && count(0));
+
+        let (held, _) = take("h8-3-stopping").await.unwrap();
+        let stop = begin_restart_stop().finish(far()).await;
+        hand_over("h8-3-stopping", ResidentPermit::counted());
+        assert!(take_handed("h8-3-stopping").is_none() && count(0));
+        drop((stop, held));
+    }
+
+    // Given: a run that is in flight and holds a handed place
+    // When: a request to a destination that is not the SDK closes the boundary (it is refused as
+    //       Busy), and then the run's request ends and the close is made again
+    // Then: the place is kept while the request is in flight, and returned once after the close
+    //       took the slot
+    #[tokio::test]
+    async fn h8_4_closing_a_boundary_returns_the_handed_place_only_after_its_take() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let run = "h8-4";
+        let (reservation, mut waiter) = handed_run(run).await;
+        assert!(matches!(
+            close_unsent_boundary(run).await,
+            Err(CloseError::Busy { .. })
+        ));
+        assert!(
+            resident::resident_waiting("h8-waiter"),
+            "the place is kept while the request is in flight"
+        );
+        drop(reservation);
+        assert!(close_unsent_boundary(run).await.unwrap().is_none());
+        assert!(take_handed(run).is_none());
+        let place = waiter.wait().await.unwrap();
+        assert_eq!(resident::resident_trees(), 1, "granted exactly once");
+        drop(place);
+        assert_eq!(resident::resident_trees(), 0);
+    }
+
+    // Given: a handed place, and then a second one for the same run
+    // When: the second replaces the first, and a new core installs its services
+    // Then: the replaced place is returned once, and the installation returns the other once
+    #[tokio::test]
+    async fn h8_5_a_replaced_place_and_a_new_core_return_their_places_once() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        install_base();
+        resident::set_max_resident_sessions(4);
+        let run = "h8-5";
+        let before = resident::resident_trees();
+        let (reservation, _) = take(run).await.unwrap();
+        hand_over(run, ResidentPermit::counted());
+        hand_over(run, ResidentPermit::counted());
+        assert_eq!(
+            resident::resident_trees(),
+            before + 1,
+            "the replaced place was returned"
+        );
+        let base = tempfile::tempdir().unwrap();
+        install_host_services(SpawnLedger::new(), base.path()).unwrap();
+        assert!(take_handed(run).is_none());
+        assert_eq!(resident::resident_trees(), before, "returned once");
+        drop(reservation);
     }
 
     /// A run holding a boundary record, a transcript copy and a staged candidate that is still

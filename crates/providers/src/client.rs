@@ -116,6 +116,126 @@ pub trait SummaryBoundaryHost: Send + Sync {
     ) -> Result<bool, ProviderError>;
 }
 
+/// What a provider hands out to hold a launch: the proof that a request was prepared for one (a
+/// marker of the run), and the place a launch takes. The caller can only keep them and give them
+/// back to the client that made them; dropping one gives it back.
+#[doc(hidden)]
+pub struct LaunchPart(Box<dyn std::any::Any + Send + Sync>);
+
+impl LaunchPart {
+    /// Wraps what the provider holds. Providers and tests only.
+    #[doc(hidden)]
+    pub fn new<T: std::any::Any + Send + Sync>(value: T) -> Self {
+        Self(Box::new(value))
+    }
+
+    /// The value this was made from, or `self` when it is another type.
+    ///
+    /// # Errors
+    /// The part holds another type.
+    #[doc(hidden)]
+    pub fn into_inner<T: std::any::Any + Send + Sync>(self) -> Result<T, Self> {
+        self.0.downcast::<T>().map(|value| *value).map_err(Self)
+    }
+}
+
+impl std::fmt::Debug for LaunchPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaunchPart")
+    }
+}
+
+/// The proof that a request was prepared for a launch: it keeps every other take of the run's
+/// session out until it is used or dropped.
+pub type PrepareGuard = LaunchPart;
+/// A place a launch takes.
+pub type LaunchPlace = LaunchPart;
+
+/// A prepared request together with the place it launches on.
+#[derive(Debug)]
+pub struct PreparedLaunch {
+    pub guard: PrepareGuard,
+    pub place: LaunchPlace,
+}
+
+/// A queued launch: it waits for its place, and leaves the queue when it is withdrawn or dropped.
+#[doc(hidden)]
+pub trait QueuedLaunch: Send {
+    /// Waits for the place.
+    ///
+    /// # Errors
+    /// The reason the queue gave up on the request (a stall). The text is shown to the user.
+    fn wait(&mut self) -> futures_core::future::BoxFuture<'_, Result<LaunchPlace, String>>;
+
+    /// Leaves the queue if the place was not granted yet: true. A granted place stays this
+    /// launch's and gives false; the next [`Self::wait`] returns it.
+    fn withdraw(&mut self) -> bool;
+}
+
+/// A place in the line for a resident SDK session.
+pub struct LaunchTicket(Box<dyn QueuedLaunch>);
+
+impl LaunchTicket {
+    #[doc(hidden)]
+    pub fn new(queued: impl QueuedLaunch + 'static) -> Self {
+        Self(Box::new(queued))
+    }
+
+    /// Waits for the place.
+    ///
+    /// # Errors
+    /// The reason the queue gave up on the request.
+    pub async fn wait(&mut self) -> Result<LaunchPlace, String> {
+        self.0.wait().await
+    }
+
+    /// Leaves the line while the place was not granted: true. False once it was granted.
+    pub fn withdraw(&mut self) -> bool {
+        self.0.withdraw()
+    }
+}
+
+impl std::fmt::Debug for LaunchTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaunchTicket")
+    }
+}
+
+/// What a client decided for a run's request that needs a new or resumed session.
+#[derive(Debug)]
+pub enum LaunchAdmission {
+    /// A place was free and nobody waited.
+    Admitted(LaunchPlace),
+    /// The table is full: the request waits in line.
+    Queued(LaunchTicket),
+}
+
+/// The resident SDK backend's admission of a run's request that has to start or resume a
+/// session. `None` from [`ProviderClient::resident_launch_host`] for every other provider.
+#[async_trait]
+pub trait ResidentLaunchHost: Send + Sync {
+    /// Marks the run as being prepared for a launch, when it has no session slot of its own and
+    /// none is being prepared or ended: then every other take of the run is refused until the
+    /// guard is used or dropped. `None` for a run that is idle, busy, stopping or deleted, or
+    /// that holds a handed-over place; the request then takes today's path (a single try).
+    fn prepare_launch(&self, run_id: &str) -> Option<PrepareGuard>;
+
+    /// Takes a place for `run_id` or queues it, in one step.
+    fn admit_or_queue(&self, run_id: &str) -> LaunchAdmission;
+
+    /// [`ProviderClient::stream`] for a request that was prepared and has its place.
+    ///
+    /// # Errors
+    /// As [`ProviderClient::stream`], and the launch was prepared for another run or by another
+    /// client.
+    async fn stream_placed(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+        launch: PreparedLaunch,
+    ) -> Result<DeltaStream, ProviderError>;
+}
+
 #[async_trait]
 pub trait ProviderClient: Send + Sync {
     /// Resolve a candidate scope. Send validates again against its own auth lease.
@@ -201,6 +321,12 @@ pub trait ProviderClient: Send + Sync {
     /// provider: only a request actually served by that backend can have its history replaced once
     /// by a host checkpoint.
     fn summary_boundary_host(&self) -> Option<&dyn SummaryBoundaryHost> {
+        None
+    }
+
+    /// The resident SDK backend's admission of a request that has to start or resume a session.
+    /// `None` for every other provider.
+    fn resident_launch_host(&self) -> Option<&dyn ResidentLaunchHost> {
         None
     }
 
