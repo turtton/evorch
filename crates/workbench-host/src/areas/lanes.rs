@@ -145,9 +145,9 @@ impl LanesArea {
                 });
                 let mut out = Vec::with_capacity(records.len());
                 for record in &records {
-                    let report = latest_report(db, record)?;
+                    let (report, unreadable) = latest_report(db, record)?;
                     let close = current_close(db, record);
-                    if let Some(summary) = summary_of(record, report.as_ref(), close) {
+                    if let Some(summary) = summary_of(record, report.as_ref(), unreadable, close) {
                         out.push(summary);
                     }
                 }
@@ -188,20 +188,22 @@ pub fn announced_leads(runtime: &AgentRuntime) -> AnnouncedLeads {
         .collect()
 }
 
-fn publish_change(
+/// The summaries a ledger or delivery event makes a `LaneChanged` for, each with the threads
+/// that show it besides its own thread and current lead; empty for any other event. Read from
+/// the ledger at publication, so a lane whose latest report cannot be read is still named, shown
+/// as unreadable (#1899).
+pub fn changed_summaries(
     runtime: &AgentRuntime,
-    source: &ProjectionSource,
-    leads: &mut AnnouncedLeads,
     kind: &EventKind,
-) {
-    let summaries = match kind {
+) -> Vec<(LaneSummary, Vec<ThreadId>)> {
+    match kind {
         EventKind::Ledger(event) => {
             let lane_id = match event {
                 LedgerEvent::LaneCreated { lane_id, .. }
                 | LedgerEvent::LaneReportAppended { lane_id, .. }
                 | LedgerEvent::LaneManagementChanged { lane_id, .. }
                 | LedgerEvent::LaneBriefRevised { lane_id, .. } => lane_id,
-                _ => return,
+                _ => return Vec::new(),
             };
             read_summaries(runtime, |db| Ok(db.lane(lane_id)?.into_iter().collect()))
         }
@@ -209,7 +211,7 @@ fn publish_change(
         // no state: every lane on either side is read again from the ledger.
         EventKind::Diagnostic(event) if event.source == DELIVERY_SOURCE => {
             let Some(thread) = event.thread_id.as_deref() else {
-                return;
+                return Vec::new();
             };
             read_summaries(runtime, |db| {
                 let mut lanes = db.managed_lanes(thread)?;
@@ -217,9 +219,17 @@ fn publish_change(
                 Ok(lanes)
             })
         }
-        _ => return,
-    };
-    for (lane, mut also_for) in summaries {
+        _ => Vec::new(),
+    }
+}
+
+fn publish_change(
+    runtime: &AgentRuntime,
+    source: &ProjectionSource,
+    leads: &mut AnnouncedLeads,
+    kind: &EventKind,
+) {
+    for (lane, mut also_for) in changed_summaries(runtime, kind) {
         let at_event = match kind {
             EventKind::Ledger(LedgerEvent::LaneManagementChanged { lead_thread_id, .. }) => {
                 lead_thread_id
@@ -269,7 +279,7 @@ fn read_summaries(
         .with_storage_reader(|db| {
             let mut out = Vec::new();
             for record in lanes(db)? {
-                let report = latest_report(db, &record)?;
+                let (report, unreadable) = latest_report(db, &record)?;
                 let close = current_close(db, &record);
                 let also_for = db
                     .lane_finders(&record.lane_id)?
@@ -277,7 +287,8 @@ fn read_summaries(
                     .filter_map(|thread| ThreadId::new(thread).ok())
                     .collect();
                 out.extend(
-                    summary_of(&record, report.as_ref(), close).map(|summary| (summary, also_for)),
+                    summary_of(&record, report.as_ref(), unreadable, close)
+                        .map(|summary| (summary, also_for)),
                 );
             }
             Ok(out)
@@ -287,11 +298,16 @@ fn read_summaries(
         .unwrap_or_default()
 }
 
+/// The lane's present report, and whether it exists but cannot be read (#1880, #1899): that
+/// lane alone is shown as unreadable, while a database failure stays an error.
 fn latest_report(
     db: &storage::Database,
     lane: &LaneRecord,
-) -> Result<Option<event_bus::lane::LaneReport>, storage::StorageError> {
-    db.lane_current_report(&lane.lane_id)
+) -> Result<(Option<event_bus::lane::LaneReport>, bool), storage::StorageError> {
+    Ok(match db.lane_current_report_isolated(&lane.lane_id)? {
+        Ok(report) => (report, false),
+        Err(storage::lanes::LatestReportUnreadable) => (None, true),
+    })
 }
 
 fn management_policy(policy: LanePolicy) -> LaneManagementPolicy {
@@ -345,6 +361,7 @@ fn close_mark(close: &event_bus::lane::LaneCloseResult) -> Option<LaneCurrentClo
 fn summary_of(
     lane: &LaneRecord,
     report: Option<&event_bus::lane::LaneReport>,
+    report_unreadable: bool,
     close: Option<LaneCurrentClose>,
 ) -> Option<LaneSummary> {
     let start = if lane.is_started() {
@@ -375,6 +392,7 @@ fn summary_of(
         start,
         last_activity_at: millis(lane.last_activity_at_ns),
         latest_report_status: report.map(|report| report_status(report.status)),
+        latest_report_unreadable: report_unreadable,
         current_close: close,
         revision: Revision(0),
     };
@@ -425,7 +443,7 @@ fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, W
             let Some(lane) = db.lane(lane_id.as_str())? else {
                 return Ok(None);
             };
-            let report = latest_report(db, &lane)?;
+            let (report, unreadable) = latest_report(db, &lane)?;
             let close = current_close(db, &lane);
             let items = match &lane.lead_thread_id {
                 Some(lead) => {
@@ -450,14 +468,21 @@ fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, W
                     .is_some_and(|destination| destination.stopped),
                 None => false,
             };
-            Ok(Some((lane, report, close, items, destination_stopped)))
+            Ok(Some((
+                lane,
+                report,
+                unreadable,
+                close,
+                items,
+                destination_stopped,
+            )))
         })
         .map_err(storage_error)?
         .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
-    let Some((lane, report, close, items, destination_stopped)) = read else {
+    let Some((lane, report, unreadable, close, items, destination_stopped)) = read else {
         return Err(error(ErrorCode::NotFound, "unknown lane"));
     };
-    let summary = summary_of(&lane, report.as_ref(), close)
+    let summary = summary_of(&lane, report.as_ref(), unreadable, close)
         .ok_or_else(|| error(ErrorCode::Internal, "the lane has an invalid identity"))?;
     let readiness_of = items.iter().find_map(|item| match &item.kind {
         StoredKind::ReadyUnclosed {

@@ -158,6 +158,21 @@
             "root_run": "run-9",
             "start": "started",
             "thread_id": "thread-2"
+          },
+          {
+            "brief_revision": "1",
+            "generation": "1",
+            "lane_id": "lane-5",
+            "last_activity_at": "1700000000003",
+            "latest_report_unreadable": true,
+            "lead_thread_id": "thread-1",
+            "management_revision": "1",
+            "objective_preview": "report that cannot be read",
+            "policy": "attached",
+            "revision": "12",
+            "root_run": "run-10",
+            "start": "started",
+            "thread_id": "thread-6"
           }
         ],
         "snapshot_revision": "9"

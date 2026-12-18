@@ -1932,4 +1932,85 @@ fn a_lane_link_not_sent_when_the_connection_is_lost_is_finished_and_not_asked_af
     assert!(link_reads(&docked_asked(&mut screen)).is_empty());
 }
 
+fn unreadable(id: &str, policy: &str, revision: u64) -> Value {
+    let mut lane = summary(id, policy, revision);
+    lane["latest_report_unreadable"] = json!(true);
+    lane
+}
+
+// Given: a lead with a lane whose latest report the core cannot read, and a healthy lane (#1899)
+// When: the list is drawn and the broken lane is opened
+// Then: both lanes stay listed, only the broken row and its card carry the `report unreadable`
+//       badge, and the card does not say "no report yet"
+#[test]
+fn a_lane_whose_report_cannot_be_read_is_badged_and_the_other_lanes_stay_listed() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_list),
+        lanes(vec![
+            summary("l1", "attached", 3),
+            unreadable("l2", "attached", 3),
+        ]),
+    );
+    screen.get_by_role_and_label(Role::Button, "objective l1");
+    screen.get_by_role_and_label(Role::Button, "objective l2");
+    let badge = crate::panes::lane_widgets::REPORT_UNREADABLE;
+    assert_eq!(screen.query_all_by_label(badge).count(), 1);
+
+    screen
+        .get_by_role_and_label(Role::Button, "objective l2")
+        .click();
+    let detail_ask = asked(&mut screen);
+    let broken_detail = query_reply(
+        json!({"type": "lanes", "payload": {"type": "lane", "payload": {
+        "summary": unreadable("l2", "attached", 3),
+        "delivery": {"held": false, "pending_count": 0},
+        "attention": []}}}),
+    );
+    answer(
+        &mut screen,
+        tag_of(&detail_ask, |q| {
+            matches!(q, Query::Lanes(LanesQuery::GetLane { .. }))
+        }),
+        broken_detail,
+    );
+    screen.run();
+    assert!(screen.query_all_by_label(badge).count() >= 2);
+    assert!(screen.query_by_label("no report yet").is_none());
+}
+
+// Given: detached lanes of a lead, one of them with a latest report the core cannot read
+// When: the detached list is drawn
+// Then: all of them are listed and only the broken one carries the `report unreadable` badge
+#[test]
+fn a_detached_lane_whose_report_cannot_be_read_is_badged_and_the_others_are_not() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_list),
+        lanes(vec![summary("l1", "attached", 3)]),
+    );
+    answer(
+        &mut screen,
+        tag_of(&first, is_detached_list),
+        lanes(vec![
+            unreadable("l3", "detached", 4),
+            summary("l4", "detached", 4),
+            summary("l5", "detached", 4),
+        ]),
+    );
+    screen.get_by_label("Detached: objective l3");
+    screen.get_by_label("Detached: objective l4");
+    screen.get_by_label("Detached: objective l5");
+    assert_eq!(
+        screen
+            .query_all_by_label(crate::panes::lane_widgets::REPORT_UNREADABLE)
+            .count(),
+        1
+    );
+}
+
 mod drag;

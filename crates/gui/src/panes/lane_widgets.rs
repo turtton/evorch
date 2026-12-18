@@ -406,6 +406,15 @@ pub fn status_badge_noting(
     }
 }
 
+pub const REPORT_UNREADABLE: &str = "report unreadable";
+const REPORT_UNREADABLE_HOVER: &str = "The lane's latest report is stored, but the core cannot read it. The other lanes are not affected.";
+
+/// A lane that reported but whose latest Report the core cannot read (#1899); not "no report yet".
+pub fn report_unreadable_badge(ui: &mut Ui) -> egui::Response {
+    let p = palette();
+    badge(ui, REPORT_UNREADABLE, p.ERROR_FG, p.ERROR_SURFACE).on_hover_text(REPORT_UNREADABLE_HOVER)
+}
+
 /// The `Needs you` badge of a Report that asks for a person.
 pub fn needs_you_badge(ui: &mut Ui) -> egui::Response {
     badge(

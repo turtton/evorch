@@ -1088,3 +1088,124 @@ async fn the_lane_views_stop_showing_a_resume_notice_a_human_continuation_used_u
     );
     f.stop().await;
 }
+
+/// One lane whose latest report no longer decodes must not take the other lanes of its lead out
+/// of the listing, the paging, the detail or the `LaneChanged` events (#1899): that lane alone is
+/// shown as unreadable, which is not "no report yet".
+#[tokio::test(flavor = "multi_thread")]
+async fn one_undecodable_latest_report_keeps_the_other_lanes_listed_announced_and_readable() {
+    use event_bus::{DiagnosticEvent, DiagnosticSeverity, EventKind, LedgerEvent};
+    let f = Fixture::new(3).await;
+    let ids: Vec<String> = f.lanes.iter().map(|lane| lane.lane_id.clone()).collect();
+    f.storage
+        .handle()
+        .append_lane_report(
+            &ids[0],
+            1,
+            serde_json::from_value(
+                json!({"status": "working", "summary": "going", "producer": "lane_agent"}),
+            )
+            .unwrap(),
+            50,
+        )
+        .unwrap();
+    let broken = &ids[1];
+    // A later row that does not decode becomes the lane's latest (reports are immutable).
+    rusqlite::Connection::open(f.dir.path().join("host.db"))
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
+                 summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
+             SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
+                 'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{broken}';
+             UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='{broken}';"
+        ))
+        .unwrap();
+
+    // The listing keeps every lane; only the broken one is unreadable, and only it lacks a status.
+    let page = f.lane_page(None, PageRequest::default());
+    assert_eq!(page.items.len(), 3);
+    let shown = |page: &Page<workbench_protocol::namespaces::lanes::LaneSummary>, id: &str| {
+        page.items
+            .iter()
+            .find(|lane| lane.lane_id.as_str() == id)
+            .cloned()
+            .unwrap()
+    };
+    let bad = shown(&page, broken);
+    assert!(bad.latest_report_unreadable);
+    assert_eq!(bad.latest_report_status, None);
+    let working = shown(&page, &ids[0]);
+    assert_eq!(
+        working.latest_report_status,
+        Some(workbench_protocol::namespaces::lanes::LaneReportStatus::Working)
+    );
+    let silent = shown(&page, &ids[2]);
+    assert_eq!(silent.latest_report_status, None);
+    for healthy in [&working, &silent] {
+        assert!(!healthy.latest_report_unreadable);
+        assert!(
+            serde_json::to_value(healthy)
+                .unwrap()
+                .get("latest_report_unreadable")
+                .is_none(),
+            "a readable lane's wire form does not change"
+        );
+    }
+
+    // Paging reaches all three lanes.
+    let mut seen = BTreeSet::new();
+    let mut cursor = None;
+    loop {
+        let one = f.lane_page(None, page_request(1, cursor));
+        seen.extend(
+            one.items
+                .iter()
+                .map(|lane| lane.lane_id.as_str().to_owned()),
+        );
+        cursor = one.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, ids.iter().cloned().collect::<BTreeSet<_>>());
+
+    // The detail of the broken lane opens, with no report and no readiness.
+    let detail = f.lane_detail(broken);
+    assert!(detail.summary.latest_report_unreadable);
+    assert!(detail.latest_report.is_none() && detail.ready.is_none());
+    assert!(f.lane_detail(&ids[0]).latest_report.is_some());
+
+    // A delivery change of the lead names every one of its lanes, the broken one marked.
+    let delivery = EventKind::Diagnostic(DiagnosticEvent {
+        source: "lane_delivery".into(),
+        severity: DiagnosticSeverity::Info,
+        code: "changed".into(),
+        detail: String::new(),
+        run_id: None,
+        thread_id: Some("lead".into()),
+        call_id: None,
+    });
+    let changed = workbench_host::areas::lanes::changed_summaries(&f.runtime, &delivery);
+    assert_eq!(changed.len(), 3);
+    let flagged: Vec<_> = changed
+        .iter()
+        .filter(|(lane, _)| lane.latest_report_unreadable)
+        .map(|(lane, _)| lane.lane_id.as_str())
+        .collect();
+    assert_eq!(flagged, [broken.as_str()]);
+
+    // A report event of the broken lane itself is announced, marked.
+    let appended = EventKind::Ledger(LedgerEvent::LaneReportAppended {
+        lane_id: broken.clone(),
+        thread_id: f.lanes[1].thread_id.clone(),
+        run_id: None,
+        report_seq: 1,
+        status: event_bus::lane::LaneStatus::Working,
+        needs_human: false,
+    });
+    let changed = workbench_host::areas::lanes::changed_summaries(&f.runtime, &appended);
+    assert_eq!(changed.len(), 1);
+    assert!(changed[0].0.latest_report_unreadable);
+    f.stop().await;
+}
