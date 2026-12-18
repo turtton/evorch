@@ -62,6 +62,27 @@ impl<'a> ThreadRow<'a> {
     }
 }
 
+/// The root run a lane dropped on `row` expects its lead to have, so the core can refuse the move
+/// when that root was replaced. It is what the row shows, or else the root the sidebar record
+/// names even though the run's summary is not cached, or else the only run without a parent that
+/// the cache holds for a thread whose record names none yet (a thread whose first run started
+/// after the record was read). `None` when none of these tells it.
+pub(super) fn lead_root<'a>(cache: &'a Cache, row: &ThreadRow<'a>) -> Option<&'a RunId> {
+    if row.root.is_some() {
+        return row.root;
+    }
+    let record = row.summary.tree.as_deref()?;
+    if let Some(named) = record.root_run.as_ref() {
+        return Some(named);
+    }
+    let mut roots = cache
+        .runs
+        .values()
+        .filter(|run| run.thread == row.summary.id && run.parent_run.is_none());
+    let root = roots.next()?;
+    roots.next().is_none().then_some(&root.id)
+}
+
 /// A project's displayed threads as `(row, depth)`, in tree order.
 #[derive(Debug, Default)]
 pub struct ProjectTree<'a> {

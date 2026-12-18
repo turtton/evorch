@@ -664,19 +664,19 @@ fn draw_tree(
                     );
                 }
                 if ui.is_rect_visible(response.rect) {
+                    let root = tree::lead_root(scope.cache, &row);
                     let candidate = Candidate {
                         project: scope.project,
                         is_lane: row.summary.lane,
-                        root: row.root,
-                        role: row
-                            .root
+                        root,
+                        role: root
                             .and_then(|root| scope.cache.runs.get(root.as_str()))
                             .map(|run| run.role),
                     };
                     requests.lane_slots.push(LaneDropSlot {
                         rect: response.rect,
                         target: row.summary.id.clone(),
-                        root: row.root.cloned(),
+                        root: root.cloned(),
                         title: row.title.to_owned(),
                         verdict: lane_drag::drop_verdict(held, &row.summary.id, &candidate),
                     });
