@@ -878,14 +878,6 @@ impl DomHost for BrowserDom {
         }
         let node = &element.node;
         let _ = node.set_attribute("aria-label", spec.label);
-        match spec.target {
-            Some(target) => {
-                let _ = node.set_attribute(TARGET_ATTRIBUTE, target);
-            }
-            None => {
-                let _ = node.remove_attribute(TARGET_ATTRIBUTE);
-            }
-        }
         if node.get_attribute("placeholder").as_deref() != Some(spec.hint) {
             let _ = node.set_attribute("placeholder", spec.hint);
         }
@@ -962,6 +954,14 @@ impl DomHost for BrowserDom {
         }
         let _ = node.set_attribute("aria-label", spec.label);
         let _ = node.set_attribute("title", spec.label);
+        match spec.target {
+            Some(target) => {
+                let _ = node.set_attribute(TARGET_ATTRIBUTE, target);
+            }
+            None => {
+                let _ = node.remove_attribute(TARGET_ATTRIBUTE);
+            }
+        }
         let _ = node.toggle_attribute_with_force("disabled", !spec.enabled);
         let mut look = spec.look;
         if spec.primary && spec.enabled {
