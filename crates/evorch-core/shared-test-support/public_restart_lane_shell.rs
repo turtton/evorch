@@ -98,19 +98,21 @@ pub(super) fn assert_delivery(
     })
     .unwrap();
     let manifest = db.recovery_manifests().unwrap();
-    // The successor's own clean stop captures its graph again; the public restart's capture is
-    // the one whose wait this checks.
+    // The successor's own clean stop captures its graph again; the first stop's capture (the
+    // oldest core epoch) is the one whose wait this checks.
+    let first_epoch = db
+        .restart_transactions()
+        .unwrap()
+        .iter()
+        .map(|restart| restart.metadata.old_epoch)
+        .min()
+        .expect("the first stop's restart");
     let parent = manifest
         .into_iter()
         .filter(|loaded| {
             db.restart_for_manifest(&loaded.manifest_id)
                 .unwrap()
-                .is_some_and(|restart| {
-                    matches!(
-                        restart.metadata.purpose,
-                        storage::recovery::restart::RestartPurpose::PlannedExec(_)
-                    )
-                })
+                .is_some_and(|restart| restart.metadata.old_epoch == first_epoch)
         })
         .filter_map(|m| m.record.ok())
         .flat_map(|r| r.members)
