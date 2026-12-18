@@ -149,7 +149,9 @@ for job in nix-full-default nix-full-core; do
 done
 main_upload="if: success() && github.ref == 'refs/heads/main'"
 step_require "default uploads on success on main only" nix-full-default "Push to attic" "$main_upload"
-step_require "default uploads its four results" nix-full-default "Push to attic" "scripts/push-attic.sh ./result-attic ./result-default ./result-deps ./result-cef-deps"
+step_require "default uploads its five results" nix-full-default "Push to attic" "scripts/push-attic.sh ./result-attic ./result-default ./result-deps ./result-cef-deps ./result-web-ui-dist"
+step_require "web UI dist is built for attic on main only" nix-full-default "Build web UI dist for attic" "if: github.ref == 'refs/heads/main'"
+step_require "web UI dist build selects the flake output" nix-full-default "Build web UI dist for attic" "nix build -L .#web-ui-dist --out-link ./result-web-ui-dist"
 step_require "core uploads on success on main only" nix-full-core "Push to attic" "$main_upload"
 step_require "core uploads its result" nix-full-core "Push to attic" "scripts/push-attic.sh ./result-core"
 step_require "core builds the attic client on main only" nix-full-core "Build patched attic client" "if: github.ref == 'refs/heads/main'"
