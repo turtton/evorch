@@ -142,6 +142,20 @@ pub(super) struct Binding {
     /// confirmed its answer in canonical history. An SDK-side response alone cannot clear it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting: Option<super::intent::Awaiting>,
+    /// A normal turn of a session with a confirmed SDK position was recorded here durably before
+    /// anything of it was written to the session, and no save has confirmed its answer since.
+    /// Whether the model received the turn is then unknown: the record is never resumed in place
+    /// and never offered to a summary continuation (the input would be sent again). A record
+    /// without one (every record before this field) is read as having none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight: Option<InFlight>,
+}
+
+/// A turn written to the session whose answer no save has confirmed (see [`Binding::in_flight`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct InFlight {
+    /// The session's turn counter the turn was sent under.
+    pub turn: u64,
 }
 
 /// How a session was continued across a boundary.
@@ -264,6 +278,10 @@ pub(super) enum Cause {
     /// The record names a session that was started for the boundary's first request and not
     /// sent it: it is started again by the request itself, never resumed.
     AwaitingFirstRequest,
+    /// A normal turn was recorded as about to be written to the session and no save confirmed its
+    /// answer: nothing says whether the model received it, so it is neither resumed nor sent
+    /// again (a summary would send it to a new session).
+    RequestUnknown,
     /// The host's results do not line up with the batch the record names.
     BatchMismatch(BatchFault),
     /// No unanswered call and no confirmed SDK position either: nothing explains it.
@@ -476,6 +494,7 @@ const RECOVER_VERSION: &str = "run it under the build and bundle that started it
 const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait for it to finish; the record is left as it is.";
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
 const RECOVER_FIRST_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. The checkpoint stays committed and no tool was run again.";
+const RECOVER_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. No tool was run again.";
 const RECOVER_COMPLETED: &str = "a host summary continues it only at the restart that found it.";
 
 fn refuse(cause: Cause, reason: impl Into<String>, recovery: &'static str) -> Refusal {
@@ -584,6 +603,11 @@ impl Binding {
             } else {
                 self.awaiting_first_request(awaiting)
             });
+        }
+        // A turn that may have reached the model is never resumed or summarized from this record:
+        // it is refused before anything else is looked at, and the transcript is not read.
+        if let Some(in_flight) = self.in_flight.as_ref() {
+            return Err(self.request_unknown(in_flight));
         }
         if self.session_id.trim().is_empty() {
             return Err(refuse(
@@ -828,6 +852,17 @@ impl Binding {
                     .map(|message| super::convert::content_digest(message))
                     .collect::<Vec<_>>(),
             ) == self.host.fingerprint
+    }
+
+    fn request_unknown(&self, in_flight: &InFlight) -> Refusal {
+        refuse(
+            Cause::RequestUnknown,
+            format!(
+                "{} stopped while its turn {} was being sent to the session, and nothing says whether the model received it.",
+                self.run_id, in_flight.turn
+            ),
+            RECOVER_REQUEST,
+        )
     }
 
     fn first_request_unknown(&self, awaiting: &super::intent::Awaiting) -> Refusal {
@@ -2013,6 +2048,7 @@ mod tests {
             transition: None,
             home: None,
             awaiting: None,
+            in_flight: None,
         }
     }
 
@@ -2970,6 +3006,104 @@ mod tests {
         let mut other = settled();
         other.run_id = "run-2".into();
         assert_eq!(cause(judge_plain(&other, conversation)), Cause::OtherRun);
+    }
+
+    // Given: a record of a settled turn that a normal turn was recorded as being sent on (in_flight),
+    //        beside every difference a summary or a catalog proof carries, and a live foreign owner
+    // When: it is judged, with a missing copy, another writer's version or a changed catalog
+    // Then: it is refused as a request of unknown outcome before the transcript is read, never as
+    //       a candidate a summary or a restart proof could carry; the owner's check still comes first
+    #[test]
+    fn a_record_with_a_turn_in_flight_is_refused_before_anything_else_is_looked_at() {
+        let conversation = &history()[..2];
+        let sent = Binding {
+            in_flight: Some(InFlight { turn: 2 }),
+            ..settled()
+        };
+        let v = versions();
+        let alive = |_: u32| false;
+        let refuse_with =
+            |record: &Binding, current: &Current<'_>, change: Option<CatalogChange<'_>>| {
+                let refs: Vec<&Message> = conversation.iter().collect();
+                record
+                    .judge(
+                        current,
+                        &Evidence {
+                            conversation: &refs,
+                            seal: None,
+                            catalog_change: change,
+                            member_switch: false,
+                        },
+                        || panic!("the transcript is not read for a turn of unknown outcome"),
+                    )
+                    .expect_err("refused")
+            };
+        let refusal = refuse_with(&sent, &now(&v, &alive), None);
+        assert_eq!(refusal.cause, Cause::RequestUnknown);
+        assert!(!refusal.cause.is_candidate());
+        assert!(refusal.restart_finding(true).is_none());
+        assert!(refusal.completed_batch_finding(&[], &[], true).is_none());
+        assert!(!refusal.is_confirmed_sealed_wait(true));
+        let other_writer = Versions {
+            node: "other-node".into(),
+            ..versions()
+        };
+        assert_eq!(
+            refuse_with(&sent, &now(&other_writer, &alive), None).cause,
+            Cause::RequestUnknown,
+            "another writer's version is not a candidate beside it"
+        );
+        let proven = CatalogChange {
+            old: "cat-old",
+            new: "cat",
+        };
+        let changed = Binding {
+            catalog_digest: "cat-old".into(),
+            ..sent.clone()
+        };
+        assert_eq!(
+            refuse_with(&changed, &now(&v, &alive), Some(proven)).cause,
+            Cause::RequestUnknown,
+            "a proven catalog change does not carry it"
+        );
+        let missing = judged(
+            &sent,
+            &now(&v, &alive),
+            conversation,
+            None,
+            Transcript::Missing,
+        );
+        assert_eq!(cause(missing), Cause::RequestUnknown);
+        let foreign = Binding {
+            holder: 77,
+            ..sent.clone()
+        };
+        let alive_77 = |pid: u32| pid == 77;
+        assert_eq!(
+            refuse_with(&foreign, &now(&v, &alive_77), None).cause,
+            Cause::ForeignHolder,
+            "the owner's check comes first"
+        );
+        assert!(judge_plain(&settled(), conversation).is_ok());
+    }
+
+    // Given: a record with and without a turn in flight
+    // When: it is written and read back, and a record of an earlier build is read
+    // Then: nothing is written without one (the bytes of every earlier record), a missing field is
+    //       read as none and a set one round-trips
+    #[test]
+    fn the_turn_in_flight_is_written_only_when_there_is_one() {
+        let settled_json = serde_json::to_value(settled()).unwrap();
+        assert!(settled_json.get("in_flight").is_none());
+        let back: Binding = serde_json::from_value(settled_json).unwrap();
+        assert_eq!(back, settled());
+        let sent = Binding {
+            in_flight: Some(InFlight { turn: 3 }),
+            ..settled()
+        };
+        let json = serde_json::to_value(&sent).unwrap();
+        assert_eq!(json["in_flight"]["turn"], 3);
+        assert_eq!(serde_json::from_value::<Binding>(json).unwrap(), sent);
     }
 
     // Given: a record whose session awaits the boundary's first request, not started and

@@ -23,6 +23,22 @@ async fn host_ingress_delivers_small_user_images_in_order_beside_a_tool_image() 
     boundary_host::product_user_images().await;
 }
 
+// A normal turn of a session with a confirmed position is recorded before it is sent (#1907).
+#[tokio::test(flavor = "multi_thread")]
+async fn host_ingress_sends_nothing_when_the_record_of_a_normal_turn_cannot_be_made() {
+    boundary_host::product_turn_record_failure_sends_nothing().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_ingress_never_sends_a_normal_turn_that_was_recorded_and_not_written() {
+    boundary_host::product_turn_stopped_after_its_record_is_never_sent().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_ingress_never_sends_a_normal_turn_again_whose_answer_was_outstanding_at_a_stop() {
+    boundary_host::product_turn_stopped_with_its_answer_outstanding_is_never_sent_again().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn host_ingress_large_user_png_reaches_the_bridge_unchanged_and_the_replay_matches_the_wire()
 {

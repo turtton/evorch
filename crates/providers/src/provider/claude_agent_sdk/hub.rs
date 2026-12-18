@@ -869,6 +869,9 @@ pub(super) struct RunSession {
     /// The same record once B's send was started (durably recorded, see
     /// [`Self::begin_first_request`]), until its answer is confirmed in the host snapshot.
     pub started: Option<intent::Awaiting>,
+    /// A normal turn was written durably as about to be sent (see [`Self::begin_turn`]) and its
+    /// answer has not been saved since. Only a successful save clears it.
+    pub in_flight: Option<super::store::InFlight>,
     /// The session took the run over by completing a boundary that stopped the run's earlier
     /// session (see [`intent::stopped`]). In memory only: its first request goes to this session
     /// as it is, and a request for another target is refused instead of moving the session.
@@ -920,6 +923,7 @@ impl RunSession {
             transition: None,
             unsent: None,
             started: None,
+            in_flight: None,
             restaged: false,
             held: None,
             keep_copy: false,
@@ -1000,7 +1004,24 @@ impl RunSession {
             transition: self.transition.clone(),
             home: self.adopted.then(|| identity.session_id.clone()),
             awaiting: self.unsent.clone().or_else(|| self.started.clone()),
+            in_flight: self.in_flight.clone(),
         }
+    }
+
+    /// The start of a normal turn of a session with a confirmed SDK position: the record is made
+    /// to say durably that the turn is about to be written, before anything is written to the
+    /// session. Only a successful save of the turn's answer clears it.
+    ///
+    /// # Errors
+    /// The record could not be made: nothing was written, and the session is as it was.
+    pub(super) fn begin_turn(&mut self) -> std::io::Result<()> {
+        self.in_flight = Some(super::store::InFlight {
+            turn: self.turns + 1,
+        });
+        let binding = self.binding(std::process::id());
+        self.record_dir().write_durable(&binding).inspect_err(|_| {
+            self.in_flight = None;
+        })
     }
 
     /// The start of B's send, for a session that has not been sent the boundary's first request:

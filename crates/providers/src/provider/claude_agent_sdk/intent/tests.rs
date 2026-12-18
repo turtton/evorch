@@ -142,6 +142,7 @@ fn dir() -> (tempfile::TempDir, RunDir) {
 fn binding(session: &str, pending: &[&str]) -> Binding {
     Binding {
         awaiting: None,
+        in_flight: None,
         format: store::BINDING_FORMAT,
         run_id: "run-1".into(),
         profile: "sdk".into(),
