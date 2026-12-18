@@ -305,6 +305,11 @@ pub struct AgentSummary {
     /// GUI 向けの観測値であり、agent へ返す JSON には含めない。
     #[serde(skip)]
     pub waiting: Option<WaitingObservation>,
+    /// The incarnation of a root run that an automatic wake restarted and that ended in
+    /// `Error` again, until a Stop completes. In-memory only, for the GUI: never in the JSON
+    /// returned to an agent.
+    #[serde(skip)]
+    pub automatic_wake_failure: Option<String>,
 }
 
 /// 利用者向けの表示が区別する待ち。`TurnCompleted` と `BlockingQuestions` は `Waiting` の

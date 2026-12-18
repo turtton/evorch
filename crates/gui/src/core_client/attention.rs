@@ -238,6 +238,7 @@ mod tests {
             phase,
             waiting_kind: None,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             revision: Revision(1),
         }
     }

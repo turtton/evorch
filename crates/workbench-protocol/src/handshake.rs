@@ -143,6 +143,8 @@ impl ProtocolVersion {
     /// peer cannot decode (it denies unknown variants and fields).
     /// Version 59 adds the settings command `save_resident_session_limit` and `SettingsSnapshot::resident_sessions`,
     /// which an earlier peer cannot decode (it denies unknown variants and fields).
+    /// Version 60 adds `RunSummary::automatic_wake_failure` and `ObservedStop::AutomaticWakeFailure`, which an earlier
+    /// peer cannot decode (it denies unknown fields and variants).
     /// Version 61 adds `LaneSummary::latest_report_unreadable`, which an earlier peer cannot decode (it
     /// denies unknown fields).
     pub const CURRENT: Self = Self(61);

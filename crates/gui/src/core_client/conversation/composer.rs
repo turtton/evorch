@@ -14,7 +14,9 @@ use super::compact_lane::{self, budget};
 use super::primary_action::{self, Primary};
 use super::skills::{self, SkillSend};
 use super::slash::{self, Ctx, OFFERED, Outcome};
-use super::{Activity, ConversationIo, ConversationPane, stop_action};
+use super::{
+    Activity, ConversationIo, ConversationPane, continue_action, stop_action, stop_target,
+};
 use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
 use crate::composer_input::{CompletionItem, mention_query};
@@ -388,7 +390,8 @@ pub(super) fn composer(
             // As in the embedded workbench, open completions hide the working
             // root's Stop and Queue; Stop subagents stays.
             let completing = !items.is_empty();
-            let stops_subagents = stop.is_some_and(|stop| stop.expected != ObservedStop::RootOnly);
+            let stops_subagents =
+                stop.is_some_and(|stop| matches!(stop.expected, ObservedStop::Subagents { .. }));
             let can_stop = stop.is_some() && (stops_subagents || !completing);
             let picker = PickerAvailability {
                 enabled: !pane.model_saving
@@ -576,8 +579,23 @@ pub(super) fn composer(
                         && !completing
                         && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
                     let has_content = !draft_text.trim().is_empty() || has_attachments;
-                    let primary = Primary::choose(stop.filter(|_| can_stop), has_content, queues);
+                    // The header's Continue moved here: the same condition, the same command.
+                    let continuable = !activity.root_active && exists;
+                    let primary = Primary::choose(
+                        stop.filter(|_| can_stop),
+                        has_content,
+                        queues,
+                        continuable,
+                    );
                     let label = primary.label();
+                    // What a press of the button acts on, named in the frame it is drawn: a press
+                    // that began on the button of another run or thread is not a click of this one.
+                    let target = match primary {
+                        p if p.stops() => stop.map_or_else(String::new, stop_target),
+                        Primary::Continue => format!("continue:{thread}:{:?}", pane.composer_role),
+                        _ => format!("send:{thread}"),
+                    };
+                    primary_action::lock_on_change(ui, thread, has_content, primary);
                     let dom = web_dom::available(ui.ctx());
                     let round = primary_action::side(ui);
                     let settings_menu = input_id.with(("lane-settings", thread));
@@ -625,7 +643,7 @@ pub(super) fn composer(
                     // for a moment after a send, as the Queue that was just pressed turns into
                     // Stop once the draft is empty.
                     let primary_enabled = !primary_action::locked(ui, thread)
-                        && if primary.stops() {
+                        && if primary.stops() || primary == Primary::Continue {
                             !io.sync_shown
                         } else {
                             send_enabled
@@ -645,13 +663,21 @@ pub(super) fn composer(
                                 icon: Some(primary.web_icon()),
                                 danger: primary.stops(),
                                 badge: primary.badge(),
+                                target: Some(&target),
                             },
                             web_dom::round_button_size(),
                         )
                     } else {
-                        primary_action::show(ui, primary, primary_enabled, round).clicked()
+                        primary_action::show(ui, primary, primary_enabled, round, &target).clicked()
                     };
-                    if primary_pressed {
+                    if primary_pressed && primary == Primary::Continue {
+                        effects.push(Effect::send(continue_action(
+                            project,
+                            thread,
+                            pane.composer_role,
+                        )));
+                        primary_action::lock(ui, thread);
+                    } else if primary_pressed {
                         match stop.filter(|_| primary.stops()) {
                             Some(stop) => {
                                 // A pass that is laid out again must not replay the press.
@@ -664,6 +690,12 @@ pub(super) fn composer(
                                 });
                                 if fresh {
                                     effects.push(Effect::send(stop_action(stop)));
+                                    // Only the Stop of an automatic restart is locked: the
+                                    // Stop of a running root does not lock the button, as it
+                                    // never did, so a draft typed next is queued at once.
+                                    if primary == Primary::StopAutoRestart {
+                                        primary_action::lock(ui, thread);
+                                    }
                                 }
                             }
                             None => send = true,
@@ -681,6 +713,7 @@ pub(super) fn composer(
                                 icon: Some(web_dom::Icon::Paste),
                                 danger: false,
                                 badge: None,
+                                target: None,
                             },
                             web_dom::round_button_size(),
                         );
@@ -875,7 +908,13 @@ pub(super) fn composer(
                     if was_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         if !items.is_empty() {
                             pane.completion.dismiss(&draft.text);
-                        } else if let Some(stop) = stop.filter(|_| can_stop) {
+                        } else if let Some(stop) = stop
+                            .filter(|_| can_stop)
+                            // The Stop of an automatic restart is pressed with the button, never by Escape.
+                            .filter(|stop| {
+                                !matches!(stop.expected, ObservedStop::AutomaticWakeFailure { .. })
+                            })
+                        {
                             effects.push(Effect::send(stop_action(stop)));
                         }
                         input.request_focus();

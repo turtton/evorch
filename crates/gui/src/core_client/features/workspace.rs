@@ -29,7 +29,7 @@ pub use self::body_search::{
 };
 pub use self::skills::ProjectSkills;
 
-pub(crate) use self::tree::{RunState, run_state_of};
+pub(crate) use self::tree::{RunState, restarted_automatically, run_state_of};
 use super::{
     Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Navigation,
     Selection, Visibility,
@@ -3421,6 +3421,7 @@ mod tests {
             phase,
             waiting_kind: None,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             revision: Revision(1),
         }
     }

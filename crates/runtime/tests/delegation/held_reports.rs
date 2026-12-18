@@ -1117,3 +1117,180 @@ async fn subagent_message_to_a_finished_root_is_held_and_wakes_it() {
     fixture.runtime.cancel(child).unwrap();
     fixture.runtime.wait(child).await.unwrap();
 }
+
+#[tokio::test]
+async fn stopping_a_root_that_a_report_woke_and_failed_keeps_later_reports_held_until_resume() {
+    let fixture = fixture().await;
+    let memory = runtime::memory::MemoryBoundary::default();
+    fixture
+        .model
+        .add_keyed(
+            "ROOT",
+            [
+                Ok(text_response("root done", FinishReason::Stop)),
+                Err(RuntimeError::Model {
+                    reason: "scripted wake failure".into(),
+                }),
+            ],
+        )
+        .await;
+    fixture.script("CHILD", &["unique held report"]).await;
+    fixture.script("STRAGGLER", &["unique late report"]).await;
+    let root_gate = fixture.gate("ROOT").await;
+    let child_gate = fixture.gate("CHILD").await;
+    let straggler_gate = fixture.gate("STRAGGLER").await;
+    let mut events = fixture.bus.subscribe();
+    let root = fixture.runtime.delegate_background(
+        Role::Orchestrator,
+        "ROOT".into(),
+        RunConfig {
+            memory: Some(memory.clone()),
+            ..Default::default()
+        },
+    );
+    fixture.runtime.bind_thread_root("thread", root).unwrap();
+    fixture.model.wait_for_request(0).await;
+    let child = fixture
+        .runtime
+        .delegate_background_as_child(root, Role::Worker, "CHILD", RunConfig::default())
+        .unwrap();
+    fixture.model.wait_for_request(1).await;
+    // A second subagent keeps running past the woken root's failure and the operator's stop.
+    let straggler = fixture
+        .runtime
+        .delegate_background_as_child(root, Role::Worker, "STRAGGLER", RunConfig::default())
+        .unwrap();
+    fixture.model.wait_for_request(2).await;
+    root_gate.notify_one();
+    assert_eq!(
+        fixture.runtime.wait(root).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    child_gate.notify_one();
+    assert_eq!(
+        fixture.runtime.wait(child).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    wake_requested(&mut events, root).await;
+
+    // The host wakes the root for the held report; the woken run fails.
+    root_gate.notify_one();
+    fixture
+        .runtime
+        .wake_chat(
+            root,
+            RunConfig {
+                memory: Some(memory.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.runtime.wait(root).await.unwrap(),
+        AgentRunPhase::Error
+    );
+    assert!(
+        fixture.runtime.automatic_wake_failure(root).is_some(),
+        "an agent message woke it"
+    );
+
+    // The operator stops it: no later wake is accepted, whatever asks for it.
+    fixture
+        .runtime
+        .stop(root, runtime::StopScope::SelfOnly)
+        .unwrap();
+    assert_eq!(fixture.runtime.automatic_wake_failure(root), None);
+    for _ in 0..2 {
+        assert!(matches!(
+            fixture.runtime.wake_chat(
+                root,
+                RunConfig {
+                    memory: Some(memory.clone()),
+                    ..Default::default()
+                }
+            ),
+            Err(RuntimeError::RunRestoreFailed {
+                reason: RunRestoreFailure::StoppedByOperator,
+                ..
+            })
+        ));
+    }
+    // The phase stays Error; the operator stop is what refuses the wakes.
+    assert!(fixture.runtime.graceful_stop_requested(root));
+
+    // A report that arrives only after the stop is held and does not wake the root either.
+    let mut after_stop = fixture.bus.subscribe();
+    straggler_gate.notify_one();
+    assert_eq!(
+        fixture.runtime.wait(straggler).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    loop {
+        if let EventKind::AgentMessage(AgentMessageEvent::Delivered {
+            message,
+            disposition,
+        }) = after_stop.recv().await.unwrap().kind
+            && message.sender_run_id == straggler.to_string()
+        {
+            assert_eq!(disposition, DeliveryDisposition::Held);
+            break;
+        }
+    }
+    // The wake decision is made right after the report is held, without spawning work, so a probe
+    // emitted afterwards bounds the events to inspect.
+    fixture.bus.emit(event_bus::Event::new(
+        LifecycleEvent::BackgroundTaskCompleted {
+            task_id: "probe-end".into(),
+        },
+    ));
+    loop {
+        match after_stop.recv().await.unwrap().kind {
+            EventKind::Lifecycle(LifecycleEvent::RootWakeRequested { .. }) => {
+                panic!("a report after the stop must not wake the root")
+            }
+            EventKind::Lifecycle(LifecycleEvent::BackgroundTaskCompleted { task_id })
+                if task_id == "probe-end" =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(fixture.runtime.automatic_wake_failure(root).is_none());
+
+    // Only the operator's resume starts it again, and the report reaches it.
+    fixture
+        .model
+        .add_keyed(
+            "ROOT",
+            [
+                Ok(tool_response("after-stop", "inbox", serde_json::json!({}))),
+                Ok(text_response("handled", FinishReason::Stop)),
+            ],
+        )
+        .await;
+    fixture
+        .runtime
+        .resume_chat(
+            root,
+            RunConfig {
+                memory: Some(memory),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let _ = fixture.request_text(4).await;
+    root_gate.notify_one();
+    let after = fixture.model.wait_for_request(5).await;
+    let serialized = serde_json::to_string(&after).unwrap();
+    for report in ["unique held report", "unique late report"] {
+        assert_eq!(
+            serialized.matches(report).count(),
+            1,
+            "{report}: {serialized}"
+        );
+    }
+    assert_eq!(fixture.runtime.automatic_wake_failure(root), None);
+    fixture.runtime.cancel(root).unwrap();
+    fixture.runtime.wait(root).await.unwrap();
+}

@@ -2829,6 +2829,14 @@ async fn press_stop(desktop: &mut Desktop, label: &str) {
     desktop.flush().await;
 }
 
+/// The Stop for the subagents of a stopped root: the composer's button is its Continue now, so the
+/// Stop for them is the More menu's.
+async fn press_stop_agents(desktop: &mut Desktop) {
+    desktop.until(|d| d.shows("Continue")).await;
+    desktop.click("More").await;
+    press_stop(desktop, "Stop agents").await;
+}
+
 fn shown_stop(action: &Action) -> &StopChat {
     let Action::Command {
         command: Command::Execution(ExecutionCommand::StopChat(stop)),
@@ -2895,7 +2903,7 @@ async fn a_stop_for_a_root_another_client_stopped_is_refused_and_the_next_press_
     let reason = gui::core_client::connection::STOP_TARGET_CHANGED;
     desktop.until(|d| status_is(d, reason)).await;
     // The window reads the session again, so it offers the Stop of what is left.
-    desktop.until(|d| d.shows("Stop agents")).await;
+    desktop.until(|d| d.shows("Continue")).await;
     assert_eq!(desktop.commands, ["stop"], "no Stop is sent by itself");
     assert!(desktop.held_stops.is_empty());
     for run in [tree.child, tree.grandchild, tree.other] {
@@ -2904,7 +2912,7 @@ async fn a_stop_for_a_root_another_client_stopped_is_refused_and_the_next_press_
 
     // The person presses again, on what is shown now: it matches and takes the subtree.
     desktop.forward_stops = true;
-    press_stop(&mut desktop, "Stop agents").await;
+    press_stop_agents(&mut desktop).await;
     for run in [tree.child, tree.grandchild] {
         assert_eq!(
             world.boot.runtime.wait(run).await.unwrap(),
@@ -2936,11 +2944,11 @@ async fn the_windows_stop_stops_the_root_and_then_the_subagents_it_then_shows() 
         world.boot.runtime.wait(world.lead).await.unwrap(),
         AgentRunPhase::Stopped
     );
-    desktop.until(|d| d.shows("Stop agents")).await;
+    desktop.until(|d| d.shows("Continue")).await;
     for run in [tree.child, tree.grandchild, tree.other] {
         assert_eq!(phase_of(&world, run), AgentRunPhase::Running, "{run}");
     }
-    press_stop(&mut desktop, "Stop agents").await;
+    press_stop_agents(&mut desktop).await;
     for run in [tree.child, tree.grandchild] {
         assert_eq!(
             world.boot.runtime.wait(run).await.unwrap(),

@@ -76,6 +76,7 @@ fn agent_summary_serializes_identity_fields() {
         model: "model-z".to_string(),
         category: None,
         waiting: Some(runtime::WaitingObservation::TurnCompleted),
+        automatic_wake_failure: Some("run-10".to_string()),
     };
 
     let json = serde_json::to_value(&summary).expect("serialize AgentSummary");
@@ -85,7 +86,7 @@ fn agent_summary_serializes_identity_fields() {
     assert_eq!(json["model"], json!("model-z"));
     assert_eq!(json["phase"], json!("Done"));
     assert_eq!(json["run_id"], json!("run-9"));
-    // The display-only waiting observation never reaches the agent: no key is added.
+    // The display-only waiting and automatic-wake observations never reach the agent: no key is added.
     let mut keys: Vec<_> = json.as_object().expect("object").keys().cloned().collect();
     keys.sort();
     assert_eq!(

@@ -1426,6 +1426,7 @@ mod tests {
             phase: RunPhase::Running,
             waiting_kind: None,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             context: None,
             revision: Revision(1),
         };
@@ -1461,6 +1462,7 @@ mod tests {
             phase: RunPhase::Done,
             waiting_kind: None,
             idle_compact_due_at: None,
+            automatic_wake_failure: None,
             context: None,
             ..updated
         };

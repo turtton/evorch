@@ -91,6 +91,8 @@ pub enum Effect {
     /// project's skills again.
     RefreshSkills(ProjectId),
     Reveal(FeatureId),
+    /// Dismiss pressed on the one-column Web's notice of a refused Stop.
+    DismissStopNotice,
     Open(CoreTab),
     /// The Context tab is to show a thread's latest run, or one run, and come to the front.
     OpenContext(super::features::diagnostics::ContextTarget),

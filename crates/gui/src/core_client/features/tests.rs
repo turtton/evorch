@@ -333,6 +333,7 @@ fn events_reach_only_the_feature_owning_their_namespace() {
         phase: RunPhase::Running,
         waiting_kind: None,
         idle_compact_due_at: None,
+        automatic_wake_failure: None,
         revision: Revision(1),
     };
     features.event(&UiEvent::Execution(ExecutionEvent::RunChanged { run }));

@@ -30,6 +30,9 @@ use crate::theme::tokens::STATUS_STROKE;
 
 const FONT_FAMILY: &str = "Inter, system-ui, -apple-system, \"Segoe UI\", sans-serif";
 
+/// The attribute of a page button that names what a press of it acts on.
+const TARGET_ATTRIBUTE: &str = "data-evorch-target";
+
 /// What the events of an element leave for the next frame.
 #[derive(Default)]
 struct Events {
@@ -44,6 +47,11 @@ struct Events {
     /// The name the button showed when it was pressed: a press that is read after the button
     /// changed (Queue turned into Stop) is not a press of the button now shown.
     pressed_as: RefCell<Option<String>>,
+    /// What the button was drawn for when the pointer went down, and when the click came: the
+    /// command is made on the next frame, so a press is the button's only if it was drawn for the same
+    /// target then too.
+    down_target: RefCell<Option<String>>,
+    pressed_target: RefCell<Option<String>>,
     live: Cell<bool>,
     mount: Cell<u64>,
     deferred_paste: RefCell<Vec<String>>,
@@ -388,12 +396,24 @@ impl BrowserDom {
                 }
             }));
         }
+        let (down, down_node) = (events.clone(), node.clone());
+        listeners.push(listen(target, "pointerdown", move |_| {
+            *down.down_target.borrow_mut() = down_node.get_attribute(TARGET_ATTRIBUTE);
+        }));
         let (pressed, slot, ctx) = (events.clone(), target_slot.clone(), self.ctx.clone());
         let shown_as = node.clone();
         let fields = Rc::downgrade(&self.fields);
         listeners.push(listen(target, "click", move |_| {
+            let now = shown_as.get_attribute(TARGET_ATTRIBUTE);
+            let down = pressed.down_target.take();
+            if down.is_some() && down != now {
+                // Pressed on one target, released on another: neither is meant.
+                ctx.request_repaint();
+                return;
+            }
             pressed.pressed.set(true);
             *pressed.pressed_as.borrow_mut() = shown_as.get_attribute("aria-label");
+            *pressed.pressed_target.borrow_mut() = now;
             let target = slot.borrow().as_ref().and_then(|key| {
                 let fields = fields.upgrade()?;
                 let fields = fields.try_borrow().ok()?;
@@ -484,6 +504,17 @@ fn icon_svg(document: &web_sys::Document, icon: dom::Icon) -> Option<web_sys::El
                 ("height", "128"),
                 ("rx", "20"),
                 ("fill", "currentColor"),
+            ],
+        )?],
+        dom::Icon::Play => vec![svg_shape(
+            document,
+            "path",
+            &[
+                ("d", "M80 56v144l120-72z"),
+                ("fill", "currentColor"),
+                ("stroke", "currentColor"),
+                ("stroke-width", "12"),
+                ("stroke-linejoin", "round"),
             ],
         )?],
         dom::Icon::Paste => vec![
@@ -923,6 +954,14 @@ impl DomHost for BrowserDom {
         }
         let _ = node.set_attribute("aria-label", spec.label);
         let _ = node.set_attribute("title", spec.label);
+        match spec.target {
+            Some(target) => {
+                let _ = node.set_attribute(TARGET_ATTRIBUTE, target);
+            }
+            None => {
+                let _ = node.remove_attribute(TARGET_ATTRIBUTE);
+            }
+        }
         let _ = node.toggle_attribute_with_force("disabled", !spec.enabled);
         let mut look = spec.look;
         if spec.primary && spec.enabled {
@@ -957,7 +996,11 @@ impl DomHost for BrowserDom {
         }
         let pressed = element.events.pressed.replace(false);
         let pressed_as = element.events.pressed_as.take();
-        pressed && spec.enabled && pressed_as.is_none_or(|name| name == spec.label)
+        let pressed_target = element.events.pressed_target.take();
+        pressed
+            && spec.enabled
+            && pressed_as.is_none_or(|name| name == spec.label)
+            && pressed_target.as_deref() == spec.target
     }
 
     fn take_keys(&self) -> Vec<Key> {

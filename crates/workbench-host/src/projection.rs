@@ -2021,6 +2021,7 @@ fn paging_shape(run: &RunSummary) -> RunSummary {
         context: None,
         waiting_kind: None,
         idle_compact_due_at: None,
+        automatic_wake_failure: None,
         revision: Revision(0),
         ..run.clone()
     }

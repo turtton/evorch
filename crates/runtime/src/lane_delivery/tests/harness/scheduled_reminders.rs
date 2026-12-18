@@ -755,3 +755,38 @@ async fn a_series_row_that_cannot_be_read_fails_before_receipt_and_does_not_bloc
     assert_eq!(reminder_inputs(&f, run).len(), 1);
     assert!(!host.writer.has_pending_reminder(THREAD.into()).unwrap());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_reminder_failure_keeps_the_next_reminder_pending_until_the_user_resumes() {
+    let mut f = Fixture::new();
+    let (run, old) = f.lead().await;
+    f.finish(run).await;
+    let (_, first) = due(&f, old.target.clone(), "project", "reminder-fails");
+    f.model.fail_next.store(true, Ordering::SeqCst);
+    delivered(&f).await;
+    assert_eq!(f.runtime.wait(run).await.unwrap(), AgentRunPhase::Error);
+    assert!(
+        f.runtime.automatic_wake_failure(run).is_some(),
+        "a reminder woke the root"
+    );
+    let (host, second) = due(&f, old.target.clone(), "project", "reminder-waits");
+    assert_ne!(first.id, second.id);
+
+    f.runtime.stop(run, crate::StopScope::SelfOnly).unwrap();
+    assert_eq!(f.runtime.automatic_wake_failure(run), None);
+    let before = requests(&f);
+    assert_eq!(
+        f.runtime.drive_lane_deliveries(THREAD).await.unwrap(),
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::Stopped)
+    );
+    assert_eq!(read(&host, &second).state, ReminderState::Pending);
+    assert_eq!(requests(&f), before);
+    assert_eq!(host.restores.load(Ordering::SeqCst), 0);
+
+    f.runtime
+        .resume_chat(run, host.target.authority.clone())
+        .unwrap();
+    f.runtime.wait(run).await.unwrap();
+    delivered(&f).await;
+    assert_eq!(read(&host, &second).state, ReminderState::Delivered);
+}

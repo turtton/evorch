@@ -10,6 +10,9 @@ pub(super) struct PendingChatResume {
 pub(crate) struct ExecutionControl {
     pub(super) pending_resume: Mutex<Option<PendingChatResume>>,
     pub(crate) startup_failure: Mutex<Option<String>>,
+    /// Memory-only: this execution was started by an automatic wake (lane delivery, agent
+    /// message or reminder), not by the user. Cleared when a Stop completes (#1863).
+    automatic_wake: AtomicBool,
     terminal_dispatch: Mutex<TerminalDispatch>,
     publication: PublicationToken,
     pub(super) cancel_tx: watch::Sender<RunInterrupt>,
@@ -76,6 +79,7 @@ impl ExecutionControl {
         }
         Arc::new(Self {
             startup_failure: Mutex::new(None),
+            automatic_wake: AtomicBool::new(false),
             terminal_dispatch: Mutex::default(),
             pending_resume: Mutex::new(None),
             approvals,
@@ -94,6 +98,18 @@ impl ExecutionControl {
             })
             .0,
         })
+    }
+
+    pub(super) fn mark_automatic_wake(&self) {
+        self.automatic_wake.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn clear_automatic_wake(&self) {
+        self.automatic_wake.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_automatic_wake(&self) -> bool {
+        self.automatic_wake.load(Ordering::SeqCst)
     }
 
     /// The model that serves this run's project, fixed by the first read.

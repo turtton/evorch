@@ -418,6 +418,7 @@ pub(crate) fn thread_runs(
                             phase,
                             waiting_kind: None,
                             idle_compact_due_at: None,
+                            automatic_wake_failure: None,
                             context: None,
                             revision: Revision(0),
                         },
@@ -461,6 +462,10 @@ pub(crate) fn thread_runs(
                             phase: run_phase(agent.phase),
                             waiting_kind: crate::queries::waiting_kind(agent),
                             idle_compact_due_at: None,
+                            automatic_wake_failure: agent
+                                .automatic_wake_failure
+                                .as_deref()
+                                .and_then(|execution| RunId::new(execution).ok()),
                             context: None,
                             revision: Revision(0),
                         },
@@ -661,6 +666,7 @@ mod layout_text_tests {
                 phase: RunPhase::Running,
                 waiting_kind: None,
                 idle_compact_due_at: None,
+                automatic_wake_failure: None,
                 context: None,
                 revision: Revision(0),
             },

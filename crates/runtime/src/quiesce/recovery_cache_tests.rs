@@ -489,6 +489,16 @@ async fn assert_recovery_cache(path: ResumePath) {
         set_archive_state(&storage, &project, root, false, 2);
         match path {
             ResumePath::RetainedStop => {
+                // A mark on a retained (archived, Waiting) root is never shown nor accepted.
+                runtime.mark_automatic_wake_for_test(root);
+                assert_eq!(runtime.automatic_wake_failure(root), None);
+                assert!(
+                    runtime
+                        .list_agents()
+                        .iter()
+                        .find(|agent| agent.run_id == root)
+                        .is_some_and(|agent| agent.automatic_wake_failure.is_none())
+                );
                 assert_retained_stop(&runtime, &config, &model, root, &incarnation, current);
                 return;
             }

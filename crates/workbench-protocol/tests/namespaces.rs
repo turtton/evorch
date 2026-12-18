@@ -543,6 +543,8 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // which a version 56 or 57 peer cannot decode, so a version 58 client refuses a version 57 core at the handshake.
 // Version 59 added the settings command `save_resident_session_limit` and `SettingsSnapshot::resident_sessions`, which a
 // version 58 peer cannot decode, so a version 59 client refuses a version 58 core at the handshake.
+// Version 60 added `RunSummary::automatic_wake_failure` and `ObservedStop::AutomaticWakeFailure`, which a version 59 peer
+// cannot decode, so a version 60 client refuses a version 59 core at the handshake.
 // Version 61 added `LaneSummary::latest_report_unreadable`, which a version 59 or 60 peer cannot decode, so a
 // version 61 client refuses a version 59 or 60 core at the handshake.
 #[test]

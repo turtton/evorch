@@ -394,17 +394,7 @@ pub fn show(
                                pane: &mut ConversationPane,
                                io: &ConversationIo<'_>,
                                effects: &mut Vec<Effect>| {
-                header(
-                    ui,
-                    io,
-                    &project,
-                    &thread,
-                    root,
-                    activity,
-                    stop.as_ref(),
-                    pane.composer_role,
-                    effects,
-                );
+                header(ui, io, &thread, root, activity, stop.as_ref(), effects);
                 if super::web_shell::is_web(ui.ctx())
                     && let Some(lead) = io
                         .cache
@@ -933,6 +923,25 @@ fn thread_phase(
     current.map(run_phase)
 }
 
+/// The words of the thread's state: a failed root that an automatic wake restarted says so.
+pub(super) fn status_label(
+    cache: &Cache,
+    thread: &ThreadId,
+    root: Option<&RunId>,
+    phase: Option<ThreadRunPhase>,
+) -> &'static str {
+    let restarted = phase == Some(ThreadRunPhase::Error)
+        && current_root(cache, thread, root)
+            .filter(|run| &run.thread == thread)
+            .and_then(auto_restart_failure)
+            .is_some();
+    if restarted {
+        "Failed · restarted automatically"
+    } else {
+        phase.map_or("New", phase_label)
+    }
+}
+
 /// What the runs of a thread leave the person to stop.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Activity {
@@ -1022,6 +1031,16 @@ fn live_descendants(cache: &Cache, current: &RunSummary) -> Vec<RunId> {
         .collect()
 }
 
+/// The execution the core says an automatic wake restarted and that failed again, when `run` is a
+/// root in `Failed` (the core clears it once a Stop completes).
+pub(super) fn auto_restart_failure(run: &RunSummary) -> Option<&RunId> {
+    run.parent_run
+        .is_none()
+        .then_some(())
+        .filter(|()| run.phase == RunPhase::Failed)
+        .and(run.automatic_wake_failure.as_ref())
+}
+
 /// The Stop the person is shown: the current root and what that Stop stops. Only the current
 /// root decides (another root of the thread that is active does not), and a root the cache
 /// cannot name, or a set too large to send whole, offers no Stop at all. The buttons, Escape
@@ -1034,6 +1053,10 @@ pub(super) fn stop_chat(
     let current = current_root(cache, thread, root).filter(|run| &run.thread == thread)?;
     let expected = if is_active(current.phase) {
         ObservedStop::RootOnly
+    } else if let Some(execution) = auto_restart_failure(current) {
+        ObservedStop::AutomaticWakeFailure {
+            execution: execution.clone(),
+        }
     } else if current.phase == RunPhase::Cancelled {
         let mut live_descendants = live_descendants(cache, current);
         if live_descendants.is_empty() || live_descendants.len() > MAX_STOP_DESCENDANTS {
@@ -1108,12 +1131,10 @@ fn send_queued_sooner(thread: &ThreadId) -> Effect {
 fn header(
     ui: &mut Ui,
     io: &ConversationIo<'_>,
-    project: &ProjectId,
     thread: &ThreadId,
     root: Option<&RunId>,
     activity: Activity,
     stop: Option<&StopChat>,
-    role: ComposerRole,
     effects: &mut Vec<Effect>,
 ) {
     let compact_lane = compact_lane::enabled(ui, io.cache, thread);
@@ -1136,10 +1157,16 @@ fn header(
                         // Stops the run and leaves the draft as it is.
                         if let Some(stop) = stop {
                             let label = stop_run_label(stop);
-                            let item = ui.add_enabled(
-                                !io.sync_shown,
-                                egui::Button::new(icons::with_icon(icons::STOP, label)),
-                            );
+                            // Named by what it stops, so a press that began on the item of another
+                            // run or scope is not a click of this one.
+                            let item = ui
+                                .push_id(stop_target(stop), |ui| {
+                                    ui.add_enabled(
+                                        !io.sync_shown,
+                                        egui::Button::new(icons::with_icon(icons::STOP, label)),
+                                    )
+                                })
+                                .inner;
                             accessible(&item, label);
                             if item.clicked() {
                                 effects.push(Effect::send(stop_action(stop)));
@@ -1191,25 +1218,6 @@ fn header(
                             .clicked()
                     {
                         effects.push(Effect::OpenContext(ContextTarget::LatestOf(thread.clone())));
-                    }
-                    if !activity.root_active
-                        && io.cache.threads.contains_key(thread.as_str())
-                        && ui
-                            .add_enabled(
-                                !io.sync_shown,
-                                ghost(icons::with_icon(icons::PLAY, "Continue")),
-                            )
-                            .on_hover_text("Resume the conversation without a new message")
-                            .clicked()
-                    {
-                        effects.push(Effect::send(command(Command::Conversation(
-                            ConversationCommand::ContinueChat(ContinueChat {
-                                project: project.clone(),
-                                thread: thread.clone(),
-                                composer_role: role,
-                                model_preference: None,
-                            }),
-                        ))));
                     }
                     if !compact_lane {
                         let response = fill_label(ui, h3(title), ROW_DENSE, egui::Sense::hover());
@@ -1344,9 +1352,36 @@ fn refusal_notice(ui: &mut Ui, what: &str, reason: &str) {
 /// The name of the More menu's item that stops what `stop` stops.
 pub(super) fn stop_run_label(stop: &StopChat) -> &'static str {
     match stop.expected {
-        ObservedStop::RootOnly => "Stop run",
+        ObservedStop::RootOnly | ObservedStop::AutomaticWakeFailure { .. } => "Stop run",
         ObservedStop::Subagents { .. } => "Stop agents",
     }
+}
+
+/// The Continue of the composer's round button: what the header's Continue sent.
+pub(super) fn continue_action(
+    project: &ProjectId,
+    thread: &ThreadId,
+    role: ComposerRole,
+) -> Action {
+    command(Command::Conversation(ConversationCommand::ContinueChat(
+        ContinueChat {
+            project: project.clone(),
+            thread: thread.clone(),
+            composer_role: role,
+            model_preference: None,
+        },
+    )))
+}
+
+/// What a press of the Stop acts on: the thread, the root and the scope (with the execution of an
+/// automatic restart) it was drawn for. Widget ids built from it differ when the target does.
+pub(super) fn stop_target(stop: &StopChat) -> String {
+    format!(
+        "stop:{}:{}:{:?}",
+        stop.thread.as_str(),
+        stop.expected_root.as_str(),
+        stop.expected
+    )
 }
 
 /// The click carries what was shown, built in the frame the button was drawn.
@@ -1717,7 +1752,7 @@ fn status_strip(
         ui.add_space(SP_2);
         let phase = thread_phase(cache, thread, root, activity);
         phase_circle(ui, phase);
-        let state = phase.map_or("New", phase_label);
+        let state = status_label(cache, thread, root, phase);
         ui.label(muted(state).size(FONT_SMALL));
         status_metrics(ui, cache, thread, root, current, &shown);
         // A conversation the core has not seen yet has run for no time; a known one the core
@@ -2041,6 +2076,41 @@ mod tests {
         assert_eq!(shown.expected, subagents(&["child", "grandchild"]));
         assert!(shown.validate().is_ok());
         assert_eq!(of(&runs, None).running_children, 2);
+    }
+
+    // Given: a root that failed after an automatic restart, one that failed plainly, one that
+    //        was restarted automatically and is done, and a subagent that failed after one
+    // Then: only the first offers the Stop of an automatic restart, naming the execution the core
+    //       reported; the others offer none, and the strip says so only for the first
+    #[test]
+    fn only_a_root_that_failed_after_an_automatic_restart_offers_its_stop() {
+        let execution = RunId::new("exec").unwrap();
+        let mut runs = cache(&[("root", None, "failed"), ("child", Some("root"), "failed")]);
+        let thread = ThreadId::new("thr").unwrap();
+        assert!(stop_of(&runs, None).is_none());
+        assert_eq!(
+            status_label(&runs, &thread, None, Some(ThreadRunPhase::Error)),
+            "Failed"
+        );
+        runs.runs.get_mut("root").unwrap().automatic_wake_failure = Some(execution.clone());
+        runs.runs.get_mut("child").unwrap().automatic_wake_failure = Some(execution.clone());
+        let shown = stop_of(&runs, None).unwrap();
+        assert_eq!(shown.expected_root.as_str(), "root");
+        assert_eq!(
+            shown.expected,
+            ObservedStop::AutomaticWakeFailure {
+                execution: execution.clone()
+            }
+        );
+        assert!(shown.validate().is_ok());
+        assert_eq!(
+            status_label(&runs, &thread, None, Some(ThreadRunPhase::Error)),
+            "Failed · restarted automatically"
+        );
+        assert_eq!(stop_run_label(&shown), "Stop run");
+        assert_eq!(auto_restart_failure(&runs.runs["child"]), None);
+        runs.runs.get_mut("root").unwrap().phase = RunPhase::Done;
+        assert!(stop_of(&runs, None).is_none());
     }
 
     // Given: another root of the thread is active while the current root finished, or a root
@@ -2402,7 +2472,6 @@ mod tests {
     #[test]
     fn the_disabled_more_button_explains_itself_on_hover() {
         let cache = Cache::default();
-        let project = ProjectId::new("p").unwrap();
         let thread = ThreadId::new("thr").unwrap();
         let mut drafts = BTreeMap::new();
         let attachments = BTreeMap::new();
@@ -2442,12 +2511,10 @@ mod tests {
                     header(
                         ui,
                         &io,
-                        &project,
                         &thread,
                         None,
                         Activity::default(),
                         None,
-                        ComposerRole::Orchestrator,
                         &mut effects,
                     );
                 });
@@ -2478,7 +2545,6 @@ mod tests {
     #[test]
     fn the_header_shows_the_last_continue_refusal_of_its_own_thread_while_nothing_works() {
         let cache = Cache::default();
-        let project = ProjectId::new("p").unwrap();
         let thread = ThreadId::new("thr").unwrap();
         let attachments = BTreeMap::new();
         let new_conversations = BTreeMap::new();
@@ -2525,17 +2591,7 @@ mod tests {
                         root_active,
                         ..Default::default()
                     };
-                    header(
-                        ui,
-                        &io,
-                        &project,
-                        &thread,
-                        None,
-                        activity,
-                        None,
-                        ComposerRole::Orchestrator,
-                        &mut Vec::new(),
-                    );
+                    header(ui, &io, &thread, None, activity, None, &mut Vec::new());
                 });
             harness.run();
             let notice = harness
@@ -2554,7 +2610,6 @@ mod tests {
     fn the_header_and_the_strip_both_mark_a_childs_question_and_approval() {
         use crate::theme::tokens::{APPROVAL_HINT, QUESTION_HINT};
         let thread = ThreadId::new("thr").unwrap();
-        let project = ProjectId::new("p").unwrap();
         let root = RunId::new("root").unwrap();
         for (approval, hint, other) in [
             (false, QUESTION_HINT, APPROVAL_HINT),
@@ -2612,12 +2667,10 @@ mod tests {
                     header(
                         ui,
                         &io,
-                        &project,
                         &thread,
                         Some(&root),
                         activity,
                         stop_chat(&cache, &thread, Some(&root)).as_ref(),
-                        ComposerRole::Orchestrator,
                         &mut effects,
                     );
                     let shown = StatusUsage {

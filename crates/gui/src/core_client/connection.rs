@@ -49,7 +49,7 @@ use tokio::sync::mpsc;
 #[cfg(not(target_arch = "wasm32"))]
 use workbench_client::WorkbenchClient;
 use workbench_client::{ClientError, Subscription, TransportError};
-use workbench_protocol::namespaces::{ApprovalsQuery, ApprovalsReply};
+use workbench_protocol::namespaces::{ApprovalsQuery, ApprovalsReply, ExecutionCommand};
 use workbench_protocol::namespaces::{
     ProjectionEvent, ProjectionQuery, ProjectionReply, browser::BrowserCommand,
 };
@@ -232,6 +232,9 @@ enum Pending {
     Command {
         draft: Option<(String, u64)>,
         takes_files: bool,
+        /// The command is a Stop of a conversation: the reason it is refused is kept for the
+        /// one-column Web (see `Shared::stop_notice`).
+        stop: bool,
         /// The submission of the chat message it carries: what its bubble in a browser tab is bound
         /// to, so a refusal acts on that message and not on another one of the same thread.
         submission: Option<String>,
@@ -1856,6 +1859,8 @@ async fn send_command(
     command: Command,
     pending: Pending,
 ) -> bool {
+    // A new command settles the notice of the last refused Stop.
+    update(shared, ctx, |s| s.stop_notice = None);
     match client.command(command).await {
         Ok(reply) => accepted(client, shared, ctx, reply, pending).await,
         Err(ClientError::Transport(TransportError::OutcomeUnknown { request_id })) => {
@@ -1904,6 +1909,9 @@ async fn send_command(
                 if changed {
                     s.status = STOP_TARGET_CHANGED.into();
                     s.refusal_notice = Some(STOP_TARGET_CHANGED.into());
+                }
+                if matches!(pending, Pending::Command { stop: true, .. }) {
+                    s.stop_notice = Some(s.status.clone());
                 }
                 pending.rejected_with(s, failure);
             });
@@ -2101,6 +2109,7 @@ impl Pending {
         Self::Command {
             draft,
             takes_files: takes_files(command) && !elsewhere,
+            stop: matches!(command, Command::Execution(ExecutionCommand::StopChat(_))),
             submission: super::web_message(command).map(|(_, _, submission)| submission),
             elsewhere,
             continues,
