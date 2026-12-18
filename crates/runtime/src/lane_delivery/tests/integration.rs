@@ -47,7 +47,7 @@ impl LaneDeliveryHost for Host {
         self.now.load(Ordering::SeqCst)
     }
 }
-fn attention(f: &Fixture) -> Vec<LaneAttentionItem> {
+pub(super) fn attention(f: &Fixture) -> Vec<LaneAttentionItem> {
     let db = storage::Database::open_read_only(&f.config.db_path).unwrap();
     let mut items = Vec::new();
     let mut cursor = None;

@@ -8,6 +8,8 @@ mod catch_up_measure;
 mod catch_up_serve_tests;
 #[cfg(test)]
 mod catch_up_tests;
+#[cfg(test)]
+mod continue_refusal_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod data;
 #[cfg(test)]
@@ -236,6 +238,14 @@ enum Pending {
         /// The command creates a thread other than the draft's (`/run`): the draft's own
         /// screen stays what it was.
         elsewhere: bool,
+        /// The thread whose Continue refusal this command settles (its own, or a message to
+        /// it): `None` for every other command, and for every command of the Web, which has no
+        /// such display.
+        continues: Option<String>,
+        /// The command is a Continue, whose refusal is shown.
+        explicit_continue: bool,
+        /// The order the desktop issued it in (see `Shared::settle_continue`); `0` when unused.
+        issued: u64,
     },
     Upload {
         thread: String,
@@ -253,8 +263,20 @@ enum Pending {
 }
 
 impl Pending {
-    fn rejection_status(&self, reason: &str) -> String {
-        if matches!(self, Self::Branch { .. }) {
+    fn rejection_status(&self, state: &Shared, reason: &str) -> String {
+        if let Self::Command {
+            continues: Some(thread),
+            explicit_continue: true,
+            ..
+        } = self
+        {
+            let title = state
+                .cache
+                .threads
+                .get(thread.as_str())
+                .map_or(thread.as_str(), |summary| summary.title.as_str());
+            format!("Continue refused ({title}): {reason}")
+        } else if matches!(self, Self::Branch { .. }) {
             crate::model::failure_text::english(reason)
         } else {
             reason.to_owned()
@@ -266,6 +288,15 @@ impl Pending {
     }
 
     fn rejected_with(&self, state: &mut Shared, error: FeatureError) {
+        if let Self::Command {
+            continues: Some(thread),
+            explicit_continue: true,
+            issued,
+            ..
+        } = self
+        {
+            state.settle_continue(thread, *issued, Some(error.message.clone()));
+        }
         match self {
             Self::Feature { feature, tag } => {
                 state
@@ -1659,7 +1690,7 @@ async fn reconcile_uncertain(
                             }),
                             pending => pending.rejected(s, &reason),
                         }
-                        s.status = pending.rejection_status(&reason);
+                        s.status = pending.rejection_status(s, &reason);
                     }),
                     CommandReceiptState::Unknown => {
                         if let Pending::Branch { thread } = &pending {
@@ -1869,7 +1900,7 @@ async fn send_command(
             let changed = stop_target_changed(&e);
             update(shared, ctx, |s| {
                 let failure = feature_error(&e);
-                s.status = pending.rejection_status(&failure.message);
+                s.status = pending.rejection_status(s, &failure.message);
                 if changed {
                     s.status = STOP_TARGET_CHANGED.into();
                     s.refusal_notice = Some(STOP_TARGET_CHANGED.into());
@@ -1934,8 +1965,15 @@ async fn accepted(
                 draft,
                 takes_files,
                 elsewhere,
+                continues,
+                issued,
                 ..
-            } => (draft, takes_files, elsewhere),
+            } => {
+                if let Some(thread) = continues {
+                    s.settle_continue(&thread, issued, None);
+                }
+                (draft, takes_files, elsewhere)
+            }
             Pending::Feature { feature, tag } => {
                 s.features
                     .reply(feature, tag, FeatureReply::Command(Ok(reply.clone())));
@@ -2051,11 +2089,50 @@ impl Pending {
             ) => chat.thread.as_str() != thread,
             _ => false,
         };
+        let (continues, explicit_continue) = match command {
+            Command::Conversation(ConversationCommand::ContinueChat(chat)) => {
+                (Some(chat.thread.as_str().to_owned()), true)
+            }
+            Command::Conversation(ConversationCommand::SendChat(chat)) => {
+                (Some(chat.thread.as_str().to_owned()), false)
+            }
+            _ => (None, false),
+        };
         Self::Command {
             draft,
             takes_files: takes_files(command) && !elsewhere,
             submission: super::web_message(command).map(|(_, _, submission)| submission),
             elsewhere,
+            continues,
+            explicit_continue,
+            issued: 0,
+        }
+    }
+
+    /// Numbers a Continue or message in the order it is issued, for the desktop only. A browser
+    /// tab keeps its own bubbles and receipts for this, so its commands carry nothing of it and
+    /// create no Continue display. The check and the number are taken under one hold of the lock.
+    fn issue(&mut self, shared: &Arc<Mutex<Shared>>) {
+        let Self::Command {
+            continues,
+            explicit_continue,
+            issued,
+            ..
+        } = self
+        else {
+            return;
+        };
+        if continues.is_none() {
+            return;
+        }
+        let mut s = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.web_outbox.is_active() {
+            *continues = None;
+            *explicit_continue = false;
+        } else {
+            *issued = s.next_continue_issue();
         }
     }
 }
@@ -2309,7 +2386,8 @@ async fn dispatch_live_action(
     };
     match action {
         Action::Command { command, draft } => {
-            let pending = Pending::command(&command, draft);
+            let mut pending = Pending::command(&command, draft);
+            pending.issue(shared);
             if send_command(client, shared, ctx, uncertain, command, pending).await {
                 return Dispatched::StopTargetChanged;
             }
@@ -2649,7 +2727,8 @@ pub(super) mod tests {
         };
 
         let (client, mut core) = connect().await;
-        let pending = Pending::command(&command, None);
+        let mut pending = Pending::command(&command, None);
+        pending.issue(shared);
         let mut uncertain = Vec::new();
         let (_, request_id) = tokio::join!(
             send_command(&client, shared, ctx, &mut uncertain, command, pending),

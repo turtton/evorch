@@ -292,6 +292,45 @@ fn a_lane_threads_conversation_shows_its_card_and_continues_a_stopped_lead() {
     assert_eq!(chat.project.as_str(), "proj-1");
 }
 
+// Given: thr-4, whose lead thr-1 is stopped, and a Continue refusal recorded for thr-1
+// When: thr-4's conversation is drawn, and again with a refusal recorded for another thread
+// Then: the card says the lead's Continue was refused, with the reason, and still offers
+//       Continue lead as before; a refusal of an unrelated thread shows nowhere
+#[test]
+fn a_refused_continue_of_the_lead_is_shown_on_the_card_which_still_offers_the_button() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.harness.get_by_label(LANE_TITLE).click();
+    screen.settle_lanes();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.continue_outcomes.insert(
+            "thr-2".into(),
+            (1, Some("the other thread's reason".into())),
+        );
+    }
+    screen.harness.run_steps(2);
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("the other thread's reason")
+            .is_none()
+    );
+
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .continue_outcomes
+            .insert("thr-1".into(), (2, Some("its SDK session ended".into())));
+    }
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Continue lead was refused: its SDK session ended");
+    let button = screen.harness.get_by_label("Continue lead");
+    assert!(!button.accesskit_node().is_disabled());
+}
+
 fn command_tag(actions: &[Action]) -> u64 {
     actions
         .iter()

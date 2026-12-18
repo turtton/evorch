@@ -284,6 +284,25 @@ pub const CHAT_RESUME_REQUIRED: &str = "chat_resume_required";
 pub const ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME: &str = "activated_claim_requires_chat_resume";
 /// Failure class and report `reason_code` of a wake whose provider is not set up.
 pub const SETUP_REQUIRED: &str = "setup_required";
+/// Summary of the Failed report of a restore failure whose cause the runtime did not name.
+pub const RESTORE_FAILED_SUMMARY: &str = "Runtime recovery failed; inspect the recovery episode.";
+/// Longest part of a refusal reason that goes into [`restore_refused_summary`], so the whole
+/// summary stays within `LANE_SUMMARY_MAX_BYTES`.
+const RESTORE_REFUSAL_MAX_BYTES: usize = 640;
+/// Summary of the Failed report of a restore failure whose cause is a refusal of the wake:
+/// `refusal` is the runtime's own fixed reason text. The reason comes first, so a preview that
+/// is cut short still shows it.
+#[must_use]
+pub fn restore_refused_summary(run: &str, refusal: &str) -> String {
+    let mut end = refusal.len().min(RESTORE_REFUSAL_MAX_BYTES);
+    while !refusal.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "This lane's root could not be woken: {}. Nothing was sent to its model (run {run}). For this lane's remaining work, open a new lane.",
+        &refusal[..end]
+    )
+}
 /// What an actual failed restore of one unchanged source turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneRecoveryFailureKind {
@@ -365,6 +384,9 @@ pub struct LaneRecoveryAttempt {
     pub token: String,
     pub episode: LaneRecoveryEpisode,
     pub report_target: Option<LaneRecoveryReportTarget>,
+    /// The runtime's reason for refusing the wake, kept in memory only: it names the cause in
+    /// a `RestoreFailed` report's summary and never decides whether the attempt counts.
+    pub restore_refusal: Option<&'static str>,
 }
 #[derive(Debug, Clone)]
 pub struct LaneRecoveryFailure {

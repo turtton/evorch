@@ -1279,6 +1279,9 @@ fn plain_pending() -> Pending {
         takes_files: false,
         submission: None,
         elsewhere: false,
+        continues: None,
+        explicit_continue: false,
+        issued: 0,
     }
 }
 
@@ -1379,6 +1382,79 @@ async fn an_answer_that_may_have_been_applied_is_never_sent_again_under_a_new_id
             assert_eq!(session_of_post(&adapter, index), sent_in);
         }
     }
+}
+
+// Given: the browser's connection, which keeps no Continue display of its own
+// When: a Continue is refused for good or of unknown outcome, and a Continue and a message are
+//       each refused by receipt and then accepted
+// Then: the command carries no number and no thread to settle, and no outcome or number is kept
+#[tokio::test]
+async fn the_browser_creates_no_continue_refusal_state() {
+    use workbench_protocol::{
+        commands::{ComposerRole, ContinueChat},
+        conversation::ConversationCommand,
+    };
+    let continue_chat = || {
+        Command::Conversation(ConversationCommand::ContinueChat(ContinueChat {
+            project: ProjectId::new("p").unwrap(),
+            thread: tid("t1"),
+            composer_role: ComposerRole::Orchestrator,
+            model_preference: None,
+        }))
+    };
+    for reply in [
+        Ok(HttpReply {
+            status: 413,
+            body: error_body(None, ErrorCode::LimitExceeded),
+        }),
+        network(),
+    ] {
+        let adapter = Adapter::new();
+        let rig = Rig::start(adapter.clone());
+        rig.installed().await;
+        adapter.inner().commands.push_back(reply);
+        rig.screen.shared.lock().unwrap().web_outbox.activate();
+        rig.actions
+            .send(Action::Command {
+                command: continue_chat(),
+                draft: None,
+            })
+            .await
+            .unwrap();
+        rig.settle().await;
+        let shared = rig.screen.shared.lock().unwrap();
+        assert!(shared.continue_outcomes.is_empty());
+        assert_eq!(shared.continue_issued, 0);
+    }
+
+    let (_, _, _, link) = draft_rig();
+    let screen = Screen::new();
+    screen.shared.lock().unwrap().web_outbox.activate();
+    for command in [continue_chat(), full_chat("t1", "sub-1", "text")] {
+        let mut pending = Pending::command(&command, None);
+        pending.issue(&screen.shared);
+        assert!(matches!(
+            pending,
+            Pending::Command {
+                continues: None,
+                explicit_continue: false,
+                issued: 0,
+                ..
+            }
+        ));
+        pending.rejected(&mut screen.shared.lock().unwrap(), "refused by receipt");
+        crate::core_client::connection::accepted(
+            &link,
+            &screen.shared,
+            &screen.ctx,
+            accepted(),
+            pending,
+        )
+        .await;
+    }
+    let shared = screen.shared.lock().unwrap();
+    assert!(shared.continue_outcomes.is_empty());
+    assert_eq!(shared.continue_issued, 0);
 }
 
 // ---- the draft key at a send (F5, §2.3) -----------------------------------------------------

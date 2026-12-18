@@ -14,6 +14,24 @@ const SDK_FINISHED_RUN_BLOCKED: &str = "this run was served by the Claude Agent 
 /// of it is going away and vouches for nothing yet.
 const SDK_FINISHED_RUN_RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
 
+/// Why `AgentRuntime::sdk_refusal` refuses. `SessionGone` is the one that is settled: the
+/// router resolved the continuation to the SDK backend and the run's own session is not there to
+/// continue, with one of the fixed reasons above. Everything else (a routing or probe failure,
+/// a new run) carries a free-form message and says nothing about the session.
+pub(super) enum SdkRefusal {
+    SessionGone(&'static str),
+    Other(String),
+}
+
+impl SdkRefusal {
+    pub(super) fn into_reason(self) -> String {
+        match self {
+            Self::SessionGone(reason) => reason.to_owned(),
+            Self::Other(reason) => reason,
+        }
+    }
+}
+
 /// Where a continuation of a finished run would run.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SdkContinuation {
@@ -133,6 +151,19 @@ impl AgentRuntime {
         continuation: SdkContinuation,
         project: SdkProject,
     ) -> Result<(), String> {
+        self.sdk_refusal(record, descriptor, route, continuation, project)
+            .map_err(SdkRefusal::into_reason)
+    }
+
+    /// [`Self::sdk_continuation_block`], keeping what kind of refusal it is.
+    fn sdk_refusal(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        route: &SdkRoute<'_>,
+        continuation: SdkContinuation,
+        project: SdkProject,
+    ) -> Result<(), SdkRefusal> {
         use providers::provider::claude_agent_sdk::{holds_session_record, run_end_pending};
         if continuation == SdkContinuation::InPlace
             && !matches!(record.terminal_phase.as_str(), "Done" | "Error" | "Stopped")
@@ -163,26 +194,26 @@ impl AgentRuntime {
         };
         if !model
             .continuation_uses_sdk(&invocation, role, &descriptor.route_pins)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| SdkRefusal::Other(error.to_string()))?
         {
             return Ok(());
         }
         if continuation == SdkContinuation::NewRun {
-            return Err(SDK_FINISHED_RUN_BLOCKED.into());
+            return Err(SdkRefusal::Other(SDK_FINISHED_RUN_BLOCKED.into()));
         }
         // Before the record is looked at: it is only about to go, or to be kept as the end settles.
         // A child that finished naturally and can be asked again is the one end that keeps its
         // copy (`finish_agent_sdk_run`): its ask is accepted and waits for the end to settle.
         if run_end_pending(&record.run_id) && !ends_keeping_its_copy(record, descriptor) {
-            return Err(SDK_FINISHED_RUN_RELEASING.into());
+            return Err(SdkRefusal::SessionGone(SDK_FINISHED_RUN_RELEASING));
         }
         match holds_session_record(&record.run_id) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(SDK_FINISHED_RUN_BLOCKED.into()),
-            Err(error) => Err(format!(
+            Ok(false) => Err(SdkRefusal::SessionGone(SDK_FINISHED_RUN_BLOCKED)),
+            Err(error) => Err(SdkRefusal::Other(format!(
                 "the Claude Agent SDK session record could not be looked at ({}); {SDK_FINISHED_RUN_BLOCKED}",
                 error.kind()
-            )),
+            ))),
         }
     }
 
@@ -194,10 +225,17 @@ impl AgentRuntime {
         route: &SdkRoute<'_>,
         continuation: SdkContinuation,
     ) -> Result<(), RuntimeError> {
-        self.sdk_continuation_block(record, descriptor, route, continuation, SdkProject::Compose)
-            .map_err(|reason| RuntimeError::RunRestoreFailed {
-                run_id: record.run_id.clone(),
-                reason: RunRestoreFailure::UnsupportedConfig(reason),
+        self.sdk_refusal(record, descriptor, route, continuation, SdkProject::Compose)
+            .map_err(|refusal| {
+                // Only a wake a lane delivery is running names its refusal: it reaches the lane's
+                // Failed report through the delivery's own scope, never through this error.
+                if let SdkRefusal::SessionGone(reason) = &refusal {
+                    crate::lane_delivery::note_lane_wake_refusal(&record.run_id, reason);
+                }
+                RuntimeError::RunRestoreFailed {
+                    run_id: record.run_id.clone(),
+                    reason: RunRestoreFailure::UnsupportedConfig(refusal.into_reason()),
+                }
             })
     }
 

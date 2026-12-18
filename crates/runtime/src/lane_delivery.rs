@@ -71,6 +71,8 @@ pub(crate) struct LaneWakeScope {
     pub(crate) owner: LaneDeliveryOwner,
     pub(crate) reminder: bool,
     pub(crate) received_reminder_project: Option<String>,
+    /// Why the SDK gate refused this wake of the owner's root, when it did.
+    refusal: Option<&'static str>,
 }
 thread_local! {
     static LANE_WAKE: std::cell::RefCell<Option<LaneWakeScope>> =
@@ -88,6 +90,17 @@ impl Drop for LaneWakeGuard {
 }
 fn enter_lane_wake(scope: LaneWakeScope) -> LaneWakeGuard {
     LaneWakeGuard(LANE_WAKE.with(|current| current.borrow_mut().replace(scope)))
+}
+/// Records `reason`, a fixed refusal text, for the delivery wake running on this thread when
+/// that wake is of `run`. Nothing is recorded outside a delivery's own scope or for another run.
+pub(crate) fn note_lane_wake_refusal(run: &str, reason: &'static str) {
+    LANE_WAKE.with(|scope| {
+        if let Some(scope) = scope.borrow_mut().as_mut()
+            && scope.owner.root_run_id == run
+        {
+            scope.refusal = Some(reason);
+        }
+    });
 }
 /// What an actual failed wake counts as; other NACKs are not attempts.
 fn failure_kind(reason: LaneDeliveryNack) -> Option<LaneRecoveryFailureKind> {
@@ -254,6 +267,8 @@ impl From<LaneDeliveryNack> for Refusal {
 struct AttemptNote {
     descriptor_decode: bool,
     ack_failed: bool,
+    /// The reason the wake of the lane root was refused, when it was and a reason is known.
+    restore_refusal: Option<&'static str>,
 }
 impl AttemptNote {
     fn refused(&mut self, refusal: Refusal) -> LaneDeliveryNack {
@@ -1010,7 +1025,7 @@ impl AgentRuntime {
                 if reminder.is_some() {
                     prepared.report_target = None;
                 }
-                if let Err(reason) = self.restore_for_delivery(
+                if let Err((reason, refusal)) = self.restore_for_delivery_explained(
                     host,
                     thread,
                     &current,
@@ -1018,6 +1033,7 @@ impl AgentRuntime {
                     reminder.as_ref().map(|r| r.project_id.clone()),
                 ) {
                     if let Some(kind) = failure_kind(reason) {
+                        prepared.restore_refusal = refusal;
                         self.persist_restore_failure(&current, host, None, prepared, kind);
                     }
                     return Ok(LaneDeliveryOutcome::Nacked(reason));
@@ -1259,9 +1275,10 @@ impl AgentRuntime {
                         })
                     });
                 if let Some(kind) = failure_kind(reason)
-                    && let Some(attempt) = recovery_failure
+                    && let Some(mut attempt) = recovery_failure
                 {
                     // Active-loop, ACK/storage and suppressed outcomes are not attempts.
+                    attempt.restore_refusal = note.restore_refusal;
                     self.persist_restore_failure(&target, host, Some(&claim), attempt, kind);
                 }
                 // Release the claim and retain the restore diagnostic before making
@@ -1272,7 +1289,7 @@ impl AgentRuntime {
                 if reason == LaneDeliveryNack::RestoreFailed
                     && let Some(lane) = claim.lane()
                 {
-                    self.fail_lane_nudges(&target, lane, host.now_ns());
+                    self.fail_lane_nudges(&target, lane, host.now_ns(), note.restore_refusal);
                 }
                 delivery
                     .pending
@@ -1298,13 +1315,45 @@ impl AgentRuntime {
         reminder: bool,
         received_reminder_project: Option<String>,
     ) -> Result<(), LaneDeliveryNack> {
+        self.restore_for_delivery_explained(
+            host,
+            thread,
+            target,
+            reminder,
+            received_reminder_project,
+        )
+        .map_err(|(nack, _)| nack)
+    }
+    /// [`Self::restore_for_delivery`], also returning why the SDK gate refused the wake when a
+    /// `RestoreFailed` was its refusal of the root's own session.
+    fn restore_for_delivery_explained(
+        &self,
+        host: &dyn LaneDeliveryHost,
+        thread: &str,
+        target: &LaneDeliveryTarget,
+        reminder: bool,
+        received_reminder_project: Option<String>,
+    ) -> Result<(), (LaneDeliveryNack, Option<&'static str>)> {
         let _scope = enter_lane_wake(LaneWakeScope {
             thread: thread.to_owned(),
             owner: target.owner(),
             reminder,
             received_reminder_project,
+            refusal: None,
         });
-        host.restore_root(self, target)
+        let restored = host.restore_root(self, target);
+        let refusal = LANE_WAKE.with(|scope| {
+            scope
+                .borrow_mut()
+                .as_mut()
+                .and_then(|scope| scope.refusal.take())
+        });
+        restored.map_err(|nack| {
+            (
+                nack,
+                refusal.filter(|_| nack == LaneDeliveryNack::RestoreFailed),
+            )
+        })
     }
     fn resolve_restored_recovery(
         &self,
@@ -1576,13 +1625,17 @@ impl AgentRuntime {
                 } else {
                     None
                 };
-                let restored = self.restore_for_delivery(
+                let restored = self.restore_for_delivery_explained(
                     host,
                     thread,
                     &current,
                     claim.reminder().is_some(),
                     None,
                 );
+                let restored = restored.map_err(|(nack, refusal)| {
+                    note.restore_refusal = refusal;
+                    nack
+                });
                 if let Some(kind) = restored.err().and_then(failure_kind) {
                     // Only a classified failure of a source without a prepared episode
                     // is recorded, and only now: ordinary PR and nudge failures are not

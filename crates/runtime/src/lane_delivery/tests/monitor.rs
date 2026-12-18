@@ -1,13 +1,13 @@
 use super::*;
 use event_bus::lane::{LaneNudgeState, LaneStallClassification as Class, LaneStallEpisode};
 use event_bus::{Event, ToolEvent};
-const MINUTE: i64 = 60_000_000_000;
-struct OwnedHost {
+pub(super) const MINUTE: i64 = 60_000_000_000;
+pub(super) struct OwnedHost {
     thread: String,
-    target: LaneDeliveryTarget,
-    now: AtomicI64,
-    restores: AtomicUsize,
-    fail: AtomicBool,
+    pub(super) target: LaneDeliveryTarget,
+    pub(super) now: AtomicI64,
+    pub(super) restores: AtomicUsize,
+    pub(super) fail: AtomicBool,
 }
 impl LaneDeliveryHost for OwnedHost {
     fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
@@ -35,7 +35,7 @@ impl LaneDeliveryHost for OwnedHost {
             .map_err(|_| LaneDeliveryNack::RestoreFailed)
     }
 }
-fn owned(f: &Fixture, lane: &crate::lanes::LaneOpened) -> Arc<OwnedHost> {
+pub(super) fn owned(f: &Fixture, lane: &crate::lanes::LaneOpened) -> Arc<OwnedHost> {
     let host = Arc::new(OwnedHost {
         thread: lane.thread_id.clone(),
         target: LaneDeliveryTarget {
@@ -61,7 +61,7 @@ fn owned(f: &Fixture, lane: &crate::lanes::LaneOpened) -> Arc<OwnedHost> {
     f.runtime.start_lane_monitor();
     host
 }
-fn episodes(f: &Fixture) -> Vec<LaneStallEpisode> {
+pub(super) fn episodes(f: &Fixture) -> Vec<LaneStallEpisode> {
     let conn = rusqlite::Connection::open(&f.config.db_path).unwrap();
     conn.prepare("SELECT payload FROM lane_stall_episodes ORDER BY episode_id")
         .unwrap()
@@ -1136,7 +1136,7 @@ async fn ready_after_failure_observation_wins_the_synthetic_failed_commit_cas() 
         }))
     });
     f.runtime
-        .fail_lane_nudges(&host.target, &claim, host.now_ns());
+        .fail_lane_nudges(&host.target, &claim, host.now_ns(), None);
     let reports = f
         .storage
         .handle()

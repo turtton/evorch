@@ -290,6 +290,8 @@ pub struct ConversationIo<'a> {
     pub branching: &'a Branching,
     /// What the Web shows of the messages it sent and the core has not taken in yet.
     pub web_outbox: &'a super::web_shell::outbox::Outbox,
+    /// What the latest settled Continue or message of each thread came to (see `Shared`).
+    pub continue_outcomes: &'a BTreeMap<String, (u64, Option<String>)>,
     /// The cut on screen is being replaced: the transcript asks for nothing (no body, no
     /// approval input, no context), and a conversation not read yet is still loading.
     pub syncing: bool,
@@ -422,7 +424,8 @@ pub fn show(
                     }));
                 }
                 if let Some((_, card)) = lane.as_ref() {
-                    lane_card(ui, io.cache, card, pane.composer_role, effects);
+                    let refused = continue_refusal(io, card.lead);
+                    lane_card(ui, io.cache, card, pane.composer_role, refused, effects);
                 }
             };
             let find_target = Target::Thread(thread.clone());
@@ -1254,6 +1257,11 @@ fn header(
             }
         });
     ui.separator();
+    if !activity.root_active
+        && let Some(reason) = continue_refusal(io, thread)
+    {
+        refusal_notice(ui, "Last Continue was refused", reason);
+    }
     if io
         .cache
         .threads
@@ -1272,6 +1280,7 @@ fn lane_card(
     cache: &Cache,
     card: &LaneCardView<'_>,
     role: ComposerRole,
+    lead_refusal: Option<&str>,
     effects: &mut Vec<Effect>,
 ) {
     let lead_project = cache
@@ -1290,6 +1299,9 @@ fn lane_card(
             )
         })
         .inner;
+    if let Some(reason) = lead_refusal {
+        refusal_notice(ui, "Continue lead was refused", reason);
+    }
     match choice {
         Some(CardChoice::ResumeNotifications) => {
             effects.push(Effect::Lane(LaneCardAction::ResumeNotifications {
@@ -1310,6 +1322,23 @@ fn lane_card(
         }
         None => {}
     }
+}
+
+/// The core's reason for refusing the last Continue (or message) of `thread` that settled in
+/// this window, while it is the latest one that did.
+fn continue_refusal<'a>(io: &ConversationIo<'a>, thread: &ThreadId) -> Option<&'a str> {
+    io.continue_outcomes
+        .get(thread.as_str())
+        .and_then(|(_, refusal)| refusal.as_deref())
+}
+
+/// The refusal of a Continue, on a row of its own that wraps: the reason and what to do about
+/// it are too long for the row of buttons.
+fn refusal_notice(ui: &mut Ui, what: &str, reason: &str) {
+    ui.add(
+        egui::Label::new(RichText::new(format!("{what}: {reason}")).color(palette().WARNING_FG))
+            .wrap(),
+    );
 }
 
 /// The name of the More menu's item that stops what `stop` stops.
@@ -2399,6 +2428,7 @@ mod tests {
             now: Instant::now(),
             branching: &branching,
             web_outbox: &Default::default(),
+            continue_outcomes: &Default::default(),
             syncing: false,
             sync_shown: false,
         };
@@ -2438,6 +2468,80 @@ mod tests {
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
             path.set_file_name(format!("{stem}-issue-1563-more-disabled-tooltip.png"));
             harness.render().unwrap().save(path).unwrap();
+        }
+    }
+
+    // Given: a Continue refusal recorded for this thread, and one for another thread
+    // When: the header is drawn with no root working, and with one working
+    // Then: this thread's reason is shown, worded as the last one and only while nothing works;
+    //       the other thread's reason is never shown
+    #[test]
+    fn the_header_shows_the_last_continue_refusal_of_its_own_thread_while_nothing_works() {
+        let cache = Cache::default();
+        let project = ProjectId::new("p").unwrap();
+        let thread = ThreadId::new("thr").unwrap();
+        let attachments = BTreeMap::new();
+        let new_conversations = BTreeMap::new();
+        let sending = BTreeSet::new();
+        let loading = BTreeMap::new();
+        let branching = Branching::default();
+        for (refused, root_active, shown) in [
+            ("thr", false, true),
+            ("other", false, false),
+            ("thr", true, false),
+        ] {
+            let mut drafts = BTreeMap::new();
+            let outcomes = BTreeMap::from([(
+                refused.to_owned(),
+                (1, Some("SDK session ended".to_owned())),
+            )]);
+            let mut harness = Harness::builder()
+                .allow_missing_glyphs()
+                .with_size(egui::vec2(640.0, 200.0))
+                .build_ui(|ui| {
+                    let io = ConversationIo {
+                        cache: &cache,
+                        held_transcript: None,
+                        connected: true,
+                        escalation: Default::default(),
+                        drafts: &mut drafts,
+                        attachment_drafts: &attachments,
+                        new_conversations: &new_conversations,
+                        project_name: "p",
+                        sending: &sending,
+                        loading_attachments: &loading,
+                        link_base: None,
+                        root_model: None,
+                        thread_usage: None,
+                        thread_wall: None,
+                        now: Instant::now(),
+                        branching: &branching,
+                        web_outbox: &Default::default(),
+                        continue_outcomes: &outcomes,
+                        syncing: false,
+                        sync_shown: false,
+                    };
+                    let activity = Activity {
+                        root_active,
+                        ..Default::default()
+                    };
+                    header(
+                        ui,
+                        &io,
+                        &project,
+                        &thread,
+                        None,
+                        activity,
+                        None,
+                        ComposerRole::Orchestrator,
+                        &mut Vec::new(),
+                    );
+                });
+            harness.run();
+            let notice = harness
+                .query_by_label("Last Continue was refused: SDK session ended")
+                .is_some();
+            assert_eq!(notice, shown, "{refused} {root_active}");
         }
     }
 
@@ -2499,6 +2603,7 @@ mod tests {
                         now: Instant::now(),
                         branching: &branching,
                         web_outbox: &Default::default(),
+                        continue_outcomes: &Default::default(),
                         syncing: false,
                         sync_shown: false,
                     };
