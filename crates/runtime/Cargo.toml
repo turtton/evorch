@@ -81,7 +81,10 @@ socket2 = "0.6"
 
 [dev-dependencies]
 # A live SDK launch redirected to a loopback stand-in, for the default-backend and diagnostics tests.
-providers = { path = "../providers", features = ["live-test-endpoints"] }
+# `test-support` (with routing's) is the single-use send limit of the live review check: a
+# dev-dependency feature, so no product build can name it.
+providers = { path = "../providers", features = ["live-test-endpoints", "test-support"] }
+routing = { path = "../routing", features = ["test-support"] }
 core-instance = { path = "../core-instance", features = ["recovery-test-support"] }
 test-socket-dir = { path = "../test-socket-dir" }
 recorder = { path = "../recorder" }
