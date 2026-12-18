@@ -240,12 +240,26 @@ async fn a_stop_of_the_failed_wake_keeps_every_later_wake_away() {
     f.runtime.cancel_restart_quiesce(&attempt).unwrap();
 
     // Only the user lifts the stop, and the new execution carries no mark.
+    // The execution the resume registered is read by its own incarnation: the run id is also
+    // the one a later wake of the lead (its goal, its pending report) would register again.
     f.runtime
         .resume_chat(lead, host.target.authority.clone())
         .unwrap();
-    f.runtime.wait(lead).await.unwrap();
+    let resumed = f.runtime.execution_snapshot(lead).unwrap();
+    assert!(
+        !resumed.is_automatic_wake(),
+        "a manual resume carries no mark"
+    );
+    let incarnation = resumed.publication().incarnation();
+    assert!(
+        f.runtime
+            .wait_incarnation(lead, &incarnation)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!resumed.is_automatic_wake());
     assert!(!f.runtime.operator_stopped(lead));
-    assert_eq!(f.runtime.automatic_wake_failure(lead), None);
 }
 
 #[tokio::test]
