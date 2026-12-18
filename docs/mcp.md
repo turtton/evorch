@@ -617,8 +617,7 @@ do not depend on discovery order. The name is only a label: evorch looks the
 real server and tool up in a table and never parses the name. The tool's
 description and schema are those of the server.
 
-The names the model *sees* can differ from these for some providers (see
-[Claude and Cursor providers](providers.md)):
+The names the model *sees* can differ from these for some providers:
 
 | Where | Name |
 |---|---|

@@ -27,7 +27,7 @@ own chain is used.
 | --- | --- | --- |
 | `quick` | Routine work whose steps and pass conditions are already settled. Also used for some internal judgments (such as allowing a web or upload request, titles and learning), so do not lower quality too far. | Fast |
 | `wide` | Changes that span several modules. | Strong |
-| `focused` | Hard changes in one area that need careful reasoning. | Strong |
+| `focused` | Investigation in one area with an unresolved cause or invariant, which needs careful reasoning. A settled fix belongs in `module-fix`. | Strong |
 | `module-fix` | A settled fix inside one responsibility, where the owning module and its tests are known. | Balanced |
 | `visual` | Work that depends on screens or images. | Balanced, with image input |
 | `writing` | Documents and text. | Balanced |
@@ -64,28 +64,40 @@ settings below are in the configuration file. The full reference is
 [evorch-core](config/evorch-core.md).
 
 - `[providers.<name>]`: `type`, `models` and `default_model`.
-- `[routing.routes.<name>]`: an ordered list of candidates `{ profile, model }`. Fallback tries
-  them from the top.
+- `[routing.routes]`: each `<name> = [...]` is an ordered list of candidates `{ profile, model }`.
+  Fallback tries them from the top.
 - `[agents.<role>]`: `models = [{ route = "...", reasoning_effort = "..." }]`. The chain falls back
   in order. Worker categories are `[agents.worker.categories.<name>]`, Reviewer categories are
   `[agents.reviewer.categories.<name>]`, and WebResearcher, Planner, Advisor, MultimodalLooker and
   Evaluator are under `[agents.roles.<name>]`.
+- `review_models` on `[agents.worker]` or a Worker category lists the final-review candidates for
+  that work. A category without its own list uses the Worker's. Choose a route that differs from
+  the one doing the work.
 - `reasoning_effort` values depend on the model. Examples use `medium`, `high`, `xhigh` and `max`.
 
 ### Example 1: GPT and Claude
 
 This is the author's current arrangement, shown as an example, not a recommendation.
 
+The subscription providers keep their sign-in in the keyring, so each one needs the `keyring`
+credential and, for Codex, `api_protocol = "openai-codex-responses"`. When you add a provider in
+Model Settings, evorch writes these lines for you and uses the provider name as the keyring
+account. The examples assume providers named `claude`, `codex` and `gpt`; if yours are named
+differently, keep the `account` that Model Settings shows.
+
 ```toml
 version = 3
 
 [providers.claude]
 type = "anthropic-subscription"
+credential = { type = "keyring", service = "evorch", account = "claude" }
 models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
 default_model = "claude-opus-5-5"
 
 [providers.codex]
 type = "openai-codex"
+api_protocol = "openai-codex-responses"
+credential = { type = "keyring", service = "evorch", account = "codex" }
 models = ["gpt-6-sol", "gpt-6-astra", "gpt-5.6-terra", "gpt-5.6-luna"]
 default_model = "gpt-6-sol"
 
@@ -106,15 +118,18 @@ models = [{ route = "gpt-terra", reasoning_effort = "medium" }, { route = "gpt-l
 
 [agents.worker]
 models = [{ route = "claude-opus", reasoning_effort = "high" }]
+review_models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
 
 [agents.worker.categories.quick]
 models = [{ route = "gpt-luna", reasoning_effort = "medium" }]
+review_models = [{ route = "claude-sonnet", reasoning_effort = "high" }]
 
 [agents.worker.categories.wide]
 models = [{ route = "claude-sonnet", reasoning_effort = "high" }]
 
 [agents.worker.categories.focused]
 models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
+review_models = [{ route = "claude-opus", reasoning_effort = "xhigh" }]
 
 [agents.worker.categories.visual]
 models = [{ route = "claude-opus", reasoning_effort = "high" }]
@@ -124,6 +139,7 @@ models = [{ route = "claude-sonnet", reasoning_effort = "medium" }]
 
 [agents.worker.categories.research]
 models = [{ route = "gpt-terra", reasoning_effort = "medium" }]
+review_models = [{ route = "claude-sonnet", reasoning_effort = "high" }]
 
 [agents.reviewer]
 models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
@@ -160,6 +176,8 @@ version = 3
 
 [providers.gpt]
 type = "openai-codex"
+api_protocol = "openai-codex-responses"
+credential = { type = "keyring", service = "evorch", account = "gpt" }
 models = ["<GPT-6.3-Astra ID>", "<GPT-6.2-Sol ID>", "<GPT-6.1-Terra ID>", "<GPT-6-luna ID>"]
 default_model = "<GPT-6.2-Sol ID>"
 
@@ -189,12 +207,14 @@ models = [{ route = "deepseek-flash", reasoning_effort = "medium" }, { route = "
 
 [agents.worker]
 models = [{ route = "gpt-sol", reasoning_effort = "high" }]
+review_models = [{ route = "kimi-pro", reasoning_effort = "xhigh" }]
 
 [agents.worker.categories.quick]
 models = [{ route = "glm-53-flash", reasoning_effort = "medium" }]
 
 [agents.worker.categories.wide]
 models = [{ route = "kimi-k2", reasoning_effort = "high" }]
+review_models = [{ route = "gpt-astra", reasoning_effort = "xhigh" }]
 
 [agents.worker.categories.focused]
 models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]

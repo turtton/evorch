@@ -1,5 +1,3 @@
-.opencode/
-
 /target
 # nix build output symlinks
 /result

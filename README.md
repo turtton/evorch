@@ -18,8 +18,8 @@ it takes a while.
 
 ### 2. Register a provider
 
-1. Open **Settings** (⚙ at the bottom of the window) and go to the **Providers** tab.
-2. Click **Add**, choose a provider, then sign in or enter its API key.
+1. Open **Model Settings** from the ⚙ menu at the bottom of the window.
+2. In the **Providers** tab, add a provider and follow the on-screen sign-in or key entry.
 3. Select the models to enable, choose a default, and save.
 
 The providers that evorch supports, and how each one authenticates, are listed in
@@ -27,7 +27,7 @@ The providers that evorch supports, and how each one authenticates, are listed i
 
 ### 3. Assign models to roles
 
-Open the **Agent roles** tab and choose the model for each role. The
+In Model Settings, open the **Agent Roles** tab and choose the model for each role. The
 [model routing guide](docs/model-routing-guide.md) describes each role and suggests models.
 
 ## Features
