@@ -266,3 +266,27 @@ async fn a_panic_in_a_web_send_job_is_a_panic_of_the_tracked_task() {
     assert!(joined.unwrap_err().is_panic());
     assert!(tasks.drain().await.is_err());
 }
+
+/// What running a Web send on the blocking pool adds: one `spawn_blocking` round trip with an
+/// empty job, on a pool that has already started its threads.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measurement"]
+async fn measure_blocking_dispatch() {
+    for _ in 0..1_000 {
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    }
+    let mut nanos = Vec::new();
+    for _ in 0..10_000 {
+        let begin = Instant::now();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        nanos.push(begin.elapsed().as_nanos());
+    }
+    nanos.sort_unstable();
+    println!(
+        "MEASURE_DISPATCH n={} p50_ns={} p99_ns={} max_ns={}",
+        nanos.len(),
+        percentile(&nanos, 50),
+        percentile(&nanos, 99),
+        nanos.last().unwrap()
+    );
+}
