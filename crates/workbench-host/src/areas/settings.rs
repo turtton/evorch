@@ -24,6 +24,7 @@ pub(crate) mod initial_routing;
 pub(in crate::areas) mod operations;
 mod project_profile;
 pub mod provider_models;
+mod resident_limit;
 pub(in crate::areas) mod store;
 pub mod web_access;
 
@@ -626,7 +627,14 @@ impl SettingsArea {
     /// # Errors
     /// Only the unwired form refuses.
     pub fn snapshot(&self) -> Result<SettingsSnapshot, WorkbenchError> {
-        Ok(lock(&self.inner()?.state).snapshot.clone())
+        let inner = self.inner()?;
+        let mut snapshot = lock(&inner.state).snapshot.clone();
+        // The limit the running core uses is read when the snapshot is answered, never cached
+        // with the saved file: it changes only when a reload applies it.
+        if let Some(view) = &mut snapshot.resident_sessions {
+            view.running = inner.features.resident_session_limit();
+        }
+        Ok(snapshot)
     }
 
     /// One operation, running or finished.
@@ -739,6 +747,12 @@ impl Inner {
             }
             SettingsCommand::ResolveInitialRouting(resolve) => {
                 match self.resolve_initial_routing(resolve).await {
+                    Ok(done) => (Ok(done), None),
+                    Err((failure, written)) => (Err(failure), written),
+                }
+            }
+            SettingsCommand::SaveResidentSessionLimit(save) => {
+                match self.save_resident_session_limit(save).await {
                     Ok(done) => (Ok(done), None),
                     Err((failure, written)) => (Err(failure), written),
                 }
@@ -862,6 +876,7 @@ impl Inner {
             SettingsCommand::FetchProviderModels(fetch) => self.fetch_provider_models(fetch).await,
             SettingsCommand::PrepareInitialRouting(_) => unreachable!("handled in run"),
             SettingsCommand::ResolveInitialRouting(_) => unreachable!("handled in run"),
+            SettingsCommand::SaveResidentSessionLimit(_) => unreachable!("handled in run"),
             SettingsCommand::DeleteProvider(delete) => {
                 let store = self.store.clone();
                 let guard = self.writer.clone().lock_owned().await;

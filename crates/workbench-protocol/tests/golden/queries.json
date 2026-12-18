@@ -131,6 +131,15 @@
     },
     "type": "lanes"
   },
+  "lanes/get_thread_lane_management": {
+    "payload": {
+      "payload": {
+        "thread_id": "thr-1"
+      },
+      "type": "get_thread_lane_management"
+    },
+    "type": "lanes"
+  },
   "lifecycle/get_core_status": {
     "payload": {
       "type": "get_core_status"

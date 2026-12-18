@@ -248,14 +248,20 @@ pub(super) fn drive_cold(artifact: &ProductArtifact, exit: Exit) {
 /// The stop captures the lane and its live child without excluding any run.
 pub(super) fn drive_cancelled_child(artifact: &ProductArtifact, first: Exit) {
     assert!(matches!(first, Exit::Cold | Exit::Planned));
-    drive_exit_with(artifact, false, first, None, true, false);
+    drive_exit_with(artifact, false, first, None, true, None);
 }
 
-/// [`drive_cancelled_child`], then the restored successor is stopped cold as well. That second
-/// stop is not captured yet, with or without a cancelled child (see the ignored tests).
-pub(super) fn drive_cancelled_child_then_second_cold_stop(artifact: &ProductArtifact, first: Exit) {
+/// [`drive_cancelled_child`], then the restored successor is stopped again by `second`. The
+/// second stop captures the restored graph, the cancelled child's endpoint included, as the first
+/// did, and the lane, its lead and its live child come back a second time.
+pub(super) fn drive_cancelled_child_then_second_stop(
+    artifact: &ProductArtifact,
+    first: Exit,
+    second: Exit,
+) {
     assert!(matches!(first, Exit::Cold | Exit::Planned));
-    drive_exit_with(artifact, false, first, None, true, true);
+    assert!(matches!(second, Exit::Cold | Exit::Planned));
+    drive_exit_with(artifact, false, first, None, true, Some(second));
 }
 
 type RunParents = BTreeMap<RunId, Option<RunId>>;
@@ -523,7 +529,7 @@ fn drive_exit(
     exit: Exit,
     timings: Option<&mut Timings>,
 ) {
-    drive_exit_with(artifact, with_shell, exit, timings, false, false);
+    drive_exit_with(artifact, with_shell, exit, timings, false, None);
 }
 
 const CANCELLED_CALL: &str = "delegate-d";
@@ -535,7 +541,7 @@ fn drive_exit_with(
     exit: Exit,
     timings: Option<&mut Timings>,
     cancelled: bool,
-    second_stop: bool,
+    second_stop: Option<Exit>,
 ) {
     assert!(!(cancelled && with_shell));
     let cold = exit.is_cold();
@@ -965,6 +971,7 @@ fn drive_exit_with(
         std::path::Path::new(&format!("/proc/{pid_after}/exe")),
         &artifact.path,
     ));
+    let first_socket = successor.socket.clone();
     rt.block_on(async {
         let diagnose = || {
             format!(
@@ -1055,8 +1062,8 @@ fn drive_exit_with(
     });
     if cancelled {
         let mut product = product;
-        if second_stop {
-            // The restored lane is idle (its report reached the lead). A second cold stop must
+        if let Some(second_exit) = second_stop {
+            // The restored lane is idle (its report reached the lead). The second stop must
             // capture the restored graph, the cancelled child's endpoint included, as the first did.
             let db_path = env.config_dir().join("evorch-events.db");
             let lane_run = lane_record.root_run.clone().unwrap();
@@ -1065,21 +1072,61 @@ fn drive_exit_with(
                 .iter()
                 .map(ToString::to_string)
                 .collect();
-            assert!(product.process.signal(rustix::process::Signal::TERM));
             let first_successor = product.pid();
-            super::public_clean_stop::observe_exit(product);
-            let (second, ready) = super::public_clean_stop::boot(artifact, &env);
-            assert_ne!(second.pid(), first_successor);
+            let (second, socket) = if second_exit == Exit::Cold {
+                assert!(product.process.signal(rustix::process::Signal::TERM));
+                super::public_clean_stop::observe_exit(product);
+                let (second, ready) = super::public_clean_stop::boot(artifact, &env);
+                assert_ne!(second.pid(), first_successor);
+                (second, ready.socket)
+            } else {
+                // The public restart of a restored graph is admitted and handed off in place.
+                let admitted = rt.block_on(async {
+                    let cli = connect(&first_socket, "lane-second-cli", LocalSurface::Cli).await;
+                    let admin = RestartAdmin::new(&cli);
+                    let binding = plan_restart(
+                        &admin.targets().await.unwrap(),
+                        &TargetSelector::Current,
+                        AdminId::new("lane-second-restart").unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                    admin
+                        .send(request_restart(
+                            binding,
+                            confirm(false, true, false).unwrap(),
+                        ))
+                        .await
+                        .map(|_| cli.server_hello().instance_epoch)
+                });
+                let old_epoch = admitted.unwrap_or_else(|e| {
+                    panic!(
+                        "public restart accepts the restored lane graph: {e:?}\n{}",
+                        super::public_clean_stop::core_log(&env, first_successor)
+                    )
+                });
+                let ready = product.wait_ready_event().unwrap_or_else(|e| {
+                    panic!(
+                        "second successor Ready: {e:?}\n{}",
+                        product.process.stderr()
+                    )
+                });
+                assert_eq!(product.pid(), first_successor);
+                rt.block_on(async {
+                    let epoch = connect(&ready.socket, "lane-second-epoch", LocalSurface::Cli)
+                        .await
+                        .server_hello()
+                        .instance_epoch;
+                    assert!(epoch > old_epoch);
+                });
+                (product, ready.socket)
+            };
             assert_restart_captured(&db_path, &known, &[&root, &lane_run, &child], || {
                 super::public_clean_stop::core_log(&env, first_successor)
             });
             rt.block_on(async {
-                let desktop = connect(
-                    &ready.socket,
-                    "lane-second-successor",
-                    LocalSurface::Desktop,
-                )
-                .await;
+                let desktop =
+                    connect(&socket, "lane-second-successor", LocalSurface::Desktop).await;
                 let mut events = subscribe(&desktop).await;
                 let diagnose = || second.process.stderr();
                 phases_failing(
@@ -1157,6 +1204,7 @@ fn drive_exit_with(
     if with_shell {
         shell::assert_delivery(
             &env,
+            old_epoch.get(),
             [&lead, &lane, &worker],
             [
                 root.as_str(),

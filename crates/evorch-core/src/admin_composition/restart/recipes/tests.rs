@@ -735,6 +735,16 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         calls,
         "preparation and reservation never invoke the model"
     );
+    // Publish the restored root the way startup recovery does: fence before
+    // activation, publish after the activation ACK, then release the run.
+    let recovery_guard = f
+        .boot
+        .host
+        .lock()
+        .unwrap()
+        .service()
+        .begin_root_recovery(vec![(thread.clone(), bindings.get(&thread).unwrap())])
+        .unwrap();
     let (activated, publication) = restarted
         .activate_component(paused, authority, reservation)
         .unwrap();
@@ -744,10 +754,16 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
             .collect::<std::collections::BTreeSet<_>>(),
         [root, child].into_iter().collect()
     );
+    f.boot
+        .host
+        .lock()
+        .unwrap()
+        .service_mut()
+        .complete_root_recovery(recovery_guard);
     let mut activation_events = restarted.event_bus().subscribe();
     f.model
         .block_parent
-        .store(is_lane, std::sync::atomic::Ordering::SeqCst);
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     publication.release();
     let phase = restarted.wait(child).await.unwrap();
     loop {
@@ -759,6 +775,64 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         }
     }
     assert!(f.calls() > calls);
+    // Child completion wakes the root. Hold that actual provider turn so
+    // recollection observes a stable live run, not an intermediate snapshot.
+    f.model.parent_entered.notified().await;
+    // Restored roots are not goals and need no GUI binding. Record what both
+    // collections saw before judging either, so a failure shows the whole picture.
+    let source = HostRecipeSource {
+        runtime: restarted.clone(),
+        host: f.boot.host.clone(),
+        storage: recovery_config.clone(),
+        reader: f.source.reader.clone(),
+        writer: recovered_storage.handle(),
+        archive: f.source.archive.clone(),
+    };
+    let planned = source.collect().await;
+    let cold = source.collect_clean_stop().await;
+    let seen = format!(
+        "planned: {:?}; clean stop: {:?}",
+        planned
+            .as_ref()
+            .map(|o| o.recipes.keys().copied().collect::<Vec<_>>())
+            .map_err(|e| e.message.clone()),
+        cold.as_ref()
+            .map(|r| r.keys().copied().collect::<Vec<_>>())
+            .map_err(Clone::clone),
+    );
+    let (Ok(recollected), Ok(cold)) = (planned, cold) else {
+        panic!("{seen}");
+    };
+    assert_eq!(recollected.recipes[&root].lane, scope, "{seen}");
+    assert!(
+        [root, child].iter().all(|run| {
+            cold.get(run).is_some_and(|recipe| {
+                recipe.policy == ResumePolicy::CoreOwned && recipe.lane == scope
+            })
+        }),
+        "{seen}"
+    );
+    {
+        let host = f.boot.host.lock().unwrap();
+        let bindings = &host.service().bindings;
+        assert!(bindings.goal_projects.is_empty(), "{seen}");
+        assert_eq!(bindings.chat_runs.get(&thread), Some(&root), "{seen}");
+    }
+    // The fixture retains a separate stopped-lead manifest for disposal;
+    // check live-member preflight independently of that adopted-tx gate.
+    restarted
+        .preflight_restart_capture(&recollected.recipes)
+        .unwrap();
+    f.model
+        .block_parent
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    f.model.parent_release.add_permits(1);
+    while !matches!(
+        activation_events.recv().await.unwrap().kind,
+        EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to: AgentRunPhase::Waiting, ..
+        }) if run_id == root.to_string()
+    ) {}
     if switch_choice {
         restarted
             .send_message(root, "internal wake keeps the applied model".into())
@@ -782,45 +856,6 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         assert_eq!(input.request.reasoning_effort.as_deref(), Some("high"));
     }
     if is_lane {
-        // Child completion wakes the lane. Hold that actual provider turn so
-        // recollection observes a stable live run, not an intermediate snapshot.
-        f.model.parent_entered.notified().await;
-        // Startup also uses goal_projects as project metadata, not evidence of
-        // an actual goal. Neither this metadata nor absent GUI bindings blocks
-        // a subsequent recipe collection.
-        f.boot
-            .host
-            .lock()
-            .unwrap()
-            .service_mut()
-            .bindings
-            .goal_projects
-            .insert(thread.clone(), "project".into());
-        let source = HostRecipeSource {
-            runtime: restarted.clone(),
-            host: f.boot.host.clone(),
-            storage: recovery_config.clone(),
-            reader: f.source.reader.clone(),
-            writer: recovered_storage.handle(),
-            archive: f.source.archive.clone(),
-        };
-        let recollected = source.collect().await.unwrap();
-        assert_eq!(recollected.recipes[&root].lane, scope);
-        // The fixture retains a separate stopped-lead manifest for disposal;
-        // check live-member preflight independently of that adopted-tx gate.
-        restarted
-            .preflight_restart_capture(&recollected.recipes)
-            .unwrap();
-        f.model
-            .block_parent
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        f.model.parent_release.add_permits(1);
-        while !matches!(
-            activation_events.recv().await.unwrap().kind,
-            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-                run_id, to: AgentRunPhase::Waiting, ..
-            }) if run_id == root.to_string()
-        ) {}
         let recovered = storage::Database::open(&recovery_config).unwrap();
         assert!(
             recovered
@@ -1128,6 +1163,50 @@ async fn runtime_goal_is_not_hidden_by_plain_host_binding() {
     assert!(f.inventory().iter().find(|m| m.run == root).unwrap().goal);
     f.rejected("goal").await;
     f.shutdown().await;
+}
+
+#[tokio::test]
+async fn clean_stop_still_omits_goal_and_unbound_roots() {
+    for case in [
+        "control",
+        "submit goal",
+        "goal context",
+        "runtime goal",
+        "unbound",
+    ] {
+        let mut f = Fixture::new().await;
+        let root = f.chat().await;
+        {
+            let mut host = f.boot.host.lock().unwrap();
+            let service = host.service_mut();
+            match case {
+                "submit goal" => {
+                    service
+                        .bindings
+                        .goal_projects
+                        .insert("plain".into(), "project".into());
+                }
+                "goal context" => service.bind_goal_context("plain", "project", &root.to_string()),
+                "unbound" => service.bindings.chat_runs.clear(),
+                _ => {}
+            }
+            service.publish_lane_bindings();
+        }
+        if case == "runtime goal" {
+            f.boot
+                .runtime
+                .create_thread_goal("plain", root, "objective".into(), vec!["criterion".into()])
+                .unwrap();
+        }
+        let collected = f.source.collect_clean_stop().await.unwrap();
+        assert_eq!(collected.contains_key(&root), case == "control", "{case}");
+        match case {
+            "control" => assert_eq!(f.source.collect().await.unwrap().recipes.len(), 1),
+            "unbound" => f.rejected("binding").await,
+            _ => f.rejected("goal").await,
+        }
+        f.shutdown().await;
+    }
 }
 
 #[tokio::test]

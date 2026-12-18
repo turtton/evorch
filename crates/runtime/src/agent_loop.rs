@@ -57,6 +57,7 @@ mod stop_context;
 mod tool_calls;
 pub(crate) mod tool_catalog;
 pub(crate) mod tools_waiting;
+mod video;
 #[cfg(test)]
 mod waiting_cause_tests;
 mod wake_adoption;
@@ -202,10 +203,15 @@ fn unobserved_jobs_reminder(jobs: &[String]) -> String {
 
 pub(crate) struct LoopState {
     pub(crate) intent_activity_failed: std::sync::atomic::AtomicBool,
+    /// Whether this loop recorded a restart checkpoint itself. Any other checkpoint in its
+    /// intent came with the capture that restored it.
+    pub(crate) recorded_restart_checkpoint: std::sync::atomic::AtomicBool,
     pub(crate) clean_retired: bool,
     pub(crate) tool_descriptions: Option<crate::tool_descriptions::FrozenToolDescriptions>,
     pub(crate) recovery_waits: Vec<crate::quiesce::DurableWait>,
     pub(crate) delegate_wait_calls: Vec<crate::quiesce::DelegateWaitCall>,
+    /// Native video reading of this run (nothing of it is stored with the run).
+    pub(crate) video: video::VideoRun,
     pub(crate) foreground_completions: Vec<(RunId, crate::runtime::ForegroundCompletion)>,
     pub(crate) last_provider_input: Option<crate::quiesce::ProviderInput>,
     pub(crate) input_selection_transition: Option<crate::restore::InputSelectionTransition>,
@@ -360,6 +366,7 @@ impl LoopState {
             tool_descriptions: None,
             recovery_waits: Vec::new(),
             delegate_wait_calls: Vec::new(),
+            video: Default::default(),
             foreground_completions: Vec::new(),
             last_provider_input: None,
             input_selection_transition: None,
@@ -387,6 +394,7 @@ impl LoopState {
             mcp_lease: None,
             clean_retired: false,
             intent_activity_failed: std::sync::atomic::AtomicBool::new(false),
+            recorded_restart_checkpoint: std::sync::atomic::AtomicBool::new(false),
             inherited_mcp_snapshot: None,
             mcp_cancellation: None,
             task,
@@ -740,6 +748,7 @@ pub(crate) async fn run_agent(
     state.benchmark = benchmark;
     state.benchmark_checked = benchmark_replay;
     state.benchmark_replay = benchmark_replay;
+    state.video.benchmark = benchmark_mode;
     state.recovery_waits = recovery_waits;
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
@@ -833,6 +842,8 @@ pub(crate) async fn run_agent(
                 return;
             }
         }
+        // The sandbox the video tools run ffmpeg in is the run's own, the one its executor has.
+        let mut video_sandbox: Option<Arc<dyn sandbox::Sandbox>> = None;
         if let Some(root) = sandbox_root.clone() {
             let executor = if benchmark_mode {
                 crate::runtime::benchmark_executor(Arc::clone(&state.shared.bus), root)
@@ -916,6 +927,7 @@ pub(crate) async fn run_agent(
                     .map_err(|error| crate::RuntimeError::Sandbox {
                         detail: error.to_string(),
                     })
+                    .inspect(|(sandbox, _)| video_sandbox = Some(Arc::clone(sandbox)))
                     .and_then(|(sandbox, boundary)| {
                         crate::runtime::configured_executor(
                             Arc::clone(&state.shared.bus),
@@ -965,6 +977,17 @@ pub(crate) async fn run_agent(
                     if state.task.config.planner_scratch {
                         executor.deny_host_access();
                     }
+                    state.video.store = video_sandbox.map(|sandbox| {
+                        tools::video::VideoStore::new(
+                            &state.task.run_id.to_string(),
+                            sandbox,
+                            state
+                                .shared
+                                .runtime
+                                .upgrade()
+                                .and_then(|runtime| runtime.spawn_ledger.get().cloned()),
+                        )
+                    });
                     state.shared.executor = executor;
                     state.start_scratch_monitor();
                 }
@@ -1337,6 +1360,18 @@ pub(crate) async fn run_agent(
             }
             return;
         }
+        // Once per incarnation, a run whose history holds an older ordinary call under a
+        // reserved video name says why video reading is not offered to it. The line goes to
+        // the saved log; nothing reaches the model or a diagnostic event.
+        if providers::message::video::classify_history(&state.context.messages)
+            == providers::message::video::HistoryVideo::Unavailable
+        {
+            tracing::warn!(
+                target: crate::compose::video::UNAVAILABLE_HISTORY_LOG_TARGET,
+                run_id = %state.task.run_id,
+                "video reading is not offered in this run: its history holds an earlier call under a reserved video name"
+            );
+        }
         if completed_turn_end.is_some() {
             // The saved finished turn ended its work period before this
             // incarnation existed. Mark it now, ahead of any input the boundary
@@ -1696,6 +1731,7 @@ impl LoopState {
                 if !just_recovered {
                     let preparation_invocation = AgentInvocationContext {
                         summary_stage: Default::default(),
+                        video_history: Default::default(),
                         sdk_boundary: None,
                         btw: None,
                         attempts: None,
@@ -1906,6 +1942,7 @@ impl LoopState {
             }
             let mut invocation = AgentInvocationContext {
                 summary_stage: Default::default(),
+                video_history: Default::default(),
                 sdk_boundary: None,
                 attempts: None,
                 turn: Some(self.turn.clone()),
@@ -2119,6 +2156,7 @@ impl LoopState {
             // Every preparation above has declared its facts by now. The boundary goes to the
             // first attempt of this request only.
             invocation.sdk_boundary = self.sdk_boundary.handle(&self.task.run_id.to_string());
+            invocation.video_history = self.video.history(&self.context.messages);
             let completion = tokio::select! {
                 biased;
                 changed = self.channels.cancel_rx.changed() => {
@@ -2147,9 +2185,14 @@ impl LoopState {
             self.sdk_boundary.settle();
             invocation.sdk_boundary = None;
             recovered = None;
-            if let Some(input) =
-                invocation_model.checkpoint_provider_input(&self.task.run_id.to_string())
-            {
+            // Whether this attempt offered video reading is read off the request that went out,
+            // once: taking the input removes it from the model.
+            let provider_input =
+                invocation_model.checkpoint_provider_input(&self.task.run_id.to_string());
+            let video_declared = provider_input
+                .as_ref()
+                .is_some_and(|input| providers::message::video::declares(&input.request.tools));
+            if let Some(input) = provider_input {
                 if let Some(diagnostic) = archive_cache_diagnostic.take()
                     && let Some(previous) = &self.last_provider_input
                 {
@@ -2291,6 +2334,20 @@ impl LoopState {
                 self.finish_error(error.to_string());
                 return;
             }
+            // A reserved video call is judged before the response joins the history; a refusal
+            // leaves the history as it was, so the run goes on from a new input.
+            self.video.declared = video_declared;
+            self.video.native_calls = match video::check_response(
+                &self.context.messages,
+                &response.message,
+                video_declared,
+            ) {
+                Ok(native) => native,
+                Err(error) => {
+                    self.finish_error(video::refusal_reason(&error));
+                    return;
+                }
+            };
             // A batch the Claude Code CLI itself rejected: the provider holds it and the run
             // commits it as a pair, then releases it once (ADR 0048). Only an SDK answer can
             // carry one; the same name from any other backend is an ordinary unknown tool.

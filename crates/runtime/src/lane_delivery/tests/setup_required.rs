@@ -9,9 +9,9 @@ use integration::MANUAL_SOURCES;
 use storage::lane_delivery::{LaneRecoveryState, SETUP_REQUIRED};
 
 /// Resolves each lane's thread to its root and counts the wakes of every thread.
-struct LaneHost {
-    targets: Mutex<HashMap<String, LaneDeliveryTarget>>,
-    restores: Mutex<HashMap<String, usize>>,
+pub(super) struct LaneHost {
+    pub(super) targets: Mutex<HashMap<String, LaneDeliveryTarget>>,
+    pub(super) restores: Mutex<HashMap<String, usize>>,
 }
 impl LaneDeliveryHost for LaneHost {
     fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
@@ -43,7 +43,7 @@ impl LaneDeliveryHost for LaneHost {
     }
 }
 impl LaneHost {
-    fn wakes(&self, lane: &crate::lanes::LaneOpened) -> usize {
+    pub(super) fn wakes(&self, lane: &crate::lanes::LaneOpened) -> usize {
         self.restores
             .lock()
             .unwrap()
@@ -53,7 +53,7 @@ impl LaneHost {
     }
 }
 
-fn authority() -> RunConfig {
+pub(super) fn authority() -> RunConfig {
     RunConfig {
         conversation: true,
         ..Default::default()
@@ -62,7 +62,7 @@ fn authority() -> RunConfig {
 
 /// The lead's instruction to the lane, which leaves one pending notification for the lane's
 /// thread to deliver.
-fn queue_delivery(f: &Fixture, lead: RunId, lane: &crate::lanes::LaneOpened, key: &str) {
+pub(super) fn queue_delivery(f: &Fixture, lead: RunId, lane: &crate::lanes::LaneOpened, key: &str) {
     let revision = f
         .storage
         .handle()
@@ -86,7 +86,7 @@ fn queue_delivery(f: &Fixture, lead: RunId, lane: &crate::lanes::LaneOpened, key
         .unwrap();
 }
 
-fn pending(f: &Fixture, thread: &str) -> i64 {
+pub(super) fn pending(f: &Fixture, thread: &str) -> i64 {
     rusqlite::Connection::open(&f.config.db_path)
         .unwrap()
         .query_row(

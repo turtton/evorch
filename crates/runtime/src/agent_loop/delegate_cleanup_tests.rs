@@ -139,10 +139,12 @@ fn fixture_for_runtime(
     let mailbox = Arc::new(RunMailbox::new());
     let state = LoopState {
         intent_activity_failed: Default::default(),
+        recorded_restart_checkpoint: Default::default(),
         clean_retired: false,
         input_selection_transition: None,
         recovery_waits: Vec::new(),
         delegate_wait_calls: Vec::new(),
+        video: Default::default(),
         foreground_completions: Vec::new(),
         last_provider_input: None,
         initial_provider_reservation: None,

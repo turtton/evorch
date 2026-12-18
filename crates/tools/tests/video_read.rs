@@ -139,3 +139,61 @@ async fn a_call_made_by_another_tool_gets_no_video_access() {
     assert!(direct.content.contains("first line"));
     assert_eq!(setup.sandbox.launches.load(Ordering::SeqCst), 0);
 }
+
+fn marked(parent: Option<&str>) -> ToolExecutionContext {
+    ToolExecutionContext {
+        refuse_video: true,
+        ..context(None, parent)
+    }
+}
+
+#[tokio::test]
+async fn a_marked_plain_read_refuses_a_video_file_without_starting_anything() {
+    let setup = setup();
+    let ctx = marked(None);
+    for extension in EXTENSIONS {
+        let name = format!("clip.{extension}");
+        std::fs::write(setup.dir.path().join(&name), "first line\n").unwrap();
+        let result = read(&setup, &ctx, &name).await;
+        assert!(result.is_error, "{extension}");
+        assert!(result.video.is_none() && result.images.is_empty());
+        assert_eq!(
+            result.content,
+            format!(
+                "{name}: video cannot be read in this request; video files can be read only while the run uses a model with native video input and video reading is available for the run."
+            ),
+            "{extension}"
+        );
+    }
+    std::fs::write(setup.dir.path().join("notes.txt"), "first line\n").unwrap();
+    let text = read(&setup, &ctx, "notes.txt").await;
+    assert!(!text.is_error && text.content.contains("first line"));
+    assert_eq!(setup.sandbox.launches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_mark_reaches_neither_a_run_js_child_nor_a_direct_call() {
+    let setup = setup();
+    std::fs::write(setup.dir.path().join("clip.mp4"), "first line\n").unwrap();
+    let child = read(&setup, &marked(Some("call-parent")), "clip.mp4").await;
+    assert!(!child.is_error && child.content.contains("first line"));
+    let direct = Read
+        .execute(json!({"path": setup.dir.path().join("clip.mp4")}))
+        .await
+        .unwrap();
+    assert!(!direct.is_error && direct.content.contains("first line"));
+    assert_eq!(setup.sandbox.launches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn video_access_wins_over_the_mark() {
+    let setup = setup();
+    std::fs::write(setup.dir.path().join("clip.mp4"), "not really a video").unwrap();
+    let ctx = ToolExecutionContext {
+        refuse_video: true,
+        ..context(Some(setup.access.clone()), None)
+    };
+    let result = read(&setup, &ctx, "clip.mp4").await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.video.is_some());
+}

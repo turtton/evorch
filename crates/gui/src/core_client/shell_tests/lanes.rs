@@ -46,6 +46,12 @@ fn answer_lanes(query: &Query, detail: &serde_json::Value) -> QueryReply {
         Query::Lanes(LanesQuery::GetLane { .. }) => {
             lanes_reply(json!({"type": "lane", "payload": detail}))
         }
+        Query::Lanes(LanesQuery::GetThreadLaneManagement { thread_id }) => {
+            assert_eq!(thread_id.as_str(), "thr-4");
+            lanes_reply(json!({"type": "lane_management", "payload": {
+                "lane_id": "lane-4", "thread_id": "thr-4", "lead_thread_id": "thr-1",
+                "policy": "attached", "management_revision": "5", "lead_execution": "stopped"}}))
+        }
         Query::Lanes(LanesQuery::GetLaneClosePreview { .. }) => {
             lanes_reply(json!({"type": "lane_close_preview", "payload": {
                 "lane_id": "lane-4", "thread_id": "thr-4",
@@ -284,6 +290,45 @@ fn a_lane_threads_conversation_shows_its_card_and_continues_a_stopped_lead() {
     let chat = continued.expect("the lead is continued");
     assert_eq!(chat.thread.as_str(), "thr-1");
     assert_eq!(chat.project.as_str(), "proj-1");
+}
+
+// Given: thr-4, whose lead thr-1 is stopped, and a Continue refusal recorded for thr-1
+// When: thr-4's conversation is drawn, and again with a refusal recorded for another thread
+// Then: the card says the lead's Continue was refused, with the reason, and still offers
+//       Continue lead as before; a refusal of an unrelated thread shows nowhere
+#[test]
+fn a_refused_continue_of_the_lead_is_shown_on_the_card_which_still_offers_the_button() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.harness.get_by_label(LANE_TITLE).click();
+    screen.settle_lanes();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.continue_outcomes.insert(
+            "thr-2".into(),
+            (1, Some("the other thread's reason".into())),
+        );
+    }
+    screen.harness.run_steps(2);
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("the other thread's reason")
+            .is_none()
+    );
+
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .continue_outcomes
+            .insert("thr-1".into(), (2, Some("its SDK session ended".into())));
+    }
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Continue lead was refused: its SDK session ended");
+    let button = screen.harness.get_by_label("Continue lead");
+    assert!(!button.accesskit_node().is_disabled());
 }
 
 fn command_tag(actions: &[Action]) -> u64 {
@@ -936,5 +981,141 @@ fn the_close_badge_hover_is_short() {
     assert!(has(
         &screen,
         "closed by lead\nRecorded only \u{2014} the run was not stopped\nStill running \u{b7} a message clears it"
+    ));
+}
+
+impl Screen {
+    /// The core marks the lane's thread as a lane; the shared fixture does not.
+    fn mark_lane(&mut self, thread: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        shared
+            .cache
+            .threads
+            .get_mut(thread)
+            .expect("the thread")
+            .lane = true;
+    }
+
+    /// Picks the lane row up, carries it over `to` and releases it there.
+    fn drag_lane_to(&mut self, to: &str) {
+        let from = self.harness.get_by_label(LANE_TITLE).rect().center();
+        let to = self.harness.get_by_label(to).rect().center();
+        self.harness.hover_at(from);
+        self.harness.run_steps(2);
+        self.harness.drag_at(from);
+        self.harness.run_steps(2);
+        self.harness.hover_at(to);
+        self.harness.run_steps(2);
+        self.harness.drop_at(to);
+        self.harness.run_steps(3);
+    }
+}
+
+// Given: thr-4, a lane of the stopped lead thr-1, and thr-7, a root Orchestrator of the project
+// When: the lane row is dragged onto thr-7's row and released
+// Then: the drag read the lane's state, and the move names thr-7 and its root run at the
+//       revision read, with no confirmation
+#[test]
+fn a_lane_row_dropped_on_a_root_orchestrator_is_moved_to_it() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen.settle();
+    screen.settle_lanes();
+    screen.drag_lane_to("Migrate the lane table");
+    let (asked, others) = screen.settle_lanes();
+    assert!(asked.iter().any(|query| matches!(
+        query,
+        Query::Lanes(LanesQuery::GetThreadLaneManagement { .. })
+    )));
+    let [LanesCommand::ManageLane(manage)] = lanes_commands(&others)[..] else {
+        panic!("one lane command was expected: {}", others.len());
+    };
+    assert_eq!(manage.request.lane_id.as_str(), "lane-4");
+    assert_eq!(manage.request.expected_management_revision, Revision(5));
+    assert!(matches!(
+        &manage.request.action,
+        workbench_protocol::lane_management::LaneManagementAction::Move {
+            lead_thread_id,
+            expected_lead_root_run_id,
+            confirmed_live_lead: None,
+        } if lead_thread_id.as_str() == "thr-7" && expected_lead_root_run_id.as_str() == "run-7"
+    ));
+}
+
+// Given: the same lane
+// When: it is dropped on a thread that has not started (a refusal told in the Lanes tab),
+//       and when a drag is ended with Escape
+// Then: no command is sent; the refusal's reason is shown and Escape sends nothing
+#[test]
+fn a_lane_row_dropped_where_it_cannot_lead_says_why_and_escape_puts_it_back() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen.settle();
+    screen.settle_lanes();
+    screen.drag_lane_to("Refactor storage writer");
+    let (_, others) = screen.settle_lanes();
+    assert!(lanes_commands(&others).is_empty());
+    screen
+        .harness
+        .get_by_label("The destination has not started yet.");
+
+    let mut screen = self::screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen.settle();
+    screen.settle_lanes();
+    let from = screen.harness.get_by_label(LANE_TITLE).rect().center();
+    let to = screen
+        .harness
+        .get_by_label("Migrate the lane table")
+        .rect()
+        .center();
+    screen.harness.hover_at(from);
+    screen.harness.run_steps(2);
+    screen.harness.drag_at(from);
+    screen.harness.run_steps(2);
+    screen.harness.hover_at(to);
+    screen.harness.run_steps(2);
+    screen.harness.key_press(egui::Key::Escape);
+    screen.harness.run_steps(2);
+    screen.harness.drop_at(to);
+    screen.harness.run_steps(3);
+    let (_, others) = screen.settle_lanes();
+    assert!(lanes_commands(&others).is_empty());
+}
+
+// Given: thr-7, an archived root Orchestrator of the project, shown in the opened Archived
+//        section, and thr-4, a lane of the stopped lead thr-1 in the main section
+// When: the lane row is dragged onto the archived row and released
+// Then: the archived row is a drop target: the move names thr-7 and its root run
+#[test]
+fn a_lane_row_dropped_on_an_archived_root_orchestrator_is_moved_to_it() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .threads
+        .get_mut("thr-7")
+        .unwrap()
+        .archived = true;
+    screen.settle();
+    screen.harness.get_by_label_contains("Archived (").click();
+    screen.settle();
+    screen.settle_lanes();
+    screen.drag_lane_to("Migrate the lane table");
+    let (_, others) = screen.settle_lanes();
+    let [LanesCommand::ManageLane(manage)] = lanes_commands(&others)[..] else {
+        panic!("one lane command was expected: {}", others.len());
+    };
+    assert_eq!(manage.request.lane_id.as_str(), "lane-4");
+    assert!(matches!(
+        &manage.request.action,
+        workbench_protocol::lane_management::LaneManagementAction::Move {
+            lead_thread_id,
+            expected_lead_root_run_id,
+            confirmed_live_lead: None,
+        } if lead_thread_id.as_str() == "thr-7" && expected_lead_root_run_id.as_str() == "run-7"
     ));
 }

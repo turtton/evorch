@@ -5,7 +5,7 @@
 //!
 //! Three records that do not read from one another must agree: what C wrote (its database, read
 //! only, and the tool results its worker was given), what L accepted, and what the lead's
-//! conversation received. Nothing waits for time: C's progress is observed at the provider mock
+//! conversation received. C's progress is normally observed at the provider mock
 //! (the worker's next request arrives when its tool call has finished), L's by driving rounds of
 //! the link to their end.
 use std::collections::BTreeSet;
@@ -894,7 +894,15 @@ async fn a_question_routed_to_the_user_is_answered_after_the_cluster_restarted_a
 async fn a_lane_that_could_not_start_is_started_once_when_the_cluster_can_admit_it() {
     let mut w = World::open_with(|_| cluster_config_without_provider()).await;
     w.settle().await;
-    w.catch_up().await;
+    // Open's reply does not wait for provider admission. With no provider there is
+    // no mock request, and the subprocess's pull-only journal offers no change signal.
+    // Drive the real link until L accepts a row; the runner owns hang detection.
+    let mut poll = tokio::time::interval(std::time::Duration::from_millis(50));
+    while w.accepted().is_empty() {
+        poll.tick().await;
+        let flow = w.bridge.round(&w.binding, &mut w.link).await;
+        assert!(matches!(flow, Flow::Idle | Flow::More), "{flow:?}");
+    }
     w.core.present_all(w.lead).await;
     let journal = w.cluster.journal();
     assert_eq!(

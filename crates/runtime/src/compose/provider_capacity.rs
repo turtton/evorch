@@ -7,7 +7,14 @@
 //! One slot is one outer call into the profile's client ([`CapacityClient`]). A slot is held
 //! until the response, the failure, or the end of the stream. Waiting for a slot never turns
 //! into a provider failure, a cooldown or a fallback.
-use std::collections::BTreeMap;
+//!
+//! A profile that has both the native and the Agent SDK client (see
+//! [`config::ProviderProfileConfig::has_subscription_clients`]) hands slots out in arrival
+//! order: a waiter queues a ticket, and a returned slot is given to the head ticket under the
+//! registry lock, so nobody who arrives later (a follow-up, a new run, a prediction) overtakes it.
+//! Any other profile keeps the plain race: every returned slot wakes all waiters and the first
+//! to run takes it. Which of the two a profile gets follows the last applied configuration only.
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,19 +34,88 @@ use tokio::sync::{Notify, watch};
 #[derive(Default)]
 struct Bucket {
     limit: Option<NonZeroU32>,
+    /// Slots taken, plus slots given to a ticket whose waiter has not taken them yet.
     in_use: u32,
     wake: Arc<Notify>,
+    /// The applied configuration makes the profile SDK-capable: slots go in arrival order.
+    sdk: bool,
+    /// Tickets without a slot, in arrival order (kept in every mode; only an ordered bucket
+    /// acts on the order).
+    waiting: VecDeque<u64>,
+    /// Tickets given a slot that their waiter has not taken yet. The slot is already in `in_use`.
+    granted: BTreeSet<u64>,
+    /// After a profile stops being SDK-capable: waiting tickets up to this one still go first,
+    /// in order. `None` when no such drain is going on.
+    protect_through: Option<u64>,
 }
 
 impl Bucket {
     fn has_room(&self) -> bool {
         self.limit.is_none_or(|limit| self.in_use < limit.get())
     }
+
+    fn ordered(&self) -> bool {
+        self.sdk || self.protect_through.is_some()
+    }
+
+    /// Whether a request that has no ticket may take a slot now: nobody queued may be overtaken.
+    fn newcomer_may_take(&self) -> bool {
+        self.has_room() && (!self.ordered() || self.waiting.is_empty())
+    }
+
+    /// Gives free slots to the head tickets that must go first, in order, and ends a drain whose
+    /// protected tickets are all gone. Returns whether the waiters have to be woken. A no-op for
+    /// a bucket that is not ordered.
+    fn dispatch(&mut self) -> bool {
+        let mut woke = false;
+        while let Some(&head) = self.waiting.front()
+            && (self.sdk || self.protect_through.is_some_and(|through| head <= through))
+            && self.has_room()
+        {
+            self.waiting.pop_front();
+            self.granted.insert(head);
+            self.in_use += 1;
+            woke = true;
+        }
+        if let Some(through) = self.protect_through
+            && !self.waiting.front().is_some_and(|&head| head <= through)
+        {
+            // The drain is over: whoever waits now races again as in any other bucket.
+            self.protect_through = None;
+            woke |= self.has_room() && !self.waiting.is_empty();
+        }
+        woke
+    }
+
+    /// Applies a configuration to the bucket. `sdk` is `None` to leave the mode alone. Returns
+    /// whether the waiters have to be woken.
+    fn reconfigure(&mut self, limit: Option<NonZeroU32>, sdk: Option<bool>) -> bool {
+        let mut woke = false;
+        if self.limit != limit {
+            self.limit = limit;
+            woke = true;
+        }
+        if let Some(sdk) = sdk
+            && sdk != self.sdk
+        {
+            self.sdk = sdk;
+            // Becoming SDK-capable keeps the waiting order as it is. Leaving it protects exactly
+            // the tickets that wait now.
+            self.protect_through = if sdk {
+                None
+            } else {
+                self.waiting.back().copied()
+            };
+            woke = true;
+        }
+        self.dispatch() | woke
+    }
 }
 
 #[derive(Default)]
 struct State {
     buckets: BTreeMap<String, Bucket>,
+    next_ticket: u64,
     /// Runs whose Agent request is blocked on a slot right now, with how many requests.
     waiting: BTreeMap<String, usize>,
     /// Runs whose first request is held back by their profile's quota stop, with that profile.
@@ -152,17 +228,28 @@ impl ProviderCapacity {
         capacity
     }
 
-    /// Replaces every limit with the one `config` declares. A profile the config no longer
-    /// has becomes unlimited, but its bucket and its in-flight count stay, so a profile that
-    /// is removed and added again never splits its count. Work in flight is never cut: a
-    /// lowered limit only holds back new slots until the count is under it.
+    /// Replaces every limit with the one `config` declares, and with it whether the profile is
+    /// SDK-capable (its slots then go in arrival order). A profile the config no longer
+    /// has becomes unlimited and not SDK-capable, but its bucket and its in-flight count stay,
+    /// so a profile that is removed and added again never splits its count. Work in flight is
+    /// never cut: a lowered limit only holds back new slots until the count is under it. Those
+    /// who already wait on a profile that stops being SDK-capable, or loses its limit, still get
+    /// their slots first and in order. All buckets change in one step.
     pub fn apply_config(&self, config: &config::Config) {
-        let limits: BTreeMap<String, Option<NonZeroU32>> = config
+        let entries: BTreeMap<String, (Option<NonZeroU32>, Option<bool>)> = config
             .providers
             .iter()
-            .map(|(name, profile)| (name.clone(), profile.max_concurrent_requests))
+            .map(|(name, profile)| {
+                (
+                    name.clone(),
+                    (
+                        profile.max_concurrent_requests,
+                        Some(profile.has_subscription_clients()),
+                    ),
+                )
+            })
             .collect();
-        self.apply_limits(&limits);
+        self.apply_buckets(&entries, Some(false));
         self.apply_stop_rules(config);
     }
 
@@ -282,14 +369,15 @@ impl ProviderCapacity {
         self.shared.quota_waiting_changed.subscribe()
     }
 
-    /// Whether `profile` has a free slot. Nothing is reserved.
+    /// Whether a request that arrives now could take a slot of `profile`: one is free and, in a
+    /// bucket that hands slots out in order, nobody is queued ahead. Nothing is reserved.
     #[must_use]
     pub fn has_room(&self, profile: &str) -> bool {
         self.shared
             .lock()
             .buckets
             .get(profile)
-            .is_none_or(Bucket::has_room)
+            .is_none_or(Bucket::newcomer_may_take)
     }
 
     /// Whether a new run chooses its first member among the chain's, rather than taking the
@@ -314,19 +402,36 @@ impl ProviderCapacity {
         )]));
     }
 
+    /// Applies the limits only, leaving every mode as it is.
+    #[cfg(test)]
     fn apply_limits(&self, limits: &BTreeMap<String, Option<NonZeroU32>>) {
+        let entries: BTreeMap<_, _> = limits
+            .iter()
+            .map(|(name, limit)| (name.clone(), (*limit, None)))
+            .collect();
+        self.apply_buckets(&entries, None);
+    }
+
+    /// Changes the limit and, with `Some`, the mode of every bucket in one lock section, so
+    /// nobody sees half of a configuration. `entries` maps a profile to its limit and mode
+    /// (`None` keeps the mode); a bucket not in `entries` becomes unlimited and gets `absent` as
+    /// its mode (`None` keeps it). The buckets to wake are woken after the lock is released.
+    fn apply_buckets(
+        &self,
+        entries: &BTreeMap<String, (Option<NonZeroU32>, Option<bool>)>,
+        absent: Option<bool>,
+    ) {
         let mut woken = Vec::new();
         {
             let mut state = self.shared.lock();
             for (name, bucket) in &mut state.buckets {
-                if !limits.contains_key(name) && bucket.limit.take().is_some() {
+                if !entries.contains_key(name) && bucket.reconfigure(None, absent) {
                     woken.push(Arc::clone(&bucket.wake));
                 }
             }
-            for (name, limit) in limits {
+            for (name, (limit, sdk)) in entries {
                 let bucket = state.buckets.entry(name.clone()).or_default();
-                if bucket.limit != *limit {
-                    bucket.limit = *limit;
+                if bucket.reconfigure(*limit, *sdk) {
                     woken.push(Arc::clone(&bucket.wake));
                 }
             }
@@ -352,12 +457,13 @@ impl ProviderCapacity {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
 
-    /// Takes a slot of `profile` if one is free. The check and the count change are one step.
+    /// Takes a slot of `profile` if one is free and nobody queued is overtaken. The check and
+    /// the count change are one step.
     #[must_use]
     pub fn try_acquire(&self, profile: &str) -> Option<CapacityGuard> {
         let mut state = self.shared.lock();
         let bucket = state.buckets.entry(profile.to_owned()).or_default();
-        bucket.has_room().then(|| {
+        bucket.newcomer_may_take().then(|| {
             bucket.in_use += 1;
             self.guard(profile)
         })
@@ -378,6 +484,7 @@ impl ProviderCapacity {
         report: Option<WaitReport<'_>>,
     ) -> CapacityGuard {
         let mut registration = None;
+        let mut ticket: Option<Ticket<'_>> = None;
         loop {
             let wake = {
                 let mut state = self.shared.lock();
@@ -386,14 +493,67 @@ impl ProviderCapacity {
             // Subscribed before the check: a slot returned in between wakes this very wait.
             let mut notified = std::pin::pin!(wake.notified());
             notified.as_mut().enable();
-            if let Some(guard) = self.try_acquire(profile) {
-                return guard;
+            if self.take_or_queue(profile, &mut ticket) {
+                return self.guard(profile);
             }
             if registration.is_none() {
                 registration = report.map(|report| WaitRegistration::begin(self, report));
             }
             notified.await;
         }
+    }
+
+    /// One look at the bucket for a request that waits for a slot, under the lock. Takes the
+    /// slot (true) when a newcomer may, when the ticket was given one, or, in a bucket that is
+    /// not ordered, when one is free. Otherwise the request queues, once, with a ticket.
+    fn take_or_queue<'a>(&'a self, profile: &'a str, ticket: &mut Option<Ticket<'a>>) -> bool {
+        let mut guard = self.shared.lock();
+        let state = &mut *guard;
+        let bucket = state.buckets.entry(profile.to_owned()).or_default();
+        let mut woken = None;
+        let taken = 'look: {
+            let id = match ticket.as_ref() {
+                Some(ticket) => ticket.id,
+                None => {
+                    if bucket.newcomer_may_take() {
+                        bucket.in_use += 1;
+                        break 'look true;
+                    }
+                    let id = state.next_ticket;
+                    state.next_ticket += 1;
+                    bucket.waiting.push_back(id);
+                    if bucket.dispatch() {
+                        woken = Some(Arc::clone(&bucket.wake));
+                    }
+                    *ticket = Some(Ticket {
+                        capacity: self,
+                        profile,
+                        id,
+                        settled: false,
+                    });
+                    id
+                }
+            };
+            let settled = if bucket.granted.remove(&id) {
+                true
+            } else if !bucket.ordered() && bucket.has_room() {
+                bucket.waiting.retain(|&waiting| waiting != id);
+                bucket.in_use += 1;
+                true
+            } else {
+                false
+            };
+            if settled && let Some(ticket) = ticket.as_mut() {
+                // A field write under the lock: the ticket is dropped only after it is released.
+                ticket.settled = true;
+            }
+            settled
+        };
+        drop(guard);
+        if let Some(wake) = woken {
+            wake.notify_waiters();
+        }
+        taken
     }
 
     /// Whether an Agent request of `run_id` is blocked on a slot.
@@ -411,6 +571,19 @@ impl ProviderCapacity {
         shared.waiting.contains_key(run_id) || shared.quota_waiting.contains_key(run_id)
     }
 
+    /// Whether `profile` hands its slots out in arrival order now: it is SDK-capable by the
+    /// applied configuration, or still serves the waiters it had when it stopped being so.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn serves_in_order(&self, profile: &str) -> bool {
+        self.shared
+            .lock()
+            .buckets
+            .get(profile)
+            .is_some_and(Bucket::ordered)
+    }
+
     /// Slots of `profile` in use now.
     #[doc(hidden)]
     #[must_use]
@@ -420,6 +593,42 @@ impl ProviderCapacity {
             .buckets
             .get(profile)
             .map_or(0, |bucket| bucket.in_use)
+    }
+}
+
+/// A waiter's place in the queue of its bucket. Dropping it before the slot is taken takes the
+/// waiter out again; if the slot was already given, the slot is returned.
+struct Ticket<'a> {
+    capacity: &'a ProviderCapacity,
+    profile: &'a str,
+    id: u64,
+    /// Set under the lock when the waiter took its slot.
+    settled: bool,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let wake = {
+            let mut state = self.capacity.shared.lock();
+            let Some(bucket) = state.buckets.get_mut(self.profile) else {
+                return;
+            };
+            if bucket.granted.remove(&self.id) {
+                // A given slot nobody took is returned like any other.
+                bucket.in_use = bucket.in_use.saturating_sub(1);
+                bucket.dispatch();
+                Some(Arc::clone(&bucket.wake))
+            } else {
+                bucket.waiting.retain(|&waiting| waiting != self.id);
+                bucket.dispatch().then(|| Arc::clone(&bucket.wake))
+            }
+        };
+        if let Some(wake) = wake {
+            wake.notify_waiters();
+        }
     }
 }
 
@@ -442,6 +651,7 @@ impl Drop for CapacityGuard {
             let mut state = self.capacity.shared.lock();
             state.buckets.get_mut(&self.profile).map(|bucket| {
                 bucket.in_use = bucket.in_use.saturating_sub(1);
+                bucket.dispatch();
                 Arc::clone(&bucket.wake)
             })
         };
@@ -891,6 +1101,9 @@ impl ProviderClient for CapacityClient {
 }
 
 #[cfg(test)]
+mod fifo_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1159,7 +1372,7 @@ mod tests {
         )
     }
 
-    fn request() -> ChatRequest {
+    pub(super) fn request() -> ChatRequest {
         ChatRequest {
             sdk_boundary: None,
             responses_replay: None,
@@ -1177,7 +1390,7 @@ mod tests {
         }
     }
 
-    fn response() -> ChatResponse {
+    pub(super) fn response() -> ChatResponse {
         ChatResponse {
             message: providers::Message {
                 role: providers::Role::Assistant,

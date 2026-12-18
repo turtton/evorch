@@ -51,6 +51,44 @@ struct Reload {
     /// The configuration the hook composed from: the file as the hook reads it
     /// when it gets going again after being held.
     composed: Mutex<Vec<String>>,
+    /// The limit on resident SDK sessions the running core uses: set from the configuration a
+    /// hook that succeeded composed (the real hook applies it only then), or by a test directly.
+    running: std::sync::atomic::AtomicU32,
+}
+
+/// The running core as far as the settings area asks it: only the resident session limit.
+struct ResidentRuntime(Arc<Reload>);
+
+impl workbench_host::areas::settings::feature_options::FeatureRuntime for ResidentRuntime {
+    fn pull_requests(&self) -> Option<config::PullRequestsConfig> {
+        None
+    }
+
+    fn apply_pull_requests(&self, _: config::PullRequestsConfig) -> Result<(), String> {
+        Err("pull request tracking has not started in this core".into())
+    }
+
+    fn web_tools_enabled(&self) -> Option<bool> {
+        None
+    }
+
+    fn set_web_tools_enabled(&self, _: bool) {}
+
+    fn sandbox_escalation(&self) -> Option<(config::EscalationApproval, bool)> {
+        None
+    }
+
+    fn apply_sandbox_escalation(
+        &self,
+        _: config::EscalationApproval,
+        _: bool,
+    ) -> Result<(), String> {
+        Err("no running escalation policy".into())
+    }
+
+    fn resident_session_limit(&self) -> Option<u32> {
+        Some(self.0.running.load(Ordering::SeqCst))
+    }
 }
 
 struct Fixture {
@@ -79,6 +117,9 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), initial).unwrap();
         let reload = Arc::new(Reload::default());
+        reload
+            .running
+            .store(config::DEFAULT_MAX_RESIDENT_SESSIONS, Ordering::SeqCst);
         let hook = reload.clone();
         let config_path = dir.path().join("config.toml");
         let reload_models: workbench_host::areas::ReloadModels = Arc::new(move || {
@@ -100,6 +141,18 @@ impl Fixture {
                     reason
                 });
             }
+            let text = hook
+                .composed
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default();
+            if let Ok(limit) = config::Config::load_standalone_text(&text)
+                .and_then(|config| config.resident_session_limit())
+            {
+                hook.running.store(limit, Ordering::SeqCst);
+            }
             Ok(())
         });
         let service = CommandService::new(common::runtime(), tokio::runtime::Handle::current());
@@ -111,7 +164,7 @@ impl Fixture {
             reload_models,
             tasks: AreaTasks::new(tokio::runtime::Handle::current()),
             source,
-            features: Arc::new(workbench_host::areas::settings::feature_options::Unwired),
+            features: Arc::new(ResidentRuntime(reload.clone())),
             model_fetch,
         });
         let host = host.with_areas(Areas {
@@ -1530,6 +1583,9 @@ async fn the_request_cap_is_written_read_back_and_removed() {
 
 #[path = "settings_save/request_limit.rs"]
 mod request_limit;
+
+#[path = "settings_save/resident_limit.rs"]
+mod resident_limit;
 
 #[path = "settings_save/stop_rule.rs"]
 mod stop_rule;

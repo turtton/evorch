@@ -1134,34 +1134,49 @@ pub async fn product_member_summary_ignores_what_the_copy_holds_of_the_input(swa
             before.len() + 1,
             0,
             "third question",
-            "SWAPPED-IN-THE-COPY",
+            "SWAPPED-IN-TXT",
         ),
         Swap::Result => (
             read_it.as_str(),
             before.len() + 2,
             1,
             "contents of a.txt",
-            "SWAPPED-IN-THE-COPY",
+            "SWAPPED-IN-COPY!!",
         ),
     };
     rig.mock.rate_limit_response(refused_ordinal);
     rig.mock.hold_response(refused_ordinal);
     rig.runtime.send_message(run, latest.into()).unwrap();
     rig.mock.wait_requests(refused_ordinal).await;
-    let started = std::time::Instant::now();
-    let held = loop {
-        let text = std::fs::read_to_string(&path).unwrap();
-        if text.contains(from) || started.elapsed().as_secs() > 15 {
-            break text;
+    // Holding the HTTP response does not stop the CLI appending to its JSONL file.
+    // The text can already be visible halfway through a line. Watch before reading,
+    // and overwrite only equal-length spans so a concurrent append is never lost.
+    tokio::task::spawn_blocking(move || {
+        use rustix::fs::inotify;
+        use std::os::unix::fs::FileExt;
+
+        assert_eq!(from.len(), to.len());
+        let fd = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&fd, &path, inotify::WatchFlags::MODIFY).unwrap();
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut changes = inotify::Reader::new(fd, &mut buffer);
+        loop {
+            let bytes = std::fs::read(&path).unwrap();
+            if let Some(end) = bytes.iter().rposition(|&b| b == b'\n') {
+                let complete = std::str::from_utf8(&bytes[..end]).unwrap();
+                if complete.contains(from) {
+                    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    for (offset, _) in complete.match_indices(from) {
+                        file.write_all_at(to.as_bytes(), offset as u64).unwrap();
+                    }
+                    break;
+                }
+            }
+            changes.next().unwrap();
         }
-        tokio::task::yield_now().await;
-    };
-    assert!(
-        held.contains(from),
-        "the copy holds the text that is replaced"
-    );
-    let altered = held.replace(from, to);
-    std::fs::write(&path, altered).unwrap();
+    })
+    .await
+    .unwrap();
     rig.mock.release();
     assert_eq!(
         next_settled_phase(&mut events, run).await,

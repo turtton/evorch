@@ -89,6 +89,7 @@ fn results<'a>(request: &'a Value, call: &str) -> Vec<&'a str> {
 
 pub(super) fn assert_delivery(
     env: &IsolatedEnv,
+    first_epoch: u64,
     [lead, lane, worker]: [&MockProvider; 3],
     [root, lane_run, child]: [&str; 3],
 ) {
@@ -100,6 +101,11 @@ pub(super) fn assert_delivery(
     let manifest = db.recovery_manifests().unwrap();
     let parent = manifest
         .into_iter()
+        .filter(|loaded| {
+            db.restart_for_manifest(&loaded.manifest_id)
+                .unwrap()
+                .is_some_and(|restart| restart.metadata.old_epoch == first_epoch)
+        })
         .filter_map(|m| m.record.ok())
         .flat_map(|r| r.members)
         .map(|m| {

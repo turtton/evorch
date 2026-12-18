@@ -50,6 +50,7 @@ async fn preferred_unknown_model_preserves_tools_on_the_wire() {
         .complete_streaming(
             &AgentInvocationContext {
                 summary_stage: Default::default(),
+                video_history: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,

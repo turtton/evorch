@@ -331,6 +331,7 @@ const WITHDRAW_HOVER: &str = "Withdraw \u{2014} Remove it from the queue";
 const EDIT_HOVER: &str = "Edit \u{2014} Take this follow-up back and put its text in the composer";
 const RESTORE_HOVER: &str = "Restore \u{2014} Copy the text to the composer";
 const RESTORE_UNKNOWN_HOVER: &str = "Restore \u{2014} Copy the text to the composer. It may already have reached the agent: sending it again can duplicate it.";
+const NOT_DELIVERED: &str = "Not delivered \u{2014} the intake could not be verified";
 const READ_AGAIN: &str = "Read the queued inputs again";
 
 /// The side of an icon button of a row.
@@ -384,18 +385,26 @@ fn row(
         .filter(|busy| busy.submission == receipt.submission_id);
     let accepted = receipt.state == InputReceiptState::Accepted;
     let withdrawable = accepted.then_some(receipt.run.as_ref()).flatten();
+    // A refused input whose words the core does not hold has nothing to restore.
+    let restorable = receipt.not_delivered.is_none() || receipt.preview.is_some();
     let icons = match busy {
         Some(_) => 0,
         None if withdrawable.is_some() => 2,
-        None if !accepted => 1,
+        None if !accepted && restorable => 1,
         None => 0,
     };
     let state = |ui: &mut Ui| {
         let (icon, text, color) = match receipt.state {
             InputReceiptState::Accepted => (icons::QUEUE, "Queued follow-up", palette().TEXT_MUTED),
-            InputReceiptState::Dropped => {
-                (icons::WARNING, "Follow-up dropped", palette().WARNING_FG)
-            }
+            InputReceiptState::Dropped => (
+                icons::WARNING,
+                if receipt.not_delivered.is_some() {
+                    NOT_DELIVERED
+                } else {
+                    "Follow-up dropped"
+                },
+                palette().WARNING_FG,
+            ),
             _ => (
                 icons::QUESTION,
                 "Follow-up state unknown",
@@ -457,7 +466,7 @@ fn row(
             if edit_button(ui, edit, editable && free, editable) {
                 pressed = start(Kind::Edit);
             }
-        } else if !accepted {
+        } else if !accepted && restorable {
             let hover = if receipt.state == InputReceiptState::Unknown {
                 RESTORE_UNKNOWN_HOVER
             } else {

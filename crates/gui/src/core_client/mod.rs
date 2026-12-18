@@ -144,6 +144,12 @@ pub struct Shared {
     /// Counts the attachment operations of each thread's composer (see `touch_attachments`).
     pub attachment_epochs: BTreeMap<String, u64>,
     pub outcome_unknown: std::collections::BTreeSet<String>,
+    /// What the latest settled Continue or message of each thread came to in this window, by the
+    /// order it was issued in: the number, and the core's refusal when it refused. Not saved, and
+    /// not cleared by a session read. Only the desktop fills it (see `Pending::Command`).
+    pub continue_outcomes: BTreeMap<String, (u64, Option<String>)>,
+    /// The number the last such command was issued with.
+    continue_issued: u64,
     pub connected: bool,
     pub status: String,
     /// The reason the core refused a Stop, kept across the session read that follows it so the
@@ -221,6 +227,27 @@ fn set_sync_state(ctx: &egui::Context, syncing: bool, shown: bool) {
 }
 
 impl Shared {
+    /// The number a Continue or message is issued with: later commands have larger ones.
+    fn next_continue_issue(&mut self) -> u64 {
+        self.continue_issued += 1;
+        self.continue_issued
+    }
+
+    /// Records what the command issued as `issued` came to for `thread`: `refusal` is the core's
+    /// reason, `None` when it accepted. A result that settles late does not replace one of a
+    /// command issued after it.
+    pub(crate) fn settle_continue(&mut self, thread: &str, issued: u64, refusal: Option<String>) {
+        if self
+            .continue_outcomes
+            .get(thread)
+            .is_some_and(|(latest, _)| *latest > issued)
+        {
+            return;
+        }
+        self.continue_outcomes
+            .insert(thread.to_owned(), (issued, refusal));
+    }
+
     /// The first message of the new conversation `thread` was refused for good. The new
     /// conversation's screen has no bubble to show it in, so its words go back to the composer (after
     /// what the person typed there since, as Restore to composer does), where they can be sent again.
@@ -1324,8 +1351,14 @@ fn apply_frame(
         enqueue(tx, shared, Action::Feature(action));
     }
     for intent in frame.lanes {
-        // A confirmation chosen from a thread's menu is drawn by the Lanes tab.
-        if matches!(intent, features::lanes::LaneIntent::Close { .. }) {
+        // A confirmation chosen from a thread's menu, and what came of a lane dropped on a lead
+        // (its confirmation or its refusal), is drawn by the Lanes tab.
+        if matches!(
+            intent,
+            features::lanes::LaneIntent::Close { .. }
+                | features::lanes::LaneIntent::Drop { .. }
+                | features::lanes::LaneIntent::DropRefused { .. }
+        ) {
             shared.features.reveal(features::FeatureId::Lanes);
         }
         if let Some(lanes) = shared.features.lanes_mut() {
@@ -2181,6 +2214,7 @@ impl CoreClientScreen {
                     now: wall_now,
                     branching: &s.branching,
                     web_outbox: &s.web_outbox,
+                    continue_outcomes: &s.continue_outcomes,
                     syncing: syncing_now,
                     sync_shown,
                 },

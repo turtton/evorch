@@ -142,6 +142,8 @@ pub(super) enum CreateError {
     DefaultChanged,
     /// The thread exists and is not a reservation this request can be a retry of.
     Conflict,
+    /// Another writer holds the sidebar lock right now; the same request may be sent again.
+    Busy,
     Other(String),
 }
 
@@ -159,6 +161,11 @@ impl CreateError {
                 ErrorCode::Conflict,
                 "the conversation already exists with another review setting",
                 RetryAdvice::AfterResync,
+            ),
+            Self::Busy => WorkbenchError::new(
+                ErrorCode::Busy,
+                "the shared sidebar is being saved; send again",
+                RetryAdvice::SameRequest,
             ),
             Self::Other(reason) => internal(&reason),
         }

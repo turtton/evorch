@@ -141,6 +141,10 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+fn may_contain_diagnostic_producer(source: &str) -> bool {
+    source.contains("DiagnosticEvent {") || source.contains("emit")
+}
+
 fn production_sources() -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
     for krate in fs::read_dir(repo_root().join("crates")).unwrap().flatten() {
@@ -152,9 +156,15 @@ fn production_sources() -> Vec<(PathBuf, String)> {
     files.sort();
     files
         .into_iter()
-        .map(|path| {
-            let source = without_test_items(&fs::read_to_string(&path).unwrap());
-            (path, source)
+        .filter_map(|path| {
+            let raw_source = fs::read_to_string(&path).unwrap();
+            // Removing cfg(test) items can join text into a producer marker.
+            if !may_contain_diagnostic_producer(&raw_source) && !raw_source.contains("#[cfg(test)]")
+            {
+                return None;
+            }
+            let source = without_test_items(&raw_source);
+            may_contain_diagnostic_producer(&source).then_some((path, source))
         })
         .collect()
 }

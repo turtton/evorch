@@ -74,6 +74,16 @@ pub(crate) struct RestoredState {
     pub(crate) cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
 }
 
+/// What the saved raw history of a restored run says about offering it video reading. A run
+/// that has no saved history yet is eligible.
+pub(crate) fn video_history_of(
+    state: Option<&RestoredState>,
+) -> providers::message::video::HistoryVideo {
+    state.map_or(providers::message::video::HistoryVideo::Eligible, |state| {
+        providers::message::video::classify_history(&state.messages)
+    })
+}
+
 impl RestoredState {
     pub(crate) fn attach_to(
         self,
@@ -1038,6 +1048,13 @@ fn write_snapshot_gated(
         runtime.execution_hook(crate::runtime::HookPoint::SnapshotCommitted, &execution);
     }
     let reference = crate::checkpoint::SnapshotReference::RunContext { receipt };
+    // A committed terminal snapshot ends the restart boundary this run inherited with its
+    // restore. A checkpoint the loop recorded itself stays: the restart that asked for it
+    // judges the run as before.
+    let retire_inherited_checkpoint = matches!(terminal_phase, "Done" | "Error" | "Stopped")
+        && !state
+            .recorded_restart_checkpoint
+            .load(std::sync::atomic::Ordering::Acquire);
     runtime
         .shared
         .quiesce
@@ -1051,6 +1068,9 @@ fn write_snapshot_gated(
                     .inputs
                     .retain(|input| !state.consumed_intent_inputs.contains(&input.id));
                 intent.snapshot = Some(reference.clone());
+                if retire_inherited_checkpoint {
+                    intent.checkpoint = None;
+                }
                 intent.tool_intent = descriptor.interrupted_tool_calls.clone();
                 intent.provider_input = state.last_provider_input.clone();
                 intent.boundary_pending = state.boundary_pending;
@@ -1104,6 +1124,11 @@ fn interrupted_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToo
 }
 
 fn tool_may_have_side_effects(executor: &tools::ToolExecutor, name: &str) -> bool {
+    // A reserved video call only reads a video the run already holds, and an older build ran
+    // one under that name as an unknown tool: neither changed anything.
+    if providers::message::video::is_reserved_name(name) {
+        return false;
+    }
     if let Some(permissions) = executor.tool_permissions(name) {
         return permissions.fs_write || permissions.process_spawn || permissions.network;
     }
@@ -1160,6 +1185,21 @@ fn cancelled_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToolC
 mod tests {
     use super::safe_context_end;
     use providers::{ContentBlock, Message, Role, ToolResultContent};
+
+    #[test]
+    fn an_unfinished_reserved_video_call_has_no_side_effects_and_a_real_tool_may() {
+        let executor = tools::ToolExecutor::new(std::sync::Arc::new(event_bus::EventBus::new(8)));
+        for name in [
+            providers::message::video::READ_CALL,
+            providers::message::video::METADATA_CALL,
+        ] {
+            assert!(
+                !super::tool_may_have_side_effects(&executor, name),
+                "{name}"
+            );
+        }
+        assert!(super::tool_may_have_side_effects(&executor, "mystery_tool"));
+    }
 
     #[test]
     fn an_intake_marker_of_an_earlier_layout_restores_as_the_legacy_one_and_never_fails_the_run() {

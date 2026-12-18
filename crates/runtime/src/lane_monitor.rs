@@ -478,10 +478,20 @@ impl AgentRuntime {
         target: &LaneDeliveryTarget,
         claim: &LaneDeliveryClaim,
         at_ns: i64,
+        refusal: Option<&str>,
     ) {
         let Ok(store) = self.delivery_store() else {
             return;
         };
+        let summary = refusal.map_or_else(
+            || "Runtime recovery failed; inspect the run diagnostic.".to_owned(),
+            |refusal| {
+                storage::lane_delivery::restore_refused_summary(
+                    &target.root_run_id.to_string(),
+                    refusal,
+                )
+            },
+        );
         for notice in &claim.notifications {
             let LaneNotificationKind::Nudge { episode_id } = &notice.kind else {
                 continue;
@@ -538,7 +548,7 @@ impl AgentRuntime {
                         expected_report_seq: lane.latest_report_seq,
                         report: event_bus::LaneReportInput {
                             status: LaneStatus::Failed,
-                            summary: "Runtime recovery failed; inspect the run diagnostic.".into(),
+                            summary: summary.clone(),
                             artifact_refs: vec![],
                             artifact_revision: None,
                             failure_episode: Some(failed.episode_id),

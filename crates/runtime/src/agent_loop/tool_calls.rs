@@ -14,7 +14,7 @@ use serde_json::Value;
 use tools::executor::PreparedToolCall;
 use tools::{ToolExecutionContext, ToolExecutionMode, ToolResult};
 
-use super::LoopState;
+use super::{LoopState, video};
 use crate::escalation::detector::{
     EscalationDetector, ToolErrorClass, ToolObservation, patch_rewrite_paths,
 };
@@ -683,6 +683,9 @@ enum ReadyCall {
         joined: Option<lifecycle::JoinedToolTask>,
     },
     UnprovenShutdown(ToolResult),
+    /// A reserved native video call the run confirmed; it runs through the run's video
+    /// access and never through the executor or the policy of a tool.
+    NativeVideo,
 }
 
 impl ReadyCall {
@@ -803,6 +806,9 @@ impl LoopState {
                 .iter()
                 .map(|(id, name, _)| (id.as_str(), name.as_str())),
         );
+        // One access serves the batch: the model's own reads and its native calls spend the
+        // same data URL budget.
+        let video_access = self.video.access(&self.context.messages);
         let ctx = ToolExecutionContext {
             run_id: self.task.run_id.to_string(),
             thread_id: self.thread_id.clone(),
@@ -818,7 +824,10 @@ impl LoopState {
             file_access_observer: self.file_touch.as_ref().map(|tracking| tracking.observer()),
             browser_upload_approval: None,
             file_scope: tools::file_scope::FileScope::default(),
-            video: None,
+            // A run that was offered video reading lets its `read` open a video; any other
+            // run refuses a video `read` the model makes, with a reason.
+            video: video_access.clone().filter(|_| self.video.declared),
+            refuse_video: !self.video.declared && !self.video.benchmark,
         };
         if self.stop_for_run_js_unconfirmed() {
             return false;
@@ -918,7 +927,12 @@ impl LoopState {
                             .map_err(|error| error.to_string())
                     });
                 }
-                let validation = if local {
+                // A confirmed native call is none of the tools the executor knows.
+                let native = self.video.is_native(&id, &name);
+                if native {
+                    permission = Ok(());
+                }
+                let validation = if local || native {
                     None
                 } else {
                     Some(self.shared.executor.validate_call(
@@ -948,6 +962,7 @@ impl LoopState {
                 let ready = match permission {
                     Err(error) => ReadyCall::Rejected(ToolResult::error(error)),
                     Ok(()) => match validation {
+                        None if self.video.is_native(&id, &name) => ReadyCall::NativeVideo,
                         None => ReadyCall::Local,
                         Some(Err(error)) => ReadyCall::Invalid(error),
                         Some(Ok(call)) => match self.gate_network_tool(&name, &id, &input).await {
@@ -1388,7 +1403,7 @@ impl LoopState {
                         self.record_skipped_lifecycle_call(id, &name, reason);
                         continue;
                     }
-                    if matches!(ready, ReadyCall::Local)
+                    if matches!(ready, ReadyCall::Local | ReadyCall::NativeVideo)
                         && self.interrupted().is_none()
                         && let Some(reason) = self
                             .active_lifecycle_interrupt()
@@ -1401,7 +1416,7 @@ impl LoopState {
                     if !reports_progress {
                         self.identical_calls.end_stalled();
                     }
-                    if matches!(&ready, ReadyCall::Local) {
+                    if matches!(&ready, ReadyCall::Local | ReadyCall::NativeVideo) {
                         #[cfg(test)]
                         self.tool_mutation_hook(HookPoint::BeforeLocalToolValidation);
                         let validation = self.validate_execution_mutation().await;
@@ -1430,7 +1445,10 @@ impl LoopState {
                     }
                     let observed = matches!(
                         &ready,
-                        ReadyCall::Executed(_) | ReadyCall::Failed(_) | ReadyCall::Invalid(_)
+                        ReadyCall::Executed(_)
+                            | ReadyCall::Failed(_)
+                            | ReadyCall::Invalid(_)
+                            | ReadyCall::NativeVideo
                     );
                     let typed_error_class = match &ready {
                         ReadyCall::Failed(error) | ReadyCall::Invalid(error) => {
@@ -1455,6 +1473,16 @@ impl LoopState {
                         ToolResult::error(error.agent_message())
                     } else if name == crate::conversation_plan::RETIRED_TODO_TOOL {
                         ToolResult::error(crate::conversation_plan::RETIRED_TODO_WRITE)
+                    } else if matches!(ready, ReadyCall::NativeVideo) {
+                        let mut cancel = self.channels.cancel_rx.clone();
+                        video::execute_native_until_interrupted(
+                            &mut cancel,
+                            video_access.as_ref(),
+                            &id,
+                            &name,
+                            &input,
+                        )
+                        .await
                     } else if let Err(error) = self.policy.authorize(&name) {
                         ToolResult::error(error.to_string())
                     } else if is_meta_op(&name) {

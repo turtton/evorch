@@ -66,6 +66,7 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
         .complete(
             &AgentInvocationContext {
                 summary_stage: Default::default(),
+                video_history: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
@@ -116,10 +117,19 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
     assert_eq!(requests[0].body["tools"][0]["function"]["name"], "read");
 }
 
-/// The history the model saw on the turn after a call to `name` that nothing offers.
+/// What one real run did after its model answered with a call to a tool nothing offers.
+struct CallOutcome {
+    phase: event_bus::AgentRunPhase,
+    /// The reason the run's state change to its end carried.
+    reason: Option<String>,
+    tools_started: usize,
+    /// The `messages` of every Chat Completions HTTP body the run sent.
+    bodies: Vec<serde_json::Value>,
+}
+
 /// Runs one real run over the Chat Completions HTTP path (no declaration anywhere) whose model
-/// answers with a call to `name`, then returns the `messages` of the follow-up HTTP body.
-async fn follow_up_messages_after_call(name: &str) -> Vec<serde_json::Value> {
+/// answers with a call to `name` and then, if it is asked again, with a final text.
+async fn run_after_call(name: &str) -> CallOutcome {
     let server = StreamingMockOpenAi::spawn_with_models(
         vec![
             ScriptedResponse::tool_call(
@@ -176,6 +186,7 @@ async fn follow_up_messages_after_call(name: &str) -> Vec<serde_json::Value> {
     ));
 
     let bus = Arc::new(event_bus::EventBus::new(1024));
+    let mut events = bus.subscribe();
     let dir = tempfile::tempdir().unwrap();
     let config = config::Config::default();
     let composed = runtime::compose_runtime(runtime::RuntimeComposition {
@@ -207,23 +218,56 @@ async fn follow_up_messages_after_call(name: &str) -> Vec<serde_json::Value> {
         },
     );
     let phase = composed.runtime.wait(run).await.unwrap();
-    assert_eq!(phase, event_bus::AgentRunPhase::Done);
-
-    let bodies: Vec<_> = server
+    let reason;
+    let mut tools_started = 0;
+    // The events up to the run's end are buffered for the subscription made before it ran.
+    loop {
+        match events.recv().await.unwrap().kind {
+            event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { .. }) => {
+                tools_started += 1;
+            }
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to,
+                reason: why,
+                ..
+            }) if to == phase => {
+                reason = why;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let bodies = server
         .recorded_requests()
         .into_iter()
         .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| request.body)
         .collect();
-    assert_eq!(bodies.len(), 2, "the run goes on after the unknown call");
+    CallOutcome {
+        phase,
+        reason,
+        tools_started,
+        bodies,
+    }
+}
+
+/// The history the model saw on the turn after a call to `name` that nothing offers.
+async fn follow_up_messages_after_call(name: &str) -> Vec<serde_json::Value> {
+    let outcome = run_after_call(name).await;
+    assert_eq!(outcome.phase, event_bus::AgentRunPhase::Done);
+    assert_eq!(
+        outcome.bodies.len(),
+        2,
+        "the run goes on after the unknown call"
+    );
     assert!(
-        bodies[1]
-            .body
+        outcome.bodies[1]
             .get("tools")
             .is_none_or(|tools| { !serde_json::to_string(tools).unwrap().contains("video_read") }),
         "nothing declares a video tool: {}",
-        bodies[1].body
+        outcome.bodies[1]
     );
-    bodies[1].body["messages"].as_array().unwrap().clone()
+    outcome.bodies[1]["messages"].as_array().unwrap().clone()
 }
 
 /// The call, its id and its result of the follow-up body, with the tool name.
@@ -245,23 +289,24 @@ fn call_and_result(messages: &[serde_json::Value]) -> (String, String, String, S
 }
 
 // Given: no video tool is offered, so nothing declares the reserved names
-// When: a Chat Completions answer returns an ordinary call named like a reserved video item
-// Then: it is an unknown tool like any other: the run goes on and the next HTTP body carries
-// the same ordinary call and result pair, apart from the name
+// When: a Chat Completions answer returns a call named like a reserved video item
+// Then: an ordinary unknown tool still goes on with its result; a reserved name is refused
+// before it joins the history: the run ends in the error state, nothing runs, no request
+// follows, and the reason says why
 #[tokio::test]
-async fn a_call_named_like_a_reserved_video_item_is_an_ordinary_unknown_tool() {
+async fn a_call_named_like_a_reserved_video_item_is_refused_without_a_declaration() {
     use providers::message::video::{METADATA_CALL, READ_CALL};
     let other = call_and_result(&follow_up_messages_after_call("mystery_tool").await);
     assert_eq!(other.0, "mystery_tool");
     for name in [READ_CALL, METADATA_CALL] {
-        let reserved = call_and_result(&follow_up_messages_after_call(name).await);
-        assert_eq!(reserved.0, name, "the tool name is carried as sent");
-        assert_eq!(reserved.1, "call-1");
-        assert_eq!(reserved.2, "call-1", "the result answers the same call id");
-        assert_eq!(
-            reserved.3.replace(name, "mystery_tool"),
-            other.3,
-            "{name}: the result is the unknown-tool result, apart from the name"
+        let outcome = run_after_call(name).await;
+        assert_eq!(outcome.phase, event_bus::AgentRunPhase::Error, "{name}");
+        let reason = outcome.reason.expect("the error carries its reason");
+        assert!(
+            reason.starts_with("video_read: unauthorized call_id=call-1"),
+            "{name}: {reason}"
         );
+        assert_eq!(outcome.bodies.len(), 1, "{name}: no follow-up request");
+        assert_eq!(outcome.tools_started, 0, "{name}: nothing ran");
     }
 }

@@ -950,9 +950,22 @@ pub enum LaneNotificationKind {
     Instruction {
         instruction_seq: u64,
     },
+    /// Addressed to the lane's new lead when a person moved or reattached the lane (one per
+    /// management relation). The only kind that carries a bounded copy of the lane's latest
+    /// report as it was at hand-over: `report_seq`, `status`, `needs_human` and a truncated
+    /// `summary`. It is a notice, never evidence for `lane_close`, never wakes a completed
+    /// lead by itself, and never advances the wake guard. The lead reads `lane_list` for the
+    /// lane's latest report.
+    Handover {
+        report_seq: u64,
+        status: LaneStatus,
+        needs_human: bool,
+        summary: String,
+    },
 }
 
-/// References only: input text and full question/report bodies are not duplicated.
+/// References only: input text and full question/report bodies are not duplicated, except
+/// the short, bounded hand-over summary of [`LaneNotificationKind::Handover`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneNotification {
     pub notification_id: String,

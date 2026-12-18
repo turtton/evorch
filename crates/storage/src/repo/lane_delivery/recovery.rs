@@ -204,6 +204,7 @@ fn prepare_recovery_source(
         token,
         episode,
         report_target,
+        restore_refusal: None,
     })
 }
 pub(crate) fn fail_recovery<N: OutboxNotice>(
@@ -297,9 +298,10 @@ fn fail_recovery_source<N: OutboxNotice>(
                 activated_claim_summary(&attempt.owner.root_run_id)
             } else if setup_required {
                 event_bus::setup_required::LANE_SETUP_REQUIRED_SUMMARY.to_owned()
+            } else if let Some(refusal) = attempt.restore_refusal {
+                restore_refused_summary(&attempt.owner.root_run_id, refusal)
             } else {
-                "Runtime recovery failed; inspect the recovery episode or explicitly Resume."
-                    .to_owned()
+                RESTORE_FAILED_SUMMARY.to_owned()
             };
             let appended = append_report_in_transaction(
                 &tx,

@@ -330,6 +330,7 @@ impl AgentRuntime {
                 // The model check above verified this choice against the
                 // reconstructed route pins, without installing them in the live model.
                 Some(input.edit_tool),
+                crate::restore::video_history_of(state.as_ref()),
             )?;
             let build = &boot.identity().build;
             if build == &tx.metadata.old_build {

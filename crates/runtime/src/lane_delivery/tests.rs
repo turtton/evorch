@@ -20,12 +20,108 @@ pub(super) mod integration;
 mod lease;
 mod management;
 mod monitor;
+mod move_lane;
 mod questions;
 mod reminder_tools;
 mod scratch;
+mod sdk_finished;
 mod setup_required;
 mod stalled;
 mod stop_before_ack;
+
+fn observe_gate(f: &Fixture, run: RunId) -> impl FnOnce(&Fixture, &str) {
+    use crate::compaction::sdk_stopped::RECORD;
+    use providers::provider::claude_agent_sdk::StoppedBoundary;
+    let requests = move |f: &Fixture| {
+        let id = run.to_string();
+        f.model
+            .tool_names
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(owner, _)| owner == &id)
+            .count()
+    };
+    let sent = requests(f);
+    let db = storage::Database::open(&f.config).unwrap();
+    let before = db.run_context(&run.to_string()).unwrap().unwrap();
+    let old: Vec<Message> = serde_json::from_str(&before.messages_json).unwrap();
+    assert_eq!(old.last().unwrap().role, providers::Role::Assistant);
+    let old_cut = old
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .count();
+    let (send, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    // Sample storage at the recovery gate itself, not after finalization.
+    RECORD.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |id| {
+            if id != run.to_string() {
+                return Ok(None);
+            }
+            let saved = db.run_context(id).unwrap().unwrap();
+            send.send(serde_json::from_str::<Vec<Message>>(&saved.messages_json).unwrap())
+                .unwrap();
+            Ok(Some(StoppedBoundary {
+                boundary_id: "inbound".into(),
+                checkpoint: "ckpt-inbound".into(),
+                cut: old_cut,
+                refusal: None,
+            }))
+        }))
+    });
+    move |f, expected| {
+        RECORD.with(|slot| *slot.borrow_mut() = None);
+        let saved = observed.try_recv().unwrap();
+        assert_eq!(saved[..old.len()], old);
+        assert_eq!(saved.len(), old.len() + 1);
+        assert_eq!(saved.last().unwrap().role, providers::Role::User);
+        assert!(
+            matches!(&saved.last().unwrap().content[..], [ContentBlock::Text { text }] if text.contains(expected))
+        );
+        assert_eq!(requests(f), sent);
+    }
+}
+
+#[tokio::test]
+async fn inbound_lane_is_persisted_before_stopped_boundary_recovery() {
+    let mut f = Fixture::new();
+    let (lead, host) = f.lead().await;
+    let lane = f.lane(lead, "inbound").await;
+    f.runtime.cancel(lead).unwrap();
+    f.runtime.wait(lead).await.unwrap();
+    let check = observe_gate(&f, lead);
+    f.report(&lane, Some(1), LaneStatus::Ready);
+    assert_eq!(
+        f.drive().await,
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    assert_eq!(f.runtime.wait(lead).await.unwrap(), AgentRunPhase::Error);
+    assert_eq!(host.restores.load(Ordering::SeqCst), 1);
+    check(&f, &lane.lane_id);
+}
+
+#[tokio::test]
+async fn inbound_child_trigger_is_persisted_before_stopped_boundary_recovery() {
+    let mut f = Fixture::new();
+    let (parent, _) = f.lead().await;
+    let child = f
+        .runtime
+        .delegate_background_as_child(parent, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    assert_eq!(f.runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
+    let check = observe_gate(&f, child);
+    f.runtime
+        .send_agent_message(
+            parent,
+            child,
+            event_bus::AgentMessageKind::Send,
+            "inbound trigger",
+            None,
+        )
+        .unwrap();
+    assert_eq!(f.runtime.wait(child).await.unwrap(), AgentRunPhase::Error);
+    check(&f, "inbound trigger");
+}
 
 #[tokio::test]
 async fn delayed_report_hook_cannot_reset_newer_progress_or_wake_count() {
@@ -74,6 +170,12 @@ struct Model {
     /// Runs whose admission is refused because their provider is not set up.
     refuse_setup: Mutex<HashSet<String>>,
     setup_refusals: AtomicUsize,
+    /// Runs whose continuation the router sends to the SDK backend.
+    sdk_runs: Mutex<HashSet<String>>,
+    /// Runs whose continuation cannot be routed at all.
+    route_errors: Mutex<HashSet<String>>,
+    /// The run of every admission, in order.
+    admitted: Mutex<Vec<String>>,
     fail_after: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     block_next: AtomicBool,
     hold_admission: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -93,6 +195,10 @@ impl AgentModel for Model {
         _: Role,
     ) -> Result<(), RuntimeError> {
         self.admits.fetch_add(1, Ordering::SeqCst);
+        self.admitted
+            .lock()
+            .unwrap()
+            .push(invocation.run_id.clone());
         if self
             .refuse_setup
             .lock()
@@ -119,6 +225,24 @@ impl AgentModel for Model {
     }
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "test".into()
+    }
+    fn continuation_uses_sdk(
+        &self,
+        invocation: &AgentInvocationContext,
+        _: Role,
+        _: &[crate::RoutePinRecord],
+    ) -> Result<bool, RuntimeError> {
+        if self
+            .route_errors
+            .lock()
+            .unwrap()
+            .contains(&invocation.run_id)
+        {
+            return Err(RuntimeError::Model {
+                reason: "injected routing failure".into(),
+            });
+        }
+        Ok(self.sdk_runs.lock().unwrap().contains(&invocation.run_id))
     }
     async fn complete(
         &self,

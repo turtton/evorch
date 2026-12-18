@@ -51,7 +51,7 @@ impl ProviderClient for Sdk {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     model: RoutedModel,
     ready: Arc<AtomicBool>,
     sdk: Requests,
@@ -70,7 +70,11 @@ impl Fixture {
 
 /// A route `[profile-0, profile-1, profile-2]` in which `profile-{sdk_at}` is a Claude
 /// subscription profile with a native and an SDK client, and the others are plain providers.
-fn fixture(sdk_at: usize, sdk_ready: bool, capacity: Option<&ProviderCapacity>) -> Fixture {
+pub(super) fn fixture(
+    sdk_at: usize,
+    sdk_ready: bool,
+    capacity: Option<&ProviderCapacity>,
+) -> Fixture {
     let (mut model, recordings) = super::fallback::fixture(vec![None, None, None]);
     let ready = Arc::new(AtomicBool::new(sdk_ready));
     let (sdk, native): (Requests, Requests) = (Arc::default(), Arc::default());

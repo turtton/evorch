@@ -567,6 +567,7 @@ impl AgentRuntime {
         mcp: Option<&::tools::mcp::types::FrozenMcpSnapshot>,
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
         review_thread: Option<&str>,
+        video_history: providers::message::video::HistoryVideo,
     ) -> Result<(), RuntimeError> {
         self.read_adopted_recovery(false)?;
         let (candidate, catalog, policy) = self.restart_tool_candidate(
@@ -581,6 +582,7 @@ impl AgentRuntime {
             self.goal_thread(run).is_some(),
             review_thread,
             None,
+            video_history,
         )?;
         let evidence =
             self.prepare_restart_tool_evidence(run, incarnation, &candidate, &catalog, &policy)?;
@@ -606,6 +608,7 @@ impl AgentRuntime {
         plan_thread_bound: bool,
         review_thread: Option<&str>,
         validated_edit: Option<config::EditToolConfig>,
+        video_history: providers::message::video::HistoryVideo,
     ) -> Result<
         (
             crate::quiesce::ProviderInput,
@@ -691,6 +694,16 @@ impl AgentRuntime {
                 )?,
             }
         };
+        // The request the restored run sends next carries the declaration exactly when the
+        // run's next ordinary request would: its member reads video, its history is
+        // eligible and `read` is among its tools.
+        let mut effective = effective;
+        if video_history == providers::message::video::HistoryVideo::Eligible
+            && crate::compose::video::member_reads_video(input.protocol, &input.request.model)
+            && effective.iter().any(|tool| tool.name == "read")
+        {
+            effective.push(providers::message::video::declaration());
+        }
         let catalog = self.validated_restart_builtin_catalog(&shared.executor, &effective)?;
         let mut candidate = input.clone();
         candidate.request.tools = effective;
@@ -1007,6 +1020,10 @@ fn comparison_definition(
     protocol: model::ApiProtocol,
     tool: &providers::ToolSpec,
 ) -> Result<serde_json::Value, RuntimeError> {
+    // The native video declaration is compared as the wire carries it, not as its marker.
+    if providers::message::video::is_declaration(tool) {
+        return Ok(providers::message::video::comparison_definition());
+    }
     if matches!(
         protocol,
         model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
@@ -1062,6 +1079,13 @@ fn normalize_snapshot_tool_values(
     values
         .into_iter()
         .map(|mut value| {
+            // The declaration is compared as the wire carries it, on every protocol.
+            if value.get("input_schema").is_some()
+                && let Ok(tool) = serde_json::from_value::<providers::ToolSpec>(value.clone())
+                && providers::message::video::is_declaration(&tool)
+            {
+                return comparison_definition(protocol, &tool);
+            }
             let responses = matches!(
                 protocol,
                 model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses

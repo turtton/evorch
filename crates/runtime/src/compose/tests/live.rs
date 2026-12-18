@@ -12,6 +12,7 @@ async fn switchable_model_delegates_to_replaced_model() {
         .complete(
             &AgentInvocationContext {
                 summary_stage: Default::default(),
+                video_history: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,
@@ -45,6 +46,7 @@ async fn unconfigured_model_reports_settings_guidance() {
         .complete(
             &AgentInvocationContext {
                 summary_stage: Default::default(),
+                video_history: Default::default(),
                 sdk_boundary: None,
                 model_system_destination: None,
                 review_basis: None,

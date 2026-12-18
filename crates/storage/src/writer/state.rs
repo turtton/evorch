@@ -182,6 +182,15 @@ pub(super) fn run_writer_with_index(
         } else {
             rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         };
+        // Stopping the index owner releases its lease but does not join an
+        // in-flight extractor: it may need this queue to deliver its result.
+        // Stash that read-only completion without running any due work.
+        if seal_barrier.is_some()
+            && let Ok(Command::Index(super::index::IndexCommand::Extracted(extracted))) = received
+        {
+            state.index.record_extraction(*extracted);
+            continue;
+        }
         let preceding_seal_barrier = seal_barrier.take();
         let idle = matches!(received, Err(RecvTimeoutError::Timeout));
         let ordinary = matches!(&received, Ok(command) if !matches!(command, Command::Index(_)));
@@ -939,7 +948,8 @@ pub(super) fn run_writer_with_index(
         }
         // Do not interpose periodic writes between the Barrier ACK and a
         // seal. The drain owner is responsible for sending the seal or closing
-        // the writer; the next command consumes this qualification.
+        // the writer; the next command other than a read-only extractor
+        // completion consumes this qualification.
         if seal_barrier.is_none() {
             run_due_work(&mut state, idle);
         }

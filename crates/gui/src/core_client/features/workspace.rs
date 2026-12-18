@@ -16,6 +16,7 @@ mod discord_fields;
 mod discord_form;
 mod discord_pane;
 mod folder_picker;
+mod lane_drag;
 pub(in crate::core_client) mod learning;
 mod plan_bar;
 mod search;
@@ -290,6 +291,8 @@ struct Requests {
     project: Vec<(String, ProjectIntent)>,
     register: Option<(String, String)>,
     lanes: Vec<super::lanes::LaneIntent>,
+    /// The rows drawn while a lane is held, and what a release on each does.
+    lane_slots: Vec<lane_drag::LaneDropSlot>,
     pull_requests: Vec<super::pull_requests::PullRequestIntent>,
     reminder_hover: Option<(ProjectId, ThreadId)>,
     /// The `(thread, root)` of each Done row drawn in sight.
@@ -1260,9 +1263,11 @@ impl WorkspaceFeature {
     /// projection, is not unread any more.
     fn observe_threads(&mut self, cache: &Cache, selection: &Selection) {
         let selected = selection.thread.as_ref().map(ThreadId::as_str);
-        self.working = tree::working_threads(cache)
-            .into_iter()
-            .map(str::to_owned)
+        let runs = tree::RunIndex::new(cache);
+        self.working = runs
+            .working_threads()
+            .iter()
+            .map(|&id| id.to_owned())
             .collect();
         self.working_families = self
             .working
@@ -1270,7 +1275,7 @@ impl WorkspaceFeature {
             .filter_map(|id| cache.threads.get(id)?.tree.as_ref()?.family.clone())
             .collect();
         for id in cache.threads.keys() {
-            let state = tree::run_state(cache, id);
+            let state = runs.run_state(id);
             let before = self.last_state.insert(id.clone(), state);
             match state {
                 RunState::Running => {
@@ -1996,6 +2001,7 @@ impl Feature for WorkspaceFeature {
             discord_save: _,
             config_file,
             discord_pane,
+            lane_slots: _,
         } = requests;
         if let Some(project) = discord_pane {
             self.open_discord_pane(&project);

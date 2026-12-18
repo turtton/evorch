@@ -658,7 +658,7 @@ fn lane_and_child_share_identity_aware_credits_across_snapshot_restore() {
 fn lane_credit_waits_for_full_visible_presentation_and_survives_snapshot() {
     let mut counters = BudgetCounters::default();
     assert!(counters.mark_lane_spawned("ready"));
-    counters.queue_lane_presentation("full ready artifact", vec!["ready".into()]);
+    counters.queue_lane_presentation("full ready artifact", vec!["ready".into()], Vec::new());
     assert_eq!(counters.spawn_credits.unobserved, 1);
     let persisted = serde_json::to_string(&counters.spawn_credits).unwrap();
     counters.spawn_credits = serde_json::from_str(&persisted).unwrap();
@@ -672,7 +672,11 @@ fn lane_credit_waits_for_full_visible_presentation_and_survives_snapshot() {
     assert!(!counters.mark_lane_completed("ready"));
     assert!(!counters.observe_lane_presentations(&[]));
     assert!(counters.mark_lane_spawned("compacted-away"));
-    counters.queue_lane_presentation("full compacted artifact", vec!["compacted-away".into()]);
+    counters.queue_lane_presentation(
+        "full compacted artifact",
+        vec!["compacted-away".into()],
+        Vec::new(),
+    );
     assert!(counters.observe_lane_presentations(&[providers::Message {
         role: providers::Role::User,
         content: vec![providers::ContentBlock::Text {
@@ -959,7 +963,7 @@ fn uncollected_tool_presentation_compacted_before_request_is_not_collection() {
     for n in 0..100 {
         budget.spawn_credits.record_lane_open(&format!("open-{n}"));
     }
-    budget.queue_lane_presentation("full tool report", vec!["artifact".into()]);
+    budget.queue_lane_presentation("full tool report", vec!["artifact".into()], Vec::new());
     let snapshot = serde_json::to_string(&budget.spawn_credits).unwrap();
     budget.spawn_credits = serde_json::from_str(&snapshot).unwrap();
     assert!(
@@ -980,7 +984,7 @@ fn uncollected_tool_presentation_compacted_before_request_is_not_collection() {
             .reconcile_uncollected_lanes(&cohort, &cohort)
     );
     assert!(!budget.spawn_credits.observed.contains("lane:artifact"));
-    budget.queue_lane_presentation("full tool report", vec!["artifact".into()]);
+    budget.queue_lane_presentation("full tool report", vec!["artifact".into()], Vec::new());
     budget.observe_lane_presentations(&[providers::Message {
         role: providers::Role::User,
         content: vec![providers::ContentBlock::ToolResult {

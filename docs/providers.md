@@ -370,18 +370,35 @@ the value changes.
   core starts and when a reload succeeds; a lowered limit never cuts a request
   that is already running, it only holds new ones back until the count is under
   it.
-- **A request that waits.** It is sent as soon as a slot is free. There is no
-  order guarantee between waiters, no wait timeout and no priority. Waiting is
-  not a failure: it records no `RequestFailed`, starts no cooldown, and does not
-  trigger a fallback, a model switch or a re-summary. The run card shows
-  *Waiting for provider slot* while the run's own model request waits. Nothing
-  about the wait is persisted: after a restart no slot is held and no wait is
-  shown.
+- **A request that waits.** It is sent as soon as a slot is free. For a profile
+  that has both the native and the Agent SDK client (the `anthropic-subscription`
+  type with the `anthropic-messages` protocol, the default), waiters get slots
+  strictly in the order they began to wait, whatever the request is (a
+  follow-up, a new run's first request, a summary, `/btw`): a slot that is
+  returned goes to the head of the line, and nobody who arrives later takes it
+  first. For every other profile there is no order guarantee between waiters.
+  Neither kind has a wait timeout or a priority. The order is the order in which
+  slots are given; it says nothing about the order in which requests finish.
+  Which kind a profile is follows the configuration the core applied at start or
+  at its last successful reload. When a reload removes the limit of such a
+  profile, its waiters all get slots at once, in order. When a reload makes such
+  a profile stop being one, or deletes it, the waiters already queued at that
+  moment still get their slots first and in order; requests that arrive after
+  the change queue behind them, and once those are served the profile races as
+  for any other. A lowered limit never takes back a slot that was already given.
+  Waiting is not a failure: it records no `RequestFailed`, starts no cooldown,
+  and does not trigger a fallback, a model switch or a re-summary. The run card
+  shows *Waiting for provider slot* while the run's own model request waits.
+  Nothing about the wait is persisted: after a restart no slot is held and no
+  wait is shown.
 - **Choosing a member for a new run.** Only the first request of a new, unpinned
   run (no explicit model, no restored pin) looks at capacity: the member the
   route would pick is taken if its profile has a free slot, and only when it is
   full are the other members of the same routing pool tried in order, skipping
-  those that cannot serve the request. When every eligible member of the pool is
+  those that cannot serve the request. On a profile that hands its slots out in
+  arrival order, a member that someone is already queued for counts as full: a
+  returned slot belongs to the first in line, so a new run does not take it and
+  tries the next member instead. When every eligible member of the pool is
   full the run is pinned to the first eligible one and waits there; it does not
   move when another member frees up, and it does not go on to the next routing
   pool of the chain just because the pool is busy. The next pool is reached only

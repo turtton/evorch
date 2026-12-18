@@ -170,6 +170,7 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
         ("approvals/list_approvals", Approvals),
         ("approvals/get_approval_input", Approvals),
         ("lanes/get_lane_management", Queries),
+        ("lanes/get_thread_lane_management", Queries),
         ("lifecycle/get_core_status", Queries),
         ("projection/get_command_receipt", Commands),
         ("projection/read_body", CommittedBodies),
@@ -427,6 +428,8 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
             "set_policy" => json!({"type": "set_policy", "payload": {"policy": "summary"}}),
             "reattach" => json!({"type": "reattach", "payload": {
                 "lead_thread_id": "t", "expected_lead_root_run_id": "r"}}),
+            "move" => json!({"type": "move", "payload": {
+                "lead_thread_id": "t", "expected_lead_root_run_id": "r"}}),
             _ => json!({"type": action}),
         };
         decode(manage(full, None)).unwrap();
@@ -534,9 +537,15 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 55 added `ThreadCleanupFeature::closed_lane_archive_after_days`, which a version 54 peer cannot decode, so a
 // version 55 client refuses a version 54 core at the handshake.
 // Version 56 adds effective archive/pin flags and sidebar tree metadata to thread summaries.
+// Version 57 added `InputReceipt::not_delivered`, which a version 56 peer cannot decode, so a version 57 client
+// refuses a version 56 core at the handshake.
+// Version 58 added the lane Move action, the lead execution state and the thread-keyed lane management query,
+// which a version 56 or 57 peer cannot decode, so a version 58 client refuses a version 57 core at the handshake.
+// Version 59 added the settings command `save_resident_session_limit` and `SettingsSnapshot::resident_sessions`, which a
+// version 58 peer cannot decode, so a version 59 client refuses a version 58 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(56));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(59));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -594,6 +603,9 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(53),
         ProtocolVersion(54),
         ProtocolVersion(55),
+        ProtocolVersion(56),
+        ProtocolVersion(57),
+        ProtocolVersion(58),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
