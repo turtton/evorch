@@ -704,6 +704,29 @@ async fn a_child_moving_the_leaf_changes_only_the_next_explicit_read_and_keeps_t
         !tool_result_text(&requests[4], "delegate").contains(&plan_id),
         "the request after the delegation carries no plan state"
     );
+    // Everything appended after the last pre-delegation request (the delegate call and its
+    // result, and anything the runtime might add on its own) carries no plan state; only
+    // the leaf the call itself named, which is the model's own argument, may appear.
+    let sent_len = requests[2]["messages"].as_array().unwrap().len();
+    let appended: Vec<&Value> = requests[4]["messages"].as_array().unwrap()[sent_len..]
+        .iter()
+        .collect();
+    assert!(
+        appended
+            .iter()
+            .any(|message| message["tool_call_id"] == "delegate"),
+        "the delegate result is part of the appended messages"
+    );
+    let appended = serde_json::to_string(&appended).unwrap();
+    assert_eq!(
+        appended.matches(leaf.as_str()).count(),
+        1,
+        "only the delegate call's own plan_task_id names the leaf: {appended}"
+    );
+    assert!(
+        !appended.replace(leaf.as_str(), "").contains(&plan_id),
+        "nothing appended after the delegation carries unrequested plan state: {appended}"
+    );
     for request in &requests {
         assert!(notices(request).is_empty());
     }

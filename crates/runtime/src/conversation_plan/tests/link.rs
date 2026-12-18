@@ -788,7 +788,9 @@ async fn a_child_cannot_reach_the_parents_plan_and_hears_nothing_of_it() {
     );
     let (returned, _) = result_of(w.requests_of("ROOT").await.last().unwrap(), "d1").unwrap();
     assert!(
-        !returned.contains(CANARY) && !returned.contains(&World::task_id(2)),
+        !returned.contains(CANARY)
+            && !returned.contains(&leaf)
+            && !returned.contains(&World::task_id(2)),
         "{returned}"
     );
 }
