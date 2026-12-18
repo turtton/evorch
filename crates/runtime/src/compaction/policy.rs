@@ -213,6 +213,9 @@ pub(crate) struct CompactionLoopState {
 pub(crate) struct SdkRecoveryExpectation {
     pub first: crate::SdkFirstRequest,
     pub generation: usize,
+    /// The raw index where input saved after the boundary stopped begins, when the boundary is
+    /// rebuilt without it (see `sdk_stopped::tail_of`). Not part of what drift compares.
+    pub tail: Option<usize>,
 }
 
 impl CompactionLoopState {
