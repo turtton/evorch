@@ -33,6 +33,7 @@ async fn additional_roles_keep_affinity_per_run() {
                 .complete(
                     &AgentInvocationContext {
                         summary_stage: Default::default(),
+                        video_history: Default::default(),
                         sdk_boundary: None,
                         model_system_destination: None,
                         review_basis: None,

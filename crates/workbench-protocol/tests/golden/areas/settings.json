@@ -285,6 +285,17 @@
     },
     "type": "settings"
   },
+  "command/settings/save_resident_session_limit": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "max_resident_sessions": 4,
+        "operation_id": "op-resident"
+      },
+      "type": "save_resident_session_limit"
+    },
+    "type": "settings"
+  },
   "command/settings/save_role_binding": {
     "payload": {
       "payload": {
@@ -1092,6 +1103,17 @@
             "stop_below_balance_usd": 5
           }
         ],
+        "resident_sessions": {
+          "profiles": [
+            "work",
+            "spare"
+          ],
+          "running": 10,
+          "saved": 4,
+          "set_by": [
+            "work"
+          ]
+        },
         "revision": "2222222222222222222222222222222222222222222222222222222222222222"
       },
       "type": "settings"

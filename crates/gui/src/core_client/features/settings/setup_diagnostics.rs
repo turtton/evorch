@@ -553,6 +553,7 @@ mod tests {
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
                 include_notices: Vec::new(),
+                resident_sessions: None,
                 revision: revision('a'),
                 applied_revision: Some(revision('a')),
                 apply_failure: None,

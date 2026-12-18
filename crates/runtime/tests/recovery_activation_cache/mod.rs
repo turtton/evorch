@@ -30,6 +30,7 @@ mod investigator_catalog;
 mod lane_answer_description;
 mod lane_brief_description;
 mod lane_close_archive_description;
+mod lane_detach_description;
 mod lane_list_closed_schema;
 mod lane_open_plan_link;
 mod lane_revision_description;
@@ -53,6 +54,7 @@ mod reminder_worker_grant;
 mod review_of_schema;
 mod shell_poll_schema;
 mod team_removal;
+mod video;
 mod wait_liveness;
 mod wait_schema;
 mod wait_union;
@@ -102,6 +104,9 @@ enum SchemaCase {
     /// The lane lead's `lane_close` description changed: an explicit close starts a grace period.
     LaneClose,
     LaneCloseUnchanged,
+    /// The lane lead's `lane_detach` description changed: a person can move a lane to another lead.
+    LaneDetach,
+    LaneDetachUnchanged,
     /// The `send` of a conversation root gained the Discord candidate note (ADR 0049, P5/P6).
     CandidateSend,
     CandidateSendUnchanged,
@@ -508,6 +513,7 @@ async fn recover_case(
     let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
     let lane_answer = matches!(schema_case, SchemaCase::LaneAnswer);
     let lane_close = matches!(schema_case, SchemaCase::LaneClose);
+    let lane_detach = matches!(schema_case, SchemaCase::LaneDetach);
     let candidate_send = matches!(schema_case, SchemaCase::CandidateSend);
     let module_fix_change = matches!(
         schema_case,
@@ -561,6 +567,7 @@ async fn recover_case(
         || lane_send
         || planner_delegate
         || lane_close
+        || lane_detach
         || lane_answer
         || candidate_send
         || module_fix_change
@@ -580,6 +587,7 @@ async fn recover_case(
                 | SchemaCase::PlannerDelegateUnchanged
                 | SchemaCase::LaneAnswerUnchanged
                 | SchemaCase::LaneCloseUnchanged
+                | SchemaCase::LaneDetachUnchanged
                 | SchemaCase::CandidateSendUnchanged
                 | SchemaCase::ModuleFixUnchanged
                 | SchemaCase::CategoriesUnchanged
@@ -654,6 +662,9 @@ async fn recover_case(
     }
     if lane_close {
         script.insert(0, lane_close_archive_description::legacy_call());
+    }
+    if lane_detach {
+        script.insert(0, lane_detach_description::legacy_call());
     }
     if candidate_send {
         script.insert(0, candidate_send_description::legacy_call());
@@ -748,6 +759,7 @@ async fn recover_case(
             planner_delegate,
             lane_answer,
             lane_close,
+            lane_detach,
             candidate_send,
             module_fix: module_fix_change.then_some(module_fix_family),
             lane_list_closed,
@@ -1111,6 +1123,7 @@ async fn recover_case(
             || planner_delegate
             || lane_answer
             || lane_close
+            || lane_detach
             || candidate_send
             || module_fix_change
             || lane_list_closed
@@ -1204,6 +1217,7 @@ async fn recover_case(
                 || planner_delegate
                 || lane_answer
                 || lane_close
+                || lane_detach
                 || candidate_send
                 || module_fix_change
                 || lane_list_closed
@@ -1530,6 +1544,14 @@ async fn recover_case(
             );
         }
     }
+    if matches!(schema_case, SchemaCase::LaneDetachUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"lane_detach\""),
+                "the unchanged control must carry lane_detach"
+            );
+        }
+    }
     if matches!(schema_case, SchemaCase::LaneSendUnchanged) {
         for request in &requests {
             assert!(
@@ -1747,6 +1769,20 @@ async fn recover_case(
     }
     if lane_close {
         lane_close_archive_description::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if lane_detach {
+        lane_detach_description::assert_transition(
             h.wire,
             &requests,
             after_index,

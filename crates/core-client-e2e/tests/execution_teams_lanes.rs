@@ -213,6 +213,9 @@ impl runtime::SandboxFactory for Unisolated {
     }
 }
 
+#[path = "execution_teams_lanes/lane_move.rs"]
+mod lane_move;
+
 const LEAD: &str = "lead";
 const OBJECTIVE: &str = "e2e objective";
 

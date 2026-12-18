@@ -212,6 +212,23 @@ macro_rules! save_methods {
             crate::save::save_provider_request_limit_in_scope(path, name, limit, self.scope())
         }
 
+        /// Sets `max_resident_sessions`, the one limit on resident Claude Agent SDK sessions for
+        /// the whole core, in every profile of `path` that holds it (or, when none does, in the
+        /// first Agent SDK profile by name) and changes nothing else of the file. Refused, with
+        /// nothing written, when another layer sets the key, when a profile holding it is not an
+        /// `agent-sdk` backend or has its type in another layer, or when the file would not be
+        /// re-output unchanged.
+        ///
+        /// # Errors
+        /// The refusal, or I/O failures before writing.
+        pub fn save_resident_session_limit(
+            &self,
+            path: &Path,
+            limit: std::num::NonZeroU32,
+        ) -> Result<(), ConfigError> {
+            crate::save_resident::save_resident_session_limit_in_scope(path, limit, self.scope())
+        }
+
         /// Refuses when a layer other than `path` also defines `management_credential` of the
         /// provider `name`: a rename that leaves it behind under the old name would keep that
         /// provider and its key in use. Nothing is written.

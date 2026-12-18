@@ -179,7 +179,7 @@ impl SettingsFeature {
                     self.auth.draft_state(form.serial) == auth_controller::DraftState::Signing
                 }),
                 auth_busy: self.auth.busy(),
-                limit_edited: self.limit_edit_dirty(),
+                limit_edited: self.limit_edit_dirty() || self.resident_edit_dirty(),
             },
         )
     }
@@ -729,6 +729,32 @@ impl SettingsFeature {
         ui.add_enabled_ui(!busy, |ui| {
             form.draw_stop_rules(ui, &balance, usage_unavailable)
         });
+        if let (Some(view), Some(list)) = (saved, state.list)
+            && let Some(resident) = list
+                .resident_sessions
+                .as_ref()
+                .filter(|resident| resident.profiles.contains(&view.name))
+        {
+            let form_edited = matches!(
+                state.form,
+                FormState::Saved {
+                    draft: Some(Draft { edited: true, .. }),
+                    ..
+                }
+            );
+            let blocked = if saving {
+                Some("Saving…")
+            } else if form_edited {
+                Some("Save or discard the provider changes first.")
+            } else {
+                None
+            };
+            match self.resident_limit_section(ui, resident, list, blocked) {
+                Some(resident_limit::ResidentAction::Save) => self.save_resident_limit(ctx),
+                Some(resident_limit::ResidentAction::Reopen) => self.resident_edit = None,
+                None => {}
+            }
+        }
         if form.kind.quota_supported() {
             ui.add_space(SP_2);
             ui.label(section("USAGE DISPLAY"));

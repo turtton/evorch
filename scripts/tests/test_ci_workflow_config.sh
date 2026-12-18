@@ -965,6 +965,23 @@ check_one_sccache_composite() {
   [[ "$(find .github/actions -mindepth 1 -maxdepth 1 -name '*sccache*' | wc -l | tr -d ' ')" == 1 ]]
 }
 
+# The core-instance/core-launcher proof fixtures are not partitioned: they must
+# run once per run (support shard 1), not once per support shard.
+check_fixture_once() { # <ci.yml>
+  local cond
+  cond=$(awk '
+    /^  tests:[[:space:]]*$/ { on = 1; next }
+    on && /^  [a-z0-9-]+:[[:space:]]*$/ { exit }
+    on && /^      - name: Core exec handoff and recovery proof fixtures$/ { step = 1; next }
+    on && step && /^      - / { exit }
+    on && step && /^        if: / { sub(/^        if: /, ""); print; exit }
+  ' "$1")
+  if [[ "$cond" != "matrix.group == 'support' && matrix.shard == 1" ]]; then
+    echo "the proof fixtures step must run only on support shard 1 (if: $cond)" >&2
+    return 1
+  fi
+}
+
 ci=.github/workflows/ci.yml
 groups=scripts/ci-test-groups.json
 fails=0
@@ -1001,6 +1018,7 @@ ok "cache-save skips its recipe steps only on an exact hit" check_cache_hit "$ci
 ok "the cache-hit condition runs the recipe unless the output is exactly true" check_cache_hit_truth "$ci"
 ok "every event runs the same suites and the embedded GUI verification is gone" check_every_event "$ci"
 ok "there is one sccache composite" check_one_sccache_composite
+ok "the unpartitioned proof fixtures run on support shard 1 only" check_fixture_once "$ci"
 ok "the sccache composite restores and starts, pinned, without saving or writing GITHUB_ENV" check_sccache_action "$sccache_action" "$sccache_script"
 ok "sccache: wrapper, order, statistics, save decision and retirement are wired as intended" check_sccache_workflow "$ci"
 ok "ci.yml and the scripts agree on the sccache purposes" check_sccache_purposes "$ci" "$sccache_script" scripts/sccache-generations.sh
@@ -1009,15 +1027,17 @@ ok "ci.yml and the scripts agree on the sccache purposes" check_sccache_purposes
 mutate() { # <name> <sed-script> <file>
   sed "$2" "$3" > "$work/$1"
 }
-mutate ci-fewer-shards.yml '/group: runtime, shard: 5, shards: 5/d' "$ci"
+mutate ci-fewer-shards.yml '/group: runtime, shard: 10, shards: 10/d' "$ci"
 rejects "a missing shard cell" check_matrix "$work/ci-fewer-shards.yml" "$groups"
-mutate ci-shard-count.yml 's/group: support, shard: 1, shards: 1/group: support, shard: 1, shards: 2/' "$ci"
+mutate ci-shard-count.yml 's/group: support, shard: 1, shards: 2/group: support, shard: 1, shards: 3/' "$ci"
 rejects "a cell with another shard count" check_matrix "$work/ci-shard-count.yml" "$groups"
-mutate ci-dup-shard.yml 's/group: runtime, shard: 4, shards: 5/group: runtime, shard: 2, shards: 5/' "$ci"
+mutate ci-dup-shard.yml 's/group: runtime, shard: 4, shards: 10/group: runtime, shard: 2, shards: 10/' "$ci"
 rejects "a duplicated shard" check_matrix "$work/ci-dup-shard.yml" "$groups"
+mutate ci-fixture-all.yml "s/if: matrix.group == 'support' \\&\\& matrix.shard == 1\$/if: matrix.group == 'support'/" "$ci"
+rejects "the proof fixtures on every support shard" check_fixture_once "$work/ci-fixture-all.yml"
 mutate ci-cef.yml 's/group: gui, shard: 1, shards: 1, cef: true/group: gui, shard: 1, shards: 1, cef: false/' "$ci"
 rejects "a gui cell without CEF" check_matrix "$work/ci-cef.yml" "$groups"
-jq '.groups.runtime.shards = 8' "$groups" > "$work/groups-more.json"
+jq '.groups.runtime.shards += 1' "$groups" > "$work/groups-more.json"
 rejects "a JSON shard count the matrix does not repeat" check_matrix "$ci" "$work/groups-more.json"
 jq '.groups.extra = .groups.support' "$groups" > "$work/groups-extra.json"
 rejects "a JSON group the matrix lacks" check_matrix "$ci" "$work/groups-extra.json"

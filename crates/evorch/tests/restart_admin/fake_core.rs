@@ -973,6 +973,7 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                                 provider_templates: vec![],
                                 problem,
                                 include_notices: vec![],
+                                resident_sessions: None,
                             }),
                         ),
                     ),

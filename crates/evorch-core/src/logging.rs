@@ -60,6 +60,11 @@ pub fn saved_targets() -> Targets {
         .with_target(RESTART_DIAGNOSTIC_TARGET, Level::WARN)
         // Why a delivery wake of a lane root failed: ids and fixed kinds only.
         .with_target(runtime::lane_delivery::WAKE_FAILURE_LOG_TARGET, Level::WARN)
+        // Why video reading is not offered to a run: its id and a fixed sentence only.
+        .with_target(
+            runtime::compose::video::UNAVAILABLE_HISTORY_LOG_TARGET,
+            Level::WARN,
+        )
         // Keep auth diagnostics while excluding credential material.
         .with_target(
             providers::provider::claude_agent_sdk::AUTH_REFUSAL_LOG_TARGET,
@@ -183,6 +188,27 @@ mod tests {
             saved.contains("lane delivery wake failed")
                 && saved.contains("run-1")
                 && saved.contains("corrupt_context"),
+            "{saved}"
+        );
+        assert!(!saved.contains("free text of another line"), "{saved}");
+    }
+
+    #[test]
+    fn the_saved_log_keeps_the_unavailable_video_line_and_not_other_video_output() {
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(super::file_layer(move || writer.clone())),
+        );
+        tracing::warn!(
+            target: runtime::compose::video::UNAVAILABLE_HISTORY_LOG_TARGET,
+            run_id = "run-9",
+            "video reading is not offered in this run: its history holds an earlier call under a reserved video name"
+        );
+        tracing::warn!(target: "runtime::video", "free text of another line");
+        let saved = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            saved.contains("run-9") && saved.contains("video reading is not offered in this run"),
             "{saved}"
         );
         assert!(!saved.contains("free text of another line"), "{saved}");

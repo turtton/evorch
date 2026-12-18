@@ -196,14 +196,22 @@ fn rollback(step: u8) {
     let before = f.dump();
     let r = f.request("detach", 1, LaneManagementAction::Detach);
     let mut seen = vec![];
-    let result = apply_inner(f.c(), &r, &LaneManagementActor::User, None, 10, |at| {
-        seen.push(at);
-        if at == step {
-            Err(StorageError::Serialization("injected before commit".into()))
-        } else {
-            Ok(())
-        }
-    });
+    let result = apply_inner(
+        f.c(),
+        &r,
+        &LaneManagementActor::User,
+        None,
+        None,
+        10,
+        |at| {
+            seen.push(at);
+            if at == step {
+                Err(StorageError::Serialization("injected before commit".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
     assert!(result.is_err());
     assert_eq!(seen, (1..=step).collect::<Vec<_>>());
     assert_eq!(f.dump(), before);
@@ -727,3 +735,5 @@ fn a_lane_stays_with_the_thread_that_opened_it_across_detach_and_reattach() {
     assert_eq!(opened("lead"), ["thread"]);
     assert!(opened("target").is_empty(), "the new lead did not open it");
 }
+#[path = "move_tests.rs"]
+mod move_tests;

@@ -131,6 +131,11 @@ pub struct ToolExecutionContext {
     /// `read` that no other tool started; elsewhere it is `None`, and a `read` without
     /// it treats a video like any other file. Not compared by `PartialEq`.
     pub video: Option<crate::video::VideoAccess>,
+    /// Set by the runtime when it runs the model's own `read` while no video reading was
+    /// offered to the model: such a `read` refuses a video file with a reason instead of
+    /// reading it as text. Like `video` it reaches only a plain `read`; every other call, a
+    /// `run_js` program's included, reads as before. Not compared by `PartialEq`.
+    pub refuse_video: bool,
 }
 
 pub use crate::tools::browser::BrowserUploadApproval;
@@ -144,6 +149,11 @@ pub(crate) fn video_for_call(
     ctx.video
         .clone()
         .filter(|_| ctx.parent_call_id.is_none() && tool_name == "read")
+}
+
+/// Whether a call refuses a video file: only a plain `read` the runtime marked.
+pub(crate) fn refuse_video_for_call(ctx: &ToolExecutionContext, tool_name: &str) -> bool {
+    ctx.refuse_video && ctx.parent_call_id.is_none() && tool_name == "read"
 }
 
 impl PartialEq for ToolExecutionContext {
@@ -1193,6 +1203,7 @@ impl ToolExecutor {
         let call_ctx = ToolExecutionContext {
             file_scope,
             video: video_for_call(ctx, tool_name),
+            refuse_video: refuse_video_for_call(ctx, tool_name),
             ..ctx.clone()
         };
         let ctx = &call_ctx;

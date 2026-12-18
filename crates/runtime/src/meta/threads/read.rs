@@ -18,6 +18,10 @@ use super::{
 const DEFAULT_MAX_BYTES: usize = 6 * 1024;
 const MIN_MAX_BYTES: usize = 1024;
 const DEFAULT_NEIGHBOURS: usize = 2;
+/// Shown in a message view of a run whose history holds an older call under a reserved video
+/// name: why that run is not offered video reading.
+const VIDEO_NOT_OFFERED: &str =
+    "not offered: this run's history holds an earlier call under a reserved video name";
 const MAX_NEIGHBOURS: usize = 8;
 const FINAL_REPORT_BYTES: usize = 600;
 /// Child runs whose saved histories are decoded for their last tool error.
@@ -530,8 +534,10 @@ fn messages(
         },
         Some(cursor) => parse_cursor(cursor, &run, from, to)?,
     };
+    let video_unavailable =
+        run.video_history == providers::message::video::HistoryVideo::Unavailable;
     let render = |messages: &[Value], next: Option<&str>| {
-        scope.output(json!({
+        let mut view = json!({
             "note": UNTRUSTED_NOTE,
             "view": "messages",
             "thread_id": row.thread_id,
@@ -542,7 +548,11 @@ fn messages(
             "focus": around.map(|focus| focus.to_string()),
             "messages": messages,
             "next_cursor": next,
-        }))
+        });
+        if video_unavailable {
+            view["video_read"] = json!(VIDEO_NOT_OFFERED);
+        }
+        scope.output(view)
     };
     // Room for any cursor this response could return.
     let reserve = cursor_text(

@@ -64,6 +64,7 @@ fn snapshot_reply(saved: char, document: &str, problem: Option<SettingsProblem>)
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
             include_notices: Vec::new(),
+            resident_sessions: None,
             revision: revision(saved),
             applied_revision: Some(revision(saved)),
             apply_failure: None,
@@ -1717,6 +1718,7 @@ fn renaming_an_existing_subscription_keeps_its_keychain_account() {
         FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
             SettingsSnapshot {
                 include_notices: Vec::new(),
+                resident_sessions: None,
                 revision: revision('a'),
                 applied_revision: Some(revision('a')),
                 apply_failure: None,
