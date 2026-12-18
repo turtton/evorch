@@ -501,6 +501,7 @@ fn review_manifest(run_id: &str) -> ReviewManifest {
             project_rules: None,
             loaded_skills: Vec::new(),
             harness_facts: None,
+            run_verification: None,
             lane_brief: Some(runtime::escalation_review::LaneBriefRecord {
                 brief_revision: 4,
                 sent: Digest {
