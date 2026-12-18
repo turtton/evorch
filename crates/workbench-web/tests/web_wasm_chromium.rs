@@ -379,6 +379,7 @@ async fn launch_browser(profile: &std::path::Path) -> Browser {
         .request_timeout(Duration::from_secs(300))
         .args([
             "no-first-run",
+            "enable-unsafe-swiftshader",
             "no-default-browser-check",
             "disable-background-networking",
             "disable-component-update",
