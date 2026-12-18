@@ -29,6 +29,30 @@ fn broken_continuation(previous: &Recorded, next: &Recorded) -> Option<String> {
     })
 }
 
+/// The call the mock issued in answer to `asked` is the one the next request `answered` carries
+/// as the assistant's `tool_use` and as the user's `tool_result`, and the result the mock received
+/// from the host names that ID, once and without an error (`all` is every request it recorded).
+fn assert_call_and_result_paired(all: &[Recorded], asked: &Recorded, answered: &Recorded) {
+    let position = all
+        .iter()
+        .position(|request| std::ptr::eq(request, asked))
+        .expect("the request is one of those recorded");
+    let issued = format!("toolu_mock{}a", position + 1);
+    let ids = message_ids(answered);
+    let id_of = |kind: &str| -> Vec<&String> {
+        ids.iter()
+            .filter(|(seen, _)| seen == kind)
+            .map(|(_, id)| id)
+            .collect()
+    };
+    assert_eq!(id_of("assistant:tool_use"), [&issued]);
+    assert_eq!(id_of("user:tool_result"), [&issued]);
+    let results = &answered.tool_results;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].id, issued);
+    assert!(!results[0].is_error);
+}
+
 fn opening(identifier: &str, topic: &str) -> String {
     format!(
         "{identifier} {topic}. {}",
@@ -162,24 +186,7 @@ async fn a_session_that_waited_for_its_slot_keeps_its_input_catalog_and_prefix()
         rig.executed.calls(),
         [(READ.to_owned(), serde_json::json!({"path":"b.txt"}))]
     );
-    let position = all
-        .iter()
-        .position(|request| std::ptr::eq(request, of_second[2]))
-        .expect("the request is one of those recorded");
-    let issued = format!("toolu_mock{}a", position + 1);
-    let ids = message_ids(of_second[3]);
-    let id_of = |kind: &str| -> Vec<&String> {
-        ids.iter()
-            .filter(|(seen, _)| seen == kind)
-            .map(|(_, id)| id)
-            .collect()
-    };
-    assert_eq!(id_of("assistant:tool_use"), [&issued]);
-    assert_eq!(id_of("user:tool_result"), [&issued]);
-    let results = &of_second[3].tool_results;
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].id, issued);
-    assert!(!results[0].is_error);
+    assert_call_and_result_paired(&all, of_second[2], of_second[3]);
 
     for run in [first, second] {
         rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
@@ -648,14 +655,13 @@ async fn a_reload_that_raises_the_limit_grants_the_queue_in_order_and_lowering_c
     let mut events = rig.bus.subscribe();
     let holder = rig.chat("sdk-holder", &opening("AAAA-1111", "alpha"));
     all_waiting(&mut events, &[holder]).await;
-    let queued: Vec<RunId> = ["BBBB-2222", "CCCC-3333", "DDDD-4444"]
-        .iter()
-        .enumerate()
-        .map(|(n, identifier)| rig.chat(&format!("sdk-queued-{n}"), &opening(identifier, "queued")))
-        .collect();
-    // They are asked for one after the other, so that the line has a known order.
-    for run in &queued {
-        until_queued(&rig, &mut events, *run).await;
+    // Each is started only once the one before it is in line: spawned tasks do not register in
+    // the order they were started, and the order of the line is what the test judges.
+    let mut queued: Vec<RunId> = Vec::new();
+    for (n, identifier) in ["BBBB-2222", "CCCC-3333", "DDDD-4444"].iter().enumerate() {
+        let run = rig.chat(&format!("sdk-queued-{n}"), &opening(identifier, "queued"));
+        until_queued(&rig, &mut events, run).await;
+        queued.push(run);
     }
     let with_limit = |limit: u32| {
         let mut reloaded = config_with(sdk_profile_on(
@@ -810,9 +816,7 @@ async fn a_session_that_waited_for_a_resident_place_keeps_its_input_catalog_and_
         host_messages(of_waiter[0])[0]["content"][0]["text"],
         opening("BBBB-2222", "bravo")
     );
-    let results = &of_waiter[3].tool_results;
-    assert_eq!(results.len(), 1, "one tool result per call");
-    assert!(!results[0].is_error);
+    assert_call_and_result_paired(&all, of_waiter[2], of_waiter[3]);
     assert_eq!(
         rig.executed.calls(),
         [(READ.to_owned(), serde_json::json!({"path":"b.txt"}))]

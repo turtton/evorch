@@ -1937,6 +1937,9 @@ struct HeldWait {
     edit_copy: Option<CopyEdit>,
     /// What the test looks at in the stopping runtime right after its quiesce.
     after_quiesced: Option<QuiescedCheck>,
+    /// The last request a resumed child had sent before its next input queued: what its restored
+    /// request keeps as its prefix.
+    child_before: Option<Recorded>,
 }
 
 type CopyEdit = Box<dyn Fn(&std::path::Path)>;
@@ -2131,6 +2134,7 @@ async fn held_wait_inner(
         restored_child_input: None,
         edit_copy: None,
         after_quiesced: None,
+        child_before: None,
     };
     (held, cancelled)
 }
@@ -2526,6 +2530,7 @@ async fn assert_wait_summarized_of(
         restored_child_input,
         edit_copy,
         after_quiesced,
+        child_before,
     } = held;
     let changed = catalog == Catalog::Changed;
     let old_list = mcp_lists(&old_copy);
@@ -2640,6 +2645,9 @@ async fn assert_wait_summarized_of(
             );
             let child_request = requests[sent_before].clone();
             assert!(child_request.last_user_text.contains(child_input));
+            if let Some(before) = &child_before {
+                assert_restored_child_keeps_its_history(before, &child_request, child_input);
+            }
             Some(child_request)
         }
         Wake::UserInput => {
@@ -6993,6 +7001,37 @@ async fn until_queued_for_place(rig: &Rig, events: &mut event_bus::EventReceiver
     }
 }
 
+/// A child restored after it was queued for a place keeps what it had sent: its request carries
+/// the instructions, the ordered tool catalog and every earlier message of `before` (the last
+/// request it sent before its next input queued) as a prefix, appends the waiting input once, and
+/// the previous input is reused. Judged from `before`, not from the restored request's own count.
+fn assert_restored_child_keeps_its_history(before: &Recorded, restored: &Recorded, input: &str) {
+    assert_eq!(host_continuity_broken(before, restored), None);
+    assert!(
+        reuses_previous_input(before, restored),
+        "the restored request reused {} of {} bytes",
+        restored.cached_bytes,
+        before.prompt_bytes
+    );
+    let (earlier, later) = (host_messages(before), host_messages(restored));
+    let mentions = |messages: &[Value]| {
+        messages
+            .iter()
+            .filter(|message| message.to_string().contains(input))
+            .count()
+    };
+    assert_eq!(mentions(&earlier), 0, "the input was not sent before");
+    assert_eq!(
+        mentions(&later[earlier.len()..]),
+        1,
+        "the waiting input is appended once: {later:?}"
+    );
+    assert!(
+        later.last().unwrap().to_string().contains(input),
+        "the waiting input is the last message: {later:?}"
+    );
+}
+
 /// Which request of a child waits for a place when the core stops.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum QueuedChild {
@@ -7007,7 +7046,7 @@ enum QueuedChild {
 /// first answered under a limit of two, then its session was stopped (its copy stays), then the
 /// limit was lowered and the parent alone took a turn.
 async fn held_wait_on_queued_child(kind: QueuedChild) -> HeldWait {
-    let (rig, parent, child, mut events, child_input) = match kind {
+    let (rig, parent, child, mut events, child_input, earlier) = match kind {
         QueuedChild::Fresh => {
             let rig = Rig::start_observing_mcp_configured(resident_limit(1))
                 .await
@@ -7024,11 +7063,30 @@ async fn held_wait_on_queued_child(kind: QueuedChild) -> HeldWait {
                     run_config(),
                 )
                 .unwrap();
-            (rig, parent, child, events, "child task")
+            (rig, parent, child, events, "child task", None)
         }
         QueuedChild::Resumed => {
             let (rig, parent, child, mut events) =
                 parent_with_observed_child_turn_under(Some(2)).await;
+            // What the child had sent when it answered, on the wire and as the host stored it.
+            let sent = rig.mock.requests();
+            let [before] = sent
+                .iter()
+                .filter(|request| host_messages(request)[0].to_string().contains("child task"))
+                .collect::<Vec<_>>()[..]
+            else {
+                panic!("the child sent one request before its next input");
+            };
+            let stored = rig
+                .runtime
+                .resume_intents()
+                .unwrap()
+                .into_iter()
+                .find(|intent| intent.run_id == child)
+                .and_then(|intent| intent.provider_input)
+                .expect("the child's answered turn stored its input");
+            assert!(!stored.request.messages.is_empty());
+            let earlier = Some((before.clone(), stored));
             assert_eq!(sdk::resident_trees(), 2);
             sdk::suspend_all().await;
             rig.settle().await;
@@ -7049,8 +7107,12 @@ async fn held_wait_on_queued_child(kind: QueuedChild) -> HeldWait {
             rig.runtime
                 .send_message(child, "after the restart".into())
                 .unwrap();
-            (rig, parent, child, events, "after the restart")
+            (rig, parent, child, events, "after the restart", earlier)
         }
+    };
+    let (child_before, stored_before) = match earlier {
+        Some((request, input)) => (Some(request), Some(input)),
+        None => (None, None),
     };
     until_queued_for_place(&rig, &mut events, child).await;
     let instruction = Waiting::Runs.instruction(child);
@@ -7091,18 +7153,10 @@ async fn held_wait_on_queued_child(kind: QueuedChild) -> HeldWait {
             .expect("the child has a resume intent");
         assert!(intent.active, "{intent:?}");
         assert!(intent.checkpoint.is_some(), "{intent:?}");
-        match kind {
-            QueuedChild::Fresh => assert_eq!(intent.provider_input, None, "nothing was sent"),
-            QueuedChild::Resumed => assert!(
-                !intent
-                    .provider_input
-                    .expect("a resumed child stored its last input")
-                    .request
-                    .messages
-                    .is_empty(),
-                "the earlier input is kept"
-            ),
-        }
+        assert_eq!(
+            intent.provider_input, stored_before,
+            "the earlier input is kept as it was (none when nothing was sent)"
+        );
     });
     HeldWait {
         old_session: held["session_id"].as_str().unwrap().to_owned(),
@@ -7119,6 +7173,7 @@ async fn held_wait_on_queued_child(kind: QueuedChild) -> HeldWait {
         restored_child_input: Some(child_input.to_owned()),
         edit_copy: Some(Box::new(|_| sdk::set_max_resident_sessions(2))),
         after_quiesced: Some(watched),
+        child_before,
     }
 }
 
