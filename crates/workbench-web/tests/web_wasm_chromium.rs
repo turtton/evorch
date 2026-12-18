@@ -1026,7 +1026,20 @@ async fn the_admin_address_never_starts_a_management_request() {
     assert_eq!(fixture.backend.subscribes(), 1);
     let management_requests = fixture.backend.world.lock().unwrap().management_requests;
     assert_eq!(management_requests, 0);
+    // begin logs the target before record has collected the POST body. Freeze the set of
+    // requests under test so another startup query cannot race the body checks below.
+    let count = fixture.http.0.lock().unwrap().len();
+    fixture
+        .until_http("the observed startup request bodies are recorded", |http| {
+            http.0.lock().unwrap()[..count].iter().all(|entry| {
+                entry.target != "/api/v1/request"
+                    || entry.method != "POST"
+                    || entry.request_body.is_some()
+            })
+        })
+        .await;
     let http = fixture.http.all();
+    let http = &http[..count];
     assert!(
         http.iter()
             .all(|entry| !entry.target.contains("scope=management")),
