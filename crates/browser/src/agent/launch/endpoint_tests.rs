@@ -111,54 +111,37 @@ async fn total_limit_is_256_kib_including_the_endpoint() {
     );
 }
 
+/// Injected short cap: the deadline test below runs on a paused clock and does
+/// not depend on the product default.
+const CAP: Duration = Duration::from_secs(20);
+
 #[tokio::test(start_paused = true)]
 async fn absolute_deadline_does_not_reset_on_stderr_progress() {
     let (reader, mut writer) = tokio::io::duplex(1024);
-    let future = read(reader, Instant::now(), DEFAULT_STARTUP_TIMEOUT);
+    let future = read(reader, Instant::now(), CAP);
     tokio::pin!(future);
     assert!(poll!(&mut future).is_pending());
     writer.write_all(b"first log\n").await.unwrap();
     assert!(poll!(&mut future).is_pending());
-    tokio::time::advance(Duration::from_secs(19)).await;
+    tokio::time::advance(CAP - Duration::from_secs(1)).await;
     writer.write_all(b"more progress\n").await.unwrap();
     assert!(poll!(&mut future).is_pending());
     tokio::time::advance(Duration::from_secs(1)).await;
     let std::task::Poll::Ready(result) = poll!(&mut future) else {
-        panic!("deadline extended past 20 seconds");
+        panic!("deadline extended past the cap");
     };
     assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
 }
+
+/// The default cap must leave room for a slow cold start: an endpoint announced
+/// just before it still succeeds.
 #[tokio::test(start_paused = true)]
-async fn delayed_endpoint_before_the_deadline_succeeds() {
+async fn delayed_endpoint_just_before_the_default_cap_succeeds() {
     let (reader, mut writer) = tokio::io::duplex(1024);
     let future = read(reader, Instant::now(), DEFAULT_STARTUP_TIMEOUT);
     tokio::pin!(future);
     assert!(poll!(&mut future).is_pending());
-    tokio::time::advance(Duration::from_secs(19)).await;
+    tokio::time::advance(DEFAULT_STARTUP_TIMEOUT - Duration::from_secs(1)).await;
     writer.write_all(line(ENDPOINT).as_bytes()).await.unwrap();
     assert_eq!(future.await.unwrap(), ENDPOINT);
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_same_late_endpoint_requires_the_explicit_harness_budget() {
-    let (default_reader, _default_writer) = tokio::io::duplex(1024);
-    let (harness_reader, mut harness_writer) = tokio::io::duplex(1024);
-    let exec_ok = Instant::now();
-    let default = read(default_reader, exec_ok, DEFAULT_STARTUP_TIMEOUT);
-    let harness = read(harness_reader, exec_ok, Duration::from_secs(90));
-    tokio::pin!(default, harness);
-    assert!(poll!(&mut default).is_pending());
-    assert!(poll!(&mut harness).is_pending());
-    tokio::time::advance(Duration::from_secs(20)).await;
-    let std::task::Poll::Ready(result) = poll!(&mut default) else {
-        panic!("default deadline is not 20 seconds");
-    };
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
-    assert!(poll!(&mut harness).is_pending());
-    tokio::time::advance(Duration::from_secs(1)).await;
-    harness_writer
-        .write_all(line(ENDPOINT).as_bytes())
-        .await
-        .unwrap();
-    assert_eq!(harness.await.unwrap(), ENDPOINT);
 }

@@ -4,7 +4,15 @@ use tokio::{
     time::Instant,
 };
 
-pub(in crate::agent) const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Hang cap for the endpoint wait, not a success criterion. Launch completes on
+/// events: the `DevTools listening on` stderr line (success), or stderr EOF when
+/// Chromium exits (error, immediately). A deadline can only be the third outcome,
+/// "Chromium neither announced nor exited"; stderr gives no signal for that case,
+/// so a time bound is the only way to stop waiting. It is sized well above a cold
+/// start on a loaded shared CI runner (a whole four-launch test took up to 21.6 s
+/// there, which a 20 s cap turned into flaky failures) and matches the 60 s
+/// startup budget the Claude Agent SDK session uses.
+pub(in crate::agent) const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const TOTAL: usize = 256 * 1024;
 const LINE: usize = 16 * 1024;
 const PREFIX: &str = "DevTools listening on ";
