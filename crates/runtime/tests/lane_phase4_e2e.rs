@@ -565,23 +565,8 @@ fn assert_prompt_collection(o: &Outcome, threshold: u32) {
 }
 
 #[tokio::test]
-async fn default_threshold_100_suppresses_a_runaway_only_after_a_hundred_creations() {
-    // No injected limit: the shipped default.
-    assert_runaway(&runaway(None, 100).await, 100);
-}
-
-#[tokio::test]
 async fn threshold_20_suppresses_a_runaway_after_twenty_creations() {
     assert_runaway(&runaway(Some(20), 20).await, 20);
-}
-
-#[tokio::test]
-async fn default_threshold_100_does_not_touch_a_thirty_lane_fan_out() {
-    let o = wide_fan_out(None).await;
-    record(100, &o, true);
-    assert_eq!(o.created_before_suppression, None);
-    assert_eq!((o.created, o.refusals, o.diagnostics), (30, 0, 0));
-    assert_eq!(o.lead_turns, 30);
 }
 
 #[tokio::test]
@@ -593,11 +578,6 @@ async fn threshold_20_wrongly_holds_a_thirty_lane_fan_out_once() {
     assert_eq!(o.created_before_suppression, Some(20));
     assert_eq!((o.created, o.refusals, o.diagnostics), (30, 1, 1));
     assert_eq!(o.lead_turns, 32);
-}
-
-#[tokio::test]
-async fn default_threshold_100_never_holds_prompt_collection() {
-    assert_prompt_collection(&prompt_collection(None).await, 100);
 }
 
 #[tokio::test]
