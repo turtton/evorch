@@ -338,3 +338,11 @@ Out of scope: recovery of a thread stopped while a boundary's first answer is un
 ## Request-slot order for SDK-capable profiles (2026-12-18)
 
 Profiles that have both the native and the Agent SDK client (`anthropic-subscription` over `anthropic-messages`) hand out `max_concurrent_requests` slots in arrival order. Waiters queue tickets; a returned slot is given to the head ticket under the registry lock and counted at once. The mode comes only from the configuration the core applied (at start or at a successful reload), changed together with the limits in one step. When such a profile stops being SDK-capable, loses its limit or is deleted, its queued waiters are still served first and in order, and a given slot is never taken back. Other profiles keep the wake-all-and-race behaviour. A resident-place queue was considered and is paused; today a full resident table still refuses new sessions immediately.
+
+## GUI setting for resident session limit (2026-12-18)
+
+The native GUI can now change `max_resident_sessions` from Settings > Providers on
+a Claude subscription profile that runs on the Agent SDK. Saving writes the setting
+and reloads models in one operation, so it takes effect without a core restart.
+Lowering the limit never evicts live sessions. The resident-place waiting queue
+remains paused, and a full table still refuses new sessions immediately.

@@ -822,10 +822,10 @@ are configuration errors, and so is the key on any backend other than
 - **What happens when it is full.** Only a *new* session is refused, before
   anything of it is created: the run ends with an error that names the numbers,
   and says how to go on. No session that exists is stopped, evicted or treated
-  as idle, a session waiting for a tool is not an idle one, and nothing waits or
-  queues. To continue, finish or cancel another SDK run so that its session is
-  released and start the run again, or raise `max_resident_sessions` and reload
-  the settings.
+  as idle, and a session waiting for a tool is not an idle one. The resident-place
+  waiting queue is paused, so a full table refuses new sessions immediately. To
+  continue, finish or cancel another SDK run so that its session is released and
+  start the run again, or raise `max_resident_sessions` and reload the settings.
 
 - **What is not refused.** A session that replaces its own run's session at a
   summary boundary takes over the count of the one it replaces, so a full table
@@ -842,6 +842,11 @@ are configuration errors, and so is the key on any backend other than
   guard cannot confirm that its processes are gone, the slot stays taken until the
   core restarts, and further sign-ins say so.
 
+The native GUI can also change this limit: open **Settings > Providers**, select a
+Claude subscription profile that runs on the Agent SDK, and edit **Max resident
+sessions**. **Save and apply session limit** writes the setting and reloads the
+models in one operation, so the running core uses it without a restart. Lowering
+the limit never evicts live sessions; it only affects admission of new sessions.
 
 ## Failures and cooldowns
 
