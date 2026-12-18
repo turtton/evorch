@@ -1963,3 +1963,109 @@ fn a_listing_merges_local_and_cluster_lanes_under_one_order_and_one_cursor() {
         );
     }
 }
+
+/// Appends a later report row that no longer decodes and makes it the lane's latest: the same
+/// damage a row written by another build leaves behind (reports are immutable, so a bad row can
+/// only be inserted as a later one).
+fn break_latest_report(f: &Fixture, lane_id: &str) {
+    f.sql()
+        .execute_batch(&format!(
+            "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
+                 summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
+             SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
+                 'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{lane_id}';
+             UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='{lane_id}';"
+        ))
+        .unwrap();
+}
+
+fn three_lanes_with_a_report(f: &Fixture) {
+    let handle = f.handle();
+    for n in 1..=3_u32 {
+        handle.create_lane(new_lane(n, i64::from(n) * 10)).unwrap();
+        handle
+            .append_lane_report(
+                &format!("lane-{n:03}"),
+                1,
+                report(LaneStatus::Ready, &format!("done {n}")),
+                i64::from(n) * 10 + 1,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_lane_with_an_undecodable_latest_report_is_listed_as_unreadable_and_the_others_stay_readable() {
+    let f = Fixture::new();
+    three_lanes_with_a_report(&f);
+    break_latest_report(&f, "lane-002");
+    let handle = f.handle();
+
+    let page = handle.lane_list(list_request(None)).unwrap();
+    assert_eq!(ids(&page).len(), 3);
+    for item in &page.items {
+        let json = serde_json::to_value(item).unwrap();
+        if item.lane_id == "lane-002" {
+            assert!(item.latest_report.is_none());
+            assert!(item.latest_report_unreadable);
+            assert_eq!(json["latest_report_unreadable"], true);
+        } else {
+            assert!(item.latest_report.is_some(), "{}", item.lane_id);
+            assert!(!item.latest_report_unreadable);
+            assert!(
+                json.get("latest_report_unreadable").is_none(),
+                "a healthy entry keeps its shape: {}",
+                item.lane_id
+            );
+        }
+    }
+
+    // Paging reaches every lane, with the broken one in the middle of the order.
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut request = list_request(cursor);
+        request.limit = 1;
+        let page = handle.lane_list(request).unwrap();
+        seen.extend(ids(&page));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 3);
+
+    let view = handle.lane_collection_view("lead").unwrap();
+    assert_eq!(view.len(), 3);
+    for entry in &view {
+        assert_eq!(
+            entry.latest_report.is_none(),
+            entry.lane_id == "lane-002",
+            "{}",
+            entry.lane_id
+        );
+    }
+
+    // The single-lane read still fails, clearly, as a decode error.
+    let err = f.database().lane_current_report("lane-002").unwrap_err();
+    assert!(err.is_data_decode_error(), "{err:?}");
+    assert!(
+        f.database()
+            .lane_current_report("lane-001")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_database_failure_reading_a_report_still_fails_the_listing() {
+    let f = Fixture::new();
+    three_lanes_with_a_report(&f);
+    f.sql()
+        .execute_batch("ALTER TABLE lane_reports RENAME COLUMN artifact_refs_json TO x")
+        .unwrap();
+
+    let err = f.handle().lane_list(list_request(None)).unwrap_err();
+    assert!(!err.is_data_decode_error(), "{err:?}");
+}

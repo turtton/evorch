@@ -1544,3 +1544,80 @@ async fn lane_restore_admission_failure_has_one_failed_report_not_one_per_execut
         })
         .await;
 }
+
+/// Every lane thread resolves to its own root, as a host with several live lane chats does.
+struct LaneHosts {
+    targets: std::collections::HashMap<String, LaneDeliveryTarget>,
+    now: AtomicI64,
+}
+impl LaneDeliveryHost for LaneHosts {
+    fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
+        self.targets
+            .get(thread)
+            .cloned()
+            .ok_or(LaneDeliveryNack::UnknownThread)
+    }
+    fn now_ns(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+    fn restore_root(
+        &self,
+        _: &AgentRuntime,
+        _: &LaneDeliveryTarget,
+    ) -> Result<(), LaneDeliveryNack> {
+        Err(LaneDeliveryNack::RestoreFailed)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lane_with_an_undecodable_report_is_skipped_and_the_others_are_still_monitored() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+    let broken = f.lane(lead, "broken").await;
+    let healthy = f.lane(lead, "healthy").await;
+    let handle = f.storage.handle();
+    let base = handle
+        .lane(&healthy.lane_id)
+        .unwrap()
+        .unwrap()
+        .created_at_ns;
+    let host = Arc::new(LaneHosts {
+        targets: [&broken, &healthy]
+            .into_iter()
+            .map(|lane| {
+                (
+                    lane.thread_id.clone(),
+                    LaneDeliveryTarget {
+                        root_run_id: lane.root_run_id,
+                        generation: 1,
+                        authority: RunConfig {
+                            conversation: true,
+                            ..Default::default()
+                        },
+                    },
+                )
+            })
+            .collect(),
+        now: AtomicI64::new(base),
+    });
+    *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+    f.runtime.start_lane_monitor();
+    f.sql(&format!(
+        "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
+             summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
+         SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
+             'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{0}';
+         UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='{0}';",
+        broken.lane_id
+    ));
+
+    for minutes in [0, 30] {
+        host.now.store(base + minutes * MINUTE, Ordering::SeqCst);
+        f.runtime.monitor_lanes().unwrap();
+    }
+
+    let stalled = episodes(&f);
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0].lane_id, healthy.lane_id);
+    assert_eq!(stalled[0].classification, Class::NoReport);
+}

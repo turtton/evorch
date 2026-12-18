@@ -198,6 +198,10 @@ struct LaneObservationKey<'a> {
     brief_revision: u64,
     policy: LanePolicy,
     effective_report: Option<EffectiveReport<'a>>,
+    /// A lane that reported but whose report cannot be read is not the same as one that has
+    /// not reported (#1880). Left out when false, so a healthy lane's key is unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    latest_report_unreadable: bool,
 }
 #[derive(Serialize)]
 struct EffectiveReport<'a> {
@@ -214,6 +218,7 @@ impl<'a> LaneObservationKey<'a> {
             management_revision: item.management_revision,
             brief_revision: item.brief_revision,
             policy: item.policy,
+            latest_report_unreadable: item.latest_report_unreadable,
             effective_report: item
                 .latest_report
                 .as_ref()
@@ -784,6 +789,7 @@ mod observation_tests {
             workspace:Default::default(),root_run_id:Some("root".into()),generation:1,
             created_at_ns:1,last_activity_at_ns:1,
             execution: None,
+            latest_report_unreadable: false,
             latest_report:Some(serde_json::from_value(json!({
                 "lane_id":"lane","report_seq":1,"status":"working","summary":"summary",
                 "artifact_refs":[],"needs_human":false,"question_refs":["b","a"],"reason_code":null,
@@ -847,6 +853,16 @@ mod observation_tests {
         assert_eq!(lane_key("lead", &noisy), stale);
         noisy.latest_report = None;
         assert_eq!(lane_key("lead", &noisy), stale);
+    }
+    #[test]
+    fn an_unreadable_latest_report_is_not_the_same_observation_as_no_report() {
+        let mut none = item();
+        none.latest_report = None;
+        let key = lane_key("lead", &none);
+        assert!(!key.to_string().contains("latest_report_unreadable"));
+        let mut unreadable = none.clone();
+        unreadable.latest_report_unreadable = true;
+        assert_ne!(lane_key("lead", &unreadable), key);
     }
     #[test]
     fn observation_commit_is_set_based_and_serialization_failure_does_not_observe() {

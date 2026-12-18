@@ -2,7 +2,9 @@
 //! leads, runs in or opened, and about the delivery to its thread. Everything is read
 //! in one snapshot, derived from the stored rows with the types that wrote them, and
 //! bounded; nothing is written, claimed or re-evaluated. A value that cannot be read
-//! is an error, never a zero or an empty list in its place.
+//! is an error, never a zero or an empty list in its place, except a lane's latest report,
+//! which is shown as `latest_report_unreadable` for that lane alone so the other lanes stay
+//! readable (#1880).
 //!
 //! Text the lanes carry (briefs, summaries, instruction bodies, questions) is not
 //! shown: the section is about identities, revisions, counts and states.
@@ -294,7 +296,9 @@ fn lane_json(
     lane: &LaneRecord,
     relations: &[&str],
 ) -> Result<Value, StorageError> {
-    let latest = crate::repo::lanes::current_report(conn, lane)?;
+    let read = crate::repo::lanes::current_report_isolated(conn, lane)?;
+    let latest_report_unreadable = read.is_err();
+    let latest = read.ok().flatten();
     let (request_revision, progress_epoch): (u64, u64) = conn.query_row(
         "SELECT request_revision, progress_epoch FROM lanes WHERE lane_id = ?1",
         [&lane.lane_id],
@@ -326,6 +330,7 @@ fn lane_json(
         "start_blocked_reason": lane.start_blocked_reason,
         "last_activity_at_ns": lane.last_activity_at_ns,
         "latest_report": latest.as_ref().map(|report| report_json(lane, report)),
+        "latest_report_unreadable": latest_report_unreadable,
         "ready": ready.map(|report| json!({
             "ready_seq": report.report_seq,
             "report_brief_revision": report.brief_revision,
@@ -510,7 +515,9 @@ fn uncollected_json(
             continue;
         };
         let is_managed = lane.lead_thread_id.as_deref() == Some(lead);
-        let latest = crate::repo::lanes::current_report(conn, &lane)?;
+        let read = crate::repo::lanes::current_report_isolated(conn, &lane)?;
+        let latest_report_unreadable = read.is_err();
+        let latest = read.ok().flatten();
         let is_terminal = is_managed
             && latest.as_ref().is_some_and(|report| {
                 matches!(report.status, LaneStatus::Ready | LaneStatus::Failed)
@@ -524,6 +531,7 @@ fn uncollected_json(
                 "lane_id": id,
                 "exists": true,
                 "managed_by_lead": is_managed,
+                "latest_report_unreadable": latest_report_unreadable,
                 "latest_report_status": latest.as_ref().map(|report| report.status.as_str()),
                 "terminal_for_current_management": is_terminal,
             }));
