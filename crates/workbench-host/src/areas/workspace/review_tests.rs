@@ -318,3 +318,73 @@ fn a_lane_settlement_takes_the_lock_once_it_is_released() {
     releaser.join().unwrap();
     holder.join().unwrap();
 }
+
+impl World {
+    /// The first send of a new thread, as the wire sees it.
+    fn register_on_wire(&self, thread: &str) -> Result<(), WorkbenchError> {
+        let project = WireProject::new("p").unwrap();
+        let wire = WireThread::new(thread).unwrap();
+        self.area.register_thread(&NewThread {
+            project: &project,
+            thread: &wire,
+            title_hint: thread,
+            title_by_model: false,
+            project_root: None,
+            orchestrator: false,
+            fork: None,
+            review: ReviewCreation::ProjectDefault,
+            begun: false,
+        })
+    }
+}
+
+// Given: another holder takes the sidebar lock for an instant / When: a new thread is first sent
+// Then: the send waits for it and succeeds instead of reporting a storage failure
+#[test]
+fn registering_a_thread_waits_for_a_briefly_held_sidebar_lock() {
+    let w = world();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let path = w.store.path().to_owned();
+    let holder = std::thread::spawn(move || {
+        let store = SidebarStore::new(path);
+        let _lock = store.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    held_rx.recv().unwrap();
+    // Released from the side once the send has started; either order succeeds.
+    let releaser = std::thread::spawn(move || {
+        release_tx.send(()).unwrap();
+    });
+    w.register_on_wire("first").unwrap();
+    releaser.join().unwrap();
+    holder.join().unwrap();
+    assert!(
+        w.document()
+            .sidebar
+            .threads
+            .iter()
+            .any(|t| t.id == ThreadId::new("first"))
+    );
+}
+
+// Given: the sidebar lock stays held past the bounded wait / Then: the send is Busy with
+// same-request advice, never StorageUnavailable
+#[test]
+fn registering_a_thread_is_busy_when_the_sidebar_lock_stays_held() {
+    let w = world();
+    let _held = w.store.lock().unwrap();
+    let error = w.register_on_wire("first").unwrap_err();
+    assert_eq!(error.code, ErrorCode::Busy, "{error:?}");
+    assert_eq!(error.retry, RetryAdvice::SameRequest);
+}
+
+// Given: a sidebar file that cannot be read / Then: the send still reports StorageUnavailable
+#[test]
+fn registering_a_thread_reports_an_unreadable_sidebar_as_a_storage_failure() {
+    let w = world();
+    std::fs::write(w.store.path(), b"not a sidebar").unwrap();
+    let error = w.register_on_wire("first").unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageUnavailable, "{error:?}");
+}
