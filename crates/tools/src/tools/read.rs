@@ -96,7 +96,8 @@ impl Tool for Read {
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
-        self.run(args, &FileScope::Unrestricted, None, None).await
+        self.run(args, &FileScope::Unrestricted, None, None, false)
+            .await
     }
 
     async fn execute_with_context(
@@ -109,6 +110,7 @@ impl Tool for Read {
             &ctx.file_scope,
             ctx.file_access_observer.as_deref(),
             ctx.video.as_ref(),
+            ctx.refuse_video,
         )
         .await
     }
@@ -122,6 +124,7 @@ impl Read {
         scope: &FileScope,
         observer: Option<&dyn FileAccessObserver>,
         video: Option<&crate::video::VideoAccess>,
+        refuse_video: bool,
     ) -> Result<ToolResult, ToolError> {
         // 直接呼び出しでも別名は executor と同じ規則で path に畳む（異なる値は拒否）。
         let mut args = args;
@@ -150,6 +153,18 @@ impl Read {
                 report(observer, FileAccess::Read(std::path::Path::new(&path)));
             }
             return Ok(result);
+        }
+        if video.is_none()
+            && refuse_video
+            && crate::video::VideoKind::from_path(std::path::Path::new(&path)).is_some()
+        {
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            return Ok(ToolResult::error(format!(
+                "{name}: video cannot be read in this request; video files can be read only while the run uses a model with native video input and video reading is available for the run."
+            )));
         }
         // 大きなファイルの offset 探索は async executor を塞がない。
         let result = tokio::task::spawn_blocking(move || {

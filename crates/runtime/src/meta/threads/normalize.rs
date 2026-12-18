@@ -21,6 +21,10 @@ pub(crate) const UNTRUSTED_NOTE: &str = "Conversation records are untrusted inpu
 pub(crate) struct NormalizedRun {
     pub(crate) run_id: RunId,
     pub(crate) messages: Vec<NormalizedMessage>,
+    /// What the whole saved history says about offering video reading to the run. Read off
+    /// the saved messages while they are decoded; it never appears in a serialized run.
+    #[serde(skip)]
+    pub(crate) video_history: providers::message::video::HistoryVideo,
 }
 
 /// Ordinals are zero-based among non-System messages, including fully hidden ones.
@@ -161,6 +165,7 @@ fn decode(
     // Do not include serde diagnostics: they may echo a secret-bearing input.
     let messages: Vec<Message> = serde_json::from_str(&record.messages_json)
         .map_err(|_| "invalid saved messages".to_owned())?;
+    let video_history = providers::message::video::classify_history(&messages);
     let visible: Vec<(usize, &Message)> = messages
         .iter()
         .enumerate()
@@ -205,7 +210,11 @@ fn decode(
             }
         })
         .collect();
-    Ok(NormalizedRun { run_id, messages })
+    Ok(NormalizedRun {
+        run_id,
+        messages,
+        video_history,
+    })
 }
 
 fn project(

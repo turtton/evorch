@@ -692,6 +692,8 @@ jobs:
       - name: Cache preservation contracts (offline)
         env:
           CARGO_TARGET_DIR: target/ci-shared
+          # The video_read_cache scenarios of the runtime group must run, not skip.
+          EVORCH_REQUIRE_FFMPEG: ${{ matrix.group == 'runtime' && '1' || '' }}
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.dir }}
           EVORCH_CLAUDE_AGENT_SDK_MCP_OBSERVED_BUNDLE: ${{ steps.sdk-bridge.outputs.mcp_observed_dir }}
         run: scripts/run-test-group.sh run "${{ matrix.group }}" "${{ matrix.shard }}/${{ matrix.shards }}" cache "$EVORCH_TEST_INVENTORY_DIR"

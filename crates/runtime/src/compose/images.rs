@@ -12,6 +12,24 @@ pub(super) fn for_model(
         return messages.to_vec();
     }
     let can_delegate = tools.iter().any(|tool| tool.name == "delegate");
+    // The frames a native video result carries are the model's own answer to its own call:
+    // a request that declares video reading sends them as they are.
+    let native: std::collections::BTreeSet<&str> = if providers::message::video::declares(tools) {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, name, .. }
+                    if providers::message::video::is_reserved_name(name) =>
+                {
+                    Some(id.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     messages
         .iter()
         .map(|message| Message {
@@ -20,6 +38,11 @@ pub(super) fn for_model(
                 .content
                 .iter()
                 .map(|block| match block {
+                    ContentBlock::ToolResult { tool_call_id, .. }
+                        if native.contains(tool_call_id.as_str()) =>
+                    {
+                        block.clone()
+                    }
                     ContentBlock::ToolResult {
                         tool_call_id,
                         content,

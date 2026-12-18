@@ -54,6 +54,7 @@ mod reminder_worker_grant;
 mod review_of_schema;
 mod shell_poll_schema;
 mod team_removal;
+mod video;
 mod wait_liveness;
 mod wait_schema;
 mod wait_union;

@@ -1937,3 +1937,59 @@ fn a_history_that_took_a_candidate_is_closed_without_its_provenance_and_no_other
     assert_eq!(grep("lead"), Ok(0), "the closed history shows nothing");
     assert_eq!(grep("plain"), Ok(1), "no other history is closed");
 }
+
+/// A lead reading a run whose history holds an older ordinary call under a reserved video name
+/// is told why video reading is not offered to it; for any other run the view is as before.
+#[test]
+fn a_message_view_says_why_video_reading_is_not_offered_to_a_run() {
+    let f = Fixture::new();
+    let own = f.own();
+    let history = |tool: &str| {
+        vec![
+            user(vec![text("hello")]),
+            assistant(vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: tool.into(),
+                input: json!({"video_id": "gone"}),
+            }]),
+            user(vec![ContentBlock::ToolResult {
+                tool_call_id: "c1".into(),
+                content: vec![ToolResultContent::Text {
+                    text: "Unknown tool".into(),
+                }],
+                is_error: true,
+            }]),
+            assistant(vec![text("done")]),
+        ]
+    };
+    f.thread("older", Some(f.project.path()), "run-610", |_| {});
+    f.run(
+        "run-610",
+        Some("older"),
+        None,
+        history(providers::message::video::READ_CALL),
+    );
+    f.thread("ordinary", Some(f.project.path()), "run-611", |_| {});
+    f.run("run-611", Some("ordinary"), None, history("shell"));
+    let shown = f
+        .call(
+            own,
+            "thread_read",
+            json!({"thread": "older", "view": "messages"}),
+        )
+        .unwrap();
+    assert!(
+        shown["video_read"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("not offered")),
+        "{shown}"
+    );
+    let ordinary = f
+        .call(
+            own,
+            "thread_read",
+            json!({"thread": "ordinary", "view": "messages"}),
+        )
+        .unwrap();
+    assert!(ordinary.get("video_read").is_none(), "{ordinary}");
+}
