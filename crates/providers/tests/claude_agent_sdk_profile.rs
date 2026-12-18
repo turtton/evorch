@@ -27,8 +27,8 @@ use std::{
 };
 
 use diag::{
-    Cli, Entry, Scan, TEE_IN, TEE_OUT, cli_starts, contains, kill_claude, marker, scan_tree,
-    stand_in_bundle, swapping_bwrap, tee_bytes,
+    Cli, Entry, Lingering, Scan, TEE_IN, TEE_OUT, cli_starts, contains, kill_claude, marker,
+    scan_tree, stand_in_bundle, swapping_bwrap, tee_bytes,
 };
 use mock::{Arrival, BYTES_PER_TOKEN, Mock, Recorded};
 use profile::{Profile, private, private_dir, unique};
@@ -3651,6 +3651,165 @@ async fn a_rotated_credential_that_cannot_be_accepted_stops_that_run_only() {
             assert!(reply_of(&frames).starts_with("Mock reply"));
         }
     }
+}
+
+// Given: a live session whose credential another run rotated to another account's, a service
+//        that holds the check's profile lookup, and a process of the check that is outside the
+//        process group the guard kills (it ends only when the test lets it go)
+// When: the service is released, so that the check is refused
+// Then: the refusal does not come back, and the check's area is not removed, while that process
+//       still runs (the tree is retired first, and the area is removed only after it is gone);
+//       once the process is let go, the input is the plain account refusal and nothing is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_check_is_retired_before_its_area_is_removed() {
+    // The race this guards is real and below a millisecond: the processes of the check's
+    // namespace are outside the group the guard kills, and stop a moment after it. A test cannot
+    // hold that moment open, so a member of the tree that survives the group kill the same way
+    // (see `Lingering`) stands for them, and the test, not a clock, lets it go.
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let aux = private_dir();
+    let dir = private_dir();
+    let area = dir.path().join("session").join("v");
+    let lingering = Lingering::new(aux.path(), &area.join("config"));
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut run = Watched {
+        launched: Spec::new(&mock, &profile, profile.account())
+            .bundle(stand_in_bundle(stub.path(), Entry::Tee, Cli::PassThrough))
+            .bwrap(lingering.bwrap())
+            .in_dir(dir)
+            .session_id(&session_id)
+            .launch()
+            .await,
+        session_id,
+    };
+    run_turn(run.session(), "t1", "hello").await;
+    let before = run.input_bytes();
+    let others = Profile {
+        account_uuid: unique("another-account-uuid"),
+        ..profile.clone()
+    };
+    mock.oauth_profile(others.service_profile(json!(false)));
+    rotate_like_another_run(&mock, &profile);
+    mock.oauth_hold_profile();
+    let ledger = run.launched.ledger.clone();
+    let mut children = ledger.watch_children();
+    let mut send = Box::pin(run.session().send_turn("t2", "again"));
+    tokio::select! {
+        biased;
+        sent = &mut send => panic!("the check ended before its lookup: {sent:?}"),
+        () = mock.wait_profile_received(2) => {}
+    }
+    // The check's Claude Code asked the service, so its launch is past the wrapper, which
+    // recorded the helper before it ran bwrap. The service holds the lookup, so nothing has
+    // been decided yet while what the helper recorded is checked.
+    let helper = lingering.report();
+    assert_eq!(
+        helper.sid, helper.pid,
+        "the helper made a session of its own"
+    );
+    assert_eq!(
+        helper.ppid, helper.wrapper,
+        "the helper is a child of the launch's root"
+    );
+    let leaders: Vec<_> = ledger.children().iter().map(|child| child.leader).collect();
+    assert!(
+        leaders.contains(&Some(i32::try_from(helper.wrapper).unwrap())),
+        "the root of the tree is the check's launch: {leaders:?}"
+    );
+    assert!(lingering.runs(&helper), "the helper runs");
+    mock.oauth_release_profile();
+    tokio::select! {
+        biased;
+        sent = &mut send => panic!(
+            "the refusal came back while a process of the check still ran: {sent:?}"
+        ),
+        seen = children.wait_for(|activity| activity.live == 1) => drop(seen.unwrap()),
+    }
+    assert!(
+        lingering.runs(&helper),
+        "the helper survived the group kill (the premise of this test)"
+    );
+    assert!(
+        area.join("config").is_dir(),
+        "the area was removed while a process of the check still ran"
+    );
+    lingering.release();
+    let refused = send.await;
+    assert_refused(&refused, AuthRefusal::AccountMismatch, "another account");
+    assert!(!area.exists(), "the area is removed once the tree is gone");
+    assert_eq!(run.input_bytes(), before, "nothing was written");
+    assert_eq!(mock.requests().len(), 1, "no Messages request");
+    assert_nothing_left(&mut run).await;
+}
+
+// Given: a live session whose credential another run rotated to another account's, and a check
+//        whose area cannot be removed once the check is gone (a plain file took its place)
+// When: the input is handed over
+// Then: the refusal is the account refusal and it says which area was left; the later input is
+//       the refusal of a stopped session; nothing was written; the check's tree is confirmed gone
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_area_that_cannot_be_removed_is_reported_with_the_refusal() {
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    run_turn(run.session(), "t1", "hello").await;
+    let before = run.input_bytes();
+    let others = Profile {
+        account_uuid: unique("another-account-uuid"),
+        ..profile.clone()
+    };
+    mock.oauth_profile(others.service_profile(json!(false)));
+    mock.oauth_hold_profile();
+    rotate_like_another_run(&mock, &profile);
+    let area = run_root(&run.launched).join("v");
+    let held = run_root(&run.launched).join("v.held");
+    let ledger = run.launched.ledger.clone();
+    let mut send = Box::pin(run.session().send_turn("t2", "again"));
+    tokio::select! {
+        biased;
+        sent = &mut send => panic!("the check ended before its lookup: {sent:?}"),
+        () = mock.wait_profile_received(2) => {}
+    }
+    // Moved from outside the namespace: what the check's processes have mounted is the
+    // directory itself, which stays where it is. A plain file takes its place, so that the
+    // removal of the area is refused (not a directory), whoever the user is.
+    std::fs::rename(&area, &held).unwrap();
+    std::fs::write(&area, b"in the way").unwrap();
+    mock.oauth_release_profile();
+    let refused = send.await;
+    let text = match &refused {
+        Err(error) => error.to_string(),
+        Ok(()) => panic!("the input was handed over"),
+    };
+    let expected = BridgeError::Auth(AuthRefusal::AccountMismatch).to_string();
+    assert!(
+        text.starts_with(&expected),
+        "the refusal is the account refusal first: {text}"
+    );
+    assert!(
+        text.contains(&area.display().to_string()),
+        "the area that was left is named: {text}"
+    );
+    let second = run.session().send_turn("t3", "once more").await;
+    assert_refused(&second, AuthRefusal::CredentialGenerationChanged, "stopped");
+    assert_eq!(run.input_bytes(), before, "nothing was written");
+    assert_eq!(mock.requests().len(), 1, "no Messages request");
+    let stats = ledger.child_stats();
+    assert_eq!(
+        (stats.unconfirmed, stats.registered == stats.reaped),
+        (0, true),
+        "the check's tree is confirmed gone"
+    );
+    std::fs::remove_file(&area).unwrap();
+    std::fs::remove_dir_all(&held).unwrap();
+    assert_nothing_left(&mut run).await;
 }
 
 // Given: a live session whose credential another run rotated, and a service that holds the

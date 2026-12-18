@@ -99,6 +99,57 @@ pub enum BridgeError {
     Timeout,
     #[error("the session was retired: its input is closed and nothing more is sent or answered")]
     Retired,
+    /// Something of the check of a changed credential was left behind (its tree not confirmed
+    /// gone, or its area not removed). `left` holds only fixed texts, the area's path and the OS
+    /// error of a removal. Only `prove_again` makes it.
+    #[error("{error}; {left}")]
+    LeftBehind {
+        error: Box<BridgeError>,
+        left: String,
+    },
+    /// A launch of the check failed and its tree was not confirmed gone; consumed by
+    /// `prove_again`.
+    #[error("{error}; the check's process tree was not confirmed gone: {why}")]
+    CheckNotRetired {
+        error: Box<BridgeError>,
+        why: NotRetired,
+    },
+}
+
+/// Why the tree of a check of a changed credential is not confirmed gone, as a word of a closed
+/// set: the retirement's own error can hold the lines of `/proc` (command names), which no log,
+/// refusal or record of the run may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotRetired {
+    Kill,
+    Unobservable,
+    StillRunning(usize),
+    SpawnCleanup,
+}
+
+impl NotRetired {
+    /// The kind of `error` and, for a tree that still ran, how many of its processes did. Nothing
+    /// else of `error` is read.
+    fn of(error: &RetireError) -> Self {
+        match error {
+            RetireError::Kill(_) => Self::Kill,
+            RetireError::Unobservable(_) => Self::Unobservable,
+            RetireError::StillRunning { running, .. } => Self::StillRunning(running.len()),
+        }
+    }
+}
+
+impl std::fmt::Display for NotRetired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Kill => f.write_str("its process group could not be confirmed stopped"),
+            Self::Unobservable => f.write_str("its process tree could not be observed"),
+            Self::StillRunning(count) => {
+                write!(f, "{count} of its processes still ran at the deadline")
+            }
+            Self::SpawnCleanup => f.write_str("the cleanup of its failed spawn was not confirmed"),
+        }
+    }
 }
 
 impl BridgeError {
@@ -119,6 +170,7 @@ impl BridgeError {
             Self::Eof { .. } | Self::UnknownCall(_) => F::BridgeEnded,
             Self::Timeout => F::BridgeTimeout,
             Self::Retired => F::Retired,
+            Self::LeftBehind { .. } | Self::CheckNotRetired { .. } => F::CredentialCheck,
         }
     }
 }
@@ -279,6 +331,11 @@ pub struct BridgeConfig {
     /// at most 107 bytes, and a sign-in's work areas are below the config directory, which can be
     /// long. The socket's directory is the caller's (made private by it).
     pub(super) relay_socket: Option<PathBuf>,
+    /// The launch is the check of a changed credential over a running session's store
+    /// (`prove_again`). Its tree is taken at `hello`, and a launch that is refused after the
+    /// process started retires it (and records the outcome as a fixed kind) before it returns:
+    /// `prove_again` removes the check's area only once the tree is confirmed gone.
+    pub(super) reverify: bool,
 }
 
 /// What makes a launch an auxiliary one. It is never a resident run's session: it serves no host
@@ -375,6 +432,7 @@ impl BridgeConfig {
             auxiliary: None,
             login: false,
             relay_socket: None,
+            reverify: false,
         }
     }
 }
@@ -605,18 +663,23 @@ impl BridgeSession {
                 {
                     restarted = true;
                     session
-                        .retire_recorded(&config.run_id)
+                        .retire_recorded(&config.run_id, config.reverify)
                         .await
                         .map_err(BridgeError::FirstAttemptNotGone)?;
                     permit = session.permit.take();
                 }
                 Some(_) => {
-                    session.refuse_recorded(&config.run_id).await;
-                    return Err(AuthRefusal::CredentialGenerationChanged.into());
+                    return Err(session
+                        .refuse_recorded(AuthRefusal::CredentialGenerationChanged.into(), &config)
+                        .await);
                 }
                 None => {
-                    session.refuse_recorded(&config.run_id).await;
-                    return Err(AuthRefusal::CredentialGenerationUnverifiable.into());
+                    return Err(session
+                        .refuse_recorded(
+                            AuthRefusal::CredentialGenerationUnverifiable.into(),
+                            &config,
+                        )
+                        .await);
                 }
             }
         }
@@ -818,6 +881,10 @@ impl BridgeSession {
                 session.pin_tree();
                 Ok(session)
             }
+            // The check of a changed credential retires its tree before anything of its area
+            // is removed: the group kill and the leader's reap do not wait for the processes of
+            // its namespace. The permit goes back with the session, after the retirement.
+            Err(error) if config.reverify => Err(session.refuse_recorded(error, config).await),
             Err(error) => {
                 // A refusal is reported even when the guard could not confirm the stop; the
                 // failed stop is not hidden.
@@ -840,6 +907,11 @@ impl BridgeSession {
         let hello = tokio::time::timeout(deadline, self.read_frame())
             .await
             .map_err(|_| BridgeError::Timeout)??;
+        // A refused check retires its tree, and a bridge that reports a fatal error exits by itself:
+        // the tree has to be taken while it is there.
+        if config.reverify {
+            self.pin_tree();
+        }
         let BridgeFrame::Hello {
             protocol,
             bridge,
@@ -1016,24 +1088,24 @@ impl BridgeSession {
     /// function is synchronous and the write follows it without awaiting, so what is written is
     /// written under the version that was proven. Only one such check is made per hand-over: a
     /// credential that changes again while it is checked is refused, not followed.
-    async fn credential_gate(&mut self) -> Result<(), AuthRefusal> {
+    async fn credential_gate(&mut self) -> Result<(), BridgeError> {
         let Some(guard) = self.guard.as_mut() else {
             return Ok(());
         };
         if guard.refused {
-            return Err(AuthRefusal::CredentialGenerationChanged);
+            return Err(AuthRefusal::CredentialGenerationChanged.into());
         }
         let detected = match guard.store.generation() {
             Some(now) if now == guard.generation => return Ok(()),
             Some(now) => now,
             None => {
                 guard.refused = true;
-                return Err(AuthRefusal::CredentialGenerationUnverifiable);
+                return Err(AuthRefusal::CredentialGenerationUnverifiable.into());
             }
         };
         let Some(again) = guard.again.clone() else {
             guard.refused = true;
-            return Err(AuthRefusal::CredentialGenerationChanged);
+            return Err(AuthRefusal::CredentialGenerationChanged.into());
         };
         let store = Arc::clone(&guard.store);
         // Not marked refused yet: a hand-over that is cancelled while the check runs has
@@ -1042,17 +1114,17 @@ impl BridgeSession {
         let Some(guard) = self.guard.as_mut() else {
             return Ok(());
         };
-        let refusal = match (proven, guard.store.generation()) {
+        let error: BridgeError = match (proven, guard.store.generation()) {
             (Ok(()), Some(now)) if now == detected => {
                 guard.generation = now;
                 return Ok(());
             }
-            (Ok(()), Some(_)) => AuthRefusal::CredentialGenerationChanged,
-            (Ok(()), None) => AuthRefusal::CredentialGenerationUnverifiable,
-            (Err(refusal), _) => refusal,
+            (Ok(()), Some(_)) => AuthRefusal::CredentialGenerationChanged.into(),
+            (Ok(()), None) => AuthRefusal::CredentialGenerationUnverifiable.into(),
+            (Err(error), _) => error,
         };
         guard.refused = true;
-        Err(refusal)
+        Err(error)
     }
 
     /// Asks the service who the credential that is stored now belongs to, as the first launch
@@ -1066,18 +1138,31 @@ impl BridgeSession {
     /// the first launch. It does not start again when the credential changes under it, and the
     /// version it shows an account for must be `detected`, the one that made the check
     /// necessary: a credential that changed in between is refused, so one is never chased.
+    ///
+    /// The area of the check is removed only once its process tree is confirmed gone: the
+    /// processes of its namespace are outside the group the guard kills and stop a moment after
+    /// it, and they write below the area. A tree that is not confirmed gone leaves the area (a
+    /// refusal as unverifiable, with the fixed reason); an area that cannot be removed is named
+    /// in a warning and in the refusal, and a check that passed stays passed.
     async fn prove_again(
         config: &BridgeConfig,
         store: Arc<PreparedStore>,
         detected: Generation,
-    ) -> Result<(), AuthRefusal> {
+    ) -> Result<(), BridgeError> {
         let mut config = config.clone();
         config.launch = match config.launch {
             AuthLaunch::Live(profile) => AuthLaunch::Live(profile.stopping_on_refresh()),
             other => other,
         };
+        config.reverify = true;
+        let profile = match &config.launch {
+            AuthLaunch::Live(profile) => Some(profile.dir().to_path_buf()),
+            AuthLaunch::Offline(_) => None,
+        };
         let area = reverify_area(&config.work_dir);
-        let _ = std::fs::remove_dir_all(&area);
+        let notes: Vec<String> = remove_check_area(&area, profile.as_deref())
+            .into_iter()
+            .collect();
         config.work_dir = area.clone();
         config.config_dir = None;
         config.session_id = uuid::Uuid::new_v4().to_string();
@@ -1087,24 +1172,25 @@ impl BridgeSession {
         // the limit on resident sessions: a full table cannot refuse the check of a run that holds
         // a place, and the check never takes the place of the next session.
         let slot = ResidentPermit::check().await;
-        let outcome = match Self::start_over(config, Some(store), slot).await {
+        let ended = match Self::start_over(config, Some(store), slot).await {
             Ok(mut check) => {
                 let proven = check.guard.as_ref().map(|guard| guard.generation);
-                match check.retire_recorded(&run_id).await {
-                    Ok(_) if proven == Some(detected) => Ok(()),
-                    Ok(_) if proven.is_some() => Err(AuthRefusal::CredentialGenerationChanged),
-                    Ok(_) => Err(AuthRefusal::CredentialGenerationUnverifiable),
-                    Err(_) => {
+                match check.retire_recorded(&run_id, true).await {
+                    Ok(_) if proven == Some(detected) => Ok(Ok(())),
+                    Ok(_) if proven.is_some() => Ok(Err(AuthRefusal::CredentialGenerationChanged)),
+                    Ok(_) => Ok(Err(AuthRefusal::CredentialGenerationUnverifiable)),
+                    Err(retire) => {
                         check.stop_after_refusal().await;
-                        Err(AuthRefusal::CredentialGenerationUnverifiable)
+                        Err(BridgeError::CheckNotRetired {
+                            error: Box::new(AuthRefusal::CredentialGenerationUnverifiable.into()),
+                            why: NotRetired::of(&retire),
+                        })
                     }
                 }
             }
-            Err(BridgeError::Auth(refusal)) => Err(refusal),
-            Err(_) => Err(AuthRefusal::CredentialGenerationUnverifiable),
+            Err(error) => Err(error),
         };
-        let _ = std::fs::remove_dir_all(&area);
-        outcome
+        conclude(&area, profile.as_deref(), ended, notes)
     }
 
     /// The one place an authenticated data stream (a turn, a queued input, a tool result) is
@@ -1115,9 +1201,9 @@ impl BridgeSession {
         bytes: &[u8],
         answered: Option<&str>,
     ) -> Result<(), BridgeError> {
-        if let Err(refusal) = self.credential_gate().await {
+        if let Err(error) = self.credential_gate().await {
             self.stop_after_refusal().await;
-            return Err(refusal.into());
+            return Err(error);
         }
         if let Some(call_id) = answered {
             self.pending.remove(call_id);
@@ -1127,22 +1213,42 @@ impl BridgeSession {
 
     /// [`retire`](Self::retire), and its outcome is noted for the run: a launch that ends here
     /// is no session, so nothing else would tell whoever ends the run what became of its tree.
-    async fn retire_recorded(&mut self, run_id: &str) -> Result<Retired, RetireError> {
+    /// For the check of a changed credential (`reverify`) the note is a fixed kind only (see
+    /// [`retirement_record`]); the returned outcome is the full one.
+    async fn retire_recorded(
+        &mut self,
+        run_id: &str,
+        reverify: bool,
+    ) -> Result<Retired, RetireError> {
         let outcome = self.retire().await;
         if !run_id.is_empty() {
             super::hub::note_launch_retirement(
                 run_id,
-                outcome.as_ref().map(|_| ()).map_err(ToString::to_string),
+                outcome
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| retirement_record(error, reverify)),
             );
         }
         outcome
     }
 
     /// A launch that is refused for its credential after the child started: its tree is retired
-    /// and observed gone (and noted), or, when that cannot be done, stopped and reaped.
-    async fn refuse_recorded(&mut self, run_id: &str) {
-        if self.retire_recorded(run_id).await.is_err() {
-            self.stop_after_refusal().await;
+    /// and observed gone (and noted), or, when that cannot be done, stopped and reaped. Returns
+    /// `error`; for the check of a changed credential, one whose tree was not confirmed gone is
+    /// marked as such (`CheckNotRetired`), for `prove_again` to leave its area alone.
+    async fn refuse_recorded(&mut self, error: BridgeError, config: &BridgeConfig) -> BridgeError {
+        let Err(retire) = self.retire_recorded(&config.run_id, config.reverify).await else {
+            return error;
+        };
+        self.stop_after_refusal().await;
+        if config.reverify {
+            BridgeError::CheckNotRetired {
+                error: Box::new(error),
+                why: NotRetired::of(&retire),
+            }
+        } else {
+            error
         }
     }
 
@@ -1521,6 +1627,103 @@ impl Drop for BridgeSession {
     }
 }
 
+/// What is noted for the run about the retirement of a launch that ended before it was a session.
+/// The check of a changed credential notes a fixed kind only: the retirement's error can hold
+/// the lines of `/proc`, and the note reaches the caller that ends the run.
+fn retirement_record(error: &RetireError, reverify: bool) -> String {
+    if reverify {
+        NotRetired::of(error).to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+/// What of the check is certain, and what is not: the refusal (or success) the check ended with, and
+/// whether its tree was not confirmed gone. A tree that is not confirmed gone makes the check
+/// unverifiable, whatever the check itself found (this is the one place that orders them).
+fn judge_check(
+    ended: Result<Result<(), AuthRefusal>, BridgeError>,
+) -> (Result<(), AuthRefusal>, Option<NotRetired>) {
+    let unverifiable = || Err(AuthRefusal::CredentialGenerationUnverifiable);
+    match ended {
+        Ok(outcome) => (outcome, None),
+        Err(BridgeError::CheckNotRetired { why, .. }) => (unverifiable(), Some(why)),
+        Err(BridgeError::FirstAttemptNotGone(error)) => {
+            (unverifiable(), Some(NotRetired::of(&error)))
+        }
+        Err(BridgeError::Spawn(error)) if sandbox::owned::launch_cleanup_unconfirmed(&error) => {
+            (unverifiable(), Some(NotRetired::SpawnCleanup))
+        }
+        Err(BridgeError::Auth(refusal)) => (Err(refusal), None),
+        Err(_) => (unverifiable(), None),
+    }
+}
+
+/// The end of the check of a changed credential: the area is removed once the tree is confirmed
+/// gone, and left (with a warning and a note) when it is not. A refusal carries the notes; a check
+/// that passed stays passed (its notes were warned about already).
+fn conclude(
+    area: &std::path::Path,
+    profile: Option<&std::path::Path>,
+    ended: Result<Result<(), AuthRefusal>, BridgeError>,
+    mut notes: Vec<String>,
+) -> Result<(), BridgeError> {
+    let (outcome, not_retired) = judge_check(ended);
+    if let Some(why) = not_retired {
+        tracing::warn!(
+            profile = %shown(profile),
+            area = %area.display(),
+            reason = %why,
+            "the process tree of a credential check was not confirmed gone: the check leaves its area"
+        );
+        notes.push(format!(
+            "the check's process tree was not confirmed gone ({why}); the check did not remove its area {}",
+            area.display()
+        ));
+    } else {
+        notes.extend(remove_check_area(area, profile));
+    }
+    outcome.map_err(|refusal| check_refusal(refusal, notes))
+}
+
+/// Removes the area of a check. A failure is a warning (profile, area, the OS error) and a note
+/// for the refusal; an area that is not there is not one. The OS error holds no path or content.
+fn remove_check_area(area: &std::path::Path, profile: Option<&std::path::Path>) -> Option<String> {
+    match std::fs::remove_dir_all(area) {
+        Ok(()) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(
+                profile = %shown(profile),
+                area = %area.display(),
+                %error,
+                "the area of a credential check could not be removed"
+            );
+            Some(format!(
+                "the check's area {} could not be removed: {error}",
+                area.display()
+            ))
+        }
+    }
+}
+
+/// The refusal of a check: exactly the typed refusal when nothing was left behind, and one that
+/// starts with the same text, followed by what was left, when something was.
+fn check_refusal(refusal: AuthRefusal, notes: Vec<String>) -> BridgeError {
+    if notes.is_empty() {
+        BridgeError::Auth(refusal)
+    } else {
+        BridgeError::LeftBehind {
+            error: Box::new(refusal.into()),
+            left: notes.join("; "),
+        }
+    }
+}
+
+fn shown(profile: Option<&std::path::Path>) -> String {
+    profile.map_or_else(String::new, |dir| dir.display().to_string())
+}
+
 pub(super) fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
@@ -1722,6 +1925,335 @@ mod tests {
         for socket in [&session, &check] {
             std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
             UnixListener::bind(socket).unwrap_or_else(|e| panic!("{}: {e}", socket.display()));
+        }
+    }
+
+    // ---- what the check of a changed credential leaves behind (#1888) ---------------------
+
+    use std::collections::BTreeMap;
+
+    const MISMATCH: AuthRefusal = AuthRefusal::AccountMismatch;
+    const UNVERIFIABLE: AuthRefusal = AuthRefusal::CredentialGenerationUnverifiable;
+
+    fn typed(refusal: AuthRefusal) -> String {
+        BridgeError::Auth(refusal).to_string()
+    }
+
+    fn not_retired(error: BridgeError, why: NotRetired) -> BridgeError {
+        BridgeError::CheckNotRetired {
+            error: Box::new(error),
+            why,
+        }
+    }
+
+    /// An area of a check with something in it, below a fresh directory.
+    fn area_with_content(dir: &std::path::Path) -> PathBuf {
+        let area = dir.join("v");
+        std::fs::create_dir_all(area.join("config").join("sub")).unwrap();
+        std::fs::write(area.join("config").join("sub").join("file"), b"x").unwrap();
+        area
+    }
+
+    async fn join_error() -> tokio::task::JoinError {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        task.await.unwrap_err()
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+    struct FieldValues(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldValues {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = FieldValues(BTreeMap::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    /// Runs `work` with a recorder of the events it makes (their fields, by name).
+    fn capture<T>(work: impl FnOnce() -> T) -> (T, Vec<BTreeMap<String, String>>) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let captured = Captured::default();
+        // A second dispatcher kept alive, for tracing-core's concurrent callsite registration.
+        let _unscoped = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let out = tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(captured.clone()),
+            work,
+        );
+        let records = captured.0.lock().unwrap().clone();
+        (out, records)
+    }
+
+    // Given: an area with files and subdirectories, a path with nothing at it, and a path where
+    //        a plain file is
+    // When: each is removed as the area of a check
+    // Then: the first is gone and says nothing; the second says nothing; the third is left and
+    //       the note names it with the OS error
+    #[test]
+    fn the_area_of_a_check_is_removed_and_a_removal_that_fails_is_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = area_with_content(dir.path());
+        assert_eq!(remove_check_area(&full, None), None);
+        assert!(!full.exists());
+        assert_eq!(remove_check_area(&full, None), None, "nothing to remove");
+        let file = dir.path().join("w");
+        std::fs::write(&file, b"in the way").unwrap();
+        let note = remove_check_area(&file, None).expect("a note");
+        assert!(
+            note.contains(&file.display().to_string()) && note.contains("Not a directory"),
+            "{note}"
+        );
+        assert!(file.is_file(), "the file is left");
+    }
+
+    // Given: a refusal of a check, with and without notes of what was left
+    // When: the refusal of the check is made
+    // Then: without notes it is exactly the typed refusal; with them it starts with the text of
+    //       the typed refusal, then the notes, and is still the kind of a credential check
+    #[test]
+    fn a_refusal_of_a_check_is_the_typed_one_unless_something_was_left() {
+        assert!(matches!(
+            check_refusal(MISMATCH, Vec::new()),
+            BridgeError::Auth(AuthRefusal::AccountMismatch)
+        ));
+        let left = check_refusal(MISMATCH, vec!["one".to_owned(), "two".to_owned()]);
+        assert!(matches!(left, BridgeError::LeftBehind { .. }), "{left:?}");
+        assert_eq!(left.to_string(), format!("{}; one; two", typed(MISMATCH)));
+        assert_eq!(
+            left.launch_failure(),
+            super::super::hub::LaunchFailure::CredentialCheck
+        );
+    }
+
+    // Given: every way the launch of a check can end
+    // When: it is judged
+    // Then: what the check found stands, except that a tree not confirmed gone makes it
+    //       unverifiable whatever it found, with the kind of the failure to confirm it
+    #[tokio::test]
+    async fn a_check_whose_tree_is_not_confirmed_gone_is_unverifiable_whatever_it_found() {
+        let unobservable = || RetireError::Unobservable("a line of /proc".to_owned());
+        let running = |count: u32| RetireError::StillRunning {
+            running: (0..count).map(|pid| ProcId { pid, start: 1 }).collect(),
+            waited: Duration::ZERO,
+        };
+        let changed = AuthRefusal::CredentialGenerationChanged;
+        type Ended = Result<Result<(), AuthRefusal>, BridgeError>;
+        type Judged = (Result<(), AuthRefusal>, Option<NotRetired>);
+        let cases: Vec<(&str, Ended, Judged)> = vec![
+            ("passed", Ok(Ok(())), (Ok(()), None)),
+            ("refused", Ok(Err(changed)), (Err(changed), None)),
+            (
+                "refused, tree unobservable",
+                Err(not_retired(
+                    BridgeError::Auth(MISMATCH),
+                    NotRetired::of(&unobservable()),
+                )),
+                (Err(UNVERIFIABLE), Some(NotRetired::Unobservable)),
+            ),
+            (
+                "failed, processes still running",
+                Err(not_retired(
+                    BridgeError::Startup("x".to_owned()),
+                    NotRetired::of(&running(2)),
+                )),
+                (Err(UNVERIFIABLE), Some(NotRetired::StillRunning(2))),
+            ),
+            (
+                "first attempt not gone",
+                Err(BridgeError::FirstAttemptNotGone(unobservable())),
+                (Err(UNVERIFIABLE), Some(NotRetired::Unobservable)),
+            ),
+            (
+                "spawn cleanup not confirmed",
+                Err(BridgeError::Spawn(std::io::Error::other(
+                    join_error().await,
+                ))),
+                (Err(UNVERIFIABLE), Some(NotRetired::SpawnCleanup)),
+            ),
+            (
+                "spawn failed",
+                Err(BridgeError::Spawn(std::io::Error::other("plain"))),
+                (Err(UNVERIFIABLE), None),
+            ),
+            (
+                "typed refusal",
+                Err(BridgeError::Auth(MISMATCH)),
+                (Err(MISMATCH), None),
+            ),
+            (
+                "another failure",
+                Err(BridgeError::Startup("x".to_owned())),
+                (Err(UNVERIFIABLE), None),
+            ),
+        ];
+        for (what, ended, expected) in cases {
+            assert_eq!(judge_check(ended), expected, "{what}");
+        }
+    }
+
+    // Given: the end of a check in each combination of what it found, whether its tree is
+    //        confirmed gone, and whether its area can be removed
+    // When: it is concluded
+    // Then: the area is removed only for a confirmed tree; a refusal is exactly typed when
+    //       nothing is left and carries what was left otherwise; a check that passed stays passed
+    #[tokio::test]
+    async fn the_area_of_a_check_is_removed_only_once_its_tree_is_confirmed_gone() {
+        let profile = std::path::Path::new("/profile");
+        let dir = tempfile::tempdir().unwrap();
+        let in_the_way = |area: &std::path::Path| std::fs::write(area, b"in the way").unwrap();
+
+        // a: confirmed, removable, refused
+        let area = area_with_content(dir.path());
+        let outcome = conclude(&area, Some(profile), Ok(Err(MISMATCH)), Vec::new());
+        assert!(
+            matches!(outcome, Err(BridgeError::Auth(MISMATCH))),
+            "{outcome:?}"
+        );
+        assert!(!area.exists());
+
+        // b: confirmed, the area cannot be removed
+        in_the_way(&area);
+        let text = conclude(&area, Some(profile), Ok(Err(MISMATCH)), Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.starts_with(&format!("{}; ", typed(MISMATCH))),
+            "{text}"
+        );
+        assert!(text.contains(&area.display().to_string()), "{text}");
+        std::fs::remove_file(&area).unwrap();
+
+        // c: not confirmed, with the refusal the check had: unverifiable, the area stays
+        let area = area_with_content(dir.path());
+        let ended = Err(not_retired(
+            BridgeError::Auth(MISMATCH),
+            NotRetired::Unobservable,
+        ));
+        let error = conclude(&area, Some(profile), ended, Vec::new()).unwrap_err();
+        assert!(
+            matches!(&error, BridgeError::LeftBehind { error, .. }
+                if matches!(**error, BridgeError::Auth(AuthRefusal::CredentialGenerationUnverifiable))),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!("{}; ", typed(UNVERIFIABLE))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&NotRetired::Unobservable.to_string()),
+            "{text}"
+        );
+        assert!(text.contains(&area.display().to_string()), "{text}");
+        assert!(
+            area.join("config").join("sub").join("file").is_file(),
+            "the area and what is in it stay"
+        );
+
+        // d: the cleanup of a failed spawn not confirmed: the same, with its own reason
+        let ended = Err(BridgeError::Spawn(std::io::Error::other(
+            join_error().await,
+        )));
+        let text = conclude(&area, Some(profile), ended, Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains(&NotRetired::SpawnCleanup.to_string()),
+            "{text}"
+        );
+        assert!(area.join("config").is_dir(), "the area stays");
+        std::fs::remove_dir_all(&area).unwrap();
+
+        // e: confirmed, passed, the area cannot be removed: still passed, one warning
+        in_the_way(&area);
+        let (outcome, records) = capture(|| conclude(&area, Some(profile), Ok(Ok(())), Vec::new()));
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert!(
+            records[0]["message"].contains("could not be removed")
+                && records[0]["area"].contains(&area.display().to_string())
+                && records[0]["profile"].contains("/profile"),
+            "{records:?}"
+        );
+        std::fs::remove_file(&area).unwrap();
+
+        // f: the area before the launch was not removed either: both are said
+        in_the_way(&area);
+        let before = remove_check_area(&area, Some(profile)).expect("a note");
+        let text = conclude(
+            &area,
+            Some(profile),
+            Ok(Err(MISMATCH)),
+            vec![before.clone()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(text.starts_with(&typed(MISMATCH)), "{text}");
+        assert_eq!(text.matches("could not be removed").count(), 2, "{text}");
+        assert!(text.contains(&before), "{text}");
+    }
+
+    // Given: reasons a tree is not confirmed gone that carry what must never leave the check:
+    //        the line of `/proc` with a command name, an OS error with it, and the PIDs and
+    //        start times of the processes that still run
+    // When: the check is concluded with each, and the retirement of a check is recorded
+    // Then: the refusal, every field of every event, and the record for the run have none of it
+    //       (only the kind, and how many processes ran); a record of any other launch is the
+    //       text of the error as before
+    #[tokio::test]
+    async fn the_reason_a_check_is_not_confirmed_gone_never_carries_what_a_process_table_held() {
+        const SECRET: &str = "7 (SECRET-cmd) S 1 2 3";
+        let profile = std::path::Path::new("/profile");
+        let errors = [
+            RetireError::Unobservable(SECRET.to_owned()),
+            RetireError::Kill(std::io::Error::other(SECRET)),
+            RetireError::StillRunning {
+                running: vec![ProcId {
+                    pid: 4242,
+                    start: 777,
+                }],
+                waited: Duration::from_secs(1),
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for error in &errors {
+            let why = NotRetired::of(error);
+            let area = area_with_content(dir.path());
+            let ended = Err(not_retired(BridgeError::Auth(MISMATCH), why));
+            let (outcome, records) = capture(|| conclude(&area, Some(profile), ended, Vec::new()));
+            // The random name of the directory is not what is looked for.
+            let hide = |text: String| text.replace(&area.display().to_string(), "<area>");
+            let shown = [
+                hide(outcome.unwrap_err().to_string()),
+                hide(format!("{records:?}")),
+                why.to_string(),
+                retirement_record(error, true),
+            ];
+            assert_eq!(retirement_record(error, true), why.to_string());
+            assert_eq!(retirement_record(error, false), error.to_string());
+            for text in &shown {
+                for secret in [SECRET, "SECRET", "4242", "777"] {
+                    assert!(!text.contains(secret), "{secret} in {text}");
+                }
+            }
+            if matches!(why, NotRetired::StillRunning(_)) {
+                assert!(shown[0].contains("1 of its processes"), "{}", shown[0]);
+            }
+            assert_eq!(records.len(), 1, "{records:?}");
+            std::fs::remove_dir_all(&area).unwrap();
         }
     }
 }
