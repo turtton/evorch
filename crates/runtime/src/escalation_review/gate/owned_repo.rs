@@ -491,7 +491,7 @@ fn api_args(endpoint: &str) -> Vec<String> {
 fn login_of(answer: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(answer).ok()?;
     let login = value.get("login")?.as_str()?;
-    (!login.is_empty()).then(|| login.to_owned())
+    (!login.trim().is_empty()).then(|| login.to_owned())
 }
 
 /// `Some(true)` only for the account's own repository or an organization repository

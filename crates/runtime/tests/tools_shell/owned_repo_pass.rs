@@ -84,7 +84,11 @@ impl World {
             runtime.shell_escalation_gate(),
             sandbox::composition::unsandboxed(),
         );
-        executor.set_shell_environment(vec![("PATH".into(), fake.path())]);
+        // The host's own `GH_HOST` (a GitHub Enterprise host, say) must not decide the outcome.
+        executor.set_shell_environment(vec![
+            ("PATH".into(), fake.path()),
+            ("GH_HOST".into(), "github.com".into()),
+        ]);
         let run = support::review_host_run(&runtime);
         runtime.wait(run).await.expect("host run");
         Self {
@@ -175,15 +179,18 @@ async fn an_owned_repository_runs_the_fixed_argv_without_a_model_review() {
             "--body=b"
         ])
     );
+    // The inherited environment is real and may hold credentials: it is compared by digest
+    // and only the variables that matter here are read in clear.
     for call in &calls {
         assert_eq!(call.pwd, "/");
-        assert_eq!(call.env, calls[0].env, "one environment for every start");
+        assert_eq!(
+            call.env_digest, calls[0].env_digest,
+            "one environment for every start"
+        );
+        assert_eq!(call.var("PATH"), Some(w.fake.path().as_str()));
+        assert_eq!(call.var("GH_HOST"), Some("github.com"));
+        assert_eq!(call.var("GH_TELEMETRY"), Some("0"));
     }
-    // The captured environment is the inherited one with the shell's `PATH` and the fixed
-    // variables laid over it.
-    let env = String::from_utf8_lossy(&calls[0].env).into_owned();
-    assert!(env.contains(&format!("PATH={}\0", w.fake.path())));
-    assert!(env.contains("GH_TELEMETRY=0\0"));
     assert_eq!(
         diagnostics(&mut events),
         vec![format!(
@@ -264,8 +271,15 @@ async fn a_stdin_continuation_is_reviewed_with_the_directory_the_job_runs_in() {
         .as_str()
         .expect("job id")
         .to_owned();
+    // Had the start fallen back to the ordinary review, the fake's third start would never
+    // come and the wait below would not end: check that first.
+    assert!(!started.is_error, "{}", started.content);
+    assert_eq!(
+        (w.probes(), w.reviews().await),
+        (2, 0),
+        "the start needed no review"
+    );
     held.entered().await;
-    assert_eq!(w.reviews().await, 0, "the start needed no review");
     let sent = w
         .shell(json!({"action": "stdin", "job_id": job, "input": "x\n", "yield_ms": 0}))
         .await;

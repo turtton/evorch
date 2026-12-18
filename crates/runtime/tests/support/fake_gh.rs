@@ -13,21 +13,45 @@ pub const USER_JSON: &str = r#"{"login":"Owner"}"#;
 pub const OWN_REPO_JSON: &str =
     r#"{"full_name":"owner/repo","owner":{"login":"owner","type":"User"}}"#;
 
+/// Programs the fake and its mode scripts run. The fixture's `PATH` is built from the
+/// directories of exactly these, never from the whole host `PATH`.
+const TOOLS: [&str; 6] = ["sh", "cat", "env", "head", "tr", "sha256sum"];
+
+/// Variables whose values are safe to record and to print. Nothing else of the environment
+/// is stored in clear: the real environment can hold credentials.
+const SAFE_VARIABLES: [&str; 3] = ["PATH", "GH_HOST", "GH_TELEMETRY"];
+
 pub struct FakeGh {
     dir: tempfile::TempDir,
+    path: String,
 }
 
 /// One recorded start of the fake.
 pub struct Call {
     pub argv: Vec<String>,
     pub pwd: String,
-    /// `env -0` of the process, as raw bytes.
+    /// SHA-256 of the process's `env -0`: equal digests mean equal environments.
+    pub env_digest: String,
+    /// The [`SAFE_VARIABLES`] that were set, as `(name, value)`.
+    pub safe: Vec<(String, String)>,
+    /// `env -0` of the process as raw bytes. Empty unless [`FakeGh::record_environment`]
+    /// was called, which is only for tests that start the fake with a synthetic environment.
     pub env: Vec<u8>,
+}
+
+impl Call {
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.safe
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 fn find_in_path(name: &str) -> PathBuf {
     let search = std::env::var_os("PATH").expect("search path");
     std::env::split_paths(&search)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|path| {
             path.metadata()
@@ -42,6 +66,28 @@ impl FakeGh {
         // Nix sandboxes provide no /bin/sh: bake in the interpreter that is on PATH.
         let sh = std::fs::canonicalize(find_in_path("sh")).expect("sh");
         let d = dir.path().display();
+        let mut dirs: Vec<String> = Vec::new();
+        for tool in TOOLS {
+            let found = find_in_path(tool);
+            let parent = found
+                .parent()
+                .expect("tool directory")
+                .display()
+                .to_string();
+            if !dirs.contains(&parent) {
+                dirs.push(parent);
+            }
+        }
+        let path = std::iter::once(d.to_string())
+            .chain(dirs)
+            .collect::<Vec<_>>()
+            .join(":");
+        let mut safe = String::new();
+        for name in SAFE_VARIABLES {
+            safe.push_str(&format!(
+                "  if [ \"${{{name}+set}}\" ]; then printf '%s\\n' \"{name}=${name}\"; fi\n"
+            ));
+        }
         let script = format!(
             r#"#!{sh}
 d='{d}'
@@ -50,7 +96,10 @@ n=$((n+1))
 echo "$n" > "$d/n"
 printf '%s\0' "$@" > "$d/$n.argv"
 pwd > "$d/$n.pwd"
-env -0 > "$d/$n.env"
+env -0 | sha256sum > "$d/$n.digest"
+{{
+{safe}}} > "$d/$n.safe"
+if [ -f "$d/record-env" ]; then env -0 > "$d/$n.env"; fi
 if [ -p "$d/entered-$n" ]; then
   echo > "$d/entered-$n"
   read -r _ < "$d/release-$n"
@@ -67,7 +116,7 @@ esac
         let gh = dir.path().join("gh");
         std::fs::write(&gh, script).expect("script");
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).expect("mode");
-        let fake = Self { dir };
+        let fake = Self { dir, path };
         fake.set_user(user);
         fake.set_repo(repo);
         fake
@@ -94,10 +143,15 @@ esac
         std::fs::write(self.dir().join(format!("mode-{n}")), code).expect("mode file");
     }
 
-    /// A PATH that finds this `gh` first and the host's tools after it.
+    /// A PATH of absolute directories only: this `gh` first, then the tools it runs.
     pub fn path(&self) -> String {
-        let inherited = std::env::var("PATH").expect("search path");
-        format!("{}:{inherited}", self.dir().display())
+        self.path.clone()
+    }
+
+    /// Makes every later start also store its whole environment in clear. Only for tests
+    /// whose environment is synthetic.
+    pub fn record_environment(&self) {
+        std::fs::write(self.dir().join("record-env"), "").expect("record-env");
     }
 
     pub fn call_count(&self) -> usize {
@@ -127,6 +181,16 @@ esac
                         .unwrap_or_default()
                         .trim_end()
                         .to_owned(),
+                    env_digest: std::fs::read_to_string(self.dir().join(format!("{n}.digest")))
+                        .unwrap_or_default()
+                        .trim_end()
+                        .to_owned(),
+                    safe: std::fs::read_to_string(self.dir().join(format!("{n}.safe")))
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|line| line.split_once('='))
+                        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                        .collect(),
                     env: std::fs::read(self.dir().join(format!("{n}.env"))).unwrap_or_default(),
                 }
             })

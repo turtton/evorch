@@ -706,11 +706,21 @@ async fn only_the_accounts_own_or_an_administered_organization_repository_is_own
 
 #[tokio::test]
 async fn a_failed_or_unreadable_first_call_ends_the_check() {
-    for first in [Err(Unavailable::Exit), Ok(r#"{"id":1}"#)] {
+    for first in [
+        Err(Unavailable::Exit),
+        Ok(r#"{"id":1}"#),
+        Ok(r#"{"login":""}"#),
+        Ok(r#"{"login":" "}"#),
+        Ok(r#"{"login":"\t\n"}"#),
+    ] {
         let runner = ScriptedRunner::new(vec![first]);
         let result = confirm(&*runner, None, &launch_stub(), &repo("owner", "repo")).await;
-        assert!(result.is_err());
-        assert_eq!(runner.calls().len(), 1);
+        let expected = match first {
+            Err(error) => error,
+            Ok(_) => Unavailable::InvalidOutput,
+        };
+        assert_eq!(result, Err(expected), "{first:?}");
+        assert_eq!(runner.calls().len(), 1, "{first:?}");
     }
 }
 
@@ -1409,6 +1419,7 @@ async fn every_start_of_a_pinned_run_sees_the_same_raw_environment() {
         captures: AtomicUsize::new(0),
     });
     let w = world_with_env(vec![], Arc::new(ProbeRunner), env.clone()).await;
+    w.fake.record_environment();
     let bus = w.bus.clone();
     let gate = Arc::new(w.gate);
     let executor = tools::ToolExecutor::with_standard_tools(bus, host());
@@ -1428,6 +1439,7 @@ async fn every_start_of_a_pinned_run_sees_the_same_raw_environment() {
         .expect("tool result");
     assert!(!result.is_error, "{}", result.content);
     assert_eq!(env.captures.load(Ordering::SeqCst), 1);
+    // The environment here is the synthetic one above, so it is safe to store and compare whole.
     let calls = w.fake.calls();
     assert_eq!(calls.len(), 3);
     let mut expected = b"OR_RAW=a".to_vec();
