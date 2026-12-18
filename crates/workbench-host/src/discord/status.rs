@@ -258,6 +258,8 @@ pub(super) struct Facts<'a> {
     pub threads: &'a [ThreadRecord],
     pub stored_thread: &'a dyn Fn(&str) -> Option<ThreadRow>,
     pub intake_run: &'a dyn Fn(&str) -> bool,
+    /// The roots recorded for a thread, each with whether it began as an intake conversation.
+    pub started: &'a dyn Fn(&str) -> Option<crate::discord_binding::StartRecords>,
     pub observations: &'a ObservationBook,
     /// Display names for the owner's screen; never read by a judgement.
     pub names: &'a super::names::NameBook,
@@ -296,6 +298,7 @@ pub(super) fn compose(facts: &Facts<'_>) -> BTreeMap<ProjectId, DiscordBindingSt
         facts.threads,
         |thread| (facts.stored_thread)(thread),
         |run| (facts.intake_run)(run),
+        |thread| (facts.started)(thread),
     )
     .into_iter()
     .collect();

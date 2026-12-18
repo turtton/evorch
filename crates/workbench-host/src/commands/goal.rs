@@ -4,6 +4,7 @@ use runtime::{AgentRuntime, RunConfig};
 
 use super::{
     ChatInput, CommandService, ComposerRole, GoalInput, HostEvent, ReferenceKind, RejectKind,
+    SubmitOrigin,
 };
 
 impl CommandService {
@@ -36,6 +37,7 @@ impl CommandService {
             false,
             initial,
             None,
+            SubmitOrigin::Goal,
         );
         let accepted = events
             .iter()

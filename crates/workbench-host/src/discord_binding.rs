@@ -17,6 +17,10 @@ use runtime::discord_intake::{DiscordIntakeAuthority, IntakeClaim, IntakeSource}
 use storage::threads::ThreadRow;
 use workspace_state::{ProjectId, ProjectRecord, ThreadChatRole, ThreadRecord};
 
+/// The roots recorded for a thread when each began, each with whether it began as an intake
+/// conversation.
+pub type StartRecords = Vec<(String, bool)>;
+
 /// Why a binding does not resolve. Deliberately coarse and free of secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingRejection {
@@ -81,10 +85,13 @@ pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
 /// binding does not resolve. `intake_run` says whether a run saved in the thread was
 /// itself an intake run: a thread that holds any other run is a work thread, never an
 /// intake, so a new intake needs a thread with no history and a resumed one a history
-/// that is all intake.
+/// that is all intake. `started` gives the roots recorded for a thread when each began, with
+/// whether it began as an intake conversation; that record decides for its run, and
+/// `intake_run` only for runs it does not name. `None`: the record cannot be read.
 ///
 /// # Errors
 /// [`BindingRejection`] naming the first missing or mismatched fact.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_binding(
     name: &str,
     binding: &DiscordBinding,
@@ -93,6 +100,7 @@ pub fn resolve_binding(
     threads: &[ThreadRecord],
     stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
     intake_run: impl Fn(&str) -> bool,
+    started: impl Fn(&str) -> Option<StartRecords>,
 ) -> Result<ResolvedBinding, BindingRejection> {
     if !binding.enabled {
         return Err(BindingRejection::Disabled);
@@ -110,6 +118,7 @@ pub fn resolve_binding(
         threads,
         stored_thread,
         intake_run,
+        started,
     )?;
     Ok(ResolvedBinding {
         name: name.to_owned(),
@@ -133,6 +142,7 @@ pub(crate) fn intake_eligibility(
     threads: &[ThreadRecord],
     stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
     intake_run: impl Fn(&str) -> bool,
+    started: impl FnOnce(&str) -> Option<StartRecords>,
 ) -> Result<(), BindingRejection> {
     let record = threads
         .iter()
@@ -167,16 +177,46 @@ pub(crate) fn intake_eligibility(
     if !dedicated {
         return Err(BindingRejection::ThreadNotDedicated);
     }
-    let history = record
+    // A thread whose start records cannot be read is not judged an intake.
+    let kinds = history_kinds(thread, record, &row, started, intake_run)
+        .ok_or(BindingRejection::ThreadNotFound)?;
+    if !kinds.into_iter().all(|intake| intake) {
+        return Err(BindingRejection::ThreadHasWorkHistory);
+    }
+    Ok(())
+}
+
+/// Whether each run of a thread's history began as an intake conversation, each run once: the
+/// sidebar's runs and roots, the stored root and the roots the thread's start records name. A
+/// recorded start decides for its run; `intake_run` judges only the others. `None` when the
+/// start records cannot be read.
+fn history_kinds(
+    thread: &str,
+    record: &ThreadRecord,
+    row: &ThreadRow,
+    started: impl FnOnce(&str) -> Option<StartRecords>,
+    intake_run: impl Fn(&str) -> bool,
+) -> Option<Vec<bool>> {
+    let recorded = started(thread)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut kinds = Vec::new();
+    for (run, intake) in &recorded {
+        if seen.insert(run.as_str()) {
+            kinds.push(*intake);
+        }
+    }
+    let listed = record
         .run_ids
         .iter()
         .map(String::as_str)
         .chain(record.root_run_id.as_deref())
         .chain(row.root_run_id.as_deref());
-    if !history.into_iter().all(intake_run) {
-        return Err(BindingRejection::ThreadHasWorkHistory);
+    for run in listed {
+        if seen.insert(run) {
+            kinds.push(intake_run(run));
+        }
     }
-    Ok(())
+    Some(kinds)
 }
 
 /// Why a conversation cannot be the one a project hands work to. What the delivery decides from
@@ -214,6 +254,7 @@ impl LeadRejection {
 ///
 /// # Errors
 /// [`LeadRejection`] naming the first fact that rules it out.
+#[allow(clippy::too_many_arguments)]
 pub fn lead_eligibility(
     thread: &str,
     intake_thread: &str,
@@ -222,6 +263,7 @@ pub fn lead_eligibility(
     threads: &[ThreadRecord],
     stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
     intake_run: impl Fn(&str) -> bool,
+    started: impl FnOnce(&str) -> Option<StartRecords>,
 ) -> Result<(), LeadRejection> {
     if thread == intake_thread {
         return Err(LeadRejection::Intake);
@@ -258,13 +300,9 @@ pub fn lead_eligibility(
     if !conversation {
         return Err(LeadRejection::NotConversation);
     }
-    let mut history = record
-        .run_ids
-        .iter()
-        .map(String::as_str)
-        .chain(record.root_run_id.as_deref())
-        .chain(row.root_run_id.as_deref());
-    if history.any(intake_run) {
+    let kinds =
+        history_kinds(thread, record, &row, started, intake_run).ok_or(LeadRejection::NotFound)?;
+    if kinds.into_iter().any(|intake| intake) {
         return Err(LeadRejection::Intake);
     }
     Ok(())
@@ -285,6 +323,7 @@ pub fn resolve_all(
     threads: &[ThreadRecord],
     stored_thread: impl Fn(&str) -> Option<ThreadRow>,
     intake_run: impl Fn(&str) -> bool,
+    started: impl Fn(&str) -> Option<StartRecords>,
 ) -> Vec<(String, Result<ResolvedBinding, BindingRejection>)> {
     let mut resolved: Vec<_> = discord
         .bindings
@@ -302,6 +341,7 @@ pub fn resolve_all(
                     threads,
                     &stored_thread,
                     &intake_run,
+                    &started,
                 ),
             )
         })
@@ -508,6 +548,127 @@ mod tests {
         }
     }
 
+    fn no_starts(_: &str) -> Option<StartRecords> {
+        Some(Vec::new())
+    }
+
+    /// Thread "thread-intake" holding the runs `ids`, and the stored row naming no root.
+    fn with_runs(f: &Fixture, ids: &[&str]) -> (ThreadRecord, ThreadRow) {
+        let mut thread = record(&f.project);
+        thread.run_ids = ids.iter().map(|id| (*id).to_owned()).collect();
+        (thread, row(&f.root))
+    }
+
+    // Given: start records that cannot be read
+    // When: the thread is judged as an intake and as a hand-off target
+    // Then: both are refused: an unreadable record is never read as an empty history
+    #[test]
+    fn unreadable_start_records_refuse_the_intake_and_the_hand_off() {
+        let f = fixture();
+        let (thread, stored) = with_runs(&f, &[]);
+        assert_eq!(
+            intake_eligibility(
+                "thread-intake",
+                &f.project,
+                &f.root,
+                std::slice::from_ref(&thread),
+                |_| Some(stored.clone()),
+                |_| true,
+                |_| None,
+            ),
+            Err(BindingRejection::ThreadNotFound)
+        );
+        assert_eq!(
+            lead_eligibility(
+                "thread-intake",
+                "other-intake",
+                &f.project,
+                &f.root,
+                &[thread],
+                |_| Some(stored),
+                |_| false,
+                |_| None,
+            ),
+            Err(LeadRejection::NotFound)
+        );
+    }
+
+    // Given: a thread listing runs and start records naming some of them
+    // When: its history is judged
+    // Then: a record decides for its run, the predicate is asked only about the runs no record
+    //       names (each once), and runs the record names alone count too
+    #[test]
+    fn a_recorded_start_decides_for_its_run_and_the_predicate_for_the_rest() {
+        let f = fixture();
+        let (thread, stored) = with_runs(&f, &["run-a", "run-b", "run-a"]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let judge = |records: Vec<(String, bool)>, predicate: bool| {
+            asked.borrow_mut().clear();
+            let verdict = intake_eligibility(
+                "thread-intake",
+                &f.project,
+                &f.root,
+                std::slice::from_ref(&thread),
+                |_| Some(stored.clone()),
+                |run| {
+                    asked.borrow_mut().push(run.to_owned());
+                    predicate
+                },
+                |_| Some(records.clone()),
+            );
+            (verdict, asked.borrow().clone())
+        };
+        let (verdict, asked_runs) = judge(vec![("run-a".into(), true)], true);
+        assert_eq!(verdict, Ok(()));
+        assert_eq!(asked_runs, ["run-b"]);
+        let (verdict, asked_runs) = judge(vec![("run-a".into(), false)], true);
+        assert_eq!(verdict, Err(BindingRejection::ThreadHasWorkHistory));
+        assert_eq!(
+            asked_runs,
+            ["run-b"],
+            "the record wins over a true predicate"
+        );
+        let (verdict, _) = judge(vec![("run-a".into(), true), ("run-b".into(), true)], false);
+        assert_eq!(verdict, Ok(()), "the record wins over a false predicate");
+        let (verdict, asked_runs) = judge(vec![("run-c".into(), false)], true);
+        assert_eq!(
+            verdict,
+            Err(BindingRejection::ThreadHasWorkHistory),
+            "a root only the record names is part of the history"
+        );
+        assert_eq!(asked_runs, ["run-a", "run-b"]);
+    }
+
+    // Given: a thread whose predicate says no run is an intake run, but a record says one is
+    // When: it is judged as a hand-off target
+    // Then: it is an intake, and an ordinary record alone leaves it a conversation
+    #[test]
+    fn a_recorded_intake_start_makes_the_thread_an_intake_whatever_the_predicate_says() {
+        let f = fixture();
+        let (thread, stored) = with_runs(&f, &["run-a"]);
+        let judge = |records: Vec<(String, bool)>| {
+            lead_eligibility(
+                "thread-intake",
+                "other-intake",
+                &f.project,
+                &f.root,
+                std::slice::from_ref(&thread),
+                |_| Some(stored.clone()),
+                |_| false,
+                |_| Some(records.clone()),
+            )
+        };
+        assert_eq!(
+            judge(vec![("run-a".into(), true)]),
+            Err(LeadRejection::Intake)
+        );
+        assert_eq!(
+            judge(vec![("run-z".into(), true)]),
+            Err(LeadRejection::Intake)
+        );
+        assert_eq!(judge(vec![("run-z".into(), false)]), Ok(()));
+    }
+
     fn ledger_for(binding: &DiscordBinding) -> DiscordEpochLedger {
         let mut config = DiscordConfig::default();
         config.bindings.insert("main".into(), binding.clone());
@@ -540,6 +701,7 @@ mod tests {
             threads,
             |_| stored,
             intake_run,
+            no_starts,
         )
     }
 
@@ -669,6 +831,7 @@ mod tests {
                 &[thread],
                 |_| Some(stored),
                 intake_run,
+                no_starts,
             )
         };
         let ok =
@@ -716,6 +879,7 @@ mod tests {
                 &[record(&f.project)],
                 |_| Some(row(&f.root)),
                 |_| false,
+                no_starts,
             ),
             Err(LeadRejection::Intake),
             "the intake cannot be its own hand-off"
@@ -729,6 +893,7 @@ mod tests {
                 &[],
                 |_| None,
                 |_| false,
+                no_starts,
             ),
             Err(LeadRejection::NotFound)
         );
@@ -826,6 +991,7 @@ mod tests {
             &[record(&f.project)],
             |_| Some(row(&f.root)),
             |_| false,
+            no_starts,
         );
         assert_eq!(resolved, Err(BindingRejection::EpochNotRecorded));
     }
@@ -850,6 +1016,7 @@ mod tests {
             &[record(&f.project)],
             |_| Some(row(&f.root)),
             |_| false,
+            no_starts,
         );
         assert_eq!(resolved[0].1, Err(BindingRejection::Disabled));
         assert!(resolved[1].1.is_ok());
@@ -885,6 +1052,7 @@ mod tests {
                 Some(stored)
             },
             |_| false,
+            no_starts,
         );
         assert!(
             resolved
@@ -907,6 +1075,7 @@ mod tests {
                 &[record(&f.project)],
                 |_| Some(row(&f.root)),
                 |_| false,
+                no_starts,
             )
         };
         let mut second = f.binding.clone();
@@ -1018,6 +1187,7 @@ mod tests {
             &[record(&f.project)],
             |_| Some(row(&f.root)),
             |_| false,
+            no_starts,
         )
         .unwrap();
         assert_ne!(after.intake, before);

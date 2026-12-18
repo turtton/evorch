@@ -115,6 +115,13 @@ const THREAD_STEPS: &[Step] = &[
          WHERE lead_thread_id = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3",
         Yields::Thread,
     ),
+    // The roots started for the thread (`thread_root_starts`), including one that was never
+    // published. Appended: a stored position keeps its meaning.
+    Step::Paged(
+        "SELECT rowid, run_id FROM thread_root_starts WHERE thread_id = ?1 AND rowid > ?2 \
+         ORDER BY rowid LIMIT ?3",
+        Yields::Run,
+    ),
 ];
 
 const RUN_STEPS: &[Step] = &[
@@ -163,6 +170,12 @@ const RUN_STEPS: &[Step] = &[
          WHERE m.run_id=?1 AND f.committed=1 AND f.superseded=0) \
          AND o.run_id<>?1 AND o.rowid>?2 ORDER BY o.rowid LIMIT ?3",
         Yields::Run,
+    ),
+    // The thread a root was started for, even when no other row names it.
+    Step::Paged(
+        "SELECT rowid, thread_id FROM thread_root_starts WHERE run_id = ?1 AND rowid > ?2 \
+         ORDER BY rowid LIMIT ?3",
+        Yields::Thread,
     ),
 ];
 

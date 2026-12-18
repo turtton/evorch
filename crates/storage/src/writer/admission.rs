@@ -5,7 +5,7 @@ use event_bus::{Event, EventKind, OrchestratorEvent};
 
 pub(super) fn scope(command: &Command) -> Option<Option<String>> {
     match command {
-        Command::AppendHostInputAccepted(_, _, _, receipt, _) => {
+        Command::AppendHostInputAccepted(_, _, _, receipt, _, _) => {
             Some(Some(format!("r:{}", receipt.run_id)))
         }
         Command::RecordHostChatSubmission(submission, _, _) => {

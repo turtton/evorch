@@ -103,6 +103,24 @@ impl AgentRuntime {
         let _ = self.shared.discord_intake.set(authority);
     }
 
+    /// Whether `run` began as an intake root, its start was refused and settled as a failure, and
+    /// it was never registered: the thread's intake start can be made again. Holds no runtime
+    /// lock across its reads.
+    #[must_use]
+    pub fn failed_intake_start(&self, run: RunId) -> bool {
+        let started = self
+            .with_storage_reader(|db| db.thread_root_start(&run.to_string()))
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some_and(|start| start.is_intake());
+        if !started {
+            return false;
+        }
+        let registered = lock_runs(&self.shared.runs).contains_key(&run);
+        !registered && self.admission_failure(run).is_some()
+    }
+
     /// [`Self::validate_discord_intake`] for the admission of `run`: while the authority is
     /// asked, `run` counts as an intake run of its thread, which already names it as its
     /// root. Only a run of the intake shape is let in, so nothing else is vouched for.
