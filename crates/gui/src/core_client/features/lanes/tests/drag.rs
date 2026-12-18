@@ -60,8 +60,13 @@ fn is_thread_state(query: &Query) -> bool {
     )
 }
 
+/// The text a client has of a core's refusal: its code, framed as the connection frames it.
+fn framed(code: &str) -> String {
+    format!("core refused the request: Conflict: {code}")
+}
+
 fn refused(code: &str) -> FeatureReply {
-    let mut error = FeatureError::new(code);
+    let mut error = FeatureError::new(framed(code));
     error.code = Some(ErrorCode::Conflict);
     FeatureReply::Command(Err(error))
 }
@@ -316,7 +321,7 @@ fn an_unreadable_lane_is_told_the_same_whichever_step_found_it_and_stays_until_d
     let mut screen = dragged(
         Some("lead"),
         lead("lead"),
-        FeatureReply::Query(Err(FeatureError::new("lane_records_unreadable"))),
+        FeatureReply::Query(Err(FeatureError::new(framed("lane_records_unreadable")))),
     );
     lanes_of(&mut screen).enqueue_sidebar(dropped("thread-l1", lead("lead")));
     assert!(commands(&asked(&mut screen)).is_empty());
@@ -418,7 +423,7 @@ fn the_reattach_button_tells_a_refusal_in_the_shared_words() {
     answer(
         &mut screen,
         state,
-        FeatureReply::Query(Err(FeatureError::new("lane_records_unreadable"))),
+        FeatureReply::Query(Err(FeatureError::new(framed("lane_records_unreadable")))),
     );
     assert!(
         lanes_of(&mut screen)
@@ -470,6 +475,6 @@ fn the_reattach_button_tells_a_refusal_in_the_shared_words() {
     );
     assert_eq!(
         lanes_of(&mut screen).status,
-        "Detach lane: stale_management_revision"
+        format!("Detach lane: {}", framed("stale_management_revision"))
     );
 }

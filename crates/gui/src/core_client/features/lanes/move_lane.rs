@@ -41,10 +41,17 @@ pub(super) struct Names {
     pub new: String,
 }
 
-/// What a person reads for the core's refusal of a move or a reattach, or `None` for a code that
-/// has no words of its own. The words are the same on every surface.
+/// The code of the core's refusal from the text of a `FeatureError`: the core's message is the
+/// code, and the client frames it as "core refused the request: <kind>: <code>".
+fn refusal_code(message: &str) -> &str {
+    message.rsplit(": ").next().unwrap_or(message)
+}
+
+/// What a person reads for the core's refusal of a move or a reattach (a bare code, or the
+/// client's text that ends in it), or `None` for a code that has no words of its own. The words
+/// are the same on every surface.
 pub fn management_refusal_text(code: &str, lane: &str, new: &str) -> Option<String> {
-    Some(match code {
+    Some(match refusal_code(code) {
         "stale_management_revision"
         | "stale_family_revision"
         | "stale_management"
@@ -256,7 +263,7 @@ impl LanesFeature {
             }
             Err(error) => {
                 if mine
-                    && error.message == "lead_live_confirmation_required"
+                    && refusal_code(&error.message) == "lead_live_confirmation_required"
                     && let Some(flow) = self.moving.as_mut()
                     && flow.dialog.is_none()
                     && let Some(old) = flow.state.as_ref().and_then(|s| s.lead_thread_id.clone())
