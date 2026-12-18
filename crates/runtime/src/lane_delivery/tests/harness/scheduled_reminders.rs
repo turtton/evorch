@@ -783,9 +783,12 @@ async fn a_stopped_reminder_failure_keeps_the_next_reminder_pending_until_the_us
     assert_eq!(requests(&f), before);
     assert_eq!(host.restores.load(Ordering::SeqCst), 0);
 
-    f.runtime
-        .resume_chat(run, host.target.authority.clone())
-        .unwrap();
+    // Don't let resume schedule a delivery that races the manual drive below.
+    integration::MANUAL_SOURCES.sync_scope((), || {
+        f.runtime
+            .resume_chat(run, host.target.authority.clone())
+            .unwrap();
+    });
     f.runtime.wait(run).await.unwrap();
     delivered(&f).await;
     assert_eq!(read(&host, &second).state, ReminderState::Delivered);
