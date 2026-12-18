@@ -321,3 +321,37 @@ fn dropped_effect_ticket_remains_unknown_and_stale_readback_cannot_clear_success
     assert!(c.snapshot().is_err());
     assert!(c.begin_change("manifest").is_err());
 }
+/// A collector over a database the read can open, so a refused rebuild is the
+/// state's own refusal and not an unreadable store (which would close it).
+fn readable_collector(root: &std::path::Path) -> Arc<LiveGraphCollector> {
+    let config = StorageConfig {
+        db_path: root.join("readable.db"),
+        ..Default::default()
+    };
+    drop(storage::Database::open(&config).unwrap());
+    LiveGraphCollector::new(config)
+}
+#[test]
+fn a_rebuild_refused_for_a_pending_change_leaves_observation_open() {
+    let root = tempfile::tempdir().unwrap();
+    let c = readable_collector(root.path());
+    ready(&c);
+    let ticket = c.begin_change("manifest").unwrap();
+    assert!(matches!(c.rebuild(), Err(RuntimeError::RestartBusy)));
+    assert!(!c.state.lock().unwrap().failed);
+    assert!(c.snapshot().is_err(), "the change is still pending");
+    c.cancel_unstarted("manifest", ticket).unwrap();
+    assert!(c.snapshot().is_ok());
+}
+#[test]
+fn a_rebuild_refused_during_a_restart_leaves_observation_open() {
+    let root = tempfile::tempdir().unwrap();
+    let c = readable_collector(root.path());
+    ready(&c);
+    let revision = c.snapshot().unwrap().snapshot_revision;
+    c.admit(InstanceEpoch(7), revision, &mut || Ok(()), reject)
+        .unwrap();
+    assert!(matches!(c.rebuild(), Err(RuntimeError::RestartBusy)));
+    assert!(!c.state.lock().unwrap().failed);
+    assert!(c.snapshot().is_ok());
+}
