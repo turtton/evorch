@@ -354,6 +354,29 @@ document.addEventListener("webglcontextcreationerror", e => window.__glError = e
 document.addEventListener("securitypolicyviolation", (e) => window.__problems.push(`csp ${e.violatedDirective} ${e.blockedURI}`));
 window.addEventListener("error", (e) => window.__problems.push(`error ${e.message}`));
 window.addEventListener("unhandledrejection", (e) => window.__problems.push(`rejection ${e.reason}`));
+// Same-document storage writes emit no storage event. Setting value from script likewise
+// emits no input event. Notify after the writer returns, outside any active Wasm borrow.
+(() => {
+  const changed = () => queueMicrotask(() => window.dispatchEvent(new Event("evorch-test-state")));
+  for (const key of ["setItem", "removeItem"]) {
+    const change = Storage.prototype[key];
+    Storage.prototype[key] = function (...args) {
+      const result = change.apply(this, args);
+      changed();
+      return result;
+    };
+  }
+  for (const Kind of [HTMLInputElement, HTMLTextAreaElement]) {
+    const value = Object.getOwnPropertyDescriptor(Kind.prototype, "value");
+    Object.defineProperty(Kind.prototype, "value", {
+      ...value,
+      set(text) {
+        value.set.call(this, text);
+        changed();
+      },
+    });
+  }
+})();
 // Every EventSource the page makes, and every close() of it: what the client did with its streams.
 window.__sse = [];
 (() => {
@@ -507,10 +530,7 @@ impl Fixture {
 
     /// Open the page of the wasm UI, with the probe of policy violations installed first.
     async fn open(&self) -> Page {
-        let page = self.browser.new_page("about:blank").await.unwrap();
-        page.evaluate_on_new_document(PROBE).await.unwrap();
-        page.goto(format!("{}/", self.base)).await.unwrap();
-        page
+        self.open_at("").await
     }
 
     /// Opens the page of the wasm UI with the probe of `open` and [`FIRST_DRAW`], so that
@@ -529,8 +549,15 @@ impl Fixture {
 
     /// Opens the page at `hash` (`#/t/thr-1`), with the probe installed.
     async fn open_at(&self, hash: &str) -> Page {
+        self.open_with_probe(hash, None).await
+    }
+
+    async fn open_with_probe(&self, hash: &str, extra: Option<String>) -> Page {
         let page = self.browser.new_page("about:blank").await.unwrap();
         page.evaluate_on_new_document(PROBE).await.unwrap();
+        if let Some(probe) = extra {
+            page.evaluate_on_new_document(probe).await.unwrap();
+        }
         page.goto(format!("{}/{hash}", self.base)).await.unwrap();
         page
     }
@@ -549,6 +576,7 @@ impl Fixture {
     /// slow-timeout of nextest), except that the browser going away is reported with what the
     /// backend saw.
     async fn until(&self, what: &str, done: impl Fn(&Backend) -> bool) {
+        eprintln!("waiting for: {what}");
         let mut gone = self.browser_gone.clone();
         tokio::select! {
             () = wait_for_change(&self.backend.requests_changed, || done(&self.backend)) => {}
@@ -561,6 +589,7 @@ impl Fixture {
 
     /// Waits for a condition of the HTTP log (what the adapter saw), which notifies each change.
     async fn until_http(&self, what: &str, done: impl Fn(&HttpLog) -> bool) {
+        eprintln!("waiting for: {what}");
         let mut gone = self.browser_gone.clone();
         tokio::select! {
             () = wait_for_change(&self.http.1, || done(&self.http)) => {}
@@ -849,15 +878,24 @@ for (const Kind of [window.WebGLRenderingContext, window.WebGL2RenderingContext]
 /// same page whose scripts did not run. Returns the two sizes. The page has [`COUNT_DRAWS`]
 /// installed: a screenshot that shows too little is taken again after the canvas draws again.
 async fn painted(browser: &Browser, base: &str, page: &Page) -> (usize, usize) {
+    eprintln!("waiting for canvas paint");
     let empty = blank_size(browser, base).await;
     let mut drawn;
     loop {
         // Counted before the screenshot, so that a draw during it is not missed.
-        let counted: u64 = js(page, "window.__canvasDraws").await;
+        let (counted, state): (u64, Value) = js(
+            page,
+            "[window.__canvasDraws, {problems: window.__problems, glError: window.__glError}]",
+        )
+        .await;
         drawn = shot(page.clone()).await;
         if drawn.len() > empty + empty / 2 {
             break;
         }
+        eprintln!(
+            "waiting for canvas paint: {} bytes vs {empty} blank, {counted} draws; {state}",
+            drawn.len()
+        );
         wait_for_web_state(page, &format!("window.__canvasDraws > {counted}")).await;
     }
     if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
@@ -1184,7 +1222,8 @@ async fn until_first_source_closed(page: &Page) {
 }
 
 /// Waits until the page has installed a session. An action made before is refused and its input
-/// kept, so a message is sent only after this.
+/// kept, so a message is sent only after this. Installing the session requests a repaint but
+/// need not change the DOM, so these pages also install [`connected_paint_probe`].
 async fn until_connected(page: &Page, glue: &str) {
     settle(
         page,
@@ -1342,7 +1381,9 @@ async fn a_stream_that_ends_with_resync_required_is_replaced_by_one_new_stream()
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_restart_banner_reloads_the_same_conversation_and_keeps_its_draft() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_thread).await;
-    let page = fixture.open_at("#/t/thr-1").await;
+    let page = fixture
+        .open_with_probe("#/t/thr-1", Some(connected_paint_probe(&fixture.glue())))
+        .await;
     until_composer(&page).await;
     until_connected(&page, &fixture.glue()).await;
     click(&page, &field("composer")).await;
@@ -1410,7 +1451,9 @@ async fn the_restart_banner_reloads_the_same_conversation_and_keeps_its_draft() 
 async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_asked_about() {
     const LIMIT: usize = 4096;
     let fixture = Fixture::start(|config| config.max_request_bytes = LIMIT, false).await;
-    let page = fixture.open().await;
+    let page = fixture
+        .open_with_probe("", Some(connected_paint_probe(&fixture.glue())))
+        .await;
     fixture
         .until("the snapshot is installed", |backend| {
             backend.subscribes() == 1 && backend.count("query:get_legacy_pending_questions") >= 1
@@ -1517,21 +1560,19 @@ async fn until_send_is_on(page: &Page) {
 /// A function of the page that takes `check`, a function that says whether the awaited state is
 /// there, and returns a promise that is resolved once it is. `check` is tried at once and then
 /// whenever the page announces a change: a mutation of the document, an input, focus, scroll or
-/// resize event, the viewport changing, the address changing, a test probe's `evorch-test-state`,
-/// and each animation frame, because a script's write to a property (a field's `value`, a
-/// `scrollTop`) is announced by none of the others. A `check` that throws has not held yet.
+/// resize event, the viewport or address changing, or a test probe's `evorch-test-state`.
+/// A `check` that throws has not held yet.
 const WAIT_IN_PAGE: &str = r##"(check) => new Promise((resolve) => {
-    let finished = false, frame = 0;
+    let finished = false;
     const holds = () => { try { return check() === true; } catch { return false; } };
     const listeners = [[window, ["input", "change", "focusin", "focusout", "scroll", "resize",
-        "popstate", "hashchange", "storage", "visibilitychange", "evorch-test-state"]],
+        "selectionchange", "popstate", "hashchange", "storage", "visibilitychange", "evorch-test-state"]],
         [window.visualViewport, ["resize", "scroll"]], [window.navigation, ["currententrychange"]]]
         .filter(([target]) => target);
     const test = () => {
         if (finished || !holds()) return;
         finished = true;
         observer.disconnect();
-        cancelAnimationFrame(frame);
         for (const [target, names] of listeners) {
             for (const name of names) target.removeEventListener(name, test, true);
         }
@@ -1542,8 +1583,7 @@ const WAIT_IN_PAGE: &str = r##"(check) => new Promise((resolve) => {
     for (const [target, names] of listeners) {
         for (const name of names) target.addEventListener(name, test, true);
     }
-    const tick = () => { test(); if (!finished) frame = requestAnimationFrame(tick); };
-    tick();
+    test();
 })"##;
 
 /// Evaluates `promise`, an expression of a promise that settles when the awaited state is there
@@ -1552,6 +1592,7 @@ const WAIT_IN_PAGE: &str = r##"(check) => new Promise((resolve) => {
 /// on in its new document. Any other failure of the evaluation (the page crashed or was closed) is
 /// reported with the state of the page.
 async fn settle(page: &Page, what: &str, promise: &str) {
+    eprintln!("waiting for: {what}");
     loop {
         let evaluated = page
             .evaluate_expression(
@@ -3794,14 +3835,6 @@ fn connected_paint_probe(glue: &str) -> String {
                         if (window.__readHistory) window.__paintedHistory = true;
                         window.dispatchEvent(new Event('evorch-test-state'));
                     }}
-                    return result;
-                }};
-            }}
-            for (const key of ['setItem', 'removeItem']) {{
-                const change = Storage.prototype[key];
-                Storage.prototype[key] = function (...args) {{
-                    const result = change.apply(this, args);
-                    window.dispatchEvent(new Event('evorch-test-state'));
                     return result;
                 }};
             }}
