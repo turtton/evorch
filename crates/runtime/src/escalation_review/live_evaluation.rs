@@ -276,29 +276,34 @@ impl SendPlan<'_> {
 /// client, which obeys these, so a measurement that sets one mixes routes and is not the one that
 /// was approved.
 fn proxy_variable(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
-    [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ]
-    .into_iter()
-    .find(|name| is_set(name))
+    PROXY_VARIABLES.into_iter().find(|name| is_set(name))
 }
 
+const PROXY_VARIABLES: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
 /// Everything that can be decided before the first request, so that a failure touches no network.
-/// Returns the limit with one slot for each planned call.
+/// Returns the limit with one slot for each planned call. `is_set` says whether an environment
+/// variable is set: the live run passes the process environment, the offline tests none.
 fn send_limit_preflight(
     spec: &LiveCorpus,
     config: &config::Config,
     protocol: &Value,
     cases: &[Value],
     trials: u64,
+    is_set: impl Fn(&str) -> bool,
 ) -> Result<Arc<LiveSendLimit>, Box<dyn std::error::Error>> {
-    if let Some(name) = proxy_variable(|name| std::env::var_os(name).is_some()) {
-        return Err(format!("{name} is set: unset it or run elsewhere").into());
+    if let Some(name) = proxy_variable(is_set) {
+        return Err(format!(
+            "{name} is set: stop here, leave the environment as it is and report it to the lead"
+        )
+        .into());
     }
     let mut keys = Vec::new();
     for case in cases {
@@ -517,7 +522,12 @@ async fn run_live_corpus(spec: &LiveCorpus) -> Result<(), Box<dyn std::error::Er
     let config = config::Config::load(&config::LoadOptions::default())?;
     let send_limit = if spec.send_limit {
         Some(send_limit_preflight(
-            spec, &config, protocol, cases, trials,
+            spec,
+            &config,
+            protocol,
+            cases,
+            trials,
+            |name| std::env::var_os(name).is_some(),
         )?)
     } else {
         None

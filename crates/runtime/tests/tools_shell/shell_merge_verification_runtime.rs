@@ -170,9 +170,13 @@ impl World {
                 }
                 EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
                     run_id,
-                    to: AgentRunPhase::Done,
+                    to: to @ (AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped),
+                    reason,
                     ..
-                }) if run_id == root.to_string() => break,
+                }) if run_id == root.to_string() => {
+                    assert_eq!(to, AgentRunPhase::Done, "the run ended early: {reason:?}");
+                    break;
+                }
                 _ => {}
             }
         }

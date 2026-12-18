@@ -224,11 +224,64 @@ async fn posts_to_responses(server: &MockServer) -> usize {
         .count()
 }
 
+/// The test `name` of this module run alone in a child process of this binary, with
+/// `environment` applied (`None` removes a variable).
+fn child_test(
+    name: &str,
+    environment: impl IntoIterator<Item = (&'static str, Option<&'static str>)>,
+) -> std::process::Output {
+    let module = module_path!().split_once("::").unwrap().1;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", &format!("{module}::{name}"), "--nocapture"]);
+    for (variable, value) in environment {
+        match value {
+            Some(value) => child.env(variable, value),
+            None => child.env_remove(variable),
+        };
+    }
+    child.output().unwrap()
+}
+
+fn output_text(output: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Whether the rest of the test `name` may run in this process.
+///
+/// The catalog and the sign-in refresh use the ordinary client, which sends even a loopback
+/// request to a proxy that the environment names, so the stand-in servers would never be
+/// reached. Environment variables are process-wide and cannot be changed here, so with one set
+/// the test is run again in a child process that has none, and only its result is checked
+/// (then this returns `false`; a wrong `name` runs no test there and fails). The product clients
+/// are not changed for this.
+fn proxy_free(name: &str) -> bool {
+    if proxy_variable(|variable| std::env::var_os(variable).is_some()).is_none() {
+        return true;
+    }
+    let output = child_test(name, PROXY_VARIABLES.map(|variable| (variable, None)));
+    let text = output_text(&output);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
+    false
+}
+
 fn ids(attempts: &[AttemptRecord]) -> Vec<&str> {
     attempts
         .iter()
         .map(|attempt| attempt.request_id.as_str())
         .collect()
+}
+
+fn sorted_send_ids(sends: &[SendRecord]) -> Vec<&str> {
+    let mut sorted: Vec<&str> = sends.iter().map(|send| send.request_id.as_str()).collect();
+    sorted.sort_unstable();
+    sorted
 }
 
 fn outcomes(sends: &[SendRecord]) -> Vec<SendOutcome> {
@@ -239,6 +292,9 @@ fn outcomes(sends: &[SendRecord]) -> Vec<SendOutcome> {
 // own ID, to the mock's /responses, and nothing to stop for
 #[tokio::test]
 async fn an_ordinary_answer_is_one_forwarded_request() {
+    if !proxy_free("an_ordinary_answer_is_one_forwarded_request") {
+        return;
+    }
     let server = MockServer::start().await;
     mount_catalog(&server).await;
     Mock::given(method("POST"))
@@ -267,6 +323,9 @@ async fn an_ordinary_answer_is_one_forwarded_request() {
 // refused before it is sent, and the measurement is halted
 #[tokio::test]
 async fn a_request_with_no_call_started_never_reaches_the_server() {
+    if !proxy_free("a_request_with_no_call_started_never_reaches_the_server") {
+        return;
+    }
     let server = MockServer::start().await;
     mount_catalog(&server).await;
     Mock::given(method("POST"))
@@ -290,6 +349,9 @@ async fn a_request_with_no_call_started_never_reaches_the_server() {
 // upstream retry found the slot spent and was blocked, under a second, different ID
 #[tokio::test]
 async fn a_rate_limit_is_not_retried() {
+    if !proxy_free("a_rate_limit_is_not_retried") {
+        return;
+    }
     let server = MockServer::start().await;
     mount_catalog(&server).await;
     Mock::given(method("POST"))
@@ -317,6 +379,7 @@ async fn a_rate_limit_is_not_retried() {
     distinct.sort_unstable();
     distinct.dedup();
     assert_eq!(distinct.len(), 2);
+    assert_eq!(distinct, sorted_send_ids(&sent.sends));
     assert!(sent.problem.is_some());
     assert!(rig.limit.halted());
 }
@@ -325,6 +388,9 @@ async fn a_rate_limit_is_not_retried() {
 // Then: the refresh happens, but the resend with the new token is blocked: one request, two IDs
 #[tokio::test]
 async fn a_credential_recovery_does_not_resend() {
+    if !proxy_free("a_credential_recovery_does_not_resend") {
+        return;
+    }
     let server = MockServer::start().await;
     mount_catalog(&server).await;
     Mock::given(method("POST"))
@@ -350,7 +416,17 @@ async fn a_credential_recovery_does_not_resend() {
         [SendOutcome::Forwarded { status: 401 }, SendOutcome::Blocked]
     );
     assert_ne!(sent.sends[0].request_id, sent.sends[1].request_id);
-    assert_eq!(ids(&sent.attempts).len(), 2);
+    let mut attempted = ids(&sent.attempts);
+    attempted.sort_unstable();
+    assert_eq!(attempted, sorted_send_ids(&sent.sends));
+    let refreshes = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/api/accounts/oauth/token")
+        .count();
+    assert_eq!(refreshes, 1, "the refresh reached the sign-in stand-in");
     assert!(sent.problem.is_some());
 }
 
@@ -358,6 +434,9 @@ async fn a_credential_recovery_does_not_resend() {
 // request arrived with its schema; the resend without it was blocked
 #[tokio::test]
 async fn the_resend_without_structured_output_is_blocked() {
+    if !proxy_free("the_resend_without_structured_output_is_blocked") {
+        return;
+    }
     let server = MockServer::start().await;
     mount_catalog(&server).await;
     Mock::given(method("POST"))
@@ -392,6 +471,9 @@ async fn the_resend_without_structured_output_is_blocked() {
 // second server is never contacted, and the first is reached once, recorded as the redirect
 #[tokio::test]
 async fn a_redirect_is_not_followed() {
+    if !proxy_free("a_redirect_is_not_followed") {
+        return;
+    }
     for status in [307, 308] {
         let elsewhere = MockServer::start().await;
         let server = MockServer::start().await;
@@ -466,6 +548,9 @@ async fn raw_server(held: Option<tokio::sync::oneshot::Sender<()>>) -> (String, 
 // measurement is halted so that no later call can start
 #[tokio::test]
 async fn a_send_that_fails_midway_stops_the_measurement() {
+    if !proxy_free("a_send_that_fails_midway_stops_the_measurement") {
+        return;
+    }
     let (base, posts) = raw_server(None).await;
     let rig = Rig::new(&base);
     let sent = rig.call(&key(1), &mut Rig::audit()).await.unwrap();
@@ -482,6 +567,9 @@ async fn a_send_that_fails_midway_stops_the_measurement() {
 // attempt log has, the slot stays spent and the next call cannot start
 #[tokio::test]
 async fn a_call_dropped_after_the_server_saw_it_still_counts() {
+    if !proxy_free("a_call_dropped_after_the_server_saw_it_still_counts") {
+        return;
+    }
     let (received, notified) = tokio::sync::oneshot::channel();
     let (base, posts) = raw_server(Some(received)).await;
     let rig = Rig::new(&base);
@@ -523,6 +611,14 @@ fn preflight(
     config: &config::Config,
     corpus: &Value,
 ) -> Result<Arc<LiveSendLimit>, Box<dyn std::error::Error>> {
+    preflight_with(config, corpus, |_| false)
+}
+
+fn preflight_with(
+    config: &config::Config,
+    corpus: &Value,
+    is_set: impl Fn(&str) -> bool,
+) -> Result<Arc<LiveSendLimit>, Box<dyn std::error::Error>> {
     let spec = LiveCorpus {
         path: "",
         sha256: "",
@@ -538,7 +634,20 @@ fn preflight(
         &corpus["protocol"],
         corpus["cases"].as_array().unwrap(),
         corpus["protocol"]["repetitions"].as_u64().unwrap(),
+        is_set,
     )
+}
+
+// Given: a proxy variable in the environment of the live run / When: the preflight is made /
+// Then: it is refused before anything is sent, with the report-to-the-lead instruction
+#[test]
+fn the_preflight_refuses_a_proxy_variable() {
+    let corpus: Value = serde_json::from_str(CORPUS).unwrap();
+    let refused = preflight_with(&two_profiles(), &corpus, |name| name == "HTTPS_PROXY")
+        .unwrap_err()
+        .to_string();
+    assert!(refused.starts_with("HTTPS_PROXY is set"), "{refused}");
+    assert!(refused.contains("report it to the lead"), "{refused}");
 }
 
 // Given: the committed corpus / When: it is checked before any request / Then: it is the frozen
@@ -640,14 +749,23 @@ fn the_preflight_refuses_anything_but_the_approved_plan() {
 #[test]
 fn every_proxy_variable_stops_the_measurement() {
     assert_eq!(proxy_variable(|_| false), None);
-    for name in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
+    for name in PROXY_VARIABLES {
         assert_eq!(proxy_variable(|candidate| candidate == name), Some(name));
     }
+}
+
+// Given: proxy variables that name a dead address, as on a development host / When: the
+// credential recovery test runs / Then: it still passes, because its body runs where loopback is
+// not routed through them
+#[test]
+fn the_rig_tests_do_not_depend_on_the_proxy_variables_of_the_host() {
+    let output = child_test(
+        "a_credential_recovery_does_not_resend",
+        PROXY_VARIABLES.map(|name| (name, Some("http://127.0.0.1:9"))),
+    );
+    let text = output_text(&output);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
 }
