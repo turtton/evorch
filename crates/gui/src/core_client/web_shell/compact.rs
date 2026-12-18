@@ -270,14 +270,17 @@ fn stop_notice_banner(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, input: &Input<'_
                 .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_2 as i8)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::Label::new(egui::RichText::new(notice).color(p.WARNING_FG)).wrap());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button =
-                        ui.add_sized([TOUCH_TARGET, TOUCH_TARGET], egui::Button::new("Dismiss"));
-                    if button.clicked() {
-                        viewer.effects.push(Effect::DismissStopNotice);
-                    }
+            // The button takes its place at the trailing edge first, so that the words wrap in what is left.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button =
+                    ui.add_sized([TOUCH_TARGET, TOUCH_TARGET], egui::Button::new("Dismiss"));
+                if button.clicked() {
+                    viewer.effects.push(Effect::DismissStopNotice);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(notice).color(p.WARNING_FG)).wrap(),
+                    );
                 });
             });
         });

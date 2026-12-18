@@ -594,6 +594,15 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
     let mark = if matches!(status, RowStatus::Running) {
         None
     } else if matches!(status, RowStatus::Failed | RowStatus::FailedAutoRestart) {
+        let response = ui.add(
+            egui::Label::new(
+                RichText::new(icons::WARNING)
+                    .size(FONT_SMALL + 2.0)
+                    .color(palette().ERROR_FG),
+            )
+            .sense(Sense::hover()),
+        );
+        // The row lays out from its trailing edge: what is added after the triangle stands before it.
         if status == RowStatus::FailedAutoRestart {
             let restarted = ui.add(
                 egui::Label::new(
@@ -607,14 +616,6 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
             restarted.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), label));
             restarted.on_hover_text(label);
         }
-        let response = ui.add(
-            egui::Label::new(
-                RichText::new(icons::WARNING)
-                    .size(FONT_SMALL + 2.0)
-                    .color(palette().ERROR_FG),
-            )
-            .sense(Sense::hover()),
-        );
         Some((response, "Thread status: Failed"))
     } else if let Some(label) = unread {
         let (rect, response) =
