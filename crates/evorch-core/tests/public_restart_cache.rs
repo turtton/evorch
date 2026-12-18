@@ -196,6 +196,11 @@ fn a_planned_successor_publicly_stops_and_cold_activates_only_its_captured_graph
 }
 
 #[test]
+fn a_core_that_cold_activated_a_clean_stop_accepts_a_planned_restart_and_continues_the_run() {
+    public_cold_cache::drive_cold_then_planned_restart(&ProductArtifact::require());
+}
+
+#[test]
 fn cold_adoption_after_build_update_has_one_tools_only_wire_boundary() {
     public_cold_cache::drive(&ProductArtifact::require(), true);
 }
@@ -335,7 +340,6 @@ fn a_lane_with_a_cancelled_child_survives_a_public_restart_then_a_cold_stop() {
 // Then: the restart is admitted (recovery left no goal mark) and handed off, and the successor
 //       restores the lane, its lead and its live child
 #[test]
-#[ignore = "#1873: a cold-restored core refuses a public restart (live graph observation unavailable, reported as management binding changed)"]
 fn a_lane_with_a_cancelled_child_survives_a_cold_stop_then_a_public_restart() {
     public_restart_lanes::drive_cancelled_child_then_second_stop(
         &ProductArtifact::require(),

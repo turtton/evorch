@@ -16,6 +16,8 @@ fn main() {
             "cold-detail",
             "diagnostic-64",
             "diagnostic-oversize",
+            "cold-order-automatic-reservation",
+            "pre-adoption-observation-closes-on-automatic-reservation",
         ],
         check,
     );
@@ -50,6 +52,10 @@ fn collector(
 fn check(f: &fixture::Fixture, case: &str) {
     match case {
         "cold-detail" => cold_detail(f),
+        "cold-order-automatic-reservation" => cold_order_automatic_reservation(f),
+        "pre-adoption-observation-closes-on-automatic-reservation" => {
+            pre_adoption_observation_closes(f)
+        }
         "diagnostic-64" | "diagnostic-oversize" => thread_bounds(f, case),
         "live-collector-effects" | "live-collector-manual-resume" => {
             // The bindings that make disposal legitimate are current.
@@ -130,6 +136,71 @@ fn manual_resume(
     reservation.confirm_graph_observation();
     drop(reservation);
     assert_eq!(collector.snapshot().unwrap().count, Revision(2));
+}
+
+/// A collector that is installed and bound before the seal is adopted and
+/// rebuilt once afterwards (the product cold order) already holds what storage
+/// says, and the first automatic reservation neither closes nor changes it.
+#[cfg(target_os = "linux")]
+fn cold_order_automatic_reservation(f: &fixture::Fixture) {
+    use workbench_host::bootstrap::recovery_disposal::{LiveGraphCollector, collect_undisposed};
+    use workbench_protocol::wire::InstanceEpoch;
+    let epoch = InstanceEpoch(2);
+    let collector = LiveGraphCollector::new(f.config.clone());
+    f.runtime.install_graph_observer(collector.clone()).unwrap();
+    collector.bind_epoch(epoch).unwrap();
+    assert!(
+        collector.snapshot().is_err(),
+        "nothing is observed before the rebuild"
+    );
+    f.runtime.rebuild_graph_observation().unwrap();
+    let (graphs, headers) = storage::Database::read_owned_graphs(&f.config, |db| {
+        Ok((db.owned_graph_snapshots()?, db.recovery_graph_headers()?))
+    })
+    .unwrap();
+    let stored = collect_undisposed(&graphs, &headers, Some(epoch)).unwrap();
+    let snapshot = collector.snapshot().unwrap();
+    assert_eq!(snapshot.count, stored.count);
+    assert_eq!(snapshot.references, stored.references);
+    assert_eq!(snapshot.incomplete_disposals, stored.incomplete_disposals);
+
+    let automatic = f.runtime.reserve_automatic_activation("graph-a").unwrap();
+    assert!(
+        collector.snapshot().is_err(),
+        "a pending reservation is not an empty success"
+    );
+    assert!(
+        f.runtime.rebuild_graph_observation().is_err(),
+        "a rebuild cannot settle a pending reservation"
+    );
+    automatic.confirm_graph_observation();
+    drop(automatic);
+    assert_eq!(collector.snapshot().unwrap().count, stored.count);
+    let ticket = collector.begin_change("graph-a").unwrap();
+    collector.cancel_unstarted("graph-a", ticket).unwrap();
+}
+
+/// The cause the cold order removes: observed before the seal is adopted, the
+/// graph is outside the inventory, so the first automatic reservation closes
+/// observation for good and a later rebuild cannot reopen it.
+#[cfg(target_os = "linux")]
+fn pre_adoption_observation_closes(f: &fixture::Fixture) {
+    use workbench_host::bootstrap::recovery_disposal::LiveGraphCollector;
+    let collector = LiveGraphCollector::new(f.config.clone());
+    f.runtime.install_graph_observer(collector.clone()).unwrap();
+    f.runtime.rebuild_graph_observation().unwrap();
+    collector
+        .bind_epoch(workbench_protocol::wire::InstanceEpoch(2))
+        .unwrap();
+    let automatic = f.runtime.reserve_automatic_activation("graph-a").unwrap();
+    automatic.confirm_graph_observation();
+    drop(automatic);
+    assert!(collector.snapshot().is_err());
+    assert!(f.runtime.rebuild_graph_observation().is_err());
+    assert!(
+        collector.snapshot().is_err(),
+        "closed observation stays closed"
+    );
 }
 
 /// A core that did not adopt the graph (a later epoch) sees it as cold: it is

@@ -17,6 +17,11 @@ use workbench_protocol::{
     wire::{InstanceEpoch, Revision},
 };
 
+/// The target evorch-core persists at WARN (`logging::RESTART_DIAGNOSTIC_TARGET`).
+/// This crate cannot depend on evorch-core, so the string is repeated and a
+/// core test pins that the line survives `logging::file_layer`.
+const RESTART_DIAGNOSTIC_TARGET: &str = "evorch_core::restart_diagnostic";
+
 type ObservedGraphs = (
     BTreeMap<String, GraphFact>,
     BTreeMap<String, GraphReference>,
@@ -232,11 +237,21 @@ impl GraphObserver for LiveGraphCollector {
                 reason: runtime::ActivationReservationProblem::Contended,
             });
         }
-        if state.available().is_err()
-            || !state.graphs.contains_key(manifest)
-            || state.pending.len() >= 64
-        {
+        let closed_by = if state.available().is_err() {
+            Some("observation_unavailable")
+        } else if !state.graphs.contains_key(manifest) {
+            Some("automatic_change_outside_inventory")
+        } else if state.pending.len() >= 64 {
+            Some("pending_limit")
+        } else {
+            None
+        };
+        if let Some(reason) = closed_by {
             state.failed = true;
+            drop(state);
+            // The first and only transition to failed on this path: management
+            // stays closed, so say why. Reason code and manifest id only.
+            tracing::warn!(target: RESTART_DIAGNOSTIC_TARGET, reason, manifest, "live graph observation closed; planned restart will be refused");
             return Ok(None);
         }
         let ticket = match state.advance() {
@@ -291,6 +306,7 @@ impl GraphObserver for LiveGraphCollector {
             Ok(observed) => observed,
             Err(_) => {
                 self.invalidate();
+                tracing::warn!(target: RESTART_DIAGNOSTIC_TARGET, reason = "rebuild_read_failed", "live graph observation closed; planned restart will be refused");
                 return Ok(());
             }
         };

@@ -406,6 +406,18 @@ mod tests {
         storage_version: u32,
         components: &[(u64, &str, String)],
     ) -> storage::recovery::restart::RestartTransaction {
+        seal_fixture_with_threads(writer, config_identity, storage_version, components, false)
+    }
+
+    /// `threaded` gives every member a thread, so an adopted graph that is not
+    /// resumed counts as undisposed.
+    fn seal_fixture_with_threads(
+        writer: &storage::StorageHandle,
+        config_identity: &str,
+        storage_version: u32,
+        components: &[(u64, &str, String)],
+        threaded: bool,
+    ) -> storage::recovery::restart::RestartTransaction {
         use storage::recovery::{
             RECOVERY_SCHEMA_VERSION, RecoveryManifestRecord, RecoveryMemberRecord,
             restart::{
@@ -461,7 +473,7 @@ mod tests {
                         run_id: run.clone(),
                         incarnation: incarnation.into(),
                         root_run_id: run.clone(),
-                        thread_id: None,
+                        thread_id: threaded.then(|| format!("thread-{run}")),
                         intent_revision: 0,
                         snapshot: None,
                         clean_snapshot_header_revision: None,
@@ -668,5 +680,165 @@ mod tests {
             test_clock::parts(armed),
             (test_clock::NORMAL_NS, test_clock::Kind::Normal)
         );
+    }
+
+    async fn open_cold(
+        dir: &test_socket_dir::SplitDir,
+    ) -> (Arc<core_instance::Instance>, BootstrappedHost) {
+        let config = core_instance::ConfigIdentity::new(dir.path()).unwrap();
+        let launch = core_instance::LaunchGuard::acquire(&config).unwrap();
+        let instance = Arc::new(core_instance::Instance::acquire(&launch, dir.sockets()).unwrap());
+        drop(launch);
+        let host = BootstrappedHost::open_cold_product(
+            BootstrapOptions {
+                config_dir: dir.path().into(),
+                project_root: dir.path().into(),
+                ownership_root: dir.sockets().join("owners"),
+            },
+            &instance.identity,
+        )
+        .await
+        .unwrap();
+        (instance, host)
+    }
+
+    /// What the storage alone says is undisposed under `epoch`, by the same
+    /// predicates the collector uses.
+    fn stored_undisposed(
+        storage: &storage::StorageConfig,
+        epoch: Option<workbench_protocol::wire::InstanceEpoch>,
+    ) -> u64 {
+        let (graphs, headers) = storage::Database::read_owned_graphs(storage, |db| {
+            Ok((db.owned_graph_snapshots()?, db.recovery_graph_headers()?))
+        })
+        .unwrap();
+        workbench_host::bootstrap::recovery_disposal::collect_undisposed(&graphs, &headers, epoch)
+            .unwrap()
+            .count
+            .0
+    }
+
+    /// A product cold start with no seal: the collector stays closed until the
+    /// cold recovery's own rebuild, then is Ready with nothing undisposed.
+    #[tokio::test]
+    async fn a_cold_start_without_a_seal_opens_the_collector_only_at_activation() {
+        let dir = test_socket_dir::SplitDir::new();
+        let (instance, mut host) = open_cold(&dir).await;
+        let collector = host.graph_collector().clone();
+        assert!(
+            collector.snapshot().is_err(),
+            "nothing has been observed before activation"
+        );
+        let hook = CoreGraphRecovery::for_cold_product(instance, TestClock::default().observer());
+        host.activate_cold_product(&hook).await.unwrap();
+        assert_eq!(collector.snapshot().unwrap().count.0, 0);
+        host.shutdown().await.unwrap();
+    }
+
+    /// A graph the cold recovery adopts and quarantines is in the collector's
+    /// inventory when the first request can be asked, so restart admission
+    /// sees it. Before the rebuild moved after adoption it was invisible.
+    #[tokio::test]
+    async fn an_adopted_quarantined_graph_is_in_the_live_inventory_and_blocks_admission() {
+        use storage::recovery::restart::RestartPhase;
+
+        let dir = test_socket_dir::SplitDir::new();
+        let config = core_instance::ConfigIdentity::new(dir.path()).unwrap();
+        let storage = storage::StorageConfig {
+            db_path: dir.path().join("evorch-events.db"),
+            ..Default::default()
+        };
+        let current = *storage::supported_schema_versions().unwrap().end();
+        let previous = storage::Storage::open(storage.clone()).unwrap();
+        let sealed = seal_fixture_with_threads(
+            &previous.handle(),
+            config.identity(),
+            current,
+            &[(78, "bad-component", "{\"unknown\":\"format\"}".into())],
+            true,
+        );
+        previous.close();
+
+        let (instance, mut host) = open_cold(&dir).await;
+        let collector = host.graph_collector().clone();
+        let hook = CoreGraphRecovery::for_cold_product(instance, TestClock::default().observer());
+        host.activate_cold_product(&hook).await.unwrap();
+
+        let db = storage::Database::open_read_only(&storage.db_path).unwrap();
+        let tx = db
+            .restart_transaction(&sealed.metadata.restart_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tx.phase, RestartPhase::Adopted);
+        let epoch = collector.epoch();
+        assert_eq!(tx.adopted_epoch, epoch.map(|epoch| epoch.0));
+        let stored = stored_undisposed(&storage, epoch);
+        assert_eq!(stored, 1, "the quarantined graph is undisposed in storage");
+        let snapshot = collector.snapshot().unwrap();
+        assert_eq!(snapshot.count.0, stored);
+        let adopted =
+            storage::Database::read_owned_graphs(&storage, |db| db.owned_graph_snapshots())
+                .unwrap();
+        let adopted: Vec<_> = adopted
+            .iter()
+            .filter(|g| g.adopted_epoch == epoch.map(|epoch| epoch.0))
+            .collect();
+        assert_eq!(adopted.len(), 1, "one graph was adopted and quarantined");
+        assert_eq!(snapshot.references.len(), 1);
+        assert_eq!(
+            snapshot.references[0].revision,
+            workbench_protocol::wire::Revision(adopted[0].cas.component.revision),
+            "the reference names the quarantined component's stored revision"
+        );
+        let refused = collector.admit(
+            epoch.unwrap(),
+            snapshot.snapshot_revision,
+            &mut || Ok(()),
+            |_| Arc::new(|| false),
+        );
+        assert!(refused.is_err(), "restart admission must see the graph");
+        host.shutdown().await.unwrap();
+    }
+
+    /// The reason a collector closes reaches the saved log through the product's
+    /// own file layer: its target, a fixed reason code and the manifest only.
+    #[tokio::test]
+    async fn closing_the_collector_is_saved_in_the_restart_diagnostic_log() {
+        use runtime::runtime::graph_observation::GraphObserver;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let dir = test_socket_dir::SplitDir::new();
+        let (instance, mut host) = open_cold(&dir).await;
+        let log_path = dir.path().join("collector-test.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let subscriber = tracing_subscriber::registry().with(crate::logging::file_layer(log));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let hook = CoreGraphRecovery::for_cold_product(instance, TestClock::default().observer());
+        host.activate_cold_product(&hook).await.unwrap();
+        let collector = host.graph_collector().clone();
+        assert_eq!(
+            collector
+                .begin_automatic_change("outside-manifest")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            collector.begin_automatic_change("other-manifest").unwrap(),
+            None
+        );
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("automatic_change_outside_inventory"))
+            .collect();
+        assert_eq!(lines.len(), 1, "only the transition is logged: {log}");
+        let line = lines[0];
+        assert!(
+            line.contains("WARN evorch_core::restart_diagnostic:"),
+            "{line}"
+        );
+        assert!(line.contains("outside-manifest"), "{line}");
+        host.shutdown().await.unwrap();
     }
 }
