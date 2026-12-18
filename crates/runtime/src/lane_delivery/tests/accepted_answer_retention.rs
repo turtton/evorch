@@ -6,9 +6,18 @@ use storage::lane_management::{LaneManagementAction, LaneManagementActor, LaneMa
 
 #[tokio::test]
 async fn detached_stopped_lane_delivers_same_answer_after_old_lead_reclaim_and_resumes_child() {
-    MANUAL_SOURCES.scope((), scenario()).await;
+    MANUAL_SOURCES.scope((), scenario(false)).await;
 }
-async fn scenario() {
+
+// Given: a person closed the detached lane while the lead's Answer was already pending
+// When: the stopped lane is restored and the pending Answer is delivered and accepted
+// Then: the Answer predates the close, so the same close stands (it is not new input)
+#[tokio::test]
+async fn a_human_close_made_with_an_answer_pending_survives_its_delivery_after_a_restore() {
+    MANUAL_SOURCES.scope((), scenario(true)).await;
+}
+
+async fn scenario(close: bool) {
     let mut f = Fixture::new();
     let (lead, _) = f.lead().await;
     let lane = f.lane(lead, "retained-answer").await;
@@ -87,44 +96,75 @@ async fn scenario() {
         .stop(lane.root_run_id, crate::StopScope::SelfOnly)
         .unwrap();
     f.runtime.wait(lane.root_run_id).await.unwrap();
-    h.apply_lane_management_transition(
-        LaneManagementRequest {
-            operation_id: "detach".into(),
-            lane_id: lane.lane_id.clone(),
-            expected_management_revision: 1,
-            action: LaneManagementAction::Detach,
-        },
-        LaneManagementActor::User,
-        None,
-        50,
-    )
-    .unwrap();
-    f.runtime.stop(lead, crate::StopScope::SelfOnly).unwrap();
-    f.runtime.wait(lead).await.unwrap();
-    // Seed the exact confirmed old-lead family, then exercise real bounded reclaim.
-    // The lane/child are deliberately not tombstoned: detach made them independent.
-    let c = rusqlite::Connection::open(&f.config.db_path).unwrap();
-    c.execute(
-        "INSERT INTO thread_tombstones VALUES ('delivery-lead','old-lead',50)",
-        [],
-    )
-    .unwrap();
-    c.execute(
-        "INSERT INTO run_tombstones VALUES (?1,'delivery-lead','old-lead')",
-        [lead.to_string()],
-    )
-    .unwrap();
-    c.execute("INSERT INTO reclaim_jobs(family_key,state,created_at_ns,updated_at_ns) VALUES ('old-lead','db_pending',50,50)", []).unwrap();
-    loop {
-        let p = h
-            .reclaim_step(storage::thread_retention::ReclaimBudget::default())
-            .unwrap();
-        assert_eq!(p.last_error, None);
-        if p.jobs_db_pending == 0 {
-            break;
-        }
+    // A detach is a management change that would clear a close, and only an attached lane can
+    // be closed: the close variant keeps the lane attached and its lead alive.
+    if !close {
+        h.apply_lane_management_transition(
+            LaneManagementRequest {
+                operation_id: "detach".into(),
+                lane_id: lane.lane_id.clone(),
+                expected_management_revision: 1,
+                action: LaneManagementAction::Detach,
+            },
+            LaneManagementActor::User,
+            None,
+            50,
+        )
+        .unwrap();
     }
-    assert!(db.run_context(&lead.to_string()).unwrap().is_none());
+    let closed = close.then(|| {
+        let now = h.lane_close_context(lane.lane_id.clone()).unwrap();
+        f.runtime
+            .close_lane_from_host(
+                crate::lane_management::LaneHumanContext,
+                crate::lane_close::HumanLaneCloseRequest {
+                    lane_id: lane.lane_id.clone(),
+                    ready_seq: None,
+                    expected_management_revision: now.management_revision,
+                    expected_request_revision: now.request_revision,
+                    discard: false,
+                    note: "ended by a person".into(),
+                    surface: "web".into(),
+                    client_id: Some("client-1".into()),
+                },
+            )
+            .unwrap()
+            .close_id
+    });
+    let standing = || {
+        h.current_lane_close(lane.lane_id.clone())
+            .unwrap()
+            .map(|c| c.close_id)
+    };
+    assert_eq!(standing(), closed.clone());
+    let c = rusqlite::Connection::open(&f.config.db_path).unwrap();
+    if !close {
+        f.runtime.stop(lead, crate::StopScope::SelfOnly).unwrap();
+        f.runtime.wait(lead).await.unwrap();
+        // Seed the exact confirmed old-lead family, then exercise real bounded reclaim.
+        // The lane/child are deliberately not tombstoned: detach made them independent.
+        c.execute(
+            "INSERT INTO thread_tombstones VALUES ('delivery-lead','old-lead',50)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO run_tombstones VALUES (?1,'delivery-lead','old-lead')",
+            [lead.to_string()],
+        )
+        .unwrap();
+        c.execute("INSERT INTO reclaim_jobs(family_key,state,created_at_ns,updated_at_ns) VALUES ('old-lead','db_pending',50,50)", []).unwrap();
+        loop {
+            let p = h
+                .reclaim_step(storage::thread_retention::ReclaimBudget::default())
+                .unwrap();
+            assert_eq!(p.last_error, None);
+            if p.jobs_db_pending == 0 {
+                break;
+            }
+        }
+        assert!(db.run_context(&lead.to_string()).unwrap().is_none());
+    }
     assert_eq!(
         h.lane_question_routing(q.id.clone()).unwrap().unwrap(),
         route
@@ -145,12 +185,16 @@ async fn scenario() {
         drive(&f, &lane.thread_id).await,
         LaneDeliveryOutcome::Nacked(LaneDeliveryNack::Stopped)
     );
+    // The undelivered Answer is still pending and a stopped lane did not lift the close.
+    assert_eq!(standing(), closed.clone());
     f.runtime.resume_chat(lane.root_run_id, authority).unwrap();
     f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
     assert_eq!(
         drive(&f, &lane.thread_id).await,
         LaneDeliveryOutcome::Delivered { notifications: 1 }
     );
+    // Accepting the delivery after the successful restore keeps the same close.
+    assert_eq!(standing(), closed);
     f.runtime.wait(child).await.unwrap();
     f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
     let after_child: Vec<Message> = serde_json::from_str(

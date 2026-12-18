@@ -380,6 +380,7 @@ fn a_runtime_failed_report_preserves_the_human_close() {
             .unwrap()
             .map(|c| c.close_id)
     };
+    let anchor = h.lane_progress_anchor("lane-1".into()).unwrap();
     let mut failed = report(LaneStatus::Failed);
     failed.artifact_revision = None;
     failed.failure_episode = Some("harness:run-1:1:crash".into());
@@ -390,6 +391,11 @@ fn a_runtime_failed_report_preserves_the_human_close() {
     let reports = h.lane_reports("lane-1", 0, 20).unwrap();
     assert_eq!(reports[0].reason_code.as_deref(), Some("runtime_failed"));
     assert_eq!(current(), Some(closed.close_id));
+    assert_ne!(
+        h.lane_progress_anchor("lane-1".into()).unwrap(),
+        anchor,
+        "runtime_failed still counts as progress"
+    );
 
     let mut ordinary = report(LaneStatus::Failed);
     ordinary.failure_episode = Some("genuine-worker-failure".into());
