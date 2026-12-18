@@ -268,7 +268,21 @@ impl AgentRuntime {
                     LaneDestinationAction::Bind,
                 )?;
             }
-            let report = lane_work_report(&store.handle, &lane.lane_id, lane.latest_report_seq)?;
+            let report =
+                match lane_work_report(&store.handle, &lane.lane_id, lane.latest_report_seq) {
+                    Ok(report) => report,
+                    // Only this lane goes unjudged: the others are still monitored (#1880).
+                    Err(e) if e.is_data_decode_error() => {
+                        tracing::warn!(
+                            lane_id = %lane.lane_id,
+                            report_seq = lane.latest_report_seq,
+                            error = %e,
+                            "lane report cannot be decoded; lane not monitored"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
             let anchor = store.handle.lane_progress_anchor(lane.lane_id.clone())?;
             let phase = self.inspect_agent(target.root_run_id).ok().map(|r| r.phase);
             let phase = phase.or_else(|| {

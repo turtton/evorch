@@ -2555,7 +2555,8 @@ impl crate::agent_loop::LoopState {
             body.push_str(LANE_HANDOVER_HEADER);
         }
         // Claim reserved all references and required answer blocks first. Report
-        // details can only use the remainder; references alone earn no credit.
+        // details can only use the remainder; references alone earn no credit. A report that
+        // cannot be decoded is omitted the same way (#1880).
         for notice in &missing {
             body.push_str(
                 &serde_json::to_string(notice).map_err(|_| LaneDeliveryNack::StorageFailed)?,
@@ -2576,10 +2577,25 @@ impl crate::agent_loop::LoopState {
             }
             let mut value = serde_json::json!({"notification":notice});
             if let Some(seq) = notice.report_seq {
-                let reports = store
-                    .handle
-                    .lane_reports(&notice.lane_id, seq.saturating_sub(1), 1)
-                    .map_err(|_| LaneDeliveryNack::StorageFailed)?;
+                let reports =
+                    match store
+                        .handle
+                        .lane_reports(&notice.lane_id, seq.saturating_sub(1), 1)
+                    {
+                        Ok(reports) => reports,
+                        // Like an oversized detail: the reference line above stays and the
+                        // lane earns no collection credit for this report.
+                        Err(e) if e.is_data_decode_error() => {
+                            tracing::warn!(
+                                lane_id = %notice.lane_id,
+                                notification_id = %notice.notification_id,
+                                report_seq = seq,
+                                "lane report detail cannot be decoded; delivered by reference only"
+                            );
+                            continue;
+                        }
+                        Err(_) => return Err(LaneDeliveryNack::StorageFailed),
+                    };
                 if let Some(report) = reports.first().filter(|r| r.report_seq == seq) {
                     value["report"] = serde_json::to_value(report)
                         .map_err(|_| LaneDeliveryNack::StorageFailed)?;

@@ -68,6 +68,9 @@ impl From<storage::StorageError> for LaneError {
             storage::StorageError::LaneCursor(_) => "stale_cursor",
             storage::StorageError::LaneConflict(_) => "lane_creation_denied",
             storage::StorageError::LaneInvalid(_) => "invalid_brief",
+            e if e.is_data_decode_error() => {
+                storage::lane_management::LaneManagementError::LaneRecordsUnreadable.as_str()
+            }
             _ => "storage_unavailable",
         };
         Self::new(code, error)

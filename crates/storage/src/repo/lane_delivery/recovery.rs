@@ -384,6 +384,7 @@ pub(crate) fn fail_destination_recovery(
 /// each other, for this destination and this root. Nothing observed before the continuation
 /// takes part, so an episode a racing delivery drive created meanwhile does not matter.
 /// The episode's state is not a condition: delivery-side causes resolve episodes too.
+/// A latest report that no longer decodes is not the notice: nothing is used up.
 /// Returns whether a notice was newly used up. Writes only the episode's mark and the lane
 /// ledger revision; the report, its outbox entry and every receipt stay as written.
 pub(crate) fn consume_activated_claim_notice(
@@ -400,8 +401,20 @@ pub(crate) fn consume_activated_claim_notice(
     {
         return Ok(false);
     }
-    let Some(report) = crate::repo::lanes::latest_report(tx, &lane)? else {
-        return Ok(false);
+    let report = match crate::repo::lanes::latest_report(tx, &lane) {
+        Ok(Some(report)) => report,
+        Ok(None) => return Ok(false),
+        // Unprovable as the notice: nothing is used up and the continuation goes on (#1880).
+        Err(e) if e.is_data_decode_error() => {
+            tracing::warn!(
+                lane_id = %lane.lane_id,
+                report_seq = lane.latest_report_seq,
+                error = %e,
+                "lane latest report cannot be decoded; activated-claim notice not used up"
+            );
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
     };
     if report.producer != event_bus::LaneReportProducer::Harness
         || report.status != event_bus::LaneStatus::Failed

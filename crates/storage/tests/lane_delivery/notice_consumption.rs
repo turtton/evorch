@@ -288,3 +288,35 @@ fn a_newer_episode_does_not_hide_the_notice_that_is_still_the_latest_report() {
     assert_eq!(marks[1].1, 0, "the newer episode had no notice of its own");
     assert!(current(&f).is_none());
 }
+
+#[test]
+fn a_chat_continuation_succeeds_and_uses_nothing_up_when_the_latest_report_cannot_be_decoded() {
+    let f = setup();
+    let failure = fail(&f, "t1", Kind::ActivatedClaimRequiresChatResume);
+    // A later report row that does not decode becomes the latest (reports are immutable).
+    f.sql()
+        .execute_batch(
+            "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
+                 summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
+             SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
+                 'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='lane-1';
+             UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='lane-1';",
+        )
+        .unwrap();
+    assert!(
+        f.db()
+            .lane_current_report("lane-1")
+            .unwrap_err()
+            .is_data_decode_error()
+    );
+    let before = ledger_revision(&f);
+
+    bind(
+        &f,
+        root_owner(),
+        LaneDestinationAction::ExplicitChatContinuation,
+    );
+
+    assert_eq!(consumed(&f), [(failure.episode.episode_id, 0)]);
+    assert_eq!(ledger_revision(&f), before);
+}
