@@ -690,7 +690,12 @@ pub(super) fn composer(
                                 });
                                 if fresh {
                                     effects.push(Effect::send(stop_action(stop)));
-                                    primary_action::lock(ui, thread);
+                                    // Only the Stop of an automatic restart is locked: the
+                                    // Stop of a running root does not lock the button, as it
+                                    // never did, so a draft typed next is queued at once.
+                                    if primary == Primary::StopAutoRestart {
+                                        primary_action::lock(ui, thread);
+                                    }
                                 }
                             }
                             None => send = true,
