@@ -480,6 +480,9 @@ pub mod diagnostic_codes {
     /// origin, position, call classes) and sanitised tool names, never inputs, call IDs or
     /// conversation text, and it is never put into model input.
     pub const PROVIDER_TOOL_OUTSIDE_CATALOG: &str = "ProviderToolOutsideCatalog";
+    /// The user's guidance for the `auto` review (`sandbox.auto_review_prompt`) was not put in
+    /// effect. Warning; the detail names the reason and the paths, never the guidance text.
+    pub const AUTO_REVIEW_PROMPT_NOT_APPLIED: &str = "AutoReviewPromptNotApplied";
     /// Unchanged wire prefix but reduced provider cache retention.
     pub const CACHE_REGRESSION: &str = "CacheRegression";
     /// A streamed tool call's arguments were not valid JSON; the call was not run.
@@ -631,6 +634,7 @@ pub mod diagnostic_codes {
         PROVIDER_USAGE_MISSING,
         PROVIDER_USER_IMAGE_DELIVERY,
         PROVIDER_TOOL_OUTSIDE_CATALOG,
+        AUTO_REVIEW_PROMPT_NOT_APPLIED,
         CACHE_REGRESSION,
         TOOL_ARGUMENTS_MALFORMED,
         COMPACTION_FAILED,

@@ -131,6 +131,24 @@ In an unloaded probe, passing socket activation fd 3 to `busctl` v262 through
 `LISTEN_PID` / `LISTEN_FDS` yielded `PIDFDs ah 1 3`.
 The current guard does not provide this fd handoff, so the product does not use it.
 
+## Custom guidance for `auto` review
+
+`sandbox.auto_review_prompt` is optional free-form text for the reviewer that decides shell, file (outside the boundary), `web_fetch` / `browser_navigate` and `browser_upload_file` calls in `escalation_approval = "auto"`.
+
+```toml
+[sandbox]
+auto_review_prompt = """
+Pushing to my own forks is fine. Ask before anything touches a work repository.
+"""
+```
+
+- **What the reviewer receives**: the whole fixed instruction, then a fixed statement of what the text cannot change, then the text. The text may make the model's judgments stricter or more permissive. Without it, the instruction is exactly the fixed one.
+- **What it cannot relax**: the rules on secrets, on changes to the escalation or review settings (classified `critical`), and on lead-thread evidence (an agent's claim of a lead-thread approval carries no authority). All three are priority instructions to the model, not new deterministic refusals in code. Nothing here adds a dedicated refusal of edits to `config.toml`; the existing permission and boundary refusals still apply, and the text decides no code check: `critical`, `partial` and `unknown` verdicts are still refused, a review without an established purpose is refused, and the sandbox, NetworkGuard, tool policy and upload limits are unchanged.
+- **Where it is read from**: only the user main `config.toml`. The same key in an included file, the project's `config.toml`, an `EVORCH_*` variable or a CLI override is discarded. The load takes the identity of the file from the descriptor it read, resolves the configured path to its real path, and records that path only if it names the same file; if it cannot, the text is not put in effect.
+- **When it is not put in effect**: a value that is empty after trimming surrounding whitespace counts as unset, silently. Otherwise the text is not put in effect, with a warning log and a `Warning` diagnostic `AutoReviewPromptNotApplied` (reason and paths, never the text), when the trimmed text is longer than 4096 bytes; when the configured path no longer leads to the file that was read; or when the file's real path or its configured location lies inside a project root, an allowed directory, the setup workspace or the scratch area registered at that moment (compared as registered and, where it resolves, by real path). Hard links and non-unix platforms are not covered; without a recorded file identity nothing is put in effect.
+- **When it is decided**: at core start, after the saved workspace access is declared, and after each successful shared configuration reload: **Reload models**, an approved `eval_apply_config`, and a saved and approved initial routing. A failed reload keeps the previous value; a successful one that finds no usable text removes it. Nothing is re-checked between these points, and a place registered afterwards is judged at the next one.
+- **What a change does**: a different effective value is a settings change, like a change of mode: a review or human approval still pending, and a Web call allowed but not yet dispatched, is refused instead of carried out. The review manifest's instruction digest covers the text. Review requests stay separate, history-less requests; the prompts, tools and cached prefixes of ordinary runs are unchanged.
+
 ## Lifecycle and ownership
 
 The Unix socket prefers the verified `$XDG_RUNTIME_DIR/evorch-core-<uid>/<config-identity-hash>.sock`.
@@ -284,6 +302,8 @@ The layers are listed from the lowest; a later layer overrides an earlier one.
 5. **CLI overrides** (highest priority; `LoadOptions.cli_overrides`)
 
 The project layer reads only `<project_dir>/.agents/evorch/config.toml`. The old paths (`evorch.toml` and `config.d/` directly under the project) and `.agents/evorch/config.d/` are not read. The project layer accepts only `version`, `role_profile` and `sandbox.cpu_limit` (read separately, not mixed into the common settings); any other key (including `include`) is ignored with a warning. When `*.toml` files remain in `.agents/evorch/config.d/`, a warning log asks you to move `role_profile` and `sandbox.cpu_limit` into the project's `config.toml` (`include` cannot be added to a project).
+
+`sandbox.auto_review_prompt` is the exception to this order: only the user main file sets it, and the same key in an included file or any later layer is discarded (see [Custom guidance for `auto` review](#custom-guidance-for-auto-review)).
 
 The files are deep-merged in order (later wins) (`deep_merge` in `merge.rs`). A key with the same name is overwritten by the layer read later, tables are merged recursively, and arrays and scalars are replaced.
 

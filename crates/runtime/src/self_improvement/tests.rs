@@ -108,6 +108,7 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("ProviderConfigIgnored", Ignored),
         ("ProviderUserImageDelivery", Ignored),
         ("ProviderToolOutsideCatalog", Ignored),
+        ("AutoReviewPromptNotApplied", Ignored),
         ("CacheRegression", TransientOrExternal),
         ("ToolArgumentsMalformed", TransientOrExternal),
         ("CompactionFailed", TransientOrExternal),
