@@ -69,10 +69,13 @@ pub use protocol::{
 };
 pub use rejection::{HeldCall, result_messages};
 pub use resident::{
-    AUXILIARY_SLOTS, ResidentFull, ResidentPermit, SignInSlotRefused, auxiliary_trees,
-    auxiliary_waiting, credential_check_peak, max_resident_sessions, resident_trees,
+    AUXILIARY_SLOTS, Admission, RESIDENT_STALL_LIMIT, ResidentFull, ResidentPermit, ResidentStall,
+    SignInSlotRefused, Ticket, admit_or_queue, auxiliary_trees, auxiliary_waiting,
+    credential_check_peak, max_resident_sessions, resident_trees, resident_waiting,
     set_max_resident_sessions, sign_in_trees,
 };
+#[cfg(feature = "live-test-endpoints")]
+pub use resident::{expire_resident_waits_for_tests, set_resident_stall_observer_for_tests};
 #[cfg(feature = "live-test-endpoints")]
 pub use sign_in::fail_next_stop_for_tests;
 pub use sign_in::{
