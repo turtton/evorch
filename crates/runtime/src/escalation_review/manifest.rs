@@ -142,6 +142,10 @@ pub struct ReviewedContext {
     /// keys as the payload text has them), so it can be recomputed from the payload alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_facts: Option<Digest>,
+    /// The `run_verification` item as sent, by hash and size. Absent when the payload had none.
+    /// Same digest rule as `harness_facts`, over `context.run_verification`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_verification: Option<Digest>,
     /// Exact ledger revision and digest of the bounded evidence as sent, never its body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lane_brief: Option<LaneBriefRecord>,
@@ -459,6 +463,10 @@ impl ReviewContext {
             harness_facts: self.harness_facts.as_ref().map(|facts| {
                 // Through `Value` like the payload itself, so the text is the one that was sent.
                 let value = serde_json::to_value(facts).unwrap_or_default();
+                Digest::of(&value.to_string())
+            }),
+            run_verification: self.run_verification.as_ref().map(|item| {
+                let value = serde_json::to_value(item).unwrap_or_default();
                 Digest::of(&value.to_string())
             }),
         }

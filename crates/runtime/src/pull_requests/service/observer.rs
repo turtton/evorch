@@ -180,7 +180,7 @@ fn attributable_command(command: &str) -> bool {
 
 // A literal single-command subset, not a shell interpreter. Unknown syntax loses
 // attribution rather than guessing which command a successful shell actually ran.
-fn simple_command_words(command: &str) -> Option<Vec<String>> {
+pub(crate) fn simple_command_words(command: &str) -> Option<Vec<String>> {
     let mut chars = command.trim_matches([' ', '\t', '\n', '\r']).chars();
     let (mut quote, mut present) = (None, false);
     let mut word = String::new();

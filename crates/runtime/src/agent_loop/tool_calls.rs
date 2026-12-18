@@ -798,6 +798,11 @@ impl LoopState {
             self.finish_error(error.to_string());
             return false;
         }
+        self.verification_dispatch(
+            tool_uses
+                .iter()
+                .map(|(id, name, _)| (id.as_str(), name.as_str())),
+        );
         let ctx = ToolExecutionContext {
             run_id: self.task.run_id.to_string(),
             thread_id: self.thread_id.clone(),
@@ -1146,6 +1151,7 @@ impl LoopState {
                 let mut completed = Vec::new();
                 let mut tasks = tokio::task::JoinSet::new();
                 let mut pending = std::collections::HashMap::new();
+                let mut verification_candidates = std::collections::HashMap::new();
                 let mut prepared_wave = Vec::with_capacity(wave.len());
                 let search_usage = Arc::new(std::sync::Mutex::new(Vec::<providers::Usage>::new()));
                 for (index, call) in wave.into_iter().enumerate() {
@@ -1221,6 +1227,9 @@ impl LoopState {
                 let mut lifecycle = lifecycle::WaveInterrupts::new(self);
                 for (index, id, name, input, call, web) in prepared_wave {
                     let args = call.normalized_args();
+                    if let Some(candidate) = crate::escalation_review::candidate(&name, args) {
+                        verification_candidates.insert(index, candidate);
+                    }
                     let metadata = lifecycle::PendingCall {
                         index,
                         id: id.clone(),
@@ -1364,7 +1373,7 @@ impl LoopState {
                 // The first call that stalls too often stops the run once the
                 // wave's results are recorded.
                 let mut stalled = None;
-                for (_, id, name, input, ready) in completed {
+                for (index, id, name, input, ready) in completed {
                     if let ReadyCall::UnprovenShutdown(result) = ready {
                         self.context.unproven_shutdown = true;
                         self.context.push_tool_result(id, result);
@@ -1518,6 +1527,12 @@ impl LoopState {
                     };
                     result.note_agent_redactions(children.iter().any(|child| child.redacted));
                     let result = result.prepare_for_agent();
+                    self.verification_settle(
+                        &name,
+                        &id,
+                        verification_candidates.get(&index).copied(),
+                        &result,
+                    );
                     let error_class = self.record_tool_outcome(&name, &result, typed_error_class);
                     if result.idle_wait_ms > 0 {
                         self.budget

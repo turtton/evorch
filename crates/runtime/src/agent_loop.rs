@@ -41,6 +41,7 @@ mod review_skills_tests;
 mod revision_tests;
 mod run_js_accounting;
 mod run_js_host;
+mod run_verification;
 #[cfg(test)]
 mod sdk_projection_tests;
 #[cfg(test)]
@@ -2426,6 +2427,7 @@ impl LoopState {
             self.context.push_assistant(saved_message);
             if let Some(view) = &rejection {
                 self.context.push_sdk_rejection(view.result_messages());
+                self.verification_reject_batch();
             }
             if let Some(profile) = sdk_answered {
                 self.note_sdk_response_adopted(profile);
