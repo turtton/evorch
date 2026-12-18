@@ -3,7 +3,11 @@
 //! Everything here runs inside a transaction the caller owns, except the entry points that say
 //! otherwise. The journal rows are written in the transaction of the source write that makes the
 //! notice, so a notice that cannot be recorded fails that write instead of being lost.
-use crate::{StorageError, federation::*, lanes::LaneRecord};
+use crate::{
+    StorageError,
+    federation::*,
+    lanes::{LaneRecord, LatestReportUnreadable},
+};
 use event_bus::lane::{LaneNotification, LaneNotificationKind};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -356,6 +360,28 @@ fn report_json(conn: &Connection, lane: &LaneRecord, seq: u64) -> Result<Value, 
     }))
 }
 
+/// [`report_json`] of the lane's latest report at a per-lane isolation boundary (#1899): a row
+/// that no longer decodes is `Ok(Err(..))` for this lane alone, logged; any other failure still
+/// fails the whole read (see `StorageError::is_data_decode_error`).
+fn latest_report_state(
+    conn: &Connection,
+    lane: &LaneRecord,
+) -> Result<Result<Value, LatestReportUnreadable>, StorageError> {
+    match report_json(conn, lane, lane.latest_report_seq) {
+        Ok(report) => Ok(Ok(report)),
+        Err(e) if e.is_data_decode_error() => {
+            tracing::warn!(
+                lane_id = %lane.lane_id,
+                report_seq = lane.latest_report_seq,
+                error = %e,
+                "lane latest report cannot be decoded; its status read shows it as unreadable"
+            );
+            Ok(Err(LatestReportUnreadable))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn request_revision(conn: &Connection, lane_id: &str) -> Result<u64, StorageError> {
     Ok(conn.query_row(
         "SELECT request_revision FROM lanes WHERE lane_id=?1",
@@ -651,7 +677,11 @@ fn lane_state(
                 .map_err(|_| {
                     StorageError::Serialization("a stored lane close is not JSON".into())
                 })?;
-            json!({
+            let (latest_report, unreadable) = match latest_report_state(conn, &lane)? {
+                Ok(report) => (report, false),
+                Err(LatestReportUnreadable) => (Value::Null, true),
+            };
+            let mut state = json!({
                 "management_revision": lane.management_revision,
                 "brief_revision": lane.brief_revision,
                 "request_revision": request_revision(conn, remote_lane_id)?,
@@ -660,14 +690,18 @@ fn lane_state(
                 "started": lane.is_started(),
                 "start_blocked_reason": lane.start_blocked_reason,
                 "last_activity_at_ns": lane.last_activity_at_ns,
-                "latest_report": report_json(conn, &lane, lane.latest_report_seq)?,
+                "latest_report": latest_report,
                 "closed": close.map(|c| json!({
                     "close_id": c.get("close_id"),
                     "kind": c.get("kind"),
                     "ready_seq": c.get("ready_seq"),
                 })),
                 "pending_lead_questions": pending_lead_questions(conn, &lane)?,
-            })
+            });
+            if unreadable {
+                state["latest_report_unreadable"] = json!(true);
+            }
+            state
         }
         None => json!({"deleted": true}),
     };

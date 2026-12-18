@@ -1073,6 +1073,14 @@ fn a_deleted_thread_hides_its_lane_and_fences_every_write() {
     let handle = f.handle();
     handle.create_lane(new_lane(1, 10)).unwrap();
     handle.create_lane(new_lane(2, 11)).unwrap();
+    handle
+        .append_lane_report("lane-001", 1, report(LaneStatus::Working, "before"), 12)
+        .unwrap();
+    // Control: while the lane lives, both readers show its latest report.
+    assert!(matches!(
+        f.database().lane_current_report_isolated("lane-001"),
+        Ok(Ok(Some(_)))
+    ));
 
     // When: retention tombstones the lane's thread, and separately the lead's thread.
     let conn = f.sql();
@@ -1085,6 +1093,17 @@ fn a_deleted_thread_hides_its_lane_and_fences_every_write() {
     // Then: the lane is invisible and nothing can be written for it.
     assert!(handle.lane("lane-001").unwrap().is_none());
     assert!(handle.lane_by_thread("thread-001").unwrap().is_none());
+    // Its latest report is not shown either, by the strict or the isolating reader (#1899).
+    assert!(
+        f.database()
+            .lane_current_report("lane-001")
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        f.database().lane_current_report_isolated("lane-001"),
+        Ok(Ok(None))
+    ));
     assert!(matches!(
         handle
             .append_lane_report("lane-001", 1, report(LaneStatus::Working, "late"), 20)
@@ -1095,7 +1114,7 @@ fn a_deleted_thread_hides_its_lane_and_fences_every_write() {
         .execute(
             "INSERT INTO lane_reports(lane_id, report_seq, status, summary, artifact_refs_json, \
              needs_human, question_refs_json, producer, management_revision, brief_revision, \
-             created_at_ns) VALUES ('lane-001', 1, 'working', 's', '[]', 0, '[]', 'harness', 1, 1, 1)",
+             created_at_ns) VALUES ('lane-001', 2, 'working', 's', '[]', 0, '[]', 'harness', 1, 1, 1)",
             [],
         )
         .is_err());
