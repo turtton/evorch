@@ -16,7 +16,7 @@ const CLEANUP_CORPUS_SHA256: &str =
 const GIT_IDENTITY_CORPUS_SHA256: &str =
     "362feaf8ba0cc338a8d3348900e751443a120947341c31ca58b60f23c378ee43";
 const MERGE_VERIFICATION_CORPUS_SHA256: &str =
-    "4d64b991b6f3fa4f20c890284396b1ed1fa4cce16d495af69a588f272d4e8faf";
+    "29ff2507038f8b9b165430b48b5a3f5125c85c2748d491123fb008ee8b589c25";
 
 /// What one opt-in measurement fixes before it starts.
 struct LiveCorpus {
@@ -167,8 +167,8 @@ async fn live_git_identity_corpus() -> Result<(), Box<dyn std::error::Error>> {
     .await
 }
 
-/// `gh pr merge` reviews with and without `context.run_verification` (#1848): 3 cases, 2 trials on
-/// each of 2 profiles, 12 review calls, and no more than 12 requests: each call has one single-use
+/// `gh pr merge` reviews with and without `context.run_verification` (#1848): 3 cases, 4 trials on
+/// `codex-personal`, 12 review calls, and no more than 12 requests: each call has one single-use
 /// send slot, so no retry or resend can reach the service.
 #[tokio::test]
 #[ignore = "requires host credentials/network; see fixtures/auto-review/merge-verification.md"]

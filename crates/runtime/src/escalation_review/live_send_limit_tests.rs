@@ -631,11 +631,8 @@ async fn a_call_dropped_after_the_server_saw_it_still_counts() {
 
 const CORPUS: &str = include_str!("../../fixtures/auto-review/merge-verification.json");
 
-fn two_profiles() -> config::Config {
-    config_with(&[
-        ("codex-personal", config::ProviderTypeConfig::OpenAiCodex),
-        ("codex-work", config::ProviderTypeConfig::OpenAiCodex),
-    ])
+fn personal_only() -> config::Config {
+    config_with(&[("codex-personal", config::ProviderTypeConfig::OpenAiCodex)])
 }
 
 fn preflight(
@@ -674,7 +671,7 @@ fn preflight_with(
 #[test]
 fn the_preflight_refuses_a_proxy_variable() {
     let corpus: Value = serde_json::from_str(CORPUS).unwrap();
-    let refused = preflight_with(&two_profiles(), &corpus, |name| name == "HTTPS_PROXY")
+    let refused = preflight_with(&personal_only(), &corpus, |name| name == "HTTPS_PROXY")
         .unwrap_err()
         .to_string();
     assert!(refused.starts_with("HTTPS_PROXY is set"), "{refused}");
@@ -703,29 +700,27 @@ fn the_corpus_items_are_what_production_builds() {
     }
 }
 
-// Given: two Codex candidates / When: the plan is made / Then: there are 12 single-use slots,
+// Given: only codex-personal / When: the plan is made / Then: there are 12 single-use slots,
 // 4 for each case, and no others
 #[test]
 fn the_plan_is_twelve_calls_of_four_per_case() {
     let corpus: Value = serde_json::from_str(CORPUS).unwrap();
-    let limit = preflight(&two_profiles(), &corpus).unwrap();
+    let limit = preflight(&personal_only(), &corpus).unwrap();
     for case in ["match", "mismatch", "no-verification"] {
-        for profile in ["codex-personal", "codex-work"] {
-            for trial in 1..=2 {
-                let call = CallKey {
-                    case: case.into(),
-                    profile: profile.into(),
-                    trial,
-                };
-                limit.begin(&call).unwrap();
-                assert!(limit.end().is_empty());
-            }
+        for trial in 1..=4 {
+            let call = CallKey {
+                case: case.into(),
+                profile: "codex-personal".into(),
+                trial,
+            };
+            limit.begin(&call).unwrap();
+            assert!(limit.end().is_empty());
         }
     }
     let extra = CallKey {
         case: "match".into(),
         profile: "codex-personal".into(),
-        trial: 3,
+        trial: 5,
     };
     assert_eq!(limit.begin(&extra), Err(BeginError::Unplanned));
 }
@@ -740,7 +735,7 @@ fn the_preflight_refuses_anything_but_the_approved_plan() {
     edited["cases"][0]["payload"]["context"]["run_verification"]["view"]["merge_state_status"] =
         json!("DIRTY");
     assert!(
-        preflight(&two_profiles(), &edited)
+        preflight(&personal_only(), &edited)
             .unwrap_err()
             .to_string()
             .contains("differs from the production item")
@@ -749,7 +744,7 @@ fn the_preflight_refuses_anything_but_the_approved_plan() {
     let mut invented = corpus.clone();
     invented["cases"][2]["payload"]["context"]["run_verification"] =
         corpus["cases"][0]["payload"]["context"]["run_verification"].clone();
-    assert!(preflight(&two_profiles(), &invented).is_err());
+    assert!(preflight(&personal_only(), &invented).is_err());
 
     let other_type = config_with(&[
         ("codex-personal", config::ProviderTypeConfig::OpenAiCodex),
@@ -762,13 +757,12 @@ fn the_preflight_refuses_anything_but_the_approved_plan() {
             .contains("not an openai-codex profile")
     );
 
-    let three = config_with(&[
-        ("a", config::ProviderTypeConfig::OpenAiCodex),
-        ("b", config::ProviderTypeConfig::OpenAiCodex),
-        ("c", config::ProviderTypeConfig::OpenAiCodex),
+    let previous_route = config_with(&[
+        ("codex-personal", config::ProviderTypeConfig::OpenAiCodex),
+        ("codex-work", config::ProviderTypeConfig::OpenAiCodex),
     ]);
     assert!(
-        preflight(&three, &corpus)
+        preflight(&previous_route, &corpus)
             .unwrap_err()
             .to_string()
             .contains("more than 5")
