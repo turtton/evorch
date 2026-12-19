@@ -362,7 +362,7 @@ Lowering the limit never evicts live sessions. A full table queues new sessions 
   - total waiting time is not bounded: the 30 minutes restart at every grant;
   - a restart summary's wait has no time bound (EX-1); while it heads the queue, the requests behind it can still stall.
   - withdrawal covers only the resident-place wait, not a request-slot wait.
-- **#1905.** Resolved by #1938: the restart summary waits in the queue (EX-1). The manual `resume_chat` hang is tracked in #1933.
+- **#1905.** Resolved by #1938: the restart summary waits in the queue (EX-1). #1933 found no product hang in a manual `resume_chat`: a finished SDK parent (for example one cancelled while waiting in line) is refused at once (#1820, "cannot be continued in this build"), and a parent still waiting in line returns `Ok` at once and stays queued. The 180 s seen in the A2 probe was `Rig::settle()` waiting on a child run that was still alive. Regression tests: `resident_summary.rs` (#1941).
 
 ## Stage 4: native backend removed (2026-12-19, PR #1940)
 
