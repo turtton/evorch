@@ -71,6 +71,7 @@ that are missing belong to removed ADRs.
 - [0049](adr/0049-project-discord-multi-source-intake.md) A project's Discord intake handles several connections and subscribes to chosen public threads
 - [0050](adr/0050-core-federation-for-cluster-lanes.md) Federate a cluster core with the local core to run lanes off the PC
 - [0051](adr/0051-thread-read-only-directories.md) Thread-scoped read-only directories, so that investigation agents can read self-improvement drafts
+- [0052](adr/0052-macos-seatbelt-tool-sandbox.md) Add a Seatbelt (sandbox-exec) tool sandbox backend for macOS (proposed)
 
 ## Developing evorch
 
