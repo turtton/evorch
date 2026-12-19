@@ -24,6 +24,7 @@ chmod +x "$work/bin/nix"
 #   <expected calls, | separated> [VAR=value...]
 # The whole GITHUB_ENV file and the real exit code are recorded, so an empty
 # `ATTIC_PUSH_CACHE=` (do not push) differs from a missing line (the job failed).
+# The file is compared byte for byte (cmp), so a missing newline cannot hide.
 run_case() {
   local name=$1 want_push=$2 want_calls=$3
   shift 3
@@ -34,18 +35,17 @@ run_case() {
   local rc=0
   env -i PATH="$work/bin:$PATH" CALLS="$CALLS" GITHUB_ENV="$env_file" "$@" bash "$setup" > "$work/$name.out" 2>&1 || rc=$?
   echo "$rc" > "$work/$name.rc"
-  local want_env got_env got_calls
+  local want_env="$work/$name.want-env" got_calls
   if [ "$want_push" = - ]; then
-    want_env=
+    : > "$want_env"
   else
-    want_env="ATTIC_PUSH_CACHE=$want_push"
+    printf 'ATTIC_PUSH_CACHE=%s\n' "$want_push" > "$want_env"
   fi
-  got_env=$(cat "$env_file")
   got_calls=$(paste -sd'|' "$CALLS")
-  if [ "$got_env" = "$want_env" ] && [ "$got_calls" = "$want_calls" ]; then
+  if cmp -s "$env_file" "$want_env" && [ "$got_calls" = "$want_calls" ]; then
     echo "ok   $name"
   else
-    echo "FAIL $name: env '$got_env' (want '$want_env'), calls '$got_calls' (want '$want_calls')"
+    echo "FAIL $name: env '$(cat "$env_file")' (want '$(cat "$want_env")'), calls '$got_calls' (want '$want_calls')"
     failures=$((failures + 1))
   fi
 }
@@ -54,31 +54,29 @@ url=https://attic.taile2777.ts.net
 login="login --set-default home $url"
 pr=(EVENT_NAME=pull_request SAME_REPO=true)
 
-# --- push to main: ATTIC_TOKEN, reads and pushes `evorch` only. The PR cache is
-# never read on main, whatever ATTIC_PR_CACHE says.
+# --- push to main: ATTIC_TOKEN, reads and pushes `evorch`. ATTIC_PR_CACHE (a
+# variable the script no longer reads) changes nothing.
 run_case main-push evorch \
   "$login main-token|use evorch" \
   EVENT_NAME=push ATTIC_TOKEN=main-token
-run_case main-ignores-pr-cache evorch \
+run_case main-ignores-pr-cache-variable evorch \
   "$login main-token|use evorch" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=evorch-pr FAIL_USE="use evorch-pr"
-run_case main-pr-cache-is-main evorch \
-  "$login main-token|use evorch" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=evorch
-run_case main-qualified-cache-name evorch \
-  "$login main-token|use evorch" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=other:evorch
+  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=evorch-pr
 
-# --- pull requests: ATTIC_PR_TOKEN only, never ATTIC_TOKEN
-run_case pr-with-pr-token evorch-pr \
-  "$login pr-token|use evorch|use evorch-pr" \
+# --- same-repository pull request with ATTIC_PR_TOKEN: pushes `evorch`, never
+# uses ATTIC_TOKEN
+run_case pr-with-pr-token evorch \
+  "$login pr-token|use evorch" \
   "${pr[@]}" ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
-run_case pr-custom-cache-name other-pr \
-  "$login pr-token|use evorch|use other-pr" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=other-pr
-run_case pr-empty-cache-name evorch-pr \
-  "$login pr-token|use evorch|use evorch-pr" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=
+run_case pr-ignores-pr-cache-variable evorch \
+  "$login pr-token|use evorch" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=evorch-pr
+run_case pr-pr-cache-variable-is-evorch evorch \
+  "$login pr-token|use evorch" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=evorch
+
+# --- no PR token (a same-repository PR without the secret) or a fork: no token,
+# reads `evorch`, pushes nothing
 run_case pr-without-pr-token "" \
   "$login |use evorch" \
   "${pr[@]}" ATTIC_TOKEN=main-token
@@ -88,22 +86,12 @@ run_case pr-fork "" \
 run_case pr-fork-with-tokens "" \
   "$login |use evorch" \
   EVENT_NAME=pull_request SAME_REPO=false ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
-run_case pr-cache-missing "" \
-  "$login pr-token|use evorch|use evorch-pr" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token FAIL_USE="use evorch-pr"
-# ATTIC_PR_CACHE=evorch is the variable's value before the switch.
-run_case pr-cache-name-is-main "" \
-  "$login pr-token|use evorch" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=evorch
-run_case pr-qualified-cache-name "" \
-  "$login pr-token|use evorch" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=home:evorch
-run_case pr-invalid-cache-name "" \
-  "$login pr-token|use evorch" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token "ATTIC_PR_CACHE=a b"
+run_case pr-same-repo-unset "" \
+  "$login |use evorch" \
+  EVENT_NAME=pull_request ATTIC_PR_TOKEN=pr-token
 
-# --- the main cache itself must be usable: its failure fails the job and
-# nothing is exported
+# --- the cache itself must be usable: its failure fails the job and nothing is
+# exported
 run_case main-evorch-unusable - \
   "$login main-token|use evorch" \
   EVENT_NAME=push ATTIC_TOKEN=main-token FAIL_USE="use evorch"
@@ -111,38 +99,34 @@ run_case pr-evorch-unusable - \
   "$login pr-token|use evorch" \
   "${pr[@]}" ATTIC_PR_TOKEN=pr-token FAIL_USE="use evorch"
 
-# A pull request must never end up pushing to the main cache, nor see ATTIC_TOKEN.
+# A pull request must never see ATTIC_TOKEN, and without a PR token (or from a
+# fork) it must not push.
 for f in "$work"/pr-*.calls; do
   name=$(basename "$f" .calls)
-  if grep -qx 'ATTIC_PUSH_CACHE=evorch' "$work/$name.env"; then
-    echo "FAIL $name: a pull request would push to evorch"
-    failures=$((failures + 1))
-  fi
   if grep -q 'main-token' "$f"; then
     echo "FAIL $name: a pull request used ATTIC_TOKEN"
     failures=$((failures + 1))
   fi
+  case $name in
+    pr-with-pr-token | pr-ignores-pr-cache-variable | pr-pr-cache-variable-is-evorch | pr-evorch-unusable) ;;
+    *)
+      if grep -qx 'ATTIC_PUSH_CACHE=evorch' "$work/$name.env"; then
+        echo "FAIL $name: a pull request without a PR token would push"
+        failures=$((failures + 1))
+      fi
+      ;;
+  esac
 done
 
-# main reads the main cache only: no call other than login and `use evorch`, and
-# no warning (the PR cache is not even looked at).
-for f in "$work"/main-*.calls; do
+# No run touches anything but login and `use evorch`, and none warns.
+for f in "$work"/*.calls; do
   name=$(basename "$f" .calls)
-  case $name in main-evorch-unusable) continue ;; esac
   if grep -v '^login ' "$f" | grep -qvx 'use evorch'; then
-    echo "FAIL $name: main touched something other than the main cache"
+    echo "FAIL $name: touched something other than the cache evorch"
     failures=$((failures + 1))
   fi
   if grep -q '^::warning::' "$work/$name.out"; then
-    echo "FAIL $name: unexpected ::warning:: on main"
-    failures=$((failures + 1))
-  fi
-done
-
-# A pull request whose PR cache is unusable gets a warning, never a failed job.
-for name in pr-cache-missing pr-cache-name-is-main pr-qualified-cache-name pr-invalid-cache-name; do
-  if ! grep -q '^::warning::' "$work/$name.out"; then
-    echo "FAIL $name: no ::warning:: for the unusable PR cache"
+    echo "FAIL $name: unexpected ::warning::"
     failures=$((failures + 1))
   fi
 done
