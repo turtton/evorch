@@ -175,7 +175,8 @@ impl Desktop {
     ) -> Self {
         let (outbox, inbox) = tokio::sync::mpsc::channel(64);
         let (project, thread) = selected.unzip();
-        let mut screen = CoreClientScreen::new(shared.clone(), outbox, project, thread);
+        let mut screen = CoreClientScreen::new(shared.clone(), outbox, project, thread)
+            .without_first_run_onboarding();
         let harness = Harness::builder()
             // egui_dock 0.23 draws its separators as unnamed splitters.
             .with_accessibility_check(false)

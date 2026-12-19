@@ -73,7 +73,8 @@ struct Desktop {
 impl Desktop {
     fn new(shared: Arc<Mutex<Shared>>, actions: tokio::sync::mpsc::Sender<Action>) -> Self {
         let (outbox, inbox) = tokio::sync::mpsc::channel(64);
-        let mut screen = CoreClientScreen::new(shared.clone(), outbox, None, None);
+        let mut screen = CoreClientScreen::new(shared.clone(), outbox, None, None)
+            .without_first_run_onboarding();
         let harness = Harness::builder()
             // egui_dock 0.23 draws its separators as unnamed splitters.
             .with_accessibility_check(false)

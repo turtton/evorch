@@ -50,6 +50,7 @@ mod initial_routing;
 mod modal;
 mod model_fetch;
 mod model_shell;
+mod onboarding;
 mod openrouter;
 mod provider_form;
 mod provider_policy;
@@ -215,6 +216,8 @@ pub struct SettingsFeature {
     confirm_close: bool,
     initial_routing: initial_routing::InitialRouting,
     read_initial_routing: Option<OperationId>,
+    /// The first-run onboarding of this window session; a reconnect does not reset it.
+    onboarding: onboarding::Onboarding,
     /// The provider quotas the footer holds, for the stop state under each provider of the list.
     /// Set before each draw from the diagnostics feature; it is not asked for here.
     quota_profiles: Vec<workbench_protocol::namespaces::diagnostics::ProviderQuota>,
@@ -263,6 +266,7 @@ impl Default for SettingsFeature {
             confirm_close: false,
             initial_routing: Default::default(),
             read_initial_routing: None,
+            onboarding: Default::default(),
             quota_profiles: Vec::new(),
         }
     }
@@ -788,6 +792,7 @@ impl SettingsFeature {
         }
         self.ensure_selection(Some(&snapshot), true);
         self.snapshot = Some(snapshot);
+        self.onboarding_snapshot_arrived();
     }
 
     fn send(&mut self, ctx: &mut FeatureContext<'_>, command: SettingsCommand) {
@@ -1130,7 +1135,10 @@ impl Feature for SettingsFeature {
         }
         // The snapshot is read for whatever shows it: the Config file tab, or the Model Settings
         // modal over any tab. What was started is looked up whether or not anything shows it.
-        let shown = visibility.is_visible() || self.modal.is_some() || wanted;
+        let shown = visibility.is_visible()
+            || self.modal.is_some()
+            || wanted
+            || self.onboarding_reads_snapshot();
         if shown && self.stale && !self.snapshot_in_flight {
             self.stale = false;
             self.snapshot_in_flight = true;

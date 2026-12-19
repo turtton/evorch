@@ -231,6 +231,15 @@ fn set_sync_state(ctx: &egui::Context, syncing: bool, shown: bool) {
 }
 
 impl Shared {
+    /// A window over a core without providers that is not about them (the end-to-end scenarios
+    /// run on a fixed model): the first-run Providers screen would cover what they click.
+    #[cfg(feature = "test-support")]
+    pub fn skip_first_run_onboarding(&mut self) {
+        if let Some(settings) = self.features.settings_mut() {
+            settings.skip_onboarding();
+        }
+    }
+
     /// The number a Continue or message is issued with: later commands have larger ones.
     fn next_continue_issue(&mut self) -> u64 {
         self.continue_issued += 1;
@@ -1057,6 +1066,17 @@ impl CoreClientScreen {
     #[must_use]
     pub fn with_local_panes(mut self, local: local::LocalPanes) -> Self {
         self.local = local;
+        self
+    }
+
+    /// [`Shared::skip_first_run_onboarding`] for the state this window shows.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn without_first_run_onboarding(self) -> Self {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .skip_first_run_onboarding();
         self
     }
 

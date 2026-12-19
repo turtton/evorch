@@ -928,3 +928,68 @@ fn run_creates_against_the_yolo_default_shown() {
         .harness
         .get_by_label_contains("Reading the project's sandbox review default");
 }
+
+// Given: the window showing a thread of evorch, and a second project the core is asked to register
+// When: the core applies the registration and names the project it created
+// Then: the new chat screen of that project is shown, and the thread on screen is left
+#[test]
+fn a_registered_project_opens_its_new_chat() {
+    use workbench_protocol::commands::{CommandReply, CommandResult};
+    use workbench_protocol::namespaces::workspace::{Applied, WorkspaceCommand, WorkspaceResult};
+    use workbench_protocol::wire::Revision;
+
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    assert!(
+        screen
+            .harness
+            .query_by_label("What should we do in website?")
+            .is_none()
+    );
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .workspace_mut()
+        .expect("the workspace feature")
+        .register_project("website", "/work/website");
+    let mut registration = None;
+    for _ in 0..8 {
+        screen.harness.run_steps(1);
+        while let Ok(action) = screen.actions.try_recv() {
+            if let Action::Feature(FeatureAction {
+                feature: FeatureId::Workspace,
+                tag,
+                request:
+                    FeatureRequest::Command(Command::Workspace(WorkspaceCommand::RegisterProject(
+                        register,
+                    ))),
+            }) = action
+            {
+                assert_eq!(register.name, "website");
+                registration = Some(tag);
+            }
+        }
+        if registration.is_some() {
+            break;
+        }
+    }
+    let tag = registration.expect("the registration was sent");
+    let applied = WorkspaceResult::Applied(Applied {
+        revision: Revision(1),
+        changed: true,
+        project: Some(ProjectId::new("proj-2").unwrap()),
+    });
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Workspace,
+        tag,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Workspace(
+            applied,
+        )))),
+    );
+    screen.settle();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("What should we do in website?");
+    screen.capture("new-chat-after-create");
+}

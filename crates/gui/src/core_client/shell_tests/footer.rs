@@ -690,22 +690,24 @@ fn core_lifecycle_is_modal_and_not_a_dock_tab() {
 }
 
 // Given: a connected window whose Config file tab is not open
-// When: ⚙ → Model Settings is chosen and the core answers the settings snapshot
+// When: ⚙ → Model Settings is chosen and the core answers the settings snapshot it was asked
+//       when the window opened (a core with a provider, so no first-run screen opens by itself)
 // Then: Model Settings is shown over the window, on Providers, and no Config file tab was
 //       created: the modal does not live in a tab
 #[test]
 fn the_settings_menu_opens_model_settings_without_a_config_file_tab() {
     use workbench_protocol::namespaces::settings::{
-        SettingsQuery, SettingsReply, SettingsRevision, SettingsSnapshot,
+        CredentialRef, ProviderKind, ProviderView, SettingsQuery, SettingsReply, SettingsRevision,
+        SettingsSnapshot,
     };
     let mut screen = screen(egui::vec2(1440.0, 900.0));
-    screen.settle();
+    let mut asked = screen.settle();
     screen.harness.get_by_label("⚙").click();
     screen.harness.run_steps(2);
     screen.harness.get_by_label("Model Settings").click();
     screen.harness.run_steps(2);
-    let tag = screen
-        .settle()
+    asked.extend(screen.settle());
+    let tag = asked
         .into_iter()
         .find_map(|action| match action {
             Action::Feature(FeatureAction {
@@ -730,7 +732,21 @@ fn the_settings_menu_opens_model_settings_without_a_config_file_tab() {
         applied_revision: Some(revision),
         apply_failure: None,
         document: "version = 3\n".into(),
-        providers: vec![],
+        providers: vec![ProviderView {
+            name: "local".into(),
+            kind: ProviderKind::OpenaiCompatible,
+            base_url: "https://llm.example.invalid/v1".into(),
+            credential: CredentialRef::Env { var: "KEY".into() },
+            models: vec![],
+            excluded_models: vec![],
+            default_model: "m".into(),
+            show_quota: false,
+            quota_supported: false,
+            max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
+            management_credential: None,
+        }],
         problem: None,
         provider_templates: vec![],
     };
