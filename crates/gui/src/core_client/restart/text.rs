@@ -69,16 +69,6 @@ fn failure_text(error: &ClientError) -> String {
     }
 }
 
-pub fn target_unlisted(id: &str) -> String {
-    format!(
-        "The restart target {id} is no longer registered. Choose another target; nothing was changed."
-    )
-}
-
-pub fn targets_cut_off() -> &'static str {
-    "The target list was cut off; a target that is not shown cannot be chosen here."
-}
-
 pub fn approval_blocker(run: &RunId) -> String {
     format!("Run {run} is waiting for approval. Approve or deny it, or stop the run.")
 }

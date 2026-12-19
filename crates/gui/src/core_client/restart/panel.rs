@@ -56,7 +56,6 @@ pub struct RestartPanel {
     targets: Option<RestartTargets>,
     status: Option<RestartManagementStatus>,
     blockers: Option<ShellBlockers>,
-    selected: TargetSelector,
     confirming: Option<Confirming>,
     notices: Vec<String>,
     observer: EvidenceObserver,
@@ -98,10 +97,6 @@ impl RestartPanel {
         self.status.as_ref()
     }
 
-    pub fn targets(&self) -> Option<&RestartTargets> {
-        self.targets.as_ref()
-    }
-
     pub fn blockers(&self) -> Option<&ShellBlockers> {
         self.blockers.as_ref()
     }
@@ -120,27 +115,14 @@ impl RestartPanel {
         !self.uncertain.is_empty()
     }
 
-    /// Choose the target of the next restart. An open confirmation of another
-    /// target is dropped, never retargeted.
-    pub fn select(&mut self, selector: TargetSelector) {
-        if self.selected != selector && matches!(self.confirming, Some(Confirming::Restart(_))) {
-            self.confirming = None;
-        }
-        self.selected = selector;
-    }
-
-    pub fn selected(&self) -> &TargetSelector {
-        &self.selected
-    }
-
-    /// Whether the chosen target is one the core listed. A chosen target that
-    /// is gone is shown as gone and is never replaced by another one.
-    pub fn selection_listed(&self) -> bool {
+    /// Whether the core listed the `current` target, which every restart of this panel runs.
+    /// Which target an update goes to is chosen on the Update tab, not here.
+    pub fn current_listed(&self) -> bool {
         self.targets.as_ref().is_some_and(|targets| {
             targets
                 .targets
                 .iter()
-                .any(|t| t.id.as_str() == self.selected.id())
+                .any(|t| t.id.as_str() == TargetSelector::Current.id())
         })
     }
 
@@ -244,14 +226,15 @@ impl RestartPanel {
         }
     }
 
-    /// Open the confirmation for a restart of the selected target.
+    /// Open the confirmation for a restart of the `current` target.
     pub fn begin_restart(&mut self, operation_id: AdminId) -> Result<(), IntentError> {
+        let selector = TargetSelector::Current;
         let targets = self
             .targets
             .as_ref()
-            .ok_or(IntentError::UnknownTarget(self.selected.id().into()))?;
+            .ok_or(IntentError::UnknownTarget(selector.id().into()))?;
         // The window offers no way to turn the interrupt policy on.
-        let binding = plan_restart(targets, &self.selected, operation_id, false)?;
+        let binding = plan_restart(targets, &selector, operation_id, false)?;
         self.confirming = Some(Confirming::Restart(binding));
         Ok(())
     }

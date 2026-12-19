@@ -895,6 +895,44 @@ mod panel_tests {
         window.get_by_label("Discard");
     }
 
+    // Given: two update targets
+    // When: the second is chosen in the Update tab and Build is pressed
+    // Then: that target is built, which the restart that follows goes into (the Restart tab
+    //       has no target choice of its own)
+    #[test]
+    fn the_target_of_an_update_is_chosen_in_the_update_tab() {
+        let state = UpdateState {
+            targets: Some(super::super::Targets {
+                epoch: InstanceEpoch(7),
+                ids: vec!["nix-flake".into(), "other".into()],
+            }),
+            selected: Some("nix-flake".into()),
+            serial: 4,
+            targets_asked: Some(4),
+            ..UpdateState::default()
+        };
+        let (mut window, mut rx) = harness(state, env());
+        let combo = window.get_by_role(egui::accesskit::Role::ComboBox);
+        assert_eq!(combo.accesskit_node().value().as_deref(), Some("nix-flake"));
+        combo.click();
+        window.run_steps(3);
+        window
+            .get_by_role_and_label(egui::accesskit::Role::Button, "other")
+            .click();
+        window.run_steps(3);
+        window.get_by_label("Build").click();
+        window.run_steps(3);
+
+        let asked: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let [Action::Update(UpdateAction::Build { target, serial: 4 })] = asked.as_slice() else {
+            panic!(
+                "expected one Build of the chosen target, got {} actions",
+                asked.len()
+            );
+        };
+        assert_eq!(target, "other");
+    }
+
     // Given: the tab with a failed build, a missing facade, and a Stop already sent
     // When: it is shown
     // Then: Build is unavailable with the reason, and a failure says the core was not stopped
@@ -1102,46 +1140,9 @@ mod panel_tests {
         assert_eq!(*serial, 4);
         assert_eq!(input.flake, "github:turtton/evorch");
         assert_eq!(input.nix, "/usr/bin/nix");
-        assert_eq!(input.targets, super::super::preset::Targets::default());
         window.get_by_label("Add target").click();
         window.run_steps(3);
         assert!(rx.try_recv().is_err(), "a save is already under way");
-    }
-
-    #[test]
-    fn a_restart_only_target_can_be_added_with_an_existing_update_target() {
-        let state = UpdateState {
-            targets: Some(super::super::Targets {
-                epoch: InstanceEpoch(7),
-                ids: vec!["nix-flake".into()],
-            }),
-            selected: Some("nix-flake".into()),
-            serial: 4,
-            targets_asked: Some(4),
-            ..UpdateState::default()
-        };
-        let (mut window, mut rx) = harness_with_installation(state, env(), Installation::Nix);
-        window.get_by_label("Add Nix flake target…").click();
-        window.run_steps(3);
-        let nix = window.get_by_label("nix");
-        if nix.value().as_deref().is_none_or(str::is_empty) {
-            nix.click();
-            nix.type_text("/usr/bin/nix");
-            window.run_steps(3);
-        }
-        window.get_by_label("Update target (GUI and core)").click();
-        window.run_steps(3);
-        window.get_by_label("Add target").click();
-        window.run_steps(3);
-
-        assert!(window.state().update.add_saving);
-        let asked: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let [Action::Update(UpdateAction::AddTarget { serial, input })] = asked.as_slice() else {
-            panic!("expected one AddTarget, got {} actions", asked.len());
-        };
-        assert_eq!(*serial, 4);
-        assert!(!input.targets.update);
-        assert!(input.targets.restart);
     }
 }
 
@@ -1386,7 +1387,6 @@ mod actor_tests {
         super::super::preset::NixFlake {
             flake: "github:turtton/evorch".into(),
             nix: "/usr/bin/nix".into(),
-            targets: Default::default(),
         }
     }
 
@@ -1462,8 +1462,8 @@ mod actor_tests {
         assert!(saved[0].text.starts_with(DOCUMENT), "the file as it was");
         assert!(saved[0].text.contains("[core.restart.targets.nix-flake]"));
         assert!(
-            saved[0].text.contains("[core.restart.targets.nix-core]"),
-            "the restart target is saved with it, in the same save"
+            !saved[0].text.contains("nix-core"),
+            "no restart target is saved with it"
         );
         assert_eq!(
             saved[0].expected_revision,

@@ -191,6 +191,13 @@ pub const TAB_HEIGHT: f32 = 24.0;
 // 4px grid の半値例外: タブ本体は TAB_HEIGHT で grid 整合しており、間隔のみ光学補正として 2px を使う。
 pub const TAB_GAP: f32 = 2.0;
 pub const TAB_MAX_WIDTH: f32 = 144.0;
+/// The side of the button that hides an outer column of the dock (or pins a peek).
+// Not on the 4px grid: two points under TAB_HEIGHT, so the button sits inside a tab bar.
+pub const FOLD_BUTTON: f32 = 22.0;
+/// The room every tab bar of the dock keeps free at its end, so that the hide button of the left
+/// column (`SP_1` in from the column's edge) is never over a tab, however many tabs there are:
+/// the button and `SP_1` either side of it.
+pub const TAB_BAR_END_ROOM: f32 = FOLD_BUTTON + 2.0 * SP_1;
 pub const TOPBAR: f32 = 52.0;
 /// The smallest height (and width) of what a finger presses on the Web's one-column screens:
 /// rows, the top bar's buttons, the sheet's buttons. The desktop dock keeps its own dimensions.

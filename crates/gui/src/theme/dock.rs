@@ -15,7 +15,14 @@ pub fn dock_style(style: &egui::Style) -> Style {
 
     dock.tab_bar.bg_fill = palette().CANVAS;
     dock.tab_bar.height = TAB_HEIGHT + 2.0 * TAB_GAP;
-    dock.tab_bar.inner_margin = Margin::symmetric(SP_1 as i8, TAB_GAP as i8);
+    // The tabs clip, scroll and close short of the room at the end of the bar, which holds the
+    // hide button of the left column whichever bar of the dock ends its column.
+    dock.tab_bar.inner_margin = Margin {
+        left: SP_1 as i8,
+        right: TAB_BAR_END_ROOM as i8,
+        top: TAB_GAP as i8,
+        bottom: TAB_GAP as i8,
+    };
     dock.tab_bar.corner_radius = CornerRadius::ZERO;
     dock.tab_bar.hline_color = palette().BORDER;
     dock.tab_bar.fill_tab_bar = false;

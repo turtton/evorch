@@ -1010,3 +1010,42 @@ fn an_older_session_file_opens_the_default_tabs_and_a_tab_closed_there_stays_clo
     screen.harness.run_steps(2);
     assert_eq!(right_top_leaf(&screen), default_tabs);
 }
+
+// Given: a thread of the "website" project is open
+// When: the title of the "evorch" project row is clicked, twice
+// Then: its threads fold and unfold, and the project and thread shown do not change
+#[test]
+fn clicking_a_project_title_only_folds_its_threads() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.harness.get_by_label("Landing page copy").click();
+    screen.settle();
+    let open = (
+        screen.harness.state().project.clone(),
+        screen.harness.state().selected.clone(),
+    );
+    assert_eq!(open.0, Some(ProjectId::new("proj-2").unwrap()));
+    assert!(open.1.is_some(), "a thread is open");
+    screen.harness.get_by_label("Refactor storage writer");
+
+    screen.harness.get_by_label("evorch").click();
+    screen.settle();
+    screen.harness.get_by_label("Expand threads of evorch");
+    assert!(
+        screen
+            .harness
+            .query_by_label("Refactor storage writer")
+            .is_none()
+    );
+    screen.harness.get_by_label("evorch").click();
+    screen.settle();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Collapse threads of evorch");
+    screen.harness.get_by_label("Refactor storage writer");
+
+    let now = (
+        screen.harness.state().project.clone(),
+        screen.harness.state().selected.clone(),
+    );
+    assert_eq!(now, open);
+}

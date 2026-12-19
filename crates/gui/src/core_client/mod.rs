@@ -2296,6 +2296,7 @@ impl CoreClientScreen {
                 }
                 self.side.apply(&mut self.dock, side_events.drain(..));
                 let dock_rect = ui.available_rect_before_wrap();
+                let left_edge = side_panes::SidePanes::left_edge(&self.dock);
                 egui_dock::DockArea::new(&mut self.dock)
                     .id(egui::Id::unique(side_panes::DOCK_ID))
                     .style(crate::theme::dock::dock_style(ui.style()))
@@ -2308,6 +2309,8 @@ impl CoreClientScreen {
                 }
                 self.side
                     .show_fold_buttons(ui, &self.dock, &mut side_events);
+                self.side
+                    .fold_on_narrowest_drag(ui.ctx(), &self.dock, left_edge, &mut side_events);
                 self.side
                     .show_peeks(ui.ctx(), dock_rect, &mut viewer, &mut side_events);
                 let closes = std::mem::take(&mut viewer.closes);

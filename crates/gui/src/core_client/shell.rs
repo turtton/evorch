@@ -749,7 +749,7 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut CoreTab, response: &egui::Response) {
-        super::side_panes::note_tab(&response.ctx, response.rect);
+        super::side_panes::note_tab(&response.ctx, response.interact_rect);
         // egui_dock paints the title without a widget, so the tab needs its own name.
         let name = self.name(*tab);
         let label = format!("{name} tab");
@@ -1073,9 +1073,6 @@ fn builtin_selector(ui: &mut Ui, pass: &mut DockPass<'_>, selection: &Selection)
                     .inner;
                 if clicks.toggle {
                     ui.data_mut(|data| data.insert_temp(folded, open));
-                }
-                if clicks.select {
-                    navigations.push(Navigation::SelectProject(project.id.clone()));
                 }
                 if clicks.new_thread {
                     navigations.push(Navigation::NewConversation(project.id.clone()));
@@ -1507,9 +1504,7 @@ fn warnings_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
 /// connection text, which is cut with its whole text on hover, gives way to it.
 fn left_reserved_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
     let gap = ui.spacing().item_spacing.x;
-    let mut width = button_width(ui, icons::SIDEBAR)
-        + gap
-        + button_width(ui, "⚙")
+    let mut width = button_width(ui, "⚙")
         + gap
         + button_width(ui, icons::with_icon(icons::CHART_BAR, usage_text(state)))
         + gap
@@ -1528,7 +1523,6 @@ fn left_reserved_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
 /// the right end (before the connection status), and between them the quota strip, which is the
 /// only part that scrolls, sideways, when the window is too narrow for every service.
 fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) {
-    side_toggle(ui, Side::Left, &state.sides.left, effects);
     ui.menu_button("⚙", |ui| {
         settings_menu(ui, state, effects);
     })

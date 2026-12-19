@@ -1295,7 +1295,7 @@ mod quota_row {
         ProviderQuota, QuotaProvider, QuotaState, QuotaWindow,
     };
 
-    const WINDOW: egui::Vec2 = egui::vec2(960.0, 600.0);
+    const WINDOW: egui::Vec2 = egui::vec2(924.0, 600.0);
 
     struct Rig {
         quotas: Vec<ProviderQuota>,
@@ -1442,7 +1442,8 @@ mod quota_row {
         harness.run_steps(30);
     }
 
-    // Given: a 960×600 window whose footer holds the cost, every service's quota, both warnings,
+    // Given: a 924×600 window (the 960 one less the room the footer's left-column button left,
+    //        so that the footer is as crowded as it was) whose footer holds the cost, every service's quota, both warnings,
     //        a long connection text and the machine bars
     // When: the footer is drawn, and the quota strip is scrolled sideways to its end
     // Then: it stays one row, the fixed controls keep their current texts, fit the window and do
@@ -1511,6 +1512,22 @@ mod quota_row {
             after.usage,
             after.outcomes
         );
+    }
+
+    // Given: the narrowest window the app allows and the same crowded footer
+    // Then: every fixed control is inside the window
+    #[test]
+    fn the_crowded_footer_keeps_every_control_in_view_at_the_narrowest_window() {
+        let size = egui::Vec2::from(crate::window::MIN_INNER_SIZE);
+        let mut harness = harness(crowded(), size);
+        harness.run_steps(4);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for rect in Fixed::read(&harness).all() {
+            assert!(
+                window.contains_rect(rect),
+                "inside the window: {rect:?} of {window:?}"
+            );
+        }
     }
 
     fn capture(harness: &mut Harness<'_, Rig>, suffix: &str) {
