@@ -203,9 +203,10 @@ impl World {
         let command = Command::Conversation(
             workbench_protocol::namespaces::ConversationCommand::SendChat(send.clone()),
         );
-        // The core's own auto-archive worker locks the shared sidebar from time to time, and
-        // reserving a thread or choosing the model for a send does not wait for it: it answers
-        // `Busy` with `SameRequest`, which asks the caller to send the same request again.
+        // The core's own auto-archive worker locks the shared sidebar from time to time.
+        // `handle_command` waits for it within a bounded budget, but `reserve_new_chat_thread` does
+        // not and a longer hold outlasts the budget: both answer `Busy` with `SameRequest`, which
+        // asks the caller to send the same request again.
         let mut reserved = !fresh;
         let mut retries = 0;
         let reply = loop {

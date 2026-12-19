@@ -171,6 +171,7 @@ mod tests {
                 fork: None,
                 review: ReviewCreation::ProjectDefault,
                 begun: false,
+                lock_budget: None,
             },
             SetupThreadBinding {
                 binding: "binding".into(),

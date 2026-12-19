@@ -39,6 +39,7 @@ pub mod provenance;
 pub mod queries;
 pub mod receipts;
 pub mod scratch_archive;
+pub mod send_lock;
 mod setup;
 mod setup_diagnostics;
 pub mod subscriptions;

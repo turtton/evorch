@@ -178,11 +178,12 @@ impl CommandHost {
                 fork: None,
                 review: crate::areas::workspace::ReviewCreation::ProjectDefault,
                 begun: false,
+                lock_budget: None,
             },
             bound,
         )?;
         self.sync_projects()?;
-        let mut reply = self.send_chat(&send, provenance)?;
+        let mut reply = self.send_chat(&send, provenance, None)?;
         reply.result = Some(Box::new(output));
         Ok(reply)
     }

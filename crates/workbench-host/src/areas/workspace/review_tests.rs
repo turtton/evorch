@@ -116,6 +116,7 @@ impl World {
                 fork: fork.map(|_| ("run-1".to_owned(), 2)),
                 review,
                 begun,
+                lock_budget: None,
             },
             None,
         )
@@ -334,6 +335,7 @@ impl World {
             fork: None,
             review: ReviewCreation::ProjectDefault,
             begun: false,
+            lock_budget: None,
         })
     }
 }

@@ -19,6 +19,8 @@ mod attachment_race;
 mod begins_conversation;
 pub(crate) mod namespaces;
 mod retained;
+#[cfg(test)]
+mod send_lock_tests;
 pub use retained::DeferredCommand;
 use retained::{DeferredWork, persist_submission};
 mod restart;
@@ -45,6 +47,7 @@ use crate::commands::{
 use crate::projects::{ProjectDirectory, StaticProjects};
 use crate::receipts::fingerprint::chat_fingerprint;
 use crate::receipts::{Receipts, SubmissionRecord};
+use crate::send_lock::SendLockBudget;
 
 /// The command service together with what the host remembers about commands.
 pub struct CommandHost {
@@ -63,6 +66,8 @@ pub struct CommandHost {
     setup_diagnostics: setup_diagnostics::SetupDiagnostics,
     /// Whether this core serves federation peers (`[federation] accept_peers`).
     pub(crate) federation: bool,
+    /// How a user's send waits for a held sidebar lock (see [`crate::send_lock`]).
+    send_lock_wait: std::sync::Arc<dyn crate::send_lock::SendLockWait>,
 }
 
 /// What the handshake reports about the host, read without taking the host lock.
@@ -122,8 +127,11 @@ enum Executed {
     Events(Vec<HostEvent>),
 }
 
-struct WireChat {
+struct WireChat<'a> {
     reserved_fork: Option<ReservedFork>,
+    /// The wait for the sidebar lock that the model choice and the attachment checks share with
+    /// the registration of the thread.
+    lock_budget: Option<&'a SendLockBudget<'a>>,
 }
 
 impl CommandHost {
@@ -288,6 +296,7 @@ impl CommandHost {
     fn finalize_chat_attachments(
         &mut self,
         chat: &mut ChatInput,
+        lock_budget: Option<&SendLockBudget<'_>>,
     ) -> Result<Option<sandbox::attachments::ThreadLock>, WorkbenchError> {
         use crate::attachments::ChatAttachment;
         if chat.attachments.is_empty() {
@@ -353,8 +362,10 @@ impl CommandHost {
                 runtime: self.service.runtime().clone(),
                 sidebar: self.lane_sidebar_path.clone(),
             }
-            .check_uploaded_send(&chat.thread_id)?;
-            self.areas.workspace.check_uploaded_send(&chat.thread_id)?;
+            .check_uploaded_send(&chat.thread_id, lock_budget)?;
+            self.areas
+                .workspace
+                .check_uploaded_send(&chat.thread_id, lock_budget)?;
             lock
         };
         let committed = self
@@ -405,10 +416,14 @@ impl CommandHost {
             .restart_gate()
             .enter(self.chat_access(send.thread.as_str()))
             .map_err(|_| restart::busy())?;
-        self.reserve_chat_after_gate(send)
+        self.reserve_chat_after_gate(send, None)
     }
 
-    fn reserve_chat_after_gate(&self, send: &SendChat) -> Result<(), WorkbenchError> {
+    fn reserve_chat_after_gate(
+        &self,
+        send: &SendChat,
+        lock_budget: Option<&SendLockBudget<'_>>,
+    ) -> Result<(), WorkbenchError> {
         self.reserve_new_thread(
             &send.project,
             &send.thread,
@@ -419,6 +434,7 @@ impl CommandHost {
                 .map(|seed| (seed.source_run_id.to_string(), seed.context_len.get())),
             true,
             ReviewCreation::from_wire(send.thread_review.as_ref()),
+            lock_budget,
         )
     }
 
@@ -432,6 +448,7 @@ impl CommandHost {
         fork: Option<(String, u64)>,
         title_by_model: bool,
         review: ReviewCreation,
+        lock_budget: Option<&SendLockBudget<'_>>,
     ) -> Result<(), WorkbenchError> {
         let root = self.project_root(project)?;
         crate::lane::current_thread_project(
@@ -456,6 +473,7 @@ impl CommandHost {
                 fork,
                 review,
                 begun: review.is_stated() && !self.begins_conversation(thread.as_str()),
+                lock_budget,
             })
     }
 
@@ -507,7 +525,17 @@ impl CommandHost {
             areas: Default::default(),
             receipts: Receipts::default(),
             projects: Box::new(StaticProjects::default()),
+            send_lock_wait: std::sync::Arc::new(crate::send_lock::Sleep),
         }
+    }
+
+    /// Replaces how a user's send waits for the sidebar lock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_send_lock_wait_for_test(
+        &mut self,
+        wait: std::sync::Arc<dyn crate::send_lock::SendLockWait>,
+    ) {
+        self.send_lock_wait = wait;
     }
 
     /// Serve federation peers; every federation handler checks this again.
@@ -1128,9 +1156,10 @@ impl CommandHost {
         mut command: HostCommand,
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
-        wire_chat: Option<WireChat>,
+        wire_chat: Option<WireChat<'_>>,
         title: Option<TitleStart<'_>>,
     ) -> Executed {
+        let lock_budget = wire_chat.as_ref().and_then(|wire| wire.lock_budget);
         let submission = match &command {
             HostCommand::SendChat(chat) if !chat.submission_id.is_empty() => Some(chat.clone()),
             _ => None,
@@ -1172,7 +1201,7 @@ impl CommandHost {
             match self
                 .areas
                 .workspace
-                .choice_for_send(&chat.thread_id, explicit)
+                .choice_for_send(&chat.thread_id, explicit, lock_budget)
             {
                 Ok(choice) => chat.model_preference = choice,
                 Err(error) => {
@@ -1192,12 +1221,19 @@ impl CommandHost {
             }
         }
         let _attachment_lock = if let HostCommand::SendChat(chat) = &mut command {
-            match self.finalize_chat_attachments(chat) {
+            match self.finalize_chat_attachments(chat, lock_budget) {
                 Ok(lock) => lock,
                 Err(error) => {
+                    // A send that spent its wait for the sidebar lock is told to send again, not
+                    // that storage failed. Without the wait the answer is what it always was.
+                    let kind = if lock_budget.is_some() && error.code == ErrorCode::Busy {
+                        RejectKind::Busy
+                    } else {
+                        RejectKind::Unavailable
+                    };
                     return Executed::Events(vec![HostEvent::chat_rejected(
                         chat.thread_id.clone(),
-                        RejectKind::Unavailable,
+                        kind,
                         error.message,
                     )]);
                 }
@@ -1360,10 +1396,23 @@ impl CommandHost {
         }
     }
 
+    /// A user's `SendChat` or `CreateExecution`: the sidebar lock is waited for within one budget
+    /// shared by the registration, the model choice and the attachment checks.
+    fn send_chat_waiting(
+        &mut self,
+        send: &SendChat,
+        provenance: &Provenance,
+    ) -> Result<CommandReply, WorkbenchError> {
+        let wait = self.send_lock_wait.clone();
+        let budget = SendLockBudget::new(wait.as_ref());
+        self.send_chat(send, provenance, Some(&budget))
+    }
+
     fn send_chat(
         &mut self,
         send: &SendChat,
         provenance: &Provenance,
+        lock_budget: Option<&SendLockBudget<'_>>,
     ) -> Result<CommandReply, WorkbenchError> {
         review_permission(send.thread_review.as_ref(), provenance)?;
         // Resolve an identical receipt before reading files: archive deliberately
@@ -1394,7 +1443,7 @@ impl CommandHost {
         let command = HostCommand::SendChat(self.chat_input(send)?);
         let setup = send.project.as_str() == crate::setup::PROJECT;
         if !setup {
-            self.reserve_chat_after_gate(send)?;
+            self.reserve_chat_after_gate(send, lock_budget)?;
         }
         let root = self.project_root(&send.project)?;
         let title =
@@ -1407,7 +1456,10 @@ impl CommandHost {
             command,
             provenance,
             None,
-            Some(WireChat { reserved_fork }),
+            Some(WireChat {
+                reserved_fork,
+                lock_budget,
+            }),
             title,
         ) {
             Executed::Duplicate { run_id, .. } => Ok(CommandReply {

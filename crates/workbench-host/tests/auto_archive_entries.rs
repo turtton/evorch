@@ -62,6 +62,11 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
         ),
         (
             "ingress.rs",
+            "set_send_lock_wait_for_test",
+            "G4/G8 exempt: test-support only; replaces how a user's send waits for the sidebar lock. It admits nothing and starts no work: the retries stay inside the send, which already holds its admissions.",
+        ),
+        (
+            "ingress.rs",
             "handle_verified_request_preparing_archive",
             "G2/G4/G8/G9 delegated: forwards the verified principal through handle_request_inner without bypassing the existing global retention admission or the deferred command's admission lifetime.",
         ),

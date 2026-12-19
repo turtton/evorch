@@ -23,11 +23,15 @@ impl WorkspaceArea {
     /// Under the (already acquired) attachment lock, only an actual lane input
     /// may accept existing attachments through a close overlay. Family archive
     /// never gets that exception.
-    pub(crate) fn check_uploaded_send(&self, thread: &str) -> Result<(), WorkbenchError> {
+    pub(crate) fn check_uploaded_send(
+        &self,
+        thread: &str,
+        lock_budget: Option<&crate::send_lock::SendLockBudget<'_>>,
+    ) -> Result<(), WorkbenchError> {
         let Some(service) = self.inner.as_ref() else {
             return Ok(());
         };
-        let document = service.read()?;
+        let document = service.read_with(lock_budget)?;
         let id = ThreadId::new(thread);
         let family = document.sidebar.resolve_states();
         let rejected = family.get(&id).is_some_and(|state| state.archived)

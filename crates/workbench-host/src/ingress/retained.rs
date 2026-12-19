@@ -251,7 +251,9 @@ impl RetainedChat {
                         }
                         _ => None,
                     };
-                    let choice = self.workspace.choose_send(thread, explicit, Some(lease))?;
+                    let choice = self
+                        .workspace
+                        .choose_send(thread, explicit, Some(lease), None)?;
                     let mut text = chat.text.clone();
                     if let Some(service) = &mut service {
                         let committed = service.commit_locked(
