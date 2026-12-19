@@ -671,10 +671,11 @@ fn refused_attempt_ground(
     if !recorded_position_matches {
         return Err(Ungrounded::BaselineIsNotTheRecords);
     }
+    let judged = without_the_refused_turn(&binding, &noted.open_batch)?;
     let verified = noted.base;
     match judge_with(
         step,
-        &binding,
+        &judged,
         before,
         system_digest,
         catalog_digest,
@@ -697,6 +698,23 @@ fn refused_attempt_ground(
         Ok(Err(refusal)) => Err(Ungrounded::Refused(refusal)),
         Err(error) => Err(Ungrounded::Bundle(error)),
     }
+}
+
+/// The record a refused attempt is judged on: the turn it was refused for certain left its own
+/// record of being sent, and only that attempt, at the position it began at (the caller has
+/// matched the record's position with it), may be judged without it. With an open batch no turn was
+/// recorded, so a record that says one was is not the one this attempt left.
+fn without_the_refused_turn(
+    binding: &store::Binding,
+    open_batch: &[String],
+) -> Result<store::Binding, Ungrounded> {
+    if binding.in_flight.is_some() && !open_batch.is_empty() {
+        return Err(Ungrounded::BaselineIsNotTheRecords);
+    }
+    Ok(store::Binding {
+        in_flight: None,
+        ..binding.clone()
+    })
 }
 
 /// What a boundary the host asks to stage names. A host compaction is one fact. The restart of a
@@ -1545,6 +1563,25 @@ async fn run_step(
         }
     };
     let first_request = unsent.is_some();
+    // A normal turn of a session with a confirmed position is recorded durably before anything of
+    // it is written: a stop after this leaves a record that is never resumed or summarized, so
+    // the turn is never sent a second time. A failure here sends nothing.
+    if records_turn(
+        first_request,
+        release.is_some(),
+        session.sdk.is_some(),
+        matches!(plan.input, Input::Turn { .. }),
+    ) {
+        if let Err(error) = record_turn(&mut session) {
+            let error = unavailable(format!(
+                "{} could not record that its turn is about to be sent, so nothing was sent: {error}",
+                step.run_id
+            ));
+            return Err(untouched(error, session));
+        }
+        #[cfg(feature = "live-test-endpoints")]
+        super::wait_at_turn_write_for_tests().await;
+    }
     let ground = RefusalGround::of(&session, &plan.input);
     let facts = HoldFacts {
         origin: origin_of(
@@ -1655,6 +1692,8 @@ async fn run_step(
         }
         Err(failure) => return Err(after_refusal(step, session, unsent, ground, failure).await),
     };
+    // The answer is in: the save that follows (`drive`) is what clears the record of the turn.
+    session.in_flight = None;
     let start = session.history.len();
     session.history.extend(plan.consumed);
     session.contents.extend(
@@ -1671,6 +1710,28 @@ async fn run_step(
     session.confirmed = done.confirmed;
     session.held = done.held;
     Ok((session, done.response, first_request))
+}
+
+/// Whether a request is recorded durably as about to be sent (see [`RunSession::begin_turn`]): an
+/// ordinary turn (not a boundary's first request, a release or a tool result) of a session whose
+/// record holds a confirmed SDK position that a restart could resume from.
+const fn records_turn(
+    first_request: bool,
+    releasing: bool,
+    has_position: bool,
+    is_turn: bool,
+) -> bool {
+    !first_request && !releasing && has_position && is_turn
+}
+
+fn record_turn(session: &mut RunSession) -> std::io::Result<()> {
+    #[cfg(feature = "live-test-endpoints")]
+    if super::request_record_fails() {
+        return Err(std::io::Error::other(
+            "the record of the turn was made to fail by a test",
+        ));
+    }
+    session.begin_turn()
 }
 
 const REJECTION_NOT_RELEASED: &str = "holds an SDK rejection that has not been released";
@@ -2328,6 +2389,10 @@ async fn open_session(
         session.transition = Some(transition);
     }
     // Ownership moves to this core as soon as the session is up.
+    #[cfg(feature = "live-test-endpoints")]
+    if super::session_open_save_fails() {
+        return Ok(session);
+    }
     let _ = persist(&mut session, false);
     Ok(session)
 }
@@ -4469,6 +4534,74 @@ mod tests {
                 }),
             },
             consumed: Vec::new(),
+        }
+    }
+
+    // Given: an ordinary turn of a session with a confirmed position, and the same request as a
+    //        boundary's first request, a release, or a tool result, and without a position
+    // When: it is asked whether the request is recorded durably before it is sent
+    // Then: only the ordinary turn with a position is
+    #[test]
+    fn only_an_ordinary_turn_of_a_session_with_a_confirmed_position_is_recorded_before_it_is_sent()
+    {
+        assert!(records_turn(false, false, true, true));
+        assert!(
+            !records_turn(true, false, true, true),
+            "a boundary's first request"
+        );
+        assert!(!records_turn(false, true, true, true), "a release");
+        assert!(
+            !records_turn(false, false, false, true),
+            "no position to resume from"
+        );
+        assert!(!records_turn(false, false, true, false), "a tool result");
+    }
+
+    // Given: the record a refused attempt left, with and without the turn it recorded, and with
+    //        an open batch of the refused attempt
+    // When: the record the attempt is judged on is made
+    // Then: the turn's record is dropped from the copy judged only for an attempt without an open
+    //       batch, and the record read is never changed
+    #[test]
+    fn a_refused_attempt_is_judged_without_its_own_turn_record_and_only_then() {
+        let binding = |in_flight: Option<u64>| -> store::Binding {
+            let mut record = json!({
+                "format": store::BINDING_FORMAT,
+                "run_id": "run-1",
+                "profile": "sdk",
+                "account": "acct",
+                "session_id": "s",
+                "versions": {"protocol": 1, "sdk": "1", "claude_code": "1", "node": "1"},
+                "model": "m",
+                "system_digest": "sys",
+                "catalog_digest": "cat",
+                "max_output_tokens": null,
+                "effort": null,
+                "host": {"messages": 2, "fingerprint": "f"},
+                "sdk": null,
+                "pending": [],
+                "turns": 1,
+                "holder": 0,
+            });
+            if let Some(turn) = in_flight {
+                record["in_flight"] = json!({ "turn": turn });
+            }
+            serde_json::from_value(record).unwrap()
+        };
+        let sent = binding(Some(2));
+        let judged = without_the_refused_turn(&sent, &[]).unwrap();
+        assert_eq!(judged, binding(None));
+        assert!(sent.in_flight.is_some(), "the record read is not changed");
+        assert!(matches!(
+            without_the_refused_turn(&sent, &["call-1".to_owned()]),
+            Err(Ungrounded::BaselineIsNotTheRecords)
+        ));
+        for open_batch in [Vec::new(), vec!["call-1".to_owned()]] {
+            assert_eq!(
+                without_the_refused_turn(&binding(None), &open_batch).unwrap(),
+                binding(None),
+                "a record without a turn in flight is judged as it is"
+            );
         }
     }
 

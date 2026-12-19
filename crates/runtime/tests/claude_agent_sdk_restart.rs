@@ -18,6 +18,8 @@ mod delegate_plan_omit;
 mod evaluator_report;
 #[path = "evaluator_report_fixture/mod.rs"]
 mod evaluator_report_fixture;
+#[path = "claude_agent_sdk_restart/in_flight.rs"]
+mod in_flight;
 #[path = "claude_agent_sdk_restart/module_fix_delegate.rs"]
 mod module_fix_delegate;
 #[path = "module_fix_delegate_fixture/mod.rs"]

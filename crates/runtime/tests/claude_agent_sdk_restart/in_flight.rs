@@ -1,0 +1,180 @@
+//! #1907 PR1: an ordinary turn of a session with a confirmed SDK position is recorded durably
+//! before it is written to the session. A core that stops with such a turn outstanding (a clean
+//! retirement while the request is in flight) leaves a record that its successor never resumes
+//! and never summarizes: the turn is not sent a second time, and no tool is run again.
+//!
+//! The transcript copy is put back to the bytes it held at the position the previous turn
+//! confirmed, so that nothing about the copy says the turn reached the model (the CLI writes the
+//! input to its transcript on receipt, which is what refused such a copy before); only the record
+//! of the turn refuses.
+use super::*;
+use claude_agent_sdk_support::no_boundary::stored_messages;
+
+const NEXT_QUESTION: &str = "the next question";
+
+fn read_call() -> String {
+    format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#)
+}
+
+fn continue_on(
+    runtime: &runtime::AgentRuntime,
+    run: RunId,
+    text: &str,
+) -> Result<RunId, runtime::RuntimeError> {
+    runtime.continue_goal(run, text.to_owned(), run_config())
+}
+
+/// The core's clean retirement with a request in flight, through the product's own steps (the
+/// capture missed its deadline, the runs are retired and joined, the SDK sessions are stopped and
+/// released), then the wait for the old runs and their sessions to be gone. Expands in the caller so
+/// that the guards the steps return live as long as the caller does.
+macro_rules! retire_cleanly {
+    ($runtime:expr, $rig:expr) => {
+        let old = &$runtime;
+        let attempt = old.begin_clean_stop().unwrap();
+        old.interrupt_clean_stop(&attempt, tokio::time::Instant::now())
+            .unwrap();
+        let _capture = old.reserve_clean_stop_capture(&attempt).unwrap();
+        old.retire_clean_stop(&attempt).unwrap();
+        let stopping = sdk::begin_restart_stop();
+        old.join_clean_stop_runs().await.unwrap();
+        let budget = std::time::Duration::from_secs(24 * 60 * 60);
+        let stop = stopping.finish(tokio::time::Instant::now() + budget).await;
+        let _unconfirmed = stop
+            .release_holders(std::time::Instant::now() + budget)
+            .unwrap();
+        $rig.settle().await;
+    };
+}
+
+fn assert_binding_says_turn_in_flight(rig: &Rig, run: RunId) {
+    let copy = rig.copy_of(run).expect("the run's record");
+    let binding = binding_of(&copy);
+    assert!(
+        binding["in_flight"]["turn"].is_u64(),
+        "the record says a turn was being sent: {binding}"
+    );
+}
+
+/// What the successor does with the run: it is continued once and ends in an error that names the
+/// turn of unknown outcome; nothing is sent, no tool runs, and once the run is collected another
+/// continuation is refused at the entry.
+async fn assert_successor_refuses(
+    rig: &Rig,
+    run: RunId,
+    sent_before: usize,
+    executed_before: usize,
+) {
+    rig.restart_sdk_host();
+    let next = rig.next_process(false);
+    let mut events = next.bus.subscribe();
+    let mut reasons = next.bus.subscribe();
+    let mut audit = next.bus.subscribe();
+    continue_on(&next.runtime, run, "again").expect("the record is held, the run is continued");
+    until_phase_error(&mut events, run).await;
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    assert!(
+        reason.contains("nothing says whether the model received it"),
+        "{reason}"
+    );
+    rig.settle().await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent_before,
+        "the turn was not sent a second time"
+    );
+    assert_eq!(rig.executed.count(), executed_before, "no tool ran again");
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert_eq!(started_calls(&seen), Vec::<String>::new());
+    assert_eq!(sdk::live_sessions(), 0);
+
+    let refused = continue_on(&next.runtime, run, "once more");
+    assert!(
+        matches!(&refused, Err(runtime::RuntimeError::RunRestoreFailed { reason, .. })
+            if format!("{reason:?}").contains("cannot be continued in this build")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent_before,
+        "nothing was sent for it"
+    );
+}
+
+// Given: a run with a confirmed position whose next turn reached the upstream and is not answered
+// When: the core is retired cleanly, the transcript copy is put back to the position the previous
+// turn confirmed, and a core that takes over continues the run
+// Then: the run ends in an error naming the turn of unknown outcome, the turn is not sent a
+// second time, no tool runs again, and a later continuation is refused at the entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_in_flight_at_a_clean_retirement_is_not_sent_again_by_the_next_core() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat("sdk-in-flight-retired", "first question");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn_of(&rig, &mut events, run, &read_call()).await;
+    assert_eq!(rig.executed.count(), 1);
+    let history = stored_messages(&rig, run);
+    let sent_before = rig.mock.requests().len();
+    assert_eq!(sent_before, 3);
+    let transcript = transcript_of(&rig.copy_of(run).expect("the run's record"));
+    let confirmed = std::fs::read(&transcript).unwrap();
+    assert!(binding_of(&rig.copy_of(run).unwrap())["in_flight"].is_null());
+
+    let in_flight = sent_before + 1;
+    rig.mock.hold_response(in_flight);
+    rig.runtime.send_message(run, NEXT_QUESTION.into()).unwrap();
+    rig.mock.wait_requests(in_flight).await;
+    assert_binding_says_turn_in_flight(&rig, run);
+    retire_cleanly!(rig.runtime, rig);
+    std::fs::write(&transcript, &confirmed).unwrap();
+    assert_eq!(rig.mock.requests().len(), in_flight);
+
+    assert_successor_refuses(&rig, run, in_flight, 1).await;
+    assert_eq!(
+        stored_messages(&rig, run)[..history.len()],
+        history[..],
+        "the saved history only grew"
+    );
+}
+
+// Given: a core that took the run over after a clean stop, whose save of the record right after
+// the session was opened fails, and whose next turn reached the upstream unanswered
+// When: that core is retired cleanly, the copy is put back, and a third core continues the run
+// Then: the turn is still recorded as in flight (it is written in full before the turn is sent,
+// whatever the save at open did), so the third core refuses it and sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_after_a_failed_save_at_open_is_still_recorded_before_it_is_sent() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat("sdk-in-flight-open-save", "first question");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn_of(&rig, &mut events, run, &read_call()).await;
+    assert_eq!(rig.executed.count(), 1);
+    let sent_before = rig.mock.requests().len();
+    assert_eq!(sent_before, 3);
+    let transcript = transcript_of(&rig.copy_of(run).expect("the run's record"));
+    let confirmed = std::fs::read(&transcript).unwrap();
+    // The first core stops while the run waits: its session is released with a record that names
+    // no holder and no turn in flight.
+    {
+        retire_cleanly!(rig.runtime, rig);
+    }
+    assert!(binding_of(&rig.copy_of(run).unwrap())["in_flight"].is_null());
+
+    rig.restart_sdk_host();
+    let second = rig.next_process(false);
+    sdk::fail_session_open_save_for_tests(true);
+    let in_flight = sent_before + 1;
+    rig.mock.hold_response(in_flight);
+    continue_on(&second.runtime, run, NEXT_QUESTION).expect("the second core continues the run");
+    rig.mock.wait_requests(in_flight).await;
+    sdk::fail_session_open_save_for_tests(false);
+    assert_binding_says_turn_in_flight(&rig, run);
+    retire_cleanly!(second.runtime, rig);
+    std::fs::write(&transcript, &confirmed).unwrap();
+    assert_eq!(rig.mock.requests().len(), in_flight);
+
+    assert_successor_refuses(&rig, run, in_flight, 1).await;
+}

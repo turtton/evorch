@@ -170,6 +170,71 @@ async fn wait_at_fork_tool_request_for_tests() {
     }
 }
 
+#[cfg(feature = "live-test-endpoints")]
+static REQUEST_RECORD_FAILS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Makes the durable record a normal turn writes before it is sent fail (nothing is then sent),
+/// or stops failing it. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn fail_request_record_for_tests(fail: bool) {
+    REQUEST_RECORD_FAILS.store(fail, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn request_record_fails() -> bool {
+    REQUEST_RECORD_FAILS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static SESSION_OPEN_SAVE_FAILS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Makes the save a session makes right after it was opened fail (it is ignored by the product),
+/// or stops failing it. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn fail_session_open_save_for_tests(fail: bool) {
+    SESSION_OPEN_SAVE_FAILS.store(fail, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn session_open_save_fails() -> bool {
+    SESSION_OPEN_SAVE_FAILS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static TURN_WRITE_HOLD: std::sync::Mutex<Option<std::sync::Arc<SpawnHold>>> =
+    std::sync::Mutex::new(None);
+
+/// Holds every normal turn just after its durable record is written and before anything is
+/// written to its session, until released. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn hold_turn_writes_for_tests(hold: bool) -> Option<std::sync::Arc<SpawnHold>> {
+    let installed = hold.then(|| {
+        std::sync::Arc::new(SpawnHold {
+            reached: tokio::sync::Notify::new(),
+            go: tokio::sync::watch::channel(false).0,
+        })
+    });
+    *TURN_WRITE_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = installed.clone();
+    installed
+}
+
+#[cfg(feature = "live-test-endpoints")]
+async fn wait_at_turn_write_for_tests() {
+    let hold = TURN_WRITE_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hold) = hold {
+        let mut go = hold.go.subscribe();
+        hold.reached.notify_one();
+        let _ = go.wait_for(|go| *go).await;
+    }
+}
+
 /// Whether this pinned SDK gives an escalation review its answer as a validated structured
 /// output on a disposable session. The product answers `true`; a test can turn it off to see
 /// where a review goes when the SDK cannot (never to a prompt-only request).

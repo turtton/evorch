@@ -1799,3 +1799,136 @@ pub async fn product_member_summary_follows_a_refused_input_whatever_the_copy_ho
     );
     t.finish(&[run, quiet]).await;
 }
+
+/// A run whose first turn the session answered, and the request of its next (ordinary) turn: the
+/// session holds a confirmed SDK position, so the next turn is recorded before it is sent.
+async fn settled_ingress(run: &str) -> (Ingress, ChatRequest) {
+    let t = Ingress::start().await;
+    let mut conversation = t.request(
+        run,
+        vec![
+            text(Role::System, "G1: product turn in flight"),
+            text(Role::User, "first question"),
+        ],
+    );
+    let first = t.client.send(&t.auth, &conversation).await.unwrap();
+    conversation
+        .messages
+        .extend([first.message, text(Role::User, "second question")]);
+    assert_eq!(t.mock.requests().len(), 1);
+    (t, conversation)
+}
+
+fn binding_bytes(run: &str) -> Vec<u8> {
+    std::fs::read(
+        run_copy_dir(run)
+            .expect("the run's directory")
+            .join("binding.json"),
+    )
+    .unwrap()
+}
+
+fn recorded_in_flight(run: &str) -> serde_json::Value {
+    binding_of(&run_copy_dir(run).expect("the run's directory"))["in_flight"].clone()
+}
+
+/// The refusal a request of unknown outcome meets on the next try, and nothing sent for it.
+fn assert_request_unknown(error: &providers::ProviderError) {
+    let text = error.to_string();
+    assert!(text.contains("cannot be resumed"), "{text}");
+    assert!(
+        text.contains("nothing says whether the model received it"),
+        "{text}"
+    );
+}
+
+/// The record a normal turn is made before it is sent fails: nothing is sent, the record on disk
+/// is byte for byte what it was, and the same turn is then sent once, on the same prefix, leaving
+/// no turn in flight behind.
+pub async fn product_turn_record_failure_sends_nothing() {
+    use providers::provider::claude_agent_sdk as sdk;
+    let run = "ingress-in-flight-record-fails";
+    let (t, conversation) = settled_ingress(run).await;
+    let before = binding_bytes(run);
+    assert!(recorded_in_flight(run).is_null());
+
+    sdk::fail_request_record_for_tests(true);
+    let failed = t.client.send(&t.auth, &conversation).await;
+    sdk::fail_request_record_for_tests(false);
+    let error = failed.expect_err("the turn could not be recorded");
+    assert!(error.to_string().contains("nothing was sent"), "{error}");
+    assert_eq!(t.mock.requests().len(), 1, "nothing was sent");
+    assert_eq!(binding_bytes(run), before, "the record is as it was");
+
+    wait_retired().await;
+    t.client.send(&t.auth, &conversation).await.unwrap();
+    let wire = t.mock.requests();
+    assert_eq!(wire.len(), 2, "the turn was sent once");
+    super::assert_normal_prefix(&wire[0], &wire[1]);
+    assert!(recorded_in_flight(run).is_null(), "the answer cleared it");
+    t.finish(&[run]).await;
+}
+
+/// The turn is recorded and the core's processes die before anything is written to the session:
+/// the record says so durably, nothing is sent, and the next try is refused without sending.
+pub async fn product_turn_stopped_after_its_record_is_never_sent() {
+    use providers::provider::claude_agent_sdk as sdk;
+    let run = "ingress-in-flight-held";
+    let (t, conversation) = settled_ingress(run).await;
+    let hold = sdk::hold_turn_writes_for_tests(true).expect("the hold");
+    let (sent, ()) = tokio::join!(t.client.send(&t.auth, &conversation), async {
+        hold.reached().await;
+        assert_eq!(recorded_in_flight(run)["turn"], 2, "the turn is recorded");
+        assert_eq!(t.mock.requests().len(), 1, "and nothing was sent yet");
+        assert!(t.ledger.stop_all_children() > 0);
+        hold.release();
+    });
+    sdk::hold_turn_writes_for_tests(false);
+    sent.expect_err("the session is gone");
+    wait_retired().await;
+    assert_eq!(t.mock.requests().len(), 1);
+
+    let again = t.client.send(&t.auth, &conversation).await;
+    assert_request_unknown(&again.expect_err("refused"));
+    assert_eq!(
+        t.mock.requests().len(),
+        1,
+        "nothing was sent for the second try"
+    );
+    assert_eq!(
+        recorded_in_flight(run)["turn"],
+        2,
+        "the record stays as it is"
+    );
+    t.finish(&[run]).await;
+}
+
+/// The turn reached the model and the core's processes die with its answer outstanding. The copy
+/// is put back to the position it confirmed before the turn, so that nothing about the copy says the
+/// turn was received; only the record of the turn refuses to send it a second time.
+pub async fn product_turn_stopped_with_its_answer_outstanding_is_never_sent_again() {
+    let run = "ingress-in-flight-answer";
+    let (t, conversation) = settled_ingress(run).await;
+    let transcript = transcript_path(run);
+    let confirmed = std::fs::read(&transcript).unwrap();
+    t.mock.hold_response(2);
+    let (sent, ()) = tokio::join!(t.client.send(&t.auth, &conversation), async {
+        t.mock.wait_requests(2).await;
+        assert!(t.ledger.stop_all_children() > 0);
+    });
+    sent.expect_err("the session died with the answer outstanding");
+    wait_retired().await;
+    std::fs::write(&transcript, &confirmed).unwrap();
+    t.mock.release();
+    assert_eq!(t.mock.requests().len(), 2);
+
+    let again = t.client.send(&t.auth, &conversation).await;
+    assert_request_unknown(&again.expect_err("refused"));
+    assert_eq!(
+        t.mock.requests().len(),
+        2,
+        "the turn was not sent a second time"
+    );
+    assert_eq!(recorded_in_flight(run)["turn"], 2);
+    t.finish(&[run]).await;
+}
