@@ -23,7 +23,9 @@ pub mod wire;
 
 pub use auth::ProviderAuth;
 pub use client::{
-    ModelDisplayName, ProviderClient, SetupProblem, SideQuestion, SummaryBoundaryHost,
+    LaunchAdmission, LaunchPart, LaunchPlace, LaunchTicket, ModelDisplayName, PrepareGuard,
+    PreparedLaunch, ProviderClient, QueuedLaunch, ResidentLaunchHost, SetupProblem, SideQuestion,
+    SummaryBoundaryHost,
 };
 pub use compaction::{CompactionResult, Compactor};
 pub use error::{ProviderError, SubscriptionCode, SubscriptionFailure, SubscriptionSource};

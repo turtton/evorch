@@ -1744,6 +1744,7 @@ mod tests {
             Some(RunWaitingKind::TurnCompleted),
             Some(RunWaitingKind::BlockingQuestions),
             Some(RunWaitingKind::ProviderCapacity),
+            Some(RunWaitingKind::ResidentSession),
         ];
         for seed in 0..300 {
             let mut rng = Lcg(seed);

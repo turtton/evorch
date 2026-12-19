@@ -30,7 +30,7 @@ use super::{
     managed::{ManagedProfile, Readiness},
     protocol::{self, BridgeFrame},
     rejection,
-    resident::ResidentPermit,
+    resident::{self, ResidentPermit},
     session::{
         BridgeConfig, BridgeError, BridgeSession, LinuxProc, LoopbackUpstream, ProcSource, Retired,
     },
@@ -38,8 +38,9 @@ use super::{
     store::{self, RunDir},
 };
 use crate::{
-    ChatRequest, ChatResponse, ContentBlock, ProviderAuth, ProviderCapabilities, ProviderClient,
-    ProviderError, Role, StreamEvent, SummaryBoundaryHost,
+    ChatRequest, ChatResponse, ContentBlock, LaunchAdmission, LaunchTicket, PreparedLaunch,
+    ProviderAuth, ProviderCapabilities, ProviderClient, ProviderError, QueuedLaunch,
+    ResidentLaunchHost, Role, StreamEvent, SummaryBoundaryHost,
     observe::AttemptObserver,
     sdk_boundary::{BoundaryFact, ClaimedBoundary, SdkBoundary},
     stream::DeltaStream,
@@ -360,6 +361,7 @@ impl ClaudeAgentSdkClient {
                 .collect(),
             boundary,
             event_bus: self.event_bus.clone(),
+            place: std::sync::Mutex::new(None),
         })
     }
 
@@ -959,6 +961,80 @@ impl ProviderClient for ClaudeAgentSdkClient {
         _auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
+        self.stream_with(request, None).await
+    }
+
+    fn resident_launch_host(&self) -> Option<&dyn ResidentLaunchHost> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl ResidentLaunchHost for ClaudeAgentSdkClient {
+    fn prepare_launch(&self, run_id: &str) -> Option<crate::client::PrepareGuard> {
+        hub::prepare_launch(run_id).map(crate::client::LaunchPart::new)
+    }
+
+    fn admit_or_queue(&self, run_id: &str) -> LaunchAdmission {
+        match resident::admit_or_queue(run_id) {
+            resident::Admission::Admitted(permit) => {
+                LaunchAdmission::Admitted(crate::client::LaunchPart::new(permit))
+            }
+            resident::Admission::Queued(ticket) => {
+                LaunchAdmission::Queued(LaunchTicket::new(QueuedPlace(ticket)))
+            }
+        }
+    }
+
+    async fn stream_placed(
+        &self,
+        _auth: &ProviderAuth,
+        request: &ChatRequest,
+        launch: PreparedLaunch,
+    ) -> Result<DeltaStream, ProviderError> {
+        let PreparedLaunch { guard, place } = launch;
+        let (Ok(guard), Ok(place)) = (
+            guard.into_inner::<hub::PrepareGuard>(),
+            place.into_inner::<ResidentPermit>(),
+        ) else {
+            return Err(unavailable(
+                "the launch was prepared by another provider client",
+            ));
+        };
+        self.stream_with(request, Some((guard, place))).await
+    }
+}
+
+/// The queue entry of a request that waits for a resident place (see [`resident::Ticket`]).
+struct QueuedPlace(resident::Ticket);
+
+impl QueuedLaunch for QueuedPlace {
+    fn wait(
+        &mut self,
+    ) -> futures_core::future::BoxFuture<'_, Result<crate::client::LaunchPlace, String>> {
+        Box::pin(async move {
+            self.0
+                .wait()
+                .await
+                .map(crate::client::LaunchPart::new)
+                .map_err(|stall| stall.to_string())
+        })
+    }
+
+    fn withdraw(&mut self) -> bool {
+        self.0.withdraw()
+    }
+}
+
+impl ClaudeAgentSdkClient {
+    /// [`ProviderClient::stream`], for a request that may come with the launch it was prepared
+    /// and granted a place for (see [`ResidentLaunchHost`]): its take of the run's slot is the one
+    /// the marker lets by, and the place goes to the step's launch.
+    async fn stream_with(
+        &self,
+        request: &ChatRequest,
+        launch: Option<(hub::PrepareGuard, ResidentPermit)>,
+    ) -> Result<DeltaStream, ProviderError> {
         crate::message::video::check_unsupported(request)?;
         if request.observation.as_ref().is_some_and(|observation| {
             matches!(
@@ -971,6 +1047,14 @@ impl ProviderClient for ClaudeAgentSdkClient {
             return self.auxiliary(request).await;
         }
         let (run_id, generation) = Self::validate(request)?;
+        if launch
+            .as_ref()
+            .is_some_and(|(guard, _)| guard.run_id() != run_id)
+        {
+            return Err(unavailable(format!(
+                "{run_id}: the launch was prepared for another run"
+            )));
+        }
         if let Some(stopped) = billing::refusal(&run_id) {
             return Err(stopped);
         }
@@ -987,8 +1071,29 @@ impl ProviderClient for ClaudeAgentSdkClient {
             })
             .transpose()
             .map_err(unavailable)?;
-        let (reservation, taken) = hub::take(&run_id).await.map_err(unavailable)?;
+        let (guard, place) = launch.unzip();
+        let (reservation, taken) = match &guard {
+            Some(guard) => hub::take_prepared(guard).await,
+            None => hub::take(&run_id).await,
+        }
+        .map_err(unavailable)?;
         let step = self.step_of(request, run_id, generation, boundary)?;
+        match (&taken, place) {
+            (Taken::Absent, place) => {
+                *step
+                    .place
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = place;
+            }
+            (Taken::Session(_), place) => {
+                debug_assert!(
+                    place.is_none(),
+                    "a request that was prepared for a new session met a live one"
+                );
+                drop(place);
+            }
+        }
+        drop(guard);
         let observer = AttemptObserver::new(
             self.event_bus.clone(),
             PROVIDER_LABEL,
@@ -1036,6 +1141,9 @@ struct Step {
     /// The continuation boundary this step was accepted for, if the host declared one.
     boundary: Option<ClaimedBoundary>,
     event_bus: Option<Arc<EventBus>>,
+    /// The place a request that waited for it was granted (see [`ResidentLaunchHost`]): the
+    /// launch of this step's session takes it, so that it is never admitted a second time.
+    place: std::sync::Mutex<Option<ResidentPermit>>,
 }
 
 /// How a failed step is known to have ended with the model having done nothing for it. Only a
@@ -1354,12 +1462,17 @@ async fn run_step(
                 // retired first (kill-first, the tree observed gone, its scratch directory and
                 // relay socket removed), and only then does the run's own copy resume under the
                 // member's model, settings and frozen instructions.
-                session.retire_for_member_switch().await.map_err(|error| {
+                let kept = session.retire_for_member_switch().await.map_err(|error| {
                     unavailable(format!(
                         "{} has a session that could not be confirmed stopped, so it does not move to the next member: {error}",
                         step.run_id
                     ))
                 })?;
+                // The run keeps its place across the switch: the session that replaces this one
+                // takes it (see `launch_session`), and a waiter never does.
+                if let Some(permit) = kept {
+                    hub::hand_over(&step.run_id, permit);
+                }
                 open_session(
                     step,
                     catalog,
@@ -1730,7 +1843,7 @@ async fn reclaim_for_target(
     if let Err(error) = preflight(step) {
         return Err(untouched(error, session));
     }
-    session
+    let kept = session
         .reclaim_unsent(key, &LinuxProc)
         .await
         .map_err(|error| {
@@ -1738,8 +1851,11 @@ async fn reclaim_for_target(
                 "{} has a session that could not be reclaimed for the request's target: {error}",
                 step.run_id
             ))
-            .into()
-        })
+        })?;
+    if let Some(permit) = kept {
+        hub::hand_over(&step.run_id, permit);
+    }
+    Ok(())
 }
 
 /// The boundary a failed step may be made again on: only the boundary's first request (B), and
@@ -1845,7 +1961,12 @@ async fn after_refusal(
         if retires_refused_session(unsent.as_ref(), failure.rejection) {
             let session_id = session.identity.session_id.clone();
             match session.retire_for_member_switch().await {
-                Ok(()) => {
+                Ok(kept) => {
+                    // The member switch that follows keeps the run's place (a single try
+                    // never waits, so a waiter would otherwise take it first).
+                    if let Some(permit) = kept {
+                        hub::hand_over(&step.run_id, permit);
+                    }
                     if let Some(refused) = ground.into_refused(session_id) {
                         hub::note_refused_attempt(&step.run_id, refused);
                     }
@@ -1857,15 +1978,22 @@ async fn after_refusal(
         }
         return failure;
     };
-    if let Err(error) = session.reclaim_unsent(key, &LinuxProc).await {
-        tracing::warn!(run = %step.run_id, %error, "a refused first request's session could not be reclaimed");
-        report_warning(
-            step,
-            format!(
-                "{} was refused its first request after a summary boundary and its session could not be reclaimed: {error}",
-                step.run_id
-            ),
-        );
+    match session.reclaim_unsent(key, &LinuxProc).await {
+        Ok(kept) => {
+            if let Some(permit) = kept {
+                hub::hand_over(&step.run_id, permit);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(run = %step.run_id, %error, "a refused first request's session could not be reclaimed");
+            report_warning(
+                step,
+                format!(
+                    "{} was refused its first request after a summary boundary and its session could not be reclaimed: {error}",
+                    step.run_id
+                ),
+            );
+        }
     }
     failure
 }
@@ -3317,10 +3445,22 @@ async fn launch_session(
 ) -> Result<Box<RunSession>, ProviderError> {
     // Before anything of the launch is created or removed: a full table refuses a new tree here,
     // and a candidate that replaces a tree just confirmed gone arrives with that tree's count.
-    let handed = match &mut launch {
+    let stopped = match &mut launch {
         Launch::Candidate(Stopped::Confirmed(_, permit), ..) => permit.take(),
         _ => None,
     };
+    let granted = step
+        .place
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let kept = hub::take_handed(&step.run_id);
+    // One place per launch, in this order: the one of the tree just stopped, the one the request
+    // waited for, the one the run kept across a member switch. A place that is not used is given
+    // back here, outside every hub lock, so that a run never holds two.
+    let mut offered = [stopped, granted, kept].into_iter().flatten();
+    let handed = offered.next();
+    drop(offered);
     let permit = match handed {
         Some(permit) => permit,
         None => ResidentPermit::admit().map_err(|full| {
@@ -4662,6 +4802,7 @@ mod tests {
             messages: Vec::new(),
             boundary,
             event_bus,
+            place: std::sync::Mutex::new(None),
         }
     }
 

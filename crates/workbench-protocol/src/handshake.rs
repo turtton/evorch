@@ -147,7 +147,9 @@ impl ProtocolVersion {
     /// peer cannot decode (it denies unknown fields and variants).
     /// Version 61 adds `LaneSummary::latest_report_unreadable`, which an earlier peer cannot decode (it
     /// denies unknown fields).
-    pub const CURRENT: Self = Self(61);
+    /// Version 62 adds `RunWaitingKind::ResidentSession` (a running run queued for a Claude Agent SDK resident place),
+    /// which an earlier peer cannot decode (it denies unknown variants).
+    pub const CURRENT: Self = Self(62);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

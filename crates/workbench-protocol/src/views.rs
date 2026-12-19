@@ -181,6 +181,9 @@ pub enum RunWaitingKind {
     /// The run is `Running` and its model request waits for a free slot of its provider
     /// profile (`providers.<name>.max_concurrent_requests`).
     ProviderCapacity,
+    /// The run is `Running` and its model request waits in line for a resident place of the
+    /// Claude Agent SDK (`max_resident_sessions`).
+    ResidentSession,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

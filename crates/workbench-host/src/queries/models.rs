@@ -56,6 +56,7 @@ pub(crate) fn waiting_kind(agent: &runtime::AgentSummary) -> Option<RunWaitingKi
         runtime::WaitingObservation::TurnCompleted => RunWaitingKind::TurnCompleted,
         runtime::WaitingObservation::BlockingQuestions => RunWaitingKind::BlockingQuestions,
         runtime::WaitingObservation::ProviderCapacity => RunWaitingKind::ProviderCapacity,
+        runtime::WaitingObservation::ResidentSession => RunWaitingKind::ResidentSession,
     })
 }
 pub(crate) fn phase(phase: AgentRunPhase) -> RunPhase {

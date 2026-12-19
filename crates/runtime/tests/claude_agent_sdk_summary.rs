@@ -15,7 +15,8 @@ mod stopped_boundary;
 mod support;
 
 use claude_agent_sdk_support::continuity::{
-    host_continuity_broken, host_continuity_broken_with, host_first_input_texts, instruction_blocks,
+    catalog, host_continuity_broken, host_continuity_broken_with, host_first_input_texts,
+    instruction_blocks,
 };
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::no_boundary::{
@@ -126,23 +127,26 @@ fn host_tools_of_run(rig: &Rig, run: RunId) -> Vec<providers::ToolSpec> {
         .tools
 }
 
-/// The host tools as the request's own catalog carries them.
+/// The host tools as the request's own catalog carries them, in the order the request lists them.
+fn wire_catalog_in_order(request: &Recorded) -> Vec<Value> {
+    request.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| {
+            let name = tool["name"].as_str()?.strip_prefix("mcp__evorch__")?;
+            Some(json!({
+                "name": name,
+                "description": tool["description"],
+                "inputSchema": tool["input_schema"],
+            }))
+        })
+        .collect()
+}
+
+/// [`wire_catalog_in_order`], sorted by name: the set of tools, not their order.
 fn wire_catalog(request: &Recorded) -> Vec<Value> {
-    sorted(
-        request.body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|tool| {
-                let name = tool["name"].as_str()?.strip_prefix("mcp__evorch__")?;
-                Some(json!({
-                    "name": name,
-                    "description": tool["description"],
-                    "inputSchema": tool["input_schema"],
-                }))
-            })
-            .collect(),
-    )
+    sorted(wire_catalog_in_order(request))
 }
 
 /// The texts of a request's user input that the host wrote: every text but the SDK's own
@@ -1030,6 +1034,30 @@ fn boundary_notices(events: &[event_bus::Event]) -> Vec<String> {
         .collect()
 }
 
+/// The ID of the call the old session made, as its own wire carried it (`requests` are what the
+/// mock saw until then), and the position of its result among the run's recorded non-system
+/// messages (`raw`).
+fn the_call_and_its_result(requests: &[Recorded], raw: &[Value]) -> (String, usize) {
+    let call_id = requests.last().unwrap().body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .find(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .expect("the old session made a call");
+    let position = raw
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .position(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+        })
+        .unwrap();
+    (call_id, position)
+}
+
 /// B's input as the fixture alone writes it: see the first test of this file.
 fn expected_b_of(checkpoint_id: &str, call_id: &str, position: usize, latest: &str) -> String {
     format!(
@@ -1307,6 +1335,295 @@ async fn a_confirmed_429_on_b_sends_b_again_on_the_next_member_from_the_same_che
     rig.settle().await;
     assert_eq!(sdk::live_sessions(), 0);
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// `two_members` under a limit on resident sessions.
+fn two_members_under_limit(limit: u32) -> impl FnOnce(&mut config::Config) {
+    move |config| {
+        two_members(config);
+        let Some(config::ProviderBackendConfig::AgentSdk {
+            max_resident_sessions,
+            ..
+        }) = &mut config.providers.get_mut(PROFILE).unwrap().backend
+        else {
+            panic!("the profile is an agent-sdk profile");
+        };
+        *max_resident_sessions = std::num::NonZeroU32::new(limit);
+    }
+}
+
+/// Whether `run` is shown queued for a resident place.
+fn queued_for_place(rig: &Rig, run: RunId) -> bool {
+    rig.runtime.list_agents().into_iter().any(|agent| {
+        agent.run_id == run
+            && agent.phase == AgentRunPhase::Running
+            && agent.waiting == Some(runtime::WaitingObservation::ResidentSession)
+    })
+}
+
+/// Reads the bus until `run` is shown queued for a resident place.
+async fn until_queued_for_place(rig: &Rig, events: &mut event_bus::EventReceiver, run: RunId) {
+    while !queued_for_place(rig, run) {
+        events.recv().await.expect("the bus stays open");
+    }
+}
+
+// Given: limit 2 on a two-member worker chain, a neighbour and a run that each hold a place
+//        (the run with a tool call in its history), and a third chat W whose first request waits
+//        for a place; a manual compaction whose B is answered with a 429
+// When: B is sent again on the next member (a new session started from the same checkpoint), a
+//       follow-up F and a normal turn N follow, and then the neighbour stops
+// Then: the place the run's own session gave up was handed to the run's new session, not to W
+//       (W stays queued, nothing of W reaches the mock, and no more than two trees ever stand);
+//       B and its resend carry the same input and catalog, with one checkpoint and no call
+//       dispatched again; the resent B, F and N keep the prefix (F -> N reuses F's input); only
+//       when the neighbour's place is freed does W's first request reach the mock
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resent_b_keeps_its_place_while_a_third_chat_waits_for_one() {
+    let rig = Rig::start_observing_mcp_configured(two_members_under_limit(2))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let neighbour = chain_chat(&rig, "sdk-neighbour");
+    until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    let run = chain_chat(&rig, "sdk-resend");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    assert_eq!(rig.executed.count(), 1);
+    let copy = rig.copy_of(run).unwrap();
+    let old_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let raw_before = stored_messages(&rig, run);
+    let before_requests = rig.mock.requests();
+    let (call_id, position) = the_call_and_its_result(&before_requests, &raw_before);
+    let before_wire = wire_catalog(before_requests.last().unwrap());
+    assert_eq!(sdk::resident_trees(), 2);
+
+    // The third chat finds the table full and waits; nothing of it reaches the mock.
+    let waiting = chain_chat(&rig, "sdk-waiting");
+    until_queued_for_place(&rig, &mut events, waiting).await;
+    assert_eq!(rig.mock.requests().len(), before_requests.len());
+    let _ = audit.drain_pending_snapshot_counting_lag();
+
+    let b_ordinal = before_requests.len() + 1;
+    rig.mock.rate_limit_response(b_ordinal);
+    rig.runtime.compact(run).unwrap();
+    turn(&rig, &mut events, run, "third question").await;
+    assert!(queued_for_place(&rig, waiting), "W still waits");
+    assert!(sdk::resident_waiting(&waiting.to_string()));
+    assert!(sdk::resident_trees() <= 2);
+
+    // B was refused and sent again on the next member, with the same input and catalog.
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        b_ordinal + 1,
+        "B twice, and nothing else: the refused one and the one that was answered"
+    );
+    let (refused, resent) = (&requests[b_ordinal - 1], &requests[b_ordinal]);
+    assert_eq!(
+        (refused.model.as_str(), resent.model.as_str()),
+        (MODEL, OPUS)
+    );
+    assert_eq!((refused.message_count, resent.message_count), (1, 1));
+    let checkpoint_id = format!("ckpt-{run}-0");
+    let expected_b = expected_b_of(&checkpoint_id, &call_id, position, "third question");
+    assert_eq!(host_texts(refused), std::slice::from_ref(&expected_b));
+    assert_eq!(host_texts(resent), [expected_b]);
+    assert_eq!(wire_catalog(refused), wire_catalog(resent));
+    assert_eq!(wire_catalog(resent), before_wire);
+    // The same MCP tools in the same wire order (an order-only change would not show in the
+    // sorted comparison above).
+    assert_eq!(
+        wire_catalog_in_order(refused),
+        wire_catalog_in_order(resent),
+        "B's MCP tools keep their wire order when it is sent again"
+    );
+    assert_eq!(
+        wire_catalog_in_order(resent),
+        wire_catalog_in_order(before_requests.last().unwrap()),
+        "and the order the old session was sent"
+    );
+
+    // One summary, no call dispatched again, the binding names the new session.
+    let checkpoints = stored_checkpoints(&rig, run);
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0]["id"], checkpoint_id);
+    let raw_after = stored_messages(&rig, run);
+    assert_eq!(raw_after[..raw_before.len()], raw_before[..]);
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        1,
+        "one summary"
+    );
+    assert_eq!(tool_started(&seen), Vec::<String>::new());
+    assert_eq!(rig.executed.count(), 1, "no call was run again");
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, old_session);
+    assert_eq!(binding["transition"]["checkpoint"], checkpoint_id);
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    assert_eq!(boundary_notices(&seen).len(), 2);
+
+    // B -> F -> N on the new member: the resent B's input is kept, and N reuses F's.
+    turn(&rig, &mut events, run, "F follow-up").await;
+    turn(&rig, &mut events, run, "N the next normal turn").await;
+    let requests = rig.mock.requests();
+    let (f, n) = (&requests[b_ordinal + 1], &requests[b_ordinal + 2]);
+    assert_eq!((f.model.as_str(), n.model.as_str()), (OPUS, OPUS));
+    assert_eq!(host_continuity_broken(resent, f), None);
+    assert_eq!(host_continuity_broken(f, n), None);
+    assert!(
+        reuses_previous_input(f, n),
+        "N reused {} of F's {} bytes",
+        n.cached_bytes,
+        f.prompt_bytes
+    );
+    assert_eq!(requests.len(), b_ordinal + 3, "B refused, B resent, F, N");
+    assert!(queued_for_place(&rig, waiting), "W still waits");
+    assert!(sdk::resident_trees() <= 2);
+
+    // When the neighbour's place is freed, W is granted and its first request reaches the mock.
+    rig.runtime
+        .stop(neighbour, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut events, neighbour, AgentRunPhase::Stopped).await;
+    until_phase(&mut events, waiting, AgentRunPhase::Waiting).await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        b_ordinal + 4,
+        "W's first request"
+    );
+    for id in [run, waiting] {
+        rig.runtime.stop(id, runtime::StopScope::SelfOnly).unwrap();
+        until_phase(&mut events, id, AgentRunPhase::Stopped).await;
+    }
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+}
+
+// Given: limit 2 on a two-member worker chain, a neighbour and a run holding a place, and a third
+//        chat W waiting for one; an ordinary request of the run (not B) answered with a 429
+// When: routing moves the run to the next member
+// Then: the place the run's own session gave up was kept for the run (a member switch is not a
+//       new admission): the next member answers, W is still queued and nothing of W reaches the
+//       mock, and no more than two trees ever stand; the switch is the one boundary (B carries
+//       the host's checkpoint naming the call and its result, one summary, no call run again,
+//       the same instructions and the same ordered tool catalog as the refused request), and the
+//       follow-up and the normal turn after it keep the prefix (F -> N reuses F's input)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_429_moves_the_run_to_the_next_member_without_a_new_admission() {
+    let rig = Rig::start_observing_mcp_configured(two_members_under_limit(2))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let neighbour = chain_chat(&rig, "sdk-neighbour");
+    until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    let run = chain_chat(&rig, "sdk-ordinary-429");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let waiting = chain_chat(&rig, "sdk-waiting");
+    until_queued_for_place(&rig, &mut events, waiting).await;
+    let before_requests = rig.mock.requests();
+    let before = before_requests.len();
+    let raw_before = stored_messages(&rig, run);
+    let (call_id, position) = the_call_and_its_result(&before_requests, &raw_before);
+
+    rig.mock.rate_limit_response(before + 1);
+    turn(&rig, &mut events, run, "third question").await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), before + 2, "the refused request and B");
+    assert_eq!(requests[before].model, MODEL, "the refused request");
+    assert!(queued_for_place(&rig, waiting), "W still waits");
+    assert!(sdk::resident_waiting(&waiting.to_string()));
+    assert!(sdk::resident_trees() <= 2);
+
+    // The switch is the one boundary: B, the first request of the next member, is the host's
+    // checkpoint and the input, with the call and its result named in the checkpoint and not
+    // sent again; the host's instructions and the MCP catalog (schemas, descriptions, wire
+    // order) are those of the refused request.
+    let (refused, b) = (&requests[before], &requests[before + 1]);
+    assert_eq!(b.model, OPUS, "the next member answered");
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    let checkpoint_id = format!("ckpt-{run}-0");
+    assert_eq!(
+        host_texts(b),
+        [expected_b_of(
+            &checkpoint_id,
+            &call_id,
+            position,
+            "third question"
+        )]
+    );
+    assert_eq!(instruction_blocks(b), instruction_blocks(refused));
+    assert_eq!(wire_catalog_in_order(refused), wire_catalog_in_order(b));
+    assert_eq!(
+        wire_catalog_in_order(b),
+        wire_catalog_in_order(before_requests.last().unwrap())
+    );
+    assert_eq!(catalog(refused), catalog(b));
+    assert_eq!(
+        stored_checkpoints(&rig, run)
+            .iter()
+            .map(|checkpoint| checkpoint["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!(checkpoint_id)],
+        "one summary"
+    );
+    let raw_after = stored_messages(&rig, run);
+    assert_eq!(raw_after[..raw_before.len()], raw_before[..]);
+    assert_eq!(rig.executed.count(), 1, "no call was run again");
+
+    // B -> F -> N on the next member: the prefix B sent is kept, and N reuses F's input.
+    turn(&rig, &mut events, run, "F follow-up").await;
+    turn(&rig, &mut events, run, "N the next normal turn").await;
+    let requests = rig.mock.requests();
+    let (f, n) = (&requests[before + 2], &requests[before + 3]);
+    assert_eq!((f.model.as_str(), n.model.as_str()), (OPUS, OPUS));
+    assert_eq!(host_continuity_broken(b, f), None);
+    assert_eq!(host_continuity_broken(f, n), None);
+    assert!(
+        reuses_previous_input(f, n),
+        "N reused {} of F's {} bytes",
+        n.cached_bytes,
+        f.prompt_bytes
+    );
+    assert_eq!(requests.len(), before + 4, "refused, B, F, N");
+    assert!(queued_for_place(&rig, waiting), "W still waits");
+    assert!(sdk::resident_trees() <= 2);
+    let sent = requests.len();
+
+    rig.runtime
+        .stop(neighbour, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut events, neighbour, AgentRunPhase::Stopped).await;
+    until_phase(&mut events, waiting, AgentRunPhase::Waiting).await;
+    assert_eq!(rig.mock.requests().len(), sent + 1, "W's first request");
+    for id in [run, waiting] {
+        rig.runtime.stop(id, runtime::StopScope::SelfOnly).unwrap();
+        until_phase(&mut events, id, AgentRunPhase::Stopped).await;
+    }
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
 }
 
 const OTHER_MODEL: &str = "mock-model";

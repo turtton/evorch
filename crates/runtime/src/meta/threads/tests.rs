@@ -292,6 +292,10 @@ fn same_project_threads_are_readable_including_child_runs() {
         .unwrap();
     assert_eq!(overview["child_runs"]["total"], 1, "{overview}");
     assert_eq!(overview["child_runs"]["latest"][0]["run_id"], "run-301");
+    assert!(
+        overview["child_runs"]["latest"][0].get("waiting").is_none(),
+        "a child that is not waiting for a resident SDK place carries no `waiting` field"
+    );
     assert_eq!(overview["root_run"]["run_id"], "run-300");
     assert_eq!(overview["thread"]["title"], "title of sibling");
     assert_eq!(

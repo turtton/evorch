@@ -28,11 +28,11 @@ use std::path::PathBuf;
 
 use mock::Mock;
 use providers::{
-    ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
-    ToolSpec,
+    ChatRequest, ContentBlock, LaunchAdmission, Message, ObservationContext, PreparedLaunch,
+    ProviderAuth, ProviderClient, Role, ToolSpec,
     provider::claude_agent_sdk::{
         ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings, fail_the_spawn_for_tests,
-        install_host_services, live_sessions, release_run, resident_trees,
+        install_host_services, live_sessions, release_run, resident_trees, resident_waiting,
         set_max_resident_sessions, suspend_all, wait_retired,
     },
 };
@@ -346,4 +346,143 @@ async fn a_replaced_session_hands_its_place_to_the_candidate() {
     );
     release_run("limit-replace");
     wait_retired().await;
+}
+
+// Given: a limit of 2, one run whose session waits for input, a second run prepared and granted
+//        the other place, and a third run that finds the table full and queues
+// When: the second run launches with `stream_placed` on the place it was granted
+// Then: it starts although the third waits (one more process, the count stays 2, nothing counted
+//       twice) and the third is still in line; when the first run ends, the third is granted
+//       its place
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_launch_starts_on_its_granted_place_while_a_third_run_waits() {
+    use futures_util::StreamExt;
+    let rig = Rig::new(2).await;
+    rig.open_idle("limit-a").await;
+    let host = rig
+        .client
+        .resident_launch_host()
+        .expect("the SDK client queues launches");
+    let guard = host
+        .prepare_launch("limit-b")
+        .expect("a run with no session is prepared");
+    let LaunchAdmission::Admitted(place) = host.admit_or_queue("limit-b") else {
+        panic!("a free place is granted at once");
+    };
+    assert_eq!(
+        resident_trees(),
+        2,
+        "the granted place counts before the launch"
+    );
+    let LaunchAdmission::Queued(mut ticket) = host.admit_or_queue("limit-c") else {
+        panic!("the table is full: the third run queues");
+    };
+    assert!(resident_waiting("limit-c"));
+    let spawned = rig.ledger.child_stats().registered;
+
+    let mut stream = host
+        .stream_placed(
+            &rig.auth,
+            &Rig::request("limit-b", "hello"),
+            PreparedLaunch { guard, place },
+        )
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
+    drop(stream);
+    assert!(
+        rig.ledger.child_stats().registered > spawned,
+        "the placed launch started a session"
+    );
+    assert_eq!(
+        resident_trees(),
+        2,
+        "the granted place was used, not counted again"
+    );
+    assert!(
+        resident_waiting("limit-c"),
+        "the third run is still in line"
+    );
+
+    release_run("limit-a");
+    wait_retired().await;
+    let granted = ticket
+        .wait()
+        .await
+        .expect("the freed place goes to the third run");
+    assert_eq!(resident_trees(), 2, "the third run's place is counted");
+    drop(granted);
+    release_run("limit-b");
+    wait_retired().await;
+    assert_eq!(resident_trees(), 0);
+}
+
+// Given: a limit of 1, the only place held by a run whose session waits on a tool call, and a
+//        second run queued for a place
+// When: a summary boundary stages a candidate for the holder, a staging is asked for a run that
+//       has no session, and then the candidate is dropped
+// Then: the holder's candidate keeps its place (the count stays 1) and the queued run is not
+//       granted; the staging for the other run is a single try: refused at once, not queued; the
+//       dropped candidate returns the place and the queued run is granted it, once
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staging_is_a_single_try_that_keeps_the_place_of_its_run_and_the_line() {
+    let rig = Rig::new(1).await;
+    rig.open_held("limit-replace").await;
+    let host = rig
+        .client
+        .resident_launch_host()
+        .expect("the SDK client queues launches");
+    let LaunchAdmission::Queued(mut ticket) = host.admit_or_queue("limit-waiter") else {
+        panic!("the table is full: the run queues");
+    };
+    assert!(resident_waiting("limit-waiter"));
+
+    let staged = rig
+        .client
+        .stage_candidate(&Rig::request("limit-replace", "a summary stands here"))
+        .await
+        .unwrap();
+    assert_eq!(
+        resident_trees(),
+        1,
+        "the candidate took the old tree's place"
+    );
+    assert!(
+        resident_waiting("limit-waiter"),
+        "the handed-over place was not granted to the queue"
+    );
+
+    let Err(refused) = rig
+        .client
+        .stage_candidate(&Rig::request("limit-stranger", "hello"))
+        .await
+    else {
+        panic!("a staging for a run with no session needs a place and the table is full");
+    };
+    assert!(
+        refusal_text(&refused).contains("1 of 1 resident SDK sessions"),
+        "{refused}"
+    );
+    assert!(
+        !resident_waiting("limit-stranger"),
+        "a staging never queues"
+    );
+    assert!(resident_waiting("limit-waiter"));
+    assert_eq!(resident_trees(), 1);
+
+    drop(staged);
+    wait_retired().await;
+    let granted = ticket
+        .wait()
+        .await
+        .expect("the returned place goes to the queued run");
+    assert_eq!(resident_trees(), 1);
+    drop(granted);
+    release_run("limit-replace");
+    wait_retired().await;
+    assert_eq!(resident_trees(), 0);
 }

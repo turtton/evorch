@@ -122,6 +122,12 @@ pub enum RuntimeError {
         last_failure: Option<String>,
     },
 
+    /// A request that waited for a resident SDK place left the queue because a quiesce wanted an
+    /// acknowledgement. Nothing was sent, offered or recorded: the loop goes back to the top of its
+    /// turn, where the safe point acknowledges, and asks again.
+    #[error("left the resident-session queue for a safe point; nothing was sent")]
+    ResidentWithdrawn,
+
     /// Typed control result: prepare a replay boundary before sending.
     #[error("Responses replay scope changed; context preparation required")]
     ResponsesScopeChanged {

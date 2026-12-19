@@ -181,6 +181,27 @@ impl LoopShared {
 /// Model switches the loop prepares before a response arrives (ADR 0030). Each one
 /// moves the pin along the chain, so more than this means availability keeps flapping.
 const MAX_MODEL_SWITCHES: u32 = 16;
+
+/// Carries the route pins a model call wrote from the model that served it to the live model: a
+/// reload that replaced the live model while the call ran took the pins it had then. Dropped right
+/// after the call on the normal path, and by the unwinding of the arms that leave the loop's turn
+/// early (a cancel, a retirement).
+struct PinCarry {
+    from: Arc<dyn crate::AgentModel>,
+    to: Arc<dyn crate::AgentModel>,
+    run: String,
+}
+
+impl Drop for PinCarry {
+    fn drop(&mut self) {
+        // Only what the live model lacks is written: a reload did not replace it (the usual case)
+        // when it already holds the same pins, and writing them again would change nothing.
+        let pins = self.from.route_pins(&self.run);
+        if self.to.route_pins(&self.run) != pins {
+            self.to.restore_route_pins(&self.run, &pins);
+        }
+    }
+}
 /// How many times a run is reminded of shell jobs nobody has looked at before it is
 /// stopped for ignoring them.
 const MAX_UNOBSERVED_JOB_REMINDERS: u32 = 3;
@@ -1566,6 +1587,17 @@ impl LoopState {
             .restore_route_pins(&self.task.run_id.to_string(), &pins);
     }
 
+    /// What lets this run's main call leave a wait for a resident SDK place: it resolves while the
+    /// quiesce wants an acknowledgement from the run.
+    fn resident_yield(&self) -> crate::ResidentYield {
+        let runtime = self.shared.runtime.clone();
+        let run = self.task.run_id;
+        let incarnation = self.task.publication.incarnation();
+        crate::ResidentYield::new(move || {
+            crate::quiesce::Coordinator::ack_wanted(runtime.clone(), run, incarnation.clone())
+        })
+    }
+
     /// メタ操作の呼び出し元 (このループの run) の RunId を返す。
     pub(crate) fn caller_run_id(&self) -> RunId {
         self.task.run_id
@@ -2150,12 +2182,26 @@ impl LoopState {
                 return;
             }
             self.publish_context(&visible_messages, estimated, window);
+            let started_before = self.provider_request_started;
             self.provider_request_started = true;
             let reservation = self.initial_provider_reservation.take();
             // Every preparation above has declared its facts by now. The boundary goes to the
             // first attempt of this request only.
             invocation.sdk_boundary = self.sdk_boundary.handle(&self.task.run_id.to_string());
             invocation.video_history = self.video.history(&self.context.messages);
+            // Only a call that is neither a release round nor a recovered request may leave a
+            // wait for a resident SDK place when a quiesce wants its acknowledgement.
+            let call = crate::MainCall {
+                resident_yield: (!releasing && recovered.is_none()).then(|| self.resident_yield()),
+                ..crate::MainCall::default()
+            };
+            // Whatever the call ends in (and a cancel after a grant included), the route pins it
+            // wrote reach the live model, which a reload may have replaced meanwhile.
+            let carry = PinCarry {
+                from: Arc::clone(&invocation_model),
+                to: Arc::clone(&self.shared.model),
+                run: self.task.run_id.to_string(),
+            };
             let completion = tokio::select! {
                 biased;
                 changed = self.channels.cancel_rx.changed() => {
@@ -2178,8 +2224,10 @@ impl LoopState {
                     &self.context.responses_replay,
                     reservation,
                     recovered.as_ref().map(|proved| &proved.first),
+                    &call,
                 ) => result,
             };
+            drop(carry);
             // Whether that attempt succeeded or not, it used the boundary up.
             self.sdk_boundary.settle();
             invocation.sdk_boundary = None;
@@ -2232,9 +2280,20 @@ impl LoopState {
                     self.last_switch_failure = None;
                     response
                 }
+                Err(crate::RuntimeError::ResidentWithdrawn) => {
+                    // The request left the line for a resident place before anything was sent,
+                    // offered or recorded: the flag is what it was, and the turn starts again, where
+                    // the safe point acknowledges. Not a model switch, and not counted as one.
+                    debug_assert!(call.unsent());
+                    self.provider_request_started = started_before;
+                    continue;
+                }
                 Err(crate::RuntimeError::ResponsesScopeChanged { actual, selected })
                     if self.model_switches < MAX_MODEL_SWITCHES =>
                 {
+                    if call.unsent() {
+                        self.provider_request_started = started_before;
+                    }
                     self.model_switches += 1;
                     if let Err(error) =
                         compaction::prepare_responses_scope(self, &selected, actual.map(|s| *s))
@@ -2256,6 +2315,9 @@ impl LoopState {
                     last_failure,
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     // The router already moved the pin; prepare the history and send again.
+                    if call.unsent() {
+                        self.provider_request_started = started_before;
+                    }
                     self.model_switches += 1;
                     self.note_switch_failure(last_failure);
                     if let Err(error) = compaction::prepare_model_switch(

@@ -127,6 +127,8 @@ struct Child {
     phase: Option<String>,
     reason: Option<String>,
     last_error: Option<Value>,
+    /// Set only while the live child is `Running` and queued for a resident SDK session place.
+    waiting: Option<&'static str>,
 }
 
 struct Exchange {
@@ -209,11 +211,15 @@ fn overview(
                 .find(|record| record.run_id == summary.run_id)
                 .and_then(|record| scope.normalize(record).ok())
                 .and_then(|run| last_tool_error(&run));
+            let waiting = (phase.as_deref() == Some("Running")
+                && providers::provider::claude_agent_sdk::resident_waiting(&summary.run_id))
+            .then_some("resident_session");
             Child {
                 summary: summary.clone(),
                 phase,
                 reason,
                 last_error,
+                waiting,
             }
         })
         .collect();
@@ -304,14 +310,20 @@ fn overview(
                 "latest": children
                     .iter()
                     .take(detail.children)
-                    .map(|child| json!({
-                        "run_id": child.summary.run_id,
-                        "name": clip_chars(&scope.redact(&child.summary.name), 80),
-                        "role": child.summary.role,
-                        "phase": child.phase,
-                        "terminal_reason": child.reason.as_deref().map(|reason| clip_chars(reason, 200)),
-                        "last_tool_error": child.last_error,
-                    }))
+                    .map(|child| {
+                        let mut entry = json!({
+                            "run_id": child.summary.run_id,
+                            "name": clip_chars(&scope.redact(&child.summary.name), 80),
+                            "role": child.summary.role,
+                            "phase": child.phase,
+                            "terminal_reason": child.reason.as_deref().map(|reason| clip_chars(reason, 200)),
+                            "last_tool_error": child.last_error,
+                        });
+                        if let Some(waiting) = child.waiting {
+                            entry["waiting"] = json!(waiting);
+                        }
+                        entry
+                    })
                     .collect::<Vec<_>>(),
             },
             "last_exchanges": exchanges

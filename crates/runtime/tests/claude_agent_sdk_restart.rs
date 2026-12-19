@@ -1136,6 +1136,7 @@ const PREDECESSOR: StopRecord<'static> = StopRecord {
     excluded: &[],
 };
 
+#[allow(clippy::too_many_arguments)]
 async fn seal_chat(
     old: &runtime::AgentRuntime,
     runs: &[RunId],
@@ -1144,6 +1145,7 @@ async fn seal_chat(
     record: &StopRecord<'_>,
     quiesce: bool,
     during_stop: impl FnOnce(),
+    after_quiesced: Option<&dyn Fn(&runtime::AgentRuntime)>,
 ) -> (
     storage::recovery::restart::RestartTransaction,
     BTreeMap<String, String>,
@@ -1154,6 +1156,9 @@ async fn seal_chat(
     let budget = std::time::Duration::from_secs(24 * 60 * 60);
     if quiesce {
         old.wait_quiesced().await.unwrap();
+        if let Some(check) = after_quiesced {
+            check(old);
+        }
         old.interrupt_clean_stop(&attempt, tokio::time::Instant::now() + budget)
             .unwrap();
     } else {
@@ -1332,6 +1337,9 @@ struct Cold<'a> {
     /// new one reads it; the host is expected to refuse it, so the plan holds no component to
     /// prepare.
     forged: Option<&'a dyn Fn(&Rig)>,
+    /// Looks at the stopping runtime right after its quiesce completed and before the stop goes
+    /// on: what each run stored when it acknowledged.
+    after_quiesced: Option<&'a dyn Fn(&runtime::AgentRuntime)>,
 }
 
 async fn cold_boot_of(
@@ -1357,6 +1365,7 @@ async fn cold_boot_of(
         edit_copy,
         compaction,
         forged,
+        after_quiesced,
     } = cold;
     let record = record.unwrap_or(PREDECESSOR);
     let binding_before = binding_of(&rig.copy_of(run).expect("the run has a copy"));
@@ -1386,6 +1395,7 @@ async fn cold_boot_of(
         &record,
         true,
         during_stop,
+        after_quiesced,
     )
     .await;
     assert_eq!(
@@ -1682,6 +1692,7 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         &PREDECESSOR,
         false,
         || {},
+        None,
     )
     .await;
     assert!(
@@ -1766,6 +1777,7 @@ async fn only_the_sessions_confirmed_stopped_and_released_are_sealed() {
         &record,
         true,
         || {},
+        None,
     )
     .await;
 
@@ -1884,13 +1896,19 @@ fn observed(copy: &std::path::Path, file: &str) -> Vec<Value> {
 /// The replies the MCP server gave to the `tools/call`s it received, by call: the tool-use ID of
 /// the call and the reply's result, for the calls that were answered.
 fn answered_calls<'a>(calls: &'a [Value], responses: &'a [Value]) -> Vec<(&'a str, &'a Value)> {
+    // A copy that holds several sessions of a run repeats the JSON-RPC ids, so each response
+    // answers one call, the first one with its id that no earlier call took.
+    let mut taken = vec![false; responses.len()];
     calls
         .iter()
         .filter_map(|call| {
-            responses
-                .iter()
-                .find(|response| response["id"] == call["id"])
-                .map(|response| (call["tool_use_id"].as_str().unwrap(), &response["result"]))
+            let index = (0..responses.len())
+                .find(|index| !taken[*index] && responses[*index]["id"] == call["id"])?;
+            taken[index] = true;
+            Some((
+                call["tool_use_id"].as_str().unwrap(),
+                &responses[index]["result"],
+            ))
         })
         .collect()
 }
@@ -1912,7 +1930,20 @@ struct HeldWait {
     old_copy: std::path::PathBuf,
     sent_before: usize,
     executed_before: usize,
+    /// The input a child that was queued for a resident place when the core stopped carries in its
+    /// restored request, which ends the wait.
+    restored_child_input: Option<String>,
+    /// What the test does to the child's copy while the core is down.
+    edit_copy: Option<CopyEdit>,
+    /// What the test looks at in the stopping runtime right after its quiesce.
+    after_quiesced: Option<QuiescedCheck>,
+    /// The last request a resumed child had sent before its next input queued: what its restored
+    /// request keeps as its prefix.
+    child_before: Option<Recorded>,
 }
+
+type CopyEdit = Box<dyn Fn(&std::path::Path)>;
+type QuiescedCheck = Box<dyn Fn(&runtime::AgentRuntime)>;
 
 /// The `wait` the parent stays in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1933,7 +1964,18 @@ impl Waiting {
 }
 
 async fn parent_with_observed_child_turn() -> (Rig, RunId, RunId, event_bus::EventReceiver) {
-    let rig = Rig::start_observing_mcp().await.with_storage();
+    parent_with_observed_child_turn_under(None).await
+}
+
+/// [`parent_with_observed_child_turn`] with the resident limit `limit` when one is given.
+async fn parent_with_observed_child_turn_under(
+    limit: Option<u32>,
+) -> (Rig, RunId, RunId, event_bus::EventReceiver) {
+    let rig = match limit {
+        Some(limit) => Rig::start_observing_mcp_configured(resident_limit(limit)).await,
+        None => Rig::start_observing_mcp().await,
+    }
+    .with_storage();
     let mut events = rig.bus.subscribe();
     let parent = rig.chat_as(runtime::Role::Orchestrator, THREAD, "start");
     until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
@@ -2089,6 +2131,10 @@ async fn held_wait_inner(
         open_wait,
         stored_calls,
         original,
+        restored_child_input: None,
+        edit_copy: None,
+        after_quiesced: None,
+        child_before: None,
     };
     (held, cancelled)
 }
@@ -2450,6 +2496,8 @@ enum Wake {
     Child,
     /// A message from the user to the waiting run.
     UserInput,
+    /// The request of a child that was queued for a place when the core stopped, restored with it.
+    Restored,
 }
 
 const USER_TEXT: &str = "the user wakes the orchestrator";
@@ -2479,6 +2527,10 @@ async fn assert_wait_summarized_of(
         old_copy,
         sent_before,
         executed_before,
+        restored_child_input,
+        edit_copy,
+        after_quiesced,
+        child_before,
     } = held;
     let changed = catalog == Catalog::Changed;
     let old_list = mcp_lists(&old_copy);
@@ -2491,6 +2543,8 @@ async fn assert_wait_summarized_of(
                 terminal,
                 changed_read: changed,
                 consume_evidence: changed,
+                edit_copy: edit_copy.as_deref(),
+                after_quiesced: after_quiesced.as_deref(),
                 ..Cold::default()
             };
             cold_boot_of(rig, parent, original.clone(), Value::Null, cold, || {}).await
@@ -2518,7 +2572,9 @@ async fn assert_wait_summarized_of(
     };
     // The restored turn was already observed.
     until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
-    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    if wake != Wake::Restored {
+        assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+    }
     for again in 1..restarts {
         assert_eq!(how, How::Cold, "only a cold stop is repeated");
         let first_build = core_instance::handoff::running_elf_identity().unwrap();
@@ -2572,6 +2628,26 @@ async fn assert_wait_summarized_of(
             );
             let child_request = requests[sent_before].clone();
             assert!(child_request.last_user_text.contains(child_input));
+            Some(child_request)
+        }
+        Wake::Restored => {
+            // The child's own request is the wake: it went out when the run was activated, and
+            // ended the wait; the parent's B follows and asks again.
+            let child_input = restored_child_input
+                .as_deref()
+                .expect("a restored child carries the input that was waiting");
+            until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+            let requests = restarted.rig.mock.requests();
+            assert_eq!(
+                requests.len(),
+                sent_before + 2,
+                "only the restored child's request and the parent's B"
+            );
+            let child_request = requests[sent_before].clone();
+            assert!(child_request.last_user_text.contains(child_input));
+            if let Some(before) = &child_before {
+                assert_restored_child_keeps_its_history(before, &child_request, child_input);
+            }
             Some(child_request)
         }
         Wake::UserInput => {
@@ -2661,7 +2737,7 @@ async fn assert_wait_summarized_of(
         );
     }
     let values = match wake {
-        Wake::Child => wait_values(&result_text),
+        Wake::Child | Wake::Restored => wait_values(&result_text),
         Wake::UserInput => {
             assert_eq!(recorded["completed_run_ids"], json!([]), "{recorded}");
             assert_eq!(recorded["user_input_ready"], true, "{recorded}");
@@ -2669,7 +2745,7 @@ async fn assert_wait_summarized_of(
         }
     };
     let user_text: Vec<&str> = match wake {
-        Wake::Child => vec![],
+        Wake::Child | Wake::Restored => vec![],
         Wake::UserInput => vec![USER_TEXT],
     };
     let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
@@ -2833,7 +2909,7 @@ async fn assert_wait_summarized_of(
     assert_eq!(
         old_answered,
         stored_calls[..stored_calls.len() - 1],
-        "every call but the open wait was answered before the stop"
+        "every call but the open wait was answered before the stop: {old_calls:?} {old_responses:?}"
     );
     let new_dir = copy.join("stage").join(&new_session);
     let new_calls = observed(&new_dir, "mcp-calls.jsonl");
@@ -2982,7 +3058,7 @@ async fn assert_wait_summarized_of(
     let requests = restarted.rig.mock.requests();
     assert_eq!(
         requests.len(),
-        sent_before + 2 + usize::from(wake == Wake::Child)
+        sent_before + 2 + usize::from(matches!(wake, Wake::Child | Wake::Restored))
     );
     let n = requests.last().unwrap().clone();
     // The run is an orchestrator, so its instructions are the host's composed system text (from
@@ -3067,7 +3143,7 @@ async fn assert_wait_summarized_of(
     let requests = restarted.rig.mock.requests();
     assert_eq!(
         requests.len(),
-        sent_before + 3 + usize::from(wake == Wake::Child)
+        sent_before + 3 + usize::from(matches!(wake, Wake::Child | Wake::Restored))
     );
     let next = requests.last().unwrap();
     assert_eq!(host_continuity_broken_with(&n, next, &instructions), None);
@@ -3145,7 +3221,7 @@ async fn assert_wait_summarized_of(
         );
         assert_eq!(
             restarted.rig.mock.requests().len(),
-            sent_before + 3 + usize::from(wake == Wake::Child),
+            sent_before + 3 + usize::from(matches!(wake, Wake::Child | Wake::Restored)),
             "no request was made for {ended}"
         );
     }
@@ -6894,5 +6970,457 @@ async fn a_wait_sealed_after_its_batchs_compaction_committed_completes_that_boun
     restarted.process.runtime.wait(child).await.unwrap();
     restarted.process.runtime.cancel(parent).unwrap();
     restarted.process.runtime.wait(parent).await.unwrap();
+    restarted.rig.settle().await;
+}
+
+fn resident_limit(limit: u32) -> impl FnOnce(&mut config::Config) {
+    move |config| {
+        let Some(config::ProviderBackendConfig::AgentSdk {
+            max_resident_sessions,
+            ..
+        }) = &mut config.providers.get_mut(PROFILE).unwrap().backend
+        else {
+            panic!("the profile is an agent-sdk profile");
+        };
+        *max_resident_sessions = std::num::NonZeroU32::new(limit);
+    }
+}
+
+/// Reads the bus until `run` is shown queued for a resident place.
+async fn until_queued_for_place(rig: &Rig, events: &mut event_bus::EventReceiver, run: RunId) {
+    loop {
+        let queued = rig.runtime.list_agents().into_iter().any(|agent| {
+            agent.run_id == run
+                && agent.phase == AgentRunPhase::Running
+                && agent.waiting == Some(runtime::WaitingObservation::ResidentSession)
+        });
+        if queued {
+            return;
+        }
+        events.recv().await.expect("the bus stays open");
+    }
+}
+
+/// A child restored after it was queued for a place keeps what it had sent: its request carries
+/// the instructions, the ordered tool catalog and every earlier message of `before` (the last
+/// request it sent before its next input queued) as a prefix, appends the waiting input once, and
+/// the previous input is reused. Judged from `before`, not from the restored request's own count.
+fn assert_restored_child_keeps_its_history(before: &Recorded, restored: &Recorded, input: &str) {
+    assert_eq!(host_continuity_broken(before, restored), None);
+    assert!(
+        reuses_previous_input(before, restored),
+        "the restored request reused {} of {} bytes",
+        restored.cached_bytes,
+        before.prompt_bytes
+    );
+    let (earlier, later) = (host_messages(before), host_messages(restored));
+    let mentions = |messages: &[Value]| {
+        messages
+            .iter()
+            .filter(|message| message.to_string().contains(input))
+            .count()
+    };
+    assert_eq!(mentions(&earlier), 0, "the input was not sent before");
+    assert_eq!(
+        mentions(&later[earlier.len()..]),
+        1,
+        "the waiting input is appended once: {later:?}"
+    );
+    assert!(
+        later.last().unwrap().to_string().contains(input),
+        "the waiting input is the last message: {later:?}"
+    );
+}
+
+/// Which request of a child waits for a place when the core stops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QueuedChild {
+    /// The child's first request.
+    Fresh,
+    /// The child's next input, to a session that stopped and left its copy.
+    Resumed,
+}
+
+/// An Orchestrator held in a `wait` on one child whose request is queued for a resident place
+/// (the limit is one and the parent's session holds it), when the core stops. A resumed child
+/// first answered under a limit of two, then its session was stopped (its copy stays), then the
+/// limit was lowered and the parent alone took a turn.
+async fn held_wait_on_queued_child(kind: QueuedChild) -> HeldWait {
+    let (rig, parent, child, mut events, child_input, earlier) = match kind {
+        QueuedChild::Fresh => {
+            let rig = Rig::start_observing_mcp_configured(resident_limit(1))
+                .await
+                .with_storage();
+            let mut events = rig.bus.subscribe();
+            let parent = rig.chat_as(runtime::Role::Orchestrator, THREAD, "start");
+            until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+            let child = rig
+                .runtime
+                .delegate_background_as_child(
+                    parent,
+                    runtime::Role::Worker,
+                    "child task",
+                    run_config(),
+                )
+                .unwrap();
+            (rig, parent, child, events, "child task", None)
+        }
+        QueuedChild::Resumed => {
+            let (rig, parent, child, mut events) =
+                parent_with_observed_child_turn_under(Some(2)).await;
+            // What the child had sent when it answered, on the wire and as the host stored it.
+            let sent = rig.mock.requests();
+            let [before] = sent
+                .iter()
+                .filter(|request| host_messages(request)[0].to_string().contains("child task"))
+                .collect::<Vec<_>>()[..]
+            else {
+                panic!("the child sent one request before its next input");
+            };
+            let stored = rig
+                .runtime
+                .resume_intents()
+                .unwrap()
+                .into_iter()
+                .find(|intent| intent.run_id == child)
+                .and_then(|intent| intent.provider_input)
+                .expect("the child's answered turn stored its input");
+            assert!(!stored.request.messages.is_empty());
+            let earlier = Some((before.clone(), stored));
+            assert_eq!(sdk::resident_trees(), 2);
+            sdk::suspend_all().await;
+            rig.settle().await;
+            assert!(rig.copy_of(child).is_some(), "the child's copy stays");
+            let mut lowered = config_with(sdk_profile_on(
+                &rig.mock,
+                rig.dir.sockets().join("mock-ca.pem"),
+                rig.bundle.clone(),
+            ));
+            resident_limit(1)(&mut lowered);
+            runtime::apply_resident_session_limit(&lowered);
+            turn_of(&rig, &mut events, parent, "the parent alone takes a turn").await;
+            assert_eq!(
+                sdk::resident_trees(),
+                1,
+                "only the parent's session is back"
+            );
+            rig.runtime
+                .send_message(child, "after the restart".into())
+                .unwrap();
+            (rig, parent, child, events, "after the restart", earlier)
+        }
+    };
+    let (child_before, stored_before) = match earlier {
+        Some((request, input)) => (Some(request), Some(input)),
+        None => (None, None),
+    };
+    until_queued_for_place(&rig, &mut events, child).await;
+    let instruction = Waiting::Runs.instruction(child);
+    rig.runtime
+        .send_message(parent, instruction.clone())
+        .unwrap();
+    until_waiting_with(&mut events, parent, "WaitTool").await;
+    assert!(
+        sdk::resident_waiting(&child.to_string()),
+        "the child still waits for its place"
+    );
+    let old_copy = rig.copy_of(parent).expect("the parent has a copy");
+    let held = binding_of(&old_copy);
+    assert_eq!(held["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(held["sdk"], Value::Null);
+    let open_wait = held["pending"][0].as_str().unwrap().to_owned();
+    let original = rig.mock.requests().last().unwrap().clone();
+    let mut stored_calls: Vec<String> = original.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .collect();
+    stored_calls.push(open_wait.clone());
+    let child_id = child;
+    let watched = Box::new(move |old: &runtime::AgentRuntime| {
+        assert!(
+            !sdk::resident_waiting(&child_id.to_string()),
+            "the child left the line when the quiesce asked"
+        );
+        let intent = old
+            .resume_intents()
+            .unwrap()
+            .into_iter()
+            .find(|intent| intent.run_id == child_id)
+            .expect("the child has a resume intent");
+        assert!(intent.active, "{intent:?}");
+        assert!(intent.checkpoint.is_some(), "{intent:?}");
+        assert_eq!(
+            intent.provider_input, stored_before,
+            "the earlier input is kept as it was (none when nothing was sent)"
+        );
+    });
+    HeldWait {
+        old_session: held["session_id"].as_str().unwrap().to_owned(),
+        old_copy,
+        sent_before: rig.mock.requests().len(),
+        executed_before: rig.executed.count(),
+        rig,
+        parent,
+        child,
+        instruction,
+        open_wait,
+        stored_calls,
+        original,
+        restored_child_input: Some(child_input.to_owned()),
+        edit_copy: Some(Box::new(|_| sdk::set_max_resident_sessions(2))),
+        after_quiesced: Some(watched),
+        child_before,
+    }
+}
+
+// Given: an Orchestrator held in a `wait` on a child whose first request waits for a resident
+//        place when the core is stopped cleanly
+// When: the stop runs
+// Then: the child leaves the line and acknowledges, so neither run is excluded, and its intent is
+//       an active checkpoint with no stored input; after the restart (with room for both) the
+//       child's restored request ends the parent's wait, once, with one host summary and no
+//       stored call dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_queued_for_a_place_is_sealed_and_restored_by_a_clean_stop() {
+    let held = held_wait_on_queued_child(QueuedChild::Fresh).await;
+    assert_wait_summarized_of(
+        held,
+        &[],
+        Waiting::Runs,
+        How::Cold,
+        Catalog::Same,
+        Wake::Restored,
+        1,
+    )
+    .await;
+}
+
+// Given: the same, with a child that had answered before, whose session stopped (its copy stays)
+//        and whose next input waits for a place
+// When: the stop runs
+// Then: the child's intent keeps its earlier input (non-empty), and after the restart its restored
+//       request carries that input and the new one
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_child_queued_for_a_place_is_sealed_and_restored_by_a_clean_stop() {
+    let held = held_wait_on_queued_child(QueuedChild::Resumed).await;
+    assert_wait_summarized_of(
+        held,
+        &[],
+        Waiting::Runs,
+        How::Cold,
+        Catalog::Same,
+        Wake::Restored,
+        1,
+    )
+    .await;
+}
+
+// Given: an Orchestrator held in a `wait` beside an idle child, sealed by a clean stop, and a new
+//        process whose limit on resident sessions is one
+// When: the child is given new input (it takes the one place) so that the parent's wait ends and
+//       its restart summary meets a full table
+// Then: this is the known limitation (turtton/evorch#1905): the summary is a single try, so the
+//       parent is refused at once with a reason that names `max_resident_sessions`. (A manual
+//       `resume_chat` afterwards is not asserted: on this path it never returns, with or without
+//       this change; see the PR description.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_parents_restart_summary_that_meets_a_full_table_is_refused() {
+    let held = held_wait_on(Waiting::Runs).await;
+    let HeldWait {
+        rig,
+        parent,
+        child,
+        original,
+        ..
+    } = held;
+    let one = |_: &std::path::Path| sdk::set_max_resident_sessions(1);
+    let cold = Cold {
+        children: &[child],
+        edit_copy: Some(&one),
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await;
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    assert_eq!(sdk::max_resident_sessions(), 1);
+
+    restarted
+        .process
+        .runtime
+        .send_message(child, "after the restart".into())
+        .unwrap();
+    until_phase_error(&mut restarted.events, parent).await;
+    let (seen, _) = restarted.audit.drain_pending_snapshot_counting_lag();
+    let reason = error_reason(&seen);
+    assert!(reason.contains("max_resident_sessions"), "{reason}");
+
+    assert!(
+        reason.contains("restart"),
+        "the refusal is the restart summary's: {reason}"
+    );
+    restarted.process.runtime.cancel(child).unwrap();
+    restarted.process.runtime.wait(child).await.unwrap();
+    restarted.rig.settle().await;
+}
+
+/// Reads the bus until `tool` completes, and returns its output.
+async fn until_tool_output(events: &mut event_bus::EventReceiver, tool: &str) -> String {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let event_bus::EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
+            tool_name,
+            output,
+            ..
+        }) = &event.kind
+            && tool_name == tool
+        {
+            return output.clone().unwrap_or_default();
+        }
+    }
+}
+
+// Given: `max_resident_sessions = 1` held by an Orchestrator, and a child of it whose first request
+//        waits for a place
+// When: the parent reads its thread with `thread_read`, and then the child's wait expires
+// Then: the read shows the child as `waiting: "resident_session"` (a child that is not in line
+//       carries no such field); after the stall the child ends in `Error` naming
+//       `max_resident_sessions`, and the parent's `wait` on it reports the child
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_in_line_for_a_place_is_read_as_waiting_and_a_stall_ends_it_in_error() {
+    let rig = Rig::start_observing_mcp_configured(resident_limit(1))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat_as(runtime::Role::Orchestrator, THREAD, "start");
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let child = rig
+        .runtime
+        .delegate_background_as_child(parent, runtime::Role::Worker, "child task", run_config())
+        .unwrap();
+    until_queued_for_place(&rig, &mut events, child).await;
+
+    rig.runtime
+        .send_message(
+            parent,
+            format!(r#"go [call-tool:thread_read:{{"thread":"{THREAD}"}}]"#),
+        )
+        .unwrap();
+    let read = until_tool_output(&mut events, "thread_read").await;
+    let overview: Value = serde_json::from_str(&read).unwrap_or_else(|_| panic!("{read}"));
+    let entry = overview["child_runs"]["latest"]
+        .as_array()
+        .and_then(|runs| {
+            runs.iter()
+                .find(|entry| entry["run_id"] == child.to_string())
+        })
+        .unwrap_or_else(|| panic!("the child is listed: {read}"));
+    assert_eq!(entry["waiting"], "resident_session", "{entry}");
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+
+    sdk::expire_resident_waits_for_tests();
+    until_phase_error(&mut events, child).await;
+    rig.runtime
+        .send_message(parent, Waiting::Runs.instruction(child))
+        .unwrap();
+    let waited = until_tool_output(&mut events, "wait").await;
+    assert!(waited.contains(&child.to_string()), "{waited}");
+    let after = rig.runtime.list_agents();
+    let child_entry = after.iter().find(|agent| agent.run_id == child).unwrap();
+    assert_eq!(child_entry.phase, AgentRunPhase::Error);
+    assert_eq!(child_entry.waiting, None);
+
+    rig.runtime.cancel(parent).unwrap();
+    rig.runtime.wait(parent).await.unwrap();
+    rig.settle().await;
+}
+
+// Given: a chat that answered and whose session stopped (its copy stays), with the only resident
+//        place held by someone else, and new input that waits in line when a clean stop runs
+//        that, as a build that excluded the run for another reason would, leaves the run out
+// When: the new process adopts the seal (it refuses the run's component: no automatic
+//       activation), the place is free while the core is down, and the run is resumed by hand
+// Then: nothing was sent for the run before that; the resume succeeds with exactly one more
+//       request, which carries the unsent input exactly once and keeps the host's continuity,
+//       and the next turn reuses that request's input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_waited_for_a_place_and_was_left_out_of_a_stop_resumes_by_hand() {
+    let rig = Rig::start_observing_mcp_configured(resident_limit(1))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat(THREAD, "opening");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let original = rig.mock.requests()[0].clone();
+    sdk::suspend_all().await;
+    rig.settle().await;
+    assert_eq!(sdk::resident_trees(), 0);
+    assert!(rig.copy_of(run).is_some());
+
+    let holder = sdk::ResidentPermit::counted();
+    rig.runtime
+        .send_message(run, "unsent-unique-input".into())
+        .unwrap();
+    until_queued_for_place(&rig, &mut events, run).await;
+    let record = StopRecord {
+        excluded: &[run],
+        ..PREDECESSOR
+    };
+    let no_edit = |_: &Rig| {};
+    let cold = Cold {
+        record: Some(record),
+        forged: Some(&no_edit),
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, run, original, Value::Null, cold, || {}).await;
+    assert!(matches!(restarted.refusal, Some(Refusal::Plan(_))));
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        1,
+        "nothing was sent for the run"
+    );
+    assert!(restarted.rig.copy_of(run).is_some());
+
+    drop(holder);
+    restarted
+        .process
+        .runtime
+        .resume_chat(run, run_config())
+        .expect("the manual resume is accepted");
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]
+            .body
+            .to_string()
+            .matches("unsent-unique-input")
+            .count(),
+        1
+    );
+    assert_eq!(host_continuity_broken(&requests[0], &requests[1]), None);
+
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "the follow-up",
+    )
+    .await;
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2]
+            .body
+            .to_string()
+            .matches("unsent-unique-input")
+            .count(),
+        1
+    );
+    assert_eq!(host_continuity_broken(&requests[1], &requests[2]), None);
+    assert!(reuses_previous_input(&requests[1], &requests[2]));
+    sdk::suspend_all().await;
     restarted.rig.settle().await;
 }

@@ -1336,6 +1336,7 @@ impl RoutedModel {
             replay,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1357,6 +1358,7 @@ impl RoutedModel {
         replay: Option<&crate::ResponsesReplayState>,
         reservation: Option<ProviderReservation>,
         first: Option<&crate::SdkFirstRequest>,
+        call: Option<&crate::MainCall>,
     ) -> Result<ChatResponse, RuntimeError> {
         // A history that ends in an SDK rejection that was not continued goes nowhere but to the
         // session that holds the rejection, as the one request that releases it (C1). Whatever the
@@ -1390,6 +1392,7 @@ impl RoutedModel {
                 reservation,
                 release.as_ref(),
                 first,
+                call,
             )
             .await;
         if release.is_none() {
@@ -1412,7 +1415,11 @@ impl RoutedModel {
         mut reservation: Option<ProviderReservation>,
         release: Option<&providers::provider::claude_agent_sdk::HeldTarget>,
         first: Option<&crate::SdkFirstRequest>,
+        call: Option<&crate::MainCall>,
     ) -> Result<ChatResponse, RuntimeError> {
+        if let Some(call) = call {
+            call.send.mark_unsent();
+        }
         let health = self.run_health(&invocation.run_id);
         let router = self
             .router_for(!tools.is_empty())
@@ -1430,6 +1437,15 @@ impl RoutedModel {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         });
+        // The main call's route and backend are worked out on a copy of the run's own entries
+        // until the request is given its place, so that a request that waits (or leaves the wait)
+        // changes nothing the run's later requests decide from.
+        let mut pending = (call.is_some()
+            && invocation.purpose == event_bus::RequestPurpose::Agent
+            && !summary
+            && first.is_none()
+            && release.is_none())
+        .then(|| resident_launch::PendingPins::new(&self.affinity, &invocation.run_id));
         let ResolvedInvocation {
             mut route,
             generation,
@@ -1442,6 +1458,8 @@ impl RoutedModel {
                 .await?
         } else if let Some(scratch) = scratch.as_mut() {
             self.resolve_invocation_in(invocation, role, &router, scratch)?
+        } else if let Some(pins) = pending.as_mut() {
+            self.resolve_invocation_in(invocation, role, &router, pins.scratch())?
         } else {
             self.resolve_invocation_with_router(invocation, role, &router)?
         };
@@ -1455,7 +1473,15 @@ impl RoutedModel {
         let mut failures = Vec::new();
         // Only a summary safe to show in an end reason; `failures` keeps the upstream text.
         let mut last_failure: Option<String> = None;
+        let mut attempts = 0_usize;
         loop {
+            let first_pass = attempts == 0;
+            attempts += 1;
+            if !first_pass && let Some(pins) = pending.as_mut() {
+                // Only the first pass works on the copy: what a later attempt of this invocation
+                // decides is written to the real affinity as it always was.
+                pins.commit();
+            }
             let base_model_id = route.model_id.as_str();
             let provider =
                 self.providers
@@ -1473,7 +1499,18 @@ impl RoutedModel {
                     )?;
                     (backend, provider.client_for(backend))
                 }
-                None => self.run_client(&invocation.run_id, invocation.purpose, provider)?,
+                None => match pending.as_mut().filter(|pins| pins.is_active()) {
+                    Some(pins) => {
+                        let backend = Self::backend_in(
+                            pins.scratch(),
+                            &invocation.run_id,
+                            invocation.purpose,
+                            provider,
+                        )?;
+                        (backend, provider.client_for(backend))
+                    }
+                    None => self.run_client(&invocation.run_id, invocation.purpose, provider)?,
+                },
             };
             if first.is_some() && backend != Some(config::SubscriptionBackend::AgentSdk) {
                 return Err(crate::model::sdk_recovery_refused(&format!(
@@ -1675,6 +1712,10 @@ impl RoutedModel {
                         "the request would switch the editing tool or the model's context",
                     ));
                 }
+                // Before the switch pin, so that the explicit pin below wins.
+                if let Some(pins) = pending.as_mut() {
+                    pins.commit();
+                }
                 if let (Some(chain), Some(position)) = (chain.as_ref(), position) {
                     routing::pin(
                         &mut self
@@ -1692,6 +1733,34 @@ impl RoutedModel {
                     member: chain.as_ref().map(|_| Box::new(route.member_key())),
                     last_failure: last_failure.clone(),
                 });
+            }
+            // A request that needs a new or resumed session takes its place in the resident table
+            // here, before anything is offered, recorded or sent, and waits for it when the table
+            // is full. Only the first pass of the main call; every other attempt, fallback and
+            // staging takes its place by a single try.
+            let mut launch = None;
+            if first_pass && let (Some(pins), Some(call)) = (pending.as_mut(), call) {
+                let raw = self
+                    .capacity_clients
+                    .get(&(route.profile.clone(), backend))
+                    .map_or_else(|| Arc::clone(client), |wrapped| Arc::clone(wrapped.inner()));
+                match raw
+                    .resident_launch_host()
+                    .filter(|_| backend == Some(config::SubscriptionBackend::AgentSdk))
+                {
+                    Some(host) => {
+                        launch = resident_launch::admit(
+                            host,
+                            &invocation.run_id,
+                            call,
+                            pins,
+                            &mut reservation,
+                            bus.or(self.event_bus.as_deref()),
+                        )
+                        .await?;
+                    }
+                    None => pins.commit(),
+                }
             }
             let accepts_images = self
                 .accepts_images(messages, &route.profile, base_model_id)
@@ -1813,17 +1882,64 @@ impl RoutedModel {
                     },
                 );
             }
-            let held = reservation
+            let wrapped = self.capacity_clients.get(&(route.profile.clone(), backend));
+            let claimed = reservation
                 .take()
-                .and_then(|reservation| reservation.claim(&self.capacity, &route.profile))
-                .zip(self.capacity_clients.get(&(route.profile.clone(), backend)))
-                .map(|(slot, client)| (Arc::clone(client.inner()), slot));
+                .and_then(|reservation| reservation.claim(&self.capacity, &route.profile));
+            // A request that was given its place sends through a client that hands it to the
+            // session its launch starts, and takes its request slot now (the resident place
+            // first, then the request slot).
+            let (placed, held) = match launch {
+                Some(launch) => {
+                    let raw = wrapped
+                        .map_or_else(|| Arc::clone(client), |wrapped| Arc::clone(wrapped.inner()));
+                    let placed: Arc<dyn providers::ProviderClient> =
+                        Arc::new(resident_launch::PlacedClient::new(raw, launch));
+                    if wrapped.is_some() {
+                        let slot = match claimed {
+                            Some(slot) => slot,
+                            None => {
+                                self.capacity
+                                    .acquire(
+                                        &route.profile,
+                                        bus.or(self.event_bus.as_deref()).map(|bus| {
+                                            provider_capacity::WaitReport {
+                                                run_id: &invocation.run_id,
+                                                bus,
+                                            }
+                                        }),
+                                    )
+                                    .await
+                            }
+                        };
+                        (None, Some((placed, slot)))
+                    } else {
+                        (Some(placed), None)
+                    }
+                }
+                None => (
+                    None,
+                    claimed
+                        .zip(wrapped)
+                        .map(|(slot, wrapped)| (Arc::clone(wrapped.inner()), slot)),
+                ),
+            };
             if invocation.purpose == event_bus::RequestPurpose::Agent
                 && backend != Some(config::SubscriptionBackend::AgentSdk)
             {
                 self.close_sdk_boundary(invocation, &route, bus).await?;
             }
-            let result = structured::send(provider, client, &mut request, bus, held).await;
+            if let Some(call) = call {
+                call.send.mark_sent();
+            }
+            let result = structured::send(
+                provider,
+                placed.as_ref().unwrap_or(client),
+                &mut request,
+                bus,
+                held,
+            )
+            .await;
             // Whatever the send ended in, the attempts that follow are the existing ones: the
             // provider decides from its own record whether the request was sent (see #1497).
             first = None;
@@ -2145,6 +2261,7 @@ impl AgentModel for RoutedModel {
         replay: &crate::ResponsesReplayState,
         reservation: Option<ProviderReservation>,
         first: Option<&crate::SdkFirstRequest>,
+        call: &crate::MainCall,
     ) -> Result<ChatResponse, RuntimeError> {
         self.complete_request_reserved(
             invocation,
@@ -2157,6 +2274,7 @@ impl AgentModel for RoutedModel {
             Some(replay),
             reservation,
             first,
+            Some(call),
         )
         .await
     }
@@ -3300,6 +3418,7 @@ mod tests;
 
 mod fallback;
 mod live;
+mod resident_launch;
 mod structured;
 mod verification;
 pub use live::{SwitchableModel, UnconfiguredModel};

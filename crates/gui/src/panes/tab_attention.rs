@@ -55,7 +55,9 @@ pub const fn run_phase(run: &RunSummary) -> ThreadRunPhase {
         RunPhase::WaitingForUser => match run.waiting_kind {
             Some(RunWaitingKind::TurnCompleted) => ThreadRunPhase::Idle,
             Some(RunWaitingKind::BlockingQuestions) => ThreadRunPhase::Question,
-            Some(RunWaitingKind::ProviderCapacity) | None => ThreadRunPhase::Waiting,
+            Some(RunWaitingKind::ProviderCapacity | RunWaitingKind::ResidentSession) | None => {
+                ThreadRunPhase::Waiting
+            }
         },
         RunPhase::Done => ThreadRunPhase::Done,
         RunPhase::Failed => ThreadRunPhase::Error,

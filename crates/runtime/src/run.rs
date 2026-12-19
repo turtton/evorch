@@ -301,7 +301,7 @@ pub struct AgentSummary {
     /// ワーカーに指定されたカテゴリ。
     pub category: Option<String>,
     /// `Waiting` の間はその型付き理由が表示対象の二種のときに、`Running` の間は推論要求が
-    /// provider の空き枠を待っているときだけ入る。
+    /// provider の空き枠か Claude Agent SDK の常駐セッションの空きを待っているときだけ入る。
     /// GUI 向けの観測値であり、agent へ返す JSON には含めない。
     #[serde(skip)]
     pub waiting: Option<WaitingObservation>,
@@ -314,7 +314,7 @@ pub struct AgentSummary {
 
 /// 利用者向けの表示が区別する待ち。`TurnCompleted` と `BlockingQuestions` は `Waiting` の
 /// 型付き理由で、それ以外の理由 (`wait` ツール・同期 delegate・入力境界) は観測しない。
-/// `ProviderCapacity` だけは `Running` の run が持つ。
+/// `ProviderCapacity` と `ResidentSession` だけは `Running` の run が持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitingObservation {
     /// interactive ターンを終えて次の入力を待っている。
@@ -323,6 +323,9 @@ pub enum WaitingObservation {
     BlockingQuestions,
     /// 実行中の run の推論要求が、provider の同時実行上限の空き枠を待っている。
     ProviderCapacity,
+    /// 実行中の run の推論要求が、Claude Agent SDK の常駐セッションの空き (`max_resident_sessions`) を
+    /// 順番待ちしている。
+    ResidentSession,
 }
 
 impl WaitingObservation {

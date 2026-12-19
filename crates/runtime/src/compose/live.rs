@@ -37,6 +37,12 @@ impl SwitchableModel {
         drop(previous);
     }
 
+    /// Whether a `replace` would have to wait now: someone holds the read lock.
+    #[cfg(test)]
+    pub(super) fn replace_would_wait(&self) -> bool {
+        self.0.try_write().is_err()
+    }
+
     fn current(&self) -> Arc<dyn AgentModel> {
         Arc::clone(
             &self
@@ -431,6 +437,7 @@ impl AgentModel for SwitchableModel {
         replay: &crate::ResponsesReplayState,
         reservation: Option<crate::ProviderReservation>,
         first: Option<&crate::SdkFirstRequest>,
+        call: &crate::MainCall,
     ) -> Result<ChatResponse, RuntimeError> {
         let current = self.current();
         let tools = crate::edit_tools::for_model(current.as_ref(), tools);
@@ -444,6 +451,7 @@ impl AgentModel for SwitchableModel {
                 replay,
                 reservation,
                 first,
+                call,
             )
             .await
     }
@@ -579,7 +587,13 @@ impl AgentModel for SwitchableModel {
     }
 
     fn restore_route_pins(&self, run_id: &str, pins: &[crate::RoutePinRecord]) {
-        self.current().restore_route_pins(run_id, pins);
+        // The read guard is held while writing, so that a concurrent `replace` (which takes the
+        // write lock) either copies this write or happens before it lands in the new generation.
+        let current = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.restore_route_pins(run_id, pins);
     }
 
     fn pin_new_run_backends(&self, run_id: &str) {

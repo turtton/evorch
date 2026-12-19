@@ -49,6 +49,8 @@ mod initial_quota_tests;
 #[cfg(test)]
 mod queued_tests;
 #[cfg(test)]
+mod resident_wait_tests;
+#[cfg(test)]
 mod restart_tests;
 #[cfg(test)]
 mod restart_transaction_tests;
@@ -331,6 +333,46 @@ impl Coordinator {
     }
     pub(crate) fn running(&self) -> bool {
         !self.lock().requested
+    }
+    /// The generation a run acknowledges, while a quiesce is requested and can still complete: not
+    /// cancelling, not shutting down, not failed.
+    pub(crate) fn ack_generation(&self) -> Option<u64> {
+        let inner = self.lock();
+        (inner.requested
+            && !inner.cancelling
+            && !inner.shutting_down
+            && !matches!(inner.phase, QuiesceState::Failed { .. }))
+        .then_some(inner.generation)
+    }
+    /// Whether the quiesce wants an acknowledgement from this run now (the safe point's own
+    /// condition for acknowledging).
+    pub(crate) fn wants_ack(&self, run: RunId, incarnation: &str) -> bool {
+        self.ack_generation().is_some() && !self.acknowledged(run, incarnation)
+    }
+    /// Resolves once [`Self::wants_ack`] holds for the run, woken by the coordinator's changes (not
+    /// by a clock). Holds no strong reference to the runtime while it waits, and never resolves
+    /// when the runtime is gone.
+    pub(crate) async fn ack_wanted(
+        runtime: std::sync::Weak<crate::runtime::Shared>,
+        run: RunId,
+        incarnation: String,
+    ) {
+        // Subscribed before the check, so that a change in between wakes this wait.
+        let Some(mut changes) = runtime.upgrade().map(|shared| shared.quiesce.subscribe()) else {
+            return std::future::pending().await;
+        };
+        loop {
+            let Some(shared) = runtime.upgrade() else {
+                return std::future::pending().await;
+            };
+            if shared.quiesce.wants_ack(run, &incarnation) {
+                return;
+            }
+            drop(shared);
+            if changes.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
     pub(crate) fn fail(&self, reason: impl ToString) {
         self.fail_with(crate::RuntimeError::Model {
