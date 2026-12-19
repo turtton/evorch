@@ -337,15 +337,29 @@ Out of scope: recovery of a thread stopped while a boundary's first answer is un
 
 ## Request-slot order for SDK-capable profiles (2026-12-18)
 
-Profiles that have both the native and the Agent SDK client (`anthropic-subscription` over `anthropic-messages`) hand out `max_concurrent_requests` slots in arrival order. Waiters queue tickets; a returned slot is given to the head ticket under the registry lock and counted at once. The mode comes only from the configuration the core applied (at start or at a successful reload), changed together with the limits in one step. When such a profile stops being SDK-capable, loses its limit or is deleted, its queued waiters are still served first and in order, and a given slot is never taken back. Other profiles keep the wake-all-and-race behaviour. A resident-place queue was considered and is paused; today a full resident table still refuses new sessions immediately.
+Profiles that have both the native and the Agent SDK client (`anthropic-subscription` over `anthropic-messages`) hand out `max_concurrent_requests` slots in arrival order. Waiters queue tickets; a returned slot is given to the head ticket under the registry lock and counted at once. The mode comes only from the configuration the core applied (at start or at a successful reload), changed together with the limits in one step. When such a profile stops being SDK-capable, loses its limit or is deleted, its queued waiters are still served first and in order, and a given slot is never taken back. Other profiles keep the wake-all-and-race behaviour. A full resident table does not refuse a new or resumed SDK session at once: the request waits in a first-come, first-served queue (see "Waiting for a resident place (2026-12-18)").
 
 ## GUI setting for resident session limit (2026-12-18)
 
 The native GUI can now change `max_resident_sessions` from Settings > Providers on
 a Claude subscription profile that runs on the Agent SDK. Saving writes the setting
 and reloads models in one operation, so it takes effect without a core restart.
-Lowering the limit never evicts live sessions. The resident-place waiting queue
-remains paused, and a full table still refuses new sessions immediately.
+Lowering the limit never evicts live sessions. A full table queues new sessions instead of refusing them at once (see "Waiting for a resident place (2026-12-18)").
+
+## Waiting for a resident place (2026-12-18)
+
+- **Who waits.** A new or resumed SDK session of a main agent call waits for a resident place when the table is full. Only the first attempt of that call waits, before anything is offered, recorded or sent. Staging, later attempts, fallbacks within the same invocation and release rounds are single tries: they take a free place or are refused at once. A fallback that needs a new place is refused immediately.
+- **Place handed over on a 429.** When an ordinary request is refused with 429 and its session is retired for a member switch, the place it held goes to the run's next launch, not to a waiter. A member-summary staging launch never waits.
+- **Status.** A waiting request shows its run as `Running` with waiting kind `ResidentSession`. This is distinct from `ProviderCapacity` (a wait for a request slot). The host and the GUI tell them apart.
+- **Stall.** A queued request that gets no place for 30 minutes ends in the error phase. The 30 minutes start when it is queued and restart at every place the core grants. A stall is not a provider failure: nothing is sent, no session starts and no fallback or cooldown applies. The message names the limit, the counts (resident and waiting) and the remedy: raise `max_resident_sessions` and reload the configuration.
+- **Reload.** Raising the limit and reloading grants the freed places to the waiting requests in order. Lowering it cancels no live session; it only refuses new places.
+- **Clean stop and restart.** A waiting request is withdrawn at the clean stop's acknowledgement, before anything is sent, offered or recorded. The run is then sealed like any other and resumes after the restart. If the stop leaves it out, it resumes by hand (`resume_chat`). If the quiesce is cancelled, the request asks again and joins the end of the queue.
+- **Known limitations.** Not covered by this change:
+  - no eviction, no priority between runs, no wait-cycle detection;
+  - the queue is not persisted, and a queue position is not kept across a restart or a cancelled quiesce;
+  - total waiting time is not bounded: the 30 minutes restart at every grant;
+  - withdrawal covers only the resident-place wait, not a request-slot wait.
+- **#1905.** After a restart, a sealed SDK parent's restart summary that meets a full table is refused at once, with a reason that names `max_resident_sessions`. A manual `resume_chat` of that parent currently does not return. See https://github.com/turtton/evorch/issues/1905.
 
 ## Appendix A: SDK cache-gate rules moved from AGENTS.md (2026-12-18)
 
