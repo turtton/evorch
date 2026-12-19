@@ -6,7 +6,8 @@
 use super::*;
 
 /// Reads the bus until `run` is shown queued for a resident place by `runtime` (the process that
-/// holds the run now: the old process's table row is not the new process's).
+/// holds the run now: the old process's table row is not the new process's). A run that ends
+/// (a terminal phase) while it is awaited fails the test at once: it will never be queued.
 pub(super) async fn until_queued_for_place_on(
     runtime: &runtime::AgentRuntime,
     events: &mut event_bus::EventReceiver,
@@ -21,8 +22,39 @@ pub(super) async fn until_queued_for_place_on(
         if queued {
             return;
         }
-        events.recv().await.expect("the bus stays open");
+        let event = events.recv().await.expect("the bus stays open");
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: to @ (AgentRunPhase::Error | AgentRunPhase::Done | AgentRunPhase::Stopped),
+            ..
+        }) = &event.kind
+        {
+            assert_ne!(
+                run_id,
+                &run.to_string(),
+                "the run ended ({to:?}) before it was queued for a place"
+            );
+        }
     }
+}
+
+/// The parent's own `RunProgress` events (the model's activity, with no compaction or request
+/// composition): what tells the clients to read the run's wait again. The wait announces itself
+/// when it starts and when it stops.
+fn parent_progress(seen: &[event_bus::Event], run: RunId) -> usize {
+    seen.iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::RunProgress {
+                    run_id,
+                    activity: event_bus::RunActivity::Model,
+                    compaction_operation_id: None,
+                    context: None,
+                }) if *run_id == run.to_string()
+            )
+        })
+        .count()
 }
 
 /// Whether `run` is shown as waiting for a resident place by `runtime`.
@@ -33,25 +65,35 @@ fn shown_waiting(runtime: &runtime::AgentRuntime, run: RunId) -> bool {
 }
 
 /// A sealed Orchestrator `wait` restarted cold under a limit of one place, whose restart summary
-/// is queued behind the one place its child took.
+/// is queued behind the one place its child took. `summary` holds what the fixture stored before
+/// the stop, for [`assert_wait_summarized_after`]; a test that restarts the run again sets how.
 struct Queued {
     restarted: Restarted,
-    child: RunId,
-    old_session: String,
-    open_wait: String,
-    stored_calls: Vec<String>,
-    sent_before: usize,
-    executed_before: usize,
+    summary: WaitSummary,
+}
+
+impl Queued {
+    /// The requests the model has received when the parent is queued: those before the stop, and
+    /// the child's one request that ended the parent's sealed wait.
+    fn sent_while_queued(&self) -> usize {
+        self.summary.sent_before + 1
+    }
 }
 
 async fn parent_queued_for_the_only_place() -> Queued {
     let held = held_wait_on(Waiting::Runs).await;
+    // What the old session's MCP server did, read before anything restarts.
+    let old_list = mcp_lists(&held.old_copy);
+    let old_calls = observed(&held.old_copy, "mcp-calls.jsonl");
+    let old_responses = observed(&held.old_copy, "mcp-responses.jsonl");
     let HeldWait {
         rig,
         parent,
         child,
+        instruction,
         original,
         old_session,
+        old_copy,
         open_wait,
         stored_calls,
         sent_before,
@@ -64,25 +106,47 @@ async fn parent_queued_for_the_only_place() -> Queued {
         edit_copy: Some(&one),
         ..Cold::default()
     };
-    let mut restarted = cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await;
+    let mut restarted = cold_boot_of(rig, parent, original.clone(), Value::Null, cold, || {}).await;
     until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
     assert_eq!(sdk::max_resident_sessions(), 1);
     // The child takes the one place, and its new turn ends the parent's sealed wait: the parent's
     // restart summary meets a full table.
+    let child_input = "after the restart";
     restarted
         .process
         .runtime
-        .send_message(child, "after the restart".into())
+        .send_message(child, child_input.into())
         .unwrap();
     until_queued_for_place_on(&restarted.process.runtime, &mut restarted.events, parent).await;
+    let child_request = restarted.rig.mock.requests()[sent_before].clone();
+    assert!(child_request.last_user_text.contains(child_input));
     Queued {
         restarted,
-        child,
-        old_session: old_session.to_string(),
-        open_wait,
-        stored_calls,
-        sent_before,
-        executed_before,
+        summary: WaitSummary {
+            parent,
+            child,
+            instruction,
+            open_wait,
+            stored_calls,
+            original,
+            old_session,
+            old_copy,
+            sent_before,
+            executed_before,
+            waiting: Waiting::Runs,
+            how: How::Cold,
+            catalog: Catalog::Same,
+            wake: Wake::Child,
+            restarts: 1,
+            old_list,
+            old_calls,
+            old_responses,
+            child_request: Some(child_request),
+            summary_of: "seal",
+            finding: None,
+            earlier: Vec::new(),
+            completed_here: 1,
+        },
     }
 }
 
@@ -102,9 +166,12 @@ fn assert_nothing_done_for_the_waiting_parent(queued: &Queued, requests_expected
             .copy_of(parent)
             .expect("the parent's copy stays"),
     );
-    assert_eq!(binding["session_id"], queued.old_session);
+    assert_eq!(binding["session_id"], queued.summary.old_session);
     assert!(binding["transition"].is_null(), "{binding}");
-    assert_eq!(restarted.rig.executed.count(), queued.executed_before);
+    assert_eq!(
+        restarted.rig.executed.count(),
+        queued.summary.executed_before
+    );
 }
 
 // Given: a sealed Orchestrator `wait` restarted under a limit of one resident place, and its
@@ -120,9 +187,14 @@ fn assert_nothing_done_for_the_waiting_parent(queued: &Queued, requests_expected
 async fn a_sealed_parents_restart_summary_waits_for_a_full_table_and_resumes_when_a_place_frees() {
     let mut queued = parent_queued_for_the_only_place().await;
     let parent = queued.restarted.run;
-    let child = queued.child;
+    let child = queued.summary.child;
     // The parent's own B is not sent; the child's turn is the one request since the restart.
-    assert_nothing_done_for_the_waiting_parent(&queued, queued.sent_before + 1);
+    assert_nothing_done_for_the_waiting_parent(&queued, queued.sent_while_queued());
+    // The wait was announced to the clients, with the parent's own progress event.
+    let (queued_events, lag) = queued.restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    let announced = parent_progress(&queued_events, parent);
+    assert!(announced >= 1, "the wait of {parent} was not announced");
 
     // The line is read as the root run's wait: the child, which holds the one place, reads the
     // thread (its turn needs no place of its own).
@@ -145,51 +217,86 @@ async fn a_sealed_parents_restart_summary_waits_for_a_full_table_and_resumes_whe
     );
     until_phase(&mut queued.restarted.events, child, AgentRunPhase::Waiting).await;
     assert!(shown_waiting(&queued.restarted.process.runtime, parent));
-    let sent_while_waiting = queued.restarted.rig.mock.requests().len();
-    assert_nothing_done_for_the_waiting_parent(&queued, sent_while_waiting);
+    // The child's reading turn is two requests (the call, then the reply after its result); the
+    // parent's B is still not sent.
+    let child_turn = 2;
+    assert_nothing_done_for_the_waiting_parent(&queued, queued.sent_while_queued() + child_turn);
 
     // A place is made available: the line is served in order, with one summary.
     sdk::set_max_resident_sessions(2);
     until_phase(&mut queued.restarted.events, parent, AgentRunPhase::Waiting).await;
     assert!(!shown_waiting(&queued.restarted.process.runtime, parent));
-    let Queued {
-        mut restarted,
-        old_session,
-        open_wait,
-        stored_calls,
-        executed_before,
-        ..
-    } = queued;
-    let copy = restarted.rig.copy_of(parent).unwrap();
-    let binding = binding_of(&copy);
-    let new_session = binding["session_id"].as_str().unwrap().to_owned();
-    assert_ne!(new_session, old_session);
-    assert_eq!(binding["transition"]["method"], "host_summary");
-    assert_eq!(binding["transition"]["replaced"], old_session);
-    assert_eq!(
-        binding["transition"]["reasons"],
-        json!(["cold", "seal", "compaction"])
-    );
-    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    // The wait's end was announced as well: before the summary's own events, the parent's
+    // progress event came again.
+    let (after, lag) = queued.restarted.audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0, "no event of the new process was missed");
+    let summarized_at = after
+        .iter()
+        .position(|event| {
+            matches!(
+                &event.kind,
+                event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+            )
+        })
+        .expect("the summary was made");
+    assert!(
+        parent_progress(&after[..summarized_at], parent) >= 1,
+        "the end of the wait of {parent} was not announced before its summary"
+    );
+    let Queued { restarted, summary } = queued;
+    let seen: Vec<event_bus::Event> = queued_events.into_iter().chain(after).collect();
     assert_eq!(compacted_count(&seen), 1, "one summary");
     let completed = completed_calls(&seen);
     assert_eq!(
-        completed.iter().filter(|id| **id == open_wait).count(),
+        completed
+            .iter()
+            .filter(|id| **id == summary.open_wait)
+            .count(),
         1,
         "the wait's original result is recorded once: {completed:?}"
     );
     let started = started_calls(&seen);
-    for call in &stored_calls {
+    for call in &summary.stored_calls {
         assert!(!started.contains(call), "{call} was dispatched again");
     }
+    let binding = binding_of(&restarted.rig.copy_of(parent).unwrap());
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    assert_eq!(binding["transition"]["replaced"], summary.old_session);
     assert_eq!(
-        restarted.rig.executed.count(),
-        executed_before,
-        "the host's fixture tools did not run"
+        binding["transition"]["reasons"],
+        json!(["cold", "seal", "compaction"])
     );
 
-    assert_next_turn_reuses_input(&mut restarted, parent).await;
+    restarted.process.runtime.cancel(child).unwrap();
+    restarted.process.runtime.wait(child).await.unwrap();
+    restarted.process.runtime.cancel(parent).unwrap();
+    restarted.process.runtime.wait(parent).await.unwrap();
+    restarted.rig.settle().await;
+}
+
+// Given: a sealed Orchestrator `wait` restarted under a limit of one resident place, and its
+//        child, given new input, taking that place so that the parent's restart summary (5a)
+//        meets a full table (the close condition of turtton/evorch#1905)
+// When: the parent waits in line, and then a second place is made available
+// Then: the parent resumes by itself: the stored result of its wait, the host's input B and the
+//       wire's B, the tool catalog the MCP server listed and the pairing of every call with its
+//       result are held against the records the fixture stored before the stop, and its next
+//       requests reuse the input of the one before them (see `assert_wait_summarized_after`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_parent_resumes_by_itself_with_a_summary_that_holds_its_records_once_a_place_frees()
+ {
+    let mut queued = parent_queued_for_the_only_place().await;
+    let parent = queued.restarted.run;
+    let child = queued.summary.child;
+    assert_nothing_done_for_the_waiting_parent(&queued, queued.sent_while_queued());
+
+    sdk::set_max_resident_sessions(2);
+    until_waiting_with(&mut queued.restarted.events, parent, "WaitTool").await;
+    let Queued {
+        mut restarted,
+        summary,
+    } = queued;
+    assert_wait_summarized_after(&mut restarted, summary).await;
 
     restarted.process.runtime.cancel(child).unwrap();
     restarted.process.runtime.wait(child).await.unwrap();
@@ -251,40 +358,21 @@ fn assert_acknowledged_without_input(
     );
 }
 
-/// The next normal turn of `run` reuses all of the input of the request before it, held against
-/// it by its content as well.
-async fn assert_next_turn_reuses_input(restarted: &mut Restarted, run: RunId) {
-    let before = restarted.rig.mock.requests().len();
-    turn(
-        &restarted.process,
-        &mut restarted.events,
-        run,
-        "the next normal turn",
-    )
-    .await;
-    let requests = restarted.rig.mock.requests();
-    let (b, n) = (&requests[before - 1], &requests[before]);
-    let host = host_input(&restarted.process, run);
-    let instructions = vec![
-        host.request
-            .messages
+/// The parent's sealed wait ended in the process that stopped (the child's turn did it, once), so
+/// the process after it does not see that result complete again.
+fn assert_wait_ended_before_the_stop(queued: &mut Queued) {
+    let (seen, lag) = queued.restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the process was missed");
+    let completed = completed_calls(&seen);
+    assert_eq!(
+        completed
             .iter()
-            .filter(|message| message.role == providers::Role::System)
-            .flat_map(|message| &message.content)
-            .map(|block| match block {
-                providers::ContentBlock::Text { text } => text.as_str(),
-                other => panic!("a system message holds only text: {other:?}"),
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-    ];
-    assert_eq!(host_continuity_broken_with(b, n, &instructions), None);
-    assert!(
-        reuses_previous_input(b, n),
-        "N reused {} of {} bytes",
-        n.cached_bytes,
-        b.prompt_bytes
+            .filter(|id| **id == queued.summary.open_wait)
+            .count(),
+        1,
+        "the wait's result completed once, before the stop: {completed:?}"
     );
+    queued.summary.completed_here = 0;
 }
 
 // Given: a sealed parent whose restart summary waits for the only place
@@ -297,8 +385,11 @@ async fn a_waiting_restart_summary_leaves_the_line_for_a_quiesce_and_queues_agai
  {
     let queued = parent_queued_for_the_only_place().await;
     let parent = queued.restarted.run;
-    let child = queued.child;
-    let Queued { mut restarted, .. } = queued;
+    let child = queued.summary.child;
+    let Queued {
+        mut restarted,
+        summary,
+    } = queued;
     let runtime = &restarted.process.runtime;
     let before = host_input(&restarted.process, parent);
 
@@ -310,11 +401,8 @@ async fn a_waiting_restart_summary_leaves_the_line_for_a_quiesce_and_queues_agai
     runtime.cancel_restart_quiesce(&attempt).unwrap();
     until_queued_for_place_on(runtime, &mut restarted.events, parent).await;
     sdk::set_max_resident_sessions(2);
-    until_phase(&mut restarted.events, parent, AgentRunPhase::Waiting).await;
-    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0, "no event of the new process was missed");
-    assert_eq!(compacted_count(&seen), 1, "one summary");
-    assert_next_turn_reuses_input(&mut restarted, parent).await;
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    assert_wait_summarized_after(&mut restarted, summary).await;
 
     restarted.process.runtime.cancel(child).unwrap();
     restarted.process.runtime.wait(child).await.unwrap();
@@ -332,8 +420,8 @@ async fn a_waiting_restart_summary_leaves_the_line_for_a_quiesce_and_queues_agai
 async fn cancelling_a_waiting_restart_summary_ends_the_run_and_takes_it_out_of_the_line() {
     let mut queued = parent_queued_for_the_only_place().await;
     let parent = queued.restarted.run;
-    let child = queued.child;
-    let sent = queued.sent_before + 1;
+    let child = queued.summary.child;
+    let sent = queued.sent_while_queued();
     assert_nothing_done_for_the_waiting_parent(&queued, sent);
     assert_eq!(sdk::resident_trees(), 1, "only the child's session");
 
@@ -366,7 +454,7 @@ async fn cancelling_a_waiting_restart_summary_ends_the_run_and_takes_it_out_of_t
 async fn a_waiting_restart_summary_never_stalls_while_the_request_behind_it_does() {
     let mut queued = parent_queued_for_the_only_place().await;
     let parent = queued.restarted.run;
-    let child = queued.child;
+    let child = queued.summary.child;
     let behind = queued
         .restarted
         .process
@@ -387,7 +475,7 @@ async fn a_waiting_restart_summary_never_stalls_while_the_request_behind_it_does
         "the restart summary is still in line"
     );
     assert!(shown_waiting(&queued.restarted.process.runtime, parent));
-    assert_nothing_done_for_the_waiting_parent(&queued, queued.sent_before + 1);
+    assert_nothing_done_for_the_waiting_parent(&queued, queued.sent_while_queued());
 
     sdk::set_max_resident_sessions(2);
     until_phase(&mut queued.restarted.events, parent, AgentRunPhase::Waiting).await;
@@ -409,10 +497,11 @@ async fn a_waiting_restart_summary_never_stalls_while_the_request_behind_it_does
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_restart_summary_leaves_the_line_for_a_planned_restart_and_is_summarized_after_it()
  {
-    let queued = parent_queued_for_the_only_place().await;
+    let mut queued = parent_queued_for_the_only_place().await;
     let parent = queued.restarted.run;
-    let child = queued.child;
-    let (stored_calls, executed_before) = (queued.stored_calls, queued.executed_before);
+    let child = queued.summary.child;
+    assert_wait_ended_before_the_stop(&mut queued);
+    let mut summary = queued.summary;
     let Restarted {
         rig,
         process,
@@ -450,19 +539,11 @@ async fn a_waiting_restart_summary_leaves_the_line_for_a_planned_restart_and_is_
     )
     .await;
     drop(process);
-    until_phase(&mut restarted.events, parent, AgentRunPhase::Waiting).await;
-    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0, "no event of the new process was missed");
-    assert_eq!(compacted_count(&seen), 1, "one summary");
-    let started = started_calls(&seen);
-    for call in &stored_calls {
-        assert!(!started.contains(call), "{call} was dispatched again");
-    }
-    assert_eq!(restarted.rig.executed.count(), executed_before);
-    let binding = binding_of(&restarted.rig.copy_of(parent).unwrap());
-    assert_eq!(binding["transition"]["method"], "host_summary");
-    assert_eq!(binding["transition"]["reasons"][0], "planned");
-    assert_next_turn_reuses_input(&mut restarted, parent).await;
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    summary.how = How::Planned;
+    summary.summary_of = "completed_batch";
+    summary.finding = Some("completed_batch:before_model_request");
+    assert_wait_summarized_after(&mut restarted, summary).await;
 
     restarted.process.runtime.cancel(child).unwrap();
     restarted.process.runtime.wait(child).await.unwrap();
@@ -479,14 +560,12 @@ async fn a_waiting_restart_summary_leaves_the_line_for_a_planned_restart_and_is_
 //       turn reuses the input before it
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_restart_summary_leaves_the_line_for_a_clean_stop_and_waits_again_after_it() {
-    let queued = parent_queued_for_the_only_place().await;
+    let mut queued = parent_queued_for_the_only_place().await;
     let parent = queued.restarted.run;
-    let child = queued.child;
-    let (stored_calls, executed_before, sent_before) = (
-        queued.stored_calls,
-        queued.executed_before,
-        queued.sent_before,
-    );
+    let child = queued.summary.child;
+    assert_wait_ended_before_the_stop(&mut queued);
+    let mut summary = queued.summary;
+    let sent_before = summary.sent_before;
     let Restarted {
         rig,
         process,
@@ -530,19 +609,11 @@ async fn a_waiting_restart_summary_leaves_the_line_for_a_clean_stop_and_waits_ag
     );
 
     drop(held.take());
-    until_phase(&mut restarted.events, parent, AgentRunPhase::Waiting).await;
-    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0, "no event of the new process was missed");
-    assert_eq!(compacted_count(&seen), 1, "one summary");
-    let started = started_calls(&seen);
-    for call in &stored_calls {
-        assert!(!started.contains(call), "{call} was dispatched again");
-    }
-    assert_eq!(restarted.rig.executed.count(), executed_before);
-    let binding = binding_of(&restarted.rig.copy_of(parent).unwrap());
-    assert_eq!(binding["transition"]["method"], "host_summary");
-    assert_eq!(binding["transition"]["reasons"][0], "cold");
-    assert_next_turn_reuses_input(&mut restarted, parent).await;
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    summary.restarts = 2;
+    summary.summary_of = "completed_batch";
+    summary.finding = Some("completed_batch:before_model_request");
+    assert_wait_summarized_after(&mut restarted, summary).await;
 
     restarted.process.runtime.cancel(child).unwrap();
     restarted.process.runtime.wait(child).await.unwrap();
@@ -634,14 +705,15 @@ async fn a_clean_stop_retires_a_waiting_restart_summary_whose_acknowledgement_ca
     runtime.join_clean_stop_runs().await.unwrap();
     assert!(!sdk::resident_waiting(&run.to_string()), "it left the line");
     assert_eq!(sdk::resident_trees(), 1, "only the held place is counted");
-    let (seen, _) = restarted.audit.drain_pending_snapshot_counting_lag();
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
     assert_eq!(compacted_count(&seen), 0, "no summary was made");
     assert!(
         !seen.iter().any(|event| matches!(
             &event.kind,
             event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
                 run_id,
-                to: AgentRunPhase::Error | AgentRunPhase::Done,
+                to: AgentRunPhase::Error | AgentRunPhase::Done | AgentRunPhase::Stopped,
                 ..
             }) if run_id == &run.to_string()
         )),

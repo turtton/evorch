@@ -2696,6 +2696,165 @@ async fn assert_wait_summarized_of(
             None
         }
     };
+    let (seen, later) = assert_wait_summarized_after(
+        &mut restarted,
+        WaitSummary {
+            parent,
+            child,
+            instruction,
+            open_wait,
+            stored_calls,
+            original,
+            old_session,
+            old_copy,
+            sent_before,
+            executed_before,
+            waiting,
+            how,
+            catalog,
+            wake,
+            restarts,
+            old_list,
+            old_calls,
+            old_responses,
+            child_request,
+            summary_of: "seal",
+            earlier: Vec::new(),
+            completed_here: 1,
+            finding: None,
+        },
+    )
+    .await;
+    for ended in terminal {
+        // A member that was cancelled before the stop comes back as a finished one: the parent
+        // cannot continue it, nothing restores or runs it, and no request is made for it.
+        let refused = restarted
+            .process
+            .runtime
+            .send_agent_message(
+                parent,
+                *ended,
+                event_bus::AgentMessageKind::Send,
+                "continue the cancelled one",
+                None,
+            )
+            .expect_err("a cancelled member is not continued");
+        assert!(
+            format!("{refused:?}").to_lowercase().contains("cancel"),
+            "{refused:?}"
+        );
+        let after: Vec<event_bus::Event> = seen.iter().chain(&later).cloned().collect();
+        let ended_id = ended.to_string();
+        assert!(
+            !after.iter().any(|event| matches!(
+                &event.kind,
+                event_bus::EventKind::Lifecycle(
+                    event_bus::LifecycleEvent::AgentRunRestored { run_id, .. }
+                ) if *run_id == ended_id
+            )),
+            "{ended} was restored"
+        );
+        let (refused_events, _) = restarted.audit.drain_pending_snapshot_counting_lag();
+        assert!(
+            !refused_events.iter().any(|event| matches!(
+                &event.kind,
+                event_bus::EventKind::Lifecycle(
+                    event_bus::LifecycleEvent::AgentRunRestored { run_id, .. }
+                ) if *run_id == ended_id
+            )),
+            "{ended} was restored by the refused message"
+        );
+        assert_eq!(
+            restarted.rig.mock.requests().len(),
+            sent_before + 3 + usize::from(matches!(wake, Wake::Child | Wake::Restored)),
+            "no request was made for {ended}"
+        );
+    }
+    restarted.process.runtime.cancel(child).unwrap();
+    restarted.process.runtime.wait(child).await.unwrap();
+    restarted.process.runtime.cancel(parent).unwrap();
+    restarted.process.runtime.wait(parent).await.unwrap();
+    restarted.rig.settle().await;
+    assert!(restarted.rig.children().is_empty());
+}
+
+/// What a run held in a wait was before its stop, and how it is restarted and woken: what
+/// [`assert_wait_summarized_after`] holds the summary, B, N and the turn after it against.
+struct WaitSummary {
+    parent: RunId,
+    child: RunId,
+    /// The instruction that made the model call the `wait` that stays open.
+    instruction: String,
+    open_wait: String,
+    stored_calls: Vec<String>,
+    original: Recorded,
+    old_session: String,
+    old_copy: std::path::PathBuf,
+    /// The requests the model had received when the run was stopped, plus those of runs other
+    /// than the parent that the test made before the parent's B (the caller counts them).
+    sent_before: usize,
+    executed_before: usize,
+    waiting: Waiting,
+    how: How,
+    catalog: Catalog,
+    wake: Wake,
+    restarts: usize,
+    /// `tools/list` replies, calls and responses of the old session's MCP server, read before
+    /// the first restart.
+    old_list: Vec<Value>,
+    old_calls: Vec<Value>,
+    old_responses: Vec<Value>,
+    /// The child's request that ended the wait (`Wake::Child` and `Wake::Restored`).
+    child_request: Option<Recorded>,
+    /// What the restart's summary is of: `"seal"` for a sealed wait (5a), `"completed_batch"` for
+    /// a batch whose results the host holds (5c-U).
+    summary_of: &'static str,
+    /// The restart finding the record names, when it is held against one.
+    finding: Option<&'static str>,
+    /// Events of the process that the caller read already (the run had to be watched while it
+    /// waited), in order, ahead of what is read here.
+    earlier: Vec<event_bus::Event>,
+    /// How many times the process that is read here saw the wait's original result completed: one
+    /// when the wait ended in it, none when it ended in a process before (the stored result is
+    /// held to be recorded once either way).
+    completed_here: usize,
+}
+
+/// The summary, B, N and the turn after it of a run that was held in a wait, held against the
+/// host's own records: what the host stored for the wait (the stored result, the host's input B
+/// and the wire's B), the MCP catalog the old and the new session listed, and every call with its
+/// result. `restarted` is the run's process after B was sent and the run waits again. Returns the
+/// events the process published up to B's wait, and those after it.
+async fn assert_wait_summarized_after(
+    restarted: &mut Restarted,
+    summary: WaitSummary,
+) -> (Vec<event_bus::Event>, Vec<event_bus::Event>) {
+    let WaitSummary {
+        parent,
+        child,
+        instruction,
+        open_wait,
+        stored_calls,
+        original,
+        old_session,
+        old_copy,
+        sent_before,
+        executed_before,
+        waiting,
+        how,
+        catalog,
+        wake,
+        restarts,
+        old_list,
+        old_calls,
+        old_responses,
+        child_request,
+        summary_of,
+        earlier,
+        completed_here,
+        finding,
+    } = summary;
+    let changed = catalog == Catalog::Changed;
     let requests = restarted.rig.mock.requests();
     let b = requests.last().unwrap().clone();
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
@@ -2779,7 +2938,8 @@ async fn assert_wait_summarized_of(
         Wake::Child | Wake::Restored => vec![],
         Wake::UserInput => vec![USER_TEXT],
     };
-    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    let (drained, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    let seen: Vec<event_bus::Event> = earlier.into_iter().chain(drained).collect();
     assert_eq!(lag, 0, "no event of the new process was missed");
     // The host's two user messages (the goal, then the checkpoint and the latest instruction as
     // two blocks), which the provider delivers as one input.
@@ -2846,7 +3006,7 @@ async fn assert_wait_summarized_of(
     let completed = completed_calls(&seen);
     assert_eq!(
         completed.iter().filter(|id| **id == open_wait).count(),
-        1,
+        completed_here,
         "{completed:?}"
     );
     let started = started_calls(&seen);
@@ -2883,8 +3043,11 @@ async fn assert_wait_summarized_of(
     assert_eq!(binding["transition"]["checkpoint"], checkpoint);
     assert_eq!(
         binding["transition"]["reasons"],
-        json!([how.reason(), "seal", "compaction"])
+        json!([how.reason(), summary_of, "compaction"])
     );
+    if let Some(finding) = finding {
+        assert_eq!(binding["transition"]["finding"], finding);
+    }
     // The builds of the adopted restart: the one the stop record names and the one that adopted
     // it.
     let (old_build, new_build) = match how {
@@ -2987,13 +3150,17 @@ async fn assert_wait_summarized_of(
         old_session.as_str(),
         new_session.as_str(),
         checkpoint.as_str(),
-        &format!("{}+seal+compaction", how.reason()),
+        &format!("{}+{summary_of}+compaction", how.reason()),
     ] {
         assert!(notice.contains(needle), "{needle} not in {notice}");
     }
     for request in &requests {
         let wire = serde_json::to_string(&request.body).unwrap();
-        for needle in [boundary_id.as_str(), "host_summary", "+seal"] {
+        for needle in [
+            boundary_id.as_str(),
+            "host_summary",
+            &format!("+{summary_of}"),
+        ] {
             assert!(!wire.contains(needle), "{needle} reached the model");
         }
     }
@@ -3189,7 +3356,7 @@ async fn assert_wait_summarized_of(
     let mut markers = vec![
         boundary_id.clone(),
         "host_summary".to_owned(),
-        "+seal".to_owned(),
+        format!("+{summary_of}"),
     ];
     for fingerprint in ["old_catalog", "new_catalog"] {
         markers.extend(transition[fingerprint].as_str().map(str::to_owned));
@@ -3211,57 +3378,7 @@ async fn assert_wait_summarized_of(
         &event.kind,
         event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
     )));
-    for ended in terminal {
-        // A member that was cancelled before the stop comes back as a finished one: the parent
-        // cannot continue it, nothing restores or runs it, and no request is made for it.
-        let refused = restarted
-            .process
-            .runtime
-            .send_agent_message(
-                parent,
-                *ended,
-                event_bus::AgentMessageKind::Send,
-                "continue the cancelled one",
-                None,
-            )
-            .expect_err("a cancelled member is not continued");
-        assert!(
-            format!("{refused:?}").to_lowercase().contains("cancel"),
-            "{refused:?}"
-        );
-        let after: Vec<event_bus::Event> = seen.iter().chain(&later).cloned().collect();
-        let ended_id = ended.to_string();
-        assert!(
-            !after.iter().any(|event| matches!(
-                &event.kind,
-                event_bus::EventKind::Lifecycle(
-                    event_bus::LifecycleEvent::AgentRunRestored { run_id, .. }
-                ) if *run_id == ended_id
-            )),
-            "{ended} was restored"
-        );
-        let (refused_events, _) = restarted.audit.drain_pending_snapshot_counting_lag();
-        assert!(
-            !refused_events.iter().any(|event| matches!(
-                &event.kind,
-                event_bus::EventKind::Lifecycle(
-                    event_bus::LifecycleEvent::AgentRunRestored { run_id, .. }
-                ) if *run_id == ended_id
-            )),
-            "{ended} was restored by the refused message"
-        );
-        assert_eq!(
-            restarted.rig.mock.requests().len(),
-            sent_before + 3 + usize::from(matches!(wake, Wake::Child | Wake::Restored)),
-            "no request was made for {ended}"
-        );
-    }
-    restarted.process.runtime.cancel(child).unwrap();
-    restarted.process.runtime.wait(child).await.unwrap();
-    restarted.process.runtime.cancel(parent).unwrap();
-    restarted.process.runtime.wait(parent).await.unwrap();
-    restarted.rig.settle().await;
-    assert!(restarted.rig.children().is_empty());
+    (seen, later)
 }
 
 // Given: the same restart of a run sealed on a wait, with a manual compaction requested for it
