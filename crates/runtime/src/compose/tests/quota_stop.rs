@@ -113,38 +113,36 @@ async fn a_new_reviewer_never_takes_a_member_that_cannot_serve_it_because_the_ca
 }
 
 // Given: a stopped Claude subscription profile
-// When: the same configuration is applied with the Agent SDK as its backend
-// Then: the stop is dropped: the host no longer reads its quota, so nothing could release it
+// When: the same configuration is applied again, and then with another threshold
+// Then: the stop is kept for the unchanged source and dropped once its thresholds changed
 #[test]
-fn a_profile_that_stops_being_read_is_released_when_its_configuration_is_applied() {
-    let subscription = |backend| {
+fn a_profile_whose_stop_source_changed_is_released_when_its_configuration_is_applied() {
+    let subscription = |percent| {
         let mut config = config::Config::default();
         config.providers.insert(
             "claude".into(),
             config::ProviderProfileConfig {
                 provider_type: config::ProviderTypeConfig::AnthropicSubscription,
-                backend: Some(backend),
-                stop_at_quota_used_percent: Some(90),
+                backend: Some(config::ProviderBackendConfig::AgentSdk {
+                    offline_mock: None,
+                    live: None,
+                    max_resident_sessions: None,
+                }),
+                stop_at_quota_used_percent: Some(percent),
                 ..Default::default()
             },
         );
         config
     };
-    let sdk = config::ProviderBackendConfig::AgentSdk {
-        offline_mock: None,
-        live: None,
-        max_resident_sessions: None,
-    };
-    let capacity =
-        ProviderCapacity::from_config(&subscription(config::ProviderBackendConfig::Native));
+    let capacity = ProviderCapacity::from_config(&subscription(90));
     let (version, _) = capacity.applied_stop_profiles();
     assert!(capacity.replace_quota_stops(version, [("claude".to_owned(), "x".to_owned())].into()));
-    capacity.apply_config(&subscription(config::ProviderBackendConfig::Native));
+    capacity.apply_config(&subscription(90));
     assert!(
         capacity.quota_stop("claude").is_some(),
         "an unchanged source keeps its stop"
     );
-    capacity.apply_config(&subscription(sdk));
+    capacity.apply_config(&subscription(80));
     assert_eq!(capacity.quota_stop("claude"), None);
 }
 

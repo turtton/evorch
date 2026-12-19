@@ -3,9 +3,6 @@ mod mcp_cache_support;
 #[path = "module_fix_delegate_fixture/mod.rs"]
 mod module_fix_delegate_fixture;
 #[cfg(target_os = "linux")]
-#[path = "mcp_cache_e2e/module_fix_native.rs"]
-mod module_fix_native;
-#[cfg(target_os = "linux")]
 mod support;
 use event_bus::{AgentRunPhase, CompactionEvent, CompactionReason, Event, EventKind};
 use mcp_cache_support::*;
@@ -17,7 +14,7 @@ use std::sync::atomic::Ordering;
 #[tokio::test]
 async fn mcp_structured_redaction_preserves_live_output_and_persists_only_the_safe_copy() {
     let project = Project::new();
-    let provider = Provider::new(false).await;
+    let provider = Provider::new().await;
     let fixture = ["gh", "o_", &"b".repeat(36)].concat();
     let marker = "<system-reminder>";
     let value = format!("{marker}\n{fixture}");
@@ -150,7 +147,7 @@ async fn mcp_embedded_resource_artifact_is_a_redacted_view_while_the_original_st
     let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
 
     let project = Project::new();
-    let provider = Provider::new(false).await;
+    let provider = Provider::new().await;
     *project.peer.call_result.lock().unwrap() = Some(json!({
         "resultType":"complete",
         "content":[
@@ -239,266 +236,250 @@ async fn mcp_embedded_resource_artifact_is_a_redacted_view_while_the_original_st
 
 #[tokio::test]
 async fn mcp_multiple_tool_turns_preserve_frozen_wire_and_provider_names() {
-    for subscription in [false, true] {
-        let project = Project::new();
-        let provider = Provider::new(subscription).await;
-        let hash = hashed_name();
-        provider.enqueue(vec![call(READ), call(&hash), answer()]);
-        let mut h = harness(&project, &configuration(&provider));
-        let run = start(&h);
-        let events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 3);
-        assert_frozen(&provider, &requests);
-        assert_usage_reuse(&events, 3);
-        assert_eq!(*project.peer.calls.lock().unwrap(), ["read", "odd.tool"]);
-        assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
-        let tools = external_tools(&provider, &requests[0]);
-        assert_eq!(tools.len(), 3);
-        for (name, remote) in [(READ, "read"), (hash.as_str(), "odd.tool")] {
-            let wire_name = provider.tool_name(name);
-            let tool = tools
-                .iter()
-                .find(|t| t["name"] == wire_name || t["function"]["name"] == wire_name)
-                .unwrap();
-            let (description, schema) = if subscription {
-                (&tool["description"], &tool["input_schema"])
-            } else {
-                (
-                    &tool["function"]["description"],
-                    &tool["function"]["parameters"],
-                )
-            };
-            assert_eq!(*description, format!("Remote {remote} documentation"));
-            assert_eq!(
-                *schema,
-                definitions()
-                    .into_iter()
-                    .find(|d| d["name"] == remote)
-                    .unwrap()["inputSchema"]
-            );
-        }
-        assert!(
-            requests[2]["messages"]
-                .to_string()
-                .contains("remote-ok-odd.tool")
+    let project = Project::new();
+    let provider = Provider::new().await;
+    let hash = hashed_name();
+    provider.enqueue(vec![call(READ), call(&hash), answer()]);
+    let mut h = harness(&project, &configuration(&provider));
+    let run = start(&h);
+    let events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_frozen(&provider, &requests);
+    assert_usage_reuse(&events, 3);
+    assert_eq!(*project.peer.calls.lock().unwrap(), ["read", "odd.tool"]);
+    assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
+    let tools = external_tools(&provider, &requests[0]);
+    assert_eq!(tools.len(), 3);
+    for (name, remote) in [(READ, "read"), (hash.as_str(), "odd.tool")] {
+        let wire_name = provider.tool_name(name);
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == wire_name || t["function"]["name"] == wire_name)
+            .unwrap();
+        let (description, schema) = (
+            &tool["function"]["description"],
+            &tool["function"]["parameters"],
         );
-        provider.assert_drained();
-        stop(&mut h, run).await;
+        assert_eq!(*description, format!("Remote {remote} documentation"));
+        assert_eq!(
+            *schema,
+            definitions()
+                .into_iter()
+                .find(|d| d["name"] == remote)
+                .unwrap()["inputSchema"]
+        );
     }
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("remote-ok-odd.tool")
+    );
+    provider.assert_drained();
+    stop(&mut h, run).await;
 }
 
 #[tokio::test]
 async fn mcp_discovery_order_does_not_change_snapshot() {
-    for subscription in [false, true] {
-        let project = Project::new();
-        let provider = Provider::new(subscription).await;
-        let mut h = harness(&project, &configuration(&provider));
-        let mut catalogs = vec![];
-        for _ in 0..2 {
-            provider.enqueue(vec![call(READ), answer()]);
-            let start_index = provider.requests().len();
-            let run = start(&h);
-            through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-            catalogs.push(provider.requests()[start_index]["tools"].clone());
-            stop(&mut h, run).await;
-            project.peer.tools.lock().unwrap().reverse();
-        }
-        assert_eq!(catalogs[0], catalogs[1]);
-        assert_eq!(project.peer.lists.load(Ordering::SeqCst), 2);
-        provider.assert_drained();
+    let project = Project::new();
+    let provider = Provider::new().await;
+    let mut h = harness(&project, &configuration(&provider));
+    let mut catalogs = vec![];
+    for _ in 0..2 {
+        provider.enqueue(vec![call(READ), answer()]);
+        let start_index = provider.requests().len();
+        let run = start(&h);
+        through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+        catalogs.push(provider.requests()[start_index]["tools"].clone());
+        stop(&mut h, run).await;
+        project.peer.tools.lock().unwrap().reverse();
     }
+    assert_eq!(catalogs[0], catalogs[1]);
+    assert_eq!(project.peer.lists.load(Ordering::SeqCst), 2);
+    provider.assert_drained();
 }
 
 #[tokio::test]
 async fn mcp_live_changes_and_new_run_alone_refreshes_tools() {
-    for subscription in [false, true] {
+    let project = Project::new();
+    let provider = Provider::new().await;
+    provider.enqueue(vec![call(READ), answer()]);
+    let mut h = harness(&project, &configuration(&provider));
+    let run = start(&h);
+    let mut events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    project
+        .peer
+        .tools
+        .lock()
+        .unwrap()
+        .push(json!({"name":"new_tool","inputSchema":{"type":"object"}}));
+    project.peer.changed.store(true, Ordering::SeqCst);
+    // A notification is consumed by the real MCP client on this explicit call.
+    // No new discovery is allowed, even after a new approval and secret rotation.
+    project.rotate_secret("secret-generation-two");
+    project.write_config("roles=[\"worker\",\"planner\"]");
+    project.approve();
+    provider.enqueue(vec![call(READ), answer()]);
+    h.runtime
+        .send_message(run, "Continue with the frozen tools".into())
+        .unwrap();
+    events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
+    let requests = provider.requests();
+    assert_frozen(&provider, &requests);
+    assert_usage_reuse(&events, 4);
+    assert_eq!(project.peer.notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
+    let old_tools = external_tools(&provider, &requests[0]);
+    assert_eq!(old_tools.len(), 3);
+    stop(&mut h, run).await;
+    provider.enqueue(vec![call(READ), answer()]);
+    let fresh = start(&h);
+    through(&mut h.receiver, fresh, AgentRunPhase::Waiting).await;
+    let requests = provider.requests();
+    assert_eq!(external_tools(&provider, &requests[4]).len(), 4);
+    assert_eq!(&requests[4]["tools"], &requests[5]["tools"]);
+    assert_eq!(project.peer.lists.load(Ordering::SeqCst), 2);
+    provider.assert_drained();
+    stop(&mut h, fresh).await;
+}
+
+#[tokio::test]
+async fn mcp_approval_recovery_only_adds_tools_to_a_new_run() {
+    let project = Project::new();
+    project
+        .service
+        .revoke_approval(project.scope())
+        .await
+        .unwrap();
+    let provider = Provider::new().await;
+    provider.enqueue(vec![answer()]);
+    let mut h = harness(&project, &configuration(&provider));
+    let run = start(&h);
+    let mut events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    assert_eq!(project.peer.connections.load(Ordering::SeqCst), 0);
+    project.approve();
+    provider.enqueue(vec![answer()]);
+    h.runtime
+        .send_message(run, "The server is approved now".into())
+        .unwrap();
+    events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
+    let requests = provider.requests();
+    assert_frozen(&provider, &requests);
+    assert_usage_reuse(&events, 2);
+    assert!(external_tools(&provider, &requests[0]).is_empty());
+    assert_eq!(project.peer.connections.load(Ordering::SeqCst), 0);
+    stop(&mut h, run).await;
+    provider.enqueue(vec![call(READ), answer()]);
+    let fresh = start(&h);
+    through(&mut h.receiver, fresh, AgentRunPhase::Waiting).await;
+    let requests = provider.requests();
+    assert_eq!(external_tools(&provider, &requests[2]).len(), 3);
+    assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
+    provider.assert_drained();
+    stop(&mut h, fresh).await;
+}
+
+#[tokio::test]
+async fn mcp_cancel_and_revoke_preserve_sent_prefix() {
+    for revoke in [false, true] {
         let project = Project::new();
-        let provider = Provider::new(subscription).await;
+        let provider = Provider::new().await;
         provider.enqueue(vec![call(READ), answer()]);
         let mut h = harness(&project, &configuration(&provider));
         let run = start(&h);
         let mut events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        project
-            .peer
-            .tools
-            .lock()
-            .unwrap()
-            .push(json!({"name":"new_tool","inputSchema":{"type":"object"}}));
-        project.peer.changed.store(true, Ordering::SeqCst);
-        // A notification is consumed by the real MCP client on this explicit call.
-        // No new discovery is allowed, even after a new approval and secret rotation.
-        project.rotate_secret("secret-generation-two");
-        project.write_config("roles=[\"worker\",\"planner\"]");
-        project.approve();
+        if revoke {
+            project
+                .service
+                .revoke_approval(project.scope())
+                .await
+                .unwrap();
+        } else {
+            project.write_config("args=[\"changed-launch-argument\"]");
+        }
         provider.enqueue(vec![call(READ), answer()]);
         h.runtime
-            .send_message(run, "Continue with the frozen tools".into())
+            .send_message(run, "Attempt the same tool again".into())
             .unwrap();
         events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
         let requests = provider.requests();
         assert_frozen(&provider, &requests);
         assert_usage_reuse(&events, 4);
-        assert_eq!(project.peer.notifications.load(Ordering::SeqCst), 1);
-        assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
-        let old_tools = external_tools(&provider, &requests[0]);
-        assert_eq!(old_tools.len(), 3);
-        stop(&mut h, run).await;
-        provider.enqueue(vec![call(READ), answer()]);
-        let fresh = start(&h);
-        through(&mut h.receiver, fresh, AgentRunPhase::Waiting).await;
-        let requests = provider.requests();
-        assert_eq!(external_tools(&provider, &requests[4]).len(), 4);
-        assert_eq!(&requests[4]["tools"], &requests[5]["tools"]);
-        assert_eq!(project.peer.lists.load(Ordering::SeqCst), 2);
-        provider.assert_drained();
-        stop(&mut h, fresh).await;
-    }
-}
-
-#[tokio::test]
-async fn mcp_approval_recovery_only_adds_tools_to_a_new_run() {
-    for subscription in [false, true] {
-        let project = Project::new();
-        project
-            .service
-            .revoke_approval(project.scope())
-            .await
-            .unwrap();
-        let provider = Provider::new(subscription).await;
-        provider.enqueue(vec![answer()]);
-        let mut h = harness(&project, &configuration(&provider));
-        let run = start(&h);
-        let mut events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        assert_eq!(project.peer.connections.load(Ordering::SeqCst), 0);
-        project.approve();
-        provider.enqueue(vec![answer()]);
-        h.runtime
-            .send_message(run, "The server is approved now".into())
-            .unwrap();
-        events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
-        let requests = provider.requests();
-        assert_frozen(&provider, &requests);
-        assert_usage_reuse(&events, 2);
-        assert!(external_tools(&provider, &requests[0]).is_empty());
-        assert_eq!(project.peer.connections.load(Ordering::SeqCst), 0);
-        stop(&mut h, run).await;
-        provider.enqueue(vec![call(READ), answer()]);
-        let fresh = start(&h);
-        through(&mut h.receiver, fresh, AgentRunPhase::Waiting).await;
-        let requests = provider.requests();
-        assert_eq!(external_tools(&provider, &requests[2]).len(), 3);
+        assert_eq!(
+            *project.peer.calls.lock().unwrap(),
+            ["read"],
+            "revoked call must not reach MCP peer"
+        );
+        assert!(
+            requests[3]["messages"]
+                .to_string()
+                .contains("needs_approval")
+        );
         assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
         provider.assert_drained();
-        stop(&mut h, fresh).await;
-    }
-}
-
-#[tokio::test]
-async fn mcp_cancel_and_revoke_preserve_sent_prefix() {
-    for subscription in [false, true] {
-        for revoke in [false, true] {
-            let project = Project::new();
-            let provider = Provider::new(subscription).await;
-            provider.enqueue(vec![call(READ), answer()]);
-            let mut h = harness(&project, &configuration(&provider));
-            let run = start(&h);
-            let mut events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-            if revoke {
-                project
-                    .service
-                    .revoke_approval(project.scope())
-                    .await
-                    .unwrap();
-            } else {
-                project.write_config("args=[\"changed-launch-argument\"]");
-            }
-            provider.enqueue(vec![call(READ), answer()]);
-            h.runtime
-                .send_message(run, "Attempt the same tool again".into())
-                .unwrap();
-            events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
-            let requests = provider.requests();
-            assert_frozen(&provider, &requests);
-            assert_usage_reuse(&events, 4);
-            assert_eq!(
-                *project.peer.calls.lock().unwrap(),
-                ["read"],
-                "revoked call must not reach MCP peer"
-            );
-            assert!(
-                requests[3]["messages"]
-                    .to_string()
-                    .contains("needs_approval")
-            );
-            assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
-            provider.assert_drained();
-            stop(&mut h, run).await;
-        }
+        stop(&mut h, run).await;
     }
 }
 
 #[tokio::test]
 async fn mcp_compaction_preserves_post_boundary_prefix() {
-    for subscription in [false, true] {
-        let project = Project::new();
-        let provider = Provider::new(subscription).await;
-        provider.enqueue(vec![call(READ), answer()]);
-        let mut h = harness(&project, &configuration(&provider));
-        let run = start(&h);
-        through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        h.runtime.compact(run).unwrap();
-        provider.enqueue(vec![call(READ), answer()]);
-        h.runtime
-            .send_message(run, "Continue after compaction".into())
-            .unwrap();
-        let events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        let checkpoints = events
-            .iter()
-            .filter_map(|e| match &e.kind {
-                EventKind::Compaction(CompactionEvent::Compacted {
-                    reason,
-                    checkpoint_id,
-                    ..
-                }) => {
-                    assert_eq!(*reason, CompactionReason::Manual);
-                    Some(checkpoint_id)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(checkpoints.len(), 1);
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 4);
-        assert_append_only(provider.protocol(), &requests[0], &requests[1]).unwrap();
-        assert_compaction_transition(
-            provider.protocol(),
-            &requests[1],
-            &requests[2],
-            checkpoints[0],
-        )
+    let project = Project::new();
+    let provider = Provider::new().await;
+    provider.enqueue(vec![call(READ), answer()]);
+    let mut h = harness(&project, &configuration(&provider));
+    let run = start(&h);
+    through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    h.runtime.compact(run).unwrap();
+    provider.enqueue(vec![call(READ), answer()]);
+    h.runtime
+        .send_message(run, "Continue after compaction".into())
         .unwrap();
-        assert_append_only(provider.protocol(), &requests[2], &requests[3]).unwrap();
-        for request in &requests[1..] {
-            assert_eq!(request["tools"], requests[0]["tools"]);
-        }
-        let usage = events
-            .iter()
-            .filter_map(|e| match &e.kind {
-                EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
-                    input_tokens,
-                    cache_read_tokens,
-                    ..
-                }) => Some((*input_tokens, *cache_read_tokens)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(usage.len(), 2);
-        assert!(usage[1].1 >= usage[0].0);
-        assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
-        provider.assert_drained();
-        stop(&mut h, run).await;
+    let events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    let checkpoints = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Compaction(CompactionEvent::Compacted {
+                reason,
+                checkpoint_id,
+                ..
+            }) => {
+                assert_eq!(*reason, CompactionReason::Manual);
+                Some(checkpoint_id)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(checkpoints.len(), 1);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert_append_only(provider.protocol(), &requests[0], &requests[1]).unwrap();
+    assert_compaction_transition(
+        provider.protocol(),
+        &requests[1],
+        &requests[2],
+        checkpoints[0],
+    )
+    .unwrap();
+    assert_append_only(provider.protocol(), &requests[2], &requests[3]).unwrap();
+    for request in &requests[1..] {
+        assert_eq!(request["tools"], requests[0]["tools"]);
     }
+    let usage = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) => Some((*input_tokens, *cache_read_tokens)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(usage.len(), 2);
+    assert!(usage[1].1 >= usage[0].0);
+    assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
+    provider.assert_drained();
+    stop(&mut h, run).await;
 }
 
 // The old and new chain members own separate input-derived cache baselines.
@@ -508,7 +489,7 @@ async fn mcp_role_chain_switch_preserves_post_boundary_prefix() {
     use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
     const SMALL: &str = "small-model";
     let project = Project::new();
-    let primary = Provider::new(false).await;
+    let primary = Provider::new().await;
     primary.enqueue(vec![
         call(READ),
         Step::Text("old analysis that can be summarized ".repeat(3_000)),
@@ -600,17 +581,17 @@ async fn mcp_server_restart_preserves_conversation_tools() {
     use runtime::mcp::ProjectMcpService;
     use std::sync::Arc;
     use tools::{NetworkGuard, mcp::types::McpCredentialBackend};
-    for subscription in [false, true] {
-        let mut project = Project::new();
-        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|p| p.join("sh"))
-            .find(|p| p.is_file())
-            .unwrap()
-            .canonicalize()
-            .unwrap();
-        // IDs restart per MCP client generation. EOF of the first call is the
-        // completion signal, never a wall-clock wait or an ambiguous retry.
-        let script = r#"
+
+    let mut project = Project::new();
+    let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("sh"))
+        .find(|p| p.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    // IDs restart per MCP client generation. EOF of the first call is the
+    // completion signal, never a wall-clock wait or an ambiguous retry.
+    let script = r#"
 if [ -e marker ]; then first=0; else first=1; printf x > marker; fi
 printf 'start\n' >> starts
 IFS= read -r request
@@ -627,45 +608,51 @@ if [ "$first" = 1 ]; then exit 0; fi
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"type":"text","text":"remote-restarted-ok"}]}}'
 IFS= read -r request
 "#;
-        std::fs::write(project.root().join(".agents/evorch/mcp.toml"),format!("version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={shell:?}\nargs=[\"-c\",{}]\n",serde_json::to_string(script).unwrap())).unwrap();
-        project.approve();
-        project.service = Arc::new(ProjectMcpService::new(
-            McpCredentialBackend::Available(project.secrets.clone()),
-            project.approvals.clone(),
-            Arc::new(NetworkGuard::new().unwrap()),
-        ));
-        let provider = Provider::new(subscription).await;
-        provider.enqueue(vec![call(READ), call(READ), answer()]);
-        let mut h = harness(&project, &configuration(&provider));
-        let run = start(&h);
-        let events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 3);
-        assert_frozen(&provider, &requests);
-        assert_usage_reuse(&events, 3);
-        assert_eq!(external_tools(&provider, &requests[0]).len(), 1);
-        assert!(
-            requests[1]["messages"]
-                .to_string()
-                .contains("outcome_unknown")
+    std::fs::write(
+        project.root().join(".agents/evorch/mcp.toml"),
+        format!(
+            "version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={shell:?}\nargs=[\"-c\",{}]\n",
+            serde_json::to_string(script).unwrap()
+        ),
+    )
+    .unwrap();
+    project.approve();
+    project.service = Arc::new(ProjectMcpService::new(
+        McpCredentialBackend::Available(project.secrets.clone()),
+        project.approvals.clone(),
+        Arc::new(NetworkGuard::new().unwrap()),
+    ));
+    let provider = Provider::new().await;
+    provider.enqueue(vec![call(READ), call(READ), answer()]);
+    let mut h = harness(&project, &configuration(&provider));
+    let run = start(&h);
+    let events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_frozen(&provider, &requests);
+    assert_usage_reuse(&events, 3);
+    assert_eq!(external_tools(&provider, &requests[0]).len(), 1);
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("outcome_unknown")
+    );
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("remote-restarted-ok")
+    );
+    for file in ["starts", "calls"] {
+        assert_eq!(
+            std::fs::read_to_string(project.root().join(file))
+                .unwrap()
+                .lines()
+                .count(),
+            2
         );
-        assert!(
-            requests[2]["messages"]
-                .to_string()
-                .contains("remote-restarted-ok")
-        );
-        for file in ["starts", "calls"] {
-            assert_eq!(
-                std::fs::read_to_string(project.root().join(file))
-                    .unwrap()
-                    .lines()
-                    .count(),
-                2
-            );
-        }
-        provider.assert_drained();
-        stop(&mut h, run).await;
     }
+    provider.assert_drained();
+    stop(&mut h, run).await;
 }
 
 #[tokio::test]
@@ -673,62 +660,61 @@ async fn mcp_restore_and_continue_keep_snapshot() {
     // Both the same-runtime continuation and a newly composed runtime must use
     // persisted definitions. A text-only turn proves restoration itself is inert;
     // the subsequent call must lazily connect and reject a changed definition.
-    for subscription in [false, true] {
-        for restart in [false, true] {
-            let project = Project::new();
-            let provider = Provider::new(subscription).await;
-            let config = configuration(&provider);
-            provider.enqueue(vec![call(READ), answer()]);
-            let mut h = harness(&project, &config);
-            let run = start(&h);
-            let mut events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-            stop(&mut h, run).await;
-            through(&mut h.receiver, run, AgentRunPhase::Stopped).await;
-            {
-                let mut definitions = project.peer.tools.lock().unwrap();
-                definitions
-                    .iter_mut()
-                    .find(|d| d["name"] == "read")
-                    .unwrap()["description"] = json!("changed definition");
-                definitions.push(json!({"name":"new_tool","inputSchema":{"type":"object"}}));
-            }
-            if restart {
-                drop(h);
-                h = harness(&project, &config);
-            }
-            assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
-            provider.enqueue(vec![answer()]);
-            assert_eq!(
-                h.runtime
-                    .continue_goal(run, "Continue without calling MCP".into(), authority())
-                    .unwrap(),
-                run
-            );
-            events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
-            assert_eq!(
-                project.peer.connections.load(Ordering::SeqCst),
-                1,
-                "restore must not discover"
-            );
-            provider.enqueue(vec![call(READ), answer()]);
-            h.runtime
-                .send_message(run, "Now call the saved remote tool".into())
-                .unwrap();
-            events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
-            let requests = provider.requests();
-            assert_eq!(requests.len(), 5);
-            assert_frozen(&provider, &requests);
-            assert_usage_reuse(&events, 5);
-            assert_eq!(project.peer.connections.load(Ordering::SeqCst), 2);
-            assert_eq!(*project.peer.calls.lock().unwrap(), ["read"]);
-            assert!(
-                requests[4]["messages"]
-                    .to_string()
-                    .contains("definition_changed")
-            );
-            provider.assert_drained();
-            stop(&mut h, run).await;
+
+    for restart in [false, true] {
+        let project = Project::new();
+        let provider = Provider::new().await;
+        let config = configuration(&provider);
+        provider.enqueue(vec![call(READ), answer()]);
+        let mut h = harness(&project, &config);
+        let run = start(&h);
+        let mut events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+        stop(&mut h, run).await;
+        through(&mut h.receiver, run, AgentRunPhase::Stopped).await;
+        {
+            let mut definitions = project.peer.tools.lock().unwrap();
+            definitions
+                .iter_mut()
+                .find(|d| d["name"] == "read")
+                .unwrap()["description"] = json!("changed definition");
+            definitions.push(json!({"name":"new_tool","inputSchema":{"type":"object"}}));
         }
+        if restart {
+            drop(h);
+            h = harness(&project, &config);
+        }
+        assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
+        provider.enqueue(vec![answer()]);
+        assert_eq!(
+            h.runtime
+                .continue_goal(run, "Continue without calling MCP".into(), authority())
+                .unwrap(),
+            run
+        );
+        events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
+        assert_eq!(
+            project.peer.connections.load(Ordering::SeqCst),
+            1,
+            "restore must not discover"
+        );
+        provider.enqueue(vec![call(READ), answer()]);
+        h.runtime
+            .send_message(run, "Now call the saved remote tool".into())
+            .unwrap();
+        events.extend(through(&mut h.receiver, run, AgentRunPhase::Waiting).await);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 5);
+        assert_frozen(&provider, &requests);
+        assert_usage_reuse(&events, 5);
+        assert_eq!(project.peer.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(*project.peer.calls.lock().unwrap(), ["read"]);
+        assert!(
+            requests[4]["messages"]
+                .to_string()
+                .contains("definition_changed")
+        );
+        provider.assert_drained();
+        stop(&mut h, run).await;
     }
 }
 
@@ -814,9 +800,9 @@ fn wire_tool_names(provider: &Provider, request: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|tool| match provider {
-            Provider::Api(_) => &tool["function"]["name"],
-            Provider::Claude(_) => &tool["name"],
+        .map(|tool| {
+            let Provider::Api(_) = provider;
+            &tool["function"]["name"]
         })
         .map(|name| name.as_str().unwrap().to_owned())
         .collect()
@@ -826,19 +812,9 @@ fn wire_tool_names(provider: &Provider, request: &Value) -> Vec<String> {
 fn wire_called_names(provider: &Provider, request: &Value) -> Vec<String> {
     let mut names = vec![];
     for message in request["messages"].as_array().unwrap() {
-        match provider {
-            Provider::Api(_) => {
-                for call in message["tool_calls"].as_array().into_iter().flatten() {
-                    names.push(call["function"]["name"].as_str().unwrap().to_owned());
-                }
-            }
-            Provider::Claude(_) => {
-                for block in message["content"].as_array().into_iter().flatten() {
-                    if block["type"] == "tool_use" {
-                        names.push(block["name"].as_str().unwrap().to_owned());
-                    }
-                }
-            }
+        let Provider::Api(_) = provider;
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            names.push(call["function"]["name"].as_str().unwrap().to_owned());
         }
     }
     names
@@ -974,10 +950,10 @@ fn assert_usage_reuse_of(events: &[Event], run: &str, expected: usize) {
     }
 }
 
-async fn server_added_after_children_started(subscription: bool, background: bool) {
+async fn server_added_after_children_started(background: bool) {
     // Neither `mcp.toml` nor an approval record exists until the server is added.
     let project = Project::without_server();
-    let provider = Provider::new(subscription).await;
+    let provider = Provider::new().await;
     let mut h = harness(&project, &delegating_configuration(&provider));
     let Delegations {
         parent,
@@ -1091,16 +1067,12 @@ async fn server_added_after_children_started(subscription: bool, background: boo
 
 #[tokio::test]
 async fn mcp_server_added_after_start_reaches_only_a_later_awaited_child() {
-    for subscription in [false, true] {
-        server_added_after_children_started(subscription, false).await;
-    }
+    server_added_after_children_started(false).await;
 }
 
 #[tokio::test]
 async fn mcp_server_added_after_start_reaches_only_a_later_background_child() {
-    for subscription in [false, true] {
-        server_added_after_children_started(subscription, true).await;
-    }
+    server_added_after_children_started(true).await;
 }
 
 /// The real `delegate` tool with `background: true`, which is the entry the model
@@ -1164,9 +1136,9 @@ async fn parent_and_new_child_turns_completed(
     events
 }
 
-async fn server_added_before_a_background_delegate_call(subscription: bool) {
+async fn server_added_before_a_background_delegate_call() {
     let project = Project::without_server();
-    let provider = Provider::new(subscription).await;
+    let provider = Provider::new().await;
     let mut h = harness(&project, &delegating_configuration(&provider));
     let parent_config = RunConfig {
         interactive: true,
@@ -1306,7 +1278,5 @@ async fn server_added_before_a_background_delegate_call(subscription: bool) {
 
 #[tokio::test]
 async fn mcp_server_added_after_start_reaches_only_a_child_of_a_background_delegate_call() {
-    for subscription in [false, true] {
-        server_added_before_a_background_delegate_call(subscription).await;
-    }
+    server_added_before_a_background_delegate_call().await;
 }

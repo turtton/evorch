@@ -71,26 +71,6 @@ fn subscription_composition_does_not_treat_the_token_bundle_as_a_request_api_key
     }
 }
 
-#[test]
-fn corrupt_stored_claude_credentials_are_rejected_without_echoing_the_secret() {
-    use providers::provider::claude::ClaudeTokenStore;
-    let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn CredentialStore> = Arc::new(FileCredentialStore::open(dir.path()).unwrap());
-    store
-        .set(
-            "claude",
-            &Secret::from(r#"{"expires_at":"SENTINEL-private-value"}"#.to_owned()),
-        )
-        .unwrap();
-    let adapter =
-        routing::factory::CredentialStoreClaudeTokenStore::new(store.clone(), "claude".into());
-    let error = adapter.load().unwrap_err();
-    assert!(!error.to_string().contains("SENTINEL-private-value"));
-    let second = routing::factory::CredentialStoreClaudeTokenStore::new(store, "claude".into());
-    let first_lock = adapter.refresh_lock();
-    assert!(Arc::ptr_eq(&first_lock, &second.refresh_lock()));
-}
-
 #[tokio::test]
 async fn cursor_api_key_profile_reexchanges_stored_key_before_native_model_discovery() {
     use providers::provider::cursor::{CursorTokenBundle, CursorTokenStore};

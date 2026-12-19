@@ -112,7 +112,6 @@ fn quota_enabled(profile: &ProviderProfileConfig) -> bool {
 fn quota_profile(name: &str, p: &ProviderProfileConfig, status_bar: bool) -> Option<Profile> {
     let kind = match p.provider_type {
         ProviderTypeConfig::OpenAiCodex => QuotaProvider::Codex,
-        ProviderTypeConfig::AnthropicSubscription => QuotaProvider::Claude,
         ProviderTypeConfig::Cursor => QuotaProvider::Cursor,
         ProviderTypeConfig::KimiSubscription => QuotaProvider::Kimi,
         ProviderTypeConfig::OpenCodeGo => QuotaProvider::OpencodeGo,

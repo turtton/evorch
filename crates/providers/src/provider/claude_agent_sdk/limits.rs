@@ -90,7 +90,7 @@ pub const EFFORT_MODELS: &[&str] = &[
     "claude-haiku-5-5",
 ];
 
-/// The efforts that reach the request for `model`: those the native transport
+/// The efforts that reach the request for `model`: those the Claude reasoning profile
 /// supports for it, which the SDK's `effort` option can express, on a model in
 /// [`EFFORT_MODELS`]. `none` has no option in the SDK.
 pub fn effort_levels(model: &str) -> Vec<&'static str> {

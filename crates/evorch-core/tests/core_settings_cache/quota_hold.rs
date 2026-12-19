@@ -90,8 +90,8 @@ async fn wait_for_published_stop(core: &BootstrappedHost, waiting: u32) {
 async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited() {
     unsafe { std::env::set_var(KEY_VARIABLE, "fixture-key") };
     let project = cache::Project::new();
-    let first = cache::Provider::new(false).await;
-    let second = cache::Provider::new(false).await;
+    let first = cache::Provider::new().await;
+    let second = cache::Provider::new().await;
     let first_url = first.profile().base_url;
     let second_url = second.profile().base_url;
     let root = project.root().canonicalize().unwrap();

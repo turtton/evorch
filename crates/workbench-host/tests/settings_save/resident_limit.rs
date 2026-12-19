@@ -250,7 +250,7 @@ async fn a_document_save_waits_for_the_reload_the_limit_save_started() {
     assert_eq!(f.file(), format!("{CLAUDE_4}# later\n"));
 }
 
-// Given: no Claude profile on the Agent SDK, then an SDK profile next to a native one
+// Given: no Claude profile on the Agent SDK, then an SDK profile next to a plain provider
 // When: the snapshot is read
 // Then: there is no view, then the view lists the SDK profile only (nobody sets the limit)
 #[tokio::test(flavor = "multi_thread")]
@@ -258,9 +258,7 @@ async fn the_view_lists_the_agent_sdk_profiles_and_who_sets_the_limit() {
     let f = Fixture::new(&format!("version = 3\n{PROVIDER}"));
     assert_eq!(f.snapshot().resident_sessions, None);
 
-    let f = Fixture::new(&format!(
-        "{CLAUDE}[providers.old]\ntype = 'anthropic-subscription'\nbackend = {{ type = 'native' }}\n{PROVIDER}"
-    ));
+    let f = Fixture::new(&format!("{CLAUDE}{PROVIDER}"));
     assert_eq!(
         f.snapshot().resident_sessions,
         Some(ResidentSessionsView {

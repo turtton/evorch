@@ -323,7 +323,7 @@ done
 
 # (t) an explicit backend on the Claude profile, or another profile whose
 # backend.live uses this store.
-{ printf 'version = 3\n[providers.claude]\ntype = "anthropic-subscription"\nbackend = { type = "native" }\n'
+{ printf 'version = 3\n[providers.claude]\ntype = "anthropic-subscription"\nbackend = { type = "agent-sdk" }\n'
   printf 'sdk_live = { bundle = "%s", store = "%s", expected_account = "%s" }\n' "$bridge" "$store" "$want"; } > "$cfg"
 old_store
 adopt aaaa-1111 org-2222 && fail "(t) an explicit backend was accepted"

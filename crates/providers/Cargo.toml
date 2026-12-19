@@ -33,7 +33,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-xxhash-rust = { workspace = true }
 thiserror = { workspace = true }
 tower = { workspace = true }
 tokio = { workspace = true, features = ["macros", "time", "process", "io-util", "net", "sync"] }
@@ -41,7 +40,6 @@ tokio-rustls = { workspace = true, features = ["ring"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v5"] }
 webpki-root-certs = "1"
-wreq = { version = "=0.16.1", default-features = false, features = ["tokio-rt", "webpki-roots", "system-proxy", "json", "query", "stream", "gzip", "brotli", "deflate", "zstd"] }
 
 [dev-dependencies]
 mock-openai = { path = "../mock-openai" }

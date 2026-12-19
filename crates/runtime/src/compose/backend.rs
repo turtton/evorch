@@ -63,9 +63,9 @@ impl RoutedModel {
 
     /// The backend `run_id` uses on `provider`'s profile, `None` for a profile that is not a
     /// subscription. A choice saved with the run wins over the configuration. A run without one
-    /// predates the choice: a saved SDK session record means it is an SDK run, no record means the
-    /// profile's explicit choice or, with none, the native client it always used. A record that
-    /// cannot be looked at is an error for this run alone and never stands for "no record".
+    /// predates the choice (or holds one this build does not know, such as the retired `native`) and
+    /// takes the profile's choice for new runs, the SDK, without its session record being read: the
+    /// SDK client refuses a history it has no record of, for that run alone.
     pub(super) fn effective_backend(
         &self,
         run_id: &str,
@@ -97,29 +97,7 @@ impl RoutedModel {
         if belongs_to_no_run(purpose) {
             return Ok(Some(new_run));
         }
-        use providers::provider::claude_agent_sdk::{SessionRecord, session_record_of};
-        let chosen = match session_record_of(run_id) {
-            // The record is the run's own session on this profile; another profile's record says
-            // nothing about this one.
-            Ok(SessionRecord::Live) => SubscriptionBackend::AgentSdk,
-            Ok(SessionRecord::Profile(bound)) if bound == profile.name => {
-                SubscriptionBackend::AgentSdk
-            }
-            Ok(SessionRecord::Absent | SessionRecord::Profile(_)) if profile.backend_explicit => {
-                new_run
-            }
-            Ok(SessionRecord::Absent | SessionRecord::Profile(_)) => SubscriptionBackend::Native,
-            Err(error) => {
-                return Err(RuntimeError::Model {
-                    reason: format!(
-                        "profile={}: the run's Claude Agent SDK session record could not be looked at ({}), so its backend is not known; resolve the record's directory and continue the run",
-                        profile.name,
-                        error.kind()
-                    ),
-                });
-            }
-        };
-        Ok(Some(affinity.pin_backend(run_id, &profile.name, chosen)))
+        Ok(Some(affinity.pin_backend(run_id, &profile.name, new_run)))
     }
 
     /// The client `run_id` uses on `provider`, with the backend it uses.
@@ -284,7 +262,7 @@ pub(crate) fn answered_on_sdk(pins: &[RoutePinRecord]) -> bool {
 ///
 /// A run saved with its backend choices says it itself: the SDK is in the history when its first
 /// response ended at or before `context_len` (the choice alone proves nothing, since every
-/// subscription profile is pinned when a run begins, and a native run keeps its SDK pins unused).
+/// subscription profile is pinned when a run begins).
 /// A run saved before the choices existed has nothing but the session record it holds: a record
 /// means the SDK. A record that cannot be looked at is an error, never "no SDK".
 pub(crate) fn sdk_profile_in_saved_history(

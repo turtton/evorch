@@ -137,7 +137,7 @@ impl Boot {
 #[tokio::test(flavor = "multi_thread")]
 async fn cluster_notices_keep_the_sent_prefix_on_the_production_wire() {
     let project = cache::Project::new();
-    let provider = cache::Provider::new(false).await;
+    let provider = cache::Provider::new().await;
     let boot = Boot::prepare(&project, &provider);
     let (mut core, mut provider_events) = boot.open(&project).await;
     let mut h = cache::Harness {
@@ -395,7 +395,7 @@ async fn completions(events: &mut ProviderEvents, count: usize) -> Vec<event_bus
 #[tokio::test(flavor = "multi_thread")]
 async fn a_notice_waiting_through_a_restart_keeps_the_sent_prefix() {
     let project = cache::Project::new();
-    let provider = cache::Provider::new(false).await;
+    let provider = cache::Provider::new().await;
     let boot = Boot::prepare(&project, &provider);
     let (mut core, mut provider_events) = boot.open(&project).await;
     let mut receiver = core.runtime.event_bus().subscribe();

@@ -30,8 +30,8 @@ struct Setup {
 }
 
 /// A running core whose models are composed over `config` with a registry the test owns.
-async fn open(subscription: bool, shape: impl FnOnce(&mut config::Config)) -> Setup {
-    let provider = cache::Provider::new(subscription).await;
+async fn open(shape: impl FnOnce(&mut config::Config)) -> Setup {
+    let provider = cache::Provider::new().await;
     open_with(provider, &[], shape).await
 }
 
@@ -286,89 +286,7 @@ fn tool_results(request: &Value) -> Vec<Value> {
 // session stays the same; and the whole earlier input is cached on the turns after the wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follow_up_that_waits_for_its_slot_keeps_the_sent_prefix_and_the_cache_reuse() {
-    for subscription in [false, true] {
-        let mut setup = open(subscription, |config| {
-            config
-                .providers
-                .get_mut("fixture")
-                .unwrap()
-                .max_concurrent_requests = std::num::NonZeroU32::new(1);
-        })
-        .await;
-        setup
-            .provider
-            .enqueue(vec![cache::call(cache::READ), cache::answer()]);
-        let run = setup.start_chat("t1", 1, None);
-        setup.turn_done(run).await;
-        assert_eq!(setup.provider.requests().len(), 2);
-        assert_eq!(setup.capacity.in_use("fixture"), 0);
-
-        let held = setup
-            .capacity
-            .try_acquire("fixture")
-            .expect("the slot is free");
-        setup
-            .provider
-            .enqueue(vec![cache::call(cache::READ), cache::answer()]);
-        setup
-            .core
-            .runtime
-            .send_message(run, "Continue after the wait".into())
-            .unwrap();
-        setup.waiting(run).await;
-        assert_eq!(
-            setup.provider.requests().len(),
-            2,
-            "the follow-up must not be sent while its profile is full"
-        );
-        drop(held);
-        setup.turn_done(run).await;
-
-        setup
-            .provider
-            .enqueue(vec![cache::call(cache::READ), cache::answer()]);
-        setup
-            .core
-            .runtime
-            .send_message(run, "And once more".into())
-            .unwrap();
-        setup.turn_done(run).await;
-
-        let requests = setup.provider.requests();
-        assert_eq!(requests.len(), 6);
-        cache::assert_frozen(&setup.provider, &requests);
-        let first_results = tool_results(&requests[1]);
-        assert!(!first_results.is_empty(), "the first turn ran a tool");
-        for request in &requests[2..] {
-            assert_eq!(
-                &tool_results(request)[..first_results.len()],
-                first_results.as_slice(),
-                "a tool result already sent is carried unchanged"
-            );
-        }
-        assert_eq!(tool_results(&requests[5]).len(), 3);
-        for request in &requests[1..] {
-            assert_eq!(
-                request["metadata"], requests[0]["metadata"],
-                "session identity"
-            );
-        }
-        let completions = setup.completions(6).await;
-        cache::assert_usage_reuse(&completions, 6);
-        assert_eq!(setup.capacity.in_use("fixture"), 0);
-        setup.provider.assert_drained();
-        setup.finish(run).await;
-    }
-}
-
-// Given: a subscription profile (SDK-capable by its configuration) with a limit of one slot, which
-// the test holds; run B has a follow-up waiting for it and run C then starts and waits too.
-// When: the slot is returned.
-// Then: the requests reach the provider in the order they began to wait, B's follow-up and then
-// C's first request, and both runs finish their turn, whichever of the two reports first.
-#[tokio::test(flavor = "multi_thread")]
-async fn requests_waiting_on_an_sdk_capable_profile_reach_the_provider_in_arrival_order() {
-    let mut setup = open(true, |config| {
+    let mut setup = open(|config| {
         config
             .providers
             .get_mut("fixture")
@@ -376,14 +294,13 @@ async fn requests_waiting_on_an_sdk_capable_profile_reach_the_provider_in_arriva
             .max_concurrent_requests = std::num::NonZeroU32::new(1);
     })
     .await;
-    assert!(
-        setup.capacity.serves_in_order("fixture"),
-        "a subscription profile over Anthropic Messages hands out its slots in order"
-    );
-    setup.provider.enqueue(vec![cache::answer()]);
-    let run_b = setup.start_chat("t1", 1, None);
-    setup.turn_done(run_b).await;
-    assert_eq!(setup.provider.requests().len(), 1);
+    setup
+        .provider
+        .enqueue(vec![cache::call(cache::READ), cache::answer()]);
+    let run = setup.start_chat("t1", 1, None);
+    setup.turn_done(run).await;
+    assert_eq!(setup.provider.requests().len(), 2);
+    assert_eq!(setup.capacity.in_use("fixture"), 0);
 
     let held = setup
         .capacity
@@ -391,66 +308,55 @@ async fn requests_waiting_on_an_sdk_capable_profile_reach_the_provider_in_arriva
         .expect("the slot is free");
     setup
         .provider
-        .enqueue(vec![cache::answer(), cache::answer()]);
+        .enqueue(vec![cache::call(cache::READ), cache::answer()]);
     setup
         .core
         .runtime
-        .send_message(run_b, "B-AFTER-WAIT".into())
+        .send_message(run, "Continue after the wait".into())
         .unwrap();
-    setup.waiting(run_b).await;
-    let run_c = setup.start_chat("t2", 2, None);
-    setup.waiting(run_c).await;
+    setup.waiting(run).await;
     assert_eq!(
         setup.provider.requests().len(),
-        1,
-        "nothing is sent while the profile is full"
+        2,
+        "the follow-up must not be sent while its profile is full"
     );
-
     drop(held);
-    let (id_b, id_c) = (run_b.to_string(), run_c.to_string());
-    let (mut b_done, mut c_done) = (false, false);
-    while !(b_done && c_done) {
-        let event = setup.harness.receiver.recv().await.unwrap();
-        let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
-            &event.kind
-        else {
-            continue;
-        };
-        let done = if run_id == &id_b {
-            &mut b_done
-        } else if run_id == &id_c {
-            &mut c_done
-        } else {
-            continue;
-        };
-        match to {
-            AgentRunPhase::Waiting => *done = true,
-            AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
-                panic!("run {run_id} ended instead of finishing its turn: {event:?}")
-            }
-            _ => {}
-        }
-    }
+    setup.turn_done(run).await;
 
-    let requests = setup.provider.requests();
-    assert_eq!(requests.len(), 3);
-    assert!(
-        requests[1].to_string().contains("B-AFTER-WAIT"),
-        "the first request after the slot returned is B's follow-up"
-    );
-    assert!(
-        !requests[2].to_string().contains("B-AFTER-WAIT"),
-        "the next one is C's first request"
-    );
-    assert_eq!(setup.capacity.in_use("fixture"), 0);
-    setup.provider.assert_drained();
+    setup
+        .provider
+        .enqueue(vec![cache::call(cache::READ), cache::answer()]);
     setup
         .core
         .runtime
-        .stop(run_c, runtime::StopScope::SelfOnly)
+        .send_message(run, "And once more".into())
         .unwrap();
-    setup.core.runtime.wait(run_c).await.unwrap();
-    setup.finish(run_b).await;
+    setup.turn_done(run).await;
+
+    let requests = setup.provider.requests();
+    assert_eq!(requests.len(), 6);
+    cache::assert_frozen(&setup.provider, &requests);
+    let first_results = tool_results(&requests[1]);
+    assert!(!first_results.is_empty(), "the first turn ran a tool");
+    for request in &requests[2..] {
+        assert_eq!(
+            &tool_results(request)[..first_results.len()],
+            first_results.as_slice(),
+            "a tool result already sent is carried unchanged"
+        );
+    }
+    assert_eq!(tool_results(&requests[5]).len(), 3);
+    for request in &requests[1..] {
+        assert_eq!(
+            request["metadata"], requests[0]["metadata"],
+            "session identity"
+        );
+    }
+    let completions = setup.completions(6).await;
+    cache::assert_usage_reuse(&completions, 6);
+    assert_eq!(setup.capacity.in_use("fixture"), 0);
+    setup.provider.assert_drained();
+    setup.finish(run).await;
 }
 
 // Given: a pool [fixture, other] whose first member is full; `other` differs from `fixture` in

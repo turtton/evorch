@@ -143,14 +143,15 @@ fn the_sdk_live_launch_survives_the_insert() {
     assert_eq!(config.resident_session_limit().unwrap(), 4);
 }
 
-// Given: no holder, a native profile, a non-Claude profile and two SDK profiles
+const OPENAI: &str = "[providers.aaa]\ntype = \"openai\"\napi_key_env = \"K\"\nmodels = [\"gpt-5\"]\ndefault_model = \"gpt-5\"\n";
+
+// Given: no holder, a non-Claude profile and two SDK profiles
 // When: the limit is saved
 // Then: only the first SDK profile by name is given the key
 #[test]
 fn without_a_holder_the_first_eligible_profile_by_name_gets_it() {
     let initial = format!(
-        "[providers.aaa]\ntype = \"openai\"\napi_key_env = \"K\"\nmodels = [\"gpt-5\"]\ndefault_model = \"gpt-5\"\n{}{}{}",
-        sub("bbb", "backend = { type = \"native\" }\n"),
+        "{OPENAI}{}{}",
         sub("ccc", ""),
         sub(
             "ddd",
@@ -167,38 +168,8 @@ fn without_a_holder_the_first_eligible_profile_by_name_gets_it() {
         )
     );
 
-    let none = Fixture::new(&sub("only", "backend = { type = \"native\" }\n"));
+    let none = Fixture::new(OPENAI);
     none.refused(5, "no place for the limit");
-}
-
-// Given: an SDK holder and a native profile that carries the key, which the loader refuses (#1837)
-// When: the limit is saved, and when another layer makes the holder's composed backend native
-// Then: both are refused (the composed backend no longer loads) and the file is byte for byte unchanged
-#[test]
-fn a_key_on_a_backend_that_is_not_agent_sdk_is_never_rewritten() {
-    let initial = format!(
-        "{}{}",
-        sub(
-            "a",
-            "backend = { type = \"agent-sdk\", max_resident_sessions = 4 }\n"
-        ),
-        sub(
-            "n",
-            "backend = { type = \"native\", max_resident_sessions = 5 }\n"
-        )
-    );
-    let fixture = Fixture::new(&initial);
-    fixture.refused(6, "unknown field `max_resident_sessions`");
-
-    let layered = Fixture::with_include(
-        &sub(
-            "n",
-            "backend = { type = \"agent-sdk\", max_resident_sessions = 4 }\n",
-        ),
-        "native.toml",
-        "[providers.n]\nbackend = { type = \"native\" }\n",
-    );
-    layered.refused(6, "providers.<name>.backend");
 }
 
 // Given: a limit that an included file sets, and one that a command-line override sets

@@ -1,6 +1,6 @@
 ---
 name: sandbox-build
-description: "evorch の sandbox 内で cargo build / check / test / nextest を実行するときの環境の整え方。libclang (bindgen, btls-sys) ・CEF (gui)・LD_LIBRARY_PATH・cargo fork をまとめて解決し、/nix/store を探し回らずに済ませる。trigger: sandbox ビルド, cargo build, cargo test, nextest, libclang, LIBCLANG_PATH, bindgen, Unable to find libclang, CEF_PATH, btls-sys, cef-dll-sys, LD_LIBRARY_PATH, nix print-dev-env, 環境変数が無い"
+description: "evorch の sandbox 内で cargo build / check / test / nextest を実行するときの環境の整え方。libclang・CEF (gui)・LD_LIBRARY_PATH・cargo fork をまとめて解決し、/nix/store を探し回らずに済ませる。trigger: sandbox ビルド, cargo build, cargo test, nextest, libclang, LIBCLANG_PATH, bindgen, Unable to find libclang, CEF_PATH, cef-dll-sys, LD_LIBRARY_PATH, nix print-dev-env, 環境変数が無い"
 ---
 
 # sandbox-build — sandbox 内の cargo 環境
@@ -71,8 +71,7 @@ it fails explicitly when the directory is not writable. `EVORCH_DEVENV_SHARED_DI
 
 ## ビルド対象の絞り方
 
-- libclang が要るのは `btls-sys` (bindgen)。`providers` → `wreq` 経由なので、`providers` に依存するほぼ全クレートが対象。
-  `workspace-state` のような葉クレートは libclang も CEF も要らない。
+- 現在、libclang (bindgen) を要するクレートは workspace に無い (`btls-sys`/`wreq` は削除済み)。wrapper は `LIBCLANG_PATH` を引き続き設定する。
 - CEF が要るのは `browser-cef` (`cef` feature) と `evorch-renderer`、およびそれらに依存する
   `core-client-e2e` など。`gui` 自体は CEF を要しない。`CEF_PATH` は wrapper が設定する。
   `cef-dll-sys` の C++ ラッパーを初回にビルドするので CEF を含むビルドは約 4 分かかる。対象を `-p <crate>` で絞り、

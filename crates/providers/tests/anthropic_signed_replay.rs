@@ -1,7 +1,6 @@
 //! Signed thinking must survive streaming, serialization, and tool-result replay.
 use futures_util::StreamExt;
 use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
-use mock_openai::claude_contract::claude_model_input;
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
 use providers::{ChatRequest, Message, ProviderAuth, ProviderClient, StreamEvent};
 use serde_json::{Value, json};
@@ -23,7 +22,7 @@ fn input() -> ChatRequest {
     .unwrap()
 }
 
-fn blocks(oauth: bool) -> Vec<Value> {
+fn blocks() -> Vec<Value> {
     vec![
         json!({"type":"thinking","thinking":"","signature":"opaque-signature-1"}),
         json!({"type":"text","text":"Checking. ","citations":[{"type":"char_location","document_index":0,"document_title":"Report","start_char_index":0,"end_char_index":8,"cited_text":"Evidence"}]}),
@@ -31,10 +30,10 @@ fn blocks(oauth: bool) -> Vec<Value> {
         json!({"type":"web_search_tool_result","tool_use_id":"srvtoolu-1","content":[]}),
         json!({"type":"redacted_thinking","data":"opaque-redacted-data"}),
         json!({"type":"thinking","thinking":"Use the local tool.","signature":"opaque-signature-2"}),
-        json!({"type":"tool_use","id":"toolu-1","name":if oauth {"_read"} else {"read"},
+        json!({"type":"tool_use","id":"toolu-1","name":"read",
             "input":json!({"path":"report"}),
             "caller":{"type":"direct"}}),
-        json!({"type":"tool_use","id":"toolu-2","name":if oauth {"_mcp__evorch__inspect_run"} else {"inspect_run"},
+        json!({"type":"tool_use","id":"toolu-2","name":"inspect_run",
             "input":{"run_id":"run-1","nested":{"file_path":"unchanged"}},"caller":{"type":"direct"}}),
     ]
 }
@@ -87,9 +86,9 @@ fn sse(blocks: &[Value]) -> String {
         .collect()
 }
 
-async fn exercise(streaming: bool, oauth: bool) {
+async fn exercise(streaming: bool) {
     let server = MockServer::start().await;
-    let expected = blocks(oauth);
+    let expected = blocks();
     let response = if streaming {
         ResponseTemplate::new(200)
             .insert_header("content-type", "text/event-stream")
@@ -109,14 +108,11 @@ async fn exercise(streaming: bool, oauth: bool) {
             .mount(&server)
             .await;
     }
-    let mut client = AnthropicClient::new(AnthropicConfig {
+    let client = AnthropicClient::new(AnthropicConfig {
         base_url: server.uri(),
         ..Default::default()
     })
     .unwrap();
-    if oauth {
-        client = client.with_claude_oauth().unwrap();
-    }
     let auth = ProviderAuth::new("fixture-token");
     let mut request = input();
     let response = if streaming {
@@ -184,13 +180,7 @@ async fn exercise(streaming: bool, oauth: bool) {
     }
     let model_inputs: Vec<Value> = captured
         .iter()
-        .map(|request| {
-            if oauth {
-                claude_model_input(&request.body).unwrap()
-            } else {
-                serde_json::from_slice(&request.body).unwrap()
-            }
-        })
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
         .collect();
     for pair in model_inputs.windows(2) {
         assert_append_only(CacheProtocol::Anthropic, &pair[0], &pair[1]).unwrap();
@@ -199,89 +189,72 @@ async fn exercise(streaming: bool, oauth: bool) {
 
 #[tokio::test]
 async fn signed_thinking_streams_and_replays_after_serialization() {
-    for oauth in [false, true] {
-        exercise(true, oauth).await;
-    }
+    exercise(true).await;
 }
 
 #[tokio::test]
 async fn signed_thinking_nonstream_response_replays_after_serialization() {
-    for oauth in [false, true] {
-        exercise(false, oauth).await;
-    }
+    exercise(false).await;
 }
 
 #[tokio::test]
 async fn replaced_prefix_omits_old_signatures_and_reuses_new_ones() {
-    for oauth in [false, true] {
-        let server = MockServer::start().await;
-        let signed = json!([
-            {"type":"thinking","thinking":"","signature":"opaque-bound-signature"},
-            {"type":"redacted_thinking","data":"opaque-bound-redacted"},
-            {"type":"text","text":"Answer"}
-        ]);
-        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    let server = MockServer::start().await;
+    let signed = json!([
+        {"type":"thinking","thinking":"","signature":"opaque-bound-signature"},
+        {"type":"redacted_thinking","data":"opaque-bound-redacted"},
+        {"type":"text","text":"Answer"}
+    ]);
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "role":"assistant","content":signed,"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}
         }))).expect(3).mount(&server).await;
-        let mut client = AnthropicClient::new(AnthropicConfig {
-            base_url: server.uri(),
-            ..Default::default()
-        })
-        .unwrap();
-        if oauth {
-            client = client.with_claude_oauth().unwrap();
-        }
-        let auth = ProviderAuth::new("fixture-token");
-        let mut request = input();
-        let old = client.send(&auth, &request).await.unwrap();
-        request.messages.push(old.message);
-        request.messages.push(
-            serde_json::from_value(
-                json!({"role":"user","content":[{"type":"text","text":"Continue"}]}),
-            )
-            .unwrap(),
+    let client = AnthropicClient::new(AnthropicConfig {
+        base_url: server.uri(),
+        ..Default::default()
+    })
+    .unwrap();
+    let auth = ProviderAuth::new("fixture-token");
+    let mut request = input();
+    let old = client.send(&auth, &request).await.unwrap();
+    request.messages.push(old.message);
+    request.messages.push(
+        serde_json::from_value(
+            json!({"role":"user","content":[{"type":"text","text":"Continue"}]}),
+        )
+        .unwrap(),
+    );
+    // A compaction or changed system/tools/history establishes a new prefix.
+    request.messages[1].content[0] =
+        serde_json::from_value(json!({"type":"text","text":"Replacement conversation"})).unwrap();
+    let fresh = client.send(&auth, &request).await.unwrap();
+    request.messages.push(fresh.message);
+    request.messages.push(
+        serde_json::from_value(
+            json!({"role":"user","content":[{"type":"text","text":"Continue again"}]}),
+        )
+        .unwrap(),
+    );
+    client.send(&auth, &request).await.unwrap();
+    let captured = server.received_requests().await.unwrap();
+    let bodies: Vec<Value> = captured
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    for body in bodies.iter().skip(1) {
+        let old = body["messages"][1]["content"].as_array().unwrap();
+        assert!(
+            old.iter()
+                .all(|block| block["type"] != "thinking" && block["type"] != "redacted_thinking")
         );
-        // A compaction or changed system/tools/history establishes a new prefix.
-        request.messages[1].content[0] =
-            serde_json::from_value(json!({"type":"text","text":"Replacement conversation"}))
-                .unwrap();
-        let fresh = client.send(&auth, &request).await.unwrap();
-        request.messages.push(fresh.message);
-        request.messages.push(
-            serde_json::from_value(
-                json!({"role":"user","content":[{"type":"text","text":"Continue again"}]}),
-            )
-            .unwrap(),
-        );
-        client.send(&auth, &request).await.unwrap();
-        let captured = server.received_requests().await.unwrap();
-        let bodies: Vec<Value> = captured
-            .iter()
-            .map(|request| serde_json::from_slice(&request.body).unwrap())
-            .collect();
-        for body in bodies.iter().skip(1) {
-            let old = body["messages"][1]["content"].as_array().unwrap();
-            assert!(
-                old.iter().all(
-                    |block| block["type"] != "thinking" && block["type"] != "redacted_thinking"
-                )
-            );
-            assert!(old.iter().any(|block| block["text"] == "Answer"));
-        }
-        assert_eq!(bodies[2]["messages"][3]["content"][0], signed[0]);
-        assert_eq!(bodies[2]["messages"][3]["content"][1], signed[1]);
-        let model_inputs: Vec<Value> = captured
-            .iter()
-            .map(|request| {
-                if oauth {
-                    claude_model_input(&request.body).unwrap()
-                } else {
-                    serde_json::from_slice(&request.body).unwrap()
-                }
-            })
-            .collect();
-        assert_append_only(CacheProtocol::Anthropic, &model_inputs[1], &model_inputs[2]).unwrap();
+        assert!(old.iter().any(|block| block["text"] == "Answer"));
     }
+    assert_eq!(bodies[2]["messages"][3]["content"][0], signed[0]);
+    assert_eq!(bodies[2]["messages"][3]["content"][1], signed[1]);
+    let model_inputs: Vec<Value> = captured
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_append_only(CacheProtocol::Anthropic, &model_inputs[1], &model_inputs[2]).unwrap();
 }
 
 #[tokio::test]

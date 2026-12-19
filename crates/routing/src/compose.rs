@@ -46,7 +46,7 @@ pub struct ComposedProvider {
     pub client: Arc<dyn ProviderClient>,
     /// requestごとにclientへ渡す認証情報。
     pub auth: ProviderAuth,
-    /// `anthropic-subscription`だけが持つ、native側とresident SDK側の両client。runごとに開始時に
+    /// `anthropic-subscription`だけが持つ、resident SDK側のclient。runごとに開始時に
     /// 固定したbackendの側を[`Self::client_for`]で使う。`client`は新規runの既定backendの側。
     pub subscription: Option<SubscriptionClients>,
 }
@@ -58,7 +58,6 @@ impl ComposedProvider {
         backend: Option<config::SubscriptionBackend>,
     ) -> &Arc<dyn ProviderClient> {
         match (&self.subscription, backend) {
-            (Some(clients), Some(config::SubscriptionBackend::Native)) => &clients.native,
             (Some(clients), Some(config::SubscriptionBackend::AgentSdk)) => &clients.sdk,
             _ => &self.client,
         }
@@ -146,16 +145,8 @@ pub fn compose_provider(
 ) -> Result<ComposedProvider, RoutingError> {
     let profile = ProviderProfile::try_from((name, profile_config))?;
     let (client, subscription) = if profile_config.has_subscription_clients() {
-        let clients = build_subscription_clients(
-            &profile,
-            Arc::clone(credential_store),
-            event_bus.cloned(),
-            factory,
-        )?;
-        let primary = clients.of(profile
-            .new_run_backend
-            .unwrap_or(config::SubscriptionBackend::Native));
-        (primary, Some(clients))
+        let clients = build_subscription_clients(&profile, event_bus.cloned(), factory)?;
+        (Arc::clone(&clients.sdk), Some(clients))
     } else {
         let client = build_provider_client(
             &profile,

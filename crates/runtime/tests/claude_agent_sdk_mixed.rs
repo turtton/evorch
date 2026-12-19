@@ -2,9 +2,8 @@
 //! PR3 (ADR 0048 stage 3): one profile name, several runs that began under different
 //! configurations, and the wire each of them really reaches. The real routing factory, runtime and
 //! agent loop; the pinned bundle in the product sandbox with a loopback stand-in of the official
-//! hosts for the SDK; a loopback Messages endpoint for the native client and for an unrelated
-//! API-key lane. Which backend a run reached is read from the bytes each upstream received, not
-//! from a value the host holds.
+//! hosts for the SDK; a loopback Messages endpoint for an unrelated API-key lane. Which backend a
+//! run reached is read from the bytes each upstream received, not from a value the host holds.
 //!
 //! A reload swaps the composed model of the running runtime (what a settings reload does); a cold
 //! restart and a planned handoff bring up a second runtime over the same storage, as the
@@ -31,7 +30,7 @@ use routing::{ComposeDeps, MapEnv};
 use runtime::compose::SwitchableModel;
 use runtime::quiesce::{RecoveryRecipe, ResumePolicy};
 use runtime::{AgentRuntime, CurrentRecoveryAuthority, RunConfig, RunId};
-use sandbox::credential::{CredentialStore, FileCredentialStore, Secret};
+use sandbox::credential::{CredentialStore, FileCredentialStore};
 use serde_json::{Value, json};
 use storage::recovery::restart::RestartMutation;
 use tools::ToolExecutor;
@@ -39,8 +38,6 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const LANE: &str = "lane";
-/// A second subscription profile, explicit native: a run on it holds an unused SDK pin on `PROFILE`.
-const NATIVE_B: &str = "claude-b";
 const SNAPSHOT_VERSION: u32 = 5;
 
 /// What the configuration of one moment says about the profile.
@@ -48,8 +45,6 @@ const SNAPSHOT_VERSION: u32 = 5;
 enum Epoch {
     /// Before the default changed: an explicit SDK backend.
     ExplicitSdk,
-    /// An explicit native backend, with the SDK's launch material kept beside it.
-    ExplicitNative,
     /// The default of PR3: no `backend`, the launch material in `sdk_live`.
     Default,
 }
@@ -58,12 +53,10 @@ enum Epoch {
 #[derive(Debug, PartialEq, Eq)]
 enum Wire {
     Sdk,
-    Native,
     Lane,
 }
 
-/// Every request the Messages endpoint of the native client and the lane received, with the
-/// credential kind it carried.
+/// Every request the Messages endpoint of the lane received.
 #[derive(Default)]
 struct Received(Mutex<Vec<(Wire, String)>>);
 
@@ -71,16 +64,10 @@ struct Endpoint(Arc<Received>);
 
 impl Respond for Endpoint {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        let wire = if request.headers.contains_key("authorization") {
-            Wire::Native
-        } else {
-            Wire::Lane
-        };
-        self.0
-            .0
-            .lock()
-            .unwrap()
-            .push((wire, String::from_utf8_lossy(&request.body).into_owned()));
+        self.0.0.lock().unwrap().push((
+            Wire::Lane,
+            String::from_utf8_lossy(&request.body).into_owned(),
+        ));
         let events = [
             (
                 "message_start",
@@ -172,7 +159,6 @@ impl Parts {
                 }),
                 None,
             ),
-            Epoch::ExplicitNative => (Some(ProviderBackendConfig::Native), Some(live)),
             Epoch::Default => (None, Some(live)),
         };
         let mut config = config_with(ProviderProfileConfig {
@@ -202,14 +188,6 @@ impl Parts {
         };
         lane.models[0].preset = Some("output-limit".into());
         config.providers.insert(LANE.into(), lane);
-        let mut native_b = config.providers[PROFILE].clone();
-        native_b.backend = Some(ProviderBackendConfig::Native);
-        native_b.sdk_live = None;
-        native_b.credential = CredentialRefConfig::Keyring {
-            service: "evorch".into(),
-            account: NATIVE_B.into(),
-        };
-        config.providers.insert(NATIVE_B.into(), native_b);
         config
     }
 
@@ -217,17 +195,6 @@ impl Parts {
         let credentials = tempfile::tempdir().unwrap().keep();
         let store: Arc<dyn CredentialStore> =
             Arc::new(FileCredentialStore::open(credentials.join("credentials")).unwrap());
-        for account in [PROFILE, NATIVE_B] {
-            store
-                .set(
-                    account,
-                    &Secret::from(
-                        json!({"access_token":"native-token","refresh_token":"native-refresh","expires_at":4102444800u64})
-                            .to_string(),
-                    ),
-                )
-                .unwrap();
-        }
         let deps = ComposeDeps {
             credential_store: store,
             event_bus: Some(bus.clone()),
@@ -384,13 +351,11 @@ impl World {
             wires.push(Wire::Sdk);
         }
         let received = self.parts.received.0.lock().unwrap();
-        for wanted in [Wire::Native, Wire::Lane] {
-            if received
-                .iter()
-                .any(|(wire, body)| *wire == wanted && body.contains(token))
-            {
-                wires.push(wanted);
-            }
+        if received
+            .iter()
+            .any(|(wire, body)| *wire == Wire::Lane && body.contains(token))
+        {
+            wires.push(Wire::Lane);
         }
         wires
     }
@@ -405,9 +370,7 @@ impl World {
 struct Runs {
     old_sdk: RunId,
     old_sdk_broken: RunId,
-    old_native: RunId,
     new_default: RunId,
-    after_rollback: RunId,
     lane: RunId,
 }
 
@@ -416,9 +379,7 @@ impl Runs {
         vec![
             (self.old_sdk, "t-old-sdk"),
             (self.old_sdk_broken, "t-old-sdk-broken"),
-            (self.old_native, "t-old-native"),
             (self.new_default, "t-new-default"),
-            (self.after_rollback, "t-after-rollback"),
             (self.lane, "t-lane"),
         ]
     }
@@ -428,10 +389,9 @@ impl Runs {
     }
 }
 
-/// Runs begun under three configurations of one profile name, with reloads between them: an SDK
+/// Runs begun under two configurations of one profile name, with a reload between them: an SDK
 /// run under an explicit SDK backend (and a second one whose record the test breaks later), a
-/// native run under an explicit native one, a new run under the default, a new run after the
-/// default was rolled back to explicit native, and a lane on another provider.
+/// new run under the default, and a lane on another provider.
 async fn populate(world: &mut World) -> Runs {
     let old_sdk = world.chat("t-old-sdk", "OLDSDK-1", PROFILE).await;
     world.assert_reached("OLDSDK-1", Wire::Sdk);
@@ -440,102 +400,107 @@ async fn populate(world: &mut World) -> Runs {
     let lane = world.chat("t-lane", "LANE-1", LANE).await;
     world.assert_reached("LANE-1", Wire::Lane);
 
-    world.reload(Epoch::ExplicitNative);
-    let old_native = world.chat("t-old-native", "OLDNATIVE-1", PROFILE).await;
-    world.assert_reached("OLDNATIVE-1", Wire::Native);
-    world.turn(old_sdk, "OLDSDK-2").await;
-    world.assert_reached("OLDSDK-2", Wire::Sdk);
-
     world.reload(Epoch::Default);
     let new_default = world.chat("t-new-default", "NEWDEFAULT-1", PROFILE).await;
     world.assert_reached("NEWDEFAULT-1", Wire::Sdk);
-    world.turn(old_native, "OLDNATIVE-2").await;
-    world.assert_reached("OLDNATIVE-2", Wire::Native);
-    world.turn(old_sdk, "OLDSDK-3").await;
-    world.assert_reached("OLDSDK-3", Wire::Sdk);
+    world.turn(old_sdk, "OLDSDK-2").await;
+    world.assert_reached("OLDSDK-2", Wire::Sdk);
     world.turn(lane, "LANE-2").await;
     world.assert_reached("LANE-2", Wire::Lane);
-
-    world.reload(Epoch::ExplicitNative);
-    let after_rollback = world.chat("t-after-rollback", "ROLLBACK-1", PROFILE).await;
-    world.assert_reached("ROLLBACK-1", Wire::Native);
     world.turn(new_default, "NEWDEFAULT-2").await;
     world.assert_reached("NEWDEFAULT-2", Wire::Sdk);
-    world.turn(old_sdk, "OLDSDK-4").await;
-    world.assert_reached("OLDSDK-4", Wire::Sdk);
-    world.turn(old_native, "OLDNATIVE-3").await;
-    world.assert_reached("OLDNATIVE-3", Wire::Native);
+    world.turn(old_sdk, "OLDSDK-3").await;
+    world.assert_reached("OLDSDK-3", Wire::Sdk);
     Runs {
         old_sdk,
         old_sdk_broken,
-        old_native,
         new_default,
-        after_rollback,
         lane,
     }
 }
 
+/// Sends `token` to `run`, which must end alone in `Error` with a reason and nothing sent to any
+/// upstream. Returns the reason.
+async fn ends_alone(world: &mut World, run: RunId, token: &str) -> String {
+    assert!(world.reached(token).is_empty());
+    let mut watching = world.live.bus.subscribe();
+    world
+        .live
+        .runtime
+        .send_message(run, format!("{token} next message"))
+        .unwrap();
+    let phase = world.live.runtime.wait(run).await.unwrap();
+    assert_eq!(phase, AgentRunPhase::Error, "the run ends: {token}");
+    let reason = watching
+        .drain_pending_snapshot()
+        .iter()
+        .find_map(|event| match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) => reason.clone(),
+            _ => None,
+        })
+        .expect("the run ended with a reason");
+    assert!(!reason.trim().is_empty());
+    assert!(
+        world.reached(token).is_empty(),
+        "nothing of the run reached any upstream: {:?}",
+        world.reached(token)
+    );
+    reason
+}
+
 /// After a restart: every run goes on at the upstream it began on, the run whose SDK record was
-/// broken (`broken`) alone ends with a reason, and a run begun now follows `new_run`.
-async fn verify_after(world: &mut World, runs: &Runs, broken: bool, new_run: Wire, tag: &str) {
+/// broken (`broken`) and the run whose record is gone (`missing`) alone end with a reason, and a
+/// run begun now is on the SDK.
+async fn verify_after(
+    world: &mut World,
+    runs: &Runs,
+    broken: bool,
+    missing: Option<RunId>,
+    tag: &str,
+) {
     for (run, wire) in [
         (runs.old_sdk, Wire::Sdk),
         (runs.new_default, Wire::Sdk),
-        (runs.old_native, Wire::Native),
-        (runs.after_rollback, Wire::Native),
         (runs.lane, Wire::Lane),
     ] {
+        if missing == Some(run) {
+            continue;
+        }
         let token = format!("{tag}-{run}");
         world.turn(run, &token).await;
         world.assert_reached(&token, wire);
     }
     let token = format!("{tag}-broken");
-    let reached_before = world.reached(&token);
-    assert!(reached_before.is_empty());
-    let mut watching = world.live.bus.subscribe();
-    world
-        .live
-        .runtime
-        .send_message(runs.old_sdk_broken, format!("{token} next message"))
-        .unwrap();
     if broken {
-        let phase = world.live.runtime.wait(runs.old_sdk_broken).await.unwrap();
-        assert_eq!(
-            phase,
-            AgentRunPhase::Error,
-            "the broken record ends its run"
-        );
-        let reason = watching
-            .drain_pending_snapshot()
-            .iter()
-            .find_map(|event| match &event.kind {
-                event_bus::EventKind::Lifecycle(
-                    event_bus::LifecycleEvent::AgentRunStateChanged {
-                        to: AgentRunPhase::Error,
-                        reason,
-                        ..
-                    },
-                ) => reason.clone(),
-                _ => None,
-            })
-            .expect("the run ended with a reason");
-        assert!(!reason.trim().is_empty());
+        let reason = ends_alone(world, runs.old_sdk_broken, &token).await;
         assert!(
             !reason.contains("not a record"),
             "the record's content is not shown: {reason}"
         );
-        assert!(
-            world.reached(&token).is_empty(),
-            "nothing of the run reached any upstream: {:?}",
-            world.reached(&token)
-        );
     } else {
+        assert!(world.reached(&token).is_empty());
+        world
+            .live
+            .runtime
+            .send_message(runs.old_sdk_broken, format!("{token} next message"))
+            .unwrap();
         waiting(&mut world.live.events, runs.old_sdk_broken).await;
         world.assert_reached(&token, Wire::Sdk);
     }
+    if let Some(run) = missing {
+        let reason = ends_alone(world, run, &format!("{tag}-missing")).await;
+        assert!(
+            reason.contains("no Claude Agent SDK session record"),
+            "a history without a session record is refused: {reason}"
+        );
+    }
     let fresh = format!("{tag}-fresh");
     world.chat(&format!("t-fresh-{tag}"), &fresh, PROFILE).await;
-    world.assert_reached(&fresh, new_run);
+    world.assert_reached(&fresh, Wire::Sdk);
 }
 
 async fn seal(
@@ -620,7 +585,7 @@ impl World {
             restarted.bind_thread_root(thread, run).unwrap();
         }
         let plan = restarted.recovery_plan().unwrap();
-        assert_eq!(plan.components.len(), 6, "{plan:?}");
+        assert_eq!(plan.components.len(), runs.threads().len(), "{plan:?}");
         for component in &plan.components {
             let startup = leases
                 .recovery_startup_complete(db_path, ownership)
@@ -708,7 +673,7 @@ impl World {
             &self.rig.db.as_ref().unwrap().handle(),
         )
         .await;
-        assert_eq!(sealed.components.len(), 6, "{sealed:?}");
+        assert_eq!(sealed.components.len(), runs.threads().len(), "{sealed:?}");
         sdk::suspend_all().await;
         self.rig.settle().await;
         assert!(self.rig.children().is_empty(), "{:?}", self.rig.children());
@@ -765,13 +730,12 @@ fn break_binding(rig: &Rig, run: RunId) {
     std::fs::write(copy.join("binding.json"), b"{ not a record").unwrap();
 }
 
-// Given: runs of one profile name begun under an explicit SDK backend, an explicit native one, the
-//        default of PR3 and a rollback to explicit native, a lane on another provider, and an old
-//        SDK run whose record is broken while the core is down
+// Given: runs of one profile name begun under an explicit SDK backend and the default of PR3, a
+//        lane on another provider, and an old SDK run whose record is broken while the core is down
 // When: the configuration is reloaded between them, and the core is stopped cleanly and booted
-//       again from the rolled-back configuration
+//       again from the explicit SDK configuration
 // Then: every request reached the upstream its run began on, before and after the restart; the
-//       broken record ends its own run with nothing sent for it; a new run is native
+//       broken record ends its own run with nothing sent for it; a new run is on the SDK
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_keep_their_upstream_across_reloads_and_a_cold_restart_and_a_broken_record_ends_only_its_run()
  {
@@ -779,34 +743,31 @@ async fn runs_keep_their_upstream_across_reloads_and_a_cold_restart_and_a_broken
     let runs = populate(&mut world).await;
     let broken = runs.old_sdk_broken;
     world
-        .cold_restart(&runs, Epoch::ExplicitNative, &[], |rig| {
+        .cold_restart(&runs, Epoch::ExplicitSdk, &[], |rig| {
             break_binding(rig, broken)
         })
         .await;
-    verify_after(&mut world, &runs, true, Wire::Native, "COLD").await;
+    verify_after(&mut world, &runs, true, None, "COLD").await;
     sdk::suspend_all().await;
     world.rig.settle().await;
 }
 
 // Given: the same runs, whose old core wrote every saved form (run context, resume intent, recovery
 //        member) without the backend metadata, as a build before the choice did, and which the
-//        test read back from the database file before any restore
+//        test read back from the database file before any restore; an old SDK run whose record is
+//        broken and a run whose session record is gone (it stands for a history that never began
+//        on the SDK, such as one of the retired native backend), both while the core is down
 // When: the core boots again from the default of PR3 (the profile names no backend)
-// Then: with no saved choice each run is judged by what it holds: the runs with an SDK session
-//       record go on at the SDK (the broken one ends alone, nothing sent), the old native runs have
-//       none and stay native although the default is now the SDK, and a new run is on the SDK
+// Then: with no saved choice every run goes to the SDK, which judges it by its session record: the
+//       runs with a usable record go on, the broken one and the one with no record each end alone
+//       with a reason and nothing sent, and a new run is on the SDK
 #[tokio::test(flavor = "multi_thread")]
-async fn runs_without_a_saved_choice_are_judged_by_their_session_record_under_the_default() {
+async fn runs_without_a_saved_choice_go_to_the_sdk_and_a_run_without_a_usable_record_ends_alone() {
     let mut world = World::start(Epoch::ExplicitSdk).await;
     let runs = populate(&mut world).await;
     let broken = runs.old_sdk_broken;
-    let legacy = [
-        runs.old_sdk,
-        runs.old_sdk_broken,
-        runs.old_native,
-        runs.new_default,
-        runs.after_rollback,
-    ];
+    let missing = runs.new_default;
+    let legacy = [runs.old_sdk, runs.old_sdk_broken, runs.new_default];
     // One call and its result before the restart, so that the pairing is part of what must stay.
     world
         .turn(
@@ -818,10 +779,13 @@ async fn runs_without_a_saved_choice_are_judged_by_their_session_record_under_th
     let input_before = provider_input_of(&world, runs.old_sdk);
     world
         .cold_restart(&runs, Epoch::Default, &legacy, |rig| {
-            break_binding(rig, broken)
+            break_binding(rig, broken);
+            let copy = rig.copy_of(missing).expect("new_default has a copy");
+            std::fs::remove_dir_all(copy).unwrap();
         })
         .await;
-    verify_after(&mut world, &runs, true, Wire::Sdk, "LEGACY").await;
+    assert!(!sdk::holds_session_record(&missing.to_string()).unwrap());
+    verify_after(&mut world, &runs, true, Some(missing), "LEGACY").await;
     world.turn(runs.old_sdk, "LEGACY2").await;
     let after = first_sdk_request_with(&world, &format!("LEGACY-{}", runs.old_sdk));
     let next = first_sdk_request_with(&world, "LEGACY2");
@@ -1121,15 +1085,14 @@ impl World {
 // Given: the same runs as above, with the core's restart planned (a handoff to another build)
 //        into a process composed from the default of PR3
 // When: every run takes its next turn, and a new run starts
-// Then: each went on at the upstream it began on (the old native run and the run begun after the
-//       rollback stay native although the default is now the SDK), the old SDK runs stay on the
-//       SDK, the lane stays on its provider, and the new run is on the SDK
+// Then: each went on at the upstream it began on: the SDK runs stay on the SDK, the lane stays on
+//       its provider, and the new run is on the SDK
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_keep_their_upstream_across_a_planned_handoff_into_the_default() {
     let mut world = World::start(Epoch::ExplicitSdk).await;
     let runs = populate(&mut world).await;
     world.planned_handoff(&runs, Epoch::Default).await;
-    verify_after(&mut world, &runs, false, Wire::Sdk, "HANDOFF").await;
+    verify_after(&mut world, &runs, false, None, "HANDOFF").await;
     sdk::suspend_all().await;
     world.rig.settle().await;
 }
@@ -1337,52 +1300,7 @@ fn fork_seed(source: RunId, context_len: u64) -> runtime::ChatForkSeed {
     }
 }
 
-// Given: the default of PR3 (SDK for the unset profile) and a second subscription profile that is
-//        explicit native, so that a run on it is pinned to native there and holds an SDK pin on the
-//        first profile that it never used; the run is stopped
-// When: its first turn is forked onto the same native profile, and the fork takes another input
-// Then: the saved pins show the unused SDK pin and no SDK response, the fork is allowed, and both
-//       of its inputs reach the native upstream and never the SDK
-#[tokio::test(flavor = "multi_thread")]
-async fn a_fork_of_a_native_run_holding_an_unused_sdk_pin_reaches_native_with_every_input() {
-    let mut world = World::start(Epoch::Default).await;
-    let source = world.chat("t-fork-native-src", "FORKNAT-1", NATIVE_B).await;
-    world.assert_reached("FORKNAT-1", Wire::Native);
-    stop(&mut world, source).await;
-    let pins = saved_pins(&world, source);
-    assert_eq!(
-        pins_of_chain(&pins, "@backend"),
-        [
-            (PROFILE.to_owned(), "agent-sdk".to_owned(), 0),
-            (NATIVE_B.to_owned(), "native".to_owned(), 0)
-        ],
-        "an SDK pin it never used, and native where it ran: {pins:?}"
-    );
-    assert!(
-        pins_of_chain(&pins, "@first-sdk-end").is_empty(),
-        "no SDK response was ever in this history: {pins:?}"
-    );
-
-    let fork = world
-        .live
-        .runtime
-        .delegate_chat_seeded(
-            "t-fork-native",
-            runtime::Role::Worker,
-            "FORKNAT-2 opening message".into(),
-            run_config_on(NATIVE_B),
-            Some(fork_seed(source, 2)),
-        )
-        .expect("a fork of a native history is allowed");
-    waiting(&mut world.live.events, fork).await;
-    world.assert_reached("FORKNAT-2", Wire::Native);
-    world.turn(fork, "FORKNAT-3").await;
-    world.assert_reached("FORKNAT-3", Wire::Native);
-    sdk::suspend_all().await;
-    world.rig.settle().await;
-}
-
-// Given: the same configuration, and a run on the unset profile that the SDK really answered; the
+// Given: the default of PR3 and a run on the unset profile that the SDK really answered; the
 //        run is stopped normally, which reclaims its SDK record
 // When: its first turn is forked
 // Then: the saved pins carry where the SDK first answered (message 2), the record is gone, and the

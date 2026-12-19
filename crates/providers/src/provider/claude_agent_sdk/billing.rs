@@ -51,8 +51,7 @@ pub(super) fn error_for(word: &str) -> ProviderError {
         "Claude Agent SDK backend: stopped because the service reported that paid overflow usage \
          (Extra Usage) is or may be in use for this account ({word}). Nothing more is sent for \
          this run. Check the Extra Usage setting of the account on its subscription page and turn \
-         it off if it is on; once it is off, restart the core to continue. To use the native \
-         client instead, set `backend = {{ type = \"native\" }}` on the profile."
+         it off if it is on; once it is off, restart the core to continue."
     ))
 }
 
@@ -138,7 +137,6 @@ mod tests {
         halt("run-billing-a", "overage_in_use");
         let refused = refusal("run-billing-a").unwrap().to_string();
         assert!(refused.contains("overage_in_use") && refused.contains("Extra Usage"));
-        assert!(refused.contains("native"));
         assert!(refusal("run-billing-b").is_none());
         forget("run-billing-a");
         assert!(refusal("run-billing-a").is_none());

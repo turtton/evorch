@@ -49,10 +49,7 @@ fn fixture(default: &str, quick: &str) -> (RoutedModel, Sent) {
             composed.provider_type = ProviderType::AnthropicSubscription;
             composed.new_run_backend = Some(AgentSdk);
             composed.backend_explicit = true;
-            SubscriptionClients {
-                native: client(),
-                sdk: client(),
-            }
+            SubscriptionClients { sdk: client() }
         });
         providers.insert(
             name.to_owned(),

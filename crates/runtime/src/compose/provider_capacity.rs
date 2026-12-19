@@ -8,7 +8,7 @@
 //! until the response, the failure, or the end of the stream. Waiting for a slot never turns
 //! into a provider failure, a cooldown or a fallback.
 //!
-//! A profile that has both the native and the Agent SDK client (see
+//! A profile that has the Agent SDK client (see
 //! [`config::ProviderProfileConfig::has_subscription_clients`]) hands slots out in arrival
 //! order: a waiter queues a ticket, and a returned slot is given to the head ticket under the
 //! registry lock, so nobody who arrives later (a follow-up, a new run, a prediction) overtakes it.

@@ -1,5 +1,4 @@
 //! Local peer plus production runtime, routing, HTTP/SSE and input-derived cache.
-mod claude;
 use async_trait::async_trait;
 use config::{
     ApiProtocolConfig, Config, CredentialRefConfig, ModelPresetConfig, ProviderProfileConfig,
@@ -18,7 +17,6 @@ use runtime::{
 use sandbox::credential::{CredentialStore, FileCredentialStore, Secret};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -37,7 +35,6 @@ use tools::{
     },
 };
 pub const MODEL: &str = "mock-model";
-pub const CLAUDE_MODEL: &str = "claude-sonnet-4-6";
 pub const READ: &str = "mcp__fixture__read";
 pub const GOAL: &str = "Inspect remote evidence without changing the sent prefix";
 #[derive(Clone)]
@@ -305,103 +302,70 @@ impl Project {
 }
 pub enum Provider {
     Api(StreamingMockOpenAi),
-    Claude(claude::Claude),
 }
 impl Provider {
-    pub async fn new(subscription: bool) -> Self {
-        if subscription {
-            Self::Claude(claude::Claude::new().await)
-        } else {
-            Self::Api(StreamingMockOpenAi::spawn_with_prompt_cache(vec![]))
-        }
+    pub async fn new() -> Self {
+        Self::Api(StreamingMockOpenAi::spawn_with_prompt_cache(vec![]))
     }
     pub fn model(&self) -> &str {
-        match self {
-            Self::Api(_) => MODEL,
-            Self::Claude(_) => CLAUDE_MODEL,
-        }
+        MODEL
     }
     pub fn protocol(&self) -> CacheProtocol {
-        match self {
-            Self::Api(_) => CacheProtocol::OpenAi,
-            Self::Claude(_) => CacheProtocol::Anthropic,
-        }
+        CacheProtocol::OpenAi
     }
     pub fn enqueue(&self, steps: Vec<Step>) {
-        match self {
-            Self::Api(mock) => {
-                let offset = self.requests().len();
-                mock.enqueue(steps.into_iter().enumerate().map(|(i, step)| {
-                    let i = i + offset;
-                    match step {
-                        Step::Call(name) => ScriptedResponse::tool_call(
-                            &format!("response-{i}"),
-                            MODEL,
-                            0,
-                            &format!("call-{i}"),
-                            &name,
-                            [json!({"index":i}).to_string()],
-                        ),
-                        Step::CallWith(name, arguments) => ScriptedResponse::tool_call(
-                            &format!("response-{i}"),
-                            MODEL,
-                            0,
-                            &format!("call-{i}"),
-                            &name,
-                            [arguments.to_string()],
-                        ),
-                        Step::Text(text) => {
-                            ScriptedResponse::text_stream(&format!("response-{i}"), MODEL, [text])
-                        }
-                    }
-                }))
+        let Self::Api(mock) = self;
+        let offset = self.requests().len();
+        mock.enqueue(steps.into_iter().enumerate().map(|(i, step)| {
+            let i = i + offset;
+            match step {
+                Step::Call(name) => ScriptedResponse::tool_call(
+                    &format!("response-{i}"),
+                    MODEL,
+                    0,
+                    &format!("call-{i}"),
+                    &name,
+                    [json!({"index":i}).to_string()],
+                ),
+                Step::CallWith(name, arguments) => ScriptedResponse::tool_call(
+                    &format!("response-{i}"),
+                    MODEL,
+                    0,
+                    &format!("call-{i}"),
+                    &name,
+                    [arguments.to_string()],
+                ),
+                Step::Text(text) => {
+                    ScriptedResponse::text_stream(&format!("response-{i}"), MODEL, [text])
+                }
             }
-            Self::Claude(mock) => mock.enqueue(steps),
-        }
+        }))
     }
     pub fn requests(&self) -> Vec<Value> {
-        match self {
-            Self::Api(mock) => mock
-                .recorded_requests()
-                .into_iter()
-                .filter(|r| r.path == "/v1/chat/completions")
-                .map(|r| r.body)
-                .collect(),
-            Self::Claude(mock) => mock.requests(),
-        }
+        let Self::Api(mock) = self;
+        mock.recorded_requests()
+            .into_iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .map(|r| r.body)
+            .collect()
     }
     pub fn assert_drained(&self) {
-        match self {
-            Self::Api(mock) => assert_eq!(mock.remaining_scripts(), 0),
-            Self::Claude(mock) => mock.assert_drained(),
-        }
+        let Self::Api(mock) = self;
+        assert_eq!(mock.remaining_scripts(), 0);
     }
     pub fn tool_name(&self, public: &str) -> String {
-        match self {
-            Self::Api(_) => public.into(),
-            Self::Claude(_) => claude::tool_name(public),
-        }
+        public.into()
     }
     pub fn profile(&self) -> ProviderProfileConfig {
-        let (provider_type, api_protocol, base_url, credential) = match self {
-            Self::Api(mock) => (
-                ProviderTypeConfig::OpenAiCompatible,
-                ApiProtocolConfig::OpenAiCompletions,
-                mock.base_url(),
-                CredentialRefConfig::Env {
-                    var: "MCP_CACHE_KEY".into(),
-                },
-            ),
-            Self::Claude(mock) => (
-                ProviderTypeConfig::AnthropicSubscription,
-                ApiProtocolConfig::AnthropicMessages,
-                mock.uri(),
-                CredentialRefConfig::Keyring {
-                    service: "evorch".into(),
-                    account: "claude".into(),
-                },
-            ),
-        };
+        let Self::Api(mock) = self;
+        let (provider_type, api_protocol, base_url, credential) = (
+            ProviderTypeConfig::OpenAiCompatible,
+            ApiProtocolConfig::OpenAiCompletions,
+            mock.base_url(),
+            CredentialRefConfig::Env {
+                var: "MCP_CACHE_KEY".into(),
+            },
+        );
         ProviderProfileConfig {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
@@ -415,8 +379,7 @@ impl Provider {
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
-            backend: matches!(self, Self::Claude(_))
-                .then_some(config::ProviderBackendConfig::Native),
+            backend: None,
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
@@ -461,7 +424,6 @@ pub fn harness_with_executor(
     config: &Config,
     register: impl FnOnce(&mut ToolExecutor),
 ) -> Harness {
-    project.secrets.set("claude",&Secret::from(json!({"access_token":"fixture-mcp-token","refresh_token":"fixture-refresh","expires_at":4102444800u64}).to_string())).unwrap();
     let bus = Arc::new(EventBus::new(4096));
     let receiver = bus.subscribe();
     let mut executor = ToolExecutor::new(bus.clone());
@@ -487,7 +449,7 @@ pub fn harness_with_executor(
         .unwrap();
     Harness { runtime, receiver }
 }
-/// A production routed model over the project's credentials and Claude installation-ID path, with
+/// A production routed model over the project's credentials, with
 /// the system-prompt catalog set once and the model optionally wrapped. Unlike
 /// [`harness_with_executor`] it does not go through `compose_runtime`, whose skill source adds the
 /// built-in skills to the system prompt; here the expected System is independent of them.
@@ -499,12 +461,10 @@ pub fn wrapped_harness(
     wrap: impl FnOnce(Arc<dyn runtime::AgentModel>) -> Arc<dyn runtime::AgentModel>,
     catalog: Arc<runtime::SystemPromptCatalog>,
 ) -> Harness {
-    project.secrets.set("claude",&Secret::from(json!({"access_token":"fixture-mcp-token","refresh_token":"fixture-refresh","expires_at":4102444800u64}).to_string())).unwrap();
     let bus = Arc::new(EventBus::new(4096));
     let receiver = bus.subscribe();
     let mut executor = ToolExecutor::new(bus.clone());
     register(&mut executor);
-    let user_dir = project.root().join("empty-user");
     let model = runtime::compose::compose_routed_model(
         config,
         routing::ComposeDeps {
@@ -512,12 +472,7 @@ pub fn wrapped_harness(
             event_bus: Some(bus.clone()),
             env: Arc::new(MapEnv::from_iter([("MCP_CACHE_KEY", "fixture-key")])),
             catalog: model::ModelCatalog::new(),
-            factory: routing::factory::FactoryOptions {
-                claude_installation_id_path: Some(
-                    user_dir.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE),
-                ),
-                ..Default::default()
-            },
+            factory: routing::factory::FactoryOptions::default(),
         },
         Some(test_support::model_catalog_dir()),
     )
@@ -623,10 +578,8 @@ pub fn external_tools(provider: &Provider, request: &Value) -> Vec<Value> {
         .unwrap()
         .iter()
         .filter(|tool| {
-            let name = match provider {
-                Provider::Api(_) => &tool["function"]["name"],
-                Provider::Claude(_) => &tool["name"],
-            };
+            let Provider::Api(_) = provider;
+            let name = &tool["function"]["name"];
             name.as_str().is_some_and(|n| {
                 n.starts_with(&provider.tool_name("mcp__"))
                     || n.starts_with(&provider.tool_name("mcp_h__"))

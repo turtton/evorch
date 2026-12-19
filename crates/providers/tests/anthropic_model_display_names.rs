@@ -56,24 +56,3 @@ async fn api_model_discovery_returns_display_names_without_echoing_credentials()
         ["claude-sonnet-4-20250514", "private-model"]
     );
 }
-
-#[tokio::test]
-async fn claude_subscription_discovery_does_not_expose_display_names() {
-    let server = MockServer::start().await;
-    let client = AnthropicClient::new(AnthropicConfig {
-        base_url: format!("{}/v1", server.uri()),
-        ..Default::default()
-    })
-    .unwrap()
-    .with_claude_oauth()
-    .unwrap();
-
-    assert!(
-        client
-            .list_models_with_display_names(&ProviderAuth::new("subscription-token"))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(server.received_requests().await.unwrap().is_empty());
-}

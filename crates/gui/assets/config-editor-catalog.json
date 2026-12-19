@@ -67,7 +67,7 @@
   {"strings":["anthropic-messages","openai-responses","openai-completions","openai-codex-responses","cursor-agent"]},
   {"keys":{"bundle":0,"expected_account":0,"store":0}},
   {"keys":{"address":0,"bundle":0,"ca_file":0}},
-  {"strings":["native","agent-sdk"]},
+  {"strings":["agent-sdk"]},
   {"keys":{"live":66,"max_resident_sessions":0,"offline_mock":67,"type":68}},
   {"strings":["keyring","env"]},
   {"keys":{"account":0,"service":0,"type":70,"var":0}},

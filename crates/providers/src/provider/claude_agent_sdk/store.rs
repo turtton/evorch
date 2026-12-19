@@ -534,7 +534,7 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-const RECOVER_NEW_RUN: &str = "this run cannot continue on the Claude Agent SDK backend in this build (structured reseeding comes later); start a new run or thread, or switch the profile to the native backend. No tool was run again.";
+const RECOVER_NEW_RUN: &str = "this run cannot continue on the Claude Agent SDK backend in this build (structured reseeding comes later); start a new run or thread. No tool was run again.";
 const RECOVER_VERSION: &str = "run it under the build and bundle that started it, or start a new run or thread; no session is handed to another version or account.";
 const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait for it to finish; the record is left as it is.";
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
@@ -1255,7 +1255,7 @@ pub(super) fn missing_record(run_id: &str) -> Refusal {
     refuse(
         Cause::NoRecord,
         format!(
-            "The SDK session copy and record of {run_id} are missing, but the run has history."
+            "Run {run_id} has history but no Claude Agent SDK session record: it did not start on the SDK backend (for example on the native backend, which this build no longer has), or its record is gone."
         ),
         RECOVER_NEW_RUN,
     )

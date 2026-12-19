@@ -265,10 +265,7 @@ fn rig_of(members: usize, capacity: Option<&ProviderCapacity>) -> Rig {
         });
         let provider = model.providers.get_mut(&name).unwrap();
         if capacity.is_some() {
-            provider.subscription = Some(SubscriptionClients {
-                native: Arc::clone(&provider.client),
-                sdk: hosted,
-            });
+            provider.subscription = Some(SubscriptionClients { sdk: hosted });
         } else {
             provider.client = hosted;
         }

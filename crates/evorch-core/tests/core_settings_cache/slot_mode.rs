@@ -16,7 +16,6 @@ fn config_text(base_url: &str, sdk_capable: bool) -> String {
     let claude = if sdk_capable {
         "type = 'anthropic-subscription'\n\
          credential = { type = 'keyring', service = 'evorch', account = 'claude' }\n\
-         backend = { type = 'native' }\n\
          max_concurrent_requests = 1\n"
             .to_owned()
     } else {
@@ -97,7 +96,7 @@ async fn reload(core: &BootstrappedHost, name: &str) -> OperationState {
 async fn a_reload_that_fails_after_a_replacement_changes_neither_the_mode_nor_the_limit() {
     unsafe { std::env::set_var(KEY_VARIABLE, "fixture-key") };
     let project = cache::Project::new();
-    let provider = cache::Provider::new(false).await;
+    let provider = cache::Provider::new().await;
     let url = provider.profile().base_url;
     let root = project.root().canonicalize().unwrap();
     let user = root.join("user");
