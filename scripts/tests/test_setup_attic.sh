@@ -20,7 +20,11 @@ fi
 STUB
 chmod +x "$work/bin/nix"
 
-# run_case <name> <expected push cache> <expected calls, | separated> [VAR=value...]
+# run_case <name> <expected push cache, "-" = no ATTIC_PUSH_CACHE line at all>
+#   <expected calls, | separated> [VAR=value...]
+# The whole GITHUB_ENV file and the real exit code are recorded, so an empty
+# `ATTIC_PUSH_CACHE=` (do not push) differs from a missing line (the job failed).
+# The file is compared byte for byte (cmp), so a missing newline cannot hide.
 run_case() {
   local name=$1 want_push=$2 want_calls=$3
   shift 3
@@ -28,109 +32,109 @@ run_case() {
   : > "$CALLS"
   local env_file="$work/$name.env"
   : > "$env_file"
-  if env -i PATH="$work/bin:$PATH" CALLS="$CALLS" GITHUB_ENV="$env_file" "$@" bash "$setup" > "$work/$name.out" 2>&1; then
-    echo 0 > "$work/$name.rc"
+  local rc=0
+  env -i PATH="$work/bin:$PATH" CALLS="$CALLS" GITHUB_ENV="$env_file" "$@" bash "$setup" > "$work/$name.out" 2>&1 || rc=$?
+  echo "$rc" > "$work/$name.rc"
+  local want_env="$work/$name.want-env" got_calls
+  if [ "$want_push" = - ]; then
+    : > "$want_env"
   else
-    echo 1 > "$work/$name.rc"
+    printf 'ATTIC_PUSH_CACHE=%s\n' "$want_push" > "$want_env"
   fi
-  local got_push got_calls
-  got_push=$(sed -n 's/^ATTIC_PUSH_CACHE=//p' "$env_file")
   got_calls=$(paste -sd'|' "$CALLS")
-  if [ "$got_push" = "$want_push" ] && [ "$got_calls" = "$want_calls" ]; then
+  if cmp -s "$env_file" "$want_env" && [ "$got_calls" = "$want_calls" ]; then
     echo "ok   $name"
   else
-    echo "FAIL $name: push '$got_push' (want '$want_push'), calls '$got_calls' (want '$want_calls')"
+    echo "FAIL $name: env '$(cat "$env_file")' (want '$(cat "$want_env")'), calls '$got_calls' (want '$want_calls')"
     failures=$((failures + 1))
   fi
 }
 
 url=https://attic.taile2777.ts.net
+login="login --set-default home $url"
 pr=(EVENT_NAME=pull_request SAME_REPO=true)
 
-# --- push to main: ATTIC_TOKEN, pushes to home only, reads the PR cache best effort
-run_case main-push home \
-  "login --set-default home $url main-token|use home|use home-pr" \
+# --- push to main: ATTIC_TOKEN, reads and pushes `evorch`. ATTIC_PR_CACHE (a
+# variable the script no longer reads) changes nothing.
+run_case main-push evorch \
+  "$login main-token|use evorch" \
   EVENT_NAME=push ATTIC_TOKEN=main-token
-run_case main-pr-cache-unreadable home \
-  "login --set-default home $url main-token|use home|use home-pr" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token FAIL_USE="use home-pr"
-run_case main-pr-cache-is-main home \
-  "login --set-default home $url main-token|use home" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=home
-run_case main-custom-cache-name home \
-  "login --set-default home $url main-token|use home|use evorch" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=evorch
-run_case main-qualified-cache-name home \
-  "login --set-default home $url main-token|use home" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=other:evorch
+run_case main-ignores-pr-cache-variable evorch \
+  "$login main-token|use evorch" \
+  EVENT_NAME=push ATTIC_TOKEN=main-token ATTIC_PR_CACHE=evorch-pr
 
-# --- pull requests: ATTIC_PR_TOKEN only, never ATTIC_TOKEN
-run_case pr-with-pr-token home-pr \
-  "login --set-default home $url pr-token|use home|use home-pr" \
+# --- same-repository pull request with ATTIC_PR_TOKEN: pushes `evorch`, never
+# uses ATTIC_TOKEN
+run_case pr-with-pr-token evorch \
+  "$login pr-token|use evorch" \
   "${pr[@]}" ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
-run_case pr-custom-cache-name evorch \
-  "login --set-default home $url pr-token|use home|use evorch" \
+run_case pr-ignores-pr-cache-variable evorch \
+  "$login pr-token|use evorch" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=evorch-pr
+run_case pr-pr-cache-variable-is-evorch evorch \
+  "$login pr-token|use evorch" \
   "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=evorch
-run_case pr-empty-cache-name home-pr \
-  "login --set-default home $url pr-token|use home|use home-pr" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=
+
+# --- no PR token (a same-repository PR without the secret) or a fork: no token,
+# reads `evorch`, pushes nothing
 run_case pr-without-pr-token "" \
-  "login --set-default home $url |use home" \
+  "$login |use evorch" \
   "${pr[@]}" ATTIC_TOKEN=main-token
 run_case pr-fork "" \
-  "login --set-default home $url |use home" \
+  "$login |use evorch" \
   EVENT_NAME=pull_request SAME_REPO=false
 run_case pr-fork-with-tokens "" \
-  "login --set-default home $url |use home" \
+  "$login |use evorch" \
   EVENT_NAME=pull_request SAME_REPO=false ATTIC_TOKEN=main-token ATTIC_PR_TOKEN=pr-token
-run_case pr-cache-missing "" \
-  "login --set-default home $url pr-token|use home|use home-pr" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token FAIL_USE="use home-pr"
-run_case pr-cache-name-is-main "" \
-  "login --set-default home $url pr-token|use home" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=home
-run_case pr-qualified-cache-name "" \
-  "login --set-default home $url pr-token|use home" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token ATTIC_PR_CACHE=home:home
-run_case pr-invalid-cache-name "" \
-  "login --set-default home $url pr-token|use home" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token "ATTIC_PR_CACHE=a b"
+run_case pr-same-repo-unset "" \
+  "$login |use evorch" \
+  EVENT_NAME=pull_request ATTIC_PR_TOKEN=pr-token
 
-# --- the main cache itself must be usable: its failure fails the job and
-# nothing is exported
-run_case main-home-unusable "" \
-  "login --set-default home $url main-token|use home" \
-  EVENT_NAME=push ATTIC_TOKEN=main-token FAIL_USE="use home"
-run_case pr-home-unusable "" \
-  "login --set-default home $url pr-token|use home" \
-  "${pr[@]}" ATTIC_PR_TOKEN=pr-token FAIL_USE="use home"
+# --- the cache itself must be usable: its failure fails the job and nothing is
+# exported
+run_case main-evorch-unusable - \
+  "$login main-token|use evorch" \
+  EVENT_NAME=push ATTIC_TOKEN=main-token FAIL_USE="use evorch"
+run_case pr-evorch-unusable - \
+  "$login pr-token|use evorch" \
+  "${pr[@]}" ATTIC_PR_TOKEN=pr-token FAIL_USE="use evorch"
 
-# A pull request must never end up pushing to the main cache, nor see ATTIC_TOKEN.
-for name in pr-with-pr-token pr-custom-cache-name pr-empty-cache-name pr-without-pr-token \
-  pr-fork pr-fork-with-tokens pr-cache-missing pr-cache-name-is-main pr-qualified-cache-name \
-  pr-invalid-cache-name pr-home-unusable; do
-  if grep -qx 'ATTIC_PUSH_CACHE=home' "$work/$name.env"; then
-    echo "FAIL $name: a pull request would push to home"
-    failures=$((failures + 1))
-  fi
-  if grep -q 'main-token' "$work/$name.calls"; then
+# A pull request must never see ATTIC_TOKEN, and without a PR token (or from a
+# fork) it must not push.
+for f in "$work"/pr-*.calls; do
+  name=$(basename "$f" .calls)
+  if grep -q 'main-token' "$f"; then
     echo "FAIL $name: a pull request used ATTIC_TOKEN"
     failures=$((failures + 1))
   fi
+  case $name in
+    pr-with-pr-token | pr-ignores-pr-cache-variable | pr-pr-cache-variable-is-evorch | pr-evorch-unusable) ;;
+    *)
+      if grep -qx 'ATTIC_PUSH_CACHE=evorch' "$work/$name.env"; then
+        echo "FAIL $name: a pull request without a PR token would push"
+        failures=$((failures + 1))
+      fi
+      ;;
+  esac
 done
 
-# A failing PR cache read is a warning, never a failed job.
-for name in main-pr-cache-unreadable pr-cache-missing main-qualified-cache-name \
-  pr-qualified-cache-name pr-invalid-cache-name; do
-  if ! grep -q '^::warning::' "$work/$name.out"; then
-    echo "FAIL $name: no ::warning:: for the unusable PR cache"
+# No run touches anything but login and `use evorch`, and none warns.
+for f in "$work"/*.calls; do
+  name=$(basename "$f" .calls)
+  if grep -v '^login ' "$f" | grep -qvx 'use evorch'; then
+    echo "FAIL $name: touched something other than the cache evorch"
+    failures=$((failures + 1))
+  fi
+  if grep -q '^::warning::' "$work/$name.out"; then
+    echo "FAIL $name: unexpected ::warning::"
     failures=$((failures + 1))
   fi
 done
+
 for f in "$work"/*.rc; do
   name=$(basename "$f" .rc)
   case $name in
-    main-home-unusable | pr-home-unusable) want=1 ;;
+    main-evorch-unusable | pr-evorch-unusable) want=1 ;;
     *) want=0 ;;
   esac
   if [ "$(cat "$f")" != "$want" ]; then
