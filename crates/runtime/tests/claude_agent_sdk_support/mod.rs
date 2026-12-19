@@ -898,13 +898,21 @@ pub async fn until_approval(events: &mut event_bus::EventReceiver) {
 pub fn gate_on_read(
     registry: &mut Option<Arc<sandbox::approval::ApprovalRegistry>>,
 ) -> impl FnOnce(&mut ToolExecutor, &Arc<EventBus>) + '_ {
+    gate_on(registry, READ)
+}
+
+/// [`gate_on_read`] for the tool `tool`.
+pub fn gate_on<'a>(
+    registry: &'a mut Option<Arc<sandbox::approval::ApprovalRegistry>>,
+    tool: &'static str,
+) -> impl FnOnce(&mut ToolExecutor, &Arc<EventBus>) + 'a {
     move |executor, bus| {
         let gate = sandbox::ApprovalGate::new(bus.clone(), std::time::Duration::from_secs(300));
         *registry = Some(gate.registry());
         executor.set_approval_gate(gate);
         executor.set_policy(
             sandbox::ApprovalPolicy::standard(sandbox::ApprovalMode::OnRequest)
-                .with_override(READ, sandbox::PolicyDecision::Ask),
+                .with_override(tool, sandbox::PolicyDecision::Ask),
         );
     }
 }

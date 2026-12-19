@@ -110,6 +110,7 @@ impl ProgressField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallRecord {
+    /// The call ID and tool name as shown: redacted, not the history's values.
     pub id: String,
     pub name: String,
     /// `Some(is_error)` of the call's result; `None` when the history holds no result for it.

@@ -1008,3 +1008,65 @@ fn a_hostile_call_cannot_leave_its_row_or_quote() {
         assert!(line.starts_with("> ") || is_host_line(line), "{line:?}");
     }
 }
+
+// Given: earlier calls whose IDs and tool names embed credentials
+// When: the body is built
+// Then: the credentials are not shown (a stand-in row is), every call keeps its own row, and the
+//       call is still told apart when two of them show the same redacted ID
+#[test]
+fn a_credential_in_a_call_id_or_name_is_not_shown() {
+    let secret = |tail: &str| format!("ghp_{}{tail}", "Zx9Qw3Lm7Tb2Vc5Nk8Rd4Hf6Jg1Ps0Ya");
+    let mut messages = silent_steps(0);
+    for (id, name) in [
+        (secret("AAAAAA"), "shell".to_owned()),
+        (secret("BBBBBB"), format!("tool-{}", secret("CCCCCC"))),
+    ] {
+        let mut pair = shell_batch(&id, "echo", "", false);
+        if let ContentBlock::ToolUse { name: shown, .. } = &mut pair[0].content[0] {
+            *shown = name;
+        }
+        messages.extend(pair);
+    }
+    messages.extend(batch("last", "ok"));
+    let built = run(&inputs(&messages, None, 16_384)).unwrap();
+    assert!(!built.body.contains("ghp_"), "{}", built.body);
+    assert!(!built.body.contains("Zx9Qw3"), "{}", built.body);
+    assert_eq!(
+        built
+            .body
+            .lines()
+            .filter(|line| line.starts_with("- 呼出し="))
+            .count(),
+        2,
+        "{}",
+        built.body
+    );
+    assert_eq!(built.data.progress.len(), 2);
+    assert!(
+        built
+            .data
+            .progress
+            .iter()
+            .all(|field| !field.call.as_ref().unwrap().id.contains("ghp_"))
+    );
+}
+
+// Given: a budget that holds the results column's required rows but not the call record
+// When: the body is built
+// Then: the count of the omitted calls is still shown before the column's optional excerpts
+//       could take the room
+#[test]
+fn the_omitted_count_is_kept_when_the_whole_record_does_not_fit() {
+    let mut messages = silent_steps(3);
+    messages.extend(batch("last", &"x".repeat(20_000)));
+    let smallest = (0..16_384)
+        .find(|budget| run(&inputs(&messages, None, *budget)).is_ok())
+        .expect("some budget holds the required rows");
+    // The count row alone (three calls left out) is the room asked for beyond the required rows.
+    let note = "省略した古い呼出しの記録: 3 件（原本は history_read で参照する）\n";
+    let built = run(&inputs(&messages, None, smallest + note.len())).unwrap();
+    assert!(built.body.ends_with(note), "{}", built.body);
+    assert!(!built.body.contains("- 呼出し="));
+    assert_eq!(built.data.omitted_calls, 3);
+    assert!(built.body.len() <= smallest + note.len());
+}

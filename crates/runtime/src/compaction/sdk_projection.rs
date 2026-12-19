@@ -266,7 +266,18 @@ pub(super) fn build(inputs: &Inputs<'_>, located: &Located) -> Result<Built, Pro
             used = next;
         }
     };
+    // When the whole reservation does not fit, the count row of the omitted calls is still kept
+    // ahead of the optional result excerpts; only when even that does not fit is nothing reserved.
+    let note_reserve = if calls.is_empty() && base_omitted == 0 {
+        0
+    } else {
+        omitted_calls_row(base_omitted + calls.len()).len()
+    };
     let (mut body, mut kept, folded) = match assemble(reserve) {
+        Err(_) if reserve > note_reserve && note_reserve > 0 => match assemble(note_reserve) {
+            Err(_) => assemble(0)?,
+            other => other?,
+        },
         Err(_) if reserve > 0 => assemble(0)?,
         other => other?,
     };
@@ -535,8 +546,8 @@ fn earlier_calls(
                 text,
                 original_bytes,
                 call: Some(CallRecord {
-                    id: id.clone(),
-                    name: name.clone(),
+                    id: displayed(id),
+                    name: displayed(name),
                     is_error: found.map(|call| call.is_error),
                     evidence_offset: found.map_or(offsets[index][block_index], |call| {
                         result_offset(&offsets, messages, call.message, id)
@@ -546,6 +557,13 @@ fn earlier_calls(
         }
     }
     fields
+}
+
+/// An ID or tool name as the summary shows it: redacted like any other text taken from the
+/// history, or a fixed stand-in when the redaction has to omit it. The call is told apart by its
+/// record offset, never by this value.
+fn displayed(value: &str) -> String {
+    safe_block(value).unwrap_or_else(|| "[omitted]".to_owned())
 }
 
 /// Offset of the result record of call `id` inside message `message`.
@@ -613,7 +631,7 @@ fn recorded_calls(
             field
                 .call
                 .as_ref()
-                .is_some_and(|call| seen.insert(call.id.clone()))
+                .is_some_and(|call| seen.insert(call.evidence_offset))
         })
         .collect();
     let cut = calls.len().saturating_sub(MAX_CALL_FIELDS);
