@@ -528,6 +528,59 @@ fn the_shown_chip_and_the_plus_are_inside_the_narrow_row() {
     }
 }
 
+// Given: three links, the oldest one shown, failing and made by the core, so that its chip is
+// wider than the row the "+" leaves in a narrow column
+// When: the bar is drawn, and the row is then scrolled by hand toward its start, for a while
+// Then: the row is where the person scrolled it and is not pulled back to the shown chip
+#[test]
+fn a_chip_wider_than_the_row_is_scrolled_to_once_and_the_row_then_stays_where_it_is_scrolled() {
+    let mut shown = multi(
+        &[
+            (9, 3, Some(open_snapshot(false))),
+            (8, 2, Some(open_snapshot(false))),
+            (7, 1, Some(open_snapshot(true))),
+        ],
+        1,
+    );
+    let link = &mut shown.links[2].link;
+    link.origin = LinkOrigin::Automatic;
+    link.source = Some(LinkSource {
+        run_id: RunId::new("r").unwrap(),
+        call_id: "call-1".into(),
+    });
+    let (mut harness, _, _) = bar_in_column(shown, 300.0);
+    let plus = harness.get_by_label("Link another PR").rect();
+    let chip_left =
+        |harness: &Harness<'static>| harness.get_by_label("o/r#7: failing, auto").rect().min.x;
+    let first = chip_left(&harness);
+    let row_start = harness.get_by_label("Pull requests").rect().max.x;
+    assert!(
+        first < row_start,
+        "the chip, which ends at the row's end, begins before the row does ({first} < {row_start})"
+    );
+    harness.hover_at(egui::pos2(plus.min.x - 12.0, plus.center().y));
+    harness.run_steps(2);
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(40.0, 0.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run_steps(4);
+    let scrolled = chip_left(&harness);
+    assert!(
+        scrolled > first + 5.0,
+        "the row moved toward its start: {first} to {scrolled}"
+    );
+    harness.run_steps(8);
+    assert!(
+        (chip_left(&harness) - scrolled).abs() < 0.5,
+        "the row was pulled back: {scrolled} to {}",
+        chip_left(&harness)
+    );
+}
+
 /// `two_links` with the newest link (#8) made by the core from `call` of run `run`.
 fn newest_made_by_the_core(run: &str, call: &str) -> ThreadPullRequest {
     let mut shown = two_links(A);

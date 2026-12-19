@@ -54,6 +54,7 @@ pub(super) mod compact_lane;
 mod composer;
 mod discord_approval;
 mod eval_approval;
+pub(super) mod layout_probe;
 mod mentions;
 mod new_chat;
 mod primary_action;
@@ -530,7 +531,7 @@ pub fn show(
                         show_status(ui);
                     }
                 };
-            panel.show(ui, |ui| {
+            let composer_panel = panel.show(ui, |ui| {
                 if let Some(space) = compact_composer {
                     // Keep the panel's measured rect within its budget, even if the
                     // editor itself extends below the screen. Otherwise an overflowing
@@ -560,6 +561,8 @@ pub fn show(
                     composer_and_status(ui);
                 }
             });
+            layout_probe::reset(ui.ctx());
+            layout_probe::record(ui.ctx(), layout_probe::Slot::Composer, composer_panel.response.rect);
             // Even if none of the remaining space is visible, lay out Find and the
             // question dock. The DOM and edit sheet need to see the same fields on
             // consecutive passes; clipping them must not change their identity.
@@ -635,8 +638,15 @@ pub fn show(
             } else {
                 band_room
             };
+            // With a pull request's drawer open, the conversation log keeps its least out of
+            // the whole band (the drawer, the goal, the queue and the /btw card), after the
+            // question dock took its share; what does not fit scrolls inside the band.
+            let log_reserve =
+                log_reserve_of(pull_request.as_ref().is_some_and(|bar| bar.view.expanded));
+            let dock_share = (remaining - band_room).max(0.0);
+            let band_room = band_cap_of(band_room, log_reserve);
             if band_shown {
-                egui::Panel::bottom(composer_id.with("progress"))
+                let band_panel = egui::Panel::bottom(composer_id.with("progress"))
                     .resizable(false)
                     .max_size(band_room.max(0.0))
                     .show_separator_line(false)
@@ -672,6 +682,7 @@ pub fn show(
                                 }
                             });
                     });
+                layout_probe::record(ui.ctx(), layout_probe::Slot::Band, band_panel.response.rect);
             }
             if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
                 let panel = egui::Panel::bottom(composer_id.with("legacy-questions"))
@@ -699,7 +710,8 @@ pub fn show(
                 // panel the height is the panel's own, from the last frame. The questions never
                 // take more than this, so the composer is never pushed out.
                 let limit = ui.available_height().max(0.0);
-                let room = (conversation_height * questions::card::DOCK_MAX).min(limit);
+                let room = (conversation_height * questions::card::DOCK_MAX)
+                    .min(dock_room_limit_of(limit, log_reserve, dock_share));
                 let mut panel = egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)
                     .show_separator_line(false)
@@ -718,7 +730,7 @@ pub fn show(
                 } else {
                     room
                 };
-                panel.show(ui, |ui| {
+                let dock_panel = panel.show(ui, |ui| {
                     if compact_lane {
                         let was_open = open.questions;
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -742,11 +754,12 @@ pub fn show(
                     };
                     questions::card::dock(ui, &mut pane.questions, &view, &questions, &room, effects);
                 });
+                layout_probe::record(ui.ctx(), layout_probe::Slot::Dock, dock_panel.response.rect);
             }
             if compact_lane {
                 open.store(ui, disclosure_id);
             }
-            egui::CentralPanel::default()
+            let log_panel = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     thread_transcript(
@@ -758,6 +771,7 @@ pub fn show(
                         effects,
                     )
                 });
+            layout_probe::record(ui.ctx(), layout_probe::Slot::Log, log_panel.response.rect);
         });
     });
 }
@@ -1609,11 +1623,32 @@ fn band_room_of(remaining: f32, conversation_height: f32, questions_open: bool) 
     share(questions::card::DOCK_MAX).max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
 }
 
-/// The most the pull requests' drawer may add up to in a band of `band_room`: what the
-/// question dock left the band (already out of `band_room`), less the band's top margin and
-/// what the conversation log keeps.
-fn pull_request_room(band_room: f32) -> f32 {
-    (band_room - SP_1 - pull_request_widgets::LOG_MIN_HEIGHT).max(0.0)
+/// What the conversation log keeps at least while a pull request's drawer is open.
+fn log_reserve_of(drawer_open: bool) -> f32 {
+    if drawer_open {
+        pull_request_widgets::LOG_MIN_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+/// The outer height cap of the whole band: `band_room`, what the question dock left it, less
+/// what the log keeps.
+fn band_cap_of(band_room: f32, log_reserve: f32) -> f32 {
+    (band_room - log_reserve).max(0.0)
+}
+
+/// The most the question dock takes by default of `available`, the height left after the band:
+/// it leaves the log its `log_reserve` too, but never gives up `dock_share`, the share the
+/// band left it first.
+fn dock_room_limit_of(available: f32, log_reserve: f32, dock_share: f32) -> f32 {
+    available.min((available - log_reserve).max(dock_share))
+}
+
+/// The most the pull requests' drawer may add up to in a band capped at `band_cap`: less the
+/// band's top margin. The cap already leaves the question dock its share and the log its least.
+fn pull_request_room(band_cap: f32) -> f32 {
+    (band_cap - SP_1).max(0.0)
 }
 
 /// What the band is given to fit in.
@@ -1890,25 +1925,71 @@ mod tests {
     }
 
     // Given: 700 points left for the band, the question dock and the log, of a conversation 800 high
-    // When: the room of the pull requests' drawer is made, without and with questions open
+    // When: the band's cap and the drawer's room are made, without and with questions open
     // Then: the dock's share (`DOCK_MAX` of the conversation) is taken first, then the log's
-    // least and the band's margin; with too little room the dock keeps `DOCK_MIN`, and the room
-    // is never negative
+    // least comes off the whole band's cap, and the drawer gets that less the band's margin;
+    // with too little room the dock keeps `DOCK_MIN`, and none of it is ever negative
     #[test]
-    fn the_drawers_room_leaves_the_dock_its_share_first_and_the_log_its_least_after_it() {
+    fn the_bands_cap_leaves_the_dock_its_share_first_and_the_log_its_least_after_it() {
         let log = pull_request_widgets::LOG_MIN_HEIGHT;
         let without = band_room_of(700.0, 800.0, false);
         assert_eq!(without, 700.0);
-        assert_eq!(pull_request_room(without), 700.0 - SP_1 - log);
+        assert_eq!(band_cap_of(without, 0.0), 700.0, "no drawer, no reserve");
+        assert_eq!(band_cap_of(without, log), 700.0 - log);
+        assert_eq!(
+            pull_request_room(band_cap_of(without, log)),
+            700.0 - log - SP_1
+        );
 
         let dock = 800.0 * questions::card::DOCK_MAX;
         let with = band_room_of(700.0, 800.0, true);
         assert_eq!(with, 700.0 - dock);
-        assert_eq!(pull_request_room(with), 700.0 - dock - SP_1 - log);
+        assert_eq!(band_cap_of(with, log), 700.0 - dock - log);
+        assert_eq!(
+            pull_request_room(band_cap_of(with, log)),
+            700.0 - dock - log - SP_1
+        );
 
         let cramped = band_room_of(300.0, 800.0, true);
         assert_eq!(cramped, 300.0 - 800.0 * questions::card::DOCK_MIN);
-        assert_eq!(pull_request_room(cramped), 0.0, "never negative");
+        assert_eq!(band_cap_of(cramped, log), 0.0, "never negative");
+        assert_eq!(pull_request_room(0.0), 0.0, "never negative");
+    }
+
+    // Given: conversations of every height, with and without questions, a drawer open
+    // When: the band takes its whole cap and the dock takes what it may by default
+    // Then: the log keeps its least, or all the band had left (under the least) when the dock
+    // took its share first; the dock is never left under its share
+    #[test]
+    fn the_log_and_the_dock_both_keep_what_they_are_owed_at_every_height() {
+        let log = pull_request_widgets::LOG_MIN_HEIGHT;
+        for height in (150_u16..1400).step_by(10) {
+            let conversation = f32::from(height);
+            let remaining = conversation - 90.0;
+            for questions_open in [false, true] {
+                let room = band_room_of(remaining, conversation, questions_open);
+                let share = (remaining - room).max(0.0);
+                let band = band_cap_of(room, log);
+                let available = remaining - band;
+                let dock = if questions_open {
+                    (conversation * questions::card::DOCK_MAX)
+                        .min(dock_room_limit_of(available, log, share))
+                } else {
+                    0.0
+                };
+                let log_left = remaining - band - dock;
+                assert!(
+                    log_left >= log.min(room) - 0.01,
+                    "{conversation} (questions: {questions_open}): the log keeps {log_left}"
+                );
+                if questions_open {
+                    assert!(
+                        dock >= share.min(conversation * questions::card::DOCK_MAX) - 0.01,
+                        "{conversation}: the dock keeps {dock} of {share}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

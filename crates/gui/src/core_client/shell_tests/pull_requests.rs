@@ -153,6 +153,17 @@ impl Screen {
         reply_to_command: CommandAnswer<'_>,
         plan: bool,
     ) -> Vec<PullRequestsCommand> {
+        self.settle_reading_with_btw(read, reply_to_command, plan, None)
+    }
+
+    /// [`Self::settle_reading`], with `btw` the answer to every side question asked.
+    fn settle_reading_with_btw(
+        &mut self,
+        read: &dyn Fn(&ThreadId) -> ThreadPullRequest,
+        reply_to_command: CommandAnswer<'_>,
+        plan: bool,
+        btw: Option<&str>,
+    ) -> Vec<PullRequestsCommand> {
         let mut commands = Vec::new();
         for _ in 0..16 {
             self.harness.run_steps(1);
@@ -182,6 +193,13 @@ impl Screen {
                             None => continue,
                         }
                     }
+                    FeatureRequest::Query(Query::Execution(
+                        workbench_protocol::namespaces::ExecutionQuery::GetBtw(get),
+                    )) if btw.is_some() => FeatureReply::Query(Ok(QueryReply::Execution(
+                        workbench_protocol::namespaces::ExecutionReply::Btw(Box::new(
+                            super::side_commands::btw_view(&get.operation_id, "ready", btw, true),
+                        )),
+                    ))),
                     FeatureRequest::Query(Query::Execution(query)) if plan => {
                         match super::progress_band::reply(&query) {
                             Some(answer) => FeatureReply::Query(Ok(QueryReply::Execution(answer))),
@@ -759,4 +777,144 @@ fn band_captures() {
         true,
     );
     scene.capture_with_the_pointer_away("band-compact-open");
+}
+
+/// The panels the conversation drew in its last pass.
+struct Panels {
+    log: egui::Rect,
+    dock: egui::Rect,
+    band: egui::Rect,
+    composer: egui::Rect,
+}
+
+impl Screen {
+    fn panels(&self) -> Panels {
+        use crate::core_client::conversation::layout_probe::{Slot, rect};
+        let of = |slot| rect(&self.harness.ctx, slot);
+        Panels {
+            log: of(Slot::Log).expect("the log is drawn"),
+            dock: of(Slot::Dock).expect("the question dock is drawn"),
+            band: of(Slot::Band).expect("the band is drawn"),
+            composer: of(Slot::Composer).expect("the composer is drawn"),
+        }
+    }
+
+    fn handle_end(&mut self) {
+        self.harness
+            .get_by_role_and_label(
+                Role::Splitter,
+                crate::panes::pull_request_widgets::RESIZE_LABEL,
+            )
+            .focus();
+        self.harness.run_steps(2);
+        self.harness.key_press(egui::Key::End);
+        self.harness.run_steps(3);
+    }
+}
+
+/// thr-1 asking a question long enough to fill the dock's share, in a window of `size`.
+fn screen_with_a_long_question(size: egui::Vec2) -> Screen {
+    screen_from(
+        size,
+        super::super::local::LocalPanes::new(
+            Arc::new(crate::diff::FixtureDiffSource::empty()),
+            None,
+        ),
+        |shared| {
+            let body = (0..60)
+                .map(|line| format!("Line {line} of a long question"))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let question: QuestionView = view(json!({
+                "id": "q-1",
+                "requester": {"run": "run-1", "thread": "thr-1", "root_run": "run-1"},
+                "target": {"type": "user"},
+                "management_revision": "1", "routing_revision": "1", "blocking": true,
+                "group": {"id": "qgroup-1", "title": "Long", "index": 0, "size": 1},
+                "heading": "Long",
+                "body": body,
+                "options": ["a", "b"],
+                "revision": "2",
+                "sequence": "1",
+                "raised_by": {"actor": "agent", "agent_run_id": "run-1", "surface": "none"},
+            }));
+            shared.cache.questions.insert("q-1".into(), question);
+        },
+    )
+}
+
+// Given: thr-1 with a goal, a plan, one failing pull request, a question that fills the dock's
+// share, and (in half the windows) a long /btw answer, drawn in a window 900 high
+// When: the drawer is opened, the window is made lower, and End is pressed on the handle
+// Then: in every window the log keeps 96 points above the dock, the dock keeps its share
+// above the band, and the composer keeps the height it had and stays in the window; what the
+// band does not fit scrolls inside it
+#[test]
+fn the_log_keeps_its_least_with_the_drawer_open_beside_the_dock_and_a_side_card() {
+    let read = |thread: &ThreadId| read_of(thread, thread.as_str() == LINKED);
+    let least = crate::panes::pull_request_widgets::LOG_MIN_HEIGHT;
+    let answer = (0..40)
+        .map(|line| format!("Side answer line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    for btw in [None, Some(answer.as_str())] {
+        let mut screen = screen_with_a_long_question(egui::vec2(1100.0, 900.0));
+        screen.settle_reading_with_btw(&read, &|_| None, true, btw);
+        if btw.is_some() {
+            screen.send_text("/btw what changed?");
+            screen.settle_reading_with_btw(&read, &|_| None, true, btw);
+        }
+        let composer_height = screen.panels().composer.height();
+        screen.harness.get_by_label("o/r#7: failing").click();
+        screen.settle_reading_with_btw(&read, &|_| None, true, btw);
+        for height in [1300.0, 900.0, 700.0, 600.0, 520.0] {
+            for end in [false, true] {
+                screen.harness.set_size(egui::vec2(1100.0, height));
+                screen.settle_reading_with_btw(&read, &|_| None, true, btw);
+                if end {
+                    screen.handle_end();
+                    screen.settle_reading_with_btw(&read, &|_| None, true, btw);
+                }
+                let at = format!("btw {} at {height} (End: {end})", btw.is_some());
+                let panels = screen.panels();
+                assert_eq!(
+                    screen
+                        .harness
+                        .query_all_by_label_contains("what changed?")
+                        .count()
+                        > 0,
+                    btw.is_some(),
+                    "{at}: the side card is drawn when asked for"
+                );
+                if end && height >= 1300.0 {
+                    assert!(
+                        (panels.log.height() - least).abs() <= 2.0,
+                        "{at}: End takes the room up to the log's least: {:?}",
+                        panels.log
+                    );
+                }
+                assert!(
+                    panels.log.height() >= least - 1.0,
+                    "{at}: the log keeps its least: {:?}",
+                    panels.log
+                );
+                assert!(
+                    panels.log.bottom() <= panels.dock.top() + 1.0
+                        && panels.dock.bottom() <= panels.band.top() + 1.0
+                        && panels.band.bottom() <= panels.composer.top() + 1.0,
+                    "{at}: log, dock, band and composer in order, apart: {:?} {:?} {:?} {:?}",
+                    panels.log,
+                    panels.dock,
+                    panels.band,
+                    panels.composer
+                );
+                assert!(
+                    (panels.composer.height() - composer_height).abs() <= 1.0
+                        && panels.composer.bottom() <= height + 1.0,
+                    "{at}: the composer is whole in the window: {:?}",
+                    panels.composer
+                );
+            }
+        }
+    }
 }

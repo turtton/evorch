@@ -66,7 +66,9 @@ Unlink) with the tabs Overview (the default, the description as Markdown), Check
 one by one, passes on one line) and Details (branches, head, local HEAD and fetch time); for a
 failing pull request a red line naming the failed checks; the local-checkout mismatch; and the
 description area, one height for every tab (120pt at first, at least 64, at most what leaves the
-conversation log 96pt once the question dock's share is taken) that scrolls inside. The handle
+conversation log 96pt once the question dock's share is taken; the 96pt is kept out of the whole
+band, with its goal, queue and /btw card, which scrolls inside when it does not fit) that
+scrolls inside. The handle
 sets that height by dragging (up grows), double click (back to 120) or the keyboard (arrows
 16pt, with Shift 48pt, Home and End; a splitter named "Resize description" for assistive
 technology); the height is one value for the window, held in memory only. Below 640pt the

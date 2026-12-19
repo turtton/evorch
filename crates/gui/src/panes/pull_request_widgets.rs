@@ -1197,6 +1197,17 @@ fn fade_right(painter: &egui::Painter, rect: egui::Rect, fill: Color32) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Whether the chip at `chip` is in view in the row's `viewport`: the whole chip, or, for a
+/// chip wider than the row, the row full of it. Only the whole chip would never be seen for
+/// one that is wider, and the row would be pulled back whenever it is scrolled by hand.
+fn chip_is_in_view(viewport: egui::Rect, chip: egui::Rect) -> bool {
+    let visible = chip.intersect(viewport);
+    visible.width() > 0.0
+        && visible.height() > 0.0
+        && visible.width() >= chip.width().min(viewport.width()) - 0.5
+        && visible.height() >= chip.height().min(viewport.height()) - 0.5
+}
+
 /// The chips of the thread's pull requests and the "+" that links another, in the tail of a
 /// row laid out right to left: the "+" first (at the end), then the row of chips, newest
 /// first, which is as wide as its chips up to what is left and scrolls sideways beyond
@@ -1253,7 +1264,7 @@ pub fn chip_cluster(
                                 // the row can be scrolled by hand.
                                 let seen = ui.data(|d| d.get_temp::<u64>(scrolled_to));
                                 if seen != Some(chip.revision) {
-                                    if ui.clip_rect().contains_rect(response.rect) {
+                                    if chip_is_in_view(ui.clip_rect(), response.rect) {
                                         ui.data_mut(|d| d.insert_temp(scrolled_to, chip.revision));
                                     } else {
                                         response.scroll_to_me(None);

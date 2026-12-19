@@ -1,0 +1,53 @@
+//! Where the conversation's panels were drawn in the last pass, for the tests of its layout.
+//! Outside tests this does nothing.
+use egui::Context;
+#[cfg(test)]
+use egui::{Id, Rect};
+
+/// A panel of the conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::core_client) enum Slot {
+    /// The composer with its status line.
+    Composer,
+    /// The band of the queue, goal, plan, pull requests and the /btw card.
+    Band,
+    /// The question dock.
+    Dock,
+    /// The conversation log.
+    Log,
+}
+
+#[cfg(test)]
+fn id(slot: Slot) -> Id {
+    Id::unique(("conversation-layout-probe", slot as u8))
+}
+
+#[cfg(test)]
+const SLOTS: [Slot; 4] = [Slot::Composer, Slot::Band, Slot::Dock, Slot::Log];
+
+/// Forgets the previous pass: a panel that is not drawn now has no rect.
+#[cfg(test)]
+pub(in crate::core_client) fn reset(ctx: &Context) {
+    ctx.data_mut(|data| {
+        for slot in SLOTS {
+            data.remove::<Rect>(id(slot));
+        }
+    });
+}
+
+#[cfg(not(test))]
+pub(in crate::core_client) fn reset(_: &Context) {}
+
+#[cfg(test)]
+pub(in crate::core_client) fn record(ctx: &Context, slot: Slot, rect: Rect) {
+    ctx.data_mut(|data| data.insert_temp(id(slot), rect));
+}
+
+#[cfg(not(test))]
+pub(in crate::core_client) fn record(_: &Context, _: Slot, _: egui::Rect) {}
+
+/// The panel's rect in the last pass, `None` when it was not drawn.
+#[cfg(test)]
+pub(in crate::core_client) fn rect(ctx: &Context, slot: Slot) -> Option<Rect> {
+    ctx.data(|data| data.get_temp::<Rect>(id(slot)))
+}
