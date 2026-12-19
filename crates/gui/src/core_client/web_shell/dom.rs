@@ -143,6 +143,8 @@ pub struct ButtonSpec<'a> {
     /// What a press of the button acts on (the run or thread it was drawn for). A press whose
     /// button was drawn for another target by the time the command is made is dropped.
     pub target: Option<&'a str>,
+    /// How far `rect` reaches past the drawn button on each side: the part that only takes presses.
+    pub inset: f32,
 }
 
 /// A key of an element that a pane asks for.
@@ -488,7 +490,13 @@ pub fn composing(ctx: &egui::Context, key: &str) -> bool {
 /// Draws a button of the page in `size` of `ui`; whether it was pressed. A button of the page does
 /// not take the keyboard from the field that has it.
 pub fn button(ui: &mut Ui, spec: Button<'_>, size: egui::Vec2) -> bool {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (drawn, _) = ui.allocate_exact_size(size, Sense::hover());
+    let inset = if spec.icon.is_some() {
+        WEB_HIT_SLOP
+    } else {
+        0.0
+    };
+    let rect = drawn.expand(inset);
     let host = host().expect("a button is drawn only where the page's elements exist");
     let mut look = Look::field();
     if spec.danger {
@@ -510,6 +518,7 @@ pub fn button(ui: &mut Ui, spec: Button<'_>, size: egui::Vec2) -> bool {
         danger: spec.danger,
         badge: spec.badge,
         target: spec.target,
+        inset,
     })
 }
 
@@ -534,9 +543,18 @@ pub fn field_height(rows: f32) -> f32 {
     rows * WEB_INPUT_FONT * LINE_HEIGHT + 2.0 * (SP_2 + STATUS_STROKE)
 }
 
-/// The size of the page's round, icon-only button: a touch target on both sides.
+/// The size of the page's round, icon-only button as drawn. Presses are taken [`WEB_HIT_SLOP`]
+/// further out on each side, so the button is a touch target all the same.
 pub fn round_button_size() -> egui::Vec2 {
-    vec2(TOUCH_TARGET, TOUCH_TARGET)
+    vec2(WEB_CONTROL, WEB_CONTROL)
+}
+
+/// The padding above and below the text of the composer's field.
+pub const COMPOSER_FIELD_PAD_Y: f32 = 6.0;
+
+/// The height of the composer's field of `rows` lines of text.
+pub fn composer_field_height(rows: f32) -> f32 {
+    rows * WEB_INPUT_FONT * LINE_HEIGHT + 2.0 * (COMPOSER_FIELD_PAD_Y + STATUS_STROKE)
 }
 
 /// The size of the page's button for `label`: its text and the padding of a touch target.

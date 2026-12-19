@@ -25,9 +25,16 @@ use crate::theme::widgets::accessible;
 /// the draft is empty, so a second press of a double tap must not stop the run.
 pub(super) const SEND_LOCK_SECONDS: f64 = 0.8;
 
-/// The side of the button on the desktop, where the pointer is a mouse. A finger needs
-/// [`TOUCH_TARGET`], which the Web uses wherever it is drawn.
-const DESKTOP_SIDE: f32 = 32.0;
+/// The side of the button on the desktop, where the pointer is a mouse. The Web draws it
+/// [`WEB_CONTROL`] wide wherever it is drawn, and takes presses as far out as a finger needs
+/// ([`TOUCH_TARGET`]).
+const DESKTOP_SIDE: f32 = 28.0;
+
+/// The size of the stop-agents count on the desktop's button, its radius and where its centre is
+/// from the button's top right corner.
+const BADGE_FONT: f32 = 10.0;
+const BADGE_RADIUS: f32 = 7.0;
+const BADGE_OFFSET: egui::Vec2 = egui::vec2(-4.0, 4.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Primary {
@@ -130,7 +137,7 @@ impl Primary {
 /// The side of the round buttons of the composer.
 pub(super) fn side(ui: &Ui) -> f32 {
     if crate::core_client::web_shell::is_web(ui.ctx()) {
-        TOUCH_TARGET
+        WEB_CONTROL
     } else {
         DESKTOP_SIDE
     }
@@ -202,8 +209,10 @@ pub(super) fn round_button(
     // how many widgets the row drew before this one, and it names what the button acts on, so a
     // press that began on the button of one run or thread is not a click of another's.
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    // A finger takes presses past the circle; two neighbours share the gap between them.
+    let web = crate::core_client::web_shell::is_web(ui.ctx());
     let response = ui.interact(
-        rect,
+        if web { rect.expand(WEB_HIT_SLOP) } else { rect },
         egui::Id::unique(("core-client-composer-primary", target)),
         sense,
     );
@@ -233,12 +242,12 @@ pub(super) fn round_button(
         rect.center(),
         Align2::CENTER_CENTER,
         glyph,
-        FontId::proportional(FONT_ICON + 2.0),
+        FontId::proportional(if web { FONT_ICON + 2.0 } else { FONT_ICON }),
         ink,
     );
     if let Some(count) = badge {
-        let at = rect.right_top() + egui::vec2(-5.0, 5.0);
-        painter.circle_filled(at, 8.0, ink);
+        let at = rect.right_top() + BADGE_OFFSET;
+        painter.circle_filled(at, BADGE_RADIUS, ink);
         painter.text(
             at,
             Align2::CENTER_CENTER,
@@ -247,7 +256,7 @@ pub(super) fn round_button(
             } else {
                 count.to_string()
             },
-            FontId::proportional(FONT_BADGE),
+            FontId::proportional(BADGE_FONT),
             fill,
         );
     }

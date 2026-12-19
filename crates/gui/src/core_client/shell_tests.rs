@@ -862,7 +862,7 @@ fn an_attention_label_is_counted_once_per_waiting_item_and_absent_without_attent
 //       cap, and past it stays that tall (it scrolls) with Send beside it in the same place
 #[test]
 fn the_composer_input_has_a_minimum_height_and_stops_growing_at_the_cap() {
-    use crate::theme::tokens::{COMPOSER_MAX_HEIGHT, COMPOSER_MIN_HEIGHT, SP_2};
+    use crate::theme::tokens::{COMPOSER_INPUT_PAD, COMPOSER_MAX_HEIGHT, COMPOSER_MIN_HEIGHT};
     let viewport = |lines: usize| {
         let mut screen = screen(egui::vec2(1440.0, 900.0));
         screen.settle();
@@ -887,7 +887,7 @@ fn the_composer_input_has_a_minimum_height_and_stops_growing_at_the_cap() {
     };
     let (empty, _) = viewport(0);
     assert!(
-        empty.height() >= COMPOSER_MIN_HEIGHT - 2.0 * SP_2 - 1.0,
+        empty.height() >= COMPOSER_MIN_HEIGHT - 2.0 * COMPOSER_INPUT_PAD.1 - 1.0,
         "{empty:?}"
     );
     let (three, _) = viewport(3);
@@ -1235,7 +1235,7 @@ mod progress_band {
         let header_bottom = harness.get_by_label("Total cost $—").rect().max.y;
         let goal = harness.get_by_label("Goal: ship it").rect();
         let composer_top =
-            harness.get_by_label("Role: Worker").rect().min.y - crate::theme::tokens::SP_2;
+            harness.get_by_label("Role: Worker").rect().min.y - crate::theme::tokens::SP_1;
         let message = harness.get_by_label("Message").rect();
         let status = harness.get_by_label("Needs you").rect();
         let left = composer_top - header_bottom;
@@ -1371,7 +1371,7 @@ mod progress_band {
                 .get_by_label("the redirect test does not cover an empty next")
                 .rect();
             let composer_top =
-                harness.get_by_label("Role: Worker").rect().min.y - crate::theme::tokens::SP_2;
+                harness.get_by_label("Role: Worker").rect().min.y - crate::theme::tokens::SP_1;
             assert!(
                 goal.max.y < finding.min.y && finding.max.y <= composer_top,
                 "{suffix}: {finding:?} not between {goal:?} and the composer at {composer_top}"

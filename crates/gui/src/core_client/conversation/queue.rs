@@ -25,7 +25,7 @@ use crate::core_client::{Draft, Shared, enqueue};
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
-use crate::theme::widgets::{accessible, ghost, icon_text};
+use crate::theme::widgets::{accessible, compact_controls, ghost, overlay_hover};
 
 /// What a restored input carried that the person has to attach again. Attachments are
 /// never given back by the core: only how many there were.
@@ -233,6 +233,23 @@ pub(super) fn queue_rows(
     thread: &ThreadId,
     view: &QueueView,
 ) -> Option<Effect> {
+    // The band is the raised surface: what is hovered in it lights up in the overlay colour, and
+    // its lines have no room between them. The rest of the band keeps its own spacing and look.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        overlay_hover(ui);
+        queue_lines(ui, io, receipts, thread, view)
+    })
+    .inner
+}
+
+fn queue_lines(
+    ui: &mut Ui,
+    io: &ConversationIo<'_>,
+    receipts: &[&InputReceipt],
+    thread: &ThreadId,
+    view: &QueueView,
+) -> Option<Effect> {
     let acts = io.connected && !io.sync_shown;
     let free = composer_is_free(io, thread) && view.busy.is_none() && acts;
     let guard = unguarded(thread);
@@ -260,48 +277,16 @@ pub(super) fn queue_rows(
             pressed = Some(Effect::send(Action::Receipts(thread.clone())));
         }
     }
-    for receipt in receipts {
-        ui.vertical(|ui| {
-            if let Some(effect) = row(ui, receipt, thread, view, &guard, free, acts) {
-                pressed = Some(effect);
-            }
-            if let Some(preview) = &receipt.preview {
-                let line = preview.text.lines().find(|line| !line.trim().is_empty());
-                let mut text = line.unwrap_or("").to_owned();
-                if preview.truncated
-                    || preview
-                        .text
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .count()
-                        > 1
-                {
-                    text.push('…');
-                }
-                let attachments = (preview.attachment_count > 0).then(|| {
-                    format!(
-                        " [{}]",
-                        plural(preview.attachment_count, "attachment", "attachments")
-                    )
-                });
-                ui.add(
-                    egui::Label::new(muted(format!("{text}{}", attachments.unwrap_or_default())))
-                        .truncate(),
-                );
-            }
-        });
-    }
-    if receipts
+    let queued = receipts
         .iter()
-        .any(|receipt| receipt.state == InputReceiptState::Accepted)
-    {
-        let sooner = ui.button(icons::with_icon(icons::QUEUE, "Send sooner"));
-        accessible(&sooner, "Send sooner");
-        ui.ctx().accesskit_node_builder(sooner.id, |node| {
-            node.set_description(super::SEND_SOONER_ABOUT);
-        });
-        if sooner.on_hover_text(super::SEND_SOONER_ABOUT).clicked() {
-            pressed = Some(super::send_queued_sooner(thread));
+        .filter(|receipt| receipt.state == InputReceiptState::Accepted)
+        .count();
+    if queued > 0 && header(ui, queued) {
+        pressed = Some(super::send_queued_sooner(thread));
+    }
+    for receipt in receipts {
+        if let Some(effect) = row(ui, receipt, thread, view, &guard, free, acts) {
+            pressed = Some(effect);
         }
     }
     if let Some(failure) = view.failure.as_ref().filter(|f| &f.thread == thread) {
@@ -334,18 +319,57 @@ const RESTORE_UNKNOWN_HOVER: &str = "Restore \u{2014} Copy the text to the compo
 const NOT_DELIVERED: &str = "Not delivered \u{2014} the intake could not be verified";
 const READ_AGAIN: &str = "Read the queued inputs again";
 
-/// The side of an icon button of a row.
-const ICON_SIDE: f32 = ROW_DENSE - SP_1;
+/// The side of an icon button of a row, and the size of the icon in it.
+const ICON_SIDE: f32 = CONTROL_COMPACT;
+const ICON_SIZE: f32 = 14.0;
+const ICON_PADDING: f32 = 3.0;
+
+/// The height of the line of a queued follow-up.
+const ITEM_HEIGHT: f32 = 22.0;
 
 /// A frameless icon button named `name` for accessibility. Its hover is the caller's, so the
 /// name is not shown a second time as a tooltip of its own.
 fn action_icon(ui: &mut Ui, icon: &str, name: &str, enabled: bool) -> egui::Response {
-    let response = ui.add_enabled(
-        enabled,
-        ghost(icon_text(icon)).min_size(egui::vec2(ICON_SIDE, ICON_SIDE)),
-    );
+    let response = compact_controls(ui, (ICON_PADDING, FONT_SMALL), |ui| {
+        ui.add_enabled(
+            enabled,
+            ghost(RichText::new(icon).size(ICON_SIZE)).min_size(egui::vec2(ICON_SIDE, ICON_SIDE)),
+        )
+    });
     accessible(&response, name);
     response
+}
+
+/// The header of the band: how many follow-ups wait, and Send sooner at its end. True when Send
+/// sooner was pressed.
+fn header(ui: &mut Ui, queued: usize) -> bool {
+    let left = |ui: &mut Ui| {
+        ui.add(
+            egui::Label::new(muted(icons::with_icon(
+                icons::QUEUE,
+                format!("Queued \u{b7} {queued}"),
+            )))
+            .selectable(false),
+        );
+    };
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), CONTROL_COMPACT),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let sooner = compact_controls(ui, (SP_1 + 2.0, FONT_SMALL), |ui| {
+                overlay_hover(ui);
+                let sooner = ui.add(ghost(RichText::new("Send sooner")));
+                accessible(&sooner, "Send sooner");
+                ui.ctx().accesskit_node_builder(sooner.id, |node| {
+                    node.set_description(super::SEND_SOONER_ABOUT);
+                });
+                sooner.on_hover_text(super::SEND_SOONER_ABOUT)
+            });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), left);
+            sooner.clicked()
+        },
+    )
+    .inner
 }
 
 /// `left` at the start of a row and `right` at its end. The width of `count` icon buttons is
@@ -387,15 +411,12 @@ fn row(
     let withdrawable = accepted.then_some(receipt.run.as_ref()).flatten();
     // A refused input whose words the core does not hold has nothing to restore.
     let restorable = receipt.not_delivered.is_none() || receipt.preview.is_some();
-    let icons = match busy {
-        Some(_) => 0,
-        None if withdrawable.is_some() => 2,
-        None if !accepted && restorable => 1,
-        None => 0,
-    };
     let state = |ui: &mut Ui| {
-        let (icon, text, color) = match receipt.state {
-            InputReceiptState::Accepted => (icons::QUEUE, "Queued follow-up", palette().TEXT_MUTED),
+        // What the state is called is in the hover; only a warning also says it in words.
+        let (icon, text, word, color) = match receipt.state {
+            InputReceiptState::Accepted => {
+                (icons::QUEUE, "Queued follow-up", None, palette().TEXT_MUTED)
+            }
             InputReceiptState::Dropped => (
                 icons::WARNING,
                 if receipt.not_delivered.is_some() {
@@ -403,28 +424,35 @@ fn row(
                 } else {
                     "Follow-up dropped"
                 },
+                Some("Dropped"),
                 palette().WARNING_FG,
             ),
             _ => (
                 icons::QUESTION,
                 "Follow-up state unknown",
+                Some("Unknown"),
                 palette().WARNING_FG,
             ),
         };
-        ui.add(
-            egui::Label::new(
-                RichText::new(icons::with_icon(icon, text))
-                    .size(FONT_SMALL)
-                    .color(color),
-            )
-            .wrap(),
-        )
-        .on_hover_text(receipt.submission_id.as_str());
+        let mark = ui.add(
+            egui::Label::new(RichText::new(icon).size(FONT_SMALL).color(color)).selectable(false),
+        );
+        mark.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+        mark.on_hover_text(format!("{text}\n{}", receipt.submission_id.as_str()));
+        if let Some(word) = word {
+            ui.add(
+                egui::Label::new(RichText::new(word).size(FONT_SMALL).color(color))
+                    .selectable(false),
+            );
+        }
         if let Some(busy) = busy {
             ui.label(muted(match busy.stage {
                 Stage::Reading => "Reading…",
                 Stage::TakingBack => "Taking it back…",
             }));
+        }
+        if let Some(text) = preview_text(receipt) {
+            ui.add(egui::Label::new(muted(text)).truncate());
         }
     };
     let actions = |ui: &mut Ui| {
@@ -483,7 +511,50 @@ fn row(
         }
         pressed
     };
-    actions_row(ui, icons, state, actions)
+    let (line, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ITEM_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let hovered = ui.rect_contains_pointer(line);
+    let shown = ui.ctx().animate_bool_with_time(
+        ui.scope_id()
+            .with(("queued-line", receipt.submission_id.as_str())),
+        hovered,
+        HOVER_FADE,
+    );
+    ui.painter().rect_filled(
+        line,
+        R_SM,
+        egui::Color32::TRANSPARENT.lerp_to_gamma(palette().OVERLAY, shown),
+    );
+    // The buttons are laid first, at the end of the line: the text takes what is left.
+    let mut content = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(line.shrink2(egui::vec2(SP_1, 0.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    let pressed = actions(&mut content);
+    content.with_layout(egui::Layout::left_to_right(egui::Align::Center), state);
+    pressed
+}
+
+/// The words of a queued follow-up on its line: its first line, marked when there is more, and
+/// how many files it has.
+fn preview_text(receipt: &InputReceipt) -> Option<String> {
+    let preview = receipt.preview.as_ref()?;
+    let mut lines = preview.text.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next().unwrap_or("");
+    let mut text = first.to_owned();
+    if preview.truncated || lines.next().is_some() {
+        text.push('…');
+    }
+    if preview.attachment_count > 0 {
+        text.push_str(&format!(
+            " [{}]",
+            plural(preview.attachment_count, "attachment", "attachments")
+        ));
+    }
+    Some(text)
 }
 
 /// What an Edit or Restore icon is called and says.

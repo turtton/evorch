@@ -1215,6 +1215,28 @@ fn the_question_card_fits_a_narrow_touch_screen() {
     screen.harness.get_by_label("Question details");
 }
 
+// Given: the lane's composer on a phone
+// Then: its controls are circles 40 across that take presses 44 across, and two neighbours'
+//       areas meet in the middle of the 4 between their circles
+#[test]
+fn the_lane_composer_controls_are_40_circles_with_44_hit_areas() {
+    let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
+        shared.cache.threads.get_mut("thr-1").unwrap().lane = true;
+    });
+    screen.harness.set_size(egui::vec2(390.0, 844.0));
+    screen.harness.run_steps(6);
+    let rect = |label: &str| screen.harness.get_by_label(label).rect();
+    let (settings, expand) = (rect("Message settings"), rect("Edit message full screen"));
+    for hit in [settings, expand] {
+        assert_eq!(hit.size(), egui::vec2(44.0, 44.0), "{hit:?}");
+    }
+    assert!(
+        (expand.min.x - settings.max.x).abs() < 0.01,
+        "the areas meet without overlapping: {settings:?} {expand:?}"
+    );
+    screen.capture("lane-composer");
+}
+
 #[test]
 fn compact_lane_disclosures_keep_their_state_through_resize() {
     let mut screen = touch::long_conversation_with(WebShell::default(), |shared| {
@@ -1739,7 +1761,7 @@ fn check_lane_inline_composer(subagents: bool) {
     });
     dom.type_text("composer", "続けてください");
     let label = if subagents { "Stop agents" } else { "Stop" };
-    for (width, height) in [(320.0, 170.0), (360.0, 160.0), (320.0, 170.0)] {
+    for (width, height) in [(320.0, 158.0), (360.0, 148.0), (320.0, 158.0)] {
         screen.harness.set_size(egui::vec2(width, height));
         screen.harness.run();
         let message = dom.field("composer").unwrap();
@@ -1752,7 +1774,16 @@ fn check_lane_inline_composer(subagents: bool) {
         assert_eq!(send.rect, send.shown);
         assert!(send.enabled && send.label == "Queue" && !send.danger);
         assert!(send.rect.width() >= 44.0 && send.rect.height() >= 44.0);
-        assert!(send.rect.top() < message.rect.bottom() && send.rect.bottom() <= height);
+        assert_eq!(
+            send.rect.shrink(send.inset).size(),
+            egui::vec2(40.0, 40.0),
+            "the circle is 40 across inside its 44 of hit area"
+        );
+        assert!(message.rect.height() >= 40.0, "{message:?}");
+        assert!(
+            send.rect.top() < message.rect.bottom() && send.rect.bottom() <= height,
+            "{width}x{height}: send {send:?} message {message:?}"
+        );
         assert!(painted_text_bounds(&screen, "Starts in Yolo.").is_none());
         screen.harness.run_steps(2);
         assert_eq!(dom.field("composer").unwrap().shown, message.shown);
@@ -1777,14 +1808,14 @@ fn check_lane_inline_composer(subagents: bool) {
     screen.harness.get_by_label("Message settings").click();
     screen.harness.run_steps(4);
     screen.harness.get_by_label_contains("Role:");
-    screen.harness.set_size(egui::vec2(220.0, 170.0));
+    screen.harness.set_size(egui::vec2(220.0, 158.0));
     screen.harness.run_steps(4);
     assert!(screen.harness.query_by_label_contains("Role:").is_none());
     let message = dom.field("composer").unwrap();
     assert_eq!(message.rect, message.shown);
     assert!(message.shown.width() >= 96.0, "{message:?}");
     if subagents {
-        screen.harness.set_size(egui::vec2(180.0, 180.0));
+        screen.harness.set_size(egui::vec2(180.0, 168.0));
         screen.harness.run();
         assert!(dom.field("composer").unwrap().shown.width() < 96.0);
         let queue = dom.button("composer-send").unwrap();

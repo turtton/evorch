@@ -1502,8 +1502,11 @@ fn the_composer_viewport_stays_within_the_cap_at_a_fractional_scale() {
         .expect("Queue or Send is drawn")
         .rect();
     let viewport = send.max.y - input.min.y;
+    // The input's scroll area snaps its top edge to the pixel grid (by up to half a pixel),
+    // while Send's bottom is the row's own: the snap is not height.
+    let snap = 0.5 / 1.125;
     assert!(
-        viewport <= COMPOSER_MAX_HEIGHT + 0.05,
+        viewport <= COMPOSER_MAX_HEIGHT + snap,
         "the viewport is {viewport} pt, over the cap of {COMPOSER_MAX_HEIGHT}: {input:?} {send:?}"
     );
     assert!(
@@ -2475,4 +2478,39 @@ mod auto_restart {
         screen.harness.run_steps(2);
         assert!(screen.commands().is_empty());
     }
+}
+
+// Given: the desktop composer with an empty draft
+// Then: it is one tight block: the selectors are ghosts 20 high, the input is one line, the
+//       attach circle is 24 and the button 28, with 2 between the rows; the input and the button
+//       share their middle
+#[test]
+fn the_desktop_composer_is_compact() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    let harness = &screen.harness;
+    let role = harness.get_by_label("Role: Worker").rect();
+    let input = harness.get_by_label("Message").rect();
+    let attach = harness.get_by_label("Attach files").rect();
+    let send = harness
+        .query_by_label("Queue")
+        .or_else(|| harness.query_by_label("Send"))
+        .or_else(|| harness.query_by_label("Continue"))
+        .or_else(|| harness.query_by_label("Stop"))
+        .expect("the one button is drawn")
+        .rect();
+    assert!((role.height() - 20.0).abs() < 0.5, "{role:?}");
+    assert_eq!(send.size(), egui::vec2(28.0, 28.0));
+    assert_eq!(attach.width(), 24.0);
+    assert!(input.height() < 28.0, "one line: {input:?}");
+    assert!(
+        (input.center().y - send.center().y).abs() < 1.0
+            && (attach.center().y - send.center().y).abs() < 1.0,
+        "{attach:?} {input:?} {send:?}"
+    );
+    assert!(
+        (send.min.y - role.max.y - 2.0).abs() < 0.5,
+        "2 between the rows: {role:?} {send:?}"
+    );
+    screen.capture("desktop-composer");
 }
