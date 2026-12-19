@@ -20,18 +20,13 @@ pub(super) const CLOSE_DELAY: f64 = 0.4;
 pub const RAIL_WIDTH: f32 = ROW_DENSE + SP_2;
 const PEEK_MIN_WIDTH: f32 = 192.0;
 const PEEK_MAX_SHARE: f32 = 0.6;
-const FOLD_BUTTON: f32 = 22.0;
-/// The height of the row the left hide button has under the top tab bar when the tabs reach the
-/// end of the bar: the button and a little room.
-const FOLD_ROW: f32 = FOLD_BUTTON + SP_1;
 /// How much narrower than the width it had (in points) the left column's separator must have
 /// got in a frame for the pull to count.
 const PULL_MIN: f32 = 0.01;
 /// The height of the strip over a peek's tabs that holds its label and pin.
 const PEEK_HEADER: f32 = TAB_HEIGHT + 2.0 * TAB_GAP;
 
-/// Where the tabs drew themselves this frame, so that what is drawn over a tab bar can keep
-/// off them. A tab bar reserves no room for it.
+/// Where the tabs drew themselves this frame, so that the right hide button can keep off them.
 #[derive(Default, Clone)]
 struct TabRects(Vec<Rect>);
 
@@ -52,30 +47,6 @@ pub(in crate::core_client) fn note_tab(ctx: &Context, rect: Rect) {
     });
 }
 
-/// The row the left column's tab body gave the hide button this frame, when the tabs reach the
-/// button's usual place.
-#[derive(Clone, Copy)]
-struct FoldRow(Rect);
-
-impl Default for FoldRow {
-    fn default() -> Self {
-        Self(Rect::NOTHING)
-    }
-}
-
-fn fold_row_id() -> Id {
-    Id::unique("side-fold-row")
-}
-
-/// Where the left hide button goes, read before the dock is drawn: its usual place, at the end
-/// of the left column's top tab bar, and the leaf whose body gives it a row of its own when the
-/// tabs of that bar reach it (see [`reserve_fold_row`]).
-#[derive(Debug, Clone, Copy)]
-pub(in crate::core_client) struct FoldSlot {
-    button: Rect,
-    leaf: Rect,
-}
-
 /// The left column's own separator before the dock is drawn: the split whose first child is the
 /// column and the share of it the column has.
 #[derive(Debug, Clone, Copy)]
@@ -84,36 +55,14 @@ pub(in crate::core_client) struct EdgeSplit {
     fraction: f32,
 }
 
-/// When the tabs of the left column's top bar reach the hide button's usual place, takes a row
-/// of its own at the top of the body of the tab being drawn, if that body is the one `slot`
-/// names. The tab bar reserves no room for the button and its tabs scroll and close under it,
-/// so the button goes under the bar instead, where nothing it could be over is.
-pub(in crate::core_client) fn reserve_fold_row(ui: &mut Ui, slot: Option<FoldSlot>) {
-    let Some(slot) = slot else {
-        return;
-    };
-    if !slot.leaf.contains(ui.max_rect().center()) {
-        return;
-    }
-    let reached = ui
-        .ctx()
-        .data(|data| data.get_temp::<TabRects>(tab_rects_id()))
-        .is_some_and(|tabs| crowded(&tabs, slot.button));
-    if !reached {
-        return;
-    }
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), FOLD_ROW), Sense::hover());
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(fold_row_id(), FoldRow(row)));
-}
-
-/// Whether a tab reaches `button`'s usual place, or the room kept round it.
+/// Whether a tab reaches `button`'s place, or the room kept round it.
 fn crowded(tabs: &TabRects, button: Rect) -> bool {
     tabs.0.iter().any(|tab| tab.intersects(button.expand(SP_1)))
 }
 
-/// The hide button's usual place in the column `column`: at the end of its top tab bar, inside
-/// it. A column too narrow to hold it and the tabs has none.
+/// The hide button's place in the column `column`: in the room every tab bar keeps at its end
+/// (`TAB_BAR_END_ROOM`), in the column's top bar, inside the column. A column too narrow to hold
+/// it and the tabs has none.
 fn fold_button_rect(column: Rect) -> Option<Rect> {
     if column.width() < 4.0 * FOLD_BUTTON {
         return None;
@@ -232,10 +181,7 @@ impl SidePanes {
     /// the rails from opening one (the drop targets stay uncovered); Esc closes them, and a
     /// click settles whether one stays open (inside) or goes (outside, while held).
     pub(in crate::core_client) fn begin_frame(&mut self, ctx: &Context, dock: &DockState<CoreTab>) {
-        ctx.data_mut(|data| {
-            data.remove_temp::<TabRects>(tab_rects_id());
-            data.remove_temp::<FoldRow>(fold_row_id());
-        });
+        ctx.data_mut(|data| data.remove_temp::<TabRects>(tab_rects_id()));
         let dragging = dock_tab_dragged(ctx, dock);
         self.ui.dragging = dragging;
         if dragging {
@@ -345,10 +291,10 @@ impl SidePanes {
     }
 
     /// The button that hides an open outer column, at the end of its top tab bar. Only a
-    /// column that can be folded has one. When the tabs reach the end of the bar the right
-    /// column's is left out, as the footer's button hides that column in any case; the left
-    /// column's has nothing else, so it moves to the row its tab body kept for it under the bar
-    /// (see [`reserve_fold_row`]) and is never over a tab.
+    /// column that can be folded has one. Every tab bar keeps `TAB_BAR_END_ROOM` free at its
+    /// end, so the left column's button, which has no other, is always in that room and never
+    /// over a tab. When the tabs reach the end of the bar the right column's is left out, as
+    /// the footer's button hides that column in any case.
     pub(in crate::core_client) fn show_fold_buttons(
         &self,
         ui: &mut Ui,
@@ -362,28 +308,17 @@ impl SidePanes {
             let Some(rect) = column_rect(dock, side) else {
                 continue;
             };
-            let Some(usual) = fold_button_rect(rect) else {
+            let Some(button) = fold_button_rect(rect) else {
                 continue;
             };
-            let row = ui
-                .ctx()
-                .data(|data| data.get_temp::<FoldRow>(fold_row_id()))
-                .filter(|_| side == Side::Left);
-            let reached = ui
-                .ctx()
-                .data(|data| data.get_temp::<TabRects>(tab_rects_id()))
-                .is_some_and(|tabs| crowded(&tabs, usual));
-            let button = match row {
-                Some(FoldRow(row)) => Rect::from_center_size(
-                    pos2(
-                        usual.center().x.min(row.max.x - FOLD_BUTTON / 2.0),
-                        row.center().y,
-                    ),
-                    usual.size(),
-                ),
-                None if reached => continue,
-                None => usual,
-            };
+            let reached = side == Side::Right
+                && ui
+                    .ctx()
+                    .data(|data| data.get_temp::<TabRects>(tab_rects_id()))
+                    .is_some_and(|tabs| crowded(&tabs, button));
+            if reached {
+                continue;
+            }
             let label = format!("Hide {} panels", side.name());
             let icon = match side {
                 Side::Left => icons::ARROW_LINE_LEFT,
@@ -402,19 +337,6 @@ impl SidePanes {
                 events.push(Event::Fold(side));
             }
         }
-    }
-
-    /// Where the left hide button goes and which leaf's body gives it a row when the tabs reach
-    /// it, from what the dock drew last. `None` when the column is folded or cannot be.
-    pub(in crate::core_client) fn fold_slot(&self, dock: &DockState<CoreTab>) -> Option<FoldSlot> {
-        let side = Side::Left;
-        if self.is_folded(side) || Self::can_fold(dock, side).is_err() {
-            return None;
-        }
-        let (column, _) = outer_column(dock, side);
-        let button = fold_button_rect(subtree_rect(dock, column)?)?;
-        let leaf = first_shown_leaf(dock, column)?;
-        Some(FoldSlot { button, leaf })
     }
 
     /// The split at the left column's own separator, before the dock is drawn; `None` when the
@@ -769,18 +691,6 @@ fn outer_column(dock: &DockState<CoreTab>, side: Side) -> (NodePath, Option<Node
 /// The rectangle of the outermost column at `side`, from what the dock drew last frame.
 fn column_rect(dock: &DockState<CoreTab>, side: Side) -> Option<Rect> {
     subtree_rect(dock, outer_column(dock, side).0)
-}
-
-/// The rectangle of the first leaf, from the top, of the column at `path` that is shown with a
-/// body: one the dock has not collapsed to its tab bar, with a tab to draw.
-fn first_shown_leaf(dock: &DockState<CoreTab>, path: NodePath) -> Option<Rect> {
-    match dock.node(path).ok()? {
-        Node::Leaf(leaf) => (!leaf.collapsed && !leaf.tabs.is_empty() && leaf.rect.is_positive())
-            .then_some(leaf.rect),
-        Node::Horizontal(_) | Node::Vertical(_) => first_shown_leaf(dock, child_path(path, true))
-            .or_else(|| first_shown_leaf(dock, child_path(path, false))),
-        Node::Empty => None,
-    }
 }
 
 fn subtree_rect(dock: &DockState<CoreTab>, path: NodePath) -> Option<Rect> {

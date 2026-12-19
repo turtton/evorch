@@ -2252,7 +2252,6 @@ impl CoreClientScreen {
                 subagents: &mut self.subagents,
                 fronts: &fronts,
                 closes: Vec::new(),
-                fold_slot: None,
             };
             // One column, or the page that says management is off (in either layout).
             if let Some(web) = self
@@ -2297,7 +2296,6 @@ impl CoreClientScreen {
                 }
                 self.side.apply(&mut self.dock, side_events.drain(..));
                 let dock_rect = ui.available_rect_before_wrap();
-                viewer.fold_slot = self.side.fold_slot(&self.dock);
                 let left_edge = side_panes::SidePanes::left_edge(&self.dock);
                 egui_dock::DockArea::new(&mut self.dock)
                     .id(egui::Id::unique(side_panes::DOCK_ID))
@@ -2313,7 +2311,6 @@ impl CoreClientScreen {
                     .show_fold_buttons(ui, &self.dock, &mut side_events);
                 self.side
                     .fold_on_narrowest_drag(ui.ctx(), &self.dock, left_edge, &mut side_events);
-                viewer.fold_slot = None;
                 self.side
                     .show_peeks(ui.ctx(), dock_rect, &mut viewer, &mut side_events);
                 let closes = std::mem::take(&mut viewer.closes);

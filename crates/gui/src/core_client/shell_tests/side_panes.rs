@@ -2,7 +2,7 @@
 use super::*;
 use crate::core_client::persistence::{self, ClientStateStore};
 use crate::core_client::side_panes::Side;
-use crate::theme::tokens::{TAB_GAP, TAB_HEIGHT};
+use crate::theme::tokens::{TAB_BAR_END_ROOM, TAB_GAP, TAB_HEIGHT};
 use egui::Key;
 use egui_kittest::kittest::NodeT;
 
@@ -866,28 +866,52 @@ fn narrowing_the_window_does_not_fold_the_column() {
     );
 }
 
+const CROWD: [CoreTab; 5] = [
+    CoreTab::Plan,
+    CoreTab::Questions,
+    CoreTab::Context,
+    CoreTab::Discord,
+    CoreTab::Inbox,
+];
+
+/// The left column: its top leaf's rectangle, from what the dock drew last.
+fn left_column(screen: &Screen) -> egui::Rect {
+    sidebar_edge(screen).0
+}
+
+/// Whether the hide button lies inside the room at the end of the column's top tab bar.
+fn in_the_bars_end_room(button: egui::Rect, column: egui::Rect) -> bool {
+    column.contains_rect(button)
+        && button.top() >= column.min.y
+        && button.bottom() <= column.min.y + LEFT_BAR
+        && button.left() >= column.right() - TAB_BAR_END_ROOM - 0.5
+}
+
+/// Collapses the leaves at `leaves` to their tab bars, as the collapse button of a leaf does.
+fn collapse_the_left_leaves(screen: &mut Screen, leaves: &[egui_dock::NodePath]) {
+    let dock = &mut screen.harness.state_mut().dock;
+    for path in leaves {
+        dock[path.surface][path.node].set_collapsed(true);
+    }
+}
+
 // Given: the left column's top tab bar with more tabs than fit in it, so that they reach the end
 //        of the bar
-// Then: the hide button is still drawn, inside the column, in a row of its own under the bar, over
-//       no tab; pressing it folds the column (nothing else of the left column does)
+// Then: the hide button is still drawn, at the end of that bar and inside the column, in the room
+//       every bar keeps free there; pressing it folds the column (nothing else of the left column
+//       does)
 #[test]
-fn the_left_hide_button_goes_under_the_bar_when_the_tabs_overflow_it() {
+fn the_left_hide_button_stays_at_the_end_of_the_bar_when_the_tabs_overflow_it() {
     let mut screen = screen_of_width(900.0);
-    crowd_the_left_bar(
-        &mut screen,
-        &[
-            CoreTab::Questions,
-            CoreTab::Plan,
-            CoreTab::Context,
-            CoreTab::Discord,
-            CoreTab::Inbox,
-        ],
-    );
+    crowd_the_left_bar(&mut screen, &CROWD);
     screen.harness.run_steps(4);
 
-    let (column, _) = sidebar_edge(&screen);
+    let column = left_column(&screen);
     let button = screen.harness.get_by_label("Hide left panels").rect();
-    assert!(column.contains_rect(button), "{button:?} in {column:?}");
+    assert!(
+        in_the_bars_end_room(button, column),
+        "{button:?} in {column:?}"
+    );
     let tabs: Vec<_> = screen
         .harness
         .get_all_by_label_contains(" tab")
@@ -897,15 +921,7 @@ fn the_left_hide_button_goes_under_the_bar_when_the_tabs_overflow_it() {
     assert!(tabs.len() >= 2, "the bar's tabs: {tabs:?}");
     assert!(
         tabs.iter().any(|tab| tab.right() > button.left()),
-        "the tabs reach where the button usually is: {tabs:?} {button:?}"
-    );
-    assert!(
-        button.top() >= column.min.y + LEFT_BAR - 1.0,
-        "the button is under the bar: {button:?} {column:?}"
-    );
-    assert!(
-        tabs.iter().all(|tab| !tab.intersects(button)),
-        "the button is over a tab: {button:?} {tabs:?}"
+        "the tabs overflow the bar: {tabs:?} {button:?}"
     );
     screen.capture("10-tabs-overflow-the-left-bar");
 
@@ -918,26 +934,18 @@ fn the_left_hide_button_goes_under_the_bar_when_the_tabs_overflow_it() {
 // Given: the left column's top tab bar crowded, a tab with a × last, and the bar scrolled as far
 //        to the end as it goes
 // Then: that tab's × and the hide button are both inside the column and over each other not at
-//       all; an ordinary click on the × closes that tab alone and leaves the column open and
-//       the other tabs where they were, and the hide button still folds the column
+//       all, the last tab ending where the room for the button begins; an ordinary click on the ×
+//       closes that tab alone and leaves the column open and the other tabs where they were, and
+//       the hide button still folds the column
 #[test]
 fn the_last_tabs_close_button_and_the_left_hide_button_do_not_overlap() {
     let mut screen = screen_of_width(900.0);
-    crowd_the_left_bar(
-        &mut screen,
-        &[
-            CoreTab::Questions,
-            CoreTab::Plan,
-            CoreTab::Context,
-            CoreTab::Discord,
-            CoreTab::Inbox,
-        ],
-    );
+    crowd_the_left_bar(&mut screen, &CROWD);
     screen.harness.run_steps(3);
     scroll_the_left_bar_to_the_end(&mut screen);
     screen.harness.run_steps(4);
 
-    let (column, _) = sidebar_edge(&screen);
+    let column = left_column(&screen);
     let last_tab = screen.harness.get_by_label_contains("Inbox").rect();
     let close = screen
         .harness
@@ -958,8 +966,8 @@ fn the_last_tabs_close_button_and_the_left_hide_button_do_not_overlap() {
     );
     assert!(!close.intersects(button), "{close:?} over {button:?}");
     assert!(
-        last_tab.right() <= column.right() + 0.5,
-        "the last tab is scrolled fully in: {last_tab:?} {column:?}"
+        last_tab.right() <= button.left() + 0.5,
+        "the last tab is scrolled fully in, short of the button: {last_tab:?} {button:?}"
     );
     screen.capture("11-last-tab-close-and-hide-left");
 
@@ -997,89 +1005,169 @@ fn the_last_tabs_close_button_and_the_left_hide_button_do_not_overlap() {
     );
 }
 
-// Given: a crowded left bar, with the hide button in its row under it
-// When: the tabs stop reaching the end of the bar (the others are closed)
-// Then: the button is back at the end of the bar and the row is gone
+// Given: the left column's top bar, empty of crowding
+// When: tabs are added until they overflow the bar, and then closed again
+// Then: the hide button is where it was all the time: it does not move for the tabs
 #[test]
-fn the_left_hide_button_returns_to_the_bar_when_the_tabs_fit_again() {
+fn the_left_hide_button_does_not_move_when_the_tabs_crowd_the_bar() {
     let mut screen = screen_of_width(900.0);
-    let bar_centre = |screen: &Screen| {
-        let (column, _) = sidebar_edge(screen);
-        let button = screen.harness.get_by_label("Hide left panels").rect();
-        (
-            button.center().y - column.min.y,
-            button.right() - column.right(),
-        )
-    };
-    let (y, x) = bar_centre(&screen);
-    assert!((y - LEFT_BAR / 2.0).abs() < 1.5 && x < 0.0, "{y} {x}");
-
-    crowd_the_left_bar(
-        &mut screen,
-        &[
-            CoreTab::Questions,
-            CoreTab::Plan,
-            CoreTab::Context,
-            CoreTab::Discord,
-        ],
+    let at = |screen: &Screen| screen.harness.get_by_label("Hide left panels").rect();
+    let before = at(&screen);
+    assert!(
+        in_the_bars_end_room(before, left_column(&screen)),
+        "{before:?}"
     );
+
+    crowd_the_left_bar(&mut screen, &CROWD);
     screen.harness.run_steps(4);
-    let (crowded, _) = bar_centre(&screen);
-    assert!(crowded > LEFT_BAR, "under the bar: {crowded}");
+    assert_eq!(at(&screen), before, "while the bar is crowded");
 
     {
         let dock = &mut screen.harness.state_mut().dock;
-        for tab in [
-            CoreTab::Questions,
-            CoreTab::Plan,
-            CoreTab::Context,
-            CoreTab::Discord,
-        ] {
+        for tab in CROWD {
             let path = dock.find_tab(&tab).expect("open");
             dock.remove_tab(path);
         }
     }
     screen.harness.run_steps(4);
-    let (y, _) = bar_centre(&screen);
-    assert!((y - LEFT_BAR / 2.0).abs() < 1.5, "back at the bar: {y}");
+    assert_eq!(at(&screen), before, "once the tabs fit again");
 }
 
 // Given: a crowded left bar
 // When: the leaf that holds it is collapsed to its tab bar by the dock's own button
-// Then: the hide button is still drawn, in the row of the next leaf's body, and folds the column
+// Then: the hide button is still drawn in that bar, at its end, and folds the column
 #[test]
 fn the_left_hide_button_stays_when_the_crowded_leaf_is_collapsed() {
     let mut screen = screen_of_width(900.0);
-    crowd_the_left_bar(
-        &mut screen,
-        &[
-            CoreTab::Questions,
-            CoreTab::Plan,
-            CoreTab::Context,
-            CoreTab::Discord,
-        ],
-    );
+    crowd_the_left_bar(&mut screen, &CROWD[..4]);
     screen.harness.run_steps(4);
-    {
-        let dock = &mut screen.harness.state_mut().dock;
-        let projects = dock.find_tab(&CoreTab::Projects).expect("open");
-        let path = projects.node_path();
-        dock[path.surface][path.node].set_collapsed(true);
-    }
+    let projects = screen
+        .harness
+        .state()
+        .dock
+        .find_tab(&CoreTab::Projects)
+        .expect("open")
+        .node_path();
+    collapse_the_left_leaves(&mut screen, &[projects]);
     screen.harness.run_steps(4);
 
-    let (bar, _) = sidebar_edge(&screen);
+    let bar = left_column(&screen);
     assert!(
         bar.height() < 2.0 * LEFT_BAR,
         "collapsed to its bar: {bar:?}"
     );
     let button = screen.harness.get_by_label("Hide left panels").rect();
-    assert!(
-        button.top() >= bar.bottom()
-            && button.left() >= bar.left()
-            && button.right() <= bar.right(),
-        "under the collapsed leaf, inside the column: {button:?} {bar:?}"
+    assert!(in_the_bars_end_room(button, bar), "{button:?} in {bar:?}");
+    screen.harness.get_by_label("Hide left panels").click();
+    screen.harness.run_steps(3);
+    assert!(folded(&screen, Side::Left));
+}
+
+// Given: a crowded left bar, and the leaf that holds it split into two, one above the other,
+//        with both collapsed to their tab bars and the leaf below them left open
+// Then: the hide button is still drawn at the end of the top bar, inside the column, and pressing
+//       it folds the column
+#[test]
+fn the_left_hide_button_stays_when_the_leaf_is_split_and_the_upper_leaves_collapse() {
+    let mut screen = screen_of_width(900.0);
+    crowd_the_left_bar(&mut screen, &CROWD[..4]);
+    screen.harness.run_steps(4);
+    let projects = screen
+        .harness
+        .state()
+        .dock
+        .find_tab(&CoreTab::Projects)
+        .expect("open")
+        .node_path();
+    let [upper, lower] = screen.harness.state_mut().dock[projects.surface].split_below(
+        projects.node,
+        0.5,
+        vec![CoreTab::Inbox],
     );
+    let path = |node| egui_dock::NodePath::new(projects.surface, node);
+    collapse_the_left_leaves(&mut screen, &[path(upper), path(lower)]);
+    screen.harness.run_steps(4);
+
+    let bar = left_column(&screen);
+    assert!(
+        bar.height() < 2.0 * LEFT_BAR,
+        "the upper leaf is a bar: {bar:?}"
+    );
+    let button = screen.harness.get_by_label("Hide left panels").rect();
+    assert!(in_the_bars_end_room(button, bar), "{button:?} in {bar:?}");
+    screen.capture("12-split-leaf-upper-leaves-collapsed");
+    screen.harness.get_by_label("Hide left panels").click();
+    screen.harness.run_steps(3);
+    assert!(folded(&screen, Side::Left));
+}
+
+// Given: every leaf of the left column collapsed to its tab bar
+// Then: the hide button is still drawn at the end of the column's top bar, and folds the column
+#[test]
+fn the_left_hide_button_stays_when_every_left_leaf_is_collapsed() {
+    let mut screen = screen_of_width(900.0);
+    let column = left_column(&screen);
+    let leaves: Vec<_> = {
+        let dock = &screen.harness.state().dock;
+        let surface = egui_dock::SurfaceIndex::main();
+        dock[surface]
+            .iter()
+            .enumerate()
+            .filter_map(|(node, content)| match content {
+                egui_dock::Node::Leaf(leaf) if leaf.rect.right() <= column.right() + 1.0 => Some(
+                    egui_dock::NodePath::new(surface, egui_dock::NodeIndex(node)),
+                ),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(leaves.len() >= 2, "the column's leaves: {leaves:?}");
+    collapse_the_left_leaves(&mut screen, &leaves);
+    screen.harness.run_steps(4);
+
+    let bar = left_column(&screen);
+    assert!(bar.height() < 2.0 * LEFT_BAR, "collapsed: {bar:?}");
+    let button = screen.harness.get_by_label("Hide left panels").rect();
+    assert!(in_the_bars_end_room(button, bar), "{button:?} in {bar:?}");
+    screen.harness.get_by_label("Hide left panels").click();
+    screen.harness.run_steps(3);
+    assert!(folded(&screen, Side::Left));
+}
+
+// Given: a crowded left bar
+// When: one of its tabs is moved to a window of its own with the menu's Eject
+// Then: the window has a tab bar with the room at its end as every bar does, and the hide button
+//       stays where it was in the column, one button only
+#[test]
+fn the_left_hide_button_stays_when_a_tab_is_moved_to_a_floating_pane() {
+    let mut screen = screen_of_width(900.0);
+    crowd_the_left_bar(&mut screen, &CROWD);
+    screen.harness.run_steps(4);
+    let before = screen.harness.get_by_label("Hide left panels").rect();
+
+    screen.harness.get_by_label("Plan tab").click_secondary();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Eject").click();
+    screen.harness.run_steps(4);
+
+    let path = screen
+        .harness
+        .state()
+        .dock
+        .find_tab(&CoreTab::Plan)
+        .expect("open");
+    assert!(!path.surface.is_main(), "Plan is in a window");
+    assert_eq!(
+        screen.harness.get_all_by_label("Hide left panels").count(),
+        1
+    );
+    let button = screen.harness.get_by_label("Hide left panels").rect();
+    assert_eq!(button, before, "the button did not move");
+    assert!(
+        in_the_bars_end_room(button, left_column(&screen)),
+        "{button:?}"
+    );
+    screen.capture("13-tab-ejected-from-the-left-bar");
     screen.harness.get_by_label("Hide left panels").click();
     screen.harness.run_steps(3);
     assert!(folded(&screen, Side::Left));
