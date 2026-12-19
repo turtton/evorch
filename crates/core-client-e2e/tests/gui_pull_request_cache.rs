@@ -373,6 +373,10 @@ fn saved_input(db: &Path, run: &str) -> (String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn pull_request_operations_from_the_window_and_one_auto_fix_notice_keep_the_wire_prefix() {
     scenario(false).await;
 }
@@ -380,6 +384,10 @@ async fn pull_request_operations_from_the_window_and_one_auto_fix_notice_keep_th
 /// The same conversation with the global automatic switch off: the only notice is the manual
 /// one the person asks for, sent twice under one operation id.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_manual_notice_asked_for_twice_from_the_window_keeps_the_wire_prefix() {
     scenario(true).await;
 }

@@ -279,6 +279,10 @@ impl Rig {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
     let mut rig = launch(CONFIG).await;
     until(&mut rig.window, |w| !profiles(w).is_empty()).await;
@@ -384,6 +388,10 @@ async fn answer_next(rig: &mut Rig, expected: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn hosted_gateway_quotas_follow_each_profile_switch_in_footer_and_usage() {
     let mut rig = launch(GATEWAYS).await;
     // Both profiles are acquired independently, and nothing needs a Codex profile or history.
@@ -482,6 +490,10 @@ async fn both_ready(rig: &mut Rig) {
 // When: OpenCode Go alone is switched off
 // Then: its chip and its Usage rows go and the other profile's stay, with no new fetch
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn switching_opencode_go_off_alone_leaves_neuralwatt_in_footer_and_usage() {
     let mut rig = launch(GATEWAYS).await;
     both_ready(&mut rig).await;
@@ -504,6 +516,10 @@ async fn switching_opencode_go_off_alone_leaves_neuralwatt_in_footer_and_usage()
 // Then: the old answer is refused (nobody is left to take it), the profile shows as loading
 //       in footer and Usage, and only the answer to the new fetch fills it in
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_reply_that_arrives_after_the_profile_went_off_is_never_shown() {
     let mut rig = launch(GATEWAYS).await;
     until(&mut rig.window, |w| profiles(w).len() == 2).await;
@@ -561,6 +577,10 @@ async fn a_reply_that_arrives_after_the_profile_went_off_is_never_shown() {
 // Then: footer and Usage keep the last value and mark it stale; switching the profile off
 //       then removes it from both
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_failed_refresh_keeps_the_last_gateway_value_marked_stale() {
     let mut rig = launch(GATEWAYS).await;
     both_ready(&mut rig).await;
@@ -622,6 +642,10 @@ fn routing_state(window: &Window) -> Option<QuotaRoutingState> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_stop_rule_reaches_the_footer_and_follows_the_applied_configuration() {
     // Given: a profile with a 90% stop rule at startup, which nobody asked the quota of
     let mut rig = launch(&format!("{CONFIG}\nstop_at_quota_used_percent = 90\n")).await;

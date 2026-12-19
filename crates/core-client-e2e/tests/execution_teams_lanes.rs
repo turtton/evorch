@@ -2263,6 +2263,10 @@ enabled = false
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reconnect_and_a_failure()
  {
     let world = start_with_config(Some(LEARNING_CONFIG)).await;
@@ -2379,6 +2383,10 @@ async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reco
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_boundary_learning_stage_follows_its_job_from_extracting_to_done_without_being_asked() {
     let world = start_with_config(Some(LEARNING_CONFIG)).await;
     let source = world.lead.to_string();
