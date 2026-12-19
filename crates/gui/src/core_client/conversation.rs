@@ -313,8 +313,8 @@ impl ConversationIo<'_> {
 
 /// What the areas draw into the conversation: the execution feature's goal and plan band
 /// above the composer, the lanes feature's card of a lane thread under the header, and the
-/// pull requests feature's bar above the composer. Each is drawn only for the thread it was
-/// read for.
+/// pull requests feature's chips and drawer, which live in that same band. Each is drawn only
+/// for the thread it was read for.
 pub struct Bands<'a> {
     pub band: Option<ExecutionBand<'a>>,
     pub lane: Option<(&'a ThreadId, LaneCardView<'a>)>,
@@ -625,20 +625,11 @@ pub fn show(
                 }
             }
             let band = band.filter(|band| band.thread == &thread);
-            let band_shown = progress_shown(io, &thread, band, &queue) || btw.is_some();
-            // With questions open the band leaves them their share of the conversation
-            // (`DOCK_MAX`), and when there is not that much room it still leaves them
-            // `DOCK_MIN` and keeps at most half of what remains; what does not fit scrolls
-            // inside it. Its scroll area is there either way, so the goal's expanded state does
-            // not depend on a question being open.
+            let pull_request = pull_request.filter(|bar| bar.thread == &thread);
+            let band_shown = progress_shown(io, &thread, band, &queue, pull_request.is_some())
+                || btw.is_some();
             let remaining = ui.available_height();
-            let band_room = if questions.is_empty() {
-                remaining
-            } else {
-                let share = |part: f32| remaining - conversation_height * part;
-                share(questions::card::DOCK_MAX)
-                    .max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
-            };
+            let band_room = band_room_of(remaining, conversation_height, !questions.is_empty());
             let band_room = if lane_question_row {
                 band_room.min(remaining - TOUCH_TARGET)
             } else {
@@ -661,7 +652,18 @@ pub fn show(
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                progress(ui, io, &thread, band, &queue, details_max, effects);
+                                let progress_room = ProgressRoom {
+                                    details_max,
+                                    pull_requests: pull_request_room(band_room),
+                                };
+                                progress(
+                                    ui,
+                                    io,
+                                    &thread,
+                                    (band, &queue, pull_request.as_ref()),
+                                    progress_room,
+                                    effects,
+                                );
                                 if let Some(card) = &btw
                                     && let Some(btw::BtwChoice::Close) =
                                         btw::btw_card(ui, card, io.link_base, details_max)
@@ -740,12 +742,6 @@ pub fn show(
                     };
                     questions::card::dock(ui, &mut pane.questions, &view, &questions, &room, effects);
                 });
-            }
-            // The bar sits above the composer, as in the embedded workbench.
-            if let Some(bar) = pull_request.filter(|bar| bar.thread == &thread)
-                && let Some(choice) = pull_request_widgets::bar(ui, &bar.view, conversation_height)
-            {
-                effects.push(Effect::PullRequest(bar.action(choice)));
             }
             if compact_lane {
                 open.store(ui, disclosure_id);
@@ -1600,15 +1596,47 @@ fn approval_card(
     });
 }
 
-/// The queued follow-ups, the goal and the plan of `thread` in one band above
-/// the composer, as the embedded workbench draws them.
+/// With questions open the band leaves them their share of the conversation (`DOCK_MAX`),
+/// and when there is not that much room it still leaves them `DOCK_MIN` and keeps at most
+/// half of what remains; what does not fit scrolls inside it. Its scroll area is there
+/// either way, so the goal's expanded state does not depend on a question being open.
+/// `remaining` is the height left for the band, the questions and the conversation log.
+fn band_room_of(remaining: f32, conversation_height: f32, questions_open: bool) -> f32 {
+    if !questions_open {
+        return remaining;
+    }
+    let share = |part: f32| remaining - conversation_height * part;
+    share(questions::card::DOCK_MAX).max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
+}
+
+/// The most the pull requests' drawer may add up to in a band of `band_room`: what the
+/// question dock left the band (already out of `band_room`), less the band's top margin and
+/// what the conversation log keeps.
+fn pull_request_room(band_room: f32) -> f32 {
+    (band_room - SP_1 - pull_request_widgets::LOG_MIN_HEIGHT).max(0.0)
+}
+
+/// What the band is given to fit in.
+#[derive(Clone, Copy)]
+struct ProgressRoom {
+    /// The tallest the goal's expanded details grow.
+    details_max: f32,
+    /// What the pull requests' drawer may take (see [`pull_request_room`]).
+    pull_requests: f32,
+}
+
+/// The queued follow-ups, the goal, the plan and the pull requests of `thread` in one band
+/// above the composer.
 fn progress(
     ui: &mut Ui,
     io: &ConversationIo<'_>,
     thread: &ThreadId,
-    band: Option<ExecutionBand<'_>>,
-    queue_view: &QueueView,
-    details_max: f32,
+    (band, queue_view, pull_request): (
+        Option<ExecutionBand<'_>>,
+        &QueueView,
+        Option<&PullRequestBar<'_>>,
+    ),
+    room: ProgressRoom,
     effects: &mut Vec<Effect>,
 ) {
     let cache = io.cache;
@@ -1624,29 +1652,39 @@ fn progress(
         thread.as_str(),
         goal.as_ref(),
         queue,
-        details_max,
+        room.details_max,
         band.map(|band| band.plan),
+        pull_request.map(|bar| pull_request_widgets::PullRequestBand {
+            view: &bar.view,
+            room: room.pull_requests,
+        }),
     );
     effects.extend(output.queue_action);
     effects.extend(output.action.map(Effect::Goal));
     if output.open_plan {
         effects.push(Effect::Open(CoreTab::Plan));
     }
+    if let (Some(bar), Some(choice)) = (pull_request, output.pull_request) {
+        effects.push(Effect::PullRequest(bar.action(choice)));
+    }
 }
 
-/// Whether the band has a queue row, a goal, a plan row to draw.
+/// Whether the band has a queue row, a goal, a plan row or pull requests to draw.
 fn progress_shown(
     io: &ConversationIo<'_>,
     thread: &ThreadId,
     band: Option<ExecutionBand<'_>>,
     queue_view: &QueueView,
+    pull_requests: bool,
 ) -> bool {
-    queue_visible(
-        io.cache,
-        thread,
-        queue_view,
-        &queued_receipts(io.cache, thread),
-    ) || band.is_some_and(|band| band.goal.is_some() || band.plan.has_row())
+    pull_requests
+        || queue_visible(
+            io.cache,
+            thread,
+            queue_view,
+            &queued_receipts(io.cache, thread),
+        )
+        || band.is_some_and(|band| band.goal.is_some() || band.plan.has_row())
 }
 
 fn queue_visible(
@@ -1849,6 +1887,28 @@ mod tests {
             cache.runs.insert((*id).into(), run);
         }
         cache
+    }
+
+    // Given: 700 points left for the band, the question dock and the log, of a conversation 800 high
+    // When: the room of the pull requests' drawer is made, without and with questions open
+    // Then: the dock's share (`DOCK_MAX` of the conversation) is taken first, then the log's
+    // least and the band's margin; with too little room the dock keeps `DOCK_MIN`, and the room
+    // is never negative
+    #[test]
+    fn the_drawers_room_leaves_the_dock_its_share_first_and_the_log_its_least_after_it() {
+        let log = pull_request_widgets::LOG_MIN_HEIGHT;
+        let without = band_room_of(700.0, 800.0, false);
+        assert_eq!(without, 700.0);
+        assert_eq!(pull_request_room(without), 700.0 - SP_1 - log);
+
+        let dock = 800.0 * questions::card::DOCK_MAX;
+        let with = band_room_of(700.0, 800.0, true);
+        assert_eq!(with, 700.0 - dock);
+        assert_eq!(pull_request_room(with), 700.0 - dock - SP_1 - log);
+
+        let cramped = band_room_of(300.0, 800.0, true);
+        assert_eq!(cramped, 300.0 - 800.0 * questions::card::DOCK_MIN);
+        assert_eq!(pull_request_room(cramped), 0.0, "never negative");
     }
 
     #[test]

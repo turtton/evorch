@@ -48,27 +48,35 @@ row's spinner takes its slot, so Pin stays in place.
 Thread titles open a right-click menu with Copy thread ID / Copy thread title. With `[pull_requests] enabled` it also offers
 "Link PR…", a small dialog taking a URL or `owner/repo#N` that warns (never blocks) when the
 pull request's repository is not the project's origin.
-A thread linked to a pull request (ADR 0043) shows a PR bar directly above the composer, also
-in a subagent's transcript, and a badge on its row: `#12` and a glyph (check, cross, filled
-circle for running) or the word `merged`; colour is never the only signal and merged is
-`MERGED_FG`. The bar's collapsed line holds
-the number, state icon and word, the CI summary (`CI failing 2/5`), a status when this window
-does not poll the thread (`Not tracked in this window · last fetched 5m 12s ago`), stale or
-failed, and the head branch. Expanded it grows upward to at most 40% of the conversation area
-and has three tabs (the card of ADR 0043, shared by the bar and the Pull requests tab): the
-Overview (the default) draws the pull request description as Markdown, Checks lists failed
-checks one by one with passes on one line, and Details holds the branches, head, local HEAD
-and fetch time. Above the tabs stay the repository, the title, the review decision and, when
-they hold, the status lines and any local-checkout mismatch. The tab content is a viewport of
-one height (about 120pt) that scrolls inside, so switching never moves the controls; lines
-wrap at the card's width and a wide table or code line scrolls sideways inside the viewport.
-Below 640pt the summary line and the controls wrap, as in the Pull requests tab. The chosen
+A thread linked to a pull request (ADR 0043) shows its pull requests in the progress band above
+the composer, also in a subagent's transcript, and a badge on its row: `#12` and a glyph (check,
+cross, filled circle for running) or the word `merged`; colour is never the only signal and
+merged is `MERGED_FG`. Under the queue and goal rows the band's last row is the plan row; the
+pull requests' chips sit at its right end, from the first link on, newest first, one per link:
+`#12` and the CI glyph of every open pull request (a failing one is red, bold and says
+`failing`, and shows a ring while it is the shown one), the word of a merged or closed one,
+`auto` for a link the core made. A dotted line joins the plan to the chips (red while one
+fails), and "+" (Link another PR) follows the chips; only the chips scroll sideways. A thread
+with pull requests and no plan has a "Pull requests" row instead. Pressing the shown chip
+opens or closes the drawer; pressing another shows that pull request and opens it. The drawer
+sits above the plan row and has three tabs (the card of ADR 0043, shared with the Pull requests
+tab): a handle on its top edge; the number, state, CI summary, statuses and title; the
+repository, review and last fetch; the controls (Auto fix, Send to agent, Reset count, Refresh,
+Unlink) with the tabs Overview (the default, the description as Markdown), Checks (failed checks
+one by one, passes on one line) and Details (branches, head, local HEAD and fetch time); for a
+failing pull request a red line naming the failed checks; the local-checkout mismatch; and the
+description area, one height for every tab (120pt at first, at least 64, at most what leaves the
+conversation log 96pt once the question dock's share is taken) that scrolls inside. The handle
+sets that height by dragging (up grows), double click (back to 120) or the keyboard (arrows
+16pt, with Shift 48pt, Home and End; a splitter named "Resize description" for assistive
+technology); the height is one value for the window, held in memory only. Below 640pt the
+summary line and the controls wrap, as in the Pull requests tab. The chosen
 tab is the window's own (no command), kept per thread, and starts again on the Overview for
 another link. The description is third-party text drawn passively: images and raw HTML are
 never drawn or loaded, a link opens only on a click and only when it is an absolute http(s)
-address. The Refresh and Unlink row stays fixed. Unlink is the only way out and there is no
-Link… on the bar. A move into CI failure expands the bar once, on the Checks tab; a bar the
-person closed stays closed. Success is never drawn
+address. Unlink is the only way out and there is no
+Link… on the drawer. A move into CI failure opens the drawer once, on the Checks tab; a drawer
+the person closed stays closed. Success is never drawn
 for no checks, a partial list, an unknown state or a failed fetch. No trust-boundary note is
 shown; mismatch, fetch failure and not-signed-in are. A `gh pr create` output gets a chip
 under its card (`owner/repo#N`, Link PR / Ignore) that becomes one linked line. CI failed and

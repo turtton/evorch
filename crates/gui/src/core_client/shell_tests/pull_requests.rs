@@ -142,6 +142,17 @@ impl Screen {
         read: &dyn Fn(&ThreadId) -> ThreadPullRequest,
         reply_to_command: CommandAnswer<'_>,
     ) -> Vec<PullRequestsCommand> {
+        self.settle_reading(read, reply_to_command, false)
+    }
+
+    /// Answers what the pull requests ask, and with `plan` also the goal and plan reads of the
+    /// execution feature from the band fixture (a goal, a plan half done, a question).
+    fn settle_reading(
+        &mut self,
+        read: &dyn Fn(&ThreadId) -> ThreadPullRequest,
+        reply_to_command: CommandAnswer<'_>,
+        plan: bool,
+    ) -> Vec<PullRequestsCommand> {
         let mut commands = Vec::new();
         for _ in 0..16 {
             self.harness.run_steps(1);
@@ -168,6 +179,12 @@ impl Screen {
                         commands.push(command);
                         match reply {
                             Some(reply) => reply,
+                            None => continue,
+                        }
+                    }
+                    FeatureRequest::Query(Query::Execution(query)) if plan => {
+                        match super::progress_band::reply(&query) {
+                            Some(answer) => FeatureReply::Query(Ok(QueryReply::Execution(answer))),
                             None => continue,
                         }
                     }
@@ -224,22 +241,27 @@ impl Screen {
 
 // Given: thr-1, selected, links o/r#7 whose test check failed
 // When: the conversation is drawn, its bar expanded, and Refresh pressed
-// Then: the bar above the composer names the pull request, its state and CI, expands
-//       into its tabs locally (nothing is sent: the Overview first, the facts on Details,
-//       the checks on Checks), and Refresh asks the core to fetch thr-1's pull request
+// Then: the band above the composer holds the chip of the pull request (and no controls) until
+//       the chip is pressed; its drawer then names the pull request, its state and CI,
+//       expands into its tabs locally (nothing is sent: the Overview first, the facts on
+//       Details, the checks on Checks), and Refresh asks the core to fetch thr-1's pull request
 #[test]
 fn a_linked_threads_conversation_draws_its_bar_and_refreshes_it_through_the_core() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
+    assert!(screen.settle_pull_requests().is_empty());
+    screen.harness.get_by_label("o/r#7: failing");
+    assert!(screen.harness.query_by_label("Unlink").is_none());
+    assert!(screen.harness.query_by_label("CI failing 1/2").is_none());
+    screen.harness.get_by_label("o/r#7: failing").click();
     assert!(screen.settle_pull_requests().is_empty());
     screen.harness.get_by_label("#7");
     screen.harness.get_by_label("Open");
     screen.harness.get_by_label("CI failing 1/2");
     screen.harness.get_by_label("Unlink");
-    assert!(screen.harness.query_by_label("main ← fix/login").is_none());
-    screen.harness.get_by_label("Expand pull request").click();
-    assert!(screen.settle_pull_requests().is_empty());
-    screen.harness.get_by_label("Collapse pull request");
     screen.harness.get_by_label("Honour the redirect target.");
+    screen
+        .harness
+        .get_by_label_contains("see the Checks tab for details");
     assert!(screen.harness.query_by_label("main ← fix/login").is_none());
     screen.harness.get_by_label("Details").click();
     assert!(screen.settle_pull_requests().is_empty());
@@ -257,20 +279,20 @@ fn a_linked_threads_conversation_draws_its_bar_and_refreshes_it_through_the_core
 }
 
 // Given: thr-1's bar, collapsed
-// When: it is expanded and then collapsed again
-// Then: collapsing hands the details' height back, so the bar's summary row returns to where
-//       it was (to the pixel grid: the panel snaps its rect to whole pixels) instead of
-//       staying as tall as the expanded bar
+// When: its chip is pressed (the drawer opens) and pressed again
+// Then: closing hands the drawer's height back, so the pull request row returns to where it
+//       was (to the pixel grid: the panel snaps its rect to whole pixels) instead of
+//       staying as tall as the open drawer
 #[test]
-fn collapsing_the_bar_gives_back_the_height_its_details_took() {
+fn closing_the_drawer_gives_back_the_height_it_took() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle_pull_requests();
     let top = |screen: &Screen, label: &str| screen.harness.get_by_label(label).rect().min.y;
-    let collapsed = top(&screen, "Expand pull request");
-    screen.harness.get_by_label("Expand pull request").click();
+    let closed = top(&screen, "Pull requests");
+    screen.harness.get_by_label("o/r#7: failing").click();
     screen.settle_pull_requests();
-    assert!(top(&screen, "Honour the redirect target.") < collapsed - 20.0);
-    screen.harness.get_by_label("Collapse pull request").click();
+    assert!(top(&screen, "Honour the redirect target.") < closed - 20.0);
+    screen.harness.get_by_label("o/r#7: failing").click();
     screen.settle_pull_requests();
     assert!(
         screen
@@ -278,20 +300,22 @@ fn collapsing_the_bar_gives_back_the_height_its_details_took() {
             .query_by_label("Honour the redirect target.")
             .is_none()
     );
-    let restored = top(&screen, "Expand pull request");
+    let restored = top(&screen, "Pull requests");
     assert!(
-        (restored - collapsed).abs() <= 1.5,
-        "summary row at {restored}, was at {collapsed}"
+        (restored - closed).abs() <= 1.5,
+        "pull request row at {restored}, was at {closed}"
     );
 }
 
-// Given: thr-1's bar, with auto fix off and the failing head pushed by the agent
+// Given: thr-1's drawer, with auto fix off and the failing head pushed by the agent
 // When: Unlink, Send to agent or the Auto fix checkbox is pressed
 // Then: each sends its one command, quoting the revisions and head the core gave
 #[test]
 fn the_bars_actions_send_their_commands_with_the_revisions_read() {
     for label in ["Unlink", "Send to agent", "Auto fix"] {
         let mut screen = screen(egui::vec2(1440.0, 900.0));
+        screen.settle_pull_requests();
+        screen.harness.get_by_label("o/r#7: failing").click();
         screen.settle_pull_requests();
         assert!(
             label == "Auto fix" || screen.button_enabled(label),
@@ -612,4 +636,127 @@ fn thirty_linked_pull_requests_keep_the_bar_to_one_row_of_chips() {
     screen.settle_pull_requests_reading(&many, &|_| None);
     screen.harness.get_by_label("Link another PR");
     screen.capture_with_the_pointer_away("many");
+}
+
+/// `read` with every check of the pull request the core shows first passing.
+fn passing_read(mut read: ThreadPullRequest) -> ThreadPullRequest {
+    if let Some(snapshot) = read
+        .focus
+        .as_mut()
+        .and_then(|focus| focus.snapshot.as_mut())
+        .and_then(|snapshot| snapshot.facts.as_mut())
+    {
+        snapshot.checks = vec![check("lint", "success"), check("test", "success")];
+    }
+    for summary in &mut read.links {
+        if summary.checks == Some(ChecksVerdict::Failing) {
+            summary.checks = Some(ChecksVerdict::Passing);
+        }
+    }
+    read
+}
+
+fn facts_changed() -> workbench_protocol::events::UiEvent {
+    use workbench_protocol::namespaces::pull_requests::{PullRequestChange, PullRequestsEvent};
+    workbench_protocol::events::UiEvent::PullRequests(PullRequestsEvent::PullRequestChanged {
+        thread: ThreadId::new(LINKED).unwrap(),
+        pull_request: PullRequestRef {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repository: "o/r".into(),
+            number: 7,
+        },
+        change: PullRequestChange::FactsChanged,
+        link_revision: Revision(4),
+        transition_seq: Sequence(2),
+        notifications: vec![],
+    })
+}
+
+// Given: `EVORCH_CORE_CLIENT_CAPTURE` names a file (otherwise nothing is done)
+// When: the band is drawn with no pull request, with one expanded, with three of which the
+// older one turns failing (so its drawer opens by itself), with no plan, at a narrow window and
+// as the Web's phone column
+// Then: each frame is saved with `-band-<scene>` on the stem, for a person to look at
+#[test]
+fn band_captures() {
+    if std::env::var("EVORCH_CORE_CLIENT_CAPTURE").is_err() {
+        return;
+    }
+    let none = |_: &PullRequestsCommand| None;
+    let desktop = egui::vec2(1440.0, 900.0);
+
+    let mut scene = screen(desktop);
+    scene.settle_reading(&|thread| read_of(thread, false), &none, true);
+    scene.capture_with_the_pointer_away("band-pr0");
+
+    let mut scene = screen(desktop);
+    scene.settle_reading(
+        &|thread| read_of(thread, thread.as_str() == LINKED),
+        &none,
+        true,
+    );
+    scene.capture_with_the_pointer_away("band-pr1-closed");
+    scene.harness.get_by_label("o/r#7: failing").click();
+    scene.settle_reading(
+        &|thread| read_of(thread, thread.as_str() == LINKED),
+        &none,
+        true,
+    );
+    scene.capture_with_the_pointer_away("band-pr1-open");
+
+    let mut scene = screen(desktop);
+    let failing_now = std::cell::Cell::new(false);
+    let three = |thread: &ThreadId| {
+        let read = read_of_three(thread);
+        if failing_now.get() {
+            read
+        } else {
+            passing_read(read)
+        }
+    };
+    scene.settle_reading(&three, &none, true);
+    scene.capture_with_the_pointer_away("band-pr3-passing");
+    failing_now.set(true);
+    scene
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&facts_changed());
+    scene.settle_reading(&three, &none, true);
+    scene.capture_with_the_pointer_away("band-pr3-failing-opened");
+
+    let mut scene = screen(desktop);
+    scene.settle_pull_requests();
+    scene.harness.get_by_label("o/r#7: failing").click();
+    scene.settle_pull_requests();
+    scene.capture_with_the_pointer_away("band-noplan-open");
+
+    let mut scene = screen(egui::vec2(760.0, 820.0));
+    scene.settle_reading(&|thread| read_of_three(thread), &none, true);
+    scene.harness.get_by_label("o/r#7: failing").click();
+    scene.settle_reading(&|thread| read_of_three(thread), &none, true);
+    scene.capture_with_the_pointer_away("band-narrow");
+
+    let phone = egui::vec2(390.0, 844.0);
+    let mut scene = super::web_shell::web_screen(
+        phone,
+        crate::core_client::web_shell::WebShell::default().with_route(
+            crate::core_client::web_shell::Route::Conversation(ThreadId::new(LINKED).unwrap()),
+        ),
+    );
+    scene.settle_reading(
+        &|thread| read_of(thread, thread.as_str() == LINKED),
+        &none,
+        true,
+    );
+    scene.capture_with_the_pointer_away("band-compact-closed");
+    scene.harness.get_by_label("o/r#7: failing").click();
+    scene.settle_reading(
+        &|thread| read_of(thread, thread.as_str() == LINKED),
+        &none,
+        true,
+    );
+    scene.capture_with_the_pointer_away("band-compact-open");
 }

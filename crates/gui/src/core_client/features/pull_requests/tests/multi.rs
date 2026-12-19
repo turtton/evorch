@@ -55,18 +55,14 @@ fn labelled_containing<S>(screen: &Harness<'static, S>, text: &str) -> usize {
     screen.query_all_by_label_contains(text).count()
 }
 
-// Given: a thread with one link, then with two / When: the bar is drawn / Then: one link keeps
-// today's bar with a "+", two draw a chip each (CI only on the newest and the shown one) and
-// the "+"
+// Given: a thread with one link, then with several / When: the row is drawn / Then: one link
+// already has its chip, and every open pull request shows its CI glyph (a failing one too, the
+// one that is neither the newest nor shown), then the "+" always
 #[test]
-fn the_bar_adds_chips_from_two_links_and_a_plus_always() {
+fn the_row_draws_a_chip_from_one_link_with_the_ci_of_every_open_one_and_a_plus_always() {
     let one = drawn_bar(view(true), false);
     one.get_by_label("Link another PR");
-    assert_eq!(
-        labelled_containing(&one, "o/r#7"),
-        0,
-        "no chips for one link"
-    );
+    one.get_by_label("o/r#7: passing");
 
     let three = multi(
         &[
@@ -94,11 +90,30 @@ fn the_bar_adds_chips_from_two_links_and_a_plus_always() {
     let harness = drawn_bar(four, false);
     harness.get_by_label("o/r#10: passing");
     harness.get_by_label("o/r#7: passing");
-    harness.get_by_label("o/r#9");
+    harness.get_by_label("o/r#9: failing");
+    let order: Vec<_> = harness
+        .query_all_by_role(egui::accesskit::Role::Button)
+        .filter_map(|node| node.accesskit_node().label().map(|label| label.to_string()))
+        .filter(|label| label.starts_with("o/r#"))
+        .collect();
     assert_eq!(
-        labelled_containing(&harness, "o/r#9:"),
+        order,
+        [
+            "o/r#10: passing",
+            "o/r#9: failing",
+            "o/r#8: merged",
+            "o/r#7: passing"
+        ],
+        "newest first, a failing one is not moved to the front"
+    );
+
+    let not_fetched = multi(&[(8, B, None), (7, A, Some(open_snapshot(false)))], A);
+    let harness = drawn_bar(not_fetched, false);
+    harness.get_by_label("o/r#8");
+    assert_eq!(
+        labelled_containing(&harness, "o/r#8:"),
         0,
-        "an open pull request that is neither the newest nor shown is only a number"
+        "a pull request that was not fetched has no glyph to show"
     );
 }
 
@@ -448,7 +463,6 @@ fn bar_in_column(shown: ThreadPullRequest, width: f32) -> (Harness<'static>, Lef
                 &shown,
                 view::BarShape {
                     expanded: false,
-                    collapsible: true,
                     switch: true,
                     actions_enabled: true,
                     now_ns: now_ns(),
@@ -456,7 +470,7 @@ fn bar_in_column(shown: ThreadPullRequest, width: f32) -> (Harness<'static>, Lef
                 },
             )
             .expect("a linked thread has a bar");
-            if let Some(choice) = widgets::bar(ui, &bar, 600.0) {
+            if let Some(choice) = band_bar(ui, &bar, 600.0) {
                 pressed_in.set(Some(choice));
             }
             left_in.set(ui.available_height());
@@ -473,25 +487,19 @@ fn many_links(count: u64) -> ThreadPullRequest {
     multi(&links, 1 + 1)
 }
 
-const SCROLL_BAR_ALLOWANCE: f32 = 8.0;
-
-// Given: two links, then forty, in a narrow column / When: the bar is drawn / Then: the bar is as
+// Given: two links, then forty, in a narrow column / When: the row is drawn / Then: the row is as
 // tall with forty chips as with two (the chips scroll sideways, none wraps into more rows), so
-// the conversation keeps its height, and the "+" and the other controls are still drawn
+// the conversation keeps its height, and the "+" is still drawn and pressable
 #[test]
 fn many_chips_do_not_take_the_height_of_the_conversation() {
     let (_two, two_left, _) = bar_in_column(many_links(2), 360.0);
     let (many, many_left, pressed) = bar_in_column(many_links(40), 360.0);
     assert!(many_left.get() > 300.0, "the conversation keeps its room");
-    assert!(
-        (two_left.get() - many_left.get()).abs() <= SCROLL_BAR_ALLOWANCE,
-        "forty chips take no more height than two, but a scroll bar: {} against {}",
+    assert_eq!(
+        two_left.get(),
         many_left.get(),
-        two_left.get()
+        "forty chips take no more height than two"
     );
-    for label in ["Refresh", "Unlink"] {
-        many.get_by_label(label);
-    }
     let mut many = many;
     many.get_by_label("Link another PR").click();
     many.run_steps(2);

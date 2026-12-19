@@ -208,23 +208,14 @@ pub(crate) fn tab_rows(view: &ThreadPullRequest) -> Vec<TabRow> {
         .collect()
 }
 
-/// The chips of the bar's switch. A merged or closed pull request shows its state; an open
-/// one shows its CI glyph only when it is the newest or the one shown, so a long row of chips
-/// stays a row of numbers.
+/// The chips of the pull request row, newest first. A merged or closed pull request shows its
+/// state, an open one its CI glyph (so a failing one is seen whichever it is), and one whose
+/// facts were not fetched yet only its number.
 fn chips(view: &ThreadPullRequest) -> Vec<LinkChip> {
-    let shown = focus_revision(view);
     view.links
         .iter()
-        .enumerate()
-        .map(|(index, summary)| {
-            let glyph = match summary.state {
-                None => None,
-                Some(PullRequestState::Open) => (index == 0
-                    || shown == Some(summary.link.link_revision))
-                .then(|| summary_glyph(summary))
-                .flatten(),
-                Some(_) => summary_glyph(summary),
-            };
+        .map(|summary| {
+            let glyph = summary.state.and_then(|_| summary_glyph(summary));
             LinkChip {
                 revision: summary.link.link_revision.get(),
                 number: summary.link.pull_request.number,
@@ -273,7 +264,6 @@ pub(crate) fn controls(view: &ThreadPullRequest, now_ns: i64) -> Option<AutoFixC
 
 pub(crate) struct BarShape {
     pub expanded: bool,
-    pub collapsible: bool,
     /// Whether the bar switches between the thread's links (chips and "+"). The Pull requests
     /// tab lists them itself.
     pub switch: bool,
@@ -331,7 +321,6 @@ pub(crate) fn bar_view(view: &ThreadPullRequest, shape: BarShape) -> Option<BarV
         }),
         auto_fix: controls(view, shape.now_ns),
         expanded: shape.expanded,
-        collapsible: shape.collapsible,
         now_ns: shape.now_ns,
         actions_enabled: shape.actions_enabled,
     })
