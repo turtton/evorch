@@ -25,6 +25,8 @@ mod in_flight;
 mod module_fix_delegate;
 #[path = "module_fix_delegate_fixture/mod.rs"]
 mod module_fix_delegate_fixture;
+#[path = "claude_agent_sdk_restart/resident_summary.rs"]
+mod resident_summary;
 #[path = "claude_agent_sdk_restart/restored_catalog.rs"]
 mod restored_catalog;
 mod support;
@@ -2593,6 +2595,7 @@ async fn assert_wait_summarized_of(
                 PlannedGraph {
                     terminal,
                     same_pid: !terminal.is_empty(),
+                    ..PlannedGraph::default()
                 },
             )
             .await
@@ -3761,7 +3764,18 @@ fn assert_notice_not_wire(
 /// its first request (B) is the goal, the checkpoint and the new input as one user input, the
 /// next request reuses all of B, nothing stored is dispatched again, and a second stop leaves
 /// the record whole and the same session resumes.
-async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, deleted: bool) {
+async fn assert_summarized_restart(restarted: Restarted, finding: &str, deleted: bool) {
+    assert_summarized_restart_with(restarted, finding, deleted, None).await;
+}
+
+/// [`assert_summarized_restart`] for a table whose only place `permit` holds: the summary of the
+/// input that follows waits for a place, sending nothing, until the test lets `permit` go.
+async fn assert_summarized_restart_with(
+    mut restarted: Restarted,
+    finding: &str,
+    deleted: bool,
+    permit: Option<sdk::ResidentPermit>,
+) {
     let run = restarted.run;
     let session_before = restarted.session_before.clone();
     let old_lists = restarted.old_lists.clone();
@@ -3781,6 +3795,21 @@ async fn assert_summarized_restart(mut restarted: Restarted, finding: &str, dele
         .runtime
         .send_message(run, "after the loss".into())
         .unwrap();
+    if let Some(permit) = permit {
+        resident_summary::until_queued_for_place_on(
+            &restarted.process.runtime,
+            &mut restarted.events,
+            run,
+        )
+        .await;
+        assert_eq!(
+            restarted.rig.mock.requests().len(),
+            sent_before,
+            "nothing is sent while the summary waits for a place"
+        );
+        assert_eq!(binding_of(&copy)["session_id"], session_before);
+        drop(permit);
+    }
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     let binding = binding_of(&copy);
     let new_session = binding["session_id"].as_str().unwrap().to_owned();
@@ -4627,6 +4656,12 @@ struct PlannedGraph<'a> {
     /// its sessions are confirmed stopped by the SDK hub's restart stop, and no holder is
     /// released.
     same_pid: bool,
+    /// The runtime that stops, when it is not `rig.runtime` (a run restarted once already lives in
+    /// the first successor's).
+    old: Option<&'a runtime::AgentRuntime>,
+    /// The planned quiesce of the stopping runtime was begun by the test already: it is not begun
+    /// again.
+    quiesced: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4641,6 +4676,7 @@ async fn planned_of_full(
     graph: PlannedGraph<'_>,
 ) -> Restarted {
     let storage = rig.db.as_ref().unwrap();
+    let old_rt = graph.old.unwrap_or(&rig.runtime);
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
         ..Default::default()
@@ -4666,14 +4702,16 @@ async fn planned_of_full(
             )
         })
         .collect();
-    rig.runtime.begin_planned_restart_quiesce(&recipes).unwrap();
+    if !graph.quiesced {
+        old_rt.begin_planned_restart_quiesce(&recipes).unwrap();
+    }
     during_quiesce();
-    rig.runtime.wait_quiesced().await.unwrap();
-    let fence = rig.runtime.fence_dispatch_restart().await.unwrap();
+    old_rt.wait_quiesced().await.unwrap();
+    let fence = old_rt.fence_dispatch_restart().await.unwrap();
     let gate = HostRestartGate::default();
     assert!(gate.transition(1, HostRestartPhase::Sealing));
-    let sealed = gate.sealed(&rig.runtime, 1, fence).await.unwrap();
-    let intents = rig.runtime.resume_intents().unwrap();
+    let sealed = gate.sealed(old_rt, 1, fence).await.unwrap();
+    let intents = old_rt.resume_intents().unwrap();
     let old_inputs: BTreeMap<RunId, runtime::quiesce::ProviderInput> = members
         .iter()
         .map(|member| {
@@ -4698,7 +4736,7 @@ async fn planned_of_full(
         })
         .collect();
     let mut metadata = support::fixture_restart_metadata("sdk-restart");
-    metadata.old_builtin_tool_names = rig.runtime.restart_builtin_tool_names();
+    metadata.old_builtin_tool_names = old_rt.restart_builtin_tool_names();
     metadata.planned_target_mut().unwrap().successor_build = NEW_BUILD.into();
     let old_build = metadata.old_build.clone();
     let tx = storage
@@ -4709,22 +4747,21 @@ async fn planned_of_full(
             RestartMutation::Create(Box::new(metadata)),
         )
         .unwrap();
-    let mut session = sealed.begin_capture(&rig.runtime, &tx, recipes).unwrap();
-    rig.runtime
+    let mut session = sealed.begin_capture(old_rt, &tx, recipes).unwrap();
+    old_rt
         .persist_restart_capture_expected(&mut session)
         .unwrap();
     for (member, input) in old_inputs.iter().chain(&terminal_inputs) {
-        rig.runtime
+        old_rt
             .persist_restart_tool_snapshot(
                 &mut session,
                 *member,
-                &rig.runtime
-                    .restart_builtin_tool_catalog(&input.request.tools),
+                &old_rt.restart_builtin_tool_catalog(&input.request.tools),
                 "fixture-permissions",
             )
             .unwrap();
     }
-    let committed = rig.runtime.commit_restart_capture(&mut session).unwrap();
+    let committed = old_rt.commit_restart_capture(&mut session).unwrap();
     storage
         .handle()
         .mutate_restart(
@@ -7247,53 +7284,6 @@ async fn a_resumed_child_queued_for_a_place_is_sealed_and_restored_by_a_clean_st
     .await;
 }
 
-// Given: an Orchestrator held in a `wait` beside an idle child, sealed by a clean stop, and a new
-//        process whose limit on resident sessions is one
-// When: the child is given new input (it takes the one place) so that the parent's wait ends and
-//       its restart summary meets a full table
-// Then: this is the known limitation (turtton/evorch#1905): the summary is a single try, so the
-//       parent is refused at once with a reason that names `max_resident_sessions`. (A manual
-//       `resume_chat` afterwards is not asserted: on this path it never returns, with or without
-//       this change; see the PR description.)
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sealed_parents_restart_summary_that_meets_a_full_table_is_refused() {
-    let held = held_wait_on(Waiting::Runs).await;
-    let HeldWait {
-        rig,
-        parent,
-        child,
-        original,
-        ..
-    } = held;
-    let one = |_: &std::path::Path| sdk::set_max_resident_sessions(1);
-    let cold = Cold {
-        children: &[child],
-        edit_copy: Some(&one),
-        ..Cold::default()
-    };
-    let mut restarted = cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await;
-    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
-    assert_eq!(sdk::max_resident_sessions(), 1);
-
-    restarted
-        .process
-        .runtime
-        .send_message(child, "after the restart".into())
-        .unwrap();
-    until_phase_error(&mut restarted.events, parent).await;
-    let (seen, _) = restarted.audit.drain_pending_snapshot_counting_lag();
-    let reason = error_reason(&seen);
-    assert!(reason.contains("max_resident_sessions"), "{reason}");
-
-    assert!(
-        reason.contains("restart"),
-        "the refusal is the restart summary's: {reason}"
-    );
-    restarted.process.runtime.cancel(child).unwrap();
-    restarted.process.runtime.wait(child).await.unwrap();
-    restarted.rig.settle().await;
-}
-
 /// Reads the bus until `tool` completes, and returns its output.
 async fn until_tool_output(events: &mut event_bus::EventReceiver, tool: &str) -> String {
     loop {
@@ -7346,6 +7336,10 @@ async fn a_child_in_line_for_a_place_is_read_as_waiting_and_a_stall_ends_it_in_e
         })
         .unwrap_or_else(|| panic!("the child is listed: {read}"));
     assert_eq!(entry["waiting"], "resident_session", "{entry}");
+    assert!(
+        overview["root_run"].get("waiting").is_none(),
+        "a root run that is not in line carries no `waiting` field: {read}"
+    );
     until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
 
     sdk::expire_resident_waits_for_tests();

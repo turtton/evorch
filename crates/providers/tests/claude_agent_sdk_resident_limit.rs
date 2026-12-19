@@ -486,3 +486,112 @@ async fn a_staging_is_a_single_try_that_keeps_the_place_of_its_run_and_the_line(
     wait_retired().await;
     assert_eq!(resident_trees(), 0);
 }
+
+fn compaction_boundary(run: &str) -> providers::sdk_boundary::SdkBoundary {
+    providers::sdk_boundary::SdkBoundary::new(
+        "boundary-1",
+        run,
+        vec![providers::sdk_boundary::BoundaryFact::Compaction {
+            checkpoint: "ckpt-1".into(),
+        }],
+    )
+    .unwrap()
+}
+
+fn cold_restart_boundary(run: &str) -> providers::sdk_boundary::SdkBoundary {
+    providers::sdk_boundary::SdkBoundary::new(
+        "boundary-1",
+        run,
+        vec![
+            providers::sdk_boundary::BoundaryFact::Cold(
+                providers::sdk_boundary::RestartFact::default(),
+            ),
+            providers::sdk_boundary::BoundaryFact::Compaction {
+                checkpoint: "ckpt-1".into(),
+            },
+        ],
+    )
+    .unwrap()
+}
+
+// Given: a limit of 1 and a run that waited for the one place for its restart summary
+// When: its staging on the granted place is asked for with a boundary that carries no restart
+//       fact (a host compaction), and then with the preparation of another run
+// Then: each is refused before anything is started, naming the reason; the place is returned
+//       (the count is back to 0, and a waiting run is granted it) and the run's preparation
+//       marker is gone, so the run can be prepared again
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_place_is_taken_only_by_the_restart_summary_of_the_run_it_was_prepared_for() {
+    let rig = Rig::new(1).await;
+    let host = rig
+        .client
+        .resident_launch_host()
+        .expect("the SDK client queues launches");
+    let spawned = rig.ledger.child_stats().registered;
+
+    let guard = host
+        .prepare_launch("limit-restart")
+        .expect("a run with no session is prepared");
+    let LaunchAdmission::Admitted(place) = host.admit_or_queue_unbounded("limit-restart") else {
+        panic!("a free place is granted at once");
+    };
+    assert_eq!(resident_trees(), 1);
+    let LaunchAdmission::Queued(mut ticket) = host.admit_or_queue("limit-waiter") else {
+        panic!("the table is full: the next run queues");
+    };
+    let Err(refused) = host
+        .stage_summary_placed(
+            &Rig::request("limit-restart", "a summary stands here"),
+            &[],
+            &compaction_boundary("limit-restart"),
+            PreparedLaunch { guard, place },
+        )
+        .await
+    else {
+        panic!("a place is for a restart summary only");
+    };
+    assert!(refusal_text(&refused).contains("restart"), "{refused}");
+    assert!(
+        resident_trees() == 1 && !resident_waiting("limit-waiter"),
+        "the returned place went to the run that waited"
+    );
+    drop(ticket.wait().await.expect("the returned place is granted"));
+    assert_eq!(resident_trees(), 0);
+    assert!(
+        host.prepare_launch("limit-restart").is_some(),
+        "the refused launch left no marker"
+    );
+
+    let other = host
+        .prepare_launch("limit-other")
+        .expect("another run is prepared");
+    let LaunchAdmission::Admitted(place) = host.admit_or_queue_unbounded("limit-other") else {
+        panic!("a free place is granted at once");
+    };
+    let Err(refused) = host
+        .stage_summary_placed(
+            &Rig::request("limit-restart", "a summary stands here"),
+            &[],
+            &cold_restart_boundary("limit-restart"),
+            PreparedLaunch {
+                guard: other,
+                place,
+            },
+        )
+        .await
+    else {
+        panic!("a launch prepared for another run is refused");
+    };
+    assert!(refusal_text(&refused).contains("another run"), "{refused}");
+    assert_eq!(resident_trees(), 0, "its place was returned");
+    assert!(
+        host.prepare_launch("limit-other").is_some(),
+        "the refused launch left no marker"
+    );
+    assert_eq!(
+        rig.ledger.child_stats().registered,
+        spawned,
+        "nothing was started"
+    );
+}

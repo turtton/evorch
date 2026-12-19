@@ -139,8 +139,9 @@ pub use mailbox::{MAILBOX_CAPACITY, RunMailbox};
 pub use meta::{HOST_SEARCH_MAX_LIMIT, HostSearchIndex, HostThreadHit, HostThreadSearch};
 pub use model::{
     AgentInvocationContext, AgentModel, MainCall, ModelPreference, ModelPreferenceUpdate,
-    PreparedSdkBoundary, RecoveryModelSnapshot, ResidentYield, ReviewCandidates, RoutePinRecord,
-    SdkBoundaryRefusal, SdkBoundaryRequest, SdkFirstRequest, SendMark, SummaryStage,
+    PreparedSdkBoundary, RecoveryModelSnapshot, ResidentYield, RestartPlace, ReviewCandidates,
+    RoutePinRecord, SdkBoundaryRefusal, SdkBoundaryRequest, SdkFirstRequest, SendMark,
+    SummaryStage,
 };
 pub use network::{NetworkAccessDecision, build_sandbox, judge_web_network_access};
 pub use policy::{ExecutionPolicy, META_OPS, is_meta_op};

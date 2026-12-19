@@ -773,6 +773,7 @@ impl RoutedModel {
             &dyn providers::SummaryBoundaryHost,
             ChatRequest,
             crate::SdkFirstRequest,
+            Arc<dyn providers::ProviderClient>,
         )>,
         RuntimeError,
     > {
@@ -821,7 +822,21 @@ impl RoutedModel {
                 request.after,
             )
             .await?;
-        Ok(Some((host, chat, first)))
+        let raw = self.unwrapped_client(&resolved.route.profile, backend, client);
+        Ok(Some((host, chat, first, raw)))
+    }
+
+    /// The client a launch host is taken from: the one inside the capacity wrapper (its own
+    /// launch host is the SDK client's), or `client` itself when it is not wrapped.
+    fn unwrapped_client(
+        &self,
+        profile: &str,
+        backend: Option<config::SubscriptionBackend>,
+        client: &Arc<dyn providers::ProviderClient>,
+    ) -> Arc<dyn providers::ProviderClient> {
+        self.capacity_clients
+            .get(&(profile.to_owned(), backend))
+            .map_or_else(|| Arc::clone(client), |wrapped| Arc::clone(wrapped.inner()))
     }
 
     /// The request the run's next inference is on the resident SDK backend, for `messages`, and
@@ -1737,13 +1752,11 @@ impl RoutedModel {
             // A request that needs a new or resumed session takes its place in the resident table
             // here, before anything is offered, recorded or sent, and waits for it when the table
             // is full. Only the first pass of the main call; every other attempt, fallback and
-            // staging takes its place by a single try.
+            // staging takes its place by a single try, except a restart summary, which waits
+            // for its place before it is prepared (`wait_for_restart_place`).
             let mut launch = None;
             if first_pass && let (Some(pins), Some(call)) = (pending.as_mut(), call) {
-                let raw = self
-                    .capacity_clients
-                    .get(&(route.profile.clone(), backend))
-                    .map_or_else(|| Arc::clone(client), |wrapped| Arc::clone(wrapped.inner()));
+                let raw = self.unwrapped_client(&route.profile, backend, client);
                 match raw
                     .resident_launch_host()
                     .filter(|_| backend == Some(config::SubscriptionBackend::AgentSdk))
@@ -1756,6 +1769,7 @@ impl RoutedModel {
                             pins,
                             &mut reservation,
                             bus.or(self.event_bus.as_deref()),
+                            false,
                         )
                         .await?;
                     }
@@ -2572,7 +2586,8 @@ impl AgentModel for RoutedModel {
         request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
         let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
-        let Some((host, chat, first)) = self.sdk_next_request(&request).await.map_err(refusal)?
+        let Some((host, chat, first, _)) =
+            self.sdk_next_request(&request).await.map_err(refusal)?
         else {
             return Ok(None);
         };
@@ -2584,6 +2599,79 @@ impl AgentModel for RoutedModel {
                 .await
         };
         stage
+            .map(|candidate| Some(crate::PreparedSdkBoundary::new(candidate, Some(first))))
+            .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
+    }
+
+    async fn wait_for_restart_place(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        tools: &[ToolSpec],
+        call: &crate::MainCall,
+    ) -> Result<Option<crate::RestartPlace>, RuntimeError> {
+        // The route and the backend are worked out on a copy of the run's own entries and the
+        // copy is dropped: nothing is pinned for a run that waits (or leaves the wait). Parked
+        // first, so that a failure here writes nothing either.
+        let mut pins = resident_launch::PendingPins::new(&self.affinity, &invocation.run_id);
+        pins.park();
+        let (backend, raw) = {
+            let router = self.existing_run_router(&invocation.run_id, !tools.is_empty());
+            let resolved = self.resolve_invocation_in(invocation, role, &router, pins.scratch())?;
+            let Some(provider) = self.providers.get(&resolved.route.profile) else {
+                return Ok(None);
+            };
+            let backend = Self::backend_in(
+                pins.scratch(),
+                &invocation.run_id,
+                event_bus::RequestPurpose::Agent,
+                provider,
+            )?;
+            let raw = self.unwrapped_client(
+                &resolved.route.profile,
+                backend,
+                provider.client_for(backend),
+            );
+            (backend, raw)
+        };
+        pins.discard();
+        let Some(host) = raw
+            .resident_launch_host()
+            .filter(|_| backend == Some(config::SubscriptionBackend::AgentSdk))
+        else {
+            return Ok(None);
+        };
+        let launch = resident_launch::admit(
+            host,
+            &invocation.run_id,
+            call,
+            &mut pins,
+            &mut None,
+            self.event_bus.as_deref(),
+            true,
+        )
+        .await?;
+        Ok(launch.map(crate::RestartPlace))
+    }
+
+    async fn prepare_sdk_boundary_placed(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+        place: crate::RestartPlace,
+    ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
+        let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
+        let Some((_, chat, first, raw)) = self.sdk_next_request(&request).await.map_err(refusal)?
+        else {
+            return Ok(None);
+        };
+        let Some(host) = raw.resident_launch_host() else {
+            // The route changed while the request waited (a reload): the place goes back and the
+            // boundary is staged as it always was.
+            drop(place);
+            return self.prepare_sdk_boundary(request).await;
+        };
+        host.stage_summary_placed(&chat, request.before, request.boundary, place.0)
+            .await
             .map(|candidate| Some(crate::PreparedSdkBoundary::new(candidate, Some(first))))
             .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))
     }
@@ -2667,7 +2755,7 @@ impl AgentModel for RoutedModel {
         request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<Option<providers::sdk_boundary::Finding>, crate::SdkBoundaryRefusal> {
         let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
-        let Some((host, chat, _)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
+        let Some((host, chat, ..)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
             return Ok(None);
         };
         host.restart_summary_finding(&chat, request.before, request.boundary)
@@ -2680,7 +2768,7 @@ impl AgentModel for RoutedModel {
         request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<bool, crate::SdkBoundaryRefusal> {
         let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
-        let Some((host, chat, _)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
+        let Some((host, chat, ..)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
             return Ok(false);
         };
         host.member_summary_grounded(&chat, request.before, request.boundary)

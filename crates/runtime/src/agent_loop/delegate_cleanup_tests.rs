@@ -250,6 +250,7 @@ fn fixture_for_runtime(
         allowed_instructions: Default::default(),
         project_rule_injections: Default::default(),
         allowed_skill_origins: Default::default(),
+        restart_place: None,
     };
     (runtime, state)
 }

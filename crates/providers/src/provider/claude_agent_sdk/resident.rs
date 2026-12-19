@@ -24,6 +24,11 @@
 //!   since the last place was granted in the core ends with a [`ResidentStall`]. The limit is a
 //!   safety valve against a table that never frees, not a success condition: raising the limit
 //!   (and reloading) is the remedy, and it wakes the waiters.
+//! * A restart summary (`compact_restart`) waits in the same queue and never stalls (EX-1,
+//!   [`admit_or_queue_unbounded`]): a stall would end the run in the error phase, and a restart
+//!   summary cannot be resumed by hand afterwards. Its wait ends with a place, a cancel, a
+//!   quiesce that withdraws it, or a clean stop that retires the run; the caller bounds it with
+//!   those, so there is no clock. The requests behind it still stall by the rule above.
 //! * Every other launch (a staging, a later attempt, a request after a stop) is a single try
 //!   ([`ResidentPermit::admit`]) that is refused at once when the table is full, or when anyone
 //!   waits.
@@ -77,6 +82,8 @@ struct Waiter {
     id: u64,
     run: String,
     enqueued_at: Instant,
+    /// False only for a restart summary (EX-1): it has no deadline and is never stalled.
+    stalls: bool,
 }
 
 impl Table {
@@ -384,6 +391,17 @@ pub enum Admission {
 /// Takes a place for `run_id` if one is free and nobody waits, else queues it, in one locked
 /// step. A run has at most one entry: the caller holds the preparation marker of the run.
 pub fn admit_or_queue(run_id: &str) -> Admission {
+    admit_or_queue_with(run_id, true)
+}
+
+/// [`admit_or_queue`] for a restart summary (EX-1): the entry never stalls. It leaves the queue
+/// only with a place, or when its [`Ticket`] is dropped or withdrawn (a cancel, a quiesce that
+/// withdraws it, a clean stop that retires the run). The caller bounds the wait with those.
+pub fn admit_or_queue_unbounded(run_id: &str) -> Admission {
+    admit_or_queue_with(run_id, false)
+}
+
+fn admit_or_queue_with(run_id: &str, stalls: bool) -> Admission {
     let mut table = table();
     if table.waiting.is_empty() && table.resident < table.limit {
         table.resident += 1;
@@ -395,6 +413,7 @@ pub fn admit_or_queue(run_id: &str) -> Admission {
         id,
         run: run_id.to_owned(),
         enqueued_at: Instant::now(),
+        stalls,
     });
     Admission::Queued(Ticket {
         id,
@@ -414,7 +433,8 @@ pub struct Ticket {
 enum Look {
     Granted,
     Stalled(ResidentStall),
-    Pending(Instant),
+    /// Still queued; `None` for an entry that never stalls (no clock is waited on).
+    Pending(Option<Instant>),
 }
 
 impl Ticket {
@@ -432,9 +452,15 @@ impl Ticket {
                 Look::Stalled(stall) => return Err(stall),
                 Look::Pending(deadline) => deadline,
             };
-            tokio::select! {
-                _ = progress.changed() => {}
-                () = tokio::time::sleep_until(deadline) => {}
+            match deadline {
+                Some(deadline) => tokio::select! {
+                    _ = progress.changed() => {}
+                    () = tokio::time::sleep_until(deadline) => {}
+                },
+                // An entry that never stalls (EX-1) waits for a grant only: an event, not a clock.
+                None => {
+                    let _ = progress.changed().await;
+                }
             }
         }
     }
@@ -466,13 +492,16 @@ impl Ticket {
             self.finished = true;
             return Look::Stalled(table.stall());
         };
+        if !table.waiting[position].stalls {
+            return Look::Pending(None);
+        }
         let enqueued_at = table.waiting[position].enqueued_at;
         let since = table
             .last_grant_at
             .map_or(enqueued_at, |granted| granted.max(enqueued_at));
         let deadline = since + RESIDENT_STALL_LIMIT;
         if self.id >= table.expire_below && Instant::now() < deadline {
-            return Look::Pending(deadline);
+            return Look::Pending(Some(deadline));
         }
         let stall = table.stall();
         table.waiting.remove(position);
@@ -1061,5 +1090,47 @@ mod tests {
         expire_resident_waits_for_tests();
         assert!(matches!(now(waiter.wait()), std::task::Poll::Ready(Err(_))));
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    // Given: a limit of 1 held by `counted()`, a restart summary U queued first (EX-1: it never
+    //        stalls) and an ordinary request B queued behind it
+    // When: the clock passes the stall limit twice over and the waits are forced to expire
+    // Then: B stalls and U stays queued (no deadline, no clock to wait on); U leaves the queue by
+    //       the drop of its ticket or by a withdrawal and never by a stall, and a place granted to
+    //       it and not claimed is returned exactly once
+    #[tokio::test(start_paused = true)]
+    async fn r1_a_restart_summary_never_stalls_and_leaves_only_with_a_place_or_its_ticket() {
+        set_max_resident_sessions(1);
+        let holder = ResidentPermit::counted();
+        let mut unbounded = queued(admit_or_queue_unbounded("u"));
+        let mut bounded = queued(admit_or_queue("b"));
+        tokio::time::advance(RESIDENT_STALL_LIMIT * 2).await;
+        expire_resident_waits_for_tests();
+        assert!(matches!(
+            now(bounded.wait()),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert!(!resident_waiting("b"), "the ordinary request stalled");
+        assert!(pending(&mut unbounded), "the restart summary did not stall");
+        assert!(resident_waiting("u"));
+
+        drop(unbounded);
+        assert!(
+            !resident_waiting("u"),
+            "dropping the ticket leaves the line"
+        );
+
+        let mut withdrawn = queued(admit_or_queue_unbounded("w"));
+        tokio::time::advance(RESIDENT_STALL_LIMIT * 2).await;
+        assert!(pending(&mut withdrawn));
+        assert!(withdrawn.withdraw(), "a withdrawal takes a queued entry");
+        assert!(!resident_waiting("w"));
+
+        let unclaimed = queued(admit_or_queue_unbounded("g"));
+        drop(holder);
+        assert!(!resident_waiting("g"), "granted");
+        assert_eq!(resident_trees(), 1);
+        drop(unclaimed);
+        assert_eq!(resident_trees(), 0, "an unclaimed place goes back once");
     }
 }

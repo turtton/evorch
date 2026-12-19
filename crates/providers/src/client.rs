@@ -223,6 +223,36 @@ pub trait ResidentLaunchHost: Send + Sync {
     /// Takes a place for `run_id` or queues it, in one step.
     fn admit_or_queue(&self, run_id: &str) -> LaunchAdmission;
 
+    /// [`Self::admit_or_queue`] for a restart summary (EX-1): a queued entry never stalls. It
+    /// leaves the line with a place, or when it is withdrawn or dropped. The default is
+    /// [`Self::admit_or_queue`].
+    #[doc(hidden)]
+    fn admit_or_queue_unbounded(&self, run_id: &str) -> LaunchAdmission {
+        self.admit_or_queue(run_id)
+    }
+
+    /// [`SummaryBoundaryHost::stage_summary_boundary`] for a restart summary that was prepared and
+    /// has its place: the candidate launches on `launch`'s place instead of a single try, and
+    /// only a boundary that carries a restart fact of the same run is accepted. A refusal gives
+    /// the place back. The default refuses.
+    ///
+    /// # Errors
+    /// As [`SummaryBoundaryHost::stage_summary_boundary`], and the launch was prepared for
+    /// another run or by another client, or the boundary carries no restart fact.
+    #[doc(hidden)]
+    async fn stage_summary_placed(
+        &self,
+        _request: &ChatRequest,
+        _before: &[crate::Message],
+        _boundary: &crate::sdk_boundary::SdkBoundary,
+        launch: PreparedLaunch,
+    ) -> Result<crate::provider::claude_agent_sdk::StagedCandidate, ProviderError> {
+        drop(launch);
+        Err(ProviderError::Request(
+            "this client does not stage a restart summary on a granted place".to_owned(),
+        ))
+    }
+
     /// [`ProviderClient::stream`] for a request that was prepared and has its place.
     ///
     /// # Errors

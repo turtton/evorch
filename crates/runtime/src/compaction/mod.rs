@@ -319,10 +319,48 @@ pub(crate) async fn compact_restart_found(
     compact_restart(state, restart).await.map(Some)
 }
 
+/// Waits for the resident place the summary's staging launches on, before anything is prepared
+/// (ADR 0048, EX-1). The request slot goes back first. The wait has no time bound; it ends with a
+/// place, a cancel, a quiesce that wants an acknowledgement (`ResidentWithdrawn`: nothing was
+/// prepared, and the caller acknowledges at its safe point and asks again), or a clean stop that
+/// retires the run (`clean_retired`, the run leaves without an error). Dropping the wait takes
+/// the queue entry, the marker and an unused place with it. `None` when the run needs no place
+/// from here.
+async fn wait_for_restart_place(
+    state: &mut LoopState,
+) -> Result<Option<crate::RestartPlace>, CompactionError> {
+    state.release_initial_provider_reservation();
+    let call = crate::MainCall {
+        resident_yield: Some(state.resident_yield()),
+        ..crate::MainCall::default()
+    };
+    let invocation = agent_invocation(state);
+    let model = std::sync::Arc::clone(&state.shared.model);
+    let role = state.run_role();
+    let tools = state.tool_specs.clone();
+    let runtime = state.shared.runtime.clone();
+    let mut cancel = state.channels.cancel_rx.clone();
+    cancel.borrow_and_update();
+    tokio::select! {
+        biased;
+        _ = preparation_interrupted(&mut cancel) => {
+            Err(CompactionError::PrepareFailed("context preparation interrupted".into()))
+        }
+        () = crate::AgentRuntime::wait_clean_stop_retirement(runtime) => {
+            state.clean_retired = true;
+            Err(CompactionError::PrepareFailed("the run was retired by a clean stop".into()))
+        }
+        place = model.wait_for_restart_place(&invocation, role, &tools, &call) => {
+            place.map_err(CompactionError::from)
+        }
+    }
+}
+
 async fn compact_restart(
     state: &mut LoopState,
     restart: Vec<providers::sdk_boundary::BoundaryFact>,
 ) -> Result<CompactionOutcome, CompactionError> {
+    state.restart_place = wait_for_restart_place(state).await?;
     let before = (
         state.compaction.sdk_projection,
         state.compaction.restart_summary,
@@ -330,6 +368,8 @@ async fn compact_restart(
     state.compaction.sdk_projection = true;
     state.compaction.restart_summary = true;
     let result = compact_now_inner(state, CompactionReason::Manual, None, true, &restart).await;
+    // A place the staging did not use (the compaction ended first) goes back here.
+    state.restart_place = None;
     (
         state.compaction.sdk_projection,
         state.compaction.restart_summary,
@@ -438,26 +478,38 @@ async fn prepare_sdk_session(
     let boundary = providers::sdk_boundary::SdkBoundary::new(id.clone(), run, facts)?;
     let before = state.context.visible_messages();
     let after = starts_from.visible_messages();
-    let prepared = state
-        .shared
-        .model
-        .prepare_sdk_boundary(crate::SdkBoundaryRequest {
-            invocation,
-            role: state.run_role(),
-            boundary: &boundary,
-            before: &before,
-            after: &after,
-            tools: &state.tool_specs,
-            open_batch: open.is_some(),
-            recovery: state.compaction.sdk_recovery.is_some(),
-        })
-        .await
-        .map_err(|refusal| CompactionError::PrepareFailed(refusal.0))?
-        .ok_or_else(|| {
-            CompactionError::PrepareFailed(
-                "the run's next request is no longer routed to the SDK backend".into(),
-            )
-        })?;
+    // The place a restart summary waited for launches its staging; any other boundary stages by
+    // a single try, and a place it has no use for goes back here.
+    let place = state
+        .restart_place
+        .take()
+        .filter(|_| !restart.is_empty() && open.is_none());
+    let request = crate::SdkBoundaryRequest {
+        invocation,
+        role: state.run_role(),
+        boundary: &boundary,
+        before: &before,
+        after: &after,
+        tools: &state.tool_specs,
+        open_batch: open.is_some(),
+        recovery: state.compaction.sdk_recovery.is_some(),
+    };
+    let prepared = match place {
+        Some(place) => {
+            state
+                .shared
+                .model
+                .prepare_sdk_boundary_placed(request, place)
+                .await
+        }
+        None => state.shared.model.prepare_sdk_boundary(request).await,
+    }
+    .map_err(|refusal| CompactionError::PrepareFailed(refusal.0))?
+    .ok_or_else(|| {
+        CompactionError::PrepareFailed(
+            "the run's next request is no longer routed to the SDK backend".into(),
+        )
+    })?;
     Ok((prepared, id))
 }
 

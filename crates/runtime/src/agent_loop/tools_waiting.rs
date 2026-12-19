@@ -271,9 +271,34 @@ impl LoopState {
             self.finish_error(reason);
             return false;
         }
-        let error = match crate::compaction::compact_restart_found(self, restart).await {
-            Ok(_) => return true,
-            Err(error) => error,
+        let error = loop {
+            match crate::compaction::compact_restart_found(self, restart.clone()).await {
+                Ok(_) => return true,
+                Err(error) => {
+                    if self.clean_retired {
+                        return false;
+                    }
+                    if matches!(
+                        error,
+                        crate::compaction::CompactionError::Runtime(
+                            crate::RuntimeError::ResidentWithdrawn
+                        )
+                    ) {
+                        // The summary left the line for a resident place for a quiesce, before
+                        // anything was prepared: acknowledge, and queue again if it is cancelled.
+                        if !self
+                            .quiesce_safe_point(
+                                crate::checkpoint::CheckpointBoundary::BeforeModelRequest,
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    break error;
+                }
+            }
         };
         if let Some(kind) = self.interrupted() {
             self.finish_interrupted(kind);
@@ -302,9 +327,32 @@ impl LoopState {
             self.finish_error(reason);
             return false;
         }
-        let error = match crate::compaction::compact_sealed_restart(self, restart).await {
-            Ok(_) => return true,
-            Err(error) => error,
+        let error = loop {
+            match crate::compaction::compact_sealed_restart(self, restart.clone()).await {
+                Ok(_) => return true,
+                Err(error) => {
+                    if self.clean_retired {
+                        return false;
+                    }
+                    if matches!(
+                        error,
+                        crate::compaction::CompactionError::Runtime(
+                            crate::RuntimeError::ResidentWithdrawn
+                        )
+                    ) {
+                        if !self
+                            .quiesce_safe_point(
+                                crate::checkpoint::CheckpointBoundary::BeforeModelRequest,
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    break error;
+                }
+            }
         };
         if let Some(kind) = self.interrupted() {
             self.finish_interrupted(kind);
