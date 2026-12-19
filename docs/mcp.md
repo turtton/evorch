@@ -617,17 +617,6 @@ do not depend on discovery order. The name is only a label: evorch looks the
 real server and tool up in a table and never parses the name. The tool's
 description and schema are those of the server.
 
-The names the model *sees* can differ from these for some providers:
-
-| Where | Name |
-|---|---|
-| evorch internally, API-key profiles | `mcp__files__read_file` / `mcp_h__<hash>` |
-| Claude subscription wire | `_mcp__evorch__mcp__files__read_file` / `_mcp__evorch__mcp_h__<hash>` |
-
-The `_mcp__evorch__` prefix and `_mcp__evorch_h__` hash used by that provider are a
-separate, older presentation layer for evorch's own tools. External names are an
-extra, independent layer inside it; the provider layer is undone before execution.
-
 ## Protocol versions
 
 evorch speaks two eras of the protocol and picks one per connection:

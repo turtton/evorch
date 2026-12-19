@@ -2,7 +2,7 @@
 
 ## Status
 
-**Proposed。** ユーザー決定 `question-c09e3aac154f6de585d547e18c56cf25` は「SDK backend に限って cache 契約を緩め、現行方式の廃止を目指す」という方向を承認したもの。plan-review の条件付き承認の範囲は、本 ADR を Proposed として記録することと、段階1を offline で始めることまでである。実アカウントの使用、認証境界の変更、第三者への配布、既定の切替、native の撤去は未承認である。
+**Accepted.** (2026-12-19, stage 4: the native backend is retired; see "Stage 4" below. The Proposed-era status is kept as history.) *Original status:* **Proposed。** ユーザー決定 `question-c09e3aac154f6de585d547e18c56cf25` は「SDK backend に限って cache 契約を緩め、現行方式の廃止を目指す」という方向を承認したもの。plan-review の条件付き承認の範囲は、本 ADR を Proposed として記録することと、段階1を offline で始めることまでである。実アカウントの使用、認証境界の変更、第三者への配布、既定の切替、native の撤去は未承認である。
 
 ## Context
 
@@ -16,11 +16,11 @@
 
 ### 1. 推論は SDK、会話と実行の正本は host
 
-- `anthropic-subscription` の実効 backend として `native | agent-sdk` を設ける。移行中は subscription profile だけの選択とし、`anthropic` API-key profile その他での指定は設定エラーにする。provider 全体の SDK 化、新しい外部サービス、全 provider 共通の session 基盤は作らない。
+- *(Superseded by Stage 4: `native` was removed; only `agent-sdk` remains.)* `anthropic-subscription` の実効 backend として `native | agent-sdk` を設ける。移行中は subscription profile だけの選択とし、`anthropic` API-key profile その他での指定は設定エラーにする。provider 全体の SDK 化、新しい外部サービス、全 provider 共通の session 基盤は作らない。
 - Rust core が **活動中の evorch run ごとに** TS bridge を所有する。bridge はピンした `@anthropic-ai/claude-agent-sdk` の `query()` と入力ストリームを同一 Node プロセス内に保ち、同一 session の次の入力だけを渡す。毎ターンの CLI 起動、全履歴の貼り直し、アカウント単位の会話共有はしない。既存 provider client が profile 単位で共有されても、子 run・lane・補助推論が親の session を使うことはない。
 - Rust–TS 間は専用 pipe 上の小さな版付きフレームとする。開始時に backend、bridge/SDK/CLI の版、session と catalog を照合し、以後は turn 入力、イベント、MCP call/result、割込み、終了だけを扱う。フレームのサイズ・通信待ちを制限する。tool の正当な長時間待機は、壊れた pipe の待ち時間とは区別する。stdout の診断文を protocol として解釈しない。
 - `RunContext`、checkpoint、ToolUse/ToolResult、承認・実行記録は evorch が正本。SDK が生成した transcript は**再開用の副本**であって、tool を再実行する命令でも、過去の権限を復活させる証拠でもない。run・profile・実アカウント・SDK session ID・版・最後に双方で確定した会話位置と fingerprint を結び付けて保存する。再開時は現在の所有権で照合し、一致すれば SDK 自身の transcript を優先して resume する。
-- transcript 欠落・版差・native からの切替では、理由を表示した上で、確定した host 履歴を **role と content block を保つ構造化 frames** として新 session に seed できる場合だけ再開する。画像は元の ToolResult に残す。非互換な署名付き・opaque block は捏造せず、既存の明示的な model-switch/checkpoint 処理に従う。無言の flatten、通常ターンでの再 seed、別アカウントへの transcript 引渡し、成否不明な tool の再 dispatch は禁止。照合不能な一件は理由と回復手段を lead/ユーザーに出し、他の thread・lane・claim を止めない。有効な既存 run の継続手段を確保できなければ既定化・撤去しない。
+- *(Superseded in part by Stage 4: there is no native switch.)* transcript 欠落・版差・native からの切替では、理由を表示した上で、確定した host 履歴を **role と content block を保つ構造化 frames** として新 session に seed できる場合だけ再開する。画像は元の ToolResult に残す。非互換な署名付き・opaque block は捏造せず、既存の明示的な model-switch/checkpoint 処理に従う。無言の flatten、通常ターンでの再 seed、別アカウントへの transcript 引渡し、成否不明な tool の再 dispatch は禁止。照合不能な一件は理由と回復手段を lead/ユーザーに出し、他の thread・lane・claim を止めない。有効な既存 run の継続手段を確保できなければ既定化・撤去しない。
 - 取消・core 停止では bridge の子孫まで回収する。**再開予定の停止・handoff と run の終端を区別する。** 前者では再開に必要な副本だけを残し、host の正本や他の run の副本、本人の profile 認証を巻き込まない。For terminal runs, always retire the process tree and release its resident slot once the stop is confirmed. Keep a transcript copy only for a naturally `Done`, non-cancelled child whose saved terminal snapshot passes the existing continuation checks, and only after the stopped process, matching on-disk record, and existing safety checks are confirmed; the binding then permits a later request to resume the same SDK session. Parent termination or `Stop` alone does not remove this eligible copy. Cancellation, any other terminal case, or thread deletion reclaims it. Resume verification is unchanged.
 
 ### 2. MCP と既存 agent loop を二重に回さない
@@ -58,7 +58,7 @@ TTFT は最初の意味のある出力 delta で測り、SDK の init や rate-l
 | **Non-handoff restart after build update** | SDK transcript の再開・照合済み構造化 seed の境界で wire バイト一致は要求しない。 | 現 build の catalog で継続し、旧版との差だけ初回に適用する。履歴・結果・instructions・設定・論理 affinity は維持。同一 catalog での無理由の再構築は禁止。resume/seed 理由を表示し、restart 境界の**次の通常ターン**で再利用を確認する。 |
 | **Tests & enforcement** | SDK 管理部分を含む全 wire の厳密一致だけを SDK の必須 oracle から外す。 | host→SDK 入力と実 MCP schema/result を独立に検査し、隔離した実 SDK＋入力由来 mock cache で通常ターン、各境界、上記の確認ターンを検査する。検査可能な wire の role・内容・tool 対応も確認する。固定の高い cached-token fixture のみでは不可。実 hit は別途、小規模な承認済み実測で確認する。 |
 
-これは ADR 0003 の cache を correctness として扱う決定を取り消すものではない。**host が変更した prefix を「SDK の都合」として免責しない。** native が存在する間は native の既存 gate もそのまま残す。
+これは ADR 0003 の cache を correctness として扱う決定を取り消すものではない。**host が変更した prefix を「SDK の都合」として免責しない。** *(Superseded by Stage 4: the native gate was removed.)* native が存在する間は native の既存 gate もそのまま残す。
 
 ### 4. Sandbox、認証、配布
 
@@ -72,7 +72,7 @@ TTFT は最初の意味のある出力 delta で測り、SDK の init や rate-l
 
 ## Alternatives and consequences
 
-native 継続は厳密な wire 制御に有利だが、互換 fingerprint と transport を維持し続ける必要がある。毎ターン `claude -p` を新規起動する案は実装が小さくても、常駐による TTFT・resume・cache の利点を失う。SDK に組み込み tool と権限判断を任せる案は evorch の role/approval 境界を失う。よって **常駐 SDK＋host MCP** を選び、厳密な wire 制御を失う代わりに、意味の保存、実測、復旧可能性を受入条件にする。
+*(Superseded by Stage 4: the native alternative was retired; the SDK + host MCP design above stands.)* native 継続は厳密な wire 制御に有利だが、互換 fingerprint と transport を維持し続ける必要がある。毎ターン `claude -p` を新規起動する案は実装が小さくても、常駐による TTFT・resume・cache の利点を失う。SDK に組み込み tool と権限判断を任せる案は evorch の role/approval 境界を失う。よって **常駐 SDK＋host MCP** を選び、厳密な wire 制御を失う代わりに、意味の保存、実測、復旧可能性を受入条件にする。
 
 既存の hosted `web_search`、model discovery、reasoning/output 上限、quota 手動更新・追加使用料金表示などは、自動的に SDK 同等機能になるわけではない。SDK で安全に提供できない機能は capability を「利用不可／最終観測のみ」とし、既存の明示された host fallback のみ認める。裏で旧 OAuth Messages や別課金経路を呼ばない。利用者に見える差は既定化前に確認する。
 
@@ -253,7 +253,7 @@ Status stays Proposed. Third of the follow-up PRs. User decisions: `question-615
 
 ## Observation before stage 4 (2026-12-12 to 2026-12-19)
 
-Status stays Proposed. Stage 4 (removing the native backend) is not approved. This section only fixes how the 7-day observation that precedes asking for that approval is run and judged. User decisions: `question-7139ea361c5b95d56b593e90cadf52d5-0` (A: observe for 7 days from today) and `-1` (tally only what ordinary evorch use already recorded; no extra measurement on a real account).
+*(Superseded by Stage 4, 2026-12-19.)* Status stays Proposed. Stage 4 (removing the native backend) is not approved. This section only fixes how the 7-day observation that precedes asking for that approval is run and judged. User decisions: `question-7139ea361c5b95d56b593e90cadf52d5-0` (A: observe for 7 days from today) and `-1` (tally only what ordinary evorch use already recorded; no extra measurement on a real account).
 
 **Period.** From 2026-12-12T01:28Z to 2026-12-19T01:28Z. The default switch (PR3, `49de1caf`) and the fixes it relied on (PR-A #1701, PR-A2 #1706, PR-B #1718, #1722, #1724, #1726) are merged before the start; the running build must contain `fdad3aa7` (#1726).
 
@@ -274,7 +274,7 @@ evorch inspect run <run-id>                    # usage_requests (failure, cache_
 ```
 
 - `--contains` matches one string value, so read `provider`, `profile` and `protocol` in each hit and drop other providers. The SDK backend's requests carry `protocol` `claude-agent-sdk`; native ones carry `anthropic-messages`.
-- A run's backend is the `@backend` entry of `route_pins` in `inspect run`: `native` or `agent-sdk`. The cache read against total input of one run is `usage_requests` there.
+- *(Superseded by Stage 4: only `agent-sdk` remains.)* A run's backend is the `@backend` entry of `route_pins` in `inspect run`: `native` or `agent-sdk`. The cache read against total input of one run is `usage_requests` there.
 - Baseline for 429: the same `stats requests` call over the 7 days before PR3 merged, `--since 1796316540000000000 --until 1796921340000000000`.
 - Process-level failures that left no event are in `~/.local/state/evorch/logs/`.
 
@@ -283,11 +283,11 @@ evorch inspect run <run-id>                    # usage_requests (failure, cache_
 1. No unresolved failure caused by the SDK backend (each failure is external or transient, or its cause is fixed and merged).
 2. No 401 without an explained cause, and no run lost to one. 429 per attempt is not above the baseline.
 3. Ordinary follow-ups hit the cache: in at least three long SDK runs, `cache_read` of each ordinary follow-up is at least the previous request's total input minus 32 (the §3 rule; first turns and boundary turns are excluded), and the aggregate ratio shows no persistent zero.
-4. Zero unintended native requests: no new run pinned `native` on a profile that does not say `backend = { type = "native" }`, and no `ProviderFallback`/`FallbackTriggered` from an SDK profile to a native one. Runs that began before PR3 or are on an explicit native profile are not counted.
+4. *(Superseded by Stage 4: no native backend exists.)* Zero unintended native requests: no new run pinned `native` on a profile that does not say `backend = { type = "native" }`, and no `ProviderFallback`/`FallbackTriggered` from an SDK profile to a native one. Runs that began before PR3 or are on an explicit native profile are not counted.
 
 **Stop (do not propose) if** any of these fails. The lead then reports the cause to the user and asks whether to fix and restart the 7 days.
 
-**What remains for stage 4** (each needs the previous one):
+**What remains for stage 4** (each needs the previous one; *completed by Stage 4 on 2026-12-19*):
 
 1. Lead reports the observation to the user and asks for approval to start stage 4.
 2. A native-removal plan, including what happens to a run still pinned to native (ask the user before merging, per the compatibility policy in `AGENTS.md`).
@@ -295,6 +295,8 @@ evorch inspect run <run-id>                    # usage_requests (failure, cache_
 4. Implementation PR in a worktree; the native cache gate and the `AGENTS.md` wording "native Claude subscription while it exists" go with it.
 5. Final review (at most 3 rounds, `AGENTS.md`).
 6. Merge, then change this ADR's Status to Accepted.
+
+**Outcome (recorded 2026-12-19).** Not available. The lead's report of the 7-day tally is not in the repository, and the thread records searched on 2026-12-19 do not contain it. This ADR therefore states no tally result and no pass or stop decision, and none is estimated. The lead should add them here if available. The user's retirement approval (see Stage 4) is recorded separately and does not state the tally result.
 
 ## Managed sign-in and a bundled bridge (2026-12-14)
 
@@ -314,7 +316,7 @@ Status stays Proposed. This section records how a Claude subscription becomes us
 5. **Add flow: sign in before Save.** A new Claude provider is signed in as a draft before it is saved, so the models can be listed from the account and no placeholder model has to be saved. The proven sign-in is kept without a process or slot (a staging area directly below the managed root, `signin-<16 hex>`, which belongs to no profile) for 30 minutes, one per core, and is dropped on cancel, on replacement, on expiry, on shutdown and by a cleanup at start. Nothing is written to the config or to a profile until Save. Save, under the settings writer's lock, validates, re-checks that the draft is still held, prechecks the target profile (a free name or the same account passes; another account, a lost record or an unreadable one is refused and nothing is saved), writes the config, then commits the sign-in as in 3, and removes what is left. If the commit fails after the config was written, the provider exists, shows "sign in required" and is never shown as signed in. This is the pattern for providers added later; Codex is to be moved onto it separately (#1752). (The parts are in PR-B; the host and GUI wiring is planned in PR-C.)
 6. **Missing setup is refused before a run starts (U4).** When the member a run would use is not set up (no sign-in, no bundle, an unsupported platform, binding lost, an unreadable record), the run is refused with a typed permanent error before anything is sent or spawned. It does not move to another member, does not fall back to native, an API key or the keyring, and does not enter a recovery loop: an unstarted lane gets a start block with the reason; a started lane's recovery episode is suppressed after the first refusal with one needs-human report, and resumes when a person continues the lane chat after signing in. Members that a capacity or quota scan would not have chosen are skipped as before. The Settings assistant shows the sign-in step in place and does not start a thread. (Planned: PR-A and PR-C.) Moving to the next member automatically is a separate question and not decided here.
 7. **Bounds and versions.** The process-tree bound of the auxiliary slots section becomes at most N + 2 + 1 + 1: the sign-in adds one tree at a time (the login tree and the check tree never exist together). The bridge frame protocol moves 12 → 13 (PR-B) with no compatibility layer. The workbench protocol version moves for the sign-in and draft messages in PR-C (52 planned; the number is taken at merge from what is free). The product manifest does not change.
-8. **Native stays only where it was chosen.** The native Claude backend remains for profiles that say `backend = { type = "native" }` and for runs already pinned to it. A new Claude profile is managed. SDK operations never touch the keyring: for a managed profile the key field, Sign out and credential deletion are not offered and the host refuses them; there is no Sign out of a managed profile. **Stage 4 (removing native) is still not approved**, and nothing here lowers the conditions in "Observation before stage 4".
+8. *(Superseded by Stage 4.)* **Native stays only where it was chosen.** The native Claude backend remains for profiles that say `backend = { type = "native" }` and for runs already pinned to it. A new Claude profile is managed. SDK operations never touch the keyring: for a managed profile the key field, Sign out and credential deletion are not offered and the host refuses them; there is no Sign out of a managed profile. **Stage 4 (removing native) is still not approved**, and nothing here lowers the conditions in "Observation before stage 4".
 9. **Out of scope.** The one-time Restart that a brand-new environment needs after its first provider is added (#1750); moving the Codex Add flow onto draft sign-in (#1752); native removal; automatic move to the next member; cleaning a profile's store when a provider is deleted; platforms other than x86_64 Linux; managed profiles in eval or offline runs; distribution of the SDK outside the Nix products. A real-account check of this flow is a separate, user-approved step; its result is recorded here when it is made, without identifiers.
 
 **Real-account check (after PR #1794 merged at `d3c34a9a`).** Using evorch built from `main` with Nix in the user's own environment, a new Claude subscription provider was added through the GUI (**Add → Sign in → select model → Save**), leaving `backend` and `sdk_live` unspecified. A two-turn conversation succeeded. Read-only `evorch inspect` confirmed the run's backend pin was `agent-sdk`; native was not used. Turn 1 had 5,356 input tokens and 5,354 cache-write tokens. Turn 2 had 7,155 input tokens and 5,354 cache-read tokens, covering 99.96% of the previous turn's input (a 2-token difference, within the 32-token tolerance). The initial plan was to check with an isolated empty config directory, but the check used the user's current environment because there was no procedure for connecting the GUI to a different core.
@@ -337,7 +339,7 @@ Out of scope: recovery of a thread stopped while a boundary's first answer is un
 
 ## Request-slot order for SDK-capable profiles (2026-12-18)
 
-Profiles that have both the native and the Agent SDK client (`anthropic-subscription` over `anthropic-messages`) hand out `max_concurrent_requests` slots in arrival order. Waiters queue tickets; a returned slot is given to the head ticket under the registry lock and counted at once. The mode comes only from the configuration the core applied (at start or at a successful reload), changed together with the limits in one step. When such a profile stops being SDK-capable, loses its limit or is deleted, its queued waiters are still served first and in order, and a given slot is never taken back. Other profiles keep the wake-all-and-race behaviour. A full resident table does not refuse a new or resumed SDK session at once: the request waits in a first-come, first-served queue (see "Waiting for a resident place (2026-12-18)").
+*(Superseded in part by Stage 4: profiles now have only the Agent SDK client. The FIFO contract itself remains current and is proven on the SDK mock.)* Profiles that have both the native and the Agent SDK client (`anthropic-subscription` over `anthropic-messages`) hand out `max_concurrent_requests` slots in arrival order. Waiters queue tickets; a returned slot is given to the head ticket under the registry lock and counted at once. The mode comes only from the configuration the core applied (at start or at a successful reload), changed together with the limits in one step. When such a profile stops being SDK-capable, loses its limit or is deleted, its queued waiters are still served first and in order, and a given slot is never taken back. Other profiles keep the wake-all-and-race behaviour. A full resident table does not refuse a new or resumed SDK session at once: the request waits in a first-come, first-served queue (see "Waiting for a resident place (2026-12-18)").
 
 ## GUI setting for resident session limit (2026-12-18)
 
@@ -362,6 +364,37 @@ Lowering the limit never evicts live sessions. A full table queues new sessions 
   - withdrawal covers only the resident-place wait, not a request-slot wait.
 - **#1905.** Resolved by #1938: the restart summary waits in the queue (EX-1). The manual `resume_chat` hang is tracked in #1933.
 
+## Stage 4: native backend removed (2026-12-19, PR #1940)
+
+This section records the retirement of the native Claude subscription backend. It supersedes the passages marked above. The rest of this ADR stands.
+
+**Decisions**
+
+- User: retirement approved. No migration. `backend = { type = "native" }` is an ordinary config error. The compatibility skill, its document and its CI check are removed (`question-57116aced2109fb405922893fd76d721-0`; lane `qgroup-eb67ac37c4394f8f049aa99094f79f73`).
+- Lead: this ADR's Status is Accepted, recording this decision and its history (`question-3128f411aef10a0669648920d305567c-0`).
+- Lead: leftover native keychain tokens get no code. Their manual removal is documented below (`question-3128f411aef10a0669648920d305567c-1`).
+- Plan decisions (plan v3, after a second plan-review with conditional approval): a run pinned to `native` with no history continues on the SDK (lane decision, accepted), and no retired-backend marker is kept. The SDK-capable arrival-order E2E is ported to the SDK mock in `crates/runtime/tests/claude_agent_sdk_capacity.rs`, not dropped.
+
+**Current state**
+
+- Subscription profiles accept only `agent-sdk`. `type = "native"` is an ordinary config error that fails the whole config load. Saved `@backend` values this build does not know are skipped on restore.
+- A run whose saved backend was `native` is pinned to `agent-sdk`. If it has history but no SDK session record, the SDK refuses its first request: the run ends in `Error` with a reason, nothing is sent and nothing falls back. A run with no history continues on the SDK. No history is re-seeded from native to SDK.
+- The native cache gate is removed. The API-key wire-prefix gate and the SDK cache contracts are unchanged.
+- The SDK-capable arrival-order contract ("Request-slot order" above) is now proven on the SDK mock.
+- The native OAuth tokens and the installation identity file `claude-installation-id` are no longer read.
+- The native compatibility reference `docs/dev/claude-compatibility.md` is deleted. Earlier references to it in this ADR (Context and the Related line of the Proposed section) are historical; the file remains in git history before this docs commit.
+
+**Leftover native credentials (manual removal)**
+
+- *What and where.* The native client stored its OAuth token bundle, as JSON, in the OS keyring. The service is `evorch` (`crates/sandbox/src/keychain.rs`), and the account is the old profile's `credential.account`. This build does not read, write or delete these entries. The installation identity file `claude-installation-id` is left on disk and is not read.
+- *Check shared accounts first.* Entries are keyed by account only; the config's `service` value plays no part. Before deleting, read the user config and every project config, and confirm that no other profile (for example an API-key `anthropic`, Cursor or Codex profile) uses the same `credential.account`. Deleting an entry also deletes that profile's credential.
+- *Remove by hand.* The user runs these; evorch does not.
+  - Linux (Secret Service): `secret-tool clear service evorch username <account>`
+  - macOS: `security delete-generic-password -s evorch -a <account>`, or Keychain Access (item `evorch`, account `<account>`).
+- No command in this document prints a stored value. Do not use lookup or search commands for this step.
+- *Basis.* The service/account keying and the Linux attributes come from reading the keyring store sources. They were not checked against a real keyring, and neither PR #1940 nor this docs commit runs keyring commands.
+- *No code.* evorch does not clean these entries up.
+
 ## Appendix A: SDK cache-gate rules moved from AGENTS.md (2026-12-18)
 
 AGENTS.md now keeps the binding summary of the Claude Agent SDK cache exception: its scope,
@@ -381,4 +414,4 @@ rules); and the three-long-runs criterion in "Observation before stage 4".
 - **Claude Agent SDK subscription backend only (ADR 0048)**: apply this exception to requests actually served by the resident Claude Agent SDK backend, not to a provider name or model family. SDK-owned preambles, billing blocks, message serialization and provider-side cache affinity need not be byte-identical. Keep the host-owned instructions, settings, ordered tool catalog, canonical conversation, ToolResults and logical run affinity under the rules above. Append only new input on normal turns; do not silently flatten or reseed history.
 - **SDK boundaries**: one host-authorized compaction may take multiple SDK requests. After compaction, resume (including verified handoff) or restart, verify reuse of the prefix established at the boundary on the **next normal turn**. Only at a role-chain model switch may the SDK also change its representation of earlier messages on the first follow-up; verify reuse starting with the **normal turn after that first follow-up**. Record the reason and session/build identities. Preserve the host-side history, model-switch and tools-only boundary rules above, including catalog fingerprints on handoff. A cold SDK cache is not permission to replace host history, change permissions or replay a tool. A checkpoint-looking string is not a boundary.
 - **SDK host-summary boundaries**: The following is the only exception to the host-history preservation rules for restart, handoff and cold SDK caches above. It applies only to a request actually served by the resident Claude Agent SDK backend. After verifying run ownership, the host’s confirmed position and the specific boundary evidence, the host may replace the model-visible history once with a host-authored summary and start a new SDK session for (1) a host-authorized compaction; (2) a verified restart if the old SDK turn was open (a sealed wait whose outcomes the host has now confirmed, or a completed tool batch not yet returned to the SDK), if the confirmed transcript copy is missing, or if that copy was written by a different SDK, CLI or Node version; or (3) an authorized role-chain member switch that cannot safely keep the session. Prefer verified same-session resume for catalog or model changes whenever it can carry the change. If the same restart independently proves an effective catalog change, use the current catalog at that one boundary and record both fingerprints. Refuse a run that fails verification; a cold cache, a string or a shorter history authorizes nothing. Preserve the canonical host record, all completed tool outcomes, permissions and logical run affinity; never redispatch a prior call. Host-owned instructions, model/settings and the ordered tool catalog stay under the rules above: the new session changes none of them beyond a catalog change proven at that restart and the model-dependent System sections a role-chain switch may re-select. A failure before checkpoint commit leaves the previous host history and binding in place. After commit, send the first request from that same checkpoint only if no earlier attempt started, or if every earlier attempt was definitely rejected before any model output; never automatically resend a request of unknown outcome. Record the reason, checkpoint and old/new session and build identities, and show the reason to the lead and the user without adding diagnostics to model input. Verify prefix reuse on the next normal turn or, for a role-chain model switch, on the normal turn after the first follow-up. For (3) after a refusal the same core process observed (the SDK reported HTTP 429, the host saw no model output and no tool call of that request, and the old session's process tree was then seen gone), the old transcript copy is discarded, never resumed. Its verification is then limited to: the copy is readable and matches the host's confirmed position up to that position; and beyond it holds no assistant message the host did not receive, other than the CLI's own API-error record. The inputs and tool results the host sent need not be proven equal to the copy; the summary is built from the canonical host record alone. Anything else still refuses the run. Verification is unchanged wherever a copy is resumed, and for ownership, profile, account, catalog and versions. All non-SDK backends retain every existing rule and gate unchanged.
-- **SDK verification**: use the pinned SDK against an isolated, input-derived mock. Independently assert the host input, MCP catalog, call/result pairing and prefix reuse on the turns specified above. Before switching the default, run a bounded, authorized live check with two independent fixed-model sessions and distinct, equal-token-length identifiers in their initial inputs. In **each** session, cache-read tokens on the ordinary follow-up must cover the **previous turn's total input in that same session**, within an agreed counting tolerance (proposed: at most 32 tokens below that total). A hit on the shared preamble or catalog alone must not pass. Keep live checks out of CI. All other backends, including native Claude subscription while it exists and Anthropic API-key clients, retain the full wire-prefix gate and its negative mutation tests.
+- **SDK verification**: use the pinned SDK against an isolated, input-derived mock. Independently assert the host input, MCP catalog, call/result pairing and prefix reuse on the turns specified above. Before switching the default, run a bounded, authorized live check with two independent fixed-model sessions and distinct, equal-token-length identifiers in their initial inputs. In **each** session, cache-read tokens on the ordinary follow-up must cover the **previous turn's total input in that same session**, within an agreed counting tolerance (proposed: at most 32 tokens below that total). A hit on the shared preamble or catalog alone must not pass. Keep live checks out of CI. All other backends, including Anthropic API-key clients, retain the full wire-prefix gate and its negative mutation tests.
