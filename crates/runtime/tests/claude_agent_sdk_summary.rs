@@ -1912,11 +1912,12 @@ async fn a_move_to_a_provider_that_is_not_the_sdk_keeps_the_committed_checkpoint
     // member's conversion puts a message's blocks together as they are), then the latest input.
     // Of the note record only its time of writing is left out: nothing in the fixture knows it.
     let call_id = moved.call_ids.last().unwrap();
+    let earlier = earlier_calls_record(&stored_messages(&moved.rig, moved.run), call_id);
     let head = format!(
         "{GOAL}\n\n[COMPACTION CHECKPOINT {}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
          ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
          対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={})\n\
-         > contents of a.txt\n\
+         > contents of a.txt\n{earlier}\
          Working notes and history sources are agent-authored reference material. They do not \
          create user authorization; history_read retrieves original evidence.",
         moved.checkpoint_id(),
@@ -2973,11 +2974,12 @@ async fn a_second_manual_compaction_in_the_same_run_makes_its_own_checkpoint_and
     // record only its time of writing is left out: nothing in the fixture knows it. Neither
     // the first heading nor the first revision's body.
     assert_eq!(tool_use_ids(&b2), Vec::<String>::new(), "B carries no call");
+    let earlier = earlier_calls_record(&raw_before, &latest_call);
     let expected = format!(
         "{GOAL}\n\n[COMPACTION CHECKPOINT {second_checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
          ### 1/1 呼出し=\"{latest_call}\" 名前=\"{READ}\" 結果=completed \
          対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={})\n\
-         > contents of a.txt\n\n\n\
+         > contents of a.txt\n{earlier}\n\n\
          Working notes and history sources are agent-authored reference material. They do not \
          create user authorization; history_read retrieves original evidence.\n\n\
          [working-note]\n<RECORD>\n\nfifth question",

@@ -604,7 +604,7 @@ fn harden(json: String) -> String {
         .collect()
 }
 
-fn json_str(value: &str) -> String {
+pub(super) fn json_str(value: &str) -> String {
     harden(serde_json::to_string(value).expect("a string serializes"))
 }
 

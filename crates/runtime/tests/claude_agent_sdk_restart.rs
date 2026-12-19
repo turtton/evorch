@@ -2784,10 +2784,11 @@ async fn assert_wait_summarized_of(
         Waiting::Events => String::new(),
         Waiting::Runs => format!(" 対象={{\"run_id\":\"{child}\"}}"),
     };
+    let earlier = claude_agent_sdk_support::earlier_calls_record(&raw, &open_wait);
     let checkpoint_message = format!(
         "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
          ### 1/1 呼出し=\"{open_wait}\" 名前=\"wait\" 結果=completed{target}{values} 原本=history_read(source=self, offset={position})\n\
-         {quoted}\n"
+         {quoted}\n{earlier}"
     );
     let expected_b = std::iter::once(GOAL)
         .chain([checkpoint_message.as_str(), latest_instruction])

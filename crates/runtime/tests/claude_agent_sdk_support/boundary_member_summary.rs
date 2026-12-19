@@ -227,7 +227,19 @@ fn boundary_notices(events: &[event_bus::Event]) -> Vec<String> {
 /// B's input as the fixture alone writes it: the run's goal, the host checkpoint with the one
 /// completed result the history holds, and the latest input.
 fn expected_b(checkpoint_id: &str, call_id: &str, position: usize, latest: &str) -> String {
-    expected_b_for(GOAL, checkpoint_id, call_id, position, latest)
+    expected_b_for(GOAL, checkpoint_id, call_id, position, "", latest)
+}
+
+/// [`expected_b`] for a checkpoint that also records earlier calls (`earlier`, from
+/// [`super::earlier_calls_record`]).
+fn expected_b_after_calls(
+    earlier: &str,
+    checkpoint_id: &str,
+    call_id: &str,
+    position: usize,
+    latest: &str,
+) -> String {
+    expected_b_for(GOAL, checkpoint_id, call_id, position, earlier, latest)
 }
 
 fn expected_b_for(
@@ -235,13 +247,14 @@ fn expected_b_for(
     checkpoint_id: &str,
     call_id: &str,
     position: usize,
+    earlier: &str,
     latest: &str,
 ) -> String {
     format!(
         "{goal}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
          ### 1/1 呼出し=\"{call_id}\" 名前=\"{READ}\" 結果=completed \
          対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
-         > contents of a.txt\n\n\n{latest}"
+         > contents of a.txt\n{earlier}\n\n{latest}"
     )
 }
 
@@ -1288,13 +1301,14 @@ pub async fn product_member_summary_after_429_on_the_first_batch_of_a_new_sessio
     let call_ids = stored_call_ids(&raw);
     assert_eq!(call_ids.len(), 2, "the first call and the one B asks for");
     let checkpoint_id = format!("ckpt-{run}-0");
+    let earlier = super::earlier_calls_record(&raw, &call_ids[0]);
     assert_eq!(
         host_texts(b),
         [format!(
             "{read_it}\n\n[COMPACTION CHECKPOINT {checkpoint_id}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
              ### 1/1 呼出し=\"{}\" 名前=\"{READ}\" 結果=completed \
              対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={})\n\
-             > contents of a.txt\n",
+             > contents of a.txt\n{earlier}",
             call_ids[0],
             result_position(&raw)
         )],
@@ -1411,9 +1425,11 @@ pub async fn product_member_summary_after_429_on_the_results_step_of_a_summarize
             })
         })
         .expect("the history holds the result of the second call");
+    let earlier = super::earlier_calls_record(&raw, &call_ids[1]);
     assert_eq!(
         host_texts(third),
-        [expected_b(
+        [expected_b_after_calls(
+            &earlier,
             &checkpoint_1,
             &call_ids[1],
             answered_second,
@@ -1461,7 +1477,13 @@ pub async fn product_member_summary_after_429_on_the_results_step_of_a_summarize
     assert_eq!((f.model.as_str(), n.model.as_str()), (THIRD, THIRD));
     assert_eq!(prefix_broken(third_wire, f), None);
     assert_eq!(prefix_broken(f, n), None);
-    let b_input = expected_b(&checkpoint_1, &call_ids[1], answered_second, &again);
+    let b_input = expected_b_after_calls(
+        &earlier,
+        &checkpoint_1,
+        &call_ids[1],
+        answered_second,
+        &again,
+    );
     assert_eq!(
         owned_messages(f),
         expected_after_b(

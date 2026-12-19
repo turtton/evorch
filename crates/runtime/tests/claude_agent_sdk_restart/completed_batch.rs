@@ -59,10 +59,23 @@ async fn held_marked(count: usize, marker: &str) -> Held {
         .unwrap();
     until_approval(&mut events).await;
     until_approval(&mut asked).await;
+    held_of(rig, run, registry, asked, count, 0)
+}
+
+/// The run held for approval, read from what it stored: `earlier` is the number of host calls
+/// that ran before the held ones.
+fn held_of(
+    rig: Rig,
+    run: RunId,
+    registry: Arc<sandbox::approval::ApprovalRegistry>,
+    asked: event_bus::EventReceiver,
+    count: usize,
+    earlier: usize,
+) -> Held {
     let original = rig.mock.requests().last().unwrap().clone();
     let sent_before = rig.mock.requests().len();
-    assert_eq!(sent_before, 1);
-    assert_eq!(rig.executed.count(), 0, "the call is held");
+    assert_eq!(sent_before, 1 + 2 * earlier);
+    assert_eq!(rig.executed.count(), earlier, "the call is held");
     let old_copy = rig.copy_of(run).expect("the run has a copy");
     let record = binding_of(&old_copy);
     assert_eq!(record["sdk"], Value::Null, "the SDK confirmed no position");
@@ -1336,4 +1349,126 @@ async fn a_batch_outside_the_catalog_on_the_first_request_after_a_restart_that_c
             .is_err()
     );
     assert_eq!(restarted.rig.mock.requests().len(), sent_before + 1);
+}
+
+/// A run whose earlier turns each made one host call (`grep`, never held, `steps` of them), and
+/// whose last step called `read`, held for approval when the core is asked to stop.
+async fn held_after_steps(steps: usize) -> Held {
+    let mut registry = None;
+    let configure = gate_on_read(&mut registry);
+    let rig = Rig::start_observing_mcp_with(configure)
+        .await
+        .with_storage();
+    let registry = registry.unwrap();
+    let mut events = rig.bus.subscribe();
+    let asked = rig.bus.subscribe();
+    let step = |n: usize| format!(r#"[call-tool:{SHOT}:{{"path":"step-{n}.txt"}}]"#);
+    let run = rig
+        .runtime
+        .delegate_chat(
+            THREAD,
+            runtime::Role::Worker,
+            format!("go {}", step(1)),
+            run_config(),
+        )
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    for n in 2..=steps {
+        turn_of(&rig, &mut events, run, &step(n)).await;
+    }
+    rig.runtime
+        .send_message(run, format!(r#"[call-tool:{READ}:{{"path":"a.txt"}}]"#))
+        .unwrap();
+    until_approval(&mut events).await;
+    let mut asked = asked;
+    until_approval(&mut asked).await;
+    held_of(rig, run, registry, asked, 1, steps)
+}
+
+// Given: a run that made 14 host calls in earlier turns, then called `read`, and was stopped
+//        with the read's result held by the host and not given to the SDK session
+// When: the restart summarizes the finished batch for a new session
+// Then: B (the first input after the restart) records each of the 14 earlier calls (name, input,
+//       outcome and where the original is) beside the read the column describes; nothing that
+//       ran before is run again (only the held read, once at the stop, and B's own call), and the
+//       request after B and the next normal turn reuse the input before them
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_summary_records_the_calls_that_ran_before_the_finished_batch() {
+    const STEPS: usize = 14;
+    let held = held_after_steps(STEPS).await;
+    let (call, sent_before) = (held.call.clone(), held.sent_before);
+    let before = held.rig.executed.calls();
+    assert_eq!(before.len(), STEPS, "the steps ran, the read is held");
+    let mut restarted = restart(held, How::Cold, Catalog::Same, Changes::default()).await;
+    let run = restarted.run;
+    assert!(restarted.refusal.is_none(), "{:?}", restarted.refusal);
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent_before + 2,
+        "B and the request after its call"
+    );
+    let (b, continued) = (&requests[sent_before], &requests[sent_before + 1]);
+    assert_eq!(b.message_count, 1);
+    let raw = stored_messages(restarted.rig.dir.path(), run);
+    let earlier = earlier_calls_record(&raw, &call);
+    assert_eq!(earlier.matches("- 呼出し=").count(), STEPS, "{earlier}");
+    let [text] = host_first_input_texts(b).try_into().expect("B is one text");
+    assert!(
+        text.contains(&earlier),
+        "B carries the record of the earlier calls: {text}"
+    );
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("- 呼出し="))
+        .collect();
+    assert_eq!(rows.len(), STEPS, "{text}");
+    for (index, row) in rows.iter().enumerate() {
+        assert!(
+            row.contains(&format!("名前=\"{SHOT}\" 結果=completed")),
+            "{row}"
+        );
+        assert!(
+            text.contains(&format!("> {{\"path\":\"step-{}.txt\"}}\n", index + 1)),
+            "step {}",
+            index + 1
+        );
+    }
+    assert!(
+        text.contains(&format!(
+            "### 1/1 呼出し=\"{call}\" 名前=\"{READ}\" 結果=completed"
+        )),
+        "the column still describes the read: {text}"
+    );
+
+    // Nothing stored was run again: the steps and the held read ran once, then B's own call.
+    let after = restarted.rig.executed.calls();
+    assert_eq!(after[..STEPS], before[..]);
+    assert_eq!(after[STEPS], (READ.to_owned(), json!({"path": "a.txt"})));
+    assert_eq!(after.len(), STEPS + 2, "{after:?}");
+
+    assert!(
+        reuses_previous_input(b, continued),
+        "the request after B reused {} of {} bytes",
+        continued.cached_bytes,
+        b.prompt_bytes
+    );
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "the next normal turn",
+    )
+    .await;
+    let requests = restarted.rig.mock.requests();
+    let next = requests.last().unwrap();
+    assert!(
+        reuses_previous_input(continued, next),
+        "the next normal turn reused {} of {} bytes",
+        next.cached_bytes,
+        continued.prompt_bytes
+    );
+    finish(restarted).await;
 }
