@@ -163,7 +163,7 @@ pub fn code_block(ui: &mut Ui, content: &str, color: Color32) {
     egui::Frame::new()
         .fill(palette().SURFACE_RAISED)
         .corner_radius(R_SM)
-        .inner_margin(SP_2)
+        .inner_margin(egui::vec2(SP_2, 6.0))
         .show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(content).monospace().color(color)).wrap());
         });

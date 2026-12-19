@@ -180,7 +180,20 @@ pub const SP_2: f32 = 8.0;
 pub const SP_3: f32 = 12.0;
 pub const SP_4: f32 = 16.0;
 pub const ROW_COMPACT: f32 = 36.0;
-pub const COMPOSER_MIN_HEIGHT: f32 = 48.0;
+/// The composer input's least height with its padding: [`COMPOSER_INPUT_PAD`] above and below one
+/// line of text.
+pub const COMPOSER_MIN_HEIGHT: f32 = 32.0;
+/// The padding (x, y) of the composer's text input on the desktop.
+pub const COMPOSER_INPUT_PAD: (f32, f32) = (10.0, 4.0);
+/// The height of a compact row or control: a tool call's header, a ghost button of the composer's
+/// selector row, an item of an artifacts card, the header of the queue band.
+pub const CONTROL_COMPACT: f32 = 20.0;
+/// The visual side of the Web composer's controls. Their hit area stays [`TOUCH_TARGET`]: the
+/// difference is made up by [`WEB_HIT_SLOP`] on each side.
+pub const WEB_CONTROL: f32 = 40.0;
+/// How far a Web control's hit area reaches past its drawn circle on each side. Two neighbours
+/// 4 points apart split the gap between them at its midpoint.
+pub const WEB_HIT_SLOP: f32 = (TOUCH_TARGET - WEB_CONTROL) / 2.0;
 pub const COMPOSER_MAX_HEIGHT: f32 = 180.0;
 /// sidebar の project / thread 行の高さ。ROW_COMPACT (36) はエディタ系 (agent.rs) 向けに残す。
 pub const ROW_DENSE: f32 = 28.0;

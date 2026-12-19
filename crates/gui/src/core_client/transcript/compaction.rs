@@ -1,14 +1,20 @@
-//! The cards of a compaction in a conversation, in the manner of a tool call's card.
+//! The rows of a compaction in a conversation: one line with a label in the middle between two
+//! rules, and no background.
 //!
-//! A live card stands for an operation that runs or ended without a committed row: the
-//! spinner and the time while it works, the text of a model-written summary as it is written,
-//! and a mark when it did not complete. The committed row of a successful compaction is drawn
-//! as the card that replaces it: what happened in one line, and a `Details` part that stays
-//! closed until pressed, which holds the summary and the facts of the replacement. The
-//! summary is plain text, never rendered as Markdown.
+//! A live row stands for an operation that runs or ended without a committed row: the
+//! spinner and the time while it works, and a mark when it did not complete; the text of a
+//! model-written summary, as it is written, is in the block the row opens. The committed row of
+//! a successful compaction is drawn as the row that replaces it: what happened in one line, and
+//! a block of details below it that stays closed until the label is pressed, which holds the
+//! summary and the facts of the replacement. The summary is plain text, never rendered as
+//! Markdown.
 use web_time::Instant;
 
-use egui::{Align, Label, Layout, RichText, Role, Sense, Ui, WidgetInfo};
+use egui::epaint::RectShape;
+use egui::{
+    Align, Color32, Label, Layout, Rect, RichText, Role, Sense, Shape, Stroke, TextWrapMode, Ui,
+    UiBuilder, WidgetInfo, WidgetText,
+};
 use workbench_protocol::{
     namespaces::conversation::CompactionPath,
     views::{CommittedMessage, CompactionOrigin, CompactionView, MessageContent},
@@ -19,9 +25,9 @@ use super::{ViewAnchor, content_text};
 use crate::core_client::live_compaction::{LiveCompaction, Phase};
 use crate::core_client::tool_activity::format_time;
 use crate::theme::icons;
-use crate::theme::text::muted;
+use crate::theme::text::{medium, muted};
 use crate::theme::tokens::*;
-use crate::theme::widgets::{copy_id_button, soft_frame};
+use crate::theme::widgets::{block_frame, copy_id_button, row_fill};
 
 /// The text a successful provider-side compaction records in place of a summary: the provider
 /// returns the new context as an opaque result, so there is no summary to show.
@@ -64,14 +70,164 @@ fn facts(view: &CompactionView) -> String {
 /// delay, not a time measured.
 pub(super) const IDLE_HINT: &str = "Compacted while the conversation waited for input, before its prompt cache expired. The delay is counted from the last request.";
 
-fn title(ui: &mut Ui, glyph: &str, text: &str, color: egui::Color32) {
-    let label = ui.add(
-        Label::new(RichText::new(icons::with_icon(glyph, text)).color(color)).selectable(false),
-    );
-    label.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+/// The height of the one line a compaction takes, and the room kept above and below it.
+const ROW_HEIGHT: f32 = 20.0;
+const ROW_MARGIN: f32 = 6.0;
+
+/// The opacity of the rules either side of the label.
+const RULE_OPACITY: f32 = 0.35;
+
+/// One piece of the label in the middle of a compaction's row, left to right.
+enum Part<'a> {
+    /// The name with its glyph, heavier than the rest. Assistive technology reads `name` alone.
+    Title {
+        glyph: &'a str,
+        name: &'a str,
+        color: Color32,
+    },
+    Muted(String),
+    /// The turning mark of an operation that runs.
+    Spinner,
+    /// A mark of how an operation ended, named `name`.
+    Mark {
+        glyph: &'static str,
+        color: Color32,
+        name: &'static str,
+    },
+    /// Whether what the row folds is open.
+    Caret(bool),
 }
 
-/// The committed row of a successful compaction, as a card.
+fn title_text(glyph: &str, name: &str, color: Color32) -> RichText {
+    medium(icons::with_icon(glyph, name))
+        .size(FONT_SMALL)
+        .color(color)
+}
+
+fn caret_text(open: bool) -> RichText {
+    muted(if open {
+        icons::CARET_DOWN
+    } else {
+        icons::CARET_RIGHT
+    })
+}
+
+fn text_width(ui: &Ui, text: RichText) -> f32 {
+    WidgetText::from(text)
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        )
+        .size()
+        .x
+}
+
+fn part_width(ui: &Ui, part: &Part<'_>) -> f32 {
+    match part {
+        Part::Title { glyph, name, color } => text_width(ui, title_text(glyph, name, *color)),
+        Part::Muted(text) => text_width(ui, muted(text.as_str())),
+        Part::Spinner => text_width(ui, RichText::new(icons::CIRCLE_NOTCH)),
+        Part::Mark { glyph, .. } => text_width(ui, RichText::new(*glyph)),
+        Part::Caret(open) => text_width(ui, caret_text(*open)),
+    }
+}
+
+fn draw_part(ui: &mut Ui, part: &Part<'_>) {
+    match part {
+        Part::Title { glyph, name, color } => {
+            let label = ui.add(Label::new(title_text(glyph, name, *color)).selectable(false));
+            label.widget_info(|| WidgetInfo::labeled(Role::Label, true, *name));
+        }
+        Part::Muted(text) => {
+            ui.add(Label::new(muted(text.as_str())).selectable(false));
+        }
+        Part::Spinner => running_mark(ui),
+        Part::Mark { glyph, color, name } => status_mark(ui, glyph, *color, name),
+        Part::Caret(open) => {
+            ui.add(Label::new(caret_text(*open)).selectable(false));
+        }
+    }
+}
+
+/// A compaction as one line: a rule, the label, a rule. `foldable` is whether pressing the label
+/// opens something, which is then `Some` of whether it is open now; the label shows the hover
+/// of a row where it can be pressed. `hint` is said while the pointer is on the label.
+fn centred_row(
+    ui: &mut Ui,
+    id: egui::Id,
+    parts: &[Part<'_>],
+    foldable: Option<bool>,
+    hint: Option<&str>,
+) -> egui::Response {
+    let gap = SP_1;
+    let content = parts.iter().map(|part| part_width(ui, part)).sum::<f32>()
+        + gap * parts.len().saturating_sub(1) as f32;
+    let width = ui.available_width();
+    let (outer, _) = ui.allocate_exact_size(
+        egui::vec2(width, ROW_HEIGHT + 2.0 * ROW_MARGIN),
+        Sense::hover(),
+    );
+    let band = outer.shrink2(egui::vec2(0.0, ROW_MARGIN));
+    let label = Rect::from_center_size(
+        band.center(),
+        egui::vec2((content + 2.0 * SP_2).min(width), ROW_HEIGHT),
+    );
+    let background = ui.painter().add(Shape::Noop);
+    let mut inner = ui.new_child(
+        UiBuilder::new()
+            .max_rect(label.shrink2(egui::vec2(SP_2, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    inner.set_clip_rect(ui.clip_rect().intersect(label));
+    inner.spacing_mut().item_spacing.x = gap;
+    for part in parts {
+        draw_part(&mut inner, part);
+    }
+    let response = ui.interact(
+        label,
+        id,
+        if foldable.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if foldable.is_some() {
+        let fill = row_fill(ui, id, response.hovered(), false);
+        ui.painter()
+            .set(background, RectShape::filled(label, R_SM, fill));
+    }
+    let rule = Stroke::new(
+        STATUS_STROKE,
+        palette().TEXT_MUTED.gamma_multiply(RULE_OPACITY),
+    );
+    let y = band.center().y;
+    let room = SP_2;
+    if label.left() - room > band.left() {
+        ui.painter()
+            .hline(band.left()..=label.left() - room, y, rule);
+    }
+    if label.right() + room < band.right() {
+        ui.painter()
+            .hline(label.right() + room..=band.right(), y, rule);
+    }
+    match hint {
+        Some(hint) => response.on_hover_text(hint),
+        None => response,
+    }
+}
+
+/// The name a pressable label has for assistive technology, and whether it is open.
+fn name_toggle(ui: &Ui, response: &egui::Response, open: bool) {
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Details"));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(open));
+}
+
+/// The committed row of a successful compaction: its line, and below it, once pressed, a block
+/// with the details.
 pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage) {
     let Some(view) = &message.compaction else {
         return;
@@ -81,45 +237,43 @@ pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessag
     let id = egui::Id::unique(("compaction-open", message.run.as_str(), message.index.get()));
     ui.push_id(id, |ui| {
         let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
-        soft_frame(palette().SURFACE).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let head = ui.horizontal_wrapped(|ui| {
-                let glyph = if idle {
-                    icons::MOON
-                } else {
-                    icons::ARROWS_IN_LINE_VERTICAL
-                };
-                title(ui, glyph, "Context compacted", palette().TEXT);
-                ui.add(Label::new(muted(facts(view))).selectable(false));
-            });
-            if idle {
-                head.response.on_hover_text(IDLE_HINT);
-            }
-            let caret = if open {
-                icons::CARET_DOWN
-            } else {
-                icons::CARET_RIGHT
-            };
-            let toggle = ui.add(
-                Label::new(muted(format!("{caret} Details")))
-                    .selectable(false)
-                    .sense(Sense::click()),
-            );
-            toggle.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Details"));
-            if toggle.clicked() {
-                ui.data_mut(|data| data.insert_temp(id, !open));
-            }
-            if open {
+        let glyph = if idle {
+            icons::MOON
+        } else {
+            icons::ARROWS_IN_LINE_VERTICAL
+        };
+        let parts = [
+            Part::Title {
+                glyph,
+                name: "Context compacted",
+                color: palette().TEXT,
+            },
+            Part::Muted(facts(view)),
+            Part::Caret(open),
+        ];
+        let row = centred_row(
+            ui,
+            id.with("row"),
+            &parts,
+            Some(open),
+            idle.then_some(IDLE_HINT),
+        );
+        name_toggle(ui, &row, open);
+        if row.clicked() {
+            ui.data_mut(|data| data.insert_temp(id, !open));
+        }
+        if open {
+            block_frame(6).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 details(ui, env, message, view);
-            }
-        });
+            });
+        }
     });
 }
 
 /// The part a person opens: the facts of the replacement, and the summary. Its text is read
 /// only when this is drawn.
 fn details(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage, view: &CompactionView) {
-    ui.add_space(SP_1);
     ui.add(
         Label::new(muted(format!(
             "Messages {}\u{2013}{} summarized at {}% of a {}-token window",
@@ -155,7 +309,7 @@ fn details(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage, view:
         .max_height(TEXT_MAX_HEIGHT)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.add(Label::new(text).wrap());
+            ui.add(Label::new(muted(text)).wrap());
         });
 }
 
@@ -188,67 +342,77 @@ fn live_card(ui: &mut Ui, card: &LiveCompaction, now: Instant) -> bool {
     ui.push_id(
         ("compaction-card", card.run.as_str(), &card.operation),
         |ui| {
-            soft_frame(palette().SURFACE).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let head = ui.horizontal(|ui| {
-                    let (name, color) = match &card.phase {
-                        Phase::Running {
-                            mode: Some(CompactionPath::ModelSummary),
-                            ..
-                        } => ("Summarizing context\u{2026}", palette().TEXT),
-                        Phase::Running { .. } => ("Compacting context\u{2026}", palette().TEXT),
-                        Phase::Completed => ("Context compacted", palette().TEXT),
-                        Phase::DidNotComplete => {
-                            ("Context compaction did not complete", palette().WARNING_FG)
-                        }
-                    };
-                    title(ui, icons::ARROWS_IN_LINE_VERTICAL, name, color);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        match card.phase {
-                            Phase::Running { .. } => running_mark(ui),
-                            Phase::Completed => {}
-                            Phase::DidNotComplete => {
-                                status_mark(
-                                    ui,
-                                    icons::WARNING,
-                                    palette().WARNING_FG,
-                                    "Not completed",
-                                );
-                            }
-                        }
-                        if let Some(time) = card.time(now) {
-                            let time =
-                                ui.add(Label::new(muted(format_time(time))).selectable(false));
-                            if card.from_snapshot {
-                                time.on_hover_text("Time observed by this window");
-                            }
-                        }
-                    });
-                });
-                in_view = ui.is_rect_visible(head.response.rect);
-                if let Phase::Running {
+            let (name, color) = match &card.phase {
+                Phase::Running {
+                    mode: Some(CompactionPath::ModelSummary),
+                    ..
+                } => ("Summarizing context\u{2026}", palette().TEXT),
+                Phase::Running { .. } => ("Compacting context\u{2026}", palette().TEXT),
+                Phase::Completed => ("Context compacted", palette().TEXT),
+                Phase::DidNotComplete => {
+                    ("Context compaction did not complete", palette().WARNING_FG)
+                }
+            };
+            // What a running operation has written so far is what its row opens onto.
+            let preview = match &card.phase {
+                Phase::Running {
                     preview,
                     preview_truncated,
                     ..
-                } = &card.phase
-                    && !preview.is_empty()
-                {
-                    ui.add_space(SP_1);
-                    let shown = if *preview_truncated {
-                        format!("\u{2026}{preview}")
-                    } else {
-                        preview.clone()
-                    };
-                    egui::ScrollArea::vertical()
-                        .id_salt("compaction-preview")
-                        .max_height(TEXT_MAX_HEIGHT)
-                        .stick_to_bottom(true)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.add(Label::new(muted(shown)).wrap());
-                        });
+                } if !preview.is_empty() => Some(if *preview_truncated {
+                    format!("\u{2026}{preview}")
+                } else {
+                    preview.clone()
+                }),
+                _ => None,
+            };
+            let open_id = ui.scope_id().with("open");
+            let open = preview
+                .as_ref()
+                .map(|_| ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false)));
+            let mut parts = vec![Part::Title {
+                glyph: icons::ARROWS_IN_LINE_VERTICAL,
+                name,
+                color,
+            }];
+            match card.phase {
+                Phase::Running { .. } => parts.push(Part::Spinner),
+                Phase::Completed => {}
+                Phase::DidNotComplete => parts.push(Part::Mark {
+                    glyph: icons::WARNING,
+                    color: palette().WARNING_FG,
+                    name: "Not completed",
+                }),
+            }
+            if let Some(time) = card.time(now) {
+                parts.push(Part::Muted(format_time(time)));
+            }
+            if let Some(open) = open {
+                parts.push(Part::Caret(open));
+            }
+            let hint = card.from_snapshot.then_some("Time observed by this window");
+            let row_id = ui.scope_id().with("row");
+            let row = centred_row(ui, row_id, &parts, open, hint);
+            in_view = ui.is_rect_visible(row.rect);
+            if let Some(open) = open {
+                name_toggle(ui, &row, open);
+                if row.clicked() {
+                    ui.data_mut(|data| data.insert_temp(open_id, !open));
                 }
-            });
+                if let Some(shown) = preview.filter(|_| open) {
+                    block_frame(6).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("compaction-preview")
+                            .max_height(TEXT_MAX_HEIGHT)
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(Label::new(muted(shown)).wrap());
+                            });
+                    });
+                }
+            }
         },
     );
     card.running() && in_view

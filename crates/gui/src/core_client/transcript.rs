@@ -23,7 +23,7 @@ use crate::panes::transcript_widgets::user_bubble;
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
-use crate::theme::widgets::{ghost, ghost_icon_button};
+use crate::theme::widgets::{compact_controls, ghost, ghost_icon_button};
 use egui_commonmark::{TextMarksFn, TextPiece};
 
 pub(super) mod artifacts;
@@ -708,7 +708,7 @@ pub(super) fn render_transcript(
                             } else {
                                 cards::rows(ui, &mut env, &rows, view);
                             }
-                            ui.add_space(SP_2);
+                            ui.add_space(SP_1);
                         });
                     }
                     Item::Footer(boundary) => {
@@ -737,7 +737,7 @@ pub(super) fn render_transcript(
                         };
                         let now = cache.live_tools.now();
                         ticking = cards::live(ui, &mut env, &live, now, view);
-                        ui.add_space(SP_2);
+                        ui.add_space(SP_1);
                     }
                     if !compactions.is_empty() {
                         let now = cache.live_compactions.now();
@@ -1569,7 +1569,10 @@ fn tool_group(
         icons::CARET_RIGHT
     };
     let top = ui.cursor().min.y;
-    if ghost_icon_button(ui, icon, &title).clicked() {
+    let header = compact_controls(ui, (SP_2, FONT_BODY), |ui| {
+        ghost_icon_button(ui, icon, &title)
+    });
+    if header.clicked() {
         ui.data_mut(|data| data.insert_temp(id, !open));
     }
     // The header is not the card of the last call: opening the group must not move it. A group

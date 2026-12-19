@@ -1,6 +1,9 @@
 //! The one-column lane's disclosures. Viewport changes can clip or scroll the
 //! expanded content, but only a tap changes what is expanded.
-use egui::{Align, Id, Layout, Rect, Response, Sense, Ui, UiBuilder, vec2};
+use egui::{
+    Align, Align2, Color32, FontId, Id, Layout, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2,
+    vec2,
+};
 use workbench_protocol::ids::ThreadId;
 
 pub(super) mod budget;
@@ -9,7 +12,7 @@ use super::{Activity, StatusUsage, thread_phase, wall_text};
 use crate::core_client::cache::Cache;
 use crate::core_client::features::lanes::LaneCardView;
 use crate::panes::phase_indicator::phase_circle;
-use crate::theme::widgets::{accessible, badge, ghost, icon_text};
+use crate::theme::widgets::{accessible, badge, icon_text};
 use crate::theme::{icons, text::muted, tokens::*};
 use workbench_protocol::ids::RunId;
 
@@ -187,8 +190,36 @@ pub(super) fn status(
     }
 }
 
+/// A round control of the lane's composer, drawn like the Send button but for its fill: a
+/// [`WEB_CONTROL`] circle with an icon. Presses are taken [`WEB_HIT_SLOP`] further out on each
+/// side, so it is a touch target all the same.
 pub(super) fn control(ui: &mut Ui, icon: &str, label: &str) -> Response {
-    let response = ui.add(ghost(icon_text(icon)).min_size(vec2(TOUCH_TARGET, TOUCH_TARGET)));
+    let (circle, _) = ui.allocate_exact_size(Vec2::splat(WEB_CONTROL), Sense::hover());
+    let response = ui.interact(
+        circle.expand(WEB_HIT_SLOP),
+        ui.scope_id().with(("lane-control", label)),
+        Sense::click(),
+    );
+    let p = palette();
+    let fill = if response.hovered() {
+        p.INPUT.lerp_to_gamma(Color32::WHITE, 0.12)
+    } else {
+        p.INPUT
+    };
+    let painter = ui.painter();
+    painter.circle(
+        circle.center(),
+        WEB_CONTROL / 2.0,
+        fill,
+        Stroke::new(STATUS_STROKE, p.BORDER),
+    );
+    painter.text(
+        circle.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(FONT_ICON + 2.0),
+        p.TEXT,
+    );
     accessible(&response, label);
     response.on_hover_text(label)
 }

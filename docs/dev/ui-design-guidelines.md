@@ -151,7 +151,7 @@ Web:
   - 注意タブ（`attention_tab_style`）: inactive の文字色と outline（0.6 倍）を状態色にする。`PaneAttention` の Info=`INFO` / Error=`ERROR_FG`（`crates/gui/src/panes/tab_attention.rs`）。
 - 寸法トークン: `TOPBAR` 52、`ROW_DENSE` 28（サイドバーの project / thread 行）、`ROW_COMPACT` 36、`TAB_MAX_WIDTH` 144、Agents telemetry の列 `AGENTS_COL_MIN` 56 / `MAX` 160、Markdown 表のセル左右余白 `CELL_PAD_X` 8（`SP_2`）、操作部品の最小寸法 `INTERACT_MIN_WIDTH` 40 / `INTERACT_MIN_HEIGHT` 24。
 - モーダル（`egui::Modal`）: **すべて** `.backdrop_color(palette().OVERLAY)`（不透明。背後の画面は見えない）と `.frame(surface_frame(palette().SURFACE_RAISED))`（余白 12・角丸 `R_MD` 8・線 1 `BORDER`）で組む。egui 既定の暗幕・枠（黒 α100 の暗幕と popup 枠）や、暗幕を `OVERLAY` から薄めた値は使わない。標準の Modal を返す共通関数はなく、各画面がこの 2 行を書く。内側余白だけが違う派生が 2 つある: Model Settings と feature options は、ヘッダ・ナビ・本文を自前で配置するため `inner_margin(Margin::ZERO)`、model picker は `picker_frame()`（中身は `surface_frame(SURFACE_RAISED)`）。**幅は内容ごとに決め、共通の幅トークンは作らない**: theme settings / thread search / PR リンク・宛先 / lane / project は `min(viewport×0.6 または 0.5, PROVIDER_MODAL_MAX_WIDTH 720) − 余白`、model picker は `min(viewport×0.5, 560) − 余白`、設定モーダルは最大 1080×780・外側マージン `SP_4×1.5`・左ナビ 188・ヘッダ `TOPBAR`・フッタ `TOPBAR − SP_2`、Restart/Stop は `viewport−48` を 0..560 に clamp、Confirm GitHub issue は `viewport−48` を 180..720 に clamp、Setup diagnostics は最大 640。標準の枠と暗幕は `theme/widgets.rs` の `assert_standard_modal`（テスト用）で検査している。
-- コンポーザー（`crates/gui/src/core_client/conversation/composer.rs`）: 外枠は `surface_frame(SURFACE_RAISED)` に角丸 `R_2XL` 20・内側余白 (`SP_3`, `SP_2`) = (12, 8)。中の入力は手で伸ばさず、折り返した内容に合わせて高さが自動で伸びる。**入力ビューポートの高さ**は下限 `COMPOSER_MIN_HEIGHT − 2×SP_2` = 32、上限 `COMPOSER_MAX_HEIGHT` 180 で、内容が上限を超えると入力欄の内部でスクロールする。`COMPOSER_MIN_HEIGHT`（48）は外枠込みの目安値で、入力欄そのものの高さではない。入力背景は `INPUT`。
+- コンポーザー（`crates/gui/src/core_client/conversation/composer.rs`）: 外枠は `surface_frame(SURFACE_RAISED)` に角丸 `R_XL` 14・内側余白 (`SP_2`, `SP_1`) = (8, 4)（Web は縦 6）。行間は 2、セレクタ行は高さ 20 のゴースト（ホバー時だけ枠）、主ボタンは 28。中の入力は手で伸ばさず、折り返した内容に合わせて高さが自動で伸びる。**入力ビューポートの高さ**は下限 `COMPOSER_MIN_HEIGHT − 2×COMPOSER_INPUT_PAD.1` = 24（入力の余白は (10, 4)。1 行のときはボタンと中心を揃える）、上限 `COMPOSER_MAX_HEIGHT` 180 で、内容が上限を超えると入力欄の内部でスクロールする。`COMPOSER_MIN_HEIGHT`（32）は外枠込みの目安値で、入力欄そのものの高さではない。入力背景は `INPUT`。
 - ペイン内の一覧の高さとページ読み込み: `crates/gui/src/core_client/features/layout.rs` を参照（数値は §9.3）。
 
 ### 6.2 Web: dock or single column
@@ -222,7 +222,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | アイコンボタン | ghost・24×24・アクセシブル名＋tooltip | `widgets.rs` `icon_button` |
 | 危険操作 | 専用の danger ボタン部品は確認していない。画面側で `ERROR_FG` / `ERROR_SURFACE` を使う例がある | — |
 | 入力欄 | 背景 `INPUT`、既定幅 280 | `style.rs` |
-| コンポーザー | 外枠 `SURFACE_RAISED`・`R_2XL` 20・余白 (12, 8)・線 1 `BORDER`。入力ビューポートは自動で伸び、下限 32・上限 180（内部スクロール）。手でのリサイズなし（§6.1） | `crates/gui/src/core_client/conversation/composer.rs` |
+| コンポーザー | 外枠 `SURFACE_RAISED`・`R_XL` 14・余白 (8, 4)・線 1 `BORDER`。入力ビューポートは自動で伸び、下限 24・上限 180（内部スクロール）。手でのリサイズなし（§6.1） | `crates/gui/src/core_client/conversation/composer.rs` |
 | バッジ | pill（`R_PILL`）、横余白 6・縦 0、文字 `FONT_BADGE`（medium）。塗りのみ・枠なしの「事実ラベル」用（設定の `chip` もこれに委譲） | `widgets.rs` `badge` |
 | 状態バッジの枠 | 角丸 `R_SM`・横余白 `SP_1` 4・枠 `STATUS_STROKE` 1、塗りは引数 `filled`。共有するのは枠の組立だけで、塗る判断・ラベル・グリフ・hover・未読判定は呼出し側。Pending の pill、Running の spinner、等幅の `route_chip` は統合しない | `widgets.rs` `state_badge_frame`（使用: `phase_indicator.rs`、`notification_widgets.rs`） |
 | 通知ピル | `state_badge_frame` を使う。未読=塗り / 既読=枠 | `notification_widgets.rs` `status_pill` |

@@ -84,6 +84,112 @@ pub fn row_fill(ui: &Ui, id: Id, hovered: bool, selected: bool) -> Color32 {
     Color32::TRANSPARENT.lerp_to_gamma(target, t)
 }
 
+/// A card of the transcript that sits on `SURFACE` with the compact padding of a row: 6 above, 8
+/// at the sides and `bottom` below (artifacts, the details block of a compaction).
+pub fn block_frame(bottom: i8) -> Frame {
+    Frame::new()
+        .fill(palette().SURFACE)
+        .inner_margin(Margin {
+            left: SP_2 as i8,
+            right: SP_2 as i8,
+            top: 6,
+            bottom,
+        })
+        .corner_radius(CornerRadius::same(R_SM))
+}
+
+/// The row of a tool call: no background at rest, the hover fill of a row while the pointer is
+/// on it, and, opened, a `SURFACE` card that shows its `BORDER` outline while the pointer is on
+/// it. Padding is 2 above and below and 8 at the sides, 8 below when opened. The outline is
+/// always laid out (transparent at rest) so that hovering moves nothing.
+pub fn compact_card<R>(
+    ui: &mut Ui,
+    id: Id,
+    expanded: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let outline = if expanded { STATUS_STROKE } else { 0.0 };
+    let line = outline as i8;
+    let side = SP_2 as i8;
+    let bottom = if expanded { side } else { 2 };
+    let frame = Frame::new()
+        .inner_margin(Margin {
+            left: side - line,
+            right: side - line,
+            top: 2 - line,
+            bottom: bottom - line,
+        })
+        .stroke(Stroke::new(outline, Color32::TRANSPARENT))
+        .corner_radius(CornerRadius::same(R_SM));
+    let mut prepared = frame.begin(ui);
+    prepared
+        .content_ui
+        .set_width(prepared.content_ui.available_width());
+    let inner = add_contents(&mut prepared.content_ui);
+    let outer = prepared.frame.widget_rect(prepared.content_ui.min_rect());
+    let hovered = ui.rect_contains_pointer(outer);
+    if expanded {
+        let t = ui
+            .ctx()
+            .animate_bool_with_time(id.with("card-hover"), hovered, HOVER_FADE);
+        prepared.frame = prepared.frame.fill(palette().SURFACE).stroke(Stroke::new(
+            outline,
+            Color32::TRANSPARENT.lerp_to_gamma(palette().BORDER, t),
+        ));
+    } else {
+        prepared.frame = prepared.frame.fill(row_fill(ui, id, hovered, false));
+    }
+    prepared.end(ui);
+    inner
+}
+
+/// Makes the controls drawn by `add_contents` compact: [`CONTROL_COMPACT`] high, with
+/// `padding_x` at the sides and their text `font_size` points.
+pub fn compact_controls<R>(
+    ui: &mut Ui,
+    (padding_x, font_size): (f32, f32),
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let saved = ui.style().clone();
+    {
+        let style = ui.style_mut();
+        style.spacing.button_padding = egui::vec2(padding_x, 0.0);
+        style.spacing.interact_size = egui::vec2(CONTROL_COMPACT, CONTROL_COMPACT);
+        for text_style in [egui::TextStyle::Button, egui::TextStyle::Body] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = font_size;
+            }
+        }
+    }
+    let out = add_contents(ui);
+    ui.set_style(saved);
+    out
+}
+
+/// Buttons drawn in `ui` have no frame at rest, and show `HOVER_ROW` with a `BORDER` outline
+/// while hovered.
+pub fn ghost_hover(ui: &mut Ui) {
+    let p = palette();
+    let widgets = &mut ui.style_mut().visuals.widgets;
+    for idle in [&mut widgets.inactive, &mut widgets.noninteractive] {
+        idle.weak_bg_fill = Color32::TRANSPARENT;
+        idle.bg_stroke = Stroke::NONE;
+    }
+    widgets.hovered.weak_bg_fill = p.HOVER_ROW;
+    widgets.hovered.bg_stroke = Stroke::new(STATUS_STROKE, p.BORDER);
+}
+
+/// Hover highlights of the widgets drawn in `ui` in the overlay colour, without an outline: on
+/// `SURFACE_RAISED` the hover colour of a row is too close to the ground to be seen.
+pub fn overlay_hover(ui: &mut Ui) {
+    let overlay = palette().OVERLAY;
+    let widgets = &mut ui.style_mut().visuals.widgets;
+    for state in [&mut widgets.hovered, &mut widgets.active] {
+        state.weak_bg_fill = overlay;
+        state.bg_stroke = Stroke::NONE;
+    }
+}
+
 pub fn status_dot(ui: &mut Ui, color: Color32) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(DOT_SIZE, DOT_SIZE), Sense::hover());
     ui.painter()

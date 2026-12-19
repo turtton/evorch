@@ -30,7 +30,7 @@ use crate::core_client::inline_live::{
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::*;
-use crate::theme::widgets::{accessible, ghost, icon_button, labeled, soft_frame};
+use crate::theme::widgets::{accessible, block_frame, compact_controls, ghost, labeled};
 
 mod enlarged;
 
@@ -151,10 +151,12 @@ pub(super) fn card(
     ui.push_id(
         ("artifacts", message.run.as_str(), message.index.get()),
         |ui| {
-            soft_frame(palette().SURFACE).show(ui, |ui| {
+            block_frame(SP_2 as i8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let heading = presentation.title.as_deref().unwrap_or("Artifacts");
+                let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, HEADING_GAP);
                 ui.label(medium(icons::with_icon(icons::IMAGES, heading)));
+                ui.spacing_mut().item_spacing.y = gap;
                 if let Some(caption) = presentation.caption.as_deref().filter(|c| !c.is_empty()) {
                     ui.add(Label::new(muted(caption)).wrap());
                 }
@@ -269,6 +271,12 @@ pub(super) fn card(
         },
     );
 }
+
+/// The gap between an artifacts card's heading and what follows it.
+const HEADING_GAP: f32 = 2.0;
+
+/// The padding at the sides of an artifact's row and of the buttons in it.
+const ITEM_PADDING_X: f32 = 6.0;
 
 /// The most of an image card's picture, and of the place held for it while it is read.
 const PREVIEW_MAX_WIDTH: f32 = 640.0;
@@ -686,45 +694,48 @@ fn row(
     can_expand: bool,
 ) -> RowPressed {
     let mut pressed = RowPressed::default();
-    ui.horizontal_wrapped(|ui| {
-        // These are not selectable text: a label that senses clicks would take the right click that
-        // opens the row's menu.
-        ui.add(
-            Label::new(RichText::new(media_icon(&item.media_type)).color(palette().TEXT_MUTED))
-                .selectable(false),
-        );
-        ui.add(Label::new(medium(item.title.as_str()).color(palette().TEXT)).selectable(false));
-        ui.add(Label::new(muted(item.media_type.as_str()).size(FONT_SMALL)).selectable(false));
-        if live {
-            let stop = labeled(
-                ui.add(ghost(RichText::new(icons::STOP_CIRCLE))),
-                "Stop live page",
-            )
-            .on_hover_text("Stop live page");
-            pressed.stop = stop.clicked();
-        }
-        if can_expand {
-            pressed.expand =
-                icon_button(ui, icons::CORNERS_OUT, &format!("Expand {}", item.title)).clicked();
-        }
-        // A page has no button here: it is opened from the menu of the row and from the
-        // enlarged view, in the system's default app.
-        if item.media_type != HTML {
-            let button = ui.add_enabled(
-                can_open,
-                ghost(RichText::new(icons::with_icon(
-                    icons::ARROW_SQUARE_OUT,
-                    "Open",
-                ))),
+    compact_controls(ui, (ITEM_PADDING_X, FONT_SMALL), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            // These are not selectable text: a label that senses clicks would take the right click that
+            // opens the row's menu.
+            ui.add(
+                Label::new(RichText::new(media_icon(&item.media_type)).color(palette().TEXT_MUTED))
+                    .selectable(false),
             );
-            accessible(&button, &format!("Open {}", item.title));
-            let button = if can_open {
-                button
-            } else {
-                button.on_disabled_hover_text("The conversation's project is not available.")
-            };
-            pressed.open = button.clicked();
-        }
+            ui.add(Label::new(medium(item.title.as_str()).color(palette().TEXT)).selectable(false));
+            ui.add(Label::new(muted(item.media_type.as_str()).size(FONT_SMALL)).selectable(false));
+            if live {
+                let stop = labeled(
+                    ui.add(ghost(RichText::new(icons::STOP_CIRCLE))),
+                    "Stop live page",
+                )
+                .on_hover_text("Stop live page");
+                pressed.stop = stop.clicked();
+            }
+            if can_expand {
+                let name = format!("Expand {}", item.title);
+                pressed.expand =
+                    labeled(ui.add(ghost(RichText::new(icons::CORNERS_OUT))), &name).clicked();
+            }
+            // A page has no button here: it is opened from the menu of the row and from the
+            // enlarged view, in the system's default app.
+            if item.media_type != HTML {
+                let button = ui.add_enabled(
+                    can_open,
+                    ghost(RichText::new(icons::with_icon(
+                        icons::ARROW_SQUARE_OUT,
+                        "Open",
+                    ))),
+                );
+                accessible(&button, &format!("Open {}", item.title));
+                let button = if can_open {
+                    button
+                } else {
+                    button.on_disabled_hover_text("The conversation's project is not available.")
+                };
+                pressed.open = button.clicked();
+            }
+        });
     });
     if let Some(caption) = item.caption.as_deref().filter(|c| !c.is_empty()) {
         ui.add(Label::new(muted(caption).size(FONT_SMALL)).wrap());

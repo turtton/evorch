@@ -468,8 +468,8 @@ fn icon_svg(document: &web_sys::Document, icon: dom::Icon) -> Option<web_sys::El
         "svg",
         &[
             ("viewBox", "0 0 256 256"),
-            ("width", "22"),
-            ("height", "22"),
+            ("width", "18"),
+            ("height", "18"),
             ("aria-hidden", "true"),
             ("focusable", "false"),
         ],
@@ -980,8 +980,22 @@ impl DomHost for BrowserDom {
                     ("align-items", "center"),
                     ("justify-content", "center"),
                     ("border-radius", "50%"),
+                    ("padding", "0"),
                 ] {
                     rules.push((name.to_owned(), value.to_owned()));
+                }
+                if spec.inset > 0.0 {
+                    // The element takes presses `inset` further out than the circle shows: the
+                    // fill stops at the padding box, inside a transparent border that is the
+                    // slop, and the circle's own outline is drawn on that box's inside.
+                    let outline = format!("inset 0 0 0 {STATUS_STROKE}px {}", css(look.border));
+                    for (name, value) in [
+                        ("border", format!("{}px solid transparent", spec.inset)),
+                        ("background-clip", "padding-box".to_owned()),
+                        ("box-shadow", outline),
+                    ] {
+                        rules.push((name.to_owned(), value));
+                    }
                 }
             }
         }

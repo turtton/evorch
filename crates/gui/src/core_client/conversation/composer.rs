@@ -33,7 +33,7 @@ use crate::panes::core_model_picker::PickerAvailability;
 use crate::panes::transcript_widgets::ime_composing;
 use crate::theme::icons;
 use crate::theme::tokens::*;
-use crate::theme::widgets::surface_frame;
+use crate::theme::widgets::{compact_controls, ghost_hover, surface_frame};
 
 use crate::core_client::web_shell::dom as web_dom;
 
@@ -332,7 +332,12 @@ pub(super) fn composer(
     // a thread's differ in their ui hierarchy), so the focus and the cursor survive the
     // new conversation becoming the thread.
     let input_id = egui::Id::unique("core-client-composer-input");
-    let min_input = COMPOSER_MIN_HEIGHT - 2.0 * SP_2;
+    // The page's field is as high as the controls beside it.
+    let min_input = if crate::core_client::web_shell::is_web(ui.ctx()) {
+        WEB_CONTROL
+    } else {
+        COMPOSER_MIN_HEIGHT - 2.0 * COMPOSER_INPUT_PAD.1
+    };
     // Wrapped rows are only known after layout, so the viewport follows the
     // last measured document height and the pass is redone when it changes.
     let measured_id = input_id.with("wanted-height");
@@ -344,7 +349,7 @@ pub(super) fn composer(
                 .get(thread.as_str())
                 .map_or("", |d| d.text.as_str());
             let rows = text.split('\n').count().max(1);
-            rows as f32 * ui.text_style_height(&egui::TextStyle::Body) + 2.0 * SP_2
+            rows as f32 * ui.text_style_height(&egui::TextStyle::Body) + 2.0 * COMPOSER_INPUT_PAD.1
         })
         .clamp(min_input, COMPOSER_MAX_HEIGHT);
     // The scroll area compares the content it laid out, with both ends rounded to the
@@ -362,21 +367,29 @@ pub(super) fn composer(
         } else {
             4.0
         };
-        web_dom::field_height(rows)
+        web_dom::composer_field_height(rows)
     } else {
         COMPOSER_MAX_HEIGHT
     };
     let wanted = ((stored * pixel).ceil() / pixel).min(cap);
     let mut measured = stored;
+    // A finger needs the room above and below the controls that a pointer does not.
     let frame = surface_frame(palette().SURFACE_RAISED)
-        .corner_radius(R_2XL)
-        .inner_margin(egui::vec2(SP_3, SP_2));
+        .corner_radius(R_XL)
+        .inner_margin(egui::vec2(
+            SP_2,
+            if crate::core_client::web_shell::is_web(ui.ctx()) {
+                6.0
+            } else {
+                SP_1
+            },
+        ));
     let frame_margin = frame.total_margin().sum().y;
     let mut question_room = 0.0;
     let mut lane_summary = false;
     let frame = frame.show(ui, |ui| {
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_1);
+            ui.spacing_mut().item_spacing = egui::vec2(SP_1, 2.0);
             let ime_id = input_id.with("ime-composing");
             let ime = ime_composing(ui, ime_id);
             // Escape clears egui's focus before the frame, so it is matched
@@ -497,16 +510,16 @@ pub(super) fn composer(
                 lane_summary = fit.summary;
                 request_model_lists(pane, effects);
                 if !stacked && send_fits && web_dom::available(ui.ctx()) {
-                    // The inline fallback already reserves at least a touch-height row.
+                    // The inline fallback already reserves at least a control-height row.
                     // Use that height for the editor too, rather than centering a shorter
-                    // one-line box next to the 44pt actions.
-                    fit.input.max(TOUCH_TARGET)
+                    // one-line box next to the 40pt actions.
+                    fit.input.max(WEB_CONTROL)
                 } else {
                     fit.input
                 }
             } else if let Some(space) = compact_space {
                 let room = space.height - frame_margin;
-                let min_row = min_input.max(TOUCH_TARGET);
+                let min_row = min_input.max(WEB_CONTROL);
                 // Give questions only what is left after the *wrapped* notices
                 // and the minimum editor/action row, not a fixed estimate.
                 question_room = space
@@ -539,12 +552,15 @@ pub(super) fn composer(
             let (height, align) = if lane {
                 (
                     if stacked {
-                        TOUCH_TARGET
+                        WEB_CONTROL
                     } else {
-                        wanted.max(TOUCH_TARGET)
+                        wanted.max(WEB_CONTROL)
                     },
                     egui::Align::Center,
                 )
+            } else if wanted < min_input + 0.5 * ui.text_style_height(&egui::TextStyle::Body) {
+                // One line: the input and the button beside it share their middle.
+                (wanted.max(primary_action::side(ui)), egui::Align::Center)
             } else {
                 (wanted, egui::Align::BOTTOM)
             };
@@ -601,26 +617,14 @@ pub(super) fn composer(
                     let settings_menu = input_id.with(("lane-settings", thread));
                     let settings_open = lane && egui::Popup::is_id_open(ui.ctx(), settings_menu);
                     let inline = (lane && !stacked).then(|| {
-                        if side_reclaim > 0.0 {
-                            ui.spacing_mut().item_spacing.x = SP_1;
-                        }
                         let paste = if dom { round } else { 0.0 };
-                        let calc = |ui: &Ui| {
-                            budget::inline(
-                                ui.available_width(),
-                                round,
-                                paste,
-                                ui.spacing().item_spacing.x,
-                                settings_open && side_reclaim == 0.0,
-                            )
-                        };
-                        let layout = calc(ui);
-                        if layout.input < budget::MIN_INLINE_INPUT {
-                            ui.spacing_mut().item_spacing.x = SP_1;
-                            calc(ui)
-                        } else {
-                            layout
-                        }
+                        budget::inline(
+                            ui.available_width(),
+                            round,
+                            paste,
+                            ui.spacing().item_spacing.x,
+                            settings_open && side_reclaim == 0.0,
+                        )
                     });
                     let preview = slot.or_else(|| {
                         inline.map(|layout| {
@@ -778,6 +782,7 @@ pub(super) fn composer(
                                 .hint(WEB_HINT)
                                 .focus(focus)
                                 .measure_content();
+                        field.look.pad_y = web_dom::COMPOSER_FIELD_PAD_Y;
                         let edit = if lane {
                             // A scrolling opaque textarea can cover unrelated WebGL
                             // pixels above its bounds. Paint its fill on the canvas;
@@ -795,28 +800,40 @@ pub(super) fn composer(
                         dom_edit = Some(edit);
                         response
                     } else {
-                        egui::ScrollArea::vertical()
-                            .id_salt("composer-scroll")
-                            .min_scrolled_width(0.0)
-                            .min_scrolled_height(wanted)
-                            .max_height(wanted)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                    if let Some(cursor) = pane.completion.pending_cursor.take() {
-                                        let mut state = egui::text_edit::TextEditState::load(
-                                            ui.ctx(),
-                                            input_id,
-                                        )
-                                        .unwrap_or_default();
-                                        state.cursor.set_char_range(Some(
-                                            egui::text::CCursorRange::one(
-                                                egui::text::CCursor::new(cursor),
-                                            ),
-                                        ));
-                                        state.store(ui.ctx(), input_id);
-                                    }
-                                    ui.add(
+                        // A scroll area takes the top of the room it is given: placed in a
+                        // box of its own height, the row's alignment puts that box (the middle
+                        // of one line, the bottom of several).
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), wanted),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("composer-scroll")
+                                    .min_scrolled_width(0.0)
+                                    .min_scrolled_height(wanted)
+                                    .max_height(wanted)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                if let Some(cursor) =
+                                                    pane.completion.pending_cursor.take()
+                                                {
+                                                    let mut state =
+                                                        egui::text_edit::TextEditState::load(
+                                                            ui.ctx(),
+                                                            input_id,
+                                                        )
+                                                        .unwrap_or_default();
+                                                    state.cursor.set_char_range(Some(
+                                                        egui::text::CCursorRange::one(
+                                                            egui::text::CCursor::new(cursor),
+                                                        ),
+                                                    ));
+                                                    state.store(ui.ctx(), input_id);
+                                                }
+                                                ui.add(
                                     egui::TextEdit::multiline(&mut draft.text)
                                         .id(input_id)
                                         .hint_text(
@@ -827,24 +844,25 @@ pub(super) fn composer(
                                         .lock_focus(true)
                                         .desired_rows(1)
                                         .desired_width(f32::INFINITY)
-                                        .min_size(egui::vec2(
-                                            0.0,
-                                            COMPOSER_MIN_HEIGHT - 2.0 * SP_2,
-                                        ))
+                                        .min_size(egui::vec2(0.0, min_input))
                                         .return_key(egui::KeyboardShortcut::new(
                                             egui::Modifiers::SHIFT,
                                             egui::Key::Enter,
                                         ))
-                                        .frame(
-                                            egui::Frame::NONE
-                                                .inner_margin(egui::vec2(SP_3, SP_2)),
-                                        )
+                                        .frame(egui::Frame::NONE.inner_margin(egui::vec2(
+                                            COMPOSER_INPUT_PAD.0,
+                                            COMPOSER_INPUT_PAD.1,
+                                        )))
                                         .background_color(palette().INPUT),
                                 )
-                                })
-                                .inner
-                            })
-                            .inner
+                                            },
+                                        )
+                                        .inner
+                                    })
+                                    .inner
+                            },
+                        )
+                        .inner
                     };
                     measured = dom_edit
                         .as_ref()
@@ -1048,41 +1066,52 @@ fn selectors(
     picker: PickerAvailability,
     mut extra: impl FnMut(&mut Ui, Slot),
 ) -> Option<ModelChoice> {
-    ui.horizontal_wrapped(|ui| {
-        extra(ui, Slot::Before);
-        let (icon, label) = match role {
-            ComposerRole::Worker => (icons::ROBOT, "Worker"),
-            ComposerRole::Orchestrator => (icons::TREE_STRUCTURE, "Orchestrator"),
-        };
-        let response = ui
-            .add_enabled(
-                can_switch_role,
-                egui::Button::new(icons::with_icon(icon, label)),
-            )
-            .on_hover_text("Switch the role that receives your message")
-            .on_disabled_hover_text("Locked for this thread");
-        let accessible = format!("Role: {label}");
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, can_switch_role, &accessible)
-        });
-        if response.clicked() {
-            pane.composer_role = match role {
-                ComposerRole::Worker => ComposerRole::Orchestrator,
-                ComposerRole::Orchestrator => ComposerRole::Worker,
+    let row = |ui: &mut Ui| {
+        ui.horizontal_wrapped(|ui| {
+            extra(ui, Slot::Before);
+            let (icon, label) = match role {
+                ComposerRole::Worker => (icons::ROBOT, "Worker"),
+                ComposerRole::Orchestrator => (icons::TREE_STRUCTURE, "Orchestrator"),
             };
-        }
-        let chosen = pane.model_picker.show(
-            ui,
-            pane.model_catalog.as_ref(),
-            &pane.model_details,
-            &pane.model_choice,
-            role == ComposerRole::Orchestrator,
-            picker,
-        );
-        extra(ui, Slot::After);
-        chosen
-    })
-    .inner
+            let response = ui
+                .add_enabled(
+                    can_switch_role,
+                    egui::Button::new(icons::with_icon(icon, label)),
+                )
+                .on_hover_text("Switch the role that receives your message")
+                .on_disabled_hover_text("Locked for this thread");
+            let accessible = format!("Role: {label}");
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, can_switch_role, &accessible)
+            });
+            if response.clicked() {
+                pane.composer_role = match role {
+                    ComposerRole::Worker => ComposerRole::Orchestrator,
+                    ComposerRole::Orchestrator => ComposerRole::Worker,
+                };
+            }
+            let chosen = pane.model_picker.show(
+                ui,
+                pane.model_catalog.as_ref(),
+                &pane.model_details,
+                &pane.model_choice,
+                role == ComposerRole::Orchestrator,
+                picker,
+            );
+            extra(ui, Slot::After);
+            chosen
+        })
+        .inner
+    };
+    // The pointer's row is small ghosts; a finger keeps the sizes of the Web's controls.
+    if crate::core_client::web_shell::is_web(ui.ctx()) {
+        row(ui)
+    } else {
+        compact_controls(ui, (6.0, FONT_SMALL), |ui| {
+            ghost_hover(ui);
+            row(ui)
+        })
+    }
 }
 
 /// The "+" left of the input opens the file picker; it waits while the thread's

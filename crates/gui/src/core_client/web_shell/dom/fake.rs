@@ -60,7 +60,9 @@ impl FieldState {
 
 #[derive(Debug, Clone)]
 pub struct ButtonState {
+    /// Where the page takes presses; the button is drawn [`Self::inset`] inside it.
     pub rect: Rect,
+    pub inset: f32,
     pub shown: Rect,
     pub label: String,
     pub enabled: bool,
@@ -333,6 +335,7 @@ impl DomHost for FakeDom {
                 .entry(spec.key.to_owned())
                 .or_insert_with(|| ButtonState {
                     rect: spec.rect,
+                    inset: spec.inset,
                     shown: spec.shown,
                     label: String::new(),
                     enabled: spec.enabled,
@@ -349,6 +352,7 @@ impl DomHost for FakeDom {
                     drawn: true,
                 });
             button.rect = spec.rect;
+            button.inset = spec.inset;
             button.shown = spec.shown;
             spec.label.clone_into(&mut button.label);
             button.enabled = spec.enabled;
