@@ -122,7 +122,8 @@ fn capture(harness: &mut Harness<'_, State>, name: &str) {
 // Given: an operation whose way is not known yet, and then a model summary that is being written
 // When: they are drawn, and the clock moves while the text grows
 // Then: the first says it is compacting, with the time and no progress figure; the second says
-//       it is summarizing and shows its text as it is, on one card that keeps its time
+//       it is summarizing on one row that keeps its time, and shows its text as it is in the
+//       block the row opens
 #[test]
 fn a_running_card_shows_the_time_and_a_model_summary_its_text() {
     let (mut cache, moved) = clocked(history(vec![committed("r", 0, "user", "please continue")]));
@@ -152,6 +153,14 @@ fn a_running_card_shows_the_time_and_a_model_summary_its_text() {
             .is_none()
     );
     harness.get_by_label("Summarizing context\u{2026}");
+    assert!(
+        harness
+            .query_by_label_contains("The goal is to port the compaction card.")
+            .is_none(),
+        "the text is in the block the row opens"
+    );
+    harness.get_by_label("Details").click();
+    harness.run_steps(3);
     harness.get_by_label_contains("The goal is to port the compaction card.");
     harness.get_by_label("1m 20s");
     assert_eq!(
@@ -312,4 +321,106 @@ fn a_running_compaction_is_redrawn_like_a_running_call() {
     let mut ended = Cache::default();
     live(&mut ended, "r", "op-1", CompactionLiveState::DidNotComplete);
     assert!(tick_delays(&ended, 12.34, false).is_empty());
+}
+
+// Given: a successful compaction row, closed
+// Then: it is one line 20 high with no card, and its label is in the middle; opened, the details
+//       are a block under the row
+#[test]
+fn a_compaction_row_is_one_centred_line_that_opens_a_block() {
+    let rows = vec![row(
+        1,
+        inline_summary("The work so far, in short."),
+        CompactionOrigin::Manual,
+    )];
+    let mut harness = harness(history(rows));
+    harness.run_steps(3);
+    let toggle = harness.get_by_label("Details");
+    let label = toggle.rect();
+    assert!((label.height() - 20.0).abs() < 0.5, "{label:?}");
+    let view = harness.get_by_label("Context compacted").rect();
+    assert!(label.contains_rect(view), "{label:?} {view:?}");
+    assert!(
+        (label.center().x - 320.0).abs() < 20.0,
+        "the label is in the middle of the pane: {label:?}"
+    );
+    toggle.click();
+    harness.run_steps(3);
+    let block = harness.get_by_label_contains("Messages 12").rect();
+    assert!(block.min.y > label.max.y, "{label:?} {block:?}");
+}
+
+// Given: a conversation made of a request, reasoning, closed and opened calls, a compaction and
+//        an artifacts card, drawn with the product's theme
+// Then: each of them is one compact row of the transcript (and the whole is captured for review)
+#[test]
+fn the_compact_rows_read_as_one_transcript() {
+    use super::tests::{inline, tool_row};
+    let artifacts = serde_json::from_value::<CommittedMessage>(serde_json::json!({
+        "thread": "thr", "run": "r", "index": "9", "role": "artifacts",
+        "content": {"type": "inline", "payload": {"text": ""}},
+        "presentation": {"title": "Compare", "caption": "Two renders", "artifacts": [
+            {"artifact_id": format!("artifact-{:032x}", 1), "digest": format!("{:064x}", 1),
+             "title": "before.png", "media_type": "image/png"},
+            {"artifact_id": format!("artifact-{:032x}", 2), "digest": format!("{:064x}", 2),
+             "title": "after.png", "media_type": "image/png", "caption": "With the change"},
+        ]},
+    }))
+    .unwrap();
+    let rows = vec![
+        committed("r", 0, "user", "Please make the transcript denser."),
+        committed("r", 1, "reasoning", "The rows have to touch each other."),
+        tool_row("r", 2, serde_json::json!({}), inline("done")),
+        tool_row(
+            "r",
+            3,
+            serde_json::json!({"input": inline("rg -n compact")}),
+            inline("crates/gui/src/theme/widgets.rs:84"),
+        ),
+        tool_row("r", 4, serde_json::json!({}), inline("done")),
+        row(
+            5,
+            inline_summary("The work so far, in short."),
+            CompactionOrigin::Manual,
+        ),
+        artifacts,
+    ];
+    let state = State {
+        cache: history(rows),
+        requested: BTreeSet::new(),
+        effects: Vec::new(),
+    };
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(640.0, 420.0))
+        .build_ui_state(
+            |ui, state: &mut State| {
+                crate::theme::install(ui.ctx());
+                let thread = ThreadId::new("thr").unwrap();
+                transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                        inline: None,
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut state.effects,
+                );
+            },
+            state,
+        );
+    harness.run_steps(4);
+    harness.get_by_label("summary 3").click();
+    harness.run_steps(4);
+    harness.get_by_label("Context compacted");
+    harness.get_by_label_contains("Compare");
+    harness.get_by_label("Input");
+    capture(&mut harness, "compact-rows");
 }

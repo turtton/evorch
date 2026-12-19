@@ -2118,7 +2118,7 @@ async fn tap(page: &Page, x: f64, y: f64) {
 const FIRST_BUBBLE_BUTTON: (f64, f64) = (50.0, 220.0);
 
 /// "Restore to composer" of the bubble of a message that was not sent.
-const RESTORE_BUTTON: (f64, f64) = (100.0, 591.0);
+const RESTORE_BUTTON: (f64, f64) = (100.0, 625.0);
 
 const PENDING: &str = "evorch:pending:";
 
@@ -2930,16 +2930,49 @@ async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
     let page = open_mobile_lane(&fixture, 390, 844).await;
     page.execute(InsertTextParams::new("Wgypj")).await.unwrap();
     until_stored(&page, DRAFT, Some("Wgypj")).await;
-    resize_visual_viewport(&page, 160).await;
+    resize_visual_viewport(&page, 148).await;
+    // The field is 40 high. Queue's element is 44 square: a 40 circle inside a transparent 2 border
+    // that only takes presses. Both sit in one row, centred on each other.
     until_js(
         &page,
-        "the one-line field and Queue share the same row and height",
+        "the one-line field is 40 high",
         r#"(() => {
             const field = document.activeElement;
-            const a = field.getBoundingClientRect();
+            return field.dataset.evorchField === 'composer'
+                && Math.abs(field.getBoundingClientRect().height - 40) < 1;
+        })()"#,
+    )
+    .await;
+    until_js(
+        &page,
+        "Queue takes presses in a 44 square",
+        r#"(() => {
             const b = document.querySelector('[data-evorch-button="composer-send"]').getBoundingClientRect();
-            return field.dataset.evorchField === 'composer' && b.height >= 44
-                && Math.abs(a.top - b.top) < 1 && Math.abs(a.bottom - b.bottom) < 1;
+            return Math.abs(b.width - 44) < 1 && Math.abs(b.height - 44) < 1;
+        })()"#,
+    )
+    .await;
+    until_js(
+        &page,
+        "Queue's circle is 40 across, inside a 2 border",
+        r#"(() => {
+            const button = document.querySelector('[data-evorch-button="composer-send"]');
+            const b = button.getBoundingClientRect();
+            const style = getComputedStyle(button);
+            const slop = parseFloat(style.borderTopWidth);
+            return Math.abs(slop - 2) < 0.1 && style.borderTopColor === 'rgba(0, 0, 0, 0)'
+                && style.backgroundClip === 'padding-box'
+                && Math.abs(b.width - 2 * slop - 40) < 1 && Math.abs(b.height - 2 * slop - 40) < 1;
+        })()"#,
+    )
+    .await;
+    until_js(
+        &page,
+        "the one-line field and Queue are centred on each other",
+        r#"(() => {
+            const a = document.activeElement.getBoundingClientRect();
+            const b = document.querySelector('[data-evorch-button="composer-send"]').getBoundingClientRect();
+            return Math.abs((a.top + a.bottom) / 2 - (b.top + b.bottom) / 2) < 1;
         })()"#,
     )
     .await;
@@ -2950,26 +2983,27 @@ async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
         .await
         .unwrap();
     until_stored(&page, DRAFT, Some(draft)).await;
+    // Three 22.4 lines and 6 padding above and below: 79.2 inside the 1 border.
     until_js(
         &page,
         "the three lines have their normal height above the keyboard",
-        "document.activeElement.clientHeight >= 83",
+        "document.activeElement.clientHeight >= 79",
     )
     .await;
 
-    resize_visual_viewport(&page, 200).await;
+    resize_visual_viewport(&page, 187).await;
     until_js(
         &page,
         "all three lines fit even with less room for the editor",
         r#"(() => {
             const field = document.activeElement;
-            return field.dataset.evorchField === 'composer' && field.clientHeight < 83
+            return field.dataset.evorchField === 'composer' && field.clientHeight < 79
                 && field.clientHeight >= field.scrollHeight
                 && field.selectionStart === field.value.length;
         })()"#,
     )
     .await;
-    resize_visual_viewport(&page, 180).await;
+    resize_visual_viewport(&page, 175).await;
     until_js(
         &page,
         "when three full lines no longer fit, the end of the focused draft stays visible",
@@ -2991,12 +3025,12 @@ async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
     until_js(
         &page,
         "four lines require the editor's own scrollbar",
-        r#"document.activeElement.clientHeight >= 83
+        r#"document.activeElement.clientHeight >= 79
             && document.activeElement.scrollHeight > document.activeElement.clientHeight"#,
     )
     .await;
     js::<bool>(&page, "(document.activeElement.scrollTop = 0, true)").await;
-    resize_visual_viewport(&page, 180).await;
+    resize_visual_viewport(&page, 175).await;
     until_js(
         &page,
         "shrinking the editor does not undo a manual scroll away from the caret",
@@ -3019,7 +3053,7 @@ async fn typing_a_wrapped_third_line_keeps_the_caret_visible_without_resizing() 
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
     let page = open_mobile_lane(&fixture, 390, 844).await;
-    for height in [169, 171, 173, 181] {
+    for height in [163, 164, 165, 166] {
         resize_visual_viewport(&page, height).await;
         js::<bool>(&page, "(document.activeElement.select(), true)").await;
         let mut draft = "test\nCould you help me with this".to_owned();
@@ -3034,7 +3068,7 @@ async fn typing_a_wrapped_third_line_keeps_the_caret_visible_without_resizing() 
                 const field = document.activeElement;
                 return field.dataset.evorchField === 'composer'
                     && field.scrollHeight === field.clientHeight
-                    && parseFloat(getComputedStyle(field).paddingBottom) < 8;
+                    && parseFloat(getComputedStyle(field).paddingBottom) < 6;
             })()"#,
         )
         .await;
@@ -3070,7 +3104,7 @@ async fn typing_a_wrapped_third_line_keeps_the_caret_visible_without_resizing() 
             until_js(
                 &page,
                 "padding returns when the third line no longer fits",
-                "getComputedStyle(document.activeElement).paddingBottom === '8px'",
+                "getComputedStyle(document.activeElement).paddingBottom === '6px'",
             )
             .await;
             let (width, editor_height, bottom_gap, caret_at_end): (f64, f64, f64, bool) = js(
@@ -3111,7 +3145,7 @@ async fn a_wrap_after_the_caret_does_not_shift_the_first_line() {
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
     let page = open_mobile_lane(&fixture, 390, 844).await;
-    resize_visual_viewport(&page, 171).await;
+    resize_visual_viewport(&page, 164).await;
     let text = "Could you help me with this\ntest";
     page.execute(InsertTextParams::new(text)).await.unwrap();
     until_stored(&page, DRAFT, Some(text)).await;
@@ -3121,7 +3155,7 @@ async fn a_wrap_after_the_caret_does_not_shift_the_first_line() {
         r#"(() => {
             const field = document.activeElement;
             return field.scrollHeight === field.clientHeight
-                && parseFloat(getComputedStyle(field).paddingTop) < 8;
+                && parseFloat(getComputedStyle(field).paddingTop) < 6;
         })()"#,
     )
     .await;
@@ -3146,7 +3180,7 @@ async fn a_wrap_after_the_caret_does_not_shift_the_first_line() {
         r#"(() => {
             const field = document.activeElement;
             return field.scrollHeight > field.clientHeight
-                && getComputedStyle(field).paddingTop === '8px';
+                && getComputedStyle(field).paddingTop === '6px';
         })()"#,
     )
     .await;
@@ -3174,7 +3208,7 @@ async fn the_first_stop_tap_works_after_the_lane_status_row_is_removed() {
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
     let page = open_mobile_lane(&fixture, 844, 390).await;
     resize_visual_viewport(&page, 275).await;
-    for (i, (from, to)) in [(275, 235), (260, 220)].into_iter().enumerate() {
+    for (i, (from, to)) in [(275, 225), (260, 220)].into_iter().enumerate() {
         resize_visual_viewport(&page, from).await;
         until_js(
             &page,
@@ -3258,7 +3292,7 @@ async fn check_narrow_lane_queue(subagents: bool) {
     let draft = "続けてください";
     page.execute(InsertTextParams::new(draft)).await.unwrap();
     until_stored(&page, DRAFT, Some(draft)).await;
-    for (width, h) in [(320, 160), (360, 150)] {
+    for (width, h) in [(320, 146), (360, 138)] {
         page.execute(SetDeviceMetricsOverrideParams::new(width, 844, 3.0, true))
             .await
             .unwrap();
@@ -3297,7 +3331,7 @@ async fn check_narrow_lane_queue(subagents: bool) {
         page.execute(SetDeviceMetricsOverrideParams::new(160, 844, 3.0, true))
             .await
             .unwrap();
-        resize_visual_viewport(&page, 160).await;
+        resize_visual_viewport(&page, 146).await;
         until_js(
             &page,
             "the width safety check disables a visible Queue",

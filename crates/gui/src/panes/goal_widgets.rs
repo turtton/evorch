@@ -149,7 +149,7 @@ pub fn progress_band<Q>(
                 sw: 0,
                 se: 0,
             })
-            .inner_margin(egui::Margin::symmetric(SP_2 as i8, SP_1 as i8))
+            .inner_margin(egui::Margin::symmetric(SP_2 as i8, 2))
             .show(ui, |ui| {
                 ui.set_width((ui.available_width() - SP_3).max(80.0));
                 ui.vertical(|ui| {

@@ -1,11 +1,11 @@
-use crate::theme::tokens::{SP_1, SP_3, TOUCH_TARGET};
+use crate::theme::tokens::{SP_1, SP_2, TOUCH_TARGET, WEB_CONTROL};
 
 pub(in crate::core_client::conversation) const MIN_INLINE_INPUT: f32 = 96.0;
 const COMFORTABLE_INPUT: f32 = 140.0;
 
 pub(in crate::core_client::conversation) fn inline_side_reclaim(inner_width: f32) -> f32 {
     if inner_width < 280.0 {
-        SP_3 - SP_1
+        SP_2 - SP_1
     } else {
         0.0
     }
@@ -25,16 +25,16 @@ pub(in crate::core_client::conversation) fn height(
     preferred_question: f32,
     find: f32,
 ) -> Height {
-    let actions = SP_1 + TOUCH_TARGET;
-    let stacked = after_notices >= TOUCH_TARGET + actions;
+    let actions = SP_1 + WEB_CONTROL;
+    let stacked = after_notices >= WEB_CONTROL + actions;
     let extra = if stacked { actions } else { 0.0 };
     let free = after_notices - extra;
-    let question = preferred_question.min((free - TOUCH_TARGET).max(0.0));
+    let question = preferred_question.min((free - WEB_CONTROL).max(0.0));
     let input = wanted.min((free - question).max(min_input));
-    let summary = free - question - input.max(TOUCH_TARGET) >= summary_room(find);
+    let summary = free - question - input.max(WEB_CONTROL) >= summary_room(find);
     Height {
         stacked,
-        send_fits: free >= TOUCH_TARGET,
+        send_fits: free >= WEB_CONTROL,
         input,
         summary,
     }
@@ -68,14 +68,14 @@ pub(in crate::core_client::conversation) fn inline(
         true
     };
     let settings = offer(
-        TOUCH_TARGET,
+        WEB_CONTROL,
         if settings_open {
             MIN_INLINE_INPUT
         } else {
             COMFORTABLE_INPUT
         },
     );
-    let expand = offer(TOUCH_TARGET, COMFORTABLE_INPUT);
+    let expand = offer(WEB_CONTROL, COMFORTABLE_INPUT);
     let paste = offer(paste, COMFORTABLE_INPUT);
     Inline {
         settings,
@@ -98,14 +98,10 @@ mod tests {
                     for question in [0.0, TOUCH_TARGET] {
                         for find in [0.0, 38.0] {
                             let fit = height(available, wanted, 32.0, question, find);
-                            assert_eq!(fit.stacked, available >= 92.0);
+                            assert_eq!(fit.stacked, available >= 2.0 * WEB_CONTROL + SP_1);
                             assert!(fit.input >= 32.0 && fit.input <= wanted);
-                            let editor_and_actions = fit.input.max(TOUCH_TARGET)
-                                + if fit.stacked {
-                                    TOUCH_TARGET + SP_1
-                                } else {
-                                    0.0
-                                };
+                            let editor_and_actions = fit.input.max(WEB_CONTROL)
+                                + if fit.stacked { WEB_CONTROL + SP_1 } else { 0.0 };
                             if fit.send_fits {
                                 assert!(editor_and_actions <= available);
                             }
@@ -119,18 +115,28 @@ mod tests {
         }
     }
 
+    // Given: the Web's controls drawn WEB_CONTROL wide with a gap of SP_1 between them
+    // Then: each takes presses as far as a touch target, and two neighbours' areas meet at the
+    //       middle of the gap without overlapping
+    #[test]
+    fn control_hit_areas_are_touch_targets_that_split_the_gap_between_neighbours() {
+        use crate::theme::tokens::WEB_HIT_SLOP;
+        assert_eq!(WEB_CONTROL + 2.0 * WEB_HIT_SLOP, TOUCH_TARGET);
+        assert_eq!(2.0 * WEB_HIT_SLOP, SP_1);
+    }
+
     #[test]
     fn inline_optional_buttons_never_steal_the_readable_input() {
         for width_px in 280..=900 {
             let inner = width_px as f32 - 58.0;
             let width = inner + 2.0 * inline_side_reclaim(inner);
-            let send = TOUCH_TARGET;
+            let send = WEB_CONTROL;
             for open in [false, true] {
-                let row = inline(width, send, TOUCH_TARGET, SP_1, open);
+                let row = inline(width, send, WEB_CONTROL, SP_1, open);
                 let mandatory = send + SP_1;
                 let optional = [row.settings, row.expand, row.paste]
                     .into_iter()
-                    .map(|on| if on { TOUCH_TARGET + SP_1 } else { 0.0 })
+                    .map(|on| if on { WEB_CONTROL + SP_1 } else { 0.0 })
                     .sum::<f32>();
                 assert_eq!(row.input + mandatory + optional, width);
                 if width - mandatory >= MIN_INLINE_INPUT {

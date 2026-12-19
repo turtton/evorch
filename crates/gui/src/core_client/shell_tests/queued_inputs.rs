@@ -767,8 +767,9 @@ impl Screen {
 }
 
 // Given: queued, dropped and unknown follow-ups
-// Then: the actions sit at the end of each row, Edit left of Withdraw, clear of the state
-//       on the left and of the preview below
+// Then: each follow-up is one line of the height of a row: the state mark first, the preview
+//       after it, and the actions at the end, Edit left of Withdraw; the actions are
+//       frameless icon buttons of the compact side
 #[test]
 fn the_row_actions_sit_at_the_end_of_the_row() {
     let mut screen = queue_screen();
@@ -794,8 +795,30 @@ fn the_row_actions_sit_at_the_end_of_the_row() {
         .harness
         .get_by_label_contains("words of sub-a")
         .rect();
-    assert!(preview.min.y >= withdraw.max.y.max(edit.max.y).max(queued.max.y));
-    assert!(withdraw.width() >= 24.0 && withdraw.height() >= 24.0);
+    assert!(
+        queued.max.x <= preview.min.x && preview.max.x <= edit.min.x,
+        "{queued:?} {preview:?} {edit:?}"
+    );
+    assert!(
+        (preview.center().y - edit.center().y).abs() < 1.0
+            && (queued.center().y - edit.center().y).abs() < 1.0,
+        "one line: {queued:?} {preview:?} {edit:?}"
+    );
+    assert_eq!(withdraw.size(), egui::vec2(20.0, 20.0));
+    assert_eq!(edit.size(), egui::vec2(20.0, 20.0));
+    let next = rect("Restore", 0);
+    assert!(
+        (next.center().y - withdraw.center().y - 22.0).abs() < 0.5,
+        "a line is 22 high: {withdraw:?} {next:?}"
+    );
+    let sooner = rect("Send sooner", 0);
+    assert!((sooner.height() - 20.0).abs() < 0.5, "{sooner:?}");
+    assert!(
+        sooner.max.x > withdraw.max.x,
+        "Send sooner is at the end of the header, above the rows: {sooner:?} {withdraw:?}"
+    );
+    assert!(sooner.max.y <= queued.min.y, "{sooner:?} {queued:?}");
+    screen.harness.get_by_label_contains("Queued \u{b7} ");
     screen.capture("queue-rows");
 }
 

@@ -487,6 +487,10 @@ fn a_card_folding_above_the_view_keeps_the_view_in_place() {
     );
 }
 
+/// What an opened card keeps free above it and a closed one does not: a card that closes
+/// moves its header up by this much, whichever way the view stays on it.
+const OPEN_CARD_GAP: f32 = 2.0;
+
 fn label_top(harness: &Harness<'_, State>, call: u64) -> f32 {
     harness
         .get_by_label(&format!("summary {call}"))
@@ -525,7 +529,10 @@ fn the_card_the_view_is_anchored_on_keeps_its_place_when_it_is_committed() {
             finish(&mut harness.state_mut().cache, anchor, 100);
             harness.run_steps(4);
             let folded = label_top(&harness, anchor);
-            assert!((folded - before).abs() < 1.0, "{before} to {folded}");
+            assert!(
+                (folded - before).abs() < 1.0 + OPEN_CARD_GAP,
+                "{before} to {folded}"
+            );
         }
         let row = tool_row("r", anchor, serde_json::json!({}), inline("done"));
         let state = harness.state_mut();
@@ -537,7 +544,7 @@ fn the_card_the_view_is_anchored_on_keeps_its_place_when_it_is_committed() {
         harness.run_steps(4);
         let after = label_top(&harness, anchor);
         assert!(
-            (after - before).abs() < 1.0,
+            (after - before).abs() < 1.0 + OPEN_CARD_GAP,
             "call {anchor} moved from {before} to {after} (finish told first: {finished_first})"
         );
     }
@@ -679,5 +686,74 @@ fn a_running_card_is_redrawn_at_the_next_tenth_of_a_second_on_the_desktop() {
     for time in [12.34, 12.30] {
         let delays = tick_delays(&cache, time, true);
         assert!(is_about(&delays, 50.0), "Web at {time}: {delays:?}");
+    }
+}
+
+fn rect_of(harness: &Harness<'static, State>, label: &str) -> egui::Rect {
+    harness.get_by_label(label).rect()
+}
+
+// Given: three closed calls one after another, and a run of two folded behind its reply
+// Then: a closed call is one line 24 high (its header 20 and 2 of padding on each side) and the
+//       calls touch each other; the header of the folded run is 20 high
+#[test]
+fn closed_calls_are_one_line_of_24_and_touch_each_other() {
+    let rows = (0..3)
+        .map(|index| tool_row("r", index, serde_json::json!({}), inline("done")))
+        .collect();
+    let mut harness = harness_in(history(rows), 800.0, true);
+    harness.run_steps(4);
+    let (first, second, third) = (
+        rect_of(&harness, "summary 0"),
+        rect_of(&harness, "summary 1"),
+        rect_of(&harness, "summary 2"),
+    );
+    for (above, below) in [(first, second), (second, third)] {
+        assert!(
+            (below.center().y - above.center().y - 24.0).abs() < 0.5,
+            "{above:?} {below:?}"
+        );
+    }
+
+    let mut folded = vec![
+        tool_row("r", 0, serde_json::json!({}), inline("done")),
+        tool_row("r", 1, serde_json::json!({}), inline("done")),
+    ];
+    folded.push(committed("r", 2, "assistant", "reply"));
+    let mut harness = harness_in(history(folded), 800.0, true);
+    harness.run_steps(4);
+    let header = harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "2 tool calls")
+        .rect();
+    assert!((header.height() - 20.0).abs() < 0.5, "{header:?}");
+}
+
+// Given: a call opened by pressing it
+// Then: its title and text sit 2 apart (and the text block has 6 of padding), and the opened
+//       call keeps 2 free above it that a closed one does not
+#[test]
+fn an_opened_call_keeps_its_titles_2_from_their_text() {
+    let call = tool_row(
+        "r",
+        0,
+        serde_json::json!({"input": inline("the input")}),
+        inline("the output"),
+    );
+    let mut harness = harness_in(history(vec![call]), 800.0, true);
+    harness.run_steps(4);
+    let closed = rect_of(&harness, "summary 0");
+    harness.get_by_label("summary 0").click();
+    harness.run_steps(4);
+    let opened = rect_of(&harness, "summary 0");
+    assert!(
+        (opened.min.y - closed.min.y - 2.0).abs() < 0.5,
+        "{closed:?} {opened:?}"
+    );
+    for (title, text) in [("Input", "the input"), ("Output", "the output")] {
+        let (title, text) = (rect_of(&harness, title), rect_of(&harness, text));
+        assert!(
+            (text.min.y - title.max.y - (2.0 + 6.0)).abs() < 0.5,
+            "{title:?} {text:?}"
+        );
     }
 }

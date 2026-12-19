@@ -24,7 +24,7 @@ use crate::panes::transcript_widgets::{code_block, diff_block};
 use crate::theme::icons;
 use crate::theme::text::{muted, widest_number_width};
 use crate::theme::tokens::*;
-use crate::theme::widgets::soft_frame;
+use crate::theme::widgets::compact_card;
 use workbench_protocol::namespaces::pull_requests::LinkOrigin;
 
 /// Where whether a call's card is open is kept: by the call alone, so that the card keeps its
@@ -55,6 +55,22 @@ const SPIN_PERIOD: f64 = 1.0;
 /// An input, a result or details taller than this scroll inside their card.
 const SECTION_MAX_HEIGHT: f32 = 320.0;
 
+/// What an opened card keeps free above and below it. Closed cards touch each other: their own
+/// padding is the room between their lines.
+const OPEN_CARD_GAP: f32 = 2.0;
+
+/// The gap between a section's title and its text.
+const SECTION_TITLE_GAP: f32 = 2.0;
+
+/// Draws `add` with its rows touching each other. The parent's spacing after the scope is its own.
+fn tight<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope_builder(UiBuilder::new(), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui)
+    })
+    .inner
+}
+
 /// What drawing needs besides the ui: the bodies asked for, the cache they are read from,
 /// the pull request suggestions to offer, and where the person's presses go.
 pub(super) struct Env<'a, 'b> {
@@ -76,19 +92,20 @@ pub(super) fn rows(
     view: &mut ViewAnchor,
 ) {
     let tree = Tree::of(rows);
-    for (at, row) in rows.iter().enumerate() {
-        if tree.nested[at] {
-            continue;
+    tight(ui, |ui| {
+        for (at, row) in rows.iter().enumerate() {
+            if tree.nested[at] {
+                continue;
+            }
+            let top = ui.cursor().min.y;
+            if row.role == MessageRole::Tool {
+                card(ui, env, view, &tree, at);
+            } else {
+                aside(ui, env, row);
+            }
+            visit_row(view, row, top, ui.cursor().min.y);
         }
-        let top = ui.cursor().min.y;
-        if row.role == MessageRole::Tool {
-            card(ui, env, view, &tree, at);
-        } else {
-            aside(ui, env, row);
-        }
-        visit_row(view, row, top, ui.cursor().min.y);
-        ui.add_space(SP_1);
-    }
+    });
 }
 
 /// A row drawn from `top` to `bottom`. A call's row answers to the key of the live card it
@@ -182,11 +199,15 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
             data.get_temp::<bool>(id)
                 .unwrap_or_else(|| shell_output::row_keeps_open(env.cache, env.polls, message))
         });
+        if open {
+            ui.add_space(OPEN_CARD_GAP);
+        }
         // The scope senses presses below everything drawn in it, so buttons and the like
         // keep theirs.
         let scope = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
-            soft_frame(palette().SURFACE).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            let hover_id = ui.scope_id();
+            compact_card(ui, hover_id, open, |ui| {
+                ui.spacing_mut().item_spacing.y = SP_1;
                 let outcome = Outcome::Finished(match tool.status {
                     ToolCallStatus::Succeeded => ToolActivityStatus::Succeeded,
                     ToolCallStatus::Failed => ToolActivityStatus::Failed,
@@ -207,6 +228,9 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
                 }
             });
         });
+        if open {
+            ui.add_space(OPEN_CARD_GAP);
+        }
         if scope.response.clicked() {
             ui.data_mut(|data| data.insert_temp(id, !open));
         }
@@ -216,6 +240,8 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
 /// Draws the header, and says whether it is in view.
 fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
     let failed = head.outcome == Outcome::Finished(ToolActivityStatus::Failed);
+    // A row is as high as its parent's smallest control: the header is one line high.
+    let interact = std::mem::replace(&mut ui.spacing_mut().interact_size.y, CONTROL_COMPACT);
     let row = ui.horizontal(|ui| {
         let caret = if open {
             icons::CARET_DOWN
@@ -256,6 +282,7 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
             }
         });
     });
+    ui.spacing_mut().interact_size.y = interact;
     ui.is_rect_visible(row.response.rect)
 }
 
@@ -312,14 +339,15 @@ pub(super) fn live(
     now: Instant,
     view: &mut ViewAnchor,
 ) -> bool {
-    let mut ticking = false;
-    for live in tools {
-        let top = ui.cursor().min.y;
-        ticking |= live_card(ui, env, live, now);
-        view.visit(live_key(live), top, ui.cursor().min.y, true);
-        ui.add_space(SP_1);
-    }
-    ticking
+    tight(ui, |ui| {
+        let mut ticking = false;
+        for live in tools {
+            let top = ui.cursor().min.y;
+            ticking |= live_card(ui, env, live, now);
+            view.visit(live_key(live), top, ui.cursor().min.y, true);
+        }
+        ticking
+    })
 }
 
 pub(super) fn live_key(live: &LiveTool) -> String {
@@ -343,9 +371,13 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
             data.get_temp::<bool>(id)
                 .unwrap_or_else(|| shell_output::live_keeps_open(env.cache, env.polls, live, job))
         });
+        if open {
+            ui.add_space(OPEN_CARD_GAP);
+        }
         let scope = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
-            soft_frame(palette().SURFACE).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            let hover_id = ui.scope_id();
+            compact_card(ui, hover_id, open, |ui| {
+                ui.spacing_mut().item_spacing.y = SP_1;
                 let head = Head {
                     name: &tool.tool_name,
                     summary: tool.input_summary.as_deref(),
@@ -354,7 +386,6 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
                 };
                 header_in_view = header(ui, open, &head);
                 if open && let Some(input) = &tool.input {
-                    ui.add_space(SP_1);
                     // Read only once the line standing for the unread input is in view.
                     section(ui, env, "Input", input, false, true);
                 }
@@ -363,6 +394,9 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
                 }
             });
         });
+        if open {
+            ui.add_space(OPEN_CARD_GAP);
+        }
         if scope.response.clicked() {
             ui.data_mut(|data| data.insert_temp(id, !open));
         }
@@ -418,7 +452,6 @@ fn body(
     tool: &ToolCallView,
 ) {
     let message = tree.rows[at];
-    ui.add_space(SP_1);
     if let Some(input) = &tool.input {
         section(ui, env, "Input", input, false, false);
     }
@@ -437,13 +470,14 @@ fn body(
     }
     if !tree.children[at].is_empty() {
         ui.indent("calls", |ui| {
-            for &child in &tree.children[at] {
-                let top = ui.cursor().min.y;
-                card(ui, env, view, tree, child);
-                // A call inside a call is an anchor too: its own body may arrive later.
-                visit_row(view, tree.rows[child], top, ui.cursor().min.y);
-                ui.add_space(SP_1);
-            }
+            tight(ui, |ui| {
+                for &child in &tree.children[at] {
+                    let top = ui.cursor().min.y;
+                    card(ui, env, view, tree, child);
+                    // A call inside a call is an anchor too: its own body may arrive later.
+                    visit_row(view, tree.rows[child], top, ui.cursor().min.y);
+                }
+            });
         });
     }
 }
@@ -458,7 +492,9 @@ fn section(
     result: bool,
     in_view_only: bool,
 ) {
+    let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, SECTION_TITLE_GAP);
     ui.add(Label::new(muted(title).size(FONT_SMALL)).selectable(false));
+    ui.spacing_mut().item_spacing.y = gap;
     let Some(text) = content_text_when(
         ui,
         env.bodies,
@@ -493,6 +529,7 @@ pub(super) fn aside(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessa
         .transcript_id
         .with(("aside", message.run.as_str(), message.index.get()));
     ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
+        ui.spacing_mut().item_spacing.y = SP_1;
         if message.role == MessageRole::Reasoning {
             reasoning(ui, env, message);
         } else {
@@ -506,19 +543,30 @@ fn reasoning(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage) {
     let id = egui::Id::unique(("reasoning-open", message.run.as_str(), message.index.get()));
     let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
     let scope = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
-        let caret = if open {
-            icons::CARET_DOWN
-        } else {
-            icons::CARET_RIGHT
-        };
-        let title = icons::with_icon(icons::LIGHTBULB, "Reasoning");
-        ui.add(Label::new(muted(format!("{caret} {title}")).size(FONT_SMALL)).selectable(false));
-        if open
-            && let Some(text) =
-                content_text(ui, env.bodies, env.cache, &message.content, env.effects)
-        {
-            ui.add(Label::new(muted(text).size(FONT_SMALL)).wrap());
-        }
+        // Where a tool call's caret is: the card's padding at the side, which this has no card for.
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: SP_2 as i8,
+                ..egui::Margin::ZERO
+            })
+            .show(ui, |ui| {
+                let caret = if open {
+                    icons::CARET_DOWN
+                } else {
+                    icons::CARET_RIGHT
+                };
+                let title = icons::with_icon(icons::LIGHTBULB, "Reasoning");
+                ui.add(
+                    Label::new(muted(format!("{caret} {title}")).size(FONT_SMALL))
+                        .selectable(false),
+                );
+                if open
+                    && let Some(text) =
+                        content_text(ui, env.bodies, env.cache, &message.content, env.effects)
+                {
+                    ui.add(Label::new(muted(text).size(FONT_SMALL)).wrap());
+                }
+            });
     });
     if scope.response.clicked() {
         ui.data_mut(|data| data.insert_temp(id, !open));
