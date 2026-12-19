@@ -731,3 +731,149 @@ async fn a_clean_stop_retires_a_waiting_restart_summary_whose_acknowledgement_ca
     sdk::suspend_all().await;
     restarted.rig.settle().await;
 }
+
+/// `runtime.resume_chat(run)` as an operator makes the call: a synchronous one, so it runs on a
+/// blocking thread. The test awaits its join handle; a call that did not return would leave the
+/// test waiting for it, and the runner's hang limit would end it, never the test itself.
+async fn manual_resume(
+    runtime: &runtime::AgentRuntime,
+    run: RunId,
+) -> Result<RunId, runtime::RuntimeError> {
+    let runtime = runtime.clone();
+    tokio::task::spawn_blocking(move || runtime.resume_chat(run, run_config()))
+        .await
+        .expect("the resume did not panic")
+}
+
+/// Asserts the refusal of the entry for a run the Claude Agent SDK backend served and that has
+/// finished (turtton/evorch#1820). The text is one of two (blocked, or releasing its session);
+/// they share the part that tells the operator the run cannot be continued.
+fn assert_refused_as_a_finished_sdk_run(result: &Result<RunId, runtime::RuntimeError>) {
+    assert!(
+        matches!(
+            result,
+            Err(runtime::RuntimeError::RunRestoreFailed {
+                reason: runtime::RunRestoreFailure::UnsupportedConfig(reason),
+                ..
+            }) if reason.contains("cannot be continued in this build")
+        ),
+        "{result:?}"
+    );
+}
+
+// Given: a sealed parent whose restart summary waits for the only place, cancelled in line so
+//        that it is a finished run in the error phase, and a place made available afterwards
+//        (turtton/evorch#1933: the report was a hang of this call; the call returns at once, and
+//        the 180 s of the probe were its `settle` waiting for a child that was still alive)
+// When: an operator resumes the parent by hand, twice
+// Then: each call returns at once with the refusal of a finished SDK run (turtton/evorch#1820),
+//       and the call does not hold what the core's other operations need: the second call gets
+//       through the same gates, the runs are listed, and the child's next turn is served; nothing
+//       is sent, recorded or summarized for the parent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_resume_of_a_parent_cancelled_in_line_returns_at_once_and_leaves_the_core_usable()
+{
+    let mut queued = parent_queued_for_the_only_place().await;
+    let parent = queued.restarted.run;
+    let child = queued.summary.child;
+    let sent = queued.sent_while_queued();
+    queued.restarted.process.runtime.cancel(parent).unwrap();
+    until_phase_error(&mut queued.restarted.events, parent).await;
+    let (seen, _) = queued.restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(error_reason(&seen), event_bus::CANCELLED_REASON);
+    let copy_before = queued
+        .restarted
+        .rig
+        .copy_of(parent)
+        .map(|dir| binding_of(&dir));
+    sdk::set_max_resident_sessions(2);
+
+    let first = manual_resume(&queued.restarted.process.runtime, parent).await;
+    assert_refused_as_a_finished_sdk_run(&first);
+    let listed = queued.restarted.process.runtime.list_agents();
+    assert!(
+        listed
+            .iter()
+            .any(|agent| agent.run_id == parent && agent.phase == AgentRunPhase::Error),
+        "the parent is still shown in the error phase: {listed:?}"
+    );
+    // The gates the first call took (launch, restore, stop-restore, the registry locks) were
+    // released when it returned: the second call takes them again.
+    let second = manual_resume(&queued.restarted.process.runtime, parent).await;
+    assert_refused_as_a_finished_sdk_run(&second);
+
+    // Nothing was done for the parent.
+    assert_eq!(
+        queued.restarted.rig.mock.requests().len(),
+        sent,
+        "nothing was sent for the parent"
+    );
+    assert_eq!(
+        queued
+            .restarted
+            .rig
+            .copy_of(parent)
+            .map(|dir| binding_of(&dir)),
+        copy_before,
+        "the parent's copy is as it was"
+    );
+    assert_eq!(
+        queued.restarted.rig.executed.count(),
+        queued.summary.executed_before
+    );
+
+    // The core serves another run: the child's turn is the call and the reply after its result.
+    let input = "after the resume";
+    queued
+        .restarted
+        .process
+        .runtime
+        .send_message(
+            child,
+            format!(r#"{input} [call-tool:thread_read:{{"thread":"{THREAD}"}}]"#),
+        )
+        .unwrap();
+    until_tool_output(&mut queued.restarted.events, "thread_read").await;
+    until_phase(&mut queued.restarted.events, child, AgentRunPhase::Waiting).await;
+    let requests = queued.restarted.rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent + 2,
+        "the child's turn, and nothing else"
+    );
+    assert!(requests[sent].last_user_text.contains(input));
+    let (after, _) = queued.restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(compacted_count(&after), 0, "no summary was made");
+
+    queued.restarted.process.runtime.cancel(child).unwrap();
+    queued.restarted.process.runtime.wait(child).await.unwrap();
+    queued.restarted.rig.settle().await;
+}
+
+// Given: a sealed parent whose restart summary waits for the only place
+// When: an operator resumes the parent by hand
+// Then: the call returns at once with the run's id and the parent stays in line, with nothing
+//       sent or recorded for it; once a place is made available it makes its one summary
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_resume_of_a_parent_waiting_in_line_returns_at_once_and_keeps_it_in_line() {
+    let mut queued = parent_queued_for_the_only_place().await;
+    let parent = queued.restarted.run;
+    let child = queued.summary.child;
+    let sent = queued.sent_while_queued();
+
+    let resumed = manual_resume(&queued.restarted.process.runtime, parent).await;
+    assert!(matches!(&resumed, Ok(run) if *run == parent), "{resumed:?}");
+    assert!(shown_waiting(&queued.restarted.process.runtime, parent));
+    assert!(sdk::resident_waiting(&parent.to_string()));
+    assert_nothing_done_for_the_waiting_parent(&queued, sent);
+
+    sdk::set_max_resident_sessions(2);
+    until_phase(&mut queued.restarted.events, parent, AgentRunPhase::Waiting).await;
+    let (seen, _) = queued.restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(compacted_count(&seen), 1, "one summary");
+    queued.restarted.process.runtime.cancel(child).unwrap();
+    queued.restarted.process.runtime.wait(child).await.unwrap();
+    queued.restarted.process.runtime.cancel(parent).unwrap();
+    queued.restarted.process.runtime.wait(parent).await.unwrap();
+    queued.restarted.rig.settle().await;
+}

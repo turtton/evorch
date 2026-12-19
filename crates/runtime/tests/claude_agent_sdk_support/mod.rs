@@ -799,7 +799,9 @@ impl Rig {
     }
 
     /// Waits for every ended session to be confirmed stopped and its copy removed,
-    /// then for the ledger to account for every child.
+    /// then for the ledger to account for every child. A run that is still alive keeps its
+    /// session, so cancel and wait for every live run first: this call otherwise waits until
+    /// the runner's hang limit (turtton/evorch#1933).
     pub async fn settle(&self) {
         providers::provider::claude_agent_sdk::wait_retired().await;
         self.ledger
