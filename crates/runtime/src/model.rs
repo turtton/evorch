@@ -224,6 +224,13 @@ impl MainCall {
     }
 }
 
+/// The resident place a restart summary waited for, with the preparation marker of its run:
+/// opaque, given back to the model that made it ([`AgentModel::prepare_sdk_boundary_placed`]).
+/// Dropping it removes the marker and counts the place back once.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct RestartPlace(pub(crate) providers::PreparedLaunch);
+
 /// What the first request after a completed summary boundary (B) must be, for the session that
 /// the boundary was staged for to be the one that answers it: the route and the settings that
 /// the session's identity is made of, and the tools it was given.
@@ -675,6 +682,38 @@ pub trait AgentModel: Send + Sync {
         _request: SdkBoundaryRequest<'_>,
     ) -> Result<Option<PreparedSdkBoundary>, SdkBoundaryRefusal> {
         Ok(None)
+    }
+
+    /// Waits, before anything of a restart summary is prepared, for the resident place its
+    /// staging launches on (EX-1: this wait never stalls; it ends with a place, or when `call`'s
+    /// yield asks for an acknowledgement, and the caller drops the future to leave it). `Ok(None)`
+    /// when the run needs no place from here (the destination is not the resident SDK backend,
+    /// or the run holds a slot): the boundary is then prepared as it always was.
+    ///
+    /// # Errors
+    /// [`RuntimeError::ResidentWithdrawn`] when a quiesce wanted an acknowledgement and the place
+    /// was not granted; nothing was prepared, sent or recorded.
+    #[doc(hidden)]
+    async fn wait_for_restart_place(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+        _tools: &[ToolSpec],
+        _call: &MainCall,
+    ) -> Result<Option<RestartPlace>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// [`Self::prepare_sdk_boundary`] for a restart summary that waited for `place`: the
+    /// candidate launches on it. The default gives the place back and prepares as before.
+    #[doc(hidden)]
+    async fn prepare_sdk_boundary_placed(
+        &self,
+        request: SdkBoundaryRequest<'_>,
+        place: RestartPlace,
+    ) -> Result<Option<PreparedSdkBoundary>, SdkBoundaryRefusal> {
+        drop(place);
+        self.prepare_sdk_boundary(request).await
     }
 
     /// The request the first request after the completion of a stopped boundary (see

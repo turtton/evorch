@@ -271,17 +271,25 @@ fn overview(
                 "created_at_ns": row.created_at_ns,
                 "updated_at_ns": row.updated_at_ns,
             },
-            "root_run": root.as_ref().map(|(id, saved, phase, reason)| json!({
-                "run_id": id,
-                "role": saved.as_ref().map(|saved| saved.role.clone()),
-                "phase": phase,
-                "terminal_reason": reason.as_deref().map(|reason| clip_bytes(reason, detail.text)),
-                "final_report": saved
-                    .as_ref()
-                    .filter(|saved| saved.terminal_phase == "Done")
-                    .and_then(|saved| saved.final_text.as_deref())
-                    .map(|text| clip_bytes(&scope.redact(text), detail.text)),
-            })),
+            "root_run": root.as_ref().map(|(id, saved, phase, reason)| {
+                let mut entry = json!({
+                    "run_id": id,
+                    "role": saved.as_ref().map(|saved| saved.role.clone()),
+                    "phase": phase,
+                    "terminal_reason": reason.as_deref().map(|reason| clip_bytes(reason, detail.text)),
+                    "final_report": saved
+                        .as_ref()
+                        .filter(|saved| saved.terminal_phase == "Done")
+                        .and_then(|saved| saved.final_text.as_deref())
+                        .map(|text| clip_bytes(&scope.redact(text), detail.text)),
+                });
+                if phase.as_deref() == Some("Running")
+                    && providers::provider::claude_agent_sdk::resident_waiting(id)
+                {
+                    entry["waiting"] = json!("resident_session");
+                }
+                entry
+            }),
             "working_note": note.as_ref().filter(|_| detail.note > 0).map(|note| json!({
                 "run_id": note.run_id,
                 "created_at_ns": note.created_at_ns,

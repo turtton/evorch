@@ -105,6 +105,8 @@ struct HostState {
     scoped: AtomicBool,
     prepares: AtomicUsize,
     admits: AtomicUsize,
+    /// How many of the admissions were asked for a restart summary (no stall).
+    unbounded_admits: AtomicUsize,
     guards_dropped: Arc<AtomicUsize>,
     places_dropped: Arc<AtomicUsize>,
     placed_streams: AtomicUsize,
@@ -143,6 +145,11 @@ impl ResidentLaunchHost for FakeHost {
                 &self.0.places_dropped,
             )))),
         }
+    }
+
+    fn admit_or_queue_unbounded(&self, run_id: &str) -> LaunchAdmission {
+        self.0.unbounded_admits.fetch_add(1, Ordering::SeqCst);
+        self.admit_or_queue(run_id)
     }
 
     async fn stream_placed(
@@ -872,4 +879,153 @@ fn a_reload_waits_for_a_pin_write_that_is_in_progress() {
     let next = Arc::new(rig);
     live.replace(next.clone());
     assert_eq!(next.route_pins("run-1"), pins);
+}
+
+impl Rig {
+    /// `wait_for_restart_place` of the routed model, in a task of its own.
+    fn wait_for_restart(
+        &self,
+        run: &str,
+        main: &Arc<MainCall>,
+    ) -> tokio::task::JoinHandle<Result<Option<crate::RestartPlace>, RuntimeError>> {
+        let model = Arc::clone(&self.model);
+        let (run, main) = (run.to_owned(), Arc::clone(main));
+        tokio::spawn(async move {
+            model
+                .wait_for_restart_place(&invocation(&run), Role::Worker, &[], &main)
+                .await
+        })
+    }
+}
+
+// Given: a run (fresh, and one that sent before) whose restart summary meets a full table
+// When: it waits, is granted its place, and gives the place back
+// Then: it queued for a restart summary (the queue entry that never stalls), changed none of the
+//       pins its run decides from, while it waited and after its grant; the marker and the place
+//       it was given go back once when the place is dropped unused
+#[tokio::test]
+async fn c1_a_restart_summary_waits_in_line_and_pins_nothing_before_or_after_its_grant() {
+    let rig = rig_of(1, None);
+    let host = &rig.hosts[0];
+    rig.call("run-old", &plain(), None).await.unwrap().unwrap();
+    let pinned = records(&rig.model, "run-old");
+    assert!(pinned.contains("profile-0"), "{pinned}");
+    for run in ["run-new", "run-old"] {
+        let before = records(&rig.model, run);
+        let ticket = host.queue_next();
+        let (main, _signal) = yielding();
+        let waiting = rig.wait_for_restart(run, &main);
+        ticket.polled.notified().await;
+        assert_eq!(records(&rig.model, run), before, "while it waits");
+        ticket.grant(&host.places_dropped);
+        let place = waiting
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the granted place is handed to the staging");
+        assert_eq!(records(&rig.model, run), before, "after its grant");
+        let (guards, places) = (
+            host.guards_dropped.load(Ordering::SeqCst),
+            host.places_dropped.load(Ordering::SeqCst),
+        );
+        drop(place);
+        assert_eq!(host.guards_dropped.load(Ordering::SeqCst), guards + 1);
+        assert_eq!(host.places_dropped.load(Ordering::SeqCst), places + 1);
+    }
+    assert_eq!(host.unbounded_admits.load(Ordering::SeqCst), 2);
+}
+
+// Given: a restart summary that waits, for a run with pins and for one with none
+// When: the quiesce's yield fires before the grant
+// Then: it leaves the line before anything was prepared: `ResidentWithdrawn`, the entry and the
+//       marker are gone, and the run's pins and backend choice are as they were
+#[tokio::test]
+async fn c2_a_restart_summary_leaves_the_line_for_a_quiesce_and_pins_nothing() {
+    let rig = rig_of(1, None);
+    let host = &rig.hosts[0];
+    rig.call("run-old", &plain(), None).await.unwrap().unwrap();
+    for run in ["run-new", "run-old"] {
+        let before = records(&rig.model, run);
+        let guards = host.guards_dropped.load(Ordering::SeqCst);
+        let ticket = host.queue_next();
+        let (main, signal) = yielding();
+        let waiting = rig.wait_for_restart(run, &main);
+        ticket.polled.notified().await;
+        signal.notify_one();
+        let error = waiting.await.unwrap().unwrap_err();
+        assert_eq!(error, RuntimeError::ResidentWithdrawn);
+        assert!(ticket.withdrawn.load(Ordering::SeqCst));
+        assert!(ticket.dropped.load(Ordering::SeqCst));
+        assert_eq!(host.guards_dropped.load(Ordering::SeqCst), guards + 1);
+        assert_eq!(records(&rig.model, run), before, "after the withdrawal");
+    }
+}
+
+// Given: a restart summary that waits
+// When: the task that waits is dropped (a cancel, or a clean stop that retires the run)
+// Then: the entry is dropped and the marker goes, with no place granted and nothing pinned
+#[tokio::test]
+async fn c2b_a_dropped_restart_summary_wait_leaves_the_line() {
+    let rig = rig_of(1, None);
+    let host = &rig.hosts[0];
+    let ticket = host.queue_next();
+    let (main, _signal) = yielding();
+    let waiting = rig.wait_for_restart("run-1", &main);
+    ticket.polled.notified().await;
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    assert!(ticket.dropped.load(Ordering::SeqCst), "the line is left");
+    assert_eq!(host.guards_dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(records(&rig.model, "run-1"), "[]");
+}
+
+// Given: a run that is not on the SDK backend, and a run the host says needs no place (it holds
+//        its slot, or is stopping)
+// When: their restart summaries ask for a place
+// Then: no place is asked for from the one that is not served by the SDK; the other is told
+//       `None` too, and neither touches the line or counts a place
+#[tokio::test]
+async fn c3_c4_a_restart_summary_needs_no_place_when_the_run_has_none_to_take() {
+    let (mut model, _) = fixture_with_efforts(vec![None], &[None]);
+    let native = Arc::new(HostState::default());
+    model.providers.get_mut("profile-0").unwrap().client = Arc::new(HostedClient {
+        host: FakeHost(Arc::clone(&native)),
+    });
+    verified(&mut model);
+    let call = MainCall::default();
+    let not_sdk = model
+        .wait_for_restart_place(&invocation("run-1"), Role::Worker, &[], &call)
+        .await
+        .unwrap();
+    assert!(not_sdk.is_none());
+    assert_eq!(native.prepares.load(Ordering::SeqCst), 0);
+    assert_eq!(native.admits.load(Ordering::SeqCst), 0);
+
+    let rig = rig_of(1, None);
+    let host = &rig.hosts[0];
+    host.needs_nothing.store(true, Ordering::SeqCst);
+    let (main, _signal) = yielding();
+    let placed = rig.wait_for_restart("run-1", &main).await.unwrap().unwrap();
+    assert!(placed.is_none());
+    assert_eq!(host.prepares.load(Ordering::SeqCst), 1);
+    assert_eq!(host.admits.load(Ordering::SeqCst), 0);
+    assert_eq!(records(&rig.model, "run-1"), "[]");
+}
+
+// Given: a free place
+// When: a main call and a restart summary each ask for a place
+// Then: the main call takes the queue entry that stalls and the restart summary the one that
+//       never does
+#[tokio::test]
+async fn c5_only_a_restart_summary_asks_for_the_entry_that_never_stalls() {
+    let rig = rig_of(1, None);
+    let host = &rig.hosts[0];
+    rig.call("run-1", &plain(), None).await.unwrap().unwrap();
+    assert_eq!(host.admits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.unbounded_admits.load(Ordering::SeqCst), 0);
+
+    let (main, _signal) = yielding();
+    let place = rig.wait_for_restart("run-2", &main).await.unwrap().unwrap();
+    assert!(place.is_some());
+    assert_eq!(host.unbounded_admits.load(Ordering::SeqCst), 1);
 }

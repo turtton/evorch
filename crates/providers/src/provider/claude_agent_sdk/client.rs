@@ -414,10 +414,13 @@ impl ClaudeAgentSdkClient {
         boundary: &SdkBoundary,
         proc: &dyn ProcSource,
     ) -> Result<StagedCandidate, ProviderError> {
-        self.stage_summary(request, before, boundary, false, proc)
+        self.stage_summary(request, before, boundary, false, proc, None)
             .await
     }
 
+    /// `launch` is the preparation marker and the granted place of a restart summary that waited
+    /// for its place (see [`ResidentLaunchHost::stage_summary_placed`]): only a boundary of the
+    /// same run that carries a restart fact takes it, and the candidate launches on that place.
     async fn stage_summary(
         &self,
         request: &ChatRequest,
@@ -425,8 +428,17 @@ impl ClaudeAgentSdkClient {
         boundary: &SdkBoundary,
         open_batch: bool,
         proc: &dyn ProcSource,
+        launch: Option<(hub::PrepareGuard, ResidentPermit)>,
     ) -> Result<StagedCandidate, ProviderError> {
         let (run_id, generation) = Self::validate(request)?;
+        if launch
+            .as_ref()
+            .is_some_and(|(guard, _)| guard.run_id() != run_id)
+        {
+            return Err(unavailable(format!(
+                "{run_id}: the launch was prepared for another run"
+            )));
+        }
         if let Some(stopped) = billing::refusal(&run_id) {
             return Err(stopped);
         }
@@ -434,6 +446,11 @@ impl ClaudeAgentSdkClient {
             return Err(unavailable("the boundary belongs to another run"));
         }
         let facts = SummaryFacts::of(boundary)?;
+        if launch.is_some() && facts.restart.is_none() {
+            return Err(unavailable(
+                "a granted place is for the summary of a restart only; nothing was staged",
+            ));
+        }
         let step = self.step_of(request, run_id, generation, None)?;
         if step.system.trim().is_empty() {
             return Err(unavailable("the request carries no instructions"));
@@ -446,7 +463,17 @@ impl ClaudeAgentSdkClient {
             .filter(|message| message.role != Role::System)
             .collect();
         let launchable = preflight(&step)?;
-        let (reservation, taken) = hub::take(&step.run_id).await.map_err(unavailable)?;
+        let (guard, place) = launch.unzip();
+        let (reservation, taken) = match &guard {
+            Some(guard) => hub::take_prepared(guard).await,
+            None => hub::take(&step.run_id).await,
+        }
+        .map_err(unavailable)?;
+        drop(guard);
+        *step
+            .place
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = place;
         let summary = Summary {
             boundary_id: boundary.id(),
             checkpoint: facts.checkpoint,
@@ -472,7 +499,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         before: &[crate::Message],
         boundary: &SdkBoundary,
     ) -> Result<StagedCandidate, ProviderError> {
-        self.stage_summary(request, before, boundary, false, &LinuxProc)
+        self.stage_summary(request, before, boundary, false, &LinuxProc, None)
             .await
     }
 
@@ -485,7 +512,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         before: &[crate::Message],
         boundary: &SdkBoundary,
     ) -> Result<StagedCandidate, ProviderError> {
-        self.stage_summary(request, before, boundary, true, &LinuxProc)
+        self.stage_summary(request, before, boundary, true, &LinuxProc, None)
             .await
     }
 
@@ -1008,6 +1035,44 @@ impl ResidentLaunchHost for ClaudeAgentSdkClient {
                 LaunchAdmission::Queued(LaunchTicket::new(QueuedPlace(ticket)))
             }
         }
+    }
+
+    fn admit_or_queue_unbounded(&self, run_id: &str) -> LaunchAdmission {
+        match resident::admit_or_queue_unbounded(run_id) {
+            resident::Admission::Admitted(permit) => {
+                LaunchAdmission::Admitted(crate::client::LaunchPart::new(permit))
+            }
+            resident::Admission::Queued(ticket) => {
+                LaunchAdmission::Queued(LaunchTicket::new(QueuedPlace(ticket)))
+            }
+        }
+    }
+
+    async fn stage_summary_placed(
+        &self,
+        request: &ChatRequest,
+        before: &[crate::Message],
+        boundary: &SdkBoundary,
+        launch: PreparedLaunch,
+    ) -> Result<StagedCandidate, ProviderError> {
+        let PreparedLaunch { guard, place } = launch;
+        let (Ok(guard), Ok(place)) = (
+            guard.into_inner::<hub::PrepareGuard>(),
+            place.into_inner::<ResidentPermit>(),
+        ) else {
+            return Err(unavailable(
+                "the launch was prepared by another provider client",
+            ));
+        };
+        self.stage_summary(
+            request,
+            before,
+            boundary,
+            false,
+            &LinuxProc,
+            Some((guard, place)),
+        )
+        .await
     }
 
     async fn stream_placed(

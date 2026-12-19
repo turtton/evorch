@@ -947,3 +947,128 @@ async fn a_restart_summary_never_completes_a_stopped_boundary() {
         runtime.cancel(state.caller_run_id()).unwrap();
     }
 }
+
+/// A model whose restart summary waits for a resident place that is never granted. Like the real
+/// wait it ends only by the quiesce's request for an acknowledgement (here a withdrawal) or when
+/// the wait is dropped, and it remembers that it was dropped.
+struct NeverGranted {
+    entered: tokio::sync::Notify,
+    dropped: std::sync::atomic::AtomicBool,
+    prepared: std::sync::atomic::AtomicUsize,
+}
+
+struct DropMark<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for DropMark<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::AgentModel for NeverGranted {
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "sdk/model".into()
+    }
+
+    async fn complete(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+        _: &[Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, crate::RuntimeError> {
+        unreachable!("a restart summary asks no model")
+    }
+
+    async fn sdk_summary_destination(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+        _: &[providers::ToolSpec],
+    ) -> Result<bool, crate::RuntimeError> {
+        Ok(true)
+    }
+
+    async fn wait_for_restart_place(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+        _: &[providers::ToolSpec],
+        call: &crate::MainCall,
+    ) -> Result<Option<crate::RestartPlace>, crate::RuntimeError> {
+        let _mark = DropMark(&self.dropped);
+        self.entered.notify_one();
+        call.resident_yield
+            .as_ref()
+            .expect("a restart summary may leave its wait for a quiesce")
+            .requested()
+            .await;
+        Err(crate::RuntimeError::ResidentWithdrawn)
+    }
+
+    async fn prepare_sdk_boundary(
+        &self,
+        _: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
+        self.prepared
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::SdkBoundaryRefusal("nothing is prepared".into()))
+    }
+}
+
+// Given: the restart summary of a sealed wait (5a) that waits for a resident place that is never
+//        granted, and a quiesce that failed before the run could acknowledge
+// When: a clean stop retires the run, in the same poll as the failure (the run cannot
+//       acknowledge in between), with no clock advanced
+// Then: the wait ends with no acknowledgement and no error: the summary says the run is not to
+//       go on, the run is marked as retired by the clean stop and is not in a terminal phase, the
+//       wait was dropped (its entry and place go with it), and nothing was prepared, committed
+//       or changed. (The same with a real run in a table: see the E2E test of the clean stop
+//       that retires a waiting restart summary.)
+#[tokio::test(start_paused = true)]
+async fn a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement()
+ {
+    use crate::compaction::sdk_stopped::RECORD;
+    use providers::sdk_boundary::{BoundaryFact, RestartFact};
+    use std::sync::atomic::Ordering;
+
+    let model = std::sync::Arc::new(NeverGranted {
+        entered: tokio::sync::Notify::new(),
+        dropped: std::sync::atomic::AtomicBool::new(false),
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let (_dir, _storage, runtime, mut state) =
+        crate::agent_loop::continuity_tests::stored_fixture_in("restart-place-retire.db", false)
+            .await;
+    state.shared.model = model.clone();
+    state
+        .sdk_boundary
+        .declare(BoundaryFact::Cold(RestartFact::default()));
+    state.sdk_boundary.declare(BoundaryFact::Seal {
+        calls: vec!["call-1".into()],
+    });
+    RECORD.with(|record| *record.borrow_mut() = Some(Box::new(|_| Ok(None))));
+    let (raw, phase) = (state.context.messages.clone(), state.phase());
+
+    let stopper = async {
+        model.entered.notified().await;
+        let attempt = runtime.begin_restart_quiesce().unwrap();
+        runtime
+            .fail_restart_attempt(&attempt, "the quiesce failed")
+            .unwrap();
+        let stop = runtime.begin_clean_stop().unwrap();
+        runtime.retire_clean_stop(&stop).unwrap();
+    };
+    let (continued, ()) = tokio::join!(state.summarize_sealed_restart(), stopper);
+    RECORD.with(|record| *record.borrow_mut() = None);
+
+    assert!(!continued);
+    assert!(state.clean_retired);
+    assert_eq!(state.phase(), phase, "the run did not end");
+    assert!(model.dropped.load(Ordering::SeqCst), "the wait was dropped");
+    assert_eq!(model.prepared.load(Ordering::SeqCst), 0);
+    assert!(state.restart_place.is_none());
+    assert!(state.context.checkpoints().is_empty());
+    assert_eq!(state.context.messages, raw);
+}

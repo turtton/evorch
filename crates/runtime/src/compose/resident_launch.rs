@@ -181,6 +181,9 @@ async fn yield_requested(call: &MainCall) {
 /// [`RuntimeError::ResidentWithdrawn`] when a quiesce wanted an acknowledgement while the request
 /// waited and its place was not granted; the run's stall text as a model error when no place came
 /// for the stall limit. Nothing was sent, offered or recorded in either case.
+///
+/// `unbounded` is for a restart summary (EX-1): its queue entry never stalls, so only a place or
+/// the quiesce's withdrawal ends the wait (and the caller's drop of this future).
 pub(super) async fn admit(
     host: &dyn ResidentLaunchHost,
     run_id: &str,
@@ -188,12 +191,18 @@ pub(super) async fn admit(
     pins: &mut PendingPins<'_>,
     reservation: &mut Option<ProviderReservation>,
     bus: Option<&EventBus>,
+    unbounded: bool,
 ) -> Result<Option<PreparedLaunch>, RuntimeError> {
     let Some(guard) = host.prepare_launch(run_id) else {
         pins.commit();
         return Ok(None);
     };
-    match host.admit_or_queue(run_id) {
+    let admission = if unbounded {
+        host.admit_or_queue_unbounded(run_id)
+    } else {
+        host.admit_or_queue(run_id)
+    };
+    match admission {
         LaunchAdmission::Admitted(place) => {
             pins.commit();
             Ok(Some(PreparedLaunch { guard, place }))

@@ -260,6 +260,38 @@ impl AgentModel for SwitchableModel {
             .await
     }
 
+    async fn wait_for_restart_place(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        tools: &[ToolSpec],
+        call: &crate::MainCall,
+    ) -> Result<Option<crate::RestartPlace>, RuntimeError> {
+        let current = self.current();
+        let tools = crate::edit_tools::for_model(current.as_ref(), tools);
+        current
+            .wait_for_restart_place(invocation, role, &tools, call)
+            .await
+    }
+
+    async fn prepare_sdk_boundary_placed(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+        place: crate::RestartPlace,
+    ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
+        let current = self.current();
+        let tools = crate::edit_tools::for_model(current.as_ref(), request.tools);
+        current
+            .prepare_sdk_boundary_placed(
+                crate::SdkBoundaryRequest {
+                    tools: &tools,
+                    ..request
+                },
+                place,
+            )
+            .await
+    }
+
     async fn restart_summary_finding(
         &self,
         request: crate::SdkBoundaryRequest<'_>,

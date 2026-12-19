@@ -354,6 +354,10 @@ pub(crate) struct LoopState {
     pub(crate) project_rule_injections: crate::rules::ProjectRuleInjections,
     /// Allowed directory each run-local skill came from, checked before every load.
     pub(crate) allowed_skill_origins: std::collections::BTreeMap<String, std::path::PathBuf>,
+    /// The resident place a restart summary waited for, from the end of its wait until the
+    /// staging that launches on it (or until the compaction ends without staging, which gives it
+    /// back).
+    pub(crate) restart_place: Option<crate::RestartPlace>,
 }
 
 impl LoopState {
@@ -474,6 +478,7 @@ impl LoopState {
             allowed_instructions: Default::default(),
             project_rule_injections: Default::default(),
             allowed_skill_origins: Default::default(),
+            restart_place: None,
         }
     }
 }
@@ -1593,7 +1598,7 @@ impl LoopState {
 
     /// What lets this run's main call leave a wait for a resident SDK place: it resolves while the
     /// quiesce wants an acknowledgement from the run.
-    fn resident_yield(&self) -> crate::ResidentYield {
+    pub(crate) fn resident_yield(&self) -> crate::ResidentYield {
         let runtime = self.shared.runtime.clone();
         let run = self.task.run_id;
         let incarnation = self.task.publication.incarnation();
