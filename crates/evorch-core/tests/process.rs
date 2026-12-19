@@ -418,3 +418,33 @@ fn cold_spawned_real_core_adopts_launch_and_publishes_handshake_epoch() {
     assert!(child.0.wait().unwrap().success());
     assert!(launch.lifetime_available().unwrap());
 }
+
+#[tokio::test]
+async fn a_core_without_providers_starts_when_the_tool_output_directory_cannot_be_made() {
+    // Given: a configuration without providers and a tool output base that is a regular file
+    let dir = test_socket_dir::SplitDir::new();
+    let not_a_directory = dir.path().join("not-a-directory");
+    std::fs::write(&not_a_directory, "").unwrap();
+    // When: the core starts
+    let mut child =
+        tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap())
+            .args(["--config-dir", dir.path().to_str().unwrap(), "--foreground"])
+            .env("EVORCH_OUTPUT_DIR", &not_a_directory)
+            .env("XDG_STATE_HOME", dir.sockets().join("state"))
+            .env("XDG_RUNTIME_DIR", dir.sockets())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                test_support::absent_user_bus(dir.sockets()),
+            )
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+    // Then: it reports readiness instead of refusing to start
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().expect("readiness line")).unwrap();
+    assert_eq!(ready["status"], "ready");
+}
