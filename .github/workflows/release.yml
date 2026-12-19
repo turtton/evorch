@@ -1,0 +1,108 @@
+name: release
+
+# Weekly release (docs/dev/release.md, section 8): publish the newest valid release
+# candidate, open the bump PR, and prune old run tags. Writes only happen on
+# refs/heads/main, from the schedule or from a manual run with dry_run=false; every
+# other run only previews. The scripts are scripts/release/ci/*.sh.
+on:
+  schedule:
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview only (no writes). Writing needs dry_run=false on main.'
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: ${{ !(github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Preview the release
+        run: scripts/release/ci/release.sh --dry-run
+      - name: Preview the bump PR
+        if: ${{ !cancelled() }}
+        run: scripts/release/ci/bump-pr.sh --dry-run
+      - name: Preview the run tag prune
+        if: ${{ !cancelled() }}
+        run: scripts/release/ci/prune-runs.sh --dry-run
+
+  release:
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Require refs/heads/main
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::writes need refs/heads/main, got $GITHUB_REF"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Publish the release
+        run: scripts/release/ci/release.sh
+
+  bump:
+    needs: release
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Require refs/heads/main
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::writes need refs/heads/main, got $GITHUB_REF"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open the bump PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: scripts/release/ci/bump-pr.sh
+
+  prune:
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Require refs/heads/main
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::writes need refs/heads/main, got $GITHUB_REF"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Prune old run tags
+        run: scripts/release/ci/prune-runs.sh
