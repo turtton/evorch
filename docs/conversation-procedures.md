@@ -102,15 +102,12 @@ thread is the observable state of a source the parent keeps a leaf for, below.
 
 ## Leaves that follow a delegated run
 
-`delegate` takes an optional top-level `plan_task_id`. Named, it must be an open
-leaf of the caller's own plan that no run already follows; omitted, the runtime
-adds a top-level leaf (titled with the caller's `name`, at most 256 bytes, never
-with the prompt or the child's output). A named ID that is not a task of the
-caller's plan, has subtasks, is completed, or is taken is refused before any
-child starts, with one message for all of those reasons that names no plan text. An omitted ID never stops
-a delegation: when the leaf cannot be added (the plan is full, or storage cannot
-be reached) the child still starts and a `CONVERSATION_PLAN_LINK_FAILED` warning
-says it is untracked. Only a conversation's root has a plan to follow; any other
+`delegate` takes an optional top-level `plan_task_id`. When supplied, it must
+name an open leaf of the caller's own plan that no run already follows; when
+omitted, the plan is unchanged: no leaf or link is created. A named ID that is
+not a task of the caller's plan, has subtasks, is completed, or is taken is
+refused before any child starts, with one message for all of those reasons that
+names no plan text. Only a conversation's root has a plan to follow; any other
 caller delegates as before and is refused a named leaf.
 
 The link (`conversation_plan_links`) holds identities only: no plan text, brief
@@ -153,11 +150,11 @@ without a new delegation. A leaf that already shows the child's last state
 
 ## Leaves that follow a lane
 
-`lane_open` takes the same optional top-level `plan_task_id`, with the same
-rules: named, an open, unfollowed leaf of the caller's own plan; omitted, a
-top-level leaf titled with the brief's `objective` collapsed to one line (at most
-256 bytes; `lane <id>` when that is empty or cannot be stored). A named ID that
-cannot be taken is refused before anything exists: no lane intent, no root run
+`lane_open` takes an optional top-level `plan_task_id`. When supplied, it
+follows the same named-ID rules as `delegate`: an open, unfollowed leaf of the
+caller's own plan. When omitted, it creates a top-level leaf titled with the
+brief's `objective` collapsed to one line (at most 256 bytes; `lane <id>` when
+that is empty or cannot be stored). A named ID that cannot be taken is refused before anything exists: no lane intent, no root run
 and no plan change. An omitted ID never stops a lane: when the leaf cannot be
 added the lane still starts and a `CONVERSATION_PLAN_LINK_FAILED` warning says
 it is untracked. The ID is never part of the brief, the lane's prompt, its
