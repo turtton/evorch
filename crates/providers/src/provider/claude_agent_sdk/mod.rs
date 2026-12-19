@@ -42,12 +42,14 @@ pub use client::{
     local_preflight, open_pinned_bundle,
 };
 pub use hub::{
-    AdoptError, CloseError, ClosedBoundary, LaunchFailure, LaunchFailureNote, RecordProbeError,
-    RunEnd, SessionRecord, StagedCandidate, StoppedBoundary, UnsentBoundary, UnsentError,
-    acknowledge_first_response, begin_restart_stop, close_unsent_boundary, finish_run, forget_run,
-    holds_session_record, install_host_services, live_sessions, release_run,
-    release_runs_confirmed, run_copy_dir, run_end_pending, session_record_of, stopped_boundary,
-    suspend_all, take_launch_failure, unconfirmed_children, unsent_boundary, wait_retired,
+    AdoptError, CatalogEvidenceInput, CloseError, ClosedBoundary, EvidenceAttached, LaunchFailure,
+    LaunchFailureNote, RecordProbeError, RunEnd, SavedCatalogEvidence, SessionRecord,
+    StagedCandidate, StoppedBoundary, UnsentBoundary, UnsentError, acknowledge_first_response,
+    attach_catalog_evidence, begin_restart_stop, catalog_evidence_wanted, close_unsent_boundary,
+    finish_run, forget_run, holds_session_record, install_host_services, live_sessions,
+    release_run, release_runs_confirmed, run_copy_dir, run_end_pending, saved_catalog_evidence,
+    session_record_of, stopped_boundary, suspend_all, take_launch_failure, unconfirmed_children,
+    unsent_boundary, wait_retired,
 };
 pub use hub::{HeldTarget, HeldView, arm_release, held_rejection, held_target};
 pub use hub::{RestartStop, RestartStopping};
@@ -184,6 +186,22 @@ pub fn fail_request_record_for_tests(fail: bool) {
 #[cfg(feature = "live-test-endpoints")]
 fn request_record_fails() -> bool {
     REQUEST_RECORD_FAILS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static CATALOG_EVIDENCE_SAVE_FAILS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Makes the write of a session's catalog evidence ([`attach_catalog_evidence`]) fail, or stops
+/// failing it. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn fail_catalog_evidence_save_for_tests(fail: bool) {
+    CATALOG_EVIDENCE_SAVE_FAILS.store(fail, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn catalog_evidence_save_fails() -> bool {
+    CATALOG_EVIDENCE_SAVE_FAILS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(feature = "live-test-endpoints")]

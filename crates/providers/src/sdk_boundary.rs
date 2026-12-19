@@ -66,11 +66,28 @@ impl RestartFact {
     }
 }
 
+/// A run restored with no restart activation whose saved SDK session was last sent a tool
+/// catalog the runtime holds evidence of, and which the runtime proved differs from the one this
+/// build sends only by a change an ordinary restart may carry (`restart`, as for a planned or
+/// cold restart). It authorises nothing by itself: the SDK client accepts it only when the
+/// `evidence` token names the very record it reads (see `Binding` evidence in the SDK client).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoredFact {
+    /// What changed, with the old and new effective catalog digests.
+    pub restart: RestartFact,
+    /// The token of the saved record the runtime derived the change from (opaque: the SDK
+    /// client's digest of the whole record it read).
+    pub evidence: String,
+}
+
 /// One fact behind a boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundaryFact {
     /// A planned core handoff consumed its tool evidence for this run.
     Planned(RestartFact),
+    /// A run restored without an activation: its saved session's catalog evidence proves the
+    /// change of catalog. Declared alone; no other fact stands beside it.
+    Restored(RestoredFact),
     /// The run was restored by a cold start: no handoff proof stands behind it.
     Cold(RestartFact),
     /// The run stopped sealed on a tool wait; these are the calls of that wait.
@@ -112,6 +129,7 @@ impl StopPoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BoundaryFactKind {
     Planned,
+    Restored,
     Cold,
     Seal,
     CompletedBatch,
@@ -124,6 +142,7 @@ impl BoundaryFactKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Planned => "planned",
+            Self::Restored => "restored",
             Self::Cold => "cold",
             Self::Seal => "seal",
             Self::CompletedBatch => "completed_batch",
@@ -138,6 +157,7 @@ impl BoundaryFact {
     pub const fn kind(&self) -> BoundaryFactKind {
         match self {
             Self::Planned(_) => BoundaryFactKind::Planned,
+            Self::Restored(_) => BoundaryFactKind::Restored,
             Self::Cold(_) => BoundaryFactKind::Cold,
             Self::Seal { .. } => BoundaryFactKind::Seal,
             Self::CompletedBatch { .. } => BoundaryFactKind::CompletedBatch,
@@ -225,7 +245,8 @@ pub enum BoundaryError {
     EmptyId,
     EmptyRun,
     NoFacts,
-    /// Two facts of one kind, or a planned and a cold restart together.
+    /// Two facts of one kind, a planned and a cold restart together, or a restored fact beside
+    /// any other.
     Conflict(BoundaryFactKind, BoundaryFactKind),
     /// A member fact with no identity names no member.
     EmptyMember,
@@ -359,7 +380,10 @@ impl SdkBoundary {
                 let restarts = [BoundaryFactKind::Planned, BoundaryFactKind::Cold];
                 // A wait that is still open and a batch that finished are two states of a stop.
                 let open_and_done = [BoundaryFactKind::Seal, BoundaryFactKind::CompletedBatch];
+                // A restored run's evidence stands alone: no other fact may share its boundary.
                 if a == b
+                    || a == BoundaryFactKind::Restored
+                    || b == BoundaryFactKind::Restored
                     || (restarts.contains(&a) && restarts.contains(&b))
                     || (open_and_done.contains(&a) && open_and_done.contains(&b))
                 {
@@ -527,6 +551,21 @@ impl ClaimedBoundary {
             }
             _ => None,
         })
+    }
+
+    /// The consumed catalog evidence of a run restored without an activation, when the
+    /// boundary is exactly that one fact and it names a change of build and the old and new
+    /// effective catalogs. The SDK client still holds its token against the record it reads.
+    #[must_use]
+    pub fn restored_tool_change(&self) -> Option<&RestoredFact> {
+        match self.facts() {
+            [BoundaryFact::Restored(restored)]
+                if restored.restart.effective_catalogs().is_some() =>
+            {
+                Some(restored)
+            }
+            _ => None,
+        }
     }
 
     /// Records `finding` against the boundary's restart and returns it. Only the first
@@ -865,5 +904,98 @@ mod tests {
             first.to_string(),
             "boundary b-1 of run-1 (cold+seal): the session copy is missing"
         );
+    }
+
+    fn restored_of(old: &str, new: &str) -> RestoredFact {
+        RestoredFact {
+            restart: RestartFact {
+                old_build: Some(old.into()),
+                new_build: Some(new.into()),
+                old_catalog: Some("fp-old".into()),
+                new_catalog: Some("fp-new".into()),
+                old_effective: Some("eff-old".into()),
+                new_effective: Some("eff-new".into()),
+            },
+            evidence: "token".into(),
+        }
+    }
+
+    // Given: a restored run's evidence fact, alone and beside every other kind of fact (in both
+    //        orders), and twice
+    // When: a boundary is declared
+    // Then: it is sound only alone; beside anything it is a conflict that names both kinds
+    #[test]
+    fn a_restored_fact_stands_alone() {
+        let restored = BoundaryFact::Restored(restored_of("a", "b"));
+        assert!(SdkBoundary::new("b-1", "run-1", vec![restored.clone()]).is_ok());
+        let others = [
+            BoundaryFact::Planned(RestartFact::default()),
+            fact_cold(),
+            BoundaryFact::Seal {
+                calls: vec!["c".into()],
+            },
+            BoundaryFact::CompletedBatch {
+                calls: vec!["c".into()],
+                stopped_at: StopPoint::ToolsApplied,
+            },
+            BoundaryFact::Compaction {
+                checkpoint: "ckpt".into(),
+            },
+            member("m"),
+            restored.clone(),
+        ];
+        for other in others {
+            for facts in [
+                vec![restored.clone(), other.clone()],
+                vec![other.clone(), restored.clone()],
+            ] {
+                assert!(
+                    matches!(
+                        SdkBoundary::new("b-1", "run-1", facts.clone()),
+                        Err(BoundaryError::Conflict(..))
+                    ),
+                    "{facts:?}"
+                );
+            }
+        }
+    }
+
+    // Given: boundaries that carry a restored fact alone, one that names no change of build, and
+    //        a restart's fact
+    // When: each asks for its restored and its restart tool evidence
+    // Then: only the alone-and-complete restored fact answers the first, and a restored fact never
+    //       answers the second (a restart's proof is the planned or cold fact's alone)
+    #[test]
+    fn a_restored_fact_is_read_as_restored_evidence_only() {
+        let claimed = |fact: BoundaryFact| {
+            boundary(vec![fact])
+                .offer("run-1", "m", true)
+                .unwrap()
+                .claim("run-1", Some("m"))
+                .unwrap()
+        };
+        let restored = restored_of("a", "b");
+        let proven = claimed(BoundaryFact::Restored(restored.clone()));
+        assert_eq!(proven.restored_tool_change(), Some(&restored));
+        assert_eq!(proven.restart_tool_change(), None);
+        for unproven in [
+            restored_of("a", "a"),
+            RestoredFact::default(),
+            RestoredFact {
+                restart: RestartFact {
+                    new_effective: None,
+                    ..restored.restart.clone()
+                },
+                ..restored.clone()
+            },
+        ] {
+            assert_eq!(
+                claimed(BoundaryFact::Restored(unproven)).restored_tool_change(),
+                None
+            );
+        }
+        let restart = claimed(BoundaryFact::Planned(restored.restart.clone()));
+        assert_eq!(restart.restored_tool_change(), None);
+        assert!(restart.restart_tool_change().is_some());
     }
 }

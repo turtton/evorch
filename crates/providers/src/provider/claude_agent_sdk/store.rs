@@ -149,6 +149,51 @@ pub(super) struct Binding {
     /// without one (every record before this field) is read as having none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight: Option<InFlight>,
+    /// What the runtime recorded of the tool catalog the live session that wrote this record was
+    /// last sent, once that session had a request answered (see [`CatalogEvidence`]). A session
+    /// that was just opened from a record writes none, whatever the record it resumed held. A
+    /// record without one (every record before this field) is read as having none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_evidence: Option<CatalogEvidence>,
+}
+
+/// The runtime's evidence of the tool catalog the session was last sent: opaque to this module
+/// except for the identity it is held against. It is added only after a request of the live
+/// session was answered, by the runtime that sent it (see `attach_catalog_evidence`), never
+/// carried over from a record the session resumed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CatalogEvidence {
+    /// [`Binding::catalog_digest`] of the catalog the body describes.
+    pub catalog_digest: String,
+    /// The runtime's key of what the body was made under (build and stable request context): a
+    /// session whose key is the same needs no new evidence.
+    pub key: String,
+    /// The runtime's own record of the catalog, never read here.
+    pub body: serde_json::Value,
+}
+
+impl Binding {
+    /// The token of this very record: a digest of the whole of it, so that a runtime's claim
+    /// derived from a record is honoured only for a record that still is that one (the same
+    /// session, position, holder and evidence).
+    pub(super) fn token(&self) -> String {
+        let value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        super::convert::digest(&["binding-token-v1", &super::convert::canonical(&value)])
+    }
+
+    /// The change of catalog a runtime's restored fact proves for this record: the fact's token
+    /// is the token of this very record, and the old catalog it names is the one this record's
+    /// session was sent. Anything else (another session, position, holder or evidence, or another
+    /// old catalog) proves nothing.
+    pub(super) fn restored_change<'a>(
+        &self,
+        restored: &'a crate::sdk_boundary::RestoredFact,
+    ) -> Option<&'a crate::sdk_boundary::RestartFact> {
+        let (old, _) = restored.restart.effective_catalogs()?;
+        (restored.evidence == self.token() && old == self.catalog_digest)
+            .then_some(&restored.restart)
+    }
 }
 
 /// A turn written to the session whose answer no save has confirmed (see [`Binding::in_flight`]).
@@ -2049,6 +2094,7 @@ mod tests {
             home: None,
             awaiting: None,
             in_flight: None,
+            catalog_evidence: None,
         }
     }
 
@@ -3104,6 +3150,129 @@ mod tests {
         let json = serde_json::to_value(&sent).unwrap();
         assert_eq!(json["in_flight"]["turn"], 3);
         assert_eq!(serde_json::from_value::<Binding>(json).unwrap(), sent);
+    }
+
+    fn evidence(digest: &str) -> CatalogEvidence {
+        CatalogEvidence {
+            catalog_digest: digest.into(),
+            key: "key".into(),
+            body: serde_json::json!({"format": 1, "build": "a"}),
+        }
+    }
+
+    // Given: a record with and without catalog evidence
+    // When: it is written and read back, and a record of an earlier build is read
+    // Then: nothing is written without evidence (the bytes of every earlier record), a missing
+    //       field is read as none, evidence round-trips, and evidence with a field it does not know
+    //       is not read
+    #[test]
+    fn catalog_evidence_is_written_only_when_there_is_some() {
+        let plain = serde_json::to_value(settled()).unwrap();
+        assert!(plain.get("catalog_evidence").is_none());
+        assert_eq!(serde_json::from_value::<Binding>(plain).unwrap(), settled());
+        let with = Binding {
+            catalog_evidence: Some(evidence("cat")),
+            ..settled()
+        };
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["catalog_evidence"]["catalog_digest"], "cat");
+        assert_eq!(
+            serde_json::from_value::<Binding>(json.clone()).unwrap(),
+            with
+        );
+        let mut unknown = json;
+        unknown["catalog_evidence"]["extra"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<Binding>(unknown).is_err());
+    }
+
+    // Given: a record
+    // When: its token is taken after a round trip through its file form, and after each field the
+    //       claim is derived from changes (the session, the confirmed positions, the turn counter,
+    //       the holder, the evidence)
+    // Then: a round trip does not change it, every change does, and so a claim derived from one
+    //       record is not honoured for another
+    #[test]
+    fn the_token_of_a_record_follows_the_whole_record() {
+        let base = Binding {
+            catalog_evidence: Some(evidence("cat")),
+            ..settled()
+        };
+        let again: Binding = serde_json::from_slice(&serde_json::to_vec(&base).unwrap()).unwrap();
+        assert_eq!(base.token(), again.token());
+        let mut other_sdk = base.clone();
+        other_sdk.sdk.as_mut().unwrap().entries += 1;
+        let mut other_host = base.clone();
+        other_host.host.messages += 1;
+        let variants = [
+            Binding {
+                session_id: "s2".into(),
+                ..base.clone()
+            },
+            other_sdk,
+            other_host,
+            Binding {
+                turns: base.turns + 1,
+                ..base.clone()
+            },
+            Binding {
+                holder: 5,
+                ..base.clone()
+            },
+            Binding {
+                catalog_evidence: Some(evidence("cat-2")),
+                ..base.clone()
+            },
+            Binding {
+                catalog_evidence: None,
+                ..base.clone()
+            },
+        ];
+        for variant in &variants {
+            assert_ne!(base.token(), variant.token(), "{variant:?}");
+        }
+    }
+
+    // Given: a runtime's restored fact derived from a record, and records that are not that one
+    // When: the fact is held against each
+    // Then: only the record it was derived from (and whose session was sent the old catalog the
+    //       fact names) takes the change; another session, a changed record, another old catalog
+    //       or a fact that names no change of build prove nothing
+    #[test]
+    fn a_restored_fact_proves_a_change_only_for_the_record_it_was_derived_from() {
+        use crate::sdk_boundary::{RestartFact, RestoredFact};
+        let record = Binding {
+            catalog_evidence: Some(evidence("cat")),
+            ..settled()
+        };
+        let fact = |record: &Binding, old: &str| RestoredFact {
+            restart: RestartFact {
+                old_build: Some("a".into()),
+                new_build: Some("b".into()),
+                old_catalog: Some("fa".into()),
+                new_catalog: Some("fb".into()),
+                old_effective: Some(old.into()),
+                new_effective: Some("new".into()),
+            },
+            evidence: record.token(),
+        };
+        let proven = fact(&record, "cat");
+        assert_eq!(record.restored_change(&proven), Some(&proven.restart));
+        let other_session = Binding {
+            session_id: "s2".into(),
+            ..record.clone()
+        };
+        let moved = Binding {
+            turns: 2,
+            ..record.clone()
+        };
+        for other in [other_session, moved] {
+            assert_eq!(other.restored_change(&proven), None, "{other:?}");
+        }
+        let wrong_old = fact(&record, "not-cat");
+        assert_eq!(record.restored_change(&wrong_old), None);
+        let mut same_build = fact(&record, "cat");
+        same_build.restart.new_build = Some("a".into());
+        assert_eq!(record.restored_change(&same_build), None);
     }
 
     // Given: a record whose session awaits the boundary's first request, not started and

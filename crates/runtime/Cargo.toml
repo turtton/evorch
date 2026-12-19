@@ -32,6 +32,12 @@ name = "cache_preservation_e2e"
 path = "tests/cache_preservation_e2e.rs"
 required-features = ["recovery-test-support"]
 
+# Names the build a run's old and new core run as (`set_running_build_for_fixture`).
+[[test]]
+name = "claude_agent_sdk_restart"
+path = "tests/claude_agent_sdk_restart.rs"
+required-features = ["recovery-test-support"]
+
 [dependencies]
 uuid = { workspace = true, features = ["serde"] }
 core-instance = { path = "../core-instance" }

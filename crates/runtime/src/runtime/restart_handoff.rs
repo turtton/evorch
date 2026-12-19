@@ -677,33 +677,17 @@ impl AgentRuntime {
                 ),
             },
         );
-        // Compare provider-visible tools, not the wider authorized catalog.
-        let effective = if config.purpose.setup_binding().is_some() {
-            // Setup has no editing interface and may have no Worker route.
-            // Recovery already validated its explicit model against the wire.
-            effective
-        } else {
-            match validated_edit {
-                Some(edit) => crate::edit_tools::narrow(&effective, edit),
-                None => crate::edit_tools::preview(
-                    model.as_ref(),
-                    &run.to_string(),
-                    role,
-                    config.category.as_deref(),
-                    &effective,
-                )?,
-            }
-        };
-        // The request the restored run sends next carries the declaration exactly when the
-        // run's next ordinary request would: its member reads video, its history is
-        // eligible and `read` is among its tools.
-        let mut effective = effective;
-        if video_history == providers::message::video::HistoryVideo::Eligible
-            && crate::compose::video::member_reads_video(input.protocol, &input.request.model)
-            && effective.iter().any(|tool| tool.name == "read")
-        {
-            effective.push(providers::message::video::declaration());
-        }
+        let effective = request_tools_preview(
+            model.as_ref(),
+            run,
+            role,
+            config.category.as_deref(),
+            config.purpose.setup_binding().is_some(),
+            effective,
+            validated_edit,
+            video_history,
+            (input.protocol, &input.request.model),
+        )?;
         let catalog = self.validated_restart_builtin_catalog(&shared.executor, &effective)?;
         let mut candidate = input.clone();
         candidate.request.tools = effective;
@@ -980,28 +964,90 @@ pub(super) fn wire_tool_snapshot(
     catalog: &[providers::ToolSpec],
     permissions: &str,
 ) -> Result<ToolSnapshot, RuntimeError> {
-    let mut snapshot = tool_snapshot(input, catalog, permissions)?;
-    snapshot.effective = snapshot_tool_values(input.protocol, &input.request.tools)?;
-    snapshot.builtins = snapshot_builtin_values(
-        input.protocol,
-        &input.request.tools,
-        snapshot_tool_values(input.protocol, catalog)?,
-    )?;
-    Ok(snapshot)
+    let stable = tool_snapshot(input, catalog, permissions)?.stable_context;
+    wire_tool_snapshot_of(input.protocol, &input.request.tools, catalog, stable)
+}
+
+/// The snapshot of the tools a request carries, as the provider wire shows them, for the
+/// compiled `catalog` and the digest of everything else the comparison holds equal.
+pub(super) fn wire_tool_snapshot_of(
+    protocol: model::ApiProtocol,
+    tools: &[providers::ToolSpec],
+    catalog: &[providers::ToolSpec],
+    stable_context: String,
+) -> Result<ToolSnapshot, RuntimeError> {
+    Ok(ToolSnapshot {
+        effective: snapshot_tool_values(protocol, tools)?,
+        builtins: snapshot_builtin_values(
+            protocol,
+            tools,
+            snapshot_tool_values(protocol, catalog)?,
+        )?,
+        stable_context,
+    })
 }
 
 pub(super) fn predecessor_wire_snapshot(
-    mut snapshot: ToolSnapshot,
+    snapshot: ToolSnapshot,
     input: &crate::quiesce::ProviderInput,
 ) -> Result<ToolSnapshot, RuntimeError> {
-    if raw_tool_values(&input.request.tools)? != snapshot.effective {
+    predecessor_wire_snapshot_of(snapshot, input.protocol, &input.request.tools)
+}
+
+/// A predecessor's saved snapshot projected to the provider wire, for the `tools` it was sent.
+pub(super) fn predecessor_wire_snapshot_of(
+    mut snapshot: ToolSnapshot,
+    protocol: model::ApiProtocol,
+    tools: &[providers::ToolSpec],
+) -> Result<ToolSnapshot, RuntimeError> {
+    if raw_tool_values(tools)? != snapshot.effective {
         return Err(error("predecessor tool snapshot mismatch"));
     }
-    snapshot.effective = snapshot_tool_values(input.protocol, &input.request.tools)?;
-    snapshot.builtins = normalize_snapshot_tool_values(input.protocol, snapshot.builtins)?;
-    snapshot.builtins =
-        snapshot_builtin_values(input.protocol, &input.request.tools, snapshot.builtins)?;
+    snapshot.effective = snapshot_tool_values(protocol, tools)?;
+    snapshot.builtins = normalize_snapshot_tool_values(protocol, snapshot.builtins)?;
+    snapshot.builtins = snapshot_builtin_values(protocol, tools, snapshot.builtins)?;
     Ok(snapshot)
+}
+
+/// The tools the next request of a run carries, from its authorized and composed `effective`
+/// tools: the edit interface the run's model selects (`validated_edit` when one was already
+/// validated) and the video declaration exactly when the run's next ordinary request has it. Only
+/// the provider-visible tools are compared, never the wider authorized catalog.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_tools_preview(
+    model: &dyn crate::AgentModel,
+    run: RunId,
+    role: Role,
+    category: Option<&str>,
+    setup: bool,
+    effective: Vec<providers::ToolSpec>,
+    validated_edit: Option<config::EditToolConfig>,
+    video_history: providers::message::video::HistoryVideo,
+    (protocol, request_model): (model::ApiProtocol, &str),
+) -> Result<Vec<providers::ToolSpec>, RuntimeError> {
+    let effective = if setup {
+        // Setup has no editing interface and may have no Worker route.
+        // Recovery already validated its explicit model against the wire.
+        effective
+    } else {
+        match validated_edit {
+            Some(edit) => crate::edit_tools::narrow(&effective, edit),
+            None => {
+                crate::edit_tools::preview(model, &run.to_string(), role, category, &effective)?
+            }
+        }
+    };
+    // The request the restored run sends next carries the declaration exactly when the
+    // run's next ordinary request would: its member reads video, its history is
+    // eligible and `read` is among its tools.
+    let mut effective = effective;
+    if video_history == providers::message::video::HistoryVideo::Eligible
+        && crate::compose::video::member_reads_video(protocol, request_model)
+        && effective.iter().any(|tool| tool.name == "read")
+    {
+        effective.push(providers::message::video::declaration());
+    }
+    Ok(effective)
 }
 
 fn raw_tool_values(tools: &[providers::ToolSpec]) -> Result<Vec<serde_json::Value>, RuntimeError> {

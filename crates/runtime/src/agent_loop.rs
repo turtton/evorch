@@ -274,13 +274,13 @@ pub(crate) struct LoopState {
     pub(crate) run_state: RunState,
     pub(crate) context: AgentContext,
     pub(crate) image_model: Arc<dyn AgentModel>,
-    policy: ExecutionPolicy,
+    pub(crate) policy: ExecutionPolicy,
     pub(crate) tool_specs: Vec<ToolSpec>,
     pub(crate) rules_session: Option<RulesSession>,
     pub(crate) compaction: CompactionLoopState,
     pub(crate) last_usage: Option<Usage>,
     answered_questions: std::collections::HashSet<String>,
-    resumed: bool,
+    pub(crate) resumed: bool,
     pub(crate) completed_turn_end: Option<usize>,
     /// Per subscription profile, the number of non-system messages up to and including the first
     /// response of its SDK backend that this run adopted into its history. The run owns it, so a
@@ -1180,6 +1180,9 @@ pub(crate) async fn run_agent(
         if benchmark_mode {
             state.filter_benchmark_tools();
         }
+        // The catalog this loop sends is known: a run restored without an activation proves its
+        // change of catalog now, before its first request builds the boundary.
+        state.declare_restored_catalog();
         if let Some(checkpoint) = &state.benchmark {
             if checkpoint.tools != state.tool_specs {
                 state.finish_error(
@@ -2240,6 +2243,7 @@ impl LoopState {
             let video_declared = provider_input
                 .as_ref()
                 .is_some_and(|input| providers::message::video::declares(&input.request.tools));
+            let attempt_captured = provider_input.is_some();
             if let Some(input) = provider_input {
                 if let Some(diagnostic) = archive_cache_diagnostic.take()
                     && let Some(previous) = &self.last_provider_input
@@ -2279,6 +2283,15 @@ impl LoopState {
                     self.context.harness_notice_pending = false;
                     self.model_switches = 0;
                     self.last_switch_failure = None;
+                    // The live session that answered keeps what it was sent next to its record,
+                    // for a run restored later without an activation (nothing here can fail).
+                    if sdk_answered.is_some()
+                        && attempt_captured
+                        && let (Some(runtime), Some(input)) =
+                            (self.runtime(), self.last_provider_input.as_ref())
+                    {
+                        runtime.record_catalog_evidence(self.task.run_id, input, &self.policy);
+                    }
                     response
                 }
                 Err(crate::RuntimeError::ResidentWithdrawn) => {

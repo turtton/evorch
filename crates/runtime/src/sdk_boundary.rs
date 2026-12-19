@@ -194,6 +194,10 @@ pub(crate) struct PendingBoundary {
     batch: Option<BoundaryFact>,
     compaction: Option<BoundaryFact>,
     member: Option<BoundaryFact>,
+    /// The catalog evidence of a run restored without an activation. It has a slot of its own that
+    /// is read only for the facts of the boundary, so no restart, seal or batch accessor can
+    /// return it, and it is never declared beside another fact.
+    restored: Option<BoundaryFact>,
     live: Option<SdkBoundary>,
 }
 
@@ -210,12 +214,31 @@ impl PendingBoundary {
     /// restart replace each other. A member fact with no identity names no member and is
     /// not a fact.
     pub(crate) fn declare(&mut self, fact: BoundaryFact) {
+        // A restored run's evidence stands alone: it is declared only while nothing else is, and
+        // any other fact declared later or earlier replaces it.
+        if matches!(fact, BoundaryFact::Restored(_)) {
+            if self.restart.is_some()
+                || self.seal.is_some()
+                || self.batch.is_some()
+                || self.compaction.is_some()
+                || self.member.is_some()
+            {
+                return;
+            }
+            self.restored = Some(fact);
+            self.live = None;
+            return;
+        }
+        if matches!(&fact, BoundaryFact::Member { to } if to.is_empty()) {
+            return;
+        }
+        self.restored = None;
         let slot = match &fact {
+            BoundaryFact::Restored(_) => unreachable!("declared above"),
             BoundaryFact::Planned(_) | BoundaryFact::Cold(_) => &mut self.restart,
             BoundaryFact::Seal { .. } => &mut self.seal,
             BoundaryFact::CompletedBatch { .. } => &mut self.batch,
             BoundaryFact::Compaction { .. } => &mut self.compaction,
-            BoundaryFact::Member { to } if to.is_empty() => return,
             BoundaryFact::Member { .. } => &mut self.member,
         };
         *slot = Some(fact);
@@ -269,6 +292,12 @@ impl PendingBoundary {
         Some(vec![self.restart.clone()?, self.seal.clone()?])
     }
 
+    /// Whether a planned or cold restart activated the run (a fact of its own, never the
+    /// restored evidence).
+    pub(crate) fn has_restart(&self) -> bool {
+        self.restart.is_some()
+    }
+
     /// The restart that activated the run, when it is the only fact declared: a run restored
     /// idle, whose saved SDK record may be one only a host summary can replace (ADR 0048 b2 3b).
     /// A seal, a compaction or a member beside it is another case with its own rules.
@@ -300,6 +329,7 @@ impl PendingBoundary {
             &self.batch,
             &self.compaction,
             &self.member,
+            &self.restored,
         ]
         .into_iter()
         .flatten()
@@ -657,5 +687,75 @@ mod tests {
             checkpoint: "cp".into(),
         });
         assert_eq!(pending.completed_restart(), None, "a compaction beside it");
+    }
+
+    fn restored() -> BoundaryFact {
+        BoundaryFact::Restored(providers::sdk_boundary::RestoredFact {
+            restart: RestartFact::default(),
+            evidence: "token".into(),
+        })
+    }
+
+    // Given: a restored run's catalog evidence, and each other kind of fact
+    // When: the other fact is declared after it, or the evidence after the other fact
+    // Then: they never stand together, and no restart accessor returns the evidence
+    #[test]
+    fn restored_evidence_stands_alone() {
+        use providers::sdk_boundary::StopPoint;
+        let others = [
+            cold(),
+            BoundaryFact::Seal {
+                calls: vec!["w".into()],
+            },
+            BoundaryFact::CompletedBatch {
+                calls: vec!["a".into()],
+                stopped_at: StopPoint::ToolsApplied,
+            },
+            BoundaryFact::Member { to: "m".into() },
+            BoundaryFact::Compaction {
+                checkpoint: "cp".into(),
+            },
+        ];
+        for other in others {
+            let mut pending = PendingBoundary::default();
+            pending.declare(restored());
+            assert_eq!(pending.kinds(), [BoundaryFactKind::Restored]);
+            assert_eq!(pending.lone_restart(), None);
+            assert_eq!(pending.sealed_restart(), None);
+            assert_eq!(pending.completed_restart(), None);
+            assert!(!pending.has_restart());
+            pending.declare(other.clone());
+            assert_eq!(pending.kinds().len(), 1, "{other:?} replaced it");
+            assert!(!pending.kinds().contains(&BoundaryFactKind::Restored));
+
+            let mut pending = PendingBoundary::default();
+            pending.declare(other.clone());
+            pending.declare(restored());
+            assert!(
+                !pending.kinds().contains(&BoundaryFactKind::Restored),
+                "{other:?} was declared first"
+            );
+        }
+    }
+
+    // Given: restored evidence declared twice, and an empty member fact after it
+    // When: a request's attempt is built for it and settles
+    // Then: it was one fact until then (an empty member names nothing), and it is gone with the
+    // attempt
+    #[test]
+    fn restored_evidence_lasts_one_attempt() {
+        let mut pending = PendingBoundary::default();
+        pending.declare(restored());
+        pending.declare(restored());
+        pending.declare(BoundaryFact::Member { to: String::new() });
+        assert_eq!(pending.kinds(), [BoundaryFactKind::Restored]);
+        pending.settle();
+        assert_eq!(pending.kinds(), [BoundaryFactKind::Restored]);
+        let handle = pending.handle("run-1").unwrap();
+        assert_eq!(handle.facts().len(), 1);
+        handle.offer("run-1", "m", true).unwrap();
+        pending.settle();
+        assert!(pending.kinds().is_empty());
+        assert!(pending.handle("run-1").is_none());
     }
 }

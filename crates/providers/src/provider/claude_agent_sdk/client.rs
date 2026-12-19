@@ -680,6 +680,7 @@ fn refused_attempt_ground(
         system_digest,
         catalog_digest,
         None,
+        None,
         true,
         || store::Transcript::Found(verified),
     ) {
@@ -755,6 +756,11 @@ impl<'a> SummaryFacts<'a> {
                 BoundaryFact::Seal { .. } => {
                     return Err(unavailable(
                         "only a host compaction or the restart of a sealed tool wait can replace a session's history in this build",
+                    ));
+                }
+                BoundaryFact::Restored(_) => {
+                    return Err(unavailable(
+                        "a run restored with catalog evidence resumes its own session; it is never a reason to replace its history",
                     ));
                 }
             }
@@ -2278,10 +2284,17 @@ async fn open_session(
         .iter()
         .map(|m| convert::content_digest(m))
         .collect();
+    // A run restored without an activation proves its change of catalog only for the very record
+    // it derived it from, and never beside a restart's own evidence.
     let restart_tool_change = step
         .boundary
         .as_ref()
         .and_then(ClaimedBoundary::restart_tool_change);
+    let restored = restart_tool_change
+        .is_none()
+        .then(|| restored_change(step, &binding))
+        .flatten();
+    let catalog_fact = restart_tool_change.or(restored);
     // Whatever this finds, a refusal ends the request here: nothing has been launched, sent
     // or dispatched, and the next request of the run is judged again from the record.
     let resume = judge_record(
@@ -2291,6 +2304,7 @@ async fn open_session(
         conversation,
         system_digest,
         catalog_digest,
+        restored,
     )?;
     if let Some(earlier) = resume.earlier_protocol {
         tracing::info!(
@@ -2321,11 +2335,9 @@ async fn open_session(
     session.sdk = binding.sdk.clone();
     session.transition = binding.transition.clone();
     let mut carried = None;
-    if let (true, Some(change), Some(boundary)) = (
-        resume.catalog_changed,
-        restart_tool_change,
-        step.boundary.as_ref(),
-    ) {
+    if let (true, Some(change), Some(boundary)) =
+        (resume.catalog_changed, catalog_fact, step.boundary.as_ref())
+    {
         carried = Some(store::Transition {
             boundary_id: boundary.id().to_owned(),
             method: store::Method::ResumeCurrentCatalog,
@@ -3260,6 +3272,7 @@ fn verify_record(
         system_digest,
         catalog_digest,
         seal,
+        None,
     )?;
     let mut finding = None;
     let mut sealed_catalog = false;
@@ -3361,6 +3374,7 @@ fn restart_finding(
         system_digest,
         catalog_digest,
         None,
+        None,
     )?;
     let proven = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
     Ok(judged.err().and_then(|refusal| match completed {
@@ -3382,6 +3396,8 @@ fn proven_catalogs<'a>(
 }
 
 /// Judges a run's record against the host conversation and the build now serving it.
+/// `restored` is the change of catalog a run restored without an activation proves, once the SDK
+/// client has held it against the very record judged ([`restored_change`]).
 fn judge_record(
     step: &Step,
     binding: &store::Binding,
@@ -3389,6 +3405,7 @@ fn judge_record(
     conversation: &[&crate::Message],
     system_digest: &str,
     catalog_digest: &str,
+    restored: Option<&crate::sdk_boundary::RestartFact>,
 ) -> Result<store::Resume, ProviderError> {
     judge_with_seal(
         step,
@@ -3398,12 +3415,28 @@ fn judge_record(
         system_digest,
         catalog_digest,
         None,
+        restored,
     )?
     .map_err(|refusal| refused(step, refusal))
 }
 
+/// The change of catalog the boundary of a run restored without an activation proves for
+/// `binding`: its restored fact, when the token it names is the token of this very record and the
+/// old catalog it names is the one the record's session was sent. Anything else proves nothing.
+fn restored_change<'a>(
+    step: &'a Step,
+    binding: &store::Binding,
+) -> Option<&'a crate::sdk_boundary::RestartFact> {
+    let restored = step
+        .boundary
+        .as_ref()
+        .and_then(ClaimedBoundary::restored_tool_change)?;
+    binding.restored_change(restored)
+}
+
 /// The judgement itself, with its refusal left to the caller. `seal` is the sealed wait a
 /// restart's summary names; without it the request's own boundary says whether there is one.
+#[allow(clippy::too_many_arguments)]
 fn judge_with_seal(
     step: &Step,
     binding: &store::Binding,
@@ -3412,6 +3445,7 @@ fn judge_with_seal(
     system_digest: &str,
     catalog_digest: &str,
     seal: Option<&[String]>,
+    restored: Option<&crate::sdk_boundary::RestartFact>,
 ) -> Result<Result<store::Resume, store::Refusal>, ProviderError> {
     judge_with(
         step,
@@ -3420,6 +3454,7 @@ fn judge_with_seal(
         system_digest,
         catalog_digest,
         seal,
+        restored,
         boundary_member(step).is_some(),
         || store::read_transcript(&home.config_dir(), &binding.session_id),
     )
@@ -3435,6 +3470,7 @@ fn judge_with(
     system_digest: &str,
     catalog_digest: &str,
     seal: Option<&[String]>,
+    restored: Option<&crate::sdk_boundary::RestartFact>,
     member_switch: bool,
     transcript: impl FnOnce() -> store::Transcript,
 ) -> Result<Result<store::Resume, store::Refusal>, ProviderError> {
@@ -3471,6 +3507,7 @@ fn judge_with(
         conversation,
         seal: seal.as_deref(),
         catalog_change: restart_tool_change
+            .or(restored)
             .and_then(|change| change.effective_catalogs())
             .map(|(old, new)| store::CatalogChange { old, new }),
         member_switch,
@@ -5312,6 +5349,7 @@ mod tests {
                 checkpoint: "ckpt-1".into(),
             },
             BoundaryFact::Member { to: "m".into() },
+            BoundaryFact::Restored(crate::sdk_boundary::RestoredFact::default()),
         ];
         let mut accepted = 0;
         for mask in 1_u32..(1 << pool.len()) {
