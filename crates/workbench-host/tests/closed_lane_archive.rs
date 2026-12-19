@@ -28,7 +28,11 @@ struct World {
     root: std::path::PathBuf,
     rt: tokio::runtime::Runtime,
     scratch_hints: Arc<Mutex<Vec<String>>>,
+    /// Runs once, right after the scratch hint of the next cleanup that reaches it.
+    on_hint: OnHint,
 }
+
+type OnHint = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 impl World {
     fn new() -> Self {
@@ -51,6 +55,7 @@ impl World {
                 .build()
                 .unwrap(),
             scratch_hints: Default::default(),
+            on_hint: Default::default(),
         }
     }
 
@@ -155,7 +160,14 @@ impl<'a> Core<'a> {
         .with_archive_grace(grace)
         .with_scratch_hint({
             let seen = w.scratch_hints.clone();
-            Arc::new(move |id| seen.lock().unwrap().push(id.into()))
+            let on_hint = w.on_hint.clone();
+            Arc::new(move |id| {
+                seen.lock().unwrap().push(id.into());
+                let hook = on_hint.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            })
         });
         let host = Arc::new(Mutex::new(
             CommandHost::new(CommandService::new(runtime, w.rt.handle().clone())).with_areas(
@@ -707,4 +719,146 @@ fn a_big_lane_family_with_a_live_lead_is_held_by_the_lead_not_by_a_budget() {
     let db = w.db();
     let tombstones = db.tombstones().unwrap();
     assert!(tombstones.is_empty(), "nothing was deleted");
+}
+
+fn detach(handle: &StorageHandle) {
+    use storage::lane_management::{
+        LaneManagementAction, LaneManagementActor, LaneManagementRequest,
+    };
+    handle
+        .apply_lane_management_transition(
+            LaneManagementRequest {
+                operation_id: "detach".into(),
+                lane_id: "lane".into(),
+                expected_management_revision: 1,
+                action: LaneManagementAction::Detach,
+            },
+            LaneManagementActor::User,
+            None,
+            T,
+        )
+        .unwrap();
+}
+
+/// The lead's family archived in the sidebar file, with a kept attachment in the lead's and the
+/// lane thread's directories. Returns `(lane files, lead files)`.
+fn archive_family_with_attachments(w: &World) -> (std::path::PathBuf, std::path::PathBuf) {
+    let lock = w.store.lock().unwrap();
+    let mut document = w.store.read(&lock).unwrap();
+    document
+        .sidebar
+        .set_family_archived(&ThreadId::new("lead"), true, 0)
+        .unwrap();
+    w.store.write(&lock, &document).unwrap();
+    drop(lock);
+    assert!(sidebar_archived(w, "lane-thread") && sidebar_archived(w, "lead"));
+    let attachments = sandbox::attachments::AttachmentRoot::at(w.dir.path().join("attachments"));
+    let lane_files = attachments.files("lane-thread").unwrap().path().to_owned();
+    let lead_files = attachments.files("lead").unwrap().path().to_owned();
+    for dir in [&lane_files, &lead_files] {
+        std::fs::write(dir.join("kept.txt"), b"attachment").unwrap();
+    }
+    (lane_files, lead_files)
+}
+
+// Given: an archived family whose lane thread is a member in the sidebar file, and a lane detach
+//        committed in the ledger that no saved sidebar repair has ACKed yet
+// When: the owner cleans up for a whole cursor round, then a foreground read repairs and ACKs the
+//       sidebar, and the owner cleans up once more
+// Then: nothing is removed or hinted while the detach is unprojected, and the next tick after the
+//       ACK removes only the attachments of the thread still archived (the lead)
+#[test]
+fn cleanup_removes_nothing_on_membership_a_committed_detach_has_not_repaired() {
+    use workbench_protocol::{
+        namespaces::{WorkspaceQuery, WorkspaceReply},
+        queries::PageRequest,
+    };
+    let w = World::new();
+    let leases = w.leases();
+    let mut core = Core::open(&w, &leases, 0);
+    core.seed(&[("lane", "lane-thread")], &[]);
+    let (lane_files, lead_files) = archive_family_with_attachments(&w);
+    detach(&core.handle());
+    assert!(w.db().management_projection_pending().unwrap());
+    assert!(
+        sidebar_archived(&w, "lane-thread"),
+        "the file is still stale"
+    );
+
+    let mut pending = 0;
+    for _ in 0..3 {
+        let report = core.tick(T + DAY);
+        assert_eq!(
+            (report.attachment_calls, report.scratch_hints),
+            (0, 0),
+            "{report:?}"
+        );
+        pending += report
+            .holds
+            .get("MembershipProjectionPending")
+            .copied()
+            .unwrap_or(0);
+    }
+    assert_eq!(
+        pending, 2,
+        "the two candidates, then the cursor starts over"
+    );
+    assert!(lane_files.join("kept.txt").is_file());
+    assert!(lead_files.join("kept.txt").is_file());
+    assert!(w.scratch_hints.lock().unwrap().is_empty());
+
+    let foreground = WorkspaceArea::with_store(
+        SidebarStore::new(w.store.path()),
+        Some(core.host.lock().unwrap().service().runtime().clone()),
+        vec![],
+        None,
+        |_| false,
+    )
+    .with_mirror(core.handle());
+    let WorkspaceReply::Families(_) = foreground
+        .query(&WorkspaceQuery::ListFamilies(PageRequest::default()))
+        .unwrap()
+    else {
+        panic!("families")
+    };
+    assert!(!w.db().management_projection_pending().unwrap());
+    assert!(!sidebar_archived(&w, "lane-thread"));
+    assert!(sidebar_archived(&w, "lead"));
+
+    let resumed = core.tick(T + DAY);
+    assert_eq!(
+        (resumed.attachment_calls, resumed.scratch_hints),
+        (1, 1),
+        "{resumed:?}"
+    );
+    assert!(!lead_files.exists());
+    assert!(lane_files.join("kept.txt").is_file());
+    assert_eq!(*w.scratch_hints.lock().unwrap(), ["lead"]);
+}
+
+// Given: an archived family whose cleanup passed the ledger checks and hinted its scratch
+// When: a lane detach commits from inside that hint, before the removal
+// Then: the removal is not taken (the writer fence moved), and nothing is deleted
+#[test]
+fn cleanup_keeps_attachments_when_a_detach_commits_after_its_ledger_read() {
+    let w = World::new();
+    let leases = w.leases();
+    let mut core = Core::open(&w, &leases, 0);
+    core.seed(&[("lane", "lane-thread")], &[]);
+    let (lane_files, lead_files) = archive_family_with_attachments(&w);
+    assert!(
+        !w.db().management_projection_pending().unwrap(),
+        "revision 1 only"
+    );
+    let handle = core.handle();
+    *w.on_hint.lock().unwrap() = Some(Box::new(move || detach(&handle)));
+
+    let report = core.tick(T + DAY);
+    assert_eq!(report.scratch_hints, 1, "{report:?}");
+    assert_eq!(*w.scratch_hints.lock().unwrap(), ["lane-thread"]);
+    assert_eq!(report.attachment_calls, 0, "{report:?}");
+    assert_eq!(report.holds.get("StaleRevision"), Some(&1), "{report:?}");
+    assert!(lane_files.join("kept.txt").is_file());
+    assert!(lead_files.join("kept.txt").is_file());
+    assert!(w.db().management_projection_pending().unwrap());
 }

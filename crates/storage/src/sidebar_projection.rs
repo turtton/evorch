@@ -200,6 +200,18 @@ impl crate::Database {
         ).optional()?)
     }
 
+    /// Whether any lane-management change is committed but not yet ACKed by a
+    /// saved sidebar repair: the same condition that holds online deletion.
+    /// One short autocommit read; do not call it inside a read transaction.
+    pub fn management_projection_pending(&self) -> Result<bool, StorageError> {
+        debug_assert!(self.conn.is_autocommit());
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lanes INDEXED BY lane_management_projection_pending WHERE management_revision>1 AND management_projection_revision<management_revision)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Read-only observation; callers fence concurrent ledger writes. Do not
     /// keep a read transaction open across a whole sidebar or across file I/O.
     pub fn sidebar_projection_snapshot(
