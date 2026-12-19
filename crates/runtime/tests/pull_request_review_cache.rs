@@ -696,3 +696,252 @@ async fn linking_a_second_pull_request_leaves_the_agents_wire_prefix_and_cache_u
         );
     }
 }
+
+#[path = "support/merge_gh.rs"]
+mod merge_gh;
+
+const MERGE_SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MERGE_SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const MERGE_REQUEST: &str = "Merge the pull request once its checks pass.";
+const SHELL_REVIEW: &str = "Review one shell sandbox permission request";
+const VERDICT: &str =
+    r#"{"approve":true,"reason":"verified","risk_level":"low","scope_match":"full"}"#;
+
+/// What one run that views, checks and merges pull request 12 sent to the provider.
+struct MergeRun {
+    /// The agent's own requests, in order.
+    agent: Vec<Value>,
+    /// The automatic reviews' requests, in order: view, checks, merge.
+    reviews: Vec<Value>,
+    /// The agent requests' (input tokens, cache read tokens).
+    usage: Vec<(u64, u64)>,
+}
+
+/// One run of an agent that calls view, checks and merge (all reviewed automatically) against
+/// the input-derived mock provider, where the view reports `viewed` as the head. Both runs of a
+/// test use the same `project`, so everything but that head is the same.
+async fn merge_run(project: &std::path::Path, viewed: &str) -> MergeRun {
+    use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
+    const MODEL: &str = "mock-model";
+    let shell = |command: String| {
+        json!({"command": command, "sandbox_access": "unsandboxed",
+            "justification": "merge the reviewed change"})
+        .to_string()
+    };
+    let gh = merge_gh::FakeGh::new();
+    gh.passing_view(12, viewed);
+    gh.passing_checks(12);
+    let sandbox = Arc::new(merge_gh::FakeGhSandbox {
+        bin: gh.path().into(),
+    });
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
+        ScriptedResponse::tool_call(
+            "a1",
+            MODEL,
+            0,
+            "view",
+            "shell",
+            [shell(merge_gh::view_command(12))],
+        ),
+        ScriptedResponse::text_stream("r1", MODEL, [VERDICT]),
+        ScriptedResponse::tool_call(
+            "a2",
+            MODEL,
+            0,
+            "checks",
+            "shell",
+            [shell("gh pr checks 12".into())],
+        ),
+        ScriptedResponse::text_stream("r2", MODEL, [VERDICT]),
+        ScriptedResponse::tool_call(
+            "a3",
+            MODEL,
+            0,
+            "merge",
+            "shell",
+            [shell(merge_gh::merge_command(12, MERGE_SHA_A))],
+        ),
+        ScriptedResponse::text_stream("r3", MODEL, [VERDICT]),
+        ScriptedResponse::text_stream("a4", MODEL, ["done"]),
+    ]);
+    let candidate = |model: &str| config::RouteCandidateConfig {
+        profile: "local".into(),
+        model: Some(model.into()),
+        auto: false,
+        daybreak: Default::default(),
+        speed: Default::default(),
+    };
+    let mut config = config::Config {
+        providers: std::collections::BTreeMap::from([(
+            "local".into(),
+            config::ProviderProfileConfig {
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
+                management_credential: None,
+                provider_type: config::ProviderTypeConfig::OpenAiCompatible,
+                api_protocol: config::ApiProtocolConfig::OpenAiCompletions,
+                base_url: mock.base_url(),
+                credential: config::CredentialRefConfig::Env {
+                    var: "EVORCH_PR_REVIEW_CACHE_KEY".into(),
+                },
+                models: vec![config::ModelEntryConfig::enabled(MODEL)],
+                default_model: MODEL.into(),
+                excluded_models: vec![],
+                edit_tool: None,
+                show_quota: None,
+                backend: None,
+                sdk_live: None,
+                sdk_fallback: None,
+                max_concurrent_requests: None,
+            },
+        )]),
+        compaction: config::CompactionConfig {
+            context_window_tokens: 1_000_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let review_route = config
+        .agents
+        .binding_for("reviewer", None)
+        .unwrap()
+        .head_route()
+        .to_owned();
+    for route in ["worker", review_route.as_str()] {
+        config
+            .routing
+            .routes
+            .insert(route.into(), vec![candidate(MODEL)]);
+    }
+    let credentials_directory = tempfile::tempdir().unwrap();
+    let bus = Arc::new(EventBus::new(4096));
+    let mut provider_events = bus.subscribe();
+    let credentials = sandbox::credential::FileCredentialStore::open(
+        credentials_directory.path().join("credentials"),
+    )
+    .unwrap();
+    let model = runtime::compose::compose_routed_model(
+        &config,
+        routing::ComposeDeps {
+            credential_store: Arc::new(credentials),
+            event_bus: Some(Arc::clone(&bus)),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "EVORCH_PR_REVIEW_CACHE_KEY",
+                "offline-key",
+            )])),
+            catalog: model::ModelCatalog::new(),
+            factory: Default::default(),
+        },
+        Some(test_support::model_catalog_dir()),
+    )
+    .unwrap();
+    let executor = Arc::new(ToolExecutor::with_standard_tools_in(
+        Arc::clone(&bus),
+        sandbox.clone(),
+        Some(project.into()),
+    ));
+    let runtime = runtime::AgentRuntime::new(Arc::clone(&bus), Arc::clone(&executor), model)
+        .with_sequential_run_ids();
+    runtime.set_sandbox_escalation(config::EscalationApproval::Auto, false);
+    executor.set_shell_escalation(runtime.shell_escalation_gate(), sandbox);
+
+    let run = runtime
+        .delegate_chat(
+            THREAD,
+            Role::Worker,
+            MERGE_REQUEST.into(),
+            RunConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(runtime.wait(run).await, Ok(AgentRunPhase::Done));
+    assert_eq!(gh.merges().len(), 1, "the reviewed merge ran");
+
+    let (reviews, agent): (Vec<_>, Vec<_>) = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| request.body)
+        .partition(|body| body.to_string().contains(SHELL_REVIEW));
+    let mut usage = Vec::new();
+    while usage.len() < agent.len() {
+        let event = provider_events.recv().await.unwrap();
+        if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+            input_tokens,
+            cache_read_tokens,
+            purpose: Some(event_bus::RequestPurpose::Agent),
+            ..
+        }) = event.kind
+        {
+            usage.push((input_tokens, cache_read_tokens));
+        }
+    }
+    MergeRun {
+        agent,
+        reviews,
+        usage,
+    }
+}
+
+/// The review's user message: the JSON payload the model was asked about.
+fn review_payload(request: &Value) -> Value {
+    let text = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .and_then(|message| message["content"].as_str())
+        .expect("a review sends its payload as user text");
+    serde_json::from_str(text).unwrap()
+}
+
+// Given: a run whose merge is verified by its own view and checks, and one whose view reported
+// another head (so its merge carries no item) / When: the provider wire requests are compared /
+// Then: the agent's requests differ only in the head the view reported, the verified run's
+// prefix only grows and the input-derived mock cache reuses all of it, and the two merge
+// reviews have one instruction and payloads that differ only in `context.run_verification`
+#[tokio::test]
+async fn a_merge_verification_leaves_the_agents_wire_prefix_and_cache_untouched() {
+    use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
+
+    let project = tempfile::tempdir().unwrap();
+    let verified = merge_run(project.path(), MERGE_SHA_A).await;
+    let unverified = merge_run(project.path(), MERGE_SHA_B).await;
+
+    assert_eq!(verified.agent.len(), 4);
+    assert_eq!(verified.reviews.len(), 3);
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &serde_json::to_string(&unverified.agent)
+                .unwrap()
+                .replace(MERGE_SHA_B, MERGE_SHA_A)
+        )
+        .unwrap(),
+        Value::Array(verified.agent.clone()),
+        "no other byte of what the agent is sent depends on the verification"
+    );
+    for pair in verified.agent.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    for pair in verified.usage.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(
+            pair[1].1, pair[0].0,
+            "the input-derived mock must reuse the full previous prefix"
+        );
+    }
+
+    let (with_item, without_item) = (&verified.reviews[2], &unverified.reviews[2]);
+    assert_eq!(
+        with_item["messages"][0], without_item["messages"][0],
+        "the instruction is static"
+    );
+    let (mut with_item, without_item) = (review_payload(with_item), review_payload(without_item));
+    let item = with_item["context"]
+        .as_object_mut()
+        .unwrap()
+        .remove("run_verification")
+        .expect("the verified merge's review carries the item");
+    assert_eq!(item["view"]["head_sha"], MERGE_SHA_A);
+    assert!(without_item["context"].get("run_verification").is_none());
+    assert_eq!(with_item, without_item);
+}

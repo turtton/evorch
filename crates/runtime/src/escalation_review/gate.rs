@@ -222,6 +222,32 @@ impl SandboxEscalationGate {
         Ok(Some((context.recorded_to(sink), stamp)))
     }
 
+    /// The run's own verification of the merge being reviewed, only for a direct call the run's
+    /// loop is stopped on: not an escalated job's stdin, and not a `run_js` child call.
+    fn run_verification(
+        &self,
+        ctx: &ToolExecutionContext,
+        command: &str,
+        execution: &tools::tools::shell_escalation::ShellExecutionContext<'_>,
+    ) -> Option<super::RunVerification> {
+        if !matches!(
+            execution.operation,
+            tools::tools::shell_escalation::ShellOperation::Start
+        ) || ctx.parent_call_id.is_some()
+        {
+            return None;
+        }
+        let shared = self.runtime.as_ref()?.upgrade()?;
+        shared.run_verifications.item_for(
+            ctx.run_id.parse::<RunId>().ok()?,
+            ctx.call_id.as_deref()?,
+            command,
+            execution.cwd?,
+            execution.access,
+            std::time::Instant::now(),
+        )
+    }
+
     fn input_stamp(&self, ctx: &ToolExecutionContext) -> Option<EvidenceStamp> {
         let shared = self.runtime.as_ref()?.upgrade()?;
         let run_id = ctx.run_id.parse::<crate::RunId>().ok()?;
@@ -571,8 +597,12 @@ impl ShellEscalationGate for SandboxEscalationGate {
                     PullRequestInput::refreshed(self.pull_request_service().as_ref(), &ctx.run_id)
                         .await;
                 let snapshot = self.review_context_for(ctx, input.facts, Some(justification))?;
+                let run_verification = self.run_verification(ctx, command, &execution);
                 let (context, stamp) = snapshot.map_or((None, None), |(context, stamp)| {
-                    (Some(context), Some(stamp))
+                    (
+                        Some(context.with_run_verification(run_verification)),
+                        Some(stamp),
+                    )
                 });
                 if let Some(stamp) = stamp {
                     watch.note(input.anchor, stamp);

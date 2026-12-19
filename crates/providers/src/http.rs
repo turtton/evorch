@@ -58,7 +58,7 @@ pub(crate) fn build_http_client_without_redirects(
         .map_err(map_request_error)
 }
 
-fn http_client_builder(
+pub(crate) fn http_client_builder(
     timeout: Option<Duration>,
     read_timeout: Duration,
 ) -> reqwest::ClientBuilder {

@@ -4,16 +4,17 @@ This page describes how evorch is released: the version scheme, the tags that ma
 
 ## 1. Status
 
-- **Local scripts** (`scripts/release/`): available after the U2 PR is merged. Until then, the commands in section 6 do not exist.
-- **Weekly job**: planned for a later unit; until that unit is merged, no v tags, Releases or bump PRs are created.
+- **Local scripts** (`scripts/release/`): available (U2).
+- **Weekly workflow** (`.github/workflows/release.yml`, scripts in `scripts/release/ci/`): implemented. Complete the GitHub settings in section 9 before the first real (scheduled or `dry_run=false`) run. Until the first candidate is published, a run only reports "No candidate"; no v tag, Release or bump PR is created.
 
 ## 2. Flow
 
 1. **build-and-tag**: the operator builds a commit of `main` on the host and creates a signed run tag (`run/<SHA>`).
 2. **Soak**: the build is used for at least 24 hours.
 3. **mark-candidate**: the operator creates a signed candidate tag (`candidate/<TS>`) on the same commit.
-4. **(planned) Weekly job**: selects a candidate, creates the `v<YYYY.M.D>` tag and a GitHub Release.
-5. **Bump PR**: after publication, updates the workspace version and `CHANGELOG.md`.
+4. **Weekly workflow**: selects the newest candidate, creates the `v<YYYY.M.D>` tag and a GitHub Release (section 8).
+5. **Bump PR**: after publication, the workflow opens a PR that updates the workspace version and `CHANGELOG.md`. A person merges it.
+6. **Prune**: the workflow deletes run tags older than 56 days.
 
 ## 3. Versioning
 
@@ -21,7 +22,10 @@ This page describes how evorch is released: the version scheme, the tags that ma
 - The version is the UTC date of publication. CI decides it.
 - The v tag is placed on the candidate commit.
 - The bump PR runs after publication. Until it merges, the workspace version and `CHANGELOG.md` still show the previous release. So a published binary may report the previous version. Its exact source is identified by its tag and by `EVORCH_BUILD_REV`, which the flake sets to the short revision of the build.
-- Finer rules are defined together with the weekly job.
+- **Which date**: the workflow reads the UTC date once, before it fetches anything (V). It reads the date again before it creates the tag and before it creates the Release. If the date differs from V, it stops without going on (F13).
+- **Which candidate**: only the newest candidate (the greatest name) is considered. If it is the commit of the last published release, or an ancestor of it, there is nothing to publish: the run succeeds with "No candidate" and reports anything odd as a warning. If it is not valid, the run fails (F8); it never falls back to an older candidate.
+- **Order**: the candidate commit must descend from the last published release (F8 otherwise). V must be later than the last release (F10): at most one release per UTC day.
+- **Reuse of a v tag**: an existing `v<V>` without a Release is reused only if it is a lightweight tag on the candidate commit. Any other tag or draft without a Release stops the run (F9).
 
 ## 4. Tags
 
@@ -29,10 +33,11 @@ This page describes how evorch is released: the version scheme, the tags that ma
 |---|---|---|---|
 | run | `run/<40-digit SHA>` | `evorch run` / `sha <SHA>` / `built-at <TS>` / `out <store path>` | same as built-at |
 | candidate | `candidate/<TS>` | `evorch candidate` / `sha <SHA>` / `built-at <TS of the run>` | same as the TS in the name |
-| release (planned) | `v<YYYY.M.D>` | — | — |
+| release | `v<YYYY.M.D>` | — (lightweight tag; it has no message) | — |
 
 - `TS` is `YYYYMMDDTHHMMSSZ` in UTC. Sorting TS strings lexically sorts them by time.
 - run and candidate tags are annotated and signed. No other form is accepted.
+- The v tag is a lightweight tag. The workflow creates it through the refs API on the candidate commit. It is never moved or deleted automatically.
 - **Message check**: when reading the message from the GitHub tag API, remove only a trailing part that is exactly equal to `.verification.signature`. If the message has no such trailing part, the rule applies to the whole message. The remaining text must match the format above exactly, including the final newline. Lines beginning with `-----BEGIN` are never used to cut the message.
 
 ## 5. Trust
@@ -116,12 +121,114 @@ The scripts print the F number of the matching fix in their error messages.
 
 - **F1**: A local tag with the same name exists. Inspect it with `git cat-file -p <ref>`, delete it with `git tag -d <name>`, then run the command again.
 - **F2**: The remote tag fails the check. Fix the cause. Delete the remote tag with `git push origin :refs/tags/<tag>` and the local tag with `git tag -d <tag>`, then run the command again.
-- **F3**: Exit code 2, or a query failed. Run the command again.
+- **F3**: Exit code 2, or a query failed. Run the command again. The weekly workflow also prints F3 when a request failed or when a candidate or tag changed while it ran: run the workflow again.
 - **F4**: A concurrent run won the race. Wait until the other run finishes, then run the command again.
 - **F5**: The soak period is not complete, or built-at is in the future. Wait, or check the system clock.
 - **F6**: A candidate name collided within the same second. Run the command again.
 - **F7**: Right after the push, the remote tag was replaced by an object other than the one this run signed. The script changes no ref. Check by hand who replaced the tag.
 
-## 8. Weekly job (planned)
+The weekly workflow (section 8) prints these. Delete tags and branches only as an admin. The workflow never deletes a v tag, a candidate tag, a Release or a bump branch.
 
-A weekly GitHub Actions job is planned. It will select a candidate, publish it under a `v<YYYY.M.D>` tag with a GitHub Release, and open the bump PR. It is not implemented. The selection rules and the GitHub settings it needs (rulesets, app and so on) will be documented together with its implementation.
+- **F8**: The newest candidate is refused (not a valid annotated tag, a malformed name, not on `main`, `ci` and `nix-build` did not both succeed, or it does not descend from the last release). Mark a new candidate (section 6), or delete the refused candidate tag as an admin. A candidate is never skipped in favor of an older one.
+- **F9**: A v tag and its Release disagree: a draft Release, a published Release without a tag, a v tag without a Release (other than a lightweight `v<V>` on the candidate commit), or the tag is not lightweight or does not point to the candidate. Check with `git ls-remote origin 'refs/tags/v*'` and `gh release list`. Delete the draft Release and the unpublished v tag as an admin (bypass the ruleset), then run the workflow again. Do not publish a leftover tag by hand.
+- **F10**: The last release is from the same UTC day as this run (or from a later one). Run the workflow again on a later UTC day.
+- **F11**: The bump branch or its commit is not as expected: the branch `release/bump-<T>` exists without an open PR, or the commit is not verified, its parent is not the fixed commit of `main`, or a ref or the PR head is not the commit. Close the PR, delete the branch `release/bump-<T>`, and run the workflow again.
+- **F12**: The version of `main` is unexpected: the workspace version or the newest version in `CHANGELOG.md` is newer than the last release, or the workspace version is neither `0.1.0` (the initial state) nor a CalVer. Fix it with a PR.
+- **F13**: The UTC date changed during a run.
+  - (a) It stopped before the tag was created: nothing was written. Run the workflow again.
+  - (b) It stopped after `v<V>` was created: the tag has no Release. Check `gh release view v<V>` reports "not found". Delete the tag as an admin (bypass the ruleset): `git push origin :refs/tags/v<V>`. Then run the workflow again. If it runs again without that, it stops with F9.
+
+## 8. Weekly workflow
+
+`.github/workflows/release.yml` runs `scripts/release/ci/*.sh` (they source `scripts/release/lib.sh`, so the trust check of section 5 is the same). All jobs run on `ubuntu-latest` with a 10 minute limit. The workflow has no permissions by default, and runs are serialized (`concurrency: release`, no cancellation).
+
+**Triggers**
+
+- `schedule`: Monday 00:00 UTC.
+- `workflow_dispatch` with the boolean input `dry_run` (default `true`). The Run workflow button exists only once the workflow file is on the default branch.
+- Writes need all of: the ref is `refs/heads/main`, and the run is scheduled or dispatched with `dry_run=false`. Any other run (another branch, `dry_run=true`) only runs the `preview` job.
+
+**Jobs**
+
+| Job | Runs when | Permissions | Does |
+|---|---|---|---|
+| `preview` | not a write run | `contents`, `checks`, `pull-requests`: read | `release.sh --dry-run`, `bump-pr.sh --dry-run`, `prune-runs.sh --dry-run` |
+| `release` | write run | `contents`: write, `checks`: read | `release.sh` |
+| `bump` | write run, after `release` | `contents`: read; the App token (below) | `bump-pr.sh` |
+| `prune` | write run, independent of the others | `contents`: write | `prune-runs.sh` |
+
+Every writing job starts with the guard step `Require refs/heads/main`, before any checkout, token or write. The `if` comparison of GitHub Actions ignores case, so a branch named `Main` would start the jobs; the guard fails them.
+
+All scripts print one line `result ...` to stdout and append it to the job summary. Exit codes: 0 success (also when there was nothing to do), 1 refused or inconsistent (with an F number from section 7), 2 bad arguments, environment or a failed query.
+
+**`release.sh [--dry-run]`**
+
+1. Reads the UTC date V (before it fetches `main`). Lists the releases and the v tags.
+2. No candidate, the newest candidate is not newer than the last release, or its commit is already released: warns about drafts, unpublished v tags and Releases without a tag (F9), prints "No candidate", `result no-candidate`, exit 0. Nothing is written.
+3. Otherwise the newest candidate must pass: annotated tag with a well-formed name (F8), commit on `main`, `ci` and `nix-build` succeeded (check runs of the github-actions app) (F8), the trust check of section 5 (F8), the same tag object at each look (F3), no draft and no Release without a tag (F9), no v tag without a Release except a lightweight `v<V>` on the candidate (F9), descendant of the last release (F8), and V after the last release (F10).
+4. `--dry-run` prints the full notes (stderr and job summary) and `result would-publish v<V> <SHA> <candidate>`.
+5. Otherwise: look at the candidate tag again; read the date again (F13); create the lightweight tag `v<V>` with the refs API (unless it already exists on the candidate); check that the tag is lightweight and on the candidate (F9); read the date again (F13); `gh release create v<V> --verify-tag`; check the tag and the published Release; `result published v<V> <SHA>`. If a request failed but its effect is there, the script goes on after asking once; otherwise it stops.
+
+The notes name the install command, the commit, the first-parent commits since the last release (up to 500) and a compare link. Follow-up work that adds assets or attestations (#1810, #1811) belongs between the tag check and `gh release create`. If it uses a draft Release, it must change how F9 treats drafts.
+
+**`bump-pr.sh [--dry-run]`**
+
+- Fixes the commit M of `origin/main` once and reads everything from the tree of M, never from the checked-out files: `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, the members under `crates/`.
+- T is the newest published version. Nothing published: `result no-release`. The workspace version and the newest `## <CalVer>` of `CHANGELOG.md` both equal T: `result up-to-date`. An open PR from a `release/bump-` branch: `result pending`. The initial state (version `0.1.0`, no `CHANGELOG.md`) counts as older than every CalVer; any other version that is not a CalVer is F12.
+- New files: the workspace version in `Cargo.toml`, the `Cargo.lock` entries of the workspace members (the entries without a source that have the old version; external crates and path dependencies stay), and `CHANGELOG.md` (created with `# Changelog` when missing) with a section per published version newer than the newest one listed.
+- `--dry-run` prints the diff and `result would-open release/bump-<T>`.
+- Writes use the App token: create the branch `release/bump-<T>` at M (failure or an unknown result stops, F11); one `createCommitOnBranch` with `expectedHeadOid` M; check that the commit is verified, that its only parent is M and that the branch points to it (F11); `gh pr create`; check the PR head (F11). `result opened release/bump-<T> <URL>`. A person reviews and merges the PR.
+
+**`prune-runs.sh [--dry-run]`**
+
+- Considers `run/<40-digit SHA>` tags. A tag that passes the trust check and has built-at more than 56 days before now is deleted; others are kept (a tag that fails the check is reported as a warning).
+- One `git push --no-follow-tags --force-with-lease=refs/tags/run/<SHA>:<verified tag object> origin :refs/tags/run/<SHA> ...`. A tag that changed in the meantime is not deleted. The result is read back from the remote. Nothing due: no push, `result prune 0`. Candidate and v tags are never touched.
+
+## 9. GitHub settings
+
+Complete these before the first real run. They are repository settings and cannot be set by the workflow.
+
+1. **Tag rulesets** (Settings, Rules, Rulesets; target: tags). Bypass list: repository admins only.
+   - `v*` and `candidate/*`: restrict updates and deletions. Creation stays allowed (the workflow creates `v*`, operators push `candidate/*`).
+   - `run/*`: restrict updates only. The workflow deletes old run tags.
+2. **Immutable releases**: enable them (Settings, General, Releases) before the first publication. A published Release then keeps its tag and assets.
+3. **GitHub App** for the bump PR. Create it under Developer settings, GitHub Apps.
+   - Repository permissions: Contents read and write, Pull requests read and write. Nothing else. No webhook.
+   - Install it on `turtton/evorch` only.
+   - Generate a private key. Add the repository variable `RELEASE_APP_CLIENT_ID` (the Client ID of the App) and the repository secret `RELEASE_APP_PRIVATE_KEY` (the PEM file). Nothing else uses them.
+   - The commit the App makes through the GraphQL API is signed by GitHub and has to show as verified. The script refuses a commit that does not.
+4. **Signing**: finish the setup that section 6 lists under "Before first use". Candidate tags are only accepted when the trust check of section 5 passes.
+
+## 10. Dry run
+
+1. **Before merging the U3 PR**: use a throwaway clone, never the clone you work in (`rel_fetch_main` updates `refs/remotes/origin/main`).
+
+   Run it in a subshell: if the clone, the `cd`, the token or any script fails, nothing after that point runs and your own shell and clone stay untouched. Replace the branch name with the U3 branch if it differs.
+
+   ```sh
+   (
+     set -eu
+     branch=feat/release-weekly-workflow
+     d=$(mktemp -d)
+     git clone --branch "$branch" https://github.com/turtton/evorch.git "$d/e"
+     cd "$d/e"
+     GH_TOKEN=$(gh auth token)
+     [ -n "$GH_TOKEN" ]
+     export GH_TOKEN
+     scripts/release/ci/release.sh --dry-run
+     scripts/release/ci/bump-pr.sh --dry-run
+     scripts/release/ci/prune-runs.sh --dry-run
+   )
+   ```
+
+   Expected before the first candidate: `result no-candidate`, `result no-release`, and no `would-delete`. `release.sh` prints the notes and `bump-pr.sh` the diff to stderr. In a workflow the notes also go to the job summary, but the bump diff only to the step log.
+2. **After merging**: `gh workflow run release.yml -f dry_run=true` and `gh run watch`. The `preview` job should pass, with "No candidate" in the summary. `--ref` does not prevent writes: `--ref main -f dry_run=false` publishes. Always pass `-f dry_run=true` for a preview.
+3. **First publication**:
+   1. Run `build-and-tag.sh` and use the build for at least 24 hours.
+   2. Run `mark-candidate.sh`.
+   3. Run the workflow with `dry_run=true`. Check `would-publish` and the notes in the summary.
+   4. Wait for Monday's scheduled run, or run it with `gh workflow run release.yml -f dry_run=false` on `main`.
+   5. Check the tag and the Release with `git ls-remote origin 'refs/tags/v*'` and `gh release view`.
+   6. Review and merge the bump PR.
+
+   Do not start a run shortly before or after 00:00 UTC (F13).

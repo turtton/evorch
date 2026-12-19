@@ -30,7 +30,7 @@ mod auto_link;
 mod coordinator;
 pub use coordinator::HeadAttribution;
 mod flight;
-mod observer;
+pub(crate) mod observer;
 mod policy;
 mod scheduler;
 mod tasks;

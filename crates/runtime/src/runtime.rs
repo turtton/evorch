@@ -299,6 +299,8 @@ pub(crate) struct Shared {
     pub(crate) review_runs: Mutex<HashMap<RunId, crate::escalation_review::ReviewRunContext>>,
     /// Consecutive automatic review denials per run; see `escalation_review::DenialStreaks`.
     pub(crate) escalation_denials: crate::escalation_review::DenialStreaks,
+    /// What each run's own `gh pr view` and `gh pr checks` calls showed, for a merge review.
+    pub(crate) run_verifications: crate::escalation_review::RunVerifications,
     pub(crate) sandbox_factory: Option<Arc<dyn SandboxFactory>>,
     pub(crate) workspaces: Mutex<HashMap<RunId, WorkspaceInspection>>,
     /// Files runs know the contents of, to report another thread's changes to them.
@@ -1075,6 +1077,7 @@ impl AgentRuntime {
                 escalations: Mutex::new(HashMap::new()),
                 review_runs: Mutex::new(HashMap::new()),
                 escalation_denials: crate::escalation_review::DenialStreaks::default(),
+                run_verifications: crate::escalation_review::RunVerifications::default(),
                 sandbox_factory: None,
                 workspaces: Mutex::new(HashMap::new()),
                 file_touch: Arc::default(),
@@ -1543,6 +1546,7 @@ impl AgentRuntime {
                 escalations: Mutex::new(HashMap::new()),
                 review_runs: Mutex::new(HashMap::new()),
                 escalation_denials: crate::escalation_review::DenialStreaks::default(),
+                run_verifications: crate::escalation_review::RunVerifications::default(),
                 lesson_staging: Mutex::new(crate::learning::LearningStaging::default()),
                 sandbox_factory: Some(factory),
                 producers: crate::producer::ProducerGate::default(),

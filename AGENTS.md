@@ -11,11 +11,9 @@
 - **Sync and publish**: `git pull --ff-only` before edits; commit and push after each coherent change (`main` for operating docs, PR branch for code).
 - **Language**: write new issues, PRs, commit messages, docs, and ADRs in English (existing Japanese documents do not need bulk translation).
 
-## Compatibility policy (pre-v1)
+## Compatibility policy
 
-While evorch is v0.x, do NOT preserve backward compatibility for internal on-disk formats (persisted layouts, panel registries, event/storage schemas, e.g. new `PanelKind` variants). Do not add downgrade tolerance or migration layers; failing to load on mismatch is acceptable. Revisit before v1.
-
-This covers only the mismatched record itself failing to load. Threads and lanes that were running before an update must still be able to resume and continue their work without a fatal failure: a mismatched record must not block other valid records (batch/queue/claim processing), and a load failure must not be invisible to the lead or the user. If this is hard to guarantee for a change, consult the user on the handling policy before merging it.
+When an update changes an internal on-disk format, a record that no longer loads may fail on its own, but threads and lanes that were running before an update must still be able to resume and continue their work without a fatal failure: a mismatched record must not block other valid records (batch/queue/claim processing), and a load failure must not be invisible to the lead or the user. If this is hard to guarantee for a change, consult the user on the handling policy before merging it.
 
 ## Development environment
 

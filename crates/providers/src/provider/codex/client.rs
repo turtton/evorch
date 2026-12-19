@@ -175,6 +175,9 @@ pub struct CodexClient {
     discovery: std::sync::OnceLock<Arc<CatalogOutcome>>,
     catalog_gate: tokio::sync::Mutex<()>,
     catalog_cache: Arc<crate::CodexCatalogCache>,
+    /// Test-only: bounds what this client may send. Never set in a product build.
+    #[cfg(feature = "test-support")]
+    live_send_limit: Option<Arc<super::live_send_limit::LiveSendLimit>>,
 }
 
 impl CodexClient {
@@ -201,7 +204,20 @@ impl CodexClient {
             discovery: std::sync::OnceLock::new(),
             catalog_gate: tokio::sync::Mutex::new(()),
             catalog_cache: crate::default_codex_catalog_cache(),
+            #[cfg(feature = "test-support")]
+            live_send_limit: None,
         })
+    }
+
+    /// Sends every Responses request through `limit`'s single-use slots.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_live_send_limit(
+        mut self,
+        limit: Arc<super::live_send_limit::LiveSendLimit>,
+    ) -> Self {
+        self.live_send_limit = Some(limit);
+        self
     }
 
     /// Associates telemetry with the configured profile without changing the wire request.
@@ -573,6 +589,10 @@ impl CodexClient {
             builder = builder.timeout(self.timeout);
         }
         let http_request = builder.build().map_err(map_request_error)?;
+        #[cfg(feature = "test-support")]
+        if let Some(limit) = &self.live_send_limit {
+            return super::live_send_limit::send(limit, http_request, observer).await;
+        }
         observer.emit_started();
         let response = http_client
             .execute(http_request)

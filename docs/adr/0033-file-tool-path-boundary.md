@@ -11,6 +11,8 @@ Amended on 2026-12-17: lane reviews also receive user evidence stored for the le
 
 Amended on 2026-12-18: in `auto`, an owned-repository pass approves three `gh` commands without model review (see "Amendment (2026-12-18): owned-repository pass in `auto`").
 
+Amended on 2026-12-18: a merge's review may receive values parsed from the same run's own `gh pr view` and `gh pr checks` results (see "Amendment (2026-12-18): the run's own pull request checks before a merge").
+
 ## Context
 
 `shell` and `git_diff` run inside the sandbox. `read`, `write`, `edit`, and `grep` run in the host process with the user's own permissions.
@@ -276,6 +278,20 @@ review prompt (`sandbox.auto_review_prompt`) only shapes model reviews; it neith
   names (observed with gh 2.106.1). It is not checked on each call.
 - That the title, body and labels fit the purpose or leak nothing. Beyond the known-pattern check, their content is not
   reviewed.
+
+### Amendment (2026-12-18): the run's own pull request checks before a merge
+
+The automatic review refused `gh pr merge` calls whose run had just made `gh pr view` and `gh pr checks` calls: the review input carried no earlier tool results, and a justification's claim is not evidence (#1848).
+
+- A direct shell call, not made from inside `run_js` and not an escalated job's stdin or close, that is exactly `gh pr merge <number>` with one `--match-head-commit <40-hex SHA>` and otherwise only one merge method (`--squash`, `--merge` or `--rebase`), `--delete-branch` and `--repo`, or their short forms, may receive `run_verification` in its review. Other merges, including those with `--admin` or `--auto`, are reviewed as before.
+- The source is the harness's in-memory record of the same run's direct tool calls: the arguments as the executor normalized and ran them, and the result as it reached the run after bounding and redaction. Conversation history, agent-written text (justifications, delegation text, notes) and calls made inside `run_js` are never read.
+- Only `gh pr view <number> --json <fields>` and `gh pr checks <number>` count. Each must be a single simple command run by the bare name `gh`, optionally with `--repo`, with no other flags, chaining, pipes, redirections, substitutions, carriage returns or line feeds, at most 4096 bytes long, started in the foreground with `network` or `unsandboxed` access and an absolute working directory, and completed with exit code 0 and complete, unredacted output.
+- The item is sent only when the view and then the checks were the run's latest tool calls apart from `read`, `grep`, `code_symbols`, `git_diff` and runtime meta tools; the three calls name the same number, `--repo` value, working directory and access; the viewed head equals the merge's `--match-head-commit`; and the view completed at most 300 seconds before the review started. Any other direct tool call clears the record, whether it ran, failed or was refused, was never run (for example after `finish` or during a lifecycle interrupt), or belonged to a batch the Claude Agent SDK rejected. A merge gets no item while an earlier call of its own batch has not completed.
+- Only values extracted in code reach the reviewer: the state, head SHA, and, when present, the draft flag, mergeable and merge-state values and review decision; the number of checks in each `gh pr checks` bucket; and ages in whole seconds. A value outside the known sets, a different `number`, or an empty or malformed check list discards the observation. Titles, bodies, comments, check names, URLs and descriptions are never sent.
+- The record is in memory and per run. It holds at most two fixed-size observations (repository and working directory only as digests) and keeps no copy of a call's arguments. It is not inherited by child runs or persisted, and it is cleared when the run is done, fails or is stopped; a run waiting for its next turn keeps it, still bounded by the 300-second limit. After a restart nothing is sent. The manifest records a digest of the item as sent; its version is unchanged.
+- The reviewer is told what the item is, that it can show the state and checks were verified immediately before the merge, that it never grants permission or establishes the goal, and that an agent's claim of such verification is not evidence. These are instructions to the model. The item never approves a call by itself; the code's verdict rules and the purpose check are unchanged. Without the item the JSON payload is unchanged; the instruction gains one sentence.
+- The review stays a separate, history-less request; the agent's requests, history and tool results are unchanged.
+- Not covered: the `gh` executable and account are not proven, as for any approved `gh` call. Changes by other runs, child runs, background jobs or meta tools between the view and the merge are not observed; only the `--match-head-commit` pin binds the merged head. A head that moves away and back between the view and the checks is not detected. Whether a model approves a verified merge or refuses an unverified one depends on the model: CI tests cover the review input and the scripted decision path. A one-off live check is recorded in `crates/runtime/fixtures/auto-review/merge-verification.md`; its model sends passed a test-only limit of single-use slots at the Codex client's send boundary, which no product build or configuration can enable.
 
 ## Consequences
 

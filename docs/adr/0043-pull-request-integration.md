@@ -31,7 +31,7 @@ Only for a thread that has a PR linked does the harness fetch and track the PR's
 2. notifying the agent of CI failures so that it fixes them;
 3. passing the same facts to escalation review as "facts fetched by the harness".
 
-**A thread without a PR gets nothing.** With no link, there is no fetching, no notice, and no review input item, and the review instructions do not assume a PR.
+**A thread without a PR gets nothing.** With no link, there is no fetching, no notice, and no review input item, and the review instructions do not assume a PR. The `run_verification` item of a merge review ([ADR 0033](0033-file-tool-path-boundary.md), amendment 2026-12-18) is a separate path that this rule does not cover.
 
 ### Fetching goes through the gh CLI
 
@@ -138,6 +138,7 @@ Only for a thread that has a PR linked does the harness fetch and track the PR's
   - stale facts are weak evidence.
 - A future option is to check procedure preconditions (for example "merged and head matches") in code, through the conversation procedure step. This is out of scope now.
 - The review input manifest (planned) includes a hash of `harness_facts`.
+- (2026-12-18, see the [ADR 0033](0033-file-tool-path-boundary.md) amendment) A `gh pr merge` review may also carry `run_verification`: values the harness parsed in code from the same run's own `gh pr view` and `gh pr checks` results. This does not adopt the rejected "self-report" alternative: agent-written text is still never evidence. The item is weaker than `harness_facts`, because the agent chose the command, its environment and the `gh` it ran. It does not depend on a link or on `[pull_requests] enabled`, and it does not change `harness_facts`.
 
 ### Local worktree HEAD
 

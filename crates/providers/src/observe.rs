@@ -153,6 +153,12 @@ impl AttemptObserver {
         self
     }
 
+    /// The ID of the attempt being made, as its events and its attempt-log record carry it.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
     /// attempt 開始を発行し、計測時計をこの時点へ合わせる。
     ///
     /// 呼び出し時点が「HTTP 送信直前」の開始点になるため、呼び出し元は
