@@ -1,0 +1,1204 @@
+//! The README screenshots: the real GUI drawn from two committed fixtures.
+//!
+//! `readme/measured.json` holds what a running core answered to the read-only queries the GUI
+//! sends (written by `crates/evorch/examples/readme_measurements.rs`, with synthetic ids and the
+//! time each answer was received). `readme/inputs.json` holds what the core is not asked for:
+//! the English translation of the real thread and lane structure, short English paraphrases of
+//! real messages, the model chains of the settings, and the quota reading the user gave.
+//!
+//! Every query the screen makes is answered from these two files or fails the capture; a value
+//! the core did not return stays a dash. Nothing here reaches outside the process.
+
+use std::{collections::BTreeMap, rc::Rc};
+
+use egui_kittest::kittest::Queryable;
+use gui::core_client::{Shared, features::FeatureId};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use workbench_protocol::{
+    ids::{OperationId, ProjectId, RunId, ThreadId},
+    namespaces::{
+        ExecutionQuery, ExecutionReply, LanesQuery, LanesReply, WorkspaceQuery, WorkspaceReply,
+        auth::{AuthQuery, AuthReply, AuthStatus, CredentialSlot, CredentialState},
+        diagnostics::{
+            DiagnosticsQuery, DiagnosticsReply, ProviderQuotas, ReadOutcome, RunUsage, ThreadUsage,
+            UsageDay, UsageRange, UsageSummary, UsageTotals,
+        },
+        execution::{
+            RunDetail, RunScope, ThreadExecution,
+            plan::{
+                PlanNodeView, PlanProgress, PlanStatusValues, PlanSummary, PlanTaskStatus,
+                PlanTreePage,
+            },
+        },
+        settings::{
+            CredentialRef, ModelKind, ModelView, ProjectModelChoices, ProviderKind, ProviderView,
+            RoleModelChoice, SettingsQuery, SettingsReply, SettingsRevision, SettingsSnapshot,
+        },
+        workspace::{FamilyView, ProjectAccessView, ThreadDetail, TrustLevel},
+    },
+    operation::{OperationState, OperationView},
+    queries::{Query, QueryReply},
+    views::{Page, ProjectSummary, ThreadSummary},
+    wire::Revision,
+};
+
+use super::scenarios::{Answered, Built, Responder, ScenarioSpec};
+
+/// Logical size of a README shot; at [`DPI`] 2 it is 2560×1600 pixels.
+pub const SIZE: (f32, f32) = (1280.0, 800.0);
+pub const DPI: f32 = 2.0;
+
+pub const SCENARIOS: &[ScenarioSpec] = &[
+    ScenarioSpec {
+        id: "subagents-and-lanes",
+        required: &[],
+    },
+    ScenarioSpec {
+        id: "cache-tps-ttft",
+        required: &[],
+    },
+    ScenarioSpec {
+        id: "plan",
+        required: &[],
+    },
+    ScenarioSpec {
+        id: "role-agents",
+        required: &[],
+    },
+    ScenarioSpec {
+        id: "usage",
+        required: &[],
+    },
+];
+
+/// Everything this set draws from, in the order the manifest hash reads it.
+pub fn fixture_sources() -> [&'static [u8]; 3] {
+    [
+        include_bytes!("readme.rs"),
+        INPUTS.as_bytes(),
+        MEASURED.as_bytes(),
+    ]
+}
+
+const INPUTS: &str = include_str!("readme/inputs.json");
+const MEASURED: &str = include_str!("readme/measured.json");
+
+// ------------------------------------------------------------------- inputs
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inputs {
+    pub schema: u32,
+    pub structure: Structure,
+    pub project: String,
+    pub threads: Vec<InThread>,
+    pub runs: Vec<InRun>,
+    pub other_threads: Vec<OtherThread>,
+    /// Plan thread key, then task id, to the English title.
+    pub plan_titles: BTreeMap<String, BTreeMap<String, String>>,
+    pub settings: InSettings,
+    pub quota: InQuota,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Structure {
+    pub read_at: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InThread {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub lanes: Vec<String>,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub transcript: Vec<InMessage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InMessage {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InRun {
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtherThread {
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InSettings {
+    pub source: String,
+    pub providers: Vec<InProvider>,
+    pub routes: BTreeMap<String, Vec<InCandidate>>,
+    pub roles: BTreeMap<String, Vec<InMember>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InProvider {
+    pub name: String,
+    pub kind: ProviderKind,
+    pub models: Vec<String>,
+    pub default_model: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InCandidate {
+    pub profile: String,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub speed: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InMember {
+    pub route: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InQuota {
+    pub reading_date: String,
+    pub answer_recorded_at: String,
+    pub source: String,
+    pub note: String,
+    pub profiles: Vec<InQuotaProfile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InQuotaProfile {
+    pub profile: String,
+    pub provider: String,
+    pub windows: Vec<InQuotaWindow>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InQuotaWindow {
+    pub id: String,
+    pub label: String,
+    pub remaining_percent: u16,
+}
+
+// ----------------------------------------------------------------- measured
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Stamped<T> {
+    pub requested_at: String,
+    pub received_at: String,
+    pub value: T,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Measured {
+    pub schema: u32,
+    pub note: String,
+    pub tool: Value,
+    pub core: Value,
+    pub threads: BTreeMap<String, ThreadRec>,
+    pub runs: BTreeMap<String, RunRec>,
+    pub usage: PeriodRecs,
+    pub plans: BTreeMap<String, PlanRec>,
+    pub selections: Selections,
+    pub plausibility: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreadRec {
+    pub root_run: Stamped<Option<RunId>>,
+    pub usage: Stamped<ThreadUsage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunRec {
+    pub thread: String,
+    pub view: Stamped<RunDetail>,
+    pub usage: Stamped<RunUsage>,
+    pub attribution: AttributionRec,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AttributionRec {
+    pub result: String,
+    pub request_row: Stamped<Option<Value>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PeriodRecs {
+    pub today: Stamped<Period>,
+    pub last_7_days: Stamped<Period>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Period {
+    pub range: UsageRange,
+    pub from_day: String,
+    pub to_day: String,
+    pub totals: UsageTotals,
+    pub days: Vec<UsageDay>,
+    pub days_omitted: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlanRec {
+    pub summary: Stamped<PlanSummary>,
+    pub tree: Stamped<Tree>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Tree {
+    pub revision: Revision,
+    pub progress: PlanProgress,
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Node {
+    pub task_id: String,
+    pub parent_id: Option<String>,
+    pub position: u32,
+    pub depth: u32,
+    pub weight: u8,
+    pub status: Option<PlanTaskStatus>,
+    pub child_count: u32,
+    pub progress_ppm: PlanStatusValues,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Selections {
+    pub cache_thread: Option<String>,
+    pub plan_thread: Option<String>,
+    pub candidates: Vec<Value>,
+    pub excluded_runs: Vec<Value>,
+}
+
+// ------------------------------------------------------------------ fixture
+
+/// The two files, read; nothing is derived from the process.
+pub struct Fixture {
+    pub inputs: Inputs,
+    pub measured: Measured,
+}
+
+pub fn thread_id(key: &str) -> String {
+    format!("thr-{key}")
+}
+
+pub fn run_id(key: &str) -> String {
+    format!("run-{key}")
+}
+
+const PROJECT_ID: &str = "proj-evorch";
+
+impl Fixture {
+    pub fn load() -> Result<Self, String> {
+        let inputs: Inputs =
+            serde_json::from_str(INPUTS).map_err(|e| format!("inputs.json: {e}"))?;
+        let measured: Measured =
+            serde_json::from_str(MEASURED).map_err(|e| format!("measured.json: {e}"))?;
+        Ok(Self { inputs, measured })
+    }
+
+    fn thread(&self, key: &str) -> Option<&InThread> {
+        self.inputs.threads.iter().find(|t| t.key == key)
+    }
+
+    fn run_name(&self, key: &str) -> String {
+        self.inputs
+            .runs
+            .iter()
+            .find(|r| r.key == key)
+            .map_or_else(|| key.to_owned(), |r| r.name.clone())
+    }
+
+    fn root_key(&self, thread: &str) -> Option<String> {
+        self.measured
+            .threads
+            .get(thread)?
+            .root_run
+            .value
+            .as_ref()
+            .map(|run| run.as_str().trim_start_matches("run-").to_owned())
+    }
+
+    /// The thread key of a synthetic thread id.
+    fn thread_key<'a>(&self, id: &'a ThreadId) -> Option<&'a str> {
+        id.as_str().strip_prefix("thr-")
+    }
+
+    /// Every thread of the sidebar, in the order it is drawn: the lead, its lanes, the others.
+    fn lead_keys(&self) -> Vec<&InThread> {
+        self.inputs
+            .threads
+            .iter()
+            .filter(|t| !t.lanes.is_empty())
+            .collect()
+    }
+
+    fn is_lane(&self, key: &str) -> Option<&str> {
+        self.inputs
+            .threads
+            .iter()
+            .find(|t| t.lanes.iter().any(|lane| lane == key))
+            .map(|t| t.key.as_str())
+    }
+
+    fn other_key(index: usize) -> String {
+        format!("other-{}", index + 1)
+    }
+
+    fn updated(&self, order: usize) -> u64 {
+        1_797_700_000_000 - order as u64 * 60_000
+    }
+
+    fn thread_summary(
+        &self,
+        key: &str,
+        title: &str,
+        order: usize,
+    ) -> Result<ThreadSummary, String> {
+        let lead = self.is_lane(key);
+        let root = self.root_key(key).map(|k| run_id(&k));
+        let plan = self.measured.plans.get(key).map(|plan| {
+            let progress = &plan.summary.value.progress;
+            json!({"completed": progress.leaf_counts.completed, "total": progress.leaf_count.max(1)})
+        });
+        typed(json!({
+            "id": thread_id(key), "project": PROJECT_ID, "title": title,
+            "state": "idle", "lead_thread": lead.map(thread_id), "lane": lead.is_some(),
+            "tree": {"family": thread_id(key), "root_run": root},
+            "plan_progress": plan,
+            "revision": "3", "updated_at": self.updated(order).to_string(),
+        }))
+    }
+
+    /// Everything the sidebar lists, as (key, title).
+    fn sidebar(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        for lead in self.lead_keys() {
+            rows.push((lead.key.clone(), lead.title.clone()));
+            for lane in &lead.lanes {
+                if let Some(thread) = self.thread(lane) {
+                    rows.push((thread.key.clone(), thread.title.clone()));
+                }
+            }
+        }
+        for (index, other) in self.inputs.other_threads.iter().enumerate() {
+            rows.push((Self::other_key(index), other.title.clone()));
+        }
+        rows
+    }
+
+    /// The runs of `thread` the way the core lists them: those of that thread only, the roots
+    /// by id (the screen takes the last as the current one), the children of one parent
+    /// newest first.
+    ///
+    /// # Errors
+    /// A run of the fixture that cannot be turned into a view.
+    pub fn list_run_details(
+        &self,
+        thread: &ThreadId,
+        scope: &RunScope,
+    ) -> Result<Vec<RunDetail>, String> {
+        let mut items: Vec<RunDetail> = Vec::new();
+        for key in self.measured.runs.keys() {
+            let detail = self.run_detail(key, false)?;
+            let keep = detail.summary.thread == *thread
+                && match scope {
+                    RunScope::Roots => detail.summary.parent_run.is_none(),
+                    RunScope::Children { parent } => {
+                        detail.summary.parent_run.as_ref() == Some(parent)
+                    }
+                };
+            if keep {
+                items.push(detail);
+            }
+        }
+        match scope {
+            RunScope::Roots => items.sort_by(|a, b| a.summary.id.cmp(&b.summary.id)),
+            RunScope::Children { .. } => {
+                items.sort_by(|a, b| a.summary.id.cmp_newest_first(&b.summary.id));
+            }
+        }
+        Ok(items)
+    }
+
+    fn run_detail(&self, key: &str, with_context: bool) -> Result<RunDetail, String> {
+        let record = self
+            .measured
+            .runs
+            .get(key)
+            .ok_or_else(|| format!("no measured run {key}"))?;
+        let mut detail = record.view.value.clone();
+        detail.name = self.run_name(key);
+        if !with_context {
+            detail.summary.context = None;
+        }
+        Ok(detail)
+    }
+
+    fn shared(&self, selected: &str) -> Result<Shared, String> {
+        let mut shared = Shared::default();
+        shared.connected = true;
+        shared.status = "Connected".into();
+        shared.capabilities = workbench_protocol::handshake::Capability::IMPLEMENTED.to_vec();
+        let cache = &mut shared.cache;
+        cache.projects.insert(
+            PROJECT_ID.into(),
+            typed(
+                json!({"id": PROJECT_ID, "display_name": self.inputs.project,
+                "thread_count": self.sidebar().len(), "revision": "1"}),
+            )?,
+        );
+        for (order, (key, title)) in self.sidebar().into_iter().enumerate() {
+            cache
+                .threads
+                .insert(thread_id(&key), self.thread_summary(&key, &title, order)?);
+        }
+        for (key, record) in &self.measured.runs {
+            let mut summary = record.view.value.summary.clone();
+            summary.context = None;
+            cache.runs.insert(run_id(key), summary);
+        }
+        let thread = self
+            .thread(selected)
+            .ok_or_else(|| format!("no thread {selected}"))?;
+        let root = self
+            .root_key(selected)
+            .ok_or_else(|| format!("{selected} has no root run"))?;
+        let messages: Vec<Value> = thread
+            .transcript
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                json!({
+                    "thread": thread_id(selected), "run": run_id(&root), "index": index.to_string(),
+                    "role": message.role,
+                    "content": {"type": "inline", "payload": {"text": message.text}},
+                })
+            })
+            .collect();
+        let page = Page {
+            items: typed_all(messages)?,
+            next_cursor: None,
+            snapshot_revision: Revision(1),
+        };
+        cache.history_page(&thread_id(selected), page, false);
+        Ok(shared)
+    }
+}
+
+fn typed<T: DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|e| format!("a fixture value does not parse: {e}"))
+}
+
+fn typed_all<T: DeserializeOwned>(values: Vec<Value>) -> Result<Vec<T>, String> {
+    values.into_iter().map(typed).collect()
+}
+
+fn ready<T>(operation_id: &OperationId, data: T) -> Box<ReadOutcome<T>> {
+    Box::new(ReadOutcome {
+        operation: OperationView {
+            operation_id: operation_id.clone(),
+            state: OperationState::Ready,
+            revision: Revision(1),
+            result: None,
+        },
+        data: Some(data),
+    })
+}
+
+fn page<T>(items: Vec<T>) -> Page<T> {
+    Page {
+        items,
+        next_cursor: None,
+        snapshot_revision: Revision(1),
+    }
+}
+
+// --------------------------------------------------------------- responder
+
+struct Answers {
+    fixture: Rc<Fixture>,
+}
+
+impl Answers {
+    fn workspace(&self, query: &WorkspaceQuery) -> Result<Answered, String> {
+        let fixture = &self.fixture;
+        let reply = match query {
+            WorkspaceQuery::ListProjects(_) => {
+                WorkspaceReply::Projects(page(vec![typed::<ProjectSummary>(
+                    json!({"id": PROJECT_ID,
+                    "display_name": fixture.inputs.project,
+                    "thread_count": fixture.sidebar().len(), "revision": "1"}),
+                )?]))
+            }
+            WorkspaceQuery::GetProjectLayout {} => {
+                WorkspaceReply::ProjectLayout(Box::new(typed(json!({
+                    "uncategorized": [PROJECT_ID], "categories": [], "revision": "1",
+                }))?))
+            }
+            WorkspaceQuery::ListFamilies(_) => WorkspaceReply::Families(page(
+                fixture
+                    .sidebar()
+                    .into_iter()
+                    .map(|(key, _)| FamilyView {
+                        key: ThreadId::new(thread_id(&key)).expect("an id"),
+                        membership_epoch: 0,
+                        members: 1,
+                        archived: false,
+                        archived_at: None,
+                        archive_revision: Revision(1),
+                        pinned: false,
+                        pin_revision: Revision(1),
+                    })
+                    .collect(),
+            )),
+            WorkspaceQuery::GetThreadDetail(target) => {
+                let key = fixture
+                    .thread_key(&target.thread)
+                    .ok_or_else(|| "a thread that is not synthetic".to_owned())?;
+                let title = fixture
+                    .sidebar()
+                    .into_iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, title)| title)
+                    .ok_or_else(|| format!("no fixture thread {key}"))?;
+                WorkspaceReply::ThreadDetail(Box::new(ThreadDetail {
+                    thread: target.thread.clone(),
+                    project: ProjectId::new(PROJECT_ID).expect("an id"),
+                    title,
+                    family: Some(target.thread.clone()),
+                    parent_thread: None,
+                    lineage: None,
+                    root_run: fixture
+                        .root_key(key)
+                        .map(|k| RunId::new(run_id(&k)).expect("an id")),
+                    active_root: None,
+                    model_choice: workbench_protocol::commands::ModelChoice::RoleDefault,
+                    chat_role: None,
+                    extra_read_dirs: Vec::new(),
+                    archived: false,
+                    pinned: false,
+                    revision: Revision(3),
+                    sandbox_review: None,
+                }))
+            }
+            WorkspaceQuery::GetProjectAccess(target) => {
+                WorkspaceReply::ProjectAccess(Box::new(ProjectAccessView {
+                    project: target.project.clone(),
+                    name: fixture.inputs.project.clone(),
+                    root: "/fixture/evorch".into(),
+                    trust: TrustLevel::Approved,
+                    allowed_directories: Vec::new(),
+                    revision: Revision(1),
+                }))
+            }
+            _ => return Ok(Answered::Pass),
+        };
+        Ok(Answered::Reply(QueryReply::Workspace(reply)))
+    }
+
+    fn execution(&self, query: &ExecutionQuery) -> Result<Answered, String> {
+        let fixture = &self.fixture;
+        let reply = match query {
+            ExecutionQuery::GetThreadExecution(target) => {
+                let key = fixture.thread_key(&target.thread).unwrap_or_default();
+                ExecutionReply::ThreadExecution(Box::new(ThreadExecution {
+                    thread: target.thread.clone(),
+                    root_run: fixture
+                        .root_key(key)
+                        .map(|k| RunId::new(run_id(&k)).expect("an id")),
+                    goal: None,
+                    ledger: None,
+                    learning: Vec::new(),
+                }))
+            }
+            ExecutionQuery::GetRun(target) => {
+                let key = target.run.as_str().trim_start_matches("run-");
+                ExecutionReply::Run(Box::new(fixture.run_detail(key, true)?))
+            }
+            ExecutionQuery::ListRunDetails(list) => ExecutionReply::RunDetails(page(
+                fixture.list_run_details(&list.thread, &list.scope)?,
+            )),
+            ExecutionQuery::GetConversationPlan(target) => {
+                let key = fixture.thread_key(&target.thread).unwrap_or_default();
+                ExecutionReply::ConversationPlan(Box::new(match fixture.measured.plans.get(key) {
+                    Some(plan) => PlanSummary {
+                        updated_at_unix_ms: None,
+                        ..plan.summary.value.clone()
+                    },
+                    None => PlanSummary {
+                        thread: target.thread.clone(),
+                        plan_id: None,
+                        revision: Revision(1),
+                        progress: PlanProgress::default(),
+                        updated_at_unix_ms: None,
+                    },
+                }))
+            }
+            ExecutionQuery::ReadConversationPlanTree(read) => {
+                let key = fixture.thread_key(&read.thread).unwrap_or_default();
+                let plan = fixture
+                    .measured
+                    .plans
+                    .get(key)
+                    .ok_or_else(|| format!("no measured plan for {key}"))?;
+                let titles = fixture.inputs.plan_titles.get(key);
+                let nodes = plan
+                    .tree
+                    .value
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        Ok(PlanNodeView {
+                            task_id: node.task_id.clone(),
+                            parent_id: node.parent_id.clone(),
+                            position: node.position,
+                            depth: node.depth,
+                            title: titles
+                                .and_then(|t| t.get(&node.task_id))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    format!("no English title for {key} {}", node.task_id)
+                                })?,
+                            weight: node.weight,
+                            status: node.status,
+                            child_count: node.child_count,
+                            progress_ppm: node.progress_ppm,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                ExecutionReply::ConversationPlanTree(Box::new(PlanTreePage {
+                    plan_id: plan.summary.value.plan_id.clone(),
+                    revision: plan.tree.value.revision,
+                    progress: plan.tree.value.progress,
+                    nodes,
+                    next_cursor: None,
+                }))
+            }
+            // The History pane stays unread (the fixture keeps no plan history).
+            ExecutionQuery::ReadConversationPlanHistory(_) => return Ok(Answered::Hold),
+            _ => return Ok(Answered::Pass),
+        };
+        Ok(Answered::Reply(QueryReply::Execution(reply)))
+    }
+
+    fn diagnostics(&self, query: &DiagnosticsQuery) -> Result<Answered, String> {
+        let fixture = &self.fixture;
+        let reply = match query {
+            DiagnosticsQuery::GetThreadUsage(read) => {
+                let key = fixture.thread_key(&read.thread).unwrap_or_default();
+                let Some(record) = fixture.measured.threads.get(key) else {
+                    return Ok(Answered::Hold);
+                };
+                let mut usage = record.usage.value.clone();
+                // The wall time is drawn as it was received, not advanced to now.
+                usage.running = false;
+                DiagnosticsReply::ThreadUsage(ready(&read.operation_id, usage))
+            }
+            DiagnosticsQuery::GetRunUsage(read) => {
+                let key = read.run.as_str().trim_start_matches("run-");
+                let Some(record) = fixture.measured.runs.get(key) else {
+                    return Ok(Answered::Hold);
+                };
+                let mut usage = record.usage.value.clone();
+                usage.running = false;
+                DiagnosticsReply::RunUsage(ready(&read.operation_id, usage))
+            }
+            DiagnosticsQuery::GetUsageSummary(read) => {
+                let period = match read.range {
+                    UsageRange::Today => &fixture.measured.usage.today.value,
+                    UsageRange::Last7Days => &fixture.measured.usage.last_7_days.value,
+                    other => {
+                        return Err(format!("the fixture holds no usage summary for {other:?}"));
+                    }
+                };
+                let summary: UsageSummary = typed(json!({
+                    "range": period.range, "from_day": period.from_day, "to_day": period.to_day,
+                    "totals": period.totals, "days": period.days, "days_omitted": period.days_omitted,
+                    "models": [], "models_omitted": 0,
+                }))?;
+                DiagnosticsReply::Usage(ready(&read.operation_id, summary))
+            }
+            DiagnosticsQuery::GetProviderQuotas(_) => {
+                DiagnosticsReply::ProviderQuotas(self.quotas()?)
+            }
+            // The live view, the request log and the analysis are panes the shots do not open.
+            _ => return Ok(Answered::Hold),
+        };
+        Ok(Answered::Reply(QueryReply::Diagnostics(reply)))
+    }
+
+    fn quotas(&self) -> Result<ProviderQuotas, String> {
+        let quota = &self.fixture.inputs.quota;
+        let profiles: Vec<Value> = quota
+            .profiles
+            .iter()
+            .map(|profile| {
+                json!({
+                    "hidden_from_status_bar": false,
+                    "profile": profile.profile, "provider": profile.provider,
+                    "state": "ready", "fetched_at_ms": 1,
+                    "windows": profile.windows.iter().map(|w| json!({
+                        "id": w.id, "label": w.label,
+                        "remaining_basis_points": w.remaining_percent * 100,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        typed(json!({"profiles": profiles}))
+    }
+
+    fn lanes(&self, query: &LanesQuery) -> Result<Answered, String> {
+        let fixture = &self.fixture;
+        let reply = match query {
+            LanesQuery::ListLanes(list) => {
+                if list.detached {
+                    LanesReply::Lanes(page(Vec::new()))
+                } else {
+                    let lead = fixture.thread_key(&list.lead_thread).unwrap_or_default();
+                    let lanes = fixture
+                        .thread(lead)
+                        .map(|t| t.lanes.clone())
+                        .unwrap_or_default();
+                    LanesReply::Lanes(page(
+                        lanes
+                            .iter()
+                            .map(|lane| self.lane_summary(lead, lane))
+                            .collect::<Result<_, _>>()?,
+                    ))
+                }
+            }
+            LanesQuery::GetLane { lane_id } => {
+                let lane = lane_id.as_str().trim_start_matches("lane-");
+                let lead = fixture
+                    .is_lane(lane)
+                    .ok_or_else(|| format!("no fixture lane {lane}"))?
+                    .to_owned();
+                LanesReply::Lane(Box::new(typed(json!({
+                    "summary": self.lane_summary(&lead, lane)?,
+                    "delivery": {"held": false, "pending_count": 0},
+                    "attention": [],
+                }))?))
+            }
+            _ => return Ok(Answered::Hold),
+        };
+        Ok(Answered::Reply(QueryReply::Lanes(reply)))
+    }
+
+    fn lane_summary(
+        &self,
+        lead: &str,
+        lane: &str,
+    ) -> Result<workbench_protocol::namespaces::lanes::LaneSummary, String> {
+        let fixture = &self.fixture;
+        let thread = fixture
+            .thread(lane)
+            .ok_or_else(|| format!("no fixture lane {lane}"))?;
+        let root = fixture
+            .root_key(lane)
+            .ok_or_else(|| format!("lane {lane} has no root run"))?;
+        typed(json!({
+            "lane_id": format!("lane-{lane}"), "thread_id": thread_id(lane),
+            "lead_thread_id": thread_id(lead), "policy": "attached",
+            "management_revision": "3", "brief_revision": "1",
+            "objective_preview": thread.objective,
+            "root_run": run_id(&root), "generation": "1", "start": "started",
+            "last_activity_at": fixture.updated(1).to_string(), "revision": "1",
+        }))
+    }
+
+    /// `profile/model` of the first candidate of the first member of a role's chain.
+    fn first_model(&self, role: &str) -> Result<String, String> {
+        let settings = &self.fixture.inputs.settings;
+        let member = settings
+            .roles
+            .get(role)
+            .and_then(|members| members.first())
+            .ok_or_else(|| format!("no chain for the role {role}"))?;
+        let candidate = settings
+            .routes
+            .get(&member.route)
+            .and_then(|candidates| candidates.first())
+            .ok_or_else(|| format!("no route {}", member.route))?;
+        Ok(format!(
+            "{}/{}",
+            candidate.profile,
+            candidate.model.as_deref().unwrap_or_default()
+        ))
+    }
+
+    /// No credential is read here: every profile is listed as not signed in, so that the
+    /// Providers section does not start the account reads of a signed-in provider.
+    fn credentials(&self) -> Answered {
+        let slots = self
+            .fixture
+            .inputs
+            .settings
+            .providers
+            .iter()
+            .map(|provider| CredentialSlot {
+                sdk: None,
+                profile: provider.name.clone(),
+                kind: provider.kind,
+                storage: CredentialRef::Keyring {
+                    service: "evorch".into(),
+                    account: provider.name.clone(),
+                },
+                state: CredentialState::Missing,
+                login: None,
+                fingerprint: None,
+            })
+            .collect();
+        Answered::Reply(QueryReply::Auth(AuthReply::Status(AuthStatus {
+            revision: Revision(1),
+            slots,
+        })))
+    }
+
+    fn settings(&self, query: &SettingsQuery) -> Result<Answered, String> {
+        let reply = match query {
+            SettingsQuery::GetSettingsSnapshot {} => {
+                SettingsReply::Settings(Box::new(self.snapshot()?))
+            }
+            SettingsQuery::GetBindingSettings { .. } => {
+                SettingsReply::BindingSettings(Box::new(self.bindings()?))
+            }
+            SettingsQuery::ModelChoices { project } => {
+                let choice = |role: &str| -> Result<RoleModelChoice, String> {
+                    Ok(RoleModelChoice {
+                        model: self.first_model(role)?,
+                        reasoning_effort: None,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
+                    })
+                };
+                SettingsReply::ModelChoices(ProjectModelChoices {
+                    project: project.clone(),
+                    profiles: Vec::new(),
+                    worker: choice("worker")?,
+                    orchestrator: choice("orchestrator")?,
+                })
+            }
+            _ => return Ok(Answered::Pass),
+        };
+        Ok(Answered::Reply(QueryReply::Settings(reply)))
+    }
+
+    /// The address the core gives a role in the settings file.
+    fn role_address(role: &str) -> String {
+        match role {
+            "orchestrator" | "explorer" | "worker" | "reviewer" => role.to_owned(),
+            other => format!("roles.{other}"),
+        }
+    }
+
+    /// What the Routing and Agent Roles sections edit: the providers, the routes and the role
+    /// chains of the author's file, as the core's form-shaped view of it.
+    fn bindings(
+        &self,
+    ) -> Result<workbench_protocol::namespaces::settings::BindingSettingsView, String> {
+        let settings = &self.fixture.inputs.settings;
+        let revision = "a".repeat(64);
+        let providers: Vec<Value> = settings
+            .providers
+            .iter()
+            .map(|provider| {
+                json!({
+                    "name": provider.name, "kind": provider.kind,
+                    "supports_image_generation": false,
+                    "default_model": provider.default_model, "default_model_kind": "chat",
+                    "models": provider.models.iter().map(|id| json!({
+                        "id": id, "enabled": true, "kind": "chat",
+                    })).collect::<Vec<_>>(),
+                    "attributes": {"fast": true},
+                })
+            })
+            .collect();
+        let routes: Vec<Value> = settings
+            .routes
+            .iter()
+            .map(|(name, candidates)| {
+                let users: Vec<String> = settings
+                    .roles
+                    .iter()
+                    .filter(|(_, chain)| chain.iter().any(|m| &m.route == name))
+                    .map(|(role, _)| Self::role_address(role))
+                    .collect();
+                json!({
+                    "name": name,
+                    "candidates": candidates.iter().map(|c| json!({
+                        "provider_profile": c.profile, "model": c.model, "kind": "chat",
+                        "speed": c.speed.as_deref().unwrap_or("standard"),
+                    })).collect::<Vec<_>>(),
+                    "efforts": ["low", "medium", "high", "xhigh"],
+                    "explicit_users": users, "implicit_users": [],
+                    "fits_conversation": true, "fits_image_generation": false,
+                })
+            })
+            .collect();
+        let roles: Vec<Value> = settings
+            .roles
+            .iter()
+            .map(|(role, chain)| {
+                json!({
+                    "role": Self::role_address(role),
+                    "binding": {"models": chain.iter().map(|m| json!({
+                        "route": m.route, "reasoning_effort": m.reasoning_effort,
+                    })).collect::<Vec<_>>()},
+                    "categories": [],
+                })
+            })
+            .collect();
+        typed(json!({
+            "revision": revision, "profile": "default", "profiles": ["default"],
+            "providers": providers, "routes": routes, "roles": roles,
+        }))
+    }
+
+    /// The settings of the author's config as the Model Settings modal reads them: the
+    /// provider list and the document the Routing and Agent Roles sections parse.
+    fn snapshot(&self) -> Result<SettingsSnapshot, String> {
+        let settings = &self.fixture.inputs.settings;
+        let mut document = String::from("version = 3\n");
+        for provider in &settings.providers {
+            let models: Vec<String> = provider.models.iter().map(|m| format!("{m:?}")).collect();
+            document.push_str(&format!(
+                "\n[providers.{}]\ntype = {:?}\nmodels = [{}]\ndefault_model = {:?}\n",
+                provider.name,
+                kind_word(provider.kind),
+                models.join(", "),
+                provider.default_model,
+            ));
+        }
+        document.push_str("\n[routing.routes]\n");
+        for (route, candidates) in &settings.routes {
+            let items: Vec<String> = candidates
+                .iter()
+                .map(|c| {
+                    let mut item = format!("{{ profile = {:?}", c.profile);
+                    if let Some(model) = &c.model {
+                        item.push_str(&format!(", model = {model:?}"));
+                    }
+                    if let Some(speed) = &c.speed {
+                        item.push_str(&format!(", speed = {speed:?}"));
+                    }
+                    item.push_str(" }");
+                    item
+                })
+                .collect();
+            document.push_str(&format!("{route:?} = [{}]\n", items.join(", ")));
+        }
+        for (role, members) in &settings.roles {
+            let header = match role.as_str() {
+                "orchestrator" | "explorer" | "worker" | "reviewer" => {
+                    format!("agents.{role}")
+                }
+                other => format!("agents.roles.{other}"),
+            };
+            let items: Vec<String> = members
+                .iter()
+                .map(|m| match &m.reasoning_effort {
+                    Some(effort) => {
+                        format!("{{ route = {:?}, reasoning_effort = {effort:?} }}", m.route)
+                    }
+                    None => format!("{{ route = {:?} }}", m.route),
+                })
+                .collect();
+            document.push_str(&format!("\n[{header}]\nmodels = [{}]\n", items.join(", ")));
+        }
+        let revision = SettingsRevision::new("a".repeat(64)).map_err(|e| e.to_string())?;
+        Ok(SettingsSnapshot {
+            include_notices: Vec::new(),
+            resident_sessions: None,
+            revision: revision.clone(),
+            applied_revision: Some(revision),
+            apply_failure: None,
+            document,
+            providers: settings
+                .providers
+                .iter()
+                .map(|provider| ProviderView {
+                    name: provider.name.clone(),
+                    kind: provider.kind,
+                    base_url: String::new(),
+                    credential: CredentialRef::Keyring {
+                        service: "evorch".into(),
+                        account: provider.name.clone(),
+                    },
+                    models: provider
+                        .models
+                        .iter()
+                        .map(|id| ModelView {
+                            id: id.clone(),
+                            enabled: true,
+                            kind: ModelKind::Chat,
+                            context_override: None,
+                        })
+                        .collect(),
+                    excluded_models: Vec::new(),
+                    default_model: provider.default_model.clone(),
+                    show_quota: false,
+                    quota_supported: false,
+                    max_concurrent_requests: None,
+                    stop_at_quota_used_percent: None,
+                    stop_below_balance_usd: None,
+                    management_credential: None,
+                })
+                .collect(),
+            problem: None,
+            provider_templates: Vec::new(),
+        })
+    }
+}
+
+fn kind_word(kind: ProviderKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.replace('_', "-")))
+        .unwrap_or_default()
+}
+
+impl Responder for Answers {
+    fn answer(&mut self, _feature: FeatureId, query: &Query) -> Result<Answered, String> {
+        match query {
+            Query::Workspace(q) => self.workspace(q),
+            Query::Execution(q) => self.execution(q),
+            Query::Diagnostics(q) => self.diagnostics(q),
+            Query::Lanes(q) => self.lanes(q),
+            Query::Settings(q) => self.settings(q),
+            Query::Auth(AuthQuery::GetCredentialStatus {}) => Ok(self.credentials()),
+            // Panes the shots do not open ask for their first read; it stays open.
+            Query::Browser(_)
+            | Query::PullRequests(_)
+            | Query::Evaluation(_)
+            | Query::Memory(_) => Ok(Answered::Hold),
+            _ => Ok(Answered::Pass),
+        }
+    }
+}
+
+// ----------------------------------------------------------------- scenarios
+
+/// Presses the one control labelled `label`, then lets the screen ask and be answered.
+fn click(built: &mut Built, label: &str) -> Result<(), String> {
+    let nodes: Vec<_> = built.harness.query_all_by_label(label).collect();
+    let [node] = nodes.as_slice() else {
+        return Err(format!("{} controls are labelled {label:?}", nodes.len()));
+    };
+    node.click();
+    built.harness.run_steps(3);
+    built.settle()?;
+    built.harness.run_steps(4);
+    Ok(())
+}
+
+/// As [`click`], for the one control whose label contains `part`.
+fn click_containing(built: &mut Built, part: &str) -> Result<(), String> {
+    let nodes: Vec<_> = built.harness.query_all_by_label_contains(part).collect();
+    let [node] = nodes.as_slice() else {
+        return Err(format!(
+            "{} controls have {part:?} in their label",
+            nodes.len()
+        ));
+    };
+    node.click();
+    built.harness.run_steps(3);
+    built.settle()?;
+    built.harness.run_steps(4);
+    Ok(())
+}
+
+/// Folds the lower right leaf (Artifacts) so the Agents list has the column.
+fn collapse_artifacts(built: &mut Built) -> Result<(), String> {
+    let nodes: Vec<_> = built
+        .harness
+        .query_all_by_label("Collapse leaf")
+        .filter(|node| node.rect().min.x > SIZE.0 / 2.0)
+        .collect();
+    let lowest = nodes
+        .iter()
+        .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .ok_or("the right column has no leaf to fold")?;
+    lowest.click();
+    built.harness.run_steps(3);
+    built.settle()?;
+    built.harness.run_steps(4);
+    Ok(())
+}
+
+/// The screen of `id`, settled and ready to be drawn or inspected.
+pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
+    let spec = SCENARIOS
+        .iter()
+        .find(|spec| spec.id == id)
+        .ok_or_else(|| format!("unknown scenario {id:?}"))?;
+    let fixture = Rc::new(Fixture::load()?);
+    let selected = "lead";
+    let shared = fixture.shared(selected)?;
+    let mut built = Built::with_parts(shared, false, (PROJECT_ID, &thread_id(selected)), SIZE, DPI);
+    built.set_responder(Box::new(Answers {
+        fixture: fixture.clone(),
+    }));
+    built.settle()?;
+    match id {
+        "subagents-and-lanes" => {
+            collapse_artifacts(&mut built)?;
+            // The tab is cut off at the edge of the narrow left column, so it is brought
+            // forward the way the app does it when a lane action asks for it.
+            built
+                .shared
+                .lock()
+                .map_err(|_| "the shared state is poisoned".to_owned())?
+                .features
+                .reveal(FeatureId::Lanes);
+            built.harness.run_steps(3);
+            built.settle()?;
+            built.harness.run_steps(4);
+        }
+        "cache-tps-ttft" => {
+            collapse_artifacts(&mut built)?;
+            click(&mut built, "Agents scope: This thread")?;
+        }
+        "plan" => click(&mut built, "Open plan")?,
+        "role-agents" => {
+            built.open_model_settings()?;
+            click(&mut built, "Agent Roles")?;
+        }
+        "usage" => {
+            collapse_artifacts(&mut built)?;
+            click_containing(&mut built, " today")?;
+        }
+        other => return Err(format!("no operations for {other}")),
+    }
+    // No pointer: no hover highlight, no tooltip and no cursor drawn into the picture.
+    built.harness.event(egui::Event::PointerGone);
+    built.harness.run_steps(2);
+    built.check_ready(spec, forbidden)?;
+    Ok(built)
+}

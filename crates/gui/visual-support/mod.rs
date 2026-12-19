@@ -6,6 +6,7 @@
 //! that the build cache keys it by content.
 //!
 //! - [`scenarios`] draws the real `CoreClientScreen` from a synthetic fixture.
+//! - [`readme`] draws the README screenshots from two committed fixtures (`--set readme`).
 //! - [`manifest`] is what a capture writes next to its PNGs.
 //! - [`compare`] compares two captures pixel by pixel.
 //! - [`environment`] and [`font`] pin the process a capture runs in.
@@ -14,6 +15,7 @@ pub mod compare;
 pub mod environment;
 pub mod font;
 pub mod manifest;
+pub mod readme;
 pub mod scenarios;
 
 /// The fixture's own source. Its hash goes into the manifest, so a report can tell a

@@ -1,16 +1,20 @@
 //! Screen-diff evidence of the new GUI (`crates/gui/src/core_client/`).
 //!
 //! ```text
-//! core_client_capture capture   --out DIR --font-file PATH [--scenario ID]...
+//! core_client_capture capture   --out DIR --font-file PATH [--scenario ID]... [--set ci|readme]
 //! core_client_capture compare   --after DIR [--before DIR] --out DIR
 //! core_client_capture identical --first DIR --second DIR
-//! core_client_capture list
-//! core_client_capture texts     --scenario ID
+//! core_client_capture list      [--set ci|readme]
+//! core_client_capture texts     --scenario ID [--set ci|readme]
 //! ```
 //!
 //! `capture` draws the fixed scenarios from a synthetic fixture and writes the PNGs and
 //! `manifest.json`; `compare` compares two captures pixel by pixel; `identical` demands
 //! that two captures of the same code agree. `scripts/core-gui-visual/` starts them.
+//!
+//! `--set` picks the scenarios: `ci` (the default) is the screen-diff evidence of the pull
+//! requests; `readme` is the set of the README screenshots, drawn at twice the pixel density
+//! from the committed fixtures `visual-support/readme/{inputs,measured}.json`.
 
 #[allow(dead_code)]
 #[path = "../../visual-support/mod.rs"]
@@ -23,7 +27,7 @@ use visual::{
     compare::{self, Status},
     environment, font,
     manifest::{self, Capture, EnvironmentRecord, Manifest, ScenarioRecord},
-    scenarios,
+    readme, scenarios,
 };
 
 fn main() {
@@ -44,13 +48,57 @@ fn run(args: &[String]) -> Result<(), String> {
         "compare" => compare_command(&mut options),
         "identical" => identical(&mut options),
         "list" => {
-            for spec in scenarios::SCENARIOS {
+            for spec in options.set()?.specs() {
                 println!("{}", spec.id);
             }
             Ok(())
         }
         "texts" => texts(&mut options),
         other => Err(format!("unknown command {other:?}")),
+    }
+}
+
+/// Which scenarios a command is about.
+#[derive(Clone, Copy)]
+enum Set {
+    Ci,
+    Readme,
+}
+
+impl Set {
+    fn specs(self) -> &'static [scenarios::ScenarioSpec] {
+        match self {
+            Self::Ci => scenarios::SCENARIOS,
+            Self::Readme => readme::SCENARIOS,
+        }
+    }
+
+    fn build(self, id: &str, forbidden: &[String]) -> Result<scenarios::Built, String> {
+        match self {
+            Self::Ci => scenarios::build(id, forbidden),
+            Self::Readme => readme::build(id, forbidden),
+        }
+    }
+
+    fn dpi(self) -> f32 {
+        match self {
+            Self::Ci => scenarios::DPI,
+            Self::Readme => readme::DPI,
+        }
+    }
+
+    /// The hash a report uses to tell a changed fixture from a changed screen.
+    fn fixture_sha256(self) -> String {
+        match self {
+            Self::Ci => manifest::hex(&sha2::Sha256::digest(visual::FIXTURE_SOURCE)),
+            Self::Readme => {
+                let mut hash = sha2::Sha256::new();
+                for source in readme::fixture_sources() {
+                    hash.update(source);
+                }
+                manifest::hex(&hash.finalize())
+            }
+        }
     }
 }
 
@@ -93,25 +141,31 @@ impl Options {
         self.one(name)?
             .ok_or_else(|| format!("--{name} is required"))
     }
+
+    fn set(&mut self) -> Result<Set, String> {
+        match self.one("set")?.as_deref() {
+            None | Some("ci") => Ok(Set::Ci),
+            Some("readme") => Ok(Set::Readme),
+            Some(other) => Err(format!("--set must be ci or readme, not {other:?}")),
+        }
+    }
 }
 
 fn capture(options: &mut Options) -> Result<(), String> {
     environment::check_process_environment()?;
     let out = PathBuf::from(options.required("out")?);
     let font = font::pinned(&options.required("font-file")?)?;
+    let set = options.set()?;
     let mut ids = options.all("scenario");
     if ids.is_empty() {
-        ids = scenarios::SCENARIOS
-            .iter()
-            .map(|spec| spec.id.to_owned())
-            .collect();
+        ids = set.specs().iter().map(|spec| spec.id.to_owned()).collect();
     }
     std::fs::create_dir_all(&out)
         .map_err(|error| format!("cannot create {}: {error}", out.display()))?;
     let forbidden = environment::forbidden_texts(&[&out]);
     let mut records = Vec::new();
     for id in &ids {
-        let mut built = scenarios::build(id, &forbidden)?;
+        let mut built = set.build(id, &forbidden)?;
         let image = built.render()?;
         let file = format!("{id}.png");
         manifest::write_png(&out.join(&file), &image)?;
@@ -126,9 +180,9 @@ fn capture(options: &mut Options) -> Result<(), String> {
     }
     let manifest = Manifest {
         schema: manifest::SCHEMA,
-        fixture_sha256: manifest::hex(&sha2::Sha256::digest(visual::FIXTURE_SOURCE)),
+        fixture_sha256: set.fixture_sha256(),
         theme: scenarios::THEME.into(),
-        dpi: scenarios::DPI,
+        dpi: set.dpi(),
         font,
         environment: EnvironmentRecord {
             os: std::env::consts::OS.into(),
@@ -181,7 +235,7 @@ fn identical(options: &mut Options) -> Result<(), String> {
 
 fn texts(options: &mut Options) -> Result<(), String> {
     let id = options.required("scenario")?;
-    let built = scenarios::build(&id, &[])?;
+    let built = options.set()?.build(&id, &[])?;
     for text in built.texts() {
         println!("{text}");
     }

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # One capture of the new GUI's screens in a process that has nothing of the runner.
 #
-# Usage: run-capture.sh <core_client_capture> <out-dir> <work-dir> <font-file>
+# Usage: run-capture.sh <core_client_capture> <out-dir> <work-dir> <font-file> [capture-options...]
+#
+# Options after the font file go to `capture` as they are (for example `--set readme`).
 #
 # The process starts from an empty environment (`env -i`) with the allowlist below:
 # a private HOME, XDG directories, TMPDIR and working directory under <work-dir>, a
@@ -55,4 +57,4 @@ env_args=(
 [[ -n "${VK_DRIVER_FILES:-}" ]] && env_args+=("VK_DRIVER_FILES=$VK_DRIVER_FILES")
 
 cd "$work/cwd"
-exec env -i "${env_args[@]}" "$bin" capture --out "$out" --font-file "$font"
+exec env -i "${env_args[@]}" "$bin" capture --out "$out" --font-file "$font" "${@:5}"

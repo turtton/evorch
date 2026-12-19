@@ -166,10 +166,10 @@ models = [{ route = "claude-opus", reasoning_effort = "xhigh" }]
 ### Example 2: GPT and open-weight models (first pass)
 
 This is a first-pass assignment for GPT plus open-weight models. The open-weight models (Kimi, GLM
-and DeepSeek) are served through OpenCode Go for now. Every `<...>` value is a placeholder: replace
-it with the exact model ID you confirm. The repository's OpenCode Go tests use `kimi-k3` as an
-example ID. Strong models go to the Orchestrator, Planner and Reviewer; fast models go to Explorer
-and `quick`.
+and DeepSeek) are served through OpenCode Go for now. The model IDs are from the author's
+configuration as of 2026-12-19, except the OpenCode Go ones, which the author gave. OpenCode Go has
+no Kimi K2.8, so the `wide` category uses Kimi K3.1 Pro as well. Strong models go to the
+Orchestrator, Planner and Reviewer; fast models go to Explorer and `quick`.
 
 ```toml
 version = 3
@@ -178,26 +178,25 @@ version = 3
 type = "openai-codex"
 api_protocol = "openai-codex-responses"
 credential = { type = "keyring", service = "evorch", account = "gpt" }
-models = ["<GPT-6.3-Astra ID>", "<GPT-6.2-Sol ID>", "<GPT-6.1-Terra ID>", "<GPT-6-luna ID>"]
-default_model = "<GPT-6.2-Sol ID>"
+models = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
+default_model = "gpt-6.2-sol"
 
 [providers.opencode-go]                     # Kimi, GLM and DeepSeek through OpenCode Go (for now)
 type = "opencode-go"
 credential = { type = "env", var = "OPENCODE_API_KEY" }
-models = ["<Kimi K3.1 Pro ID>", "<Kimi K2.8 ID>", "<GLM-5.4 ID>", "<GLM-5.3 ID>", "<GLM-5.3-Flash ID>", "<DeepSeek V4.1 Flash-1214 ID>"]
-default_model = "<Kimi K3.1 Pro ID>"
+models = ["kimi-k3.1-pro", "glm-5.4", "glm-5.3", "glm-5.3-flash", "deepseek-v4.1-flash"]
+default_model = "kimi-k3.1-pro"
 
 [routing.routes]
-gpt-astra = [{ profile = "gpt", model = "<GPT-6.3-Astra ID>" }]
-gpt-sol = [{ profile = "gpt", model = "<GPT-6.2-Sol ID>" }]
-gpt-terra = [{ profile = "gpt", model = "<GPT-6.1-Terra ID>" }]
-gpt-luna = [{ profile = "gpt", model = "<GPT-6-luna ID>" }]
-kimi-pro = [{ profile = "opencode-go", model = "<Kimi K3.1 Pro ID>" }]
-kimi-k2 = [{ profile = "opencode-go", model = "<Kimi K2.8 ID>" }]
-glm-54 = [{ profile = "opencode-go", model = "<GLM-5.4 ID>" }]
-glm-53 = [{ profile = "opencode-go", model = "<GLM-5.3 ID>" }]
-glm-53-flash = [{ profile = "opencode-go", model = "<GLM-5.3-Flash ID>" }]
-deepseek-flash = [{ profile = "opencode-go", model = "<DeepSeek V4.1 Flash-1214 ID>" }]
+gpt-astra = [{ profile = "gpt", model = "gpt-6.3-astra" }]
+gpt-sol = [{ profile = "gpt", model = "gpt-6.2-sol" }]
+gpt-terra = [{ profile = "gpt", model = "gpt-6.1-terra" }]
+gpt-luna = [{ profile = "gpt", model = "gpt-6-luna" }]
+kimi-pro = [{ profile = "opencode-go", model = "kimi-k3.1-pro" }]
+glm-54 = [{ profile = "opencode-go", model = "glm-5.4" }]
+glm-53 = [{ profile = "opencode-go", model = "glm-5.3" }]
+glm-53-flash = [{ profile = "opencode-go", model = "glm-5.3-flash" }]
+deepseek-flash = [{ profile = "opencode-go", model = "deepseek-v4.1-flash" }]
 
 [agents.orchestrator]
 models = [{ route = "kimi-pro", reasoning_effort = "high" }, { route = "gpt-sol", reasoning_effort = "medium" }]
@@ -213,7 +212,7 @@ review_models = [{ route = "kimi-pro", reasoning_effort = "xhigh" }]
 models = [{ route = "glm-53-flash", reasoning_effort = "medium" }]
 
 [agents.worker.categories.wide]
-models = [{ route = "kimi-k2", reasoning_effort = "high" }]
+models = [{ route = "kimi-pro", reasoning_effort = "medium" }]
 review_models = [{ route = "gpt-astra", reasoning_effort = "xhigh" }]
 
 [agents.worker.categories.focused]

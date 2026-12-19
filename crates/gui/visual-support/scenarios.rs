@@ -651,15 +651,34 @@ fn settings_snapshot(include_notices: bool) -> SettingsSnapshot {
 
 // ---------------------------------------------------------------- the screen
 
+/// What a [`Responder`] says of a query.
+pub enum Answered {
+    /// The reply to send back.
+    Reply(QueryReply),
+    /// The question stays open, as the screen's own tests leave the reads of panes the shot does
+    /// not show.
+    Hold,
+    /// Not this responder's: the scenario's own answer follows.
+    Pass,
+}
+
+/// A fixture's own answers, asked before the scenario's default ones (the README shots).
+pub trait Responder {
+    /// # Errors
+    /// A query this fixture must answer but cannot: the capture fails with the text.
+    fn answer(&mut self, feature: FeatureId, query: &Query) -> Result<Answered, String>;
+}
+
 pub struct Built {
-    harness: Harness<'static, CoreClientScreen>,
-    shared: Arc<Mutex<Shared>>,
+    pub(super) harness: Harness<'static, CoreClientScreen>,
+    pub(super) shared: Arc<Mutex<Shared>>,
     actions: tokio::sync::mpsc::Receiver<Action>,
     attention: bool,
     categories: bool,
     held_queries: usize,
     restart_blocked: Option<bool>,
     include_notices: bool,
+    responder: Option<Box<dyn Responder>>,
 }
 
 fn action_name(action: &Action) -> String {
@@ -690,14 +709,31 @@ fn action_name(action: &Action) -> String {
 
 impl Built {
     fn new(attention: bool, thread: &str) -> Self {
+        Self::with_parts(
+            populated(attention),
+            attention,
+            ("proj-1", thread),
+            (WIDTH, HEIGHT),
+            DPI,
+        )
+    }
+
+    /// The screen of `thread` over `shared`, drawn at `size` (logical points) and `dpi`.
+    pub(super) fn with_parts(
+        shared: Shared,
+        attention: bool,
+        (project, thread): (&str, &str),
+        size: (f32, f32),
+        dpi: f32,
+    ) -> Self {
         let (tx, actions) = tokio::sync::mpsc::channel(256);
-        let shared = Arc::new(Mutex::new(populated(attention)));
+        let shared = Arc::new(Mutex::new(shared));
         let local = LocalPanes::new(Arc::new(gui::diff::FixtureDiffSource::empty()), None)
             .with_home("/fixture/home".into());
         let screen = CoreClientScreen::new(
             shared.clone(),
             tx,
-            Some(ProjectId::new("proj-1").expect("a fixture id")),
+            Some(ProjectId::new(project).expect("a fixture id")),
             Some(ThreadId::new(thread).expect("a fixture id")),
         )
         .with_local_panes(local);
@@ -705,8 +741,8 @@ impl Built {
             // egui_dock 0.23 draws its separators as unnamed splitters.
             .with_accessibility_check(false)
             .allow_missing_glyphs()
-            .with_size(egui::vec2(WIDTH, HEIGHT))
-            .with_pixels_per_point(DPI)
+            .with_size(egui::vec2(size.0, size.1))
+            .with_pixels_per_point(dpi)
             .with_max_steps(MAX_FRAMES)
             .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
         gui::theme::style::install_preset(&harness.ctx, gui::theme::style::ThemePreset::Graphite);
@@ -719,7 +755,12 @@ impl Built {
             held_queries: 0,
             restart_blocked: None,
             include_notices: false,
+            responder: None,
         }
+    }
+
+    pub(super) fn set_responder(&mut self, responder: Box<dyn Responder>) {
+        self.responder = Some(responder);
     }
 
     /// Enough stable text above the viewport to exercise offscreen reuse at capture time.
@@ -900,7 +941,7 @@ impl Built {
 
     /// Runs frames and answers what the screen asks from the fixture until it asks nothing
     /// more and the workspace feature has what it needs.
-    fn settle(&mut self) -> Result<(), String> {
+    pub(super) fn settle(&mut self) -> Result<(), String> {
         let mut unknown: Vec<String> = Vec::new();
         for _ in 0..16 {
             self.harness.run_steps(1);
@@ -935,6 +976,30 @@ impl Built {
                         &key,
                         Ok(output),
                     );
+                    answered = true;
+                    continue;
+                }
+                // A fixture with its own responder has no transcripts to give a subagent pane:
+                // the page it reads is empty.
+                if let (Action::History(thread, run, older), true) =
+                    (&action, self.responder.is_some())
+                {
+                    let mut shared = self
+                        .shared
+                        .lock()
+                        .map_err(|_| "the shared state is poisoned".to_owned())?;
+                    match run {
+                        Some((run, _)) => {
+                            shared
+                                .cache
+                                .run_history_page(run.as_str(), page(Vec::new()), *older);
+                        }
+                        None => {
+                            shared
+                                .cache
+                                .history_page(thread.as_str(), page(Vec::new()), *older)
+                        }
+                    }
                     answered = true;
                     continue;
                 }
@@ -983,6 +1048,26 @@ impl Built {
                         );
                     answered = true;
                     continue;
+                }
+                if let (Some(responder), FeatureRequest::Query(query)) =
+                    (self.responder.as_mut(), &request)
+                {
+                    match responder.answer(feature, query)? {
+                        Answered::Reply(reply) => {
+                            self.shared
+                                .lock()
+                                .map_err(|_| "the shared state is poisoned".to_owned())?
+                                .features
+                                .reply(feature, tag, FeatureReply::Query(Ok(reply)));
+                            answered = true;
+                            continue;
+                        }
+                        Answered::Hold => {
+                            self.held_queries += 1;
+                            continue;
+                        }
+                        Answered::Pass => {}
+                    }
                 }
                 let reply = match (feature, request) {
                     (FeatureId::Workspace, FeatureRequest::Query(Query::Workspace(query))) => {
@@ -1213,7 +1298,7 @@ impl Built {
         Err("the workspace feature kept asking".into())
     }
 
-    fn open_model_settings(&mut self) -> Result<(), String> {
+    pub(super) fn open_model_settings(&mut self) -> Result<(), String> {
         self.harness.get_by_label("⚙").click();
         self.harness.run_steps(2);
         match self.harness.query_by_label("Model Settings") {

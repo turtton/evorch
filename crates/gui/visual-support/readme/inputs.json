@@ -1,0 +1,286 @@
+{
+  "schema": 3,
+  "structure": {
+    "read_at": "2026-12-19T15:30:00Z",
+    "source": "thread titles and lane objectives of the author's evorch project, translated into English; the lead and two of its open lanes are shown, each with at most three of its subagents (the lead's three most recent ones, the lanes' latest ones); three other threads of the project follow"
+  },
+  "project": "evorch",
+  "threads": [
+    {
+      "key": "lead",
+      "title": "Handoff and release preparation (README, GUI check)",
+      "lanes": [
+        "lane-a",
+        "lane-b"
+      ],
+      "transcript": [
+        {
+          "role": "user",
+          "text": "I fixed the route myself. A missing fallback is plainly a defect, so please file an issue for it."
+        },
+        {
+          "role": "assistant",
+          "text": "Thanks for fixing the route. I asked the Evaluator to confirm that the simulator now uses the new first member before it reruns G1, and to stop and report if the first turn fails the same way again. A Worker will file the issue about the missing fallback."
+        },
+        {
+          "role": "assistant",
+          "text": "Going with (A): the #1750 lane fixes only the four points raised in the plan review for PR2 and sends it to review again. If it is sent back once more, PR2 is put on hold."
+        }
+      ]
+    },
+    {
+      "key": "lane-a",
+      "title": "Finish the README for the first release",
+      "objective": "Replace the 5 placeholder Feature images in README.md with real screenshots and close the other README gaps that block the release."
+    },
+    {
+      "key": "lane-b",
+      "title": "Fix issue #1750 before the release",
+      "objective": "A core started with 0 providers must pick up a provider added afterwards without a restart, so first-run onboarding works."
+    }
+  ],
+  "runs": [
+    {
+      "key": "r001",
+      "name": "Orchestrator"
+    },
+    {
+      "key": "r002",
+      "name": "Orchestrator"
+    },
+    {
+      "key": "r003",
+      "name": "Orchestrator"
+    },
+    {
+      "key": "r004",
+      "name": "Re-evaluate deepseek-v4.1-flash"
+    },
+    {
+      "key": "r005",
+      "name": "Plan the #1750 fix (v3)"
+    },
+    {
+      "key": "r006",
+      "name": "Plan review for #1750 (v3)"
+    },
+    {
+      "key": "r007",
+      "name": "Advise on the #1750 scope"
+    },
+    {
+      "key": "r008",
+      "name": "File the access-review false-positive issue"
+    },
+    {
+      "key": "r009",
+      "name": "Plan review for the README screenshots (v4)"
+    },
+    {
+      "key": "r010",
+      "name": "Plan the README screenshots (v5)"
+    },
+    {
+      "key": "r011",
+      "name": "File the no-fallback issue"
+    },
+    {
+      "key": "r012",
+      "name": "Implement the README screenshots"
+    }
+  ],
+  "other_threads": [
+    {
+      "title": "Take over lane, branch and worktree work from the previous session"
+    },
+    {
+      "title": "Can the last error during Claude SDK compaction be fixed?"
+    },
+    {
+      "title": "Resume work: take over lanes, PRs, branches, worktrees and temp files"
+    }
+  ],
+  "plan_titles": {
+    "lead": {
+      "t001": "Finish the README for the first release",
+      "t002": "Continue the k8s cloud-sandbox work",
+      "t003": "Finish the core latency work (#1517)",
+      "t004": "Continue the CI optimization lane",
+      "t005": "Fix #1750 before the release",
+      "t006": "Implement W6 items 4 and 3 (GUI designs)",
+      "t007": "Implement W6 item 1 (Evaluation pane)",
+      "t008": "Implement W6 item 2 (Decisions pane)"
+    }
+  },
+  "settings": {
+    "source": "user config read 2026-12-19; model chains and models only, no credential lines; provider profile names replaced by neutral ones",
+    "providers": [
+      {
+        "name": "claude-api",
+        "kind": "anthropic",
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "default_model": "claude-haiku-5-5"
+      },
+      {
+        "name": "claude-sub",
+        "kind": "anthropic_subscription",
+        "models": [
+          "claude-sonnet-5-5",
+          "claude-haiku-5-5"
+        ],
+        "default_model": "claude-haiku-5-5"
+      },
+      {
+        "name": "codex-sub",
+        "kind": "openai_codex",
+        "models": [
+          "gpt-6-astra",
+          "gpt-6-luna",
+          "gpt-6.1-sol",
+          "gpt-6.1-terra",
+          "gpt-6.2-sol",
+          "gpt-6.3-astra"
+        ],
+        "default_model": "gpt-6-luna"
+      }
+    ],
+    "routes": {
+      "claude-opus": [
+        {
+          "profile": "claude-api",
+          "model": "claude-opus-5-5"
+        }
+      ],
+      "claude-sonnet": [
+        {
+          "profile": "claude-sub",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "gpt-astra": [
+        {
+          "profile": "codex-sub",
+          "model": "gpt-6.3-astra"
+        }
+      ],
+      "gpt-luna+fast": [
+        {
+          "profile": "codex-sub",
+          "model": "gpt-6-luna",
+          "speed": "fast"
+        }
+      ],
+      "gpt-sol": [
+        {
+          "profile": "codex-sub",
+          "model": "gpt-6.2-sol"
+        }
+      ],
+      "gpt-terra": [
+        {
+          "profile": "codex-sub",
+          "model": "gpt-6.1-terra"
+        }
+      ]
+    },
+    "roles": {
+      "orchestrator": [
+        {
+          "route": "claude-opus",
+          "reasoning_effort": "medium"
+        },
+        {
+          "route": "gpt-astra",
+          "reasoning_effort": "medium"
+        },
+        {
+          "route": "gpt-sol",
+          "reasoning_effort": "medium"
+        }
+      ],
+      "explorer": [
+        {
+          "route": "gpt-terra",
+          "reasoning_effort": "medium"
+        },
+        {
+          "route": "gpt-luna+fast",
+          "reasoning_effort": "medium"
+        }
+      ],
+      "planner": [
+        {
+          "route": "claude-opus",
+          "reasoning_effort": "xhigh"
+        },
+        {
+          "route": "gpt-astra",
+          "reasoning_effort": "xhigh"
+        },
+        {
+          "route": "gpt-astra",
+          "reasoning_effort": "high"
+        }
+      ],
+      "worker": [
+        {
+          "route": "claude-sonnet",
+          "reasoning_effort": "high"
+        }
+      ],
+      "reviewer": [
+        {
+          "route": "gpt-astra",
+          "reasoning_effort": "high"
+        },
+        {
+          "route": "claude-opus",
+          "reasoning_effort": "xhigh"
+        }
+      ]
+    }
+  },
+  "quota": {
+    "reading_date": "2026-12-19",
+    "answer_recorded_at": "2026-12-19T12:58:29.778Z",
+    "source": "user-provided quota reading",
+    "note": "answer_recorded_at is when the user's answer was recorded; the user read the values at or before this time; no reset time",
+    "profiles": [
+      {
+        "profile": "codex-sub",
+        "provider": "codex",
+        "windows": [
+          {
+            "id": "7d",
+            "label": "7d",
+            "remaining_percent": 15
+          }
+        ]
+      },
+      {
+        "profile": "opencode-go",
+        "provider": "opencode_go",
+        "windows": [
+          {
+            "id": "rolling",
+            "label": "5h",
+            "remaining_percent": 100
+          },
+          {
+            "id": "weekly",
+            "label": "Weekly",
+            "remaining_percent": 100
+          },
+          {
+            "id": "monthly",
+            "label": "Monthly",
+            "remaining_percent": 100
+          }
+        ]
+      }
+    ]
+  }
+}

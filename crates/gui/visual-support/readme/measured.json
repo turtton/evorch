@@ -1,0 +1,2476 @@
+{
+  "schema": 1,
+  "note": "Each value is an answer of the running core at the time stamped beside it. The values are not one snapshot. Ids are synthetic: thr-<key>, run-<key>. Provider profile names were replaced by neutral ones (claude-api, claude-sub, codex-sub) after the tool wrote the file.",
+  "tool": {
+    "example": "crates/evorch/examples/readme_measurements.rs",
+    "commit": "3a32b515d9e776c2822e477f55a6a2728fadefba"
+  },
+  "core": {
+    "server_build": "evorch-core 0.1.0",
+    "instance_epoch": 2074903564616999794,
+    "connected_at": "2026-12-19T15:25:47.558Z"
+  },
+  "threads": {
+    "lane-a": {
+      "root_run": {
+        "requested_at": "2026-12-19T15:25:47.558Z",
+        "received_at": "2026-12-19T15:25:47.561Z",
+        "value": "run-r002"
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:47.561Z",
+        "received_at": "2026-12-19T15:25:47.763Z",
+        "value": {
+          "thread": "thr-lane-a",
+          "total": {
+            "totals": {
+              "requests": 916,
+              "failed": 5,
+              "input_tokens": 100589642,
+              "output_tokens": 683867,
+              "cache_read_tokens": 97349250,
+              "cache_write_tokens": 2395008,
+              "reasoning_tokens": 205913,
+              "recorded_cost_micro_usd": 74570272,
+              "unpriced_tokens": 162964,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 5773954,
+              "ttft_count": 903,
+              "duration_sum_ms": 8117793
+            },
+            "incomplete": false
+          },
+          "conversation": {
+            "totals": {
+              "requests": 50,
+              "failed": 1,
+              "input_tokens": 4695372,
+              "output_tokens": 32403,
+              "cache_read_tokens": 3597971,
+              "cache_write_tokens": 1097275,
+              "reasoning_tokens": 1298,
+              "recorded_cost_micro_usd": 6854537,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 92443,
+              "ttft_count": 49,
+              "duration_sum_ms": 329396
+            },
+            "incomplete": false
+          },
+          "current_root_latest": {
+            "run": "run-r002",
+            "latest": {
+              "tokens_per_second_x10": 1086,
+              "ttft_ms": 1067,
+              "input_tokens": 150535,
+              "cache_read_tokens": 148403
+            }
+          },
+          "conversation_average": {
+            "tokens_per_second_x10": 986,
+            "ttft_ms": 1887
+          },
+          "lanes": {
+            "lanes": 0,
+            "total": {
+              "totals": {
+                "requests": 0,
+                "failed": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "recorded_cost_micro_usd": 0,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              },
+              "incomplete": false
+            }
+          },
+          "wall_ms": 8345510,
+          "running": true
+        }
+      }
+    },
+    "lane-b": {
+      "root_run": {
+        "requested_at": "2026-12-19T15:25:47.763Z",
+        "received_at": "2026-12-19T15:25:47.766Z",
+        "value": "run-r003"
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:47.766Z",
+        "received_at": "2026-12-19T15:25:47.968Z",
+        "value": {
+          "thread": "thr-lane-b",
+          "total": {
+            "totals": {
+              "requests": 1169,
+              "failed": 7,
+              "input_tokens": 133972178,
+              "output_tokens": 888017,
+              "cache_read_tokens": 130146895,
+              "cache_write_tokens": 2783213,
+              "reasoning_tokens": 323762,
+              "recorded_cost_micro_usd": 92456812,
+              "unpriced_tokens": 262911,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 7510164,
+              "ttft_count": 1147,
+              "duration_sum_ms": 10538737
+            },
+            "incomplete": false
+          },
+          "conversation": {
+            "totals": {
+              "requests": 61,
+              "failed": 1,
+              "input_tokens": 5581081,
+              "output_tokens": 40578,
+              "cache_read_tokens": 4650976,
+              "cache_write_tokens": 929943,
+              "reasoning_tokens": 2264,
+              "recorded_cost_micro_usd": 6392120,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 106129,
+              "ttft_count": 60,
+              "duration_sum_ms": 400037
+            },
+            "incomplete": false
+          },
+          "current_root_latest": {
+            "run": "run-r003",
+            "latest": {
+              "tokens_per_second_x10": 204,
+              "ttft_ms": 1137,
+              "input_tokens": 146344,
+              "cache_read_tokens": 145355
+            }
+          },
+          "conversation_average": {
+            "tokens_per_second_x10": 1016,
+            "ttft_ms": 1769
+          },
+          "lanes": {
+            "lanes": 0,
+            "total": {
+              "totals": {
+                "requests": 0,
+                "failed": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "recorded_cost_micro_usd": 0,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              },
+              "incomplete": false
+            }
+          },
+          "wall_ms": 9471014,
+          "running": true
+        }
+      }
+    },
+    "lead": {
+      "root_run": {
+        "requested_at": "2026-12-19T15:25:47.968Z",
+        "received_at": "2026-12-19T15:25:47.970Z",
+        "value": "run-r001"
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:47.970Z",
+        "received_at": "2026-12-19T15:25:48.172Z",
+        "value": {
+          "thread": "thr-lead",
+          "total": {
+            "totals": {
+              "requests": 282,
+              "failed": 2,
+              "input_tokens": 52246321,
+              "output_tokens": 180388,
+              "cache_read_tokens": 47693152,
+              "cache_write_tokens": 4368712,
+              "reasoning_tokens": 26157,
+              "recorded_cost_micro_usd": 34570410,
+              "unpriced_tokens": 107953,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 1139521,
+              "ttft_count": 268,
+              "duration_sum_ms": 2140744
+            },
+            "incomplete": false
+          },
+          "conversation": {
+            "totals": {
+              "requests": 160,
+              "failed": 1,
+              "input_tokens": 36798135,
+              "output_tokens": 92461,
+              "cache_read_tokens": 33830655,
+              "cache_write_tokens": 2967038,
+              "reasoning_tokens": 1970,
+              "recorded_cost_micro_usd": 23452314,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 416726,
+              "ttft_count": 159,
+              "duration_sum_ms": 926965
+            },
+            "incomplete": false
+          },
+          "current_root_latest": {
+            "run": "run-r001",
+            "latest": {
+              "tokens_per_second_x10": 219,
+              "ttft_ms": 9123,
+              "input_tokens": 394277,
+              "cache_read_tokens": 392990
+            }
+          },
+          "conversation_average": {
+            "tokens_per_second_x10": 998,
+            "ttft_ms": 2621
+          },
+          "lanes": {
+            "lanes": 8,
+            "total": {
+              "totals": {
+                "requests": 2547,
+                "failed": 14,
+                "input_tokens": 296200332,
+                "output_tokens": 1912149,
+                "cache_read_tokens": 287243239,
+                "cache_write_tokens": 6430218,
+                "reasoning_tokens": 556440,
+                "recorded_cost_micro_usd": 183912476,
+                "unpriced_tokens": 974371,
+                "unreported_requests": 0,
+                "ttft_sum_ms": 15197250,
+                "ttft_count": 2467,
+                "duration_sum_ms": 22099617
+              },
+              "incomplete": false
+            }
+          },
+          "wall_ms": 2095550,
+          "running": false
+        }
+      }
+    }
+  },
+  "runs": {
+    "r001": {
+      "thread": "lead",
+      "view": {
+        "requested_at": "2026-12-19T15:25:48.172Z",
+        "received_at": "2026-12-19T15:25:48.173Z",
+        "value": {
+          "summary": {
+            "id": "run-r001",
+            "thread": "thr-lead",
+            "role": "orchestrator",
+            "phase": "waiting_for_user",
+            "waiting_kind": "turn_completed",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "active",
+          "source": "live",
+          "model": "claude-api/claude-opus-5-5",
+          "child_count": 6,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:48.173Z",
+        "received_at": "2026-12-19T15:25:48.376Z",
+        "value": {
+          "run": "run-r001",
+          "total": {
+            "totals": {
+              "requests": 160,
+              "failed": 1,
+              "input_tokens": 36798135,
+              "output_tokens": 92461,
+              "cache_read_tokens": 33830655,
+              "cache_write_tokens": 2967038,
+              "reasoning_tokens": 1970,
+              "recorded_cost_micro_usd": 23452314,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 416726,
+              "ttft_count": 159,
+              "duration_sum_ms": 926965
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 219,
+            "ttft_ms": 9123,
+            "input_tokens": 394277,
+            "cache_read_tokens": 392990
+          },
+          "average": {
+            "tokens_per_second_x10": 998,
+            "ttft_ms": 2621
+          },
+          "measured": {
+            "tokens": 394277,
+            "source": "reported_input",
+            "local_time": "2026-12-20 00:25:03"
+          },
+          "wall_ms": 1024766,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:48.376Z",
+          "received_at": "2026-12-19T15:25:48.578Z",
+          "value": {
+            "run": "run-r001",
+            "thread": "thr-lead"
+          }
+        }
+      }
+    },
+    "r002": {
+      "thread": "lane-a",
+      "view": {
+        "requested_at": "2026-12-19T15:25:48.578Z",
+        "received_at": "2026-12-19T15:25:48.579Z",
+        "value": {
+          "summary": {
+            "id": "run-r002",
+            "thread": "thr-lane-a",
+            "role": "orchestrator",
+            "phase": "waiting_for_user",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "active",
+          "source": "live",
+          "model": "claude-api/claude-opus-5-5",
+          "child_count": 13,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:48.579Z",
+        "received_at": "2026-12-19T15:25:48.780Z",
+        "value": {
+          "run": "run-r002",
+          "total": {
+            "totals": {
+              "requests": 50,
+              "failed": 1,
+              "input_tokens": 4695372,
+              "output_tokens": 32403,
+              "cache_read_tokens": 3597971,
+              "cache_write_tokens": 1097275,
+              "reasoning_tokens": 1298,
+              "recorded_cost_micro_usd": 6854537,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 92443,
+              "ttft_count": 49,
+              "duration_sum_ms": 329396
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 1086,
+            "ttft_ms": 1067,
+            "input_tokens": 150535,
+            "cache_read_tokens": 148403
+          },
+          "average": {
+            "tokens_per_second_x10": 986,
+            "ttft_ms": 1887
+          },
+          "measured": {
+            "tokens": 150535,
+            "source": "reported_input",
+            "local_time": "2026-12-20 00:22:26"
+          },
+          "wall_ms": 350640,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:48.780Z",
+          "received_at": "2026-12-19T15:25:48.981Z",
+          "value": {
+            "run": "run-r002",
+            "thread": "thr-lane-a"
+          }
+        }
+      }
+    },
+    "r003": {
+      "thread": "lane-b",
+      "view": {
+        "requested_at": "2026-12-19T15:25:48.981Z",
+        "received_at": "2026-12-19T15:25:48.983Z",
+        "value": {
+          "summary": {
+            "id": "run-r003",
+            "thread": "thr-lane-b",
+            "role": "orchestrator",
+            "phase": "waiting_for_user",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "active",
+          "source": "live",
+          "model": "claude-api/claude-opus-5-5",
+          "child_count": 17,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:48.983Z",
+        "received_at": "2026-12-19T15:25:49.185Z",
+        "value": {
+          "run": "run-r003",
+          "total": {
+            "totals": {
+              "requests": 61,
+              "failed": 1,
+              "input_tokens": 5581081,
+              "output_tokens": 40578,
+              "cache_read_tokens": 4650976,
+              "cache_write_tokens": 929943,
+              "reasoning_tokens": 2264,
+              "recorded_cost_micro_usd": 6392120,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 106129,
+              "ttft_count": 60,
+              "duration_sum_ms": 400037
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 204,
+            "ttft_ms": 1137,
+            "input_tokens": 146344,
+            "cache_read_tokens": 145355
+          },
+          "average": {
+            "tokens_per_second_x10": 1016,
+            "ttft_ms": 1769
+          },
+          "measured": {
+            "tokens": 146344,
+            "source": "reported_input",
+            "local_time": "2026-12-20 00:24:46"
+          },
+          "wall_ms": 430665,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:49.185Z",
+          "received_at": "2026-12-19T15:25:49.387Z",
+          "value": {
+            "run": "run-r003",
+            "thread": "thr-lane-b"
+          }
+        }
+      }
+    },
+    "r004": {
+      "thread": "lead",
+      "view": {
+        "requested_at": "2026-12-19T15:25:49.387Z",
+        "received_at": "2026-12-19T15:25:49.388Z",
+        "value": {
+          "summary": {
+            "id": "run-r004",
+            "thread": "thr-lead",
+            "parent_run": "run-r001",
+            "role": "evaluator",
+            "phase": "waiting_for_user",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "active",
+          "source": "live",
+          "model": "claude-api/claude-opus-5-5",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:49.388Z",
+        "received_at": "2026-12-19T15:25:49.590Z",
+        "value": {
+          "run": "run-r004",
+          "total": {
+            "totals": {
+              "requests": 84,
+              "failed": 1,
+              "input_tokens": 14864819,
+              "output_tokens": 71584,
+              "cache_read_tokens": 13407026,
+              "cache_write_tokens": 1401674,
+              "reasoning_tokens": 14326,
+              "recorded_cost_micro_usd": 11078501,
+              "unpriced_tokens": 58113,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 478503,
+              "ttft_count": 76,
+              "duration_sum_ms": 870839
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 95,
+            "ttft_ms": 2552,
+            "input_tokens": 321211,
+            "cache_read_tokens": 320494
+          },
+          "average": {
+            "tokens_per_second_x10": 853,
+            "ttft_ms": 6296
+          },
+          "measured": {
+            "tokens": 321211,
+            "source": "reported_input",
+            "local_time": "2026-12-20 00:04:55"
+          },
+          "wall_ms": 982111,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:49.590Z",
+          "received_at": "2026-12-19T15:25:49.791Z",
+          "value": {
+            "run": "run-r004",
+            "thread": "thr-lead"
+          }
+        }
+      }
+    },
+    "r005": {
+      "thread": "lane-b",
+      "view": {
+        "requested_at": "2026-12-19T15:25:49.791Z",
+        "received_at": "2026-12-19T15:25:49.793Z",
+        "value": {
+          "summary": {
+            "id": "run-r005",
+            "thread": "thr-lane-b",
+            "parent_run": "run-r003",
+            "role": "planner",
+            "phase": "done",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "terminal",
+          "source": "live",
+          "model": "claude-api/claude-opus-5-5",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:49.793Z",
+        "received_at": "2026-12-19T15:25:49.995Z",
+        "value": {
+          "run": "run-r005",
+          "total": {
+            "totals": {
+              "requests": 66,
+              "failed": 1,
+              "input_tokens": 7925833,
+              "output_tokens": 84561,
+              "cache_read_tokens": 7729150,
+              "cache_write_tokens": 196541,
+              "reasoning_tokens": 35808,
+              "recorded_cost_micro_usd": 4220323,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 435205,
+              "ttft_count": 65,
+              "duration_sum_ms": 742473
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 1490,
+            "ttft_ms": 6805,
+            "input_tokens": 207675,
+            "cache_read_tokens": 204351
+          },
+          "average": {
+            "tokens_per_second_x10": 1141,
+            "ttft_ms": 6695
+          },
+          "measured": {
+            "tokens": 207675,
+            "source": "reported_input",
+            "local_time": "2026-12-19 22:50:18"
+          },
+          "wall_ms": 766798,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:49.995Z",
+          "received_at": "2026-12-19T15:25:50.198Z",
+          "value": {
+            "run": "run-r005",
+            "thread": "thr-lane-b"
+          }
+        }
+      }
+    },
+    "r006": {
+      "thread": "lane-b",
+      "view": {
+        "requested_at": "2026-12-19T15:25:50.198Z",
+        "received_at": "2026-12-19T15:25:50.200Z",
+        "value": {
+          "summary": {
+            "id": "run-r006",
+            "thread": "thr-lane-b",
+            "parent_run": "run-r003",
+            "role": "reviewer",
+            "phase": "done",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "terminal",
+          "source": "live",
+          "model": "codex-sub/gpt-6.3-astra",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:50.200Z",
+        "received_at": "2026-12-19T15:25:50.402Z",
+        "value": {
+          "run": "run-r006",
+          "total": {
+            "totals": {
+              "requests": 84,
+              "failed": 0,
+              "input_tokens": 7107357,
+              "output_tokens": 10186,
+              "cache_read_tokens": 6980138,
+              "cache_write_tokens": 0,
+              "reasoning_tokens": 3874,
+              "recorded_cost_micro_usd": 8434493,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 464471,
+              "ttft_count": 84,
+              "duration_sum_ms": 510610
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 626,
+            "ttft_ms": 13259,
+            "input_tokens": 126709,
+            "cache_read_tokens": 125734
+          },
+          "average": {
+            "tokens_per_second_x10": 199,
+            "ttft_ms": 5529
+          },
+          "measured": {
+            "tokens": 126709,
+            "source": "reported_input",
+            "local_time": "2026-12-19 22:59:30"
+          },
+          "wall_ms": 535372,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:50.402Z",
+          "received_at": "2026-12-19T15:25:50.604Z",
+          "value": {
+            "run": "run-r006",
+            "thread": "thr-lane-b"
+          }
+        }
+      }
+    },
+    "r007": {
+      "thread": "lane-b",
+      "view": {
+        "requested_at": "2026-12-19T15:25:50.604Z",
+        "received_at": "2026-12-19T15:25:50.605Z",
+        "value": {
+          "summary": {
+            "id": "run-r007",
+            "thread": "thr-lane-b",
+            "parent_run": "run-r003",
+            "role": "advisor",
+            "phase": "done",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "terminal",
+          "source": "live",
+          "model": "codex-sub/gpt-6.3-astra",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:50.605Z",
+        "received_at": "2026-12-19T15:25:50.807Z",
+        "value": {
+          "run": "run-r007",
+          "total": {
+            "totals": {
+              "requests": 58,
+              "failed": 0,
+              "input_tokens": 3909634,
+              "output_tokens": 11565,
+              "cache_read_tokens": 3804063,
+              "cache_write_tokens": 0,
+              "reasoning_tokens": 5821,
+              "recorded_cost_micro_usd": 5657585,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 380127,
+              "ttft_count": 58,
+              "duration_sum_ms": 440676
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 579,
+            "ttft_ms": 9966,
+            "input_tokens": 104782,
+            "cache_read_tokens": 102446
+          },
+          "average": {
+            "tokens_per_second_x10": 262,
+            "ttft_ms": 6554
+          },
+          "measured": {
+            "tokens": 104782,
+            "source": "reported_input",
+            "local_time": "2026-12-19 23:07:19"
+          },
+          "wall_ms": 452585,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:50.807Z",
+          "received_at": "2026-12-19T15:25:51.009Z",
+          "value": {
+            "run": "run-r007",
+            "thread": "thr-lane-b"
+          }
+        }
+      }
+    },
+    "r008": {
+      "thread": "lead",
+      "view": {
+        "requested_at": "2026-12-19T15:25:51.009Z",
+        "received_at": "2026-12-19T15:25:51.010Z",
+        "value": {
+          "summary": {
+            "id": "run-r008",
+            "thread": "thr-lead",
+            "parent_run": "run-r001",
+            "role": "worker",
+            "phase": "done",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "terminal",
+          "source": "live",
+          "model": "codex-sub/gpt-6-luna",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:51.010Z",
+        "received_at": "2026-12-19T15:25:51.211Z",
+        "value": {
+          "run": "run-r008",
+          "total": {
+            "totals": {
+              "requests": 3,
+              "failed": 0,
+              "input_tokens": 31268,
+              "output_tokens": 1140,
+              "cache_read_tokens": 10319,
+              "cache_write_tokens": 0,
+              "reasoning_tokens": 408,
+              "recorded_cost_micro_usd": 3288,
+              "unpriced_tokens": 10065,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 8124,
+              "ttft_count": 2,
+              "duration_sum_ms": 24936
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 270,
+            "ttft_ms": 1128,
+            "input_tokens": 11174,
+            "cache_read_tokens": 10319
+          },
+          "average": {
+            "tokens_per_second_x10": 668,
+            "ttft_ms": 4062
+          },
+          "measured": {
+            "tokens": 11174,
+            "source": "reported_input",
+            "local_time": "2026-12-19 23:27:19"
+          },
+          "wall_ms": 26476,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:51.211Z",
+          "received_at": "2026-12-19T15:25:51.414Z",
+          "value": {
+            "run": "run-r008",
+            "thread": "thr-lead"
+          }
+        }
+      }
+    },
+    "r009": {
+      "thread": "lane-a",
+      "view": {
+        "requested_at": "2026-12-19T15:25:51.414Z",
+        "received_at": "2026-12-19T15:25:51.415Z",
+        "value": {
+          "summary": {
+            "id": "run-r009",
+            "thread": "thr-lane-a",
+            "parent_run": "run-r002",
+            "role": "reviewer",
+            "phase": "done",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "terminal",
+          "source": "live",
+          "model": "codex-sub/gpt-6.3-astra",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:51.415Z",
+        "received_at": "2026-12-19T15:25:51.616Z",
+        "value": {
+          "run": "run-r009",
+          "total": {
+            "totals": {
+              "requests": 39,
+              "failed": 0,
+              "input_tokens": 2398745,
+              "output_tokens": 7790,
+              "cache_read_tokens": 2313369,
+              "cache_write_tokens": 0,
+              "reasoning_tokens": 2316,
+              "recorded_cost_micro_usd": 3839908,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 212072,
+              "ttft_count": 39,
+              "duration_sum_ms": 260158
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 687,
+            "ttft_ms": 30769,
+            "input_tokens": 84882,
+            "cache_read_tokens": 83488
+          },
+          "average": {
+            "tokens_per_second_x10": 299,
+            "ttft_ms": 5438
+          },
+          "measured": {
+            "tokens": 84882,
+            "source": "reported_input",
+            "local_time": "2026-12-19 23:54:58"
+          },
+          "wall_ms": 268633,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:51.616Z",
+          "received_at": "2026-12-19T15:25:51.819Z",
+          "value": {
+            "run": "run-r009",
+            "thread": "thr-lane-a"
+          }
+        }
+      }
+    },
+    "r010": {
+      "thread": "lane-a",
+      "view": {
+        "requested_at": "2026-12-19T15:25:51.819Z",
+        "received_at": "2026-12-19T15:25:51.822Z",
+        "value": {
+          "summary": {
+            "id": "run-r010",
+            "thread": "thr-lane-a",
+            "parent_run": "run-r002",
+            "role": "planner",
+            "phase": "done",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "terminal",
+          "source": "live",
+          "model": "claude-api/claude-opus-5-5",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:51.822Z",
+        "received_at": "2026-12-19T15:25:52.024Z",
+        "value": {
+          "run": "run-r010",
+          "total": {
+            "totals": {
+              "requests": 15,
+              "failed": 1,
+              "input_tokens": 1104253,
+              "output_tokens": 87581,
+              "cache_read_tokens": 990602,
+              "cache_write_tokens": 113613,
+              "reasoning_tokens": 48443,
+              "recorded_cost_micro_usd": 2517959,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 446661,
+              "ttft_count": 14,
+              "duration_sum_ms": 685410
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 1503,
+            "ttft_ms": 38441,
+            "input_tokens": 124747,
+            "cache_read_tokens": 115623
+          },
+          "average": {
+            "tokens_per_second_x10": 1280,
+            "ttft_ms": 31904
+          },
+          "measured": {
+            "tokens": 124747,
+            "source": "reported_input",
+            "local_time": "2026-12-20 00:06:40"
+          },
+          "wall_ms": 689130,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:52.024Z",
+          "received_at": "2026-12-19T15:25:52.227Z",
+          "value": {
+            "run": "run-r010",
+            "thread": "thr-lane-a"
+          }
+        }
+      }
+    },
+    "r011": {
+      "thread": "lead",
+      "view": {
+        "requested_at": "2026-12-19T15:25:52.227Z",
+        "received_at": "2026-12-19T15:25:52.228Z",
+        "value": {
+          "summary": {
+            "id": "run-r011",
+            "thread": "thr-lead",
+            "parent_run": "run-r001",
+            "role": "worker",
+            "phase": "done",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "terminal",
+          "source": "live",
+          "model": "codex-sub/gpt-6-luna",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:52.228Z",
+        "received_at": "2026-12-19T15:25:52.430Z",
+        "value": {
+          "run": "run-r011",
+          "total": {
+            "totals": {
+              "requests": 9,
+              "failed": 0,
+              "input_tokens": 116914,
+              "output_tokens": 2616,
+              "cache_read_tokens": 89543,
+              "cache_write_tokens": 0,
+              "reasoning_tokens": 1579,
+              "recorded_cost_micro_usd": 7474,
+              "unpriced_tokens": 10455,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 52501,
+              "ttft_count": 8,
+              "duration_sum_ms": 74096
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 235,
+            "ttft_ms": 11155,
+            "input_tokens": 17290,
+            "cache_read_tokens": 16279
+          },
+          "average": {
+            "tokens_per_second_x10": 381,
+            "ttft_ms": 6563
+          },
+          "measured": {
+            "tokens": 17290,
+            "source": "reported_input",
+            "local_time": "2026-12-20 00:05:16"
+          },
+          "wall_ms": 76568,
+          "running": false
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:52.430Z",
+          "received_at": "2026-12-19T15:25:52.632Z",
+          "value": {
+            "run": "run-r011",
+            "thread": "thr-lead"
+          }
+        }
+      }
+    },
+    "r012": {
+      "thread": "lane-a",
+      "view": {
+        "requested_at": "2026-12-19T15:25:52.632Z",
+        "received_at": "2026-12-19T15:25:52.634Z",
+        "value": {
+          "summary": {
+            "id": "run-r012",
+            "thread": "thr-lane-a",
+            "parent_run": "run-r002",
+            "role": "worker",
+            "phase": "running",
+            "revision": "1"
+          },
+          "name": "",
+          "lifecycle": "active",
+          "source": "live",
+          "model": "claude-sub/claude-sonnet-5-5",
+          "child_count": 0,
+          "revision": "1"
+        }
+      },
+      "usage": {
+        "requested_at": "2026-12-19T15:25:52.634Z",
+        "received_at": "2026-12-19T15:25:52.836Z",
+        "value": {
+          "run": "run-r012",
+          "total": {
+            "totals": {
+              "requests": 103,
+              "failed": 0,
+              "input_tokens": 19529713,
+              "output_tokens": 129019,
+              "cache_read_tokens": 19006018,
+              "cache_write_tokens": 363791,
+              "reasoning_tokens": 2665,
+              "recorded_cost_micro_usd": 4068152,
+              "unpriced_tokens": 162964,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 560178,
+              "ttft_count": 95,
+              "duration_sum_ms": 1031193
+            },
+            "incomplete": false
+          },
+          "latest": {
+            "tokens_per_second_x10": 959,
+            "ttft_ms": 3659,
+            "input_tokens": 375600,
+            "cache_read_tokens": 354997
+          },
+          "average": {
+            "tokens_per_second_x10": 1342,
+            "ttft_ms": 5897
+          },
+          "measured": {
+            "tokens": 375600,
+            "source": "reported_input",
+            "local_time": "2026-12-20 00:25:26"
+          },
+          "wall_ms": 1127299,
+          "running": true
+        }
+      },
+      "attribution": {
+        "result": "ok",
+        "request_row": {
+          "requested_at": "2026-12-19T15:25:52.836Z",
+          "received_at": "2026-12-19T15:25:53.038Z",
+          "value": {
+            "run": "run-r012",
+            "thread": "thr-lane-a"
+          }
+        }
+      }
+    }
+  },
+  "usage": {
+    "today": {
+      "requested_at": "2026-12-19T15:25:53.038Z",
+      "received_at": "2026-12-19T15:25:54.370Z",
+      "value": {
+        "range": "today",
+        "from_day": "2026-12-20",
+        "to_day": "2026-12-20",
+        "totals": {
+          "requests": 286,
+          "failed": 1,
+          "input_tokens": 47149934,
+          "output_tokens": 373556,
+          "cache_read_tokens": 44719883,
+          "cache_write_tokens": 2055470,
+          "reasoning_tokens": 87515,
+          "recorded_cost_micro_usd": 26830019,
+          "unpriced_tokens": 259523,
+          "unreported_requests": 0,
+          "ttft_sum_ms": 1943983,
+          "ttft_count": 270,
+          "duration_sum_ms": 3535030,
+          "current": {
+            "cost_micro_usd": 26830019,
+            "approx_cost_micro_usd": 0,
+            "approx_requests": 0,
+            "unpriced_tokens": 259523,
+            "partial_requests": 0,
+            "priced_requests": 271
+          }
+        },
+        "days": [
+          {
+            "day": "2026-12-20",
+            "totals": {
+              "requests": 286,
+              "failed": 1,
+              "input_tokens": 47149934,
+              "output_tokens": 373556,
+              "cache_read_tokens": 44719883,
+              "cache_write_tokens": 2055470,
+              "reasoning_tokens": 87515,
+              "recorded_cost_micro_usd": 26830019,
+              "unpriced_tokens": 259523,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 1943983,
+              "ttft_count": 270,
+              "duration_sum_ms": 3535030,
+              "current": {
+                "cost_micro_usd": 26830019,
+                "approx_cost_micro_usd": 0,
+                "approx_requests": 0,
+                "unpriced_tokens": 259523,
+                "partial_requests": 0,
+                "priced_requests": 271
+              }
+            }
+          }
+        ],
+        "days_omitted": 0
+      }
+    },
+    "last_7_days": {
+      "requested_at": "2026-12-19T15:25:54.370Z",
+      "received_at": "2026-12-19T15:25:55.378Z",
+      "value": {
+        "range": "last7_days",
+        "from_day": "2026-12-14",
+        "to_day": "2026-12-20",
+        "totals": {
+          "requests": 118761,
+          "failed": 1455,
+          "input_tokens": 14847384468,
+          "output_tokens": 78317082,
+          "cache_read_tokens": 14154047489,
+          "cache_write_tokens": 217245675,
+          "reasoning_tokens": 15490617,
+          "recorded_cost_micro_usd": 7053435618,
+          "unpriced_tokens": 97201165,
+          "unreported_requests": 0,
+          "ttft_sum_ms": 671273759,
+          "ttft_count": 109908,
+          "duration_sum_ms": 1028938361,
+          "current": {
+            "cost_micro_usd": 7053610501,
+            "approx_cost_micro_usd": 0,
+            "approx_requests": 0,
+            "unpriced_tokens": 96934383,
+            "partial_requests": 0,
+            "priced_requests": 111553
+          }
+        },
+        "days": [
+          {
+            "day": "2026-12-14",
+            "totals": {
+              "requests": 9771,
+              "failed": 19,
+              "input_tokens": 1374759278,
+              "output_tokens": 5989000,
+              "cache_read_tokens": 1102950205,
+              "cache_write_tokens": 18901714,
+              "reasoning_tokens": 2208651,
+              "recorded_cost_micro_usd": 1341500825,
+              "unpriced_tokens": 654743,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 58372644,
+              "ttft_count": 9675,
+              "duration_sum_ms": 84644937,
+              "current": {
+                "cost_micro_usd": 1341500825,
+                "approx_cost_micro_usd": 0,
+                "approx_requests": 0,
+                "unpriced_tokens": 654743,
+                "partial_requests": 0,
+                "priced_requests": 9714
+              }
+            }
+          },
+          {
+            "day": "2026-12-15",
+            "totals": {
+              "requests": 26038,
+              "failed": 74,
+              "input_tokens": 3791417554,
+              "output_tokens": 15109682,
+              "cache_read_tokens": 3681508003,
+              "cache_write_tokens": 51118553,
+              "reasoning_tokens": 5816382,
+              "recorded_cost_micro_usd": 1232341897,
+              "unpriced_tokens": 7419299,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 163879960,
+              "ttft_count": 25461,
+              "duration_sum_ms": 234438767,
+              "current": {
+                "cost_micro_usd": 1232516780,
+                "approx_cost_micro_usd": 0,
+                "approx_requests": 0,
+                "unpriced_tokens": 7152517,
+                "partial_requests": 0,
+                "priced_requests": 25547
+              }
+            }
+          },
+          {
+            "day": "2026-12-16",
+            "totals": {
+              "requests": 4186,
+              "failed": 24,
+              "input_tokens": 564952706,
+              "output_tokens": 2865990,
+              "cache_read_tokens": 554480527,
+              "cache_write_tokens": 5588630,
+              "reasoning_tokens": 217746,
+              "recorded_cost_micro_usd": 198788953,
+              "unpriced_tokens": 0,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 30786988,
+              "ttft_count": 4164,
+              "duration_sum_ms": 39764142,
+              "current": {
+                "cost_micro_usd": 198788953,
+                "approx_cost_micro_usd": 0,
+                "approx_requests": 0,
+                "unpriced_tokens": 0,
+                "partial_requests": 0,
+                "priced_requests": 4186
+              }
+            }
+          },
+          {
+            "day": "2026-12-17",
+            "totals": {
+              "requests": 19289,
+              "failed": 1058,
+              "input_tokens": 2353989456,
+              "output_tokens": 12895894,
+              "cache_read_tokens": 2287802049,
+              "cache_write_tokens": 32286054,
+              "reasoning_tokens": 1192814,
+              "recorded_cost_micro_usd": 980587238,
+              "unpriced_tokens": 16129902,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 102145886,
+              "ttft_count": 16980,
+              "duration_sum_ms": 162549501,
+              "current": {
+                "cost_micro_usd": 980587238,
+                "approx_cost_micro_usd": 0,
+                "approx_requests": 0,
+                "unpriced_tokens": 16129902,
+                "partial_requests": 0,
+                "priced_requests": 18056
+              }
+            }
+          },
+          {
+            "day": "2026-12-18",
+            "totals": {
+              "requests": 26221,
+              "failed": 193,
+              "input_tokens": 2845455551,
+              "output_tokens": 16044300,
+              "cache_read_tokens": 2749730901,
+              "cache_write_tokens": 38571947,
+              "reasoning_tokens": 2735061,
+              "recorded_cost_micro_usd": 1526688116,
+              "unpriced_tokens": 31356616,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 144546158,
+              "ttft_count": 23559,
+              "duration_sum_ms": 219617523,
+              "current": {
+                "cost_micro_usd": 1526688116,
+                "approx_cost_micro_usd": 0,
+                "approx_requests": 0,
+                "unpriced_tokens": 31356616,
+                "partial_requests": 0,
+                "priced_requests": 23758
+              }
+            }
+          },
+          {
+            "day": "2026-12-19",
+            "totals": {
+              "requests": 32969,
+              "failed": 86,
+              "input_tokens": 3869387308,
+              "output_tokens": 25038530,
+              "cache_read_tokens": 3732583544,
+              "cache_write_tokens": 68723005,
+              "reasoning_tokens": 3232415,
+              "recorded_cost_micro_usd": 1746639977,
+              "unpriced_tokens": 41381082,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 169595793,
+              "ttft_count": 29798,
+              "duration_sum_ms": 284386113,
+              "current": {
+                "cost_micro_usd": 1746639977,
+                "approx_cost_micro_usd": 0,
+                "approx_requests": 0,
+                "unpriced_tokens": 41381082,
+                "partial_requests": 0,
+                "priced_requests": 30020
+              }
+            }
+          },
+          {
+            "day": "2026-12-20",
+            "totals": {
+              "requests": 287,
+              "failed": 1,
+              "input_tokens": 47422615,
+              "output_tokens": 373686,
+              "cache_read_tokens": 44992260,
+              "cache_write_tokens": 2055772,
+              "reasoning_tokens": 87548,
+              "recorded_cost_micro_usd": 26888612,
+              "unpriced_tokens": 259523,
+              "unreported_requests": 0,
+              "ttft_sum_ms": 1946330,
+              "ttft_count": 271,
+              "duration_sum_ms": 3537378,
+              "current": {
+                "cost_micro_usd": 26888612,
+                "approx_cost_micro_usd": 0,
+                "approx_requests": 0,
+                "unpriced_tokens": 259523,
+                "partial_requests": 0,
+                "priced_requests": 272
+              }
+            }
+          }
+        ],
+        "days_omitted": 0
+      }
+    }
+  },
+  "plans": {
+    "lane-a": {
+      "summary": {
+        "requested_at": "2026-12-19T15:25:55.378Z",
+        "received_at": "2026-12-19T15:25:55.378Z",
+        "value": {
+          "thread": "thr-lane-a",
+          "plan_id": "plan-lane-a",
+          "revision": "8",
+          "progress": {
+            "node_count": 6,
+            "leaf_count": 6,
+            "leaf_counts": {
+              "pending": 3,
+              "in_progress": 0,
+              "completed": 2,
+              "blocked": 1,
+              "interrupted": 0
+            },
+            "weighted_ppm": {
+              "pending": 500000,
+              "in_progress": 0,
+              "completed": 333333,
+              "blocked": 166666,
+              "interrupted": 0
+            }
+          },
+          "updated_at_unix_ms": 1797693739992
+        }
+      },
+      "tree": {
+        "requested_at": "2026-12-19T15:25:55.378Z",
+        "received_at": "2026-12-19T15:25:55.379Z",
+        "value": {
+          "revision": "8",
+          "progress": {
+            "node_count": 6,
+            "leaf_count": 6,
+            "leaf_counts": {
+              "pending": 3,
+              "in_progress": 0,
+              "completed": 2,
+              "blocked": 1,
+              "interrupted": 0
+            },
+            "weighted_ppm": {
+              "pending": 500000,
+              "in_progress": 0,
+              "completed": 333333,
+              "blocked": 166666,
+              "interrupted": 0
+            }
+          },
+          "nodes": [
+            {
+              "task_id": "t001",
+              "parent_id": null,
+              "position": 0,
+              "depth": 1,
+              "weight": 1,
+              "status": "completed",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 1000000,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t002",
+              "parent_id": null,
+              "position": 1,
+              "depth": 1,
+              "weight": 1,
+              "status": "completed",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 1000000,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t003",
+              "parent_id": null,
+              "position": 2,
+              "depth": 1,
+              "weight": 1,
+              "status": "blocked",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 1000000,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t004",
+              "parent_id": null,
+              "position": 3,
+              "depth": 1,
+              "weight": 1,
+              "status": "pending",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 1000000,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t005",
+              "parent_id": null,
+              "position": 4,
+              "depth": 1,
+              "weight": 1,
+              "status": "pending",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 1000000,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t006",
+              "parent_id": null,
+              "position": 5,
+              "depth": 1,
+              "weight": 1,
+              "status": "pending",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 1000000,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            }
+          ]
+        }
+      }
+    },
+    "lane-b": {
+      "summary": {
+        "requested_at": "2026-12-19T15:25:55.379Z",
+        "received_at": "2026-12-19T15:25:55.379Z",
+        "value": {
+          "thread": "thr-lane-b",
+          "plan_id": "plan-lane-b",
+          "revision": "8",
+          "progress": {
+            "node_count": 5,
+            "leaf_count": 5,
+            "leaf_counts": {
+              "pending": 1,
+              "in_progress": 1,
+              "completed": 2,
+              "blocked": 1,
+              "interrupted": 0
+            },
+            "weighted_ppm": {
+              "pending": 200000,
+              "in_progress": 200000,
+              "completed": 400000,
+              "blocked": 200000,
+              "interrupted": 0
+            }
+          },
+          "updated_at_unix_ms": 1797692826411
+        }
+      },
+      "tree": {
+        "requested_at": "2026-12-19T15:25:55.379Z",
+        "received_at": "2026-12-19T15:25:55.380Z",
+        "value": {
+          "revision": "8",
+          "progress": {
+            "node_count": 5,
+            "leaf_count": 5,
+            "leaf_counts": {
+              "pending": 1,
+              "in_progress": 1,
+              "completed": 2,
+              "blocked": 1,
+              "interrupted": 0
+            },
+            "weighted_ppm": {
+              "pending": 200000,
+              "in_progress": 200000,
+              "completed": 400000,
+              "blocked": 200000,
+              "interrupted": 0
+            }
+          },
+          "nodes": [
+            {
+              "task_id": "t001",
+              "parent_id": null,
+              "position": 0,
+              "depth": 1,
+              "weight": 1,
+              "status": "completed",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 1000000,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t002",
+              "parent_id": null,
+              "position": 1,
+              "depth": 1,
+              "weight": 1,
+              "status": "completed",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 1000000,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t003",
+              "parent_id": null,
+              "position": 2,
+              "depth": 1,
+              "weight": 1,
+              "status": "in_progress",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 1000000,
+                "completed": 0,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t004",
+              "parent_id": null,
+              "position": 3,
+              "depth": 1,
+              "weight": 1,
+              "status": "blocked",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 1000000,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t005",
+              "parent_id": null,
+              "position": 4,
+              "depth": 1,
+              "weight": 1,
+              "status": "pending",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 1000000,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            }
+          ]
+        }
+      }
+    },
+    "lead": {
+      "summary": {
+        "requested_at": "2026-12-19T15:25:55.380Z",
+        "received_at": "2026-12-19T15:25:55.380Z",
+        "value": {
+          "thread": "thr-lead",
+          "plan_id": "plan-lead",
+          "revision": "34",
+          "progress": {
+            "node_count": 8,
+            "leaf_count": 8,
+            "leaf_counts": {
+              "pending": 0,
+              "in_progress": 2,
+              "completed": 0,
+              "blocked": 6,
+              "interrupted": 0
+            },
+            "weighted_ppm": {
+              "pending": 0,
+              "in_progress": 250000,
+              "completed": 0,
+              "blocked": 750000,
+              "interrupted": 0
+            }
+          },
+          "updated_at_unix_ms": 1797693746367
+        }
+      },
+      "tree": {
+        "requested_at": "2026-12-19T15:25:55.380Z",
+        "received_at": "2026-12-19T15:25:55.381Z",
+        "value": {
+          "revision": "34",
+          "progress": {
+            "node_count": 8,
+            "leaf_count": 8,
+            "leaf_counts": {
+              "pending": 0,
+              "in_progress": 2,
+              "completed": 0,
+              "blocked": 6,
+              "interrupted": 0
+            },
+            "weighted_ppm": {
+              "pending": 0,
+              "in_progress": 250000,
+              "completed": 0,
+              "blocked": 750000,
+              "interrupted": 0
+            }
+          },
+          "nodes": [
+            {
+              "task_id": "t001",
+              "parent_id": null,
+              "position": 0,
+              "depth": 1,
+              "weight": 1,
+              "status": "blocked",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 1000000,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t002",
+              "parent_id": null,
+              "position": 1,
+              "depth": 1,
+              "weight": 1,
+              "status": "blocked",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 1000000,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t003",
+              "parent_id": null,
+              "position": 2,
+              "depth": 1,
+              "weight": 1,
+              "status": "blocked",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 1000000,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t004",
+              "parent_id": null,
+              "position": 3,
+              "depth": 1,
+              "weight": 1,
+              "status": "blocked",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 1000000,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t005",
+              "parent_id": null,
+              "position": 4,
+              "depth": 1,
+              "weight": 1,
+              "status": "in_progress",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 1000000,
+                "completed": 0,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t006",
+              "parent_id": null,
+              "position": 5,
+              "depth": 1,
+              "weight": 1,
+              "status": "in_progress",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 1000000,
+                "completed": 0,
+                "blocked": 0,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t007",
+              "parent_id": null,
+              "position": 6,
+              "depth": 1,
+              "weight": 1,
+              "status": "blocked",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 1000000,
+                "interrupted": 0
+              }
+            },
+            {
+              "task_id": "t008",
+              "parent_id": null,
+              "position": 7,
+              "depth": 1,
+              "weight": 1,
+              "status": "blocked",
+              "child_count": 0,
+              "progress_ppm": {
+                "pending": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "blocked": 1000000,
+                "interrupted": 0
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "selections": {
+    "cache_thread": "lead",
+    "plan_thread": "lead",
+    "candidates": [
+      {
+        "kind": "cache_thread",
+        "thread": "lane-a",
+        "accepted": false,
+        "reason": "satisfies the conditions, not chosen"
+      },
+      {
+        "kind": "cache_thread",
+        "thread": "lane-b",
+        "accepted": false,
+        "reason": "satisfies the conditions, not chosen"
+      },
+      {
+        "kind": "cache_thread",
+        "thread": "lead",
+        "accepted": true,
+        "reason": "satisfies the conditions"
+      },
+      {
+        "kind": "plan_thread",
+        "thread": "lane-a",
+        "accepted": false,
+        "reason": "satisfies the conditions, not chosen"
+      },
+      {
+        "kind": "plan_thread",
+        "thread": "lane-b",
+        "accepted": false,
+        "reason": "satisfies the conditions, not chosen"
+      },
+      {
+        "kind": "plan_thread",
+        "thread": "lead",
+        "accepted": true,
+        "reason": "satisfies the conditions"
+      }
+    ],
+    "excluded_runs": []
+  },
+  "plausibility": [
+    {
+      "check": "period: today.to_day == last_7_days.to_day",
+      "level": "pass",
+      "detail": "today to 2026-12-20, last 7 days to 2026-12-20"
+    },
+    {
+      "check": "period: today.requests <= last_7_days.requests",
+      "level": "pass",
+      "detail": "today 286 requests, last 7 days 118761"
+    },
+    {
+      "check": "thread lane-a latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 148403, input 150535"
+    },
+    {
+      "check": "thread lane-a latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1086"
+    },
+    {
+      "check": "thread lane-a latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1067"
+    },
+    {
+      "check": "thread lane-a average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "thread lane-a average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 986"
+    },
+    {
+      "check": "thread lane-a average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1887"
+    },
+    {
+      "check": "thread lane-b latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 145355, input 146344"
+    },
+    {
+      "check": "thread lane-b latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 204"
+    },
+    {
+      "check": "thread lane-b latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1137"
+    },
+    {
+      "check": "thread lane-b average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "thread lane-b average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1016"
+    },
+    {
+      "check": "thread lane-b average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1769"
+    },
+    {
+      "check": "thread lead latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 392990, input 394277"
+    },
+    {
+      "check": "thread lead latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 219"
+    },
+    {
+      "check": "thread lead latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 9123"
+    },
+    {
+      "check": "thread lead average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "thread lead average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 998"
+    },
+    {
+      "check": "thread lead average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 2621"
+    },
+    {
+      "check": "run r001 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 392990, input 394277"
+    },
+    {
+      "check": "run r001 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 219"
+    },
+    {
+      "check": "run r001 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 9123"
+    },
+    {
+      "check": "run r001 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r001 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 998"
+    },
+    {
+      "check": "run r001 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 2621"
+    },
+    {
+      "check": "run r002 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 148403, input 150535"
+    },
+    {
+      "check": "run r002 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1086"
+    },
+    {
+      "check": "run r002 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1067"
+    },
+    {
+      "check": "run r002 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r002 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 986"
+    },
+    {
+      "check": "run r002 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1887"
+    },
+    {
+      "check": "run r003 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 145355, input 146344"
+    },
+    {
+      "check": "run r003 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 204"
+    },
+    {
+      "check": "run r003 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1137"
+    },
+    {
+      "check": "run r003 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r003 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1016"
+    },
+    {
+      "check": "run r003 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1769"
+    },
+    {
+      "check": "run r004 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 320494, input 321211"
+    },
+    {
+      "check": "run r004 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 95"
+    },
+    {
+      "check": "run r004 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 2552"
+    },
+    {
+      "check": "run r004 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r004 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 853"
+    },
+    {
+      "check": "run r004 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 6296"
+    },
+    {
+      "check": "run r005 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 204351, input 207675"
+    },
+    {
+      "check": "run r005 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1490"
+    },
+    {
+      "check": "run r005 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 6805"
+    },
+    {
+      "check": "run r005 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r005 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1141"
+    },
+    {
+      "check": "run r005 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 6695"
+    },
+    {
+      "check": "run r006 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 125734, input 126709"
+    },
+    {
+      "check": "run r006 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 626"
+    },
+    {
+      "check": "run r006 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 13259"
+    },
+    {
+      "check": "run r006 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r006 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 199"
+    },
+    {
+      "check": "run r006 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 5529"
+    },
+    {
+      "check": "run r007 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 102446, input 104782"
+    },
+    {
+      "check": "run r007 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 579"
+    },
+    {
+      "check": "run r007 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 9966"
+    },
+    {
+      "check": "run r007 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r007 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 262"
+    },
+    {
+      "check": "run r007 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 6554"
+    },
+    {
+      "check": "run r008 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 10319, input 11174"
+    },
+    {
+      "check": "run r008 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 270"
+    },
+    {
+      "check": "run r008 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 1128"
+    },
+    {
+      "check": "run r008 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r008 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 668"
+    },
+    {
+      "check": "run r008 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 4062"
+    },
+    {
+      "check": "run r009 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 83488, input 84882"
+    },
+    {
+      "check": "run r009 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 687"
+    },
+    {
+      "check": "run r009 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 30769"
+    },
+    {
+      "check": "run r009 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r009 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 299"
+    },
+    {
+      "check": "run r009 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 5438"
+    },
+    {
+      "check": "run r010 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 115623, input 124747"
+    },
+    {
+      "check": "run r010 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1503"
+    },
+    {
+      "check": "run r010 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 38441"
+    },
+    {
+      "check": "run r010 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r010 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1280"
+    },
+    {
+      "check": "run r010 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 31904"
+    },
+    {
+      "check": "run r011 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 16279, input 17290"
+    },
+    {
+      "check": "run r011 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 235"
+    },
+    {
+      "check": "run r011 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 11155"
+    },
+    {
+      "check": "run r011 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r011 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 381"
+    },
+    {
+      "check": "run r011 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 6563"
+    },
+    {
+      "check": "run r012 latest: cache_read <= input",
+      "level": "pass",
+      "detail": "cache_read 354997, input 375600"
+    },
+    {
+      "check": "run r012 latest: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 959"
+    },
+    {
+      "check": "run r012 latest: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 3659"
+    },
+    {
+      "check": "run r012 average: cache_read <= input",
+      "level": "skipped",
+      "detail": "a value is missing"
+    },
+    {
+      "check": "run r012 average: 0 < tps <= 5000",
+      "level": "pass",
+      "detail": "tps_x10 1342"
+    },
+    {
+      "check": "run r012 average: ttft <= 600000 ms",
+      "level": "pass",
+      "detail": "ttft_ms 5897"
+    },
+    {
+      "check": "thread lane-a: wall >= each child wall",
+      "level": "pass",
+      "detail": "thread 8345510 ms, longest child 1127299 ms"
+    },
+    {
+      "check": "thread lane-a: cost >= sum of child costs",
+      "level": "pass",
+      "detail": "thread 74570272 micro-USD, children 10426019"
+    },
+    {
+      "check": "thread lane-b: wall >= each child wall",
+      "level": "pass",
+      "detail": "thread 9471014 ms, longest child 766798 ms"
+    },
+    {
+      "check": "thread lane-b: cost >= sum of child costs",
+      "level": "pass",
+      "detail": "thread 92456812 micro-USD, children 18312401"
+    },
+    {
+      "check": "thread lead: wall >= each child wall",
+      "level": "pass",
+      "detail": "thread 2095550 ms, longest child 982111 ms"
+    },
+    {
+      "check": "thread lead: cost >= sum of child costs",
+      "level": "pass",
+      "detail": "thread 34570410 micro-USD, children 11089263"
+    },
+    {
+      "check": "plan lead: tree revision equals summary revision, one page",
+      "level": "pass",
+      "detail": ""
+    }
+  ]
+}
