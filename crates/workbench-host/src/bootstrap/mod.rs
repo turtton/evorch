@@ -670,8 +670,17 @@ impl BootstrappedHost {
         // providers, so a provider applied later runs and is recovered with the same tools
         // (#1750). Its own sandbox is never probed: health needs no bwrap, and every run builds
         // its own sandbox and executor (`with_sandbox_root`) before its first request.
+        // Where that boundary cannot be assembled (no writable tool output directory, as in a
+        // build sandbox), no run could build one either, so the core starts without tools as it
+        // did before #1750 instead of refusing to start.
         let unprobed_sandbox = if config.providers.is_empty() && seams.is_none() {
-            Some(planned_bwrap()?)
+            match planned_bwrap() {
+                Ok(sandbox) => Some(sandbox),
+                Err(error) => {
+                    tracing::warn!(%error, "a core without providers starts without tools");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -687,7 +696,8 @@ impl BootstrappedHost {
                 sandbox.clone(),
             )?
         } else if config.providers.is_empty() {
-            // A test seam's fixed model is never replaced: no tools, no production sandbox.
+            // A test seam's fixed model is never replaced, or the unprobed sandbox above could
+            // not be assembled: no tools, no production sandbox.
             components::ExecutionComponents::unconfigured(
                 bus.clone(),
                 options.project_root.clone(),
