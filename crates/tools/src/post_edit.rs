@@ -1123,6 +1123,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_vendor = "apple",
+        ignore = "APFS refuses file names that are not UTF-8"
+    )]
     fn path_search_supports_spaces_symlinks_and_non_utf8_path_entries() {
         use std::os::unix::ffi::OsStringExt;
         let dir = tempfile::tempdir().unwrap();

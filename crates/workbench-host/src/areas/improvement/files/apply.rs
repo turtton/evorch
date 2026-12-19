@@ -32,7 +32,7 @@ use sandbox::boundary::PathAccess;
 use sandbox::pinned::TargetSelection;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, fsync, openat, unlinkat};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use rustix::fs::{RenameFlags, renameat_with};
 use storage::file_proposals::{FileEditRange, apply_edits, content_hash};
 
@@ -171,12 +171,12 @@ pub(super) struct Hooks<'a> {
 
 type Exchange<'a> = &'a dyn Fn(&OwnedFd, &str, &str) -> rustix::io::Result<()>;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn exchange_names(dir: &OwnedFd, one: &str, other: &str) -> rustix::io::Result<()> {
     renameat_with(dir, one, dir, other, RenameFlags::EXCHANGE)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn exchange_names(_: &OwnedFd, _: &str, _: &str) -> rustix::io::Result<()> {
     Err(rustix::io::Errno::NOSYS)
 }

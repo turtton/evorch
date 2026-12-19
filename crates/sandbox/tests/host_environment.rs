@@ -46,6 +46,10 @@ fn output(sandbox: &dyn Sandbox, spec: CommandSpec) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "APFS refuses file names that are not UTF-8"
+)]
 fn host_environment_policy_preserves_native_values_and_explicit_overrides() {
     if std::env::var_os("EVORCH_ENV_FIXTURE_CHILD").is_none() {
         let temp = tempfile::tempdir().unwrap();

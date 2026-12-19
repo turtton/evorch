@@ -1592,6 +1592,10 @@ fn a_start_without_what_it_needs_is_refused() {
 // Given: a sheet that cannot be written (a full disk)
 // Then: nothing is sent: a send that cannot be put on the sheet first is not made
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Claude Agent SDK provider runs on Linux only"
+)]
 async fn a_sheet_that_cannot_be_written_means_no_send() {
     let rig = Rig::new();
     let full = std::fs::OpenOptions::new()

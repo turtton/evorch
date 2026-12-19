@@ -61,7 +61,12 @@ async fn pty_uses_default_cwd_when_argument_is_absent() {
         .await
         .expect("PTY pwd");
     // Then: the PTY does not fall back to the process cwd.
-    let normalized = result.content.replace("\r\n", "\n");
+    let normalized = result
+        .content
+        .replace("\r\n", "\n")
+        // Apple terminals echo the end of input the dropped writer sends as `^D`
+        // and two backspaces that put the cursor back over it.
+        .replace("^D\u{8}\u{8}", "");
     assert_eq!(
         normalized
             .strip_prefix("exit_code: 0\n")

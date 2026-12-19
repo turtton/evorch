@@ -293,6 +293,10 @@ fn notices(request: &Value, directory: &Path) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn cold_sweep_notifies_each_restored_run_once_and_shared_root_never_claims_a_loss() {
     for shared_root in [false, true] {
         let f = Fixture::new();

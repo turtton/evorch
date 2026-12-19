@@ -745,6 +745,10 @@ fn assert_all_reaped(ledger: &SpawnLedger, registered: u64) {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn an_answer_of_exactly_the_limit_is_read_and_one_byte_more_is_refused() {
     for (extra, accepted) in [(0, true), (1, false)] {
         let fake = FakeGh::owned();
@@ -769,6 +773,10 @@ async fn an_answer_of_exactly_the_limit_is_read_and_one_byte_more_is_refused() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn standard_error_is_not_read_and_cannot_stall_or_change_the_answer() {
     let fake = FakeGh::owned();
     fake.set_mode(1, "head -c 300000 /dev/zero >&2");
@@ -787,6 +795,10 @@ async fn standard_error_is_not_read_and_cannot_stall_or_change_the_answer() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn failures_of_the_probe_are_waited_for_before_they_are_reported() {
     // A failing exit, an answer that is too long after the child is already gone, and a
     // launch that cannot start.
@@ -833,6 +845,10 @@ async fn failures_of_the_probe_are_waited_for_before_they_are_reported() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn no_ledger_a_closed_fence_or_an_expired_deadline_start_nothing() {
     let fake = FakeGh::owned();
     let launch = probe_launch(&fake);
@@ -884,6 +900,10 @@ fn a_probe_that_cannot_be_confirmed_reaped_is_never_reported_as_an_ordinary_fail
 }
 
 #[tokio::test(start_paused = true)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn the_deadline_is_shared_by_both_calls_and_is_not_restarted() {
     let _clock = paused_process_clock::hold();
     let fake = FakeGh::owned();
@@ -909,6 +929,10 @@ async fn the_deadline_is_shared_by_both_calls_and_is_not_restarted() {
 }
 
 #[tokio::test(start_paused = true)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn a_probe_still_running_at_the_deadline_is_not_used() {
     let _clock = paused_process_clock::hold();
     let fake = FakeGh::owned();
@@ -1094,6 +1118,10 @@ fn expect_gate(decision: PinnedDecision) -> (EscalationDecision, Option<&'static
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn an_owned_repository_runs_the_fixed_argv_without_asking_the_model() {
     let runner = ScriptedRunner::owned();
     let w = world(vec![], runner.clone(), &[("PATH", "/unused")]).await;
@@ -1121,6 +1149,10 @@ async fn an_owned_repository_runs_the_fixed_argv_without_asking_the_model() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn one_environment_serves_both_checks_and_the_run() {
     let runner = ScriptedRunner::owned();
     let w = world(vec![], runner.clone(), &[("OR_SENT", "sentinel")]).await;
@@ -1135,6 +1167,10 @@ async fn one_environment_serves_both_checks_and_the_run() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn environment_values_never_reach_debug_output_or_diagnostics() {
     let sentinel = "OR_SENTINEL_VALUE_7f3a";
     let runner = ScriptedRunner::owned();
@@ -1165,6 +1201,10 @@ async fn environment_values_never_reach_debug_output_or_diagnostics() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn a_probe_that_fails_sends_the_call_to_the_normal_review() {
     for answers in [
         vec![Err(Unavailable::Exit)],
@@ -1251,6 +1291,10 @@ async fn a_suspended_run_is_not_probed_and_stays_suspended() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn a_suspension_that_begins_during_the_probe_wins() {
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let runner = ScriptedRunner::holding(
@@ -1278,6 +1322,10 @@ async fn a_suspension_that_begins_during_the_probe_wins() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn settings_that_change_during_the_probe_void_the_answer() {
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let runner = ScriptedRunner::holding(
@@ -1303,6 +1351,10 @@ async fn settings_that_change_during_the_probe_void_the_answer() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn a_review_prompt_that_changes_during_the_probe_voids_the_answer() {
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let runner = ScriptedRunner::holding(
@@ -1328,6 +1380,10 @@ async fn a_review_prompt_that_changes_during_the_probe_voids_the_answer() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn a_review_prompt_that_was_already_in_effect_does_not_narrow_the_pass() {
     let w = world(vec![deny()], ScriptedRunner::owned(), &[]).await;
     w.runtime
@@ -1339,6 +1395,10 @@ async fn a_review_prompt_that_was_already_in_effect_does_not_narrow_the_pass() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn the_repository_hint_goes_only_with_a_final_refusal_of_an_unnamed_repository() {
     const UNNAMED: &str = "gh issue create --title t --body b";
     // The reviewer refuses, or the review fails (an empty script has no answer to give).
@@ -1390,6 +1450,10 @@ async fn the_repository_hint_goes_only_with_a_final_refusal_of_an_unnamed_reposi
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn the_pass_leaves_the_denial_streak_alone() {
     let w = world(vec![], ScriptedRunner::owned(), &[]).await;
     let run_id: RunId = w.ctx.run_id.parse().expect("run id");
@@ -1405,6 +1469,10 @@ async fn the_pass_leaves_the_denial_streak_alone() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn every_start_of_a_pinned_run_sees_the_same_raw_environment() {
     let raw = OsString::from_vec(vec![b'a', 0xff, b'b']);
     let env = Arc::new(FixedEnv {

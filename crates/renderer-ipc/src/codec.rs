@@ -232,14 +232,26 @@ pub fn read_message_with(
     }
     // The first byte arrived, so a timeout from here on means a stalled
     // message and the channel can no longer be framed.
-    stream
-        .set_read_timeout(Some(message_timeout.max(Duration::from_millis(1))))
+    set_read_timeout(stream, Some(message_timeout.max(Duration::from_millis(1))))
         .map_err(|e| classify(&e, true))?;
     let result = read_rest(&mut reader, &mut head, limits, admit);
-    let restore = stream.set_read_timeout(idle);
+    let restore = set_read_timeout(stream, idle);
     let (kind, meta, body) = result?;
     restore.map_err(|e| classify(&e, true))?;
     Ok(Message { kind, meta, body })
+}
+
+/// Apple systems refuse socket options with `EINVAL` once both directions of
+/// the socket are shut down, which is what a peer that wrote a message and
+/// closed leaves behind. No more bytes can arrive on such a socket, so a read
+/// returns what is buffered and then end of stream without blocking, and the
+/// timeout has nothing left to bound.
+fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    match stream.set_read_timeout(timeout) {
+        #[cfg(target_vendor = "apple")]
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        result => result,
+    }
 }
 
 fn read_rest(

@@ -873,6 +873,10 @@ context_window_tokens = 1000000
     dir
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_missing_predecessor_tool_evidence_never_activates_or_publishes_bindings() {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![ScriptedResponse::text_stream(
         "before",
@@ -900,6 +904,10 @@ async fn startup_missing_predecessor_tool_evidence_never_activates_or_publishes_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_same_build_tools_difference_is_needs_attention_without_provider_admission() {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![ScriptedResponse::text_stream(
         "before",
@@ -927,6 +935,10 @@ async fn startup_same_build_tools_difference_is_needs_attention_without_provider
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_recovery_binds_the_captured_root_before_ordinary_send() {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
         ScriptedResponse::text_stream("before", "mock-model", ["Waiting"]),
@@ -953,10 +965,18 @@ async fn startup_recovery_binds_the_captured_root_before_ordinary_send() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_process_cache_preserves_wire_prefix_after_planned_adoption() {
     process_cache_with_catalog_location(false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_default_project_recovers_from_xdg_cache_only() {
     process_cache_with_catalog_location(true).await;
 }
@@ -1043,6 +1063,10 @@ async fn process_cache_with_catalog_location(xdg_only: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_recovery_of_a_conversation_from_before_the_artifact_tool_gets_one_tools_only_boundary()
  {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
@@ -1101,14 +1125,26 @@ async fn startup_recovery_of_a_conversation_from_before_the_artifact_tool_gets_o
     assert_append_only(CacheProtocol::OpenAi, &requests[1], &requests[2]).unwrap();
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_prepared_process_crash_quarantines_the_reserved_claim() {
     crash_boundary("prepared", "Prepared", false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_before_activation_ack_crash_quarantines_without_retry() {
     crash_boundary("before_ack", "BeforeFullAck", false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_after_activation_ack_crash_is_completed_without_replay() {
     crash_boundary("after_ack", "AfterFullAck", true).await;
 }
@@ -1196,6 +1232,10 @@ async fn crash_boundary(mode: &str, boundary: &str, activated: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_cold_unexecuted_and_corrupt_claims_quarantine_without_release_or_replay() {
     for corruption in ["settings", "claim", "restart"] {
         let mock =
@@ -1267,6 +1307,10 @@ async fn startup_cold_unexecuted_and_corrupt_claims_quarantine_without_release_o
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_wait_and_delegate_wait_restore_the_captured_tool_continuation() {
     for kind in ["wait", "delegate"] {
         let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![]);
@@ -1305,6 +1349,10 @@ async fn startup_wait_and_delegate_wait_restore_the_captured_tool_continuation()
     }
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_question_is_durable_across_capture_kill_and_new_process_answer() {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
         ScriptedResponse::text_stream("before", "mock-model", ["Waiting"]),
@@ -1328,6 +1376,10 @@ async fn startup_question_is_durable_across_capture_kill_and_new_process_answer(
     assert_append_only(CacheProtocol::OpenAi, &chat[0].body, &chat[1].body).unwrap();
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_orphan_seed_starts_once_without_process_ownership() {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
         ScriptedResponse::text_stream("before", "mock-model", ["Waiting"]),
@@ -1441,14 +1493,26 @@ async fn catalog_outage(fetch_fails: bool) {
     }
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_missing_catalog_cache_holds_prepared_and_recovers_unrelated_lane() {
     catalog_outage(false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_catalog_fetch_failure_holds_graph_and_recovers_unrelated_lane() {
     catalog_outage(true).await;
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_catalog_outage_without_graphs_does_not_prevent_core_boot() {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![]);
     let dir = fixture(&mock);
@@ -1465,6 +1529,10 @@ async fn startup_catalog_outage_without_graphs_does_not_prevent_core_boot() {
     assert!(!proxy.received_requests().await.unwrap().is_empty());
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_same_process_ack_loss_cleans_only_for_explicit_manual_continue() {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
         ScriptedResponse::text_stream("before", "mock-model", ["Waiting"]),
@@ -1503,11 +1571,19 @@ async fn startup_same_process_ack_loss_cleans_only_for_explicit_manual_continue(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_cold_captured_graph_never_adopts_or_calls_the_provider() {
     cold_quarantines_capture(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_cold_ignores_even_a_complete_clean_stop_seal() {
     cold_quarantines_capture(true).await;
 }

@@ -1144,8 +1144,17 @@ async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releas
 
     // Releasing the clock lets the supervisor stop and reap them.
     release_clock.send(true).unwrap();
-    let mut rest = Vec::new();
-    alive.read_to_end(&mut rest).await.unwrap();
+    assert!(alive.buffer().is_empty());
+    // A blocking read: kqueue does not wake a FIFO reader when its last writer
+    // closes, so on Apple systems Tokio would wait on the end forever.
+    let alive = alive.into_inner().into_blocking_fd().unwrap();
+    let rest = tokio::task::spawn_blocking(move || {
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut std::fs::File::from(alive), &mut rest).map(|_| rest)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert!(rest.is_empty());
     h.assert_released().await;
     ledger.reap_all_children().await.unwrap();

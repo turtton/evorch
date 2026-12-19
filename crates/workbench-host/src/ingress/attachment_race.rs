@@ -248,6 +248,10 @@ fn archive_and_commit_serialize_across_processes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_cleanup_rechecks_archive_after_restore_and_new_send() {
     let temp = tempfile::tempdir().unwrap();
     let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -327,6 +331,10 @@ fn send(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn unarchive_new_attachment_and_withdrawn_reupload_reach_runtime_read() {
     for withdraw in [false, true] {
         let temp = tempfile::tempdir().unwrap();

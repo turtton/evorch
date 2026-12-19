@@ -241,6 +241,10 @@ fn candidates(root: &std::path::Path) -> Vec<storage::improvement::ImprovementCa
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn headless_boot_runs_learning_evaluation_and_crash_intake_then_drains() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path();
@@ -308,6 +312,10 @@ async fn headless_boot_runs_learning_evaluation_and_crash_intake_then_drains() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn the_core_collects_each_diagnostic_once_for_its_own_work_only() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path();
@@ -370,6 +378,10 @@ async fn the_core_collects_each_diagnostic_once_for_its_own_work_only() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn partial_startup_failure_releases_services_and_database_collector_lease() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path();
@@ -403,6 +415,10 @@ async fn disabled_learning_evidence_path_is_inert_and_repeated_shutdown_drains()
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn evaluation_host_reload_uses_strict_saved_configuration() {
     use eval::evaluator::EvaluatorHost;
     let dir = test_socket_dir::SplitDir::new();
@@ -415,6 +431,10 @@ async fn evaluation_host_reload_uses_strict_saved_configuration() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn shutdown_drains_an_inflight_lesson_review_before_collector_and_lease_release() {
     let dir = test_socket_dir::SplitDir::new();
     write_config(dir.path());
@@ -489,6 +509,10 @@ fn learning_factory_with_writer(
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn review_m4_halted_writer_drain_preserves_spool_for_next_healthy_host() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path();
@@ -650,6 +674,10 @@ impl AgentModel for LateLaneAdmission {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn review_m6_late_lane_root_is_stopped_by_the_drain_while_the_observer_runs() {
     use super::services::ServicePhase;
     let dir = test_socket_dir::SplitDir::new();
@@ -891,6 +919,10 @@ fn close_boundary(
 /// new subscription and the other thread read the stored state, a failed job is shown as
 /// failed, and no issue reporting is touched whatever the reporting mode.
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_boundary_pass_reports_its_stages_through_the_cores_events_and_never_reports_an_issue() {
     use workbench_protocol::events::{Subscribe, SubscriptionScope};
     use workbench_protocol::namespaces::execution::LearningStage;

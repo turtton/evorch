@@ -28,6 +28,7 @@ fn euid() -> String {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a planned restart needs Linux")]
 async fn cancel_and_status_overtake_a_held_general_request_on_the_same_connection() {
     // Given: one connection whose general restart request is parked on its audit ACK.
     let mut core = Core::start(true).await;
@@ -94,6 +95,7 @@ async fn cancel_and_status_overtake_a_held_general_request_on_the_same_connectio
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn a_peer_uid_verified_local_connection_is_a_human_desktop_or_cli_administrator() {
     let mut core = Core::start(true).await;
     for (name, claimed, surface) in [
@@ -311,6 +313,7 @@ async fn unverified_agent_system_and_core_health_paths_cannot_administer() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a planned restart needs Linux")]
 async fn a_request_whose_connection_ended_loses_its_proof_before_any_effect() {
     // Given: a general request parked on its audit ACK.
     let mut core = Core::start(true).await;
@@ -436,6 +439,7 @@ async fn without_a_registered_leaf_every_management_request_is_unsupported_befor
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn projection_cursor_invalidation_does_not_invalidate_management_cas() {
     let mut core = Core::start(true).await;
     core.host.lock().unwrap().projection().invalidate();

@@ -35,6 +35,9 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tokio = { workspace = true, features = ["signal"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 process-guard = { path = "../process-guard" }
 secret-service = { version = "5.2", default-features = false, features = ["rt-tokio-crypto-rust"], optional = true }

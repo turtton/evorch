@@ -93,6 +93,10 @@ async fn reload(core: &BootstrappedHost, name: &str) -> OperationState {
 //       are all unchanged; once only P2's file is repaired the reload succeeds and the mode,
 //       the limit and the count follow the new configuration
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_reload_that_fails_after_a_replacement_changes_neither_the_mode_nor_the_limit() {
     unsafe { std::env::set_var(KEY_VARIABLE, "fixture-key") };
     let project = cache::Project::new();

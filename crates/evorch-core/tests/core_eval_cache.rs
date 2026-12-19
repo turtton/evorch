@@ -397,6 +397,10 @@ fn provider_drained(provider: &StreamingMockOpenAi) {
 /// The production composition of the core wires the evaluation area: a job it
 /// is asked for ends with its own reason instead of being refused as unsupported.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_bootstrapped_core_runs_an_evaluation_job_and_names_why_it_failed() {
     let project = cache::Project::new();
     let root = project.root().canonicalize().unwrap();
@@ -789,6 +793,10 @@ async fn a_report_job_that_fails_partway_names_the_reports_it_wrote() {
 /// database of its own configuration directory; nothing but the command
 /// reaches it from the client.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_real_core_process_fails_a_preflight_without_inference() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::Stdio;
@@ -1135,11 +1143,19 @@ async fn a_signalled_client_stops_only_its_own_job(signal: rustix::process::Sign
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_client_interrupted_by_sigint_stops_only_its_own_job() {
     a_signalled_client_stops_only_its_own_job(rustix::process::Signal::INT).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_client_killed_by_sigkill_stops_only_its_own_job() {
     a_signalled_client_stops_only_its_own_job(rustix::process::Signal::KILL).await;
 }

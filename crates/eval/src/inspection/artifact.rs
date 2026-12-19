@@ -234,6 +234,7 @@ impl Dir {
 
     /// `name` inside this directory as a path through the descriptor, so SQLite finds the side
     /// files of a database next to the file that was checked.
+    #[cfg(not(target_vendor = "apple"))]
     pub(super) fn pinned_child(&self, name: &str) -> PathBuf {
         use std::os::fd::AsRawFd;
         let prefix = if cfg!(target_os = "linux") {
@@ -242,6 +243,19 @@ impl Dir {
             "/dev/fd"
         };
         PathBuf::from(format!("{prefix}/{}/{name}", self.fd.as_raw_fd()))
+    }
+
+    /// Apple's `/dev/fd` cannot be walked into, so the child is named below
+    /// the path the kernel reports for the open directory now, which still
+    /// follows the directory if it was moved after it was opened.
+    #[cfg(target_vendor = "apple")]
+    pub(super) fn pinned_child(&self, name: &str) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = rustix::fs::getpath(&self.fd).map_or_else(
+            |_| self.path.clone(),
+            |path| PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())),
+        );
+        directory.join(name)
     }
 
     pub(super) fn join(&self, name: &str) -> PathBuf {

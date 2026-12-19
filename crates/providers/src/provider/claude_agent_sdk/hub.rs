@@ -2657,6 +2657,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn a_dead_cores_session_copies_are_removed_and_a_live_one_is_left() {
         let base = tempfile::tempdir().unwrap();
         // pid 0 is never a process; the parent of this test process is alive.

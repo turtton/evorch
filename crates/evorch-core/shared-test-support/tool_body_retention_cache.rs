@@ -215,6 +215,10 @@ tool_body_delete_after_days = 7
     config
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn tool_body_retention_reopen_resume_preserves_wire_prefix_and_provider_history() {
     let root = test_socket_dir::SplitDir::new();
     let body_path = root.path().join("long-tool-body.txt");
@@ -456,6 +460,10 @@ fn tool_payload_bytes(path: &std::path::Path) -> i64 {
         .unwrap()
 }
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn tool_body_retention_archived_inline_bodies_preserve_provider_history_and_wire_prefix() {
     let root = test_socket_dir::SplitDir::new();
     let body_path = root.path().join("short-tool-body.txt");

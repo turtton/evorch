@@ -755,6 +755,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn the_real_proc_shows_the_nspid_of_a_process() {
         let own = std::process::id();
         let ns = LinuxProc
@@ -1099,6 +1103,10 @@ mod tests {
     /// A fixture that fails (an assertion, an unwind) while its anonymous descendant lives:
     /// its drop must leave nothing behind, seen from outside by the same PID and start time.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     async fn a_fixture_that_fails_while_its_descendant_lives_leaves_nothing_behind() {
         let (fixture, descendant) = Fixture::start();
         let leader = TreeWatch::identify(&LinuxProc, fixture.leader_pid()).unwrap();
@@ -1132,6 +1140,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn the_real_proc_tells_present_absent_and_a_reused_start_apart() {
         let own = std::process::id();
         let stat = LinuxProc.stat(own).unwrap().expect("this process exists");
@@ -1157,6 +1169,10 @@ mod tests {
     /// It outlives its leader, is reported until the test closes the pipe it waits on, and
     /// only then is the tree confirmed gone.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     async fn a_real_anonymous_descendant_outlives_its_leader_and_is_reported_until_it_exits() {
         let (mut fixture, descendant) = Fixture::start();
         let leader = TreeWatch::identify(&LinuxProc, fixture.leader_pid()).unwrap();

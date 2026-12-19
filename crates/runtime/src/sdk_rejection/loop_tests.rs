@@ -461,6 +461,7 @@ async fn a_release_that_cannot_be_armed_is_not_sent() {
 // Then: it allows the release until then and never afterwards, whichever of them came, and the run
 //       ends with the saved history still ending in the pair
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a clean stop needs Linux")]
 async fn the_fence_follows_stop_cancel_and_clean_retirement() {
     enum Stop {
         Operator,

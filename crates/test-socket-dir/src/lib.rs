@@ -20,7 +20,13 @@ pub const BASE_DIR_ENV: &str = "EVORCH_TEST_SOCKET_DIR";
 
 /// Base directory used when [`BASE_DIR_ENV`] is unset. `XDG_RUNTIME_DIR` is
 /// deliberately not consulted: it is neither short nor present everywhere.
-pub const DEFAULT_BASE_DIR: &str = "/tmp";
+pub const DEFAULT_BASE_DIR: &str = if cfg!(target_vendor = "apple") {
+    // `/tmp` is a link to this on Apple systems; code under test resolves
+    // paths, so the fixture must hand out the resolved form to compare with.
+    "/private/tmp"
+} else {
+    "/tmp"
+};
 
 /// Bytes a socket path must stay below: `sizeof(sockaddr_un.sun_path)`,
 /// which includes the terminating NUL.
