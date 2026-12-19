@@ -143,6 +143,7 @@ fn binding(session: &str, pending: &[&str]) -> Binding {
     Binding {
         awaiting: None,
         in_flight: None,
+        catalog_evidence: None,
         format: store::BINDING_FORMAT,
         run_id: "run-1".into(),
         profile: "sdk".into(),

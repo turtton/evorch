@@ -874,6 +874,14 @@ pub(super) struct RunSession {
     /// A normal turn was written durably as about to be sent (see [`Self::begin_turn`]) and its
     /// answer has not been saved since. Only a successful save clears it.
     pub in_flight: Option<super::store::InFlight>,
+    /// The runtime's evidence of the tool catalog this live session was last sent. It starts
+    /// empty for every session, however it was opened (never read from the record it resumed),
+    /// and is set only by [`attach_catalog_evidence`] after one of this session's own requests
+    /// was answered. Every save of the record writes exactly this.
+    pub evidence: Option<super::store::CatalogEvidence>,
+    /// A credential was found in the evidence of this session: it records none for as long as
+    /// the session lives.
+    pub evidence_blocked: bool,
     /// The session took the run over by completing a boundary that stopped the run's earlier
     /// session (see [`intent::stopped`]). In memory only: its first request goes to this session
     /// as it is, and a request for another target is refused instead of moving the session.
@@ -926,6 +934,8 @@ impl RunSession {
             unsent: None,
             started: None,
             in_flight: None,
+            evidence: None,
+            evidence_blocked: false,
             restaged: false,
             held: None,
             keep_copy: false,
@@ -1007,7 +1017,20 @@ impl RunSession {
             home: self.adopted.then(|| identity.session_id.clone()),
             awaiting: self.unsent.clone().or_else(|| self.started.clone()),
             in_flight: self.in_flight.clone(),
+            catalog_evidence: self.evidence.clone(),
         }
+    }
+
+    /// Whether evidence of the catalog `catalog_digest`, made under `key`, is wanted of this
+    /// session: it was sent that catalog, no credential was found in what it recorded before,
+    /// and it records no evidence made under that key yet.
+    fn wants_evidence(&self, catalog_digest: &str, key: &str) -> bool {
+        self.identity.catalog_digest == catalog_digest
+            && !self.evidence_blocked
+            && self
+                .evidence
+                .as_ref()
+                .is_none_or(|evidence| evidence.key != key)
     }
 
     /// The start of a normal turn of a session with a confirmed SDK position: the record is made
@@ -2039,6 +2062,146 @@ pub fn acknowledge_first_response(
             tracing::warn!(%run_id, %error, "could not acknowledge the saved first Claude Agent SDK response")
         }
     }
+}
+
+/// The runtime's record of the tool catalog a request it sent was made with, for
+/// [`attach_catalog_evidence`]. The runtime owns what `body` means; the provider only keeps it
+/// next to the session's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogEvidenceInput {
+    /// [`crate::provider::claude_agent_sdk::effective_catalog_digest`] of the catalog sent.
+    pub catalog_digest: String,
+    /// What the body was made under; the same key needs no new evidence.
+    pub key: String,
+    pub body: serde_json::Value,
+}
+
+/// What [`attach_catalog_evidence`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceAttached {
+    /// The record now holds the evidence.
+    Saved,
+    /// The run has no idle session that was sent that catalog and wants this evidence: nothing
+    /// was written.
+    NotWanted,
+    /// A credential was found in the evidence: none is kept, an earlier one is gone, and the
+    /// session records none from now on.
+    Credential,
+    /// The record could not be written: the session's evidence is what it was.
+    NotSaved,
+}
+
+/// What a stopped core's record of `run_id` holds as catalog evidence, for a runtime that
+/// restores the run without an activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedCatalogEvidence {
+    /// A digest of the whole record the evidence was read from: handed back with the claim
+    /// derived from it, so that the claim holds only for that record.
+    pub token: String,
+    /// The effective catalog digest of the session the record names (and of the evidence).
+    pub catalog_digest: String,
+    pub key: String,
+    pub body: serde_json::Value,
+}
+
+/// Whether the idle session of `run_id` was sent the catalog `catalog_digest` and wants evidence
+/// made under `key` for it. Looked at between requests of the run.
+#[must_use]
+pub fn catalog_evidence_wanted(run_id: &str, catalog_digest: &str, key: &str) -> bool {
+    let mut slots = table();
+    let Some(Slot::Idle(session)) = slots.as_mut().and_then(|slots| slots.get_mut(run_id)) else {
+        return false;
+    };
+    session.wants_evidence(catalog_digest, key)
+}
+
+/// The runtime that sent a request of `run_id` and had it answered hands in its record of the
+/// catalog the request carried. It is written into the run's record only for the live session
+/// that was sent that catalog, so a session that was opened from an older record never holds
+/// evidence it did not make. A credential in the evidence is never written.
+#[must_use]
+pub fn attach_catalog_evidence(run_id: &str, input: CatalogEvidenceInput) -> EvidenceAttached {
+    let evidence = super::store::CatalogEvidence {
+        catalog_digest: input.catalog_digest,
+        key: input.key,
+        body: input.body,
+    };
+    // The check runs before the table is locked, and what it found is acted on under the lock,
+    // once the session is known to want this evidence.
+    let credential = evidence_holds_credential(&evidence);
+    let mut slots = table();
+    let Some(Slot::Idle(session)) = slots.as_mut().and_then(|slots| slots.get_mut(run_id)) else {
+        return EvidenceAttached::NotWanted;
+    };
+    if !session.wants_evidence(&evidence.catalog_digest, &evidence.key) {
+        return EvidenceAttached::NotWanted;
+    }
+    if credential {
+        session.evidence = None;
+        session.evidence_blocked = true;
+        let binding = session.binding(std::process::id());
+        if let Err(error) = session.record_dir().write(&binding) {
+            tracing::warn!(%run_id, %error, "could not drop the catalog evidence of a Claude Agent SDK session record");
+        }
+        tracing::warn!(%run_id, "the catalog evidence held a credential: none is recorded for this session");
+        return EvidenceAttached::Credential;
+    }
+    #[cfg(feature = "live-test-endpoints")]
+    if super::catalog_evidence_save_fails() {
+        return EvidenceAttached::NotSaved;
+    }
+    let mut binding = session.binding(std::process::id());
+    binding.catalog_evidence = Some(evidence.clone());
+    match session.record_dir().write(&binding) {
+        Ok(()) => {
+            session.evidence = Some(evidence);
+            EvidenceAttached::Saved
+        }
+        Err(error) => {
+            tracing::warn!(%run_id, %error, "could not record the catalog evidence of a Claude Agent SDK session");
+            EvidenceAttached::NotSaved
+        }
+    }
+}
+
+/// Whether anything of `evidence` is a credential, by the check a saved run's record is held to.
+fn evidence_holds_credential(evidence: &super::store::CatalogEvidence) -> bool {
+    let mut value = serde_json::to_value(evidence).unwrap_or(serde_json::Value::Null);
+    secret_guard::SecretRedactor::from_env().redact_json(&mut value) != 0
+}
+
+/// The catalog evidence a stopped core left in the record of `run_id`, when the record is that
+/// of a confirmed turn: a confirmed SDK position, no unanswered call, no boundary or turn
+/// outstanding, and the evidence made for the very catalog the record names. `None` for
+/// anything else, a record that cannot be read included (the request itself judges it). Nothing
+/// is changed.
+///
+/// # Errors
+/// The host services are not installed.
+pub fn saved_catalog_evidence(run_id: &str) -> Result<Option<SavedCatalogEvidence>, String> {
+    let host = host_services().ok_or_else(|| {
+        "the core has not installed its process ledger and session directory".to_owned()
+    })?;
+    let Ok(Some(binding)) = host.run_dir(run_id).read() else {
+        return Ok(None);
+    };
+    let confirmed = binding.sdk.is_some()
+        && binding.pending.is_empty()
+        && binding.awaiting.is_none()
+        && binding.in_flight.is_none();
+    let Some(evidence) = binding
+        .catalog_evidence
+        .clone()
+        .filter(|evidence| confirmed && evidence.catalog_digest == binding.catalog_digest)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SavedCatalogEvidence {
+        token: binding.token(),
+        catalog_digest: evidence.catalog_digest,
+        key: evidence.key,
+        body: evidence.body,
+    }))
 }
 
 /// The run's thread was deleted: as [`release_run`], and nothing of the run stays. Nothing is

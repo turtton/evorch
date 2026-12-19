@@ -44,6 +44,7 @@ mod recovery_fixture;
 mod recovery_graph;
 mod restart_handoff;
 mod restart_transaction;
+mod restored_catalog;
 pub(crate) use host_prompt::HostPrompt;
 pub use host_prompt::HostSkill;
 #[cfg(feature = "recovery-test-support")]
@@ -331,6 +332,9 @@ pub(crate) struct Shared {
     active_restart_capture: OnceLock<String>,
     planned_adoption: OnceLock<core_instance::InheritedHandoffProof>,
     cold_adoption: OnceLock<cold_restart::AdoptedCleanStop>,
+    /// The build this process was started as, once a clean cold boot proof of it passed its
+    /// checks (see `prepare_clean_cold_boot`). A planned handoff names its own successor build.
+    boot_build: OnceLock<String>,
     graph_observer: OnceLock<Arc<dyn graph_observation::GraphObserver>>,
     graph_reservations: Mutex<recovery_control::GraphReservations>,
     #[cfg(any(test, feature = "recovery-test-support"))]
@@ -1097,6 +1101,7 @@ impl AgentRuntime {
                 active_restart_capture: OnceLock::new(),
                 planned_adoption: OnceLock::new(),
                 cold_adoption: OnceLock::new(),
+                boot_build: OnceLock::new(),
                 graph_observer: OnceLock::new(),
                 graph_reservations: Mutex::new(Default::default()),
                 #[cfg(any(test, feature = "recovery-test-support"))]
@@ -1580,6 +1585,7 @@ impl AgentRuntime {
                 active_restart_capture: OnceLock::new(),
                 planned_adoption: OnceLock::new(),
                 cold_adoption: OnceLock::new(),
+                boot_build: OnceLock::new(),
                 graph_observer: OnceLock::new(),
                 graph_reservations: Mutex::new(Default::default()),
                 #[cfg(any(test, feature = "recovery-test-support"))]

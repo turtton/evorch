@@ -107,6 +107,8 @@ impl AgentRuntime {
             ownership_root,
         )
         .map_err(error)?;
+        // The proof passed its checks: this is the build the process runs as.
+        let _ = self.shared.boot_build.set(physical.build().to_owned());
         Ok(ColdRestartBoot {
             runtime: Arc::downgrade(&self.shared),
             physical,
@@ -202,6 +204,25 @@ impl AgentRuntime {
                 (error(reason), Unconfirmed)
             })?;
         Ok(())
+    }
+
+    /// The build this process runs as, when it is known: a planned handoff's successor build,
+    /// or the build of the cold boot proof that passed its checks. Never inferred.
+    pub(crate) fn running_build(&self) -> Option<String> {
+        self.shared
+            .planned_adoption
+            .get()
+            .map(|proof| proof.successor_build().to_owned())
+            .or_else(|| self.shared.boot_build.get().cloned())
+    }
+
+    /// Test fixture: names the build this runtime runs as (once).
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    pub fn set_running_build_for_fixture(&self, build: &str) -> Result<(), RuntimeError> {
+        self.shared
+            .boot_build
+            .set(build.to_owned())
+            .map_err(|_| error("fixture running build already fixed"))
     }
 
     pub(super) fn has_restart_adoption(&self) -> bool {
