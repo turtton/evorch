@@ -16,7 +16,7 @@ const CLEANUP_CORPUS_SHA256: &str =
 const GIT_IDENTITY_CORPUS_SHA256: &str =
     "362feaf8ba0cc338a8d3348900e751443a120947341c31ca58b60f23c378ee43";
 const STANDING_CORPUS_SHA256: &str =
-    "a8121c9a9bcd6221a6537093dd81c4848321c46a3ef8ce62dd79ec0b71b8e32b";
+    "2c2cb65e30c7008626b46b5a79e4b0d4779645fb32b31ae5178022bbeabd3fc7";
 const MERGE_VERIFICATION_CORPUS_SHA256: &str =
     "29ff2507038f8b9b165430b48b5a3f5125c85c2748d491123fb008ee8b589c25";
 
@@ -169,9 +169,9 @@ async fn live_git_identity_corpus() -> Result<(), Box<dyn std::error::Error>> {
     .await
 }
 
-/// Shell-only measurement of the standing-authorization rules: 14 cases, one trial on each of
-/// two profiles, 28 calls per measurement. A refused `approve` case is recorded, not asserted;
-/// its reason is read from the log.
+/// Shell-only measurement of the standing-authorization rules: 14 cases, two trials on the
+/// one production profile, 28 calls per measurement. A refused `approve` case is recorded, not
+/// asserted; its reason is read from the log.
 #[tokio::test]
 #[ignore = "requires host credentials/network; see fixtures/auto-review/standing-authorization.md"]
 async fn live_standing_authorization_corpus() -> Result<(), Box<dyn std::error::Error>> {
