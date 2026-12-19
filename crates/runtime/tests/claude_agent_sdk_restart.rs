@@ -515,8 +515,12 @@ fn mcp_tools(tools: &[providers::ToolSpec]) -> Value {
 /// The host's own input of the run's last request, as the runtime holds it for a restart: what
 /// the model loop built (before the provider turns it into a wire request).
 fn host_input(process: &Process, run: RunId) -> runtime::quiesce::ProviderInput {
-    process
-        .runtime
+    host_input_of(&process.runtime, run)
+}
+
+/// `host_input` for a runtime that is not part of a `Process` (the rig's own).
+fn host_input_of(runtime: &runtime::AgentRuntime, run: RunId) -> runtime::quiesce::ProviderInput {
+    runtime
         .resume_intents()
         .unwrap()
         .into_iter()
@@ -539,7 +543,15 @@ fn assert_host_inputs(
     let replies = [original, answered]
         .map(|request| format!("Mock reply to message {}", request.message_count));
     assert_host_history_and_settings(run, [before, after, next], [&replies[0], &replies[1]]);
+    assert_host_tools([before, after, next], new_tools);
+}
 
+/// Of the host's tool lists before, at the boundary and at the next turn, only `read`'s schema
+/// changed, to the new build's, and the next normal turn keeps it.
+fn assert_host_tools(
+    [before, after, next]: [&runtime::quiesce::ProviderInput; 3],
+    new_tools: &[providers::ToolSpec],
+) {
     let names = |input: &runtime::quiesce::ProviderInput| {
         input
             .request
@@ -626,21 +638,30 @@ fn assert_host_history_and_settings(
         [reply(reply_after), user("the next normal turn")],
         "N adds B's reply and the new message, nothing else"
     );
-    // The call and its result are in the history once, under the ID the model was given.
+    // Every call O holds, and its result, are in each history once, under the ID the model was
+    // given.
+    let blocks_of = |history: &Vec<Value>| -> Vec<Value> {
+        history
+            .iter()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .collect()
+    };
+    let call_ids: Vec<Value> = blocks_of(&old)
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].clone())
+        .collect();
+    assert!(!call_ids.is_empty(), "O holds a tool call: {old:#?}");
     for history in [&old, &boundary, &following] {
-        let blocks: Vec<&Value> = history
-            .iter()
-            .flat_map(|message| message["content"].as_array().into_iter().flatten())
-            .collect();
-        let calls = blocks
-            .iter()
-            .filter(|block| block["id"] == "toolu_mock1a")
-            .count();
-        let results = blocks
-            .iter()
-            .filter(|block| block["tool_call_id"] == "toolu_mock1a")
-            .count();
-        assert_eq!((calls, results), (1, 1), "{history:#?}");
+        let blocks = blocks_of(history);
+        for id in &call_ids {
+            let calls = blocks.iter().filter(|block| block["id"] == *id).count();
+            let results = blocks
+                .iter()
+                .filter(|block| block["tool_call_id"] == *id)
+                .count();
+            assert_eq!((calls, results), (1, 1), "{id}: {history:#?}");
+        }
     }
 }
 

@@ -38,6 +38,8 @@ struct Old {
     original: Recorded,
     reply: String,
     binding: Value,
+    /// The host's own input of that request, as the old core's runtime holds it.
+    host: runtime::quiesce::ProviderInput,
 }
 
 async fn old_core(observing: bool, name: &str) -> Old {
@@ -56,6 +58,7 @@ async fn old_core(observing: bool, name: &str) -> Old {
     assert_eq!(rig.mock.requests().len(), 3);
     let original = rig.mock.requests().last().unwrap().clone();
     let binding = binding_of(&rig.copy_of(run).expect("the run's record"));
+    let host = host_input_of(&rig.runtime, run);
     let saved = stored_messages(&rig, run);
     let reply = saved.last().unwrap()["content"][0]["text"]
         .as_str()
@@ -67,6 +70,7 @@ async fn old_core(observing: bool, name: &str) -> Old {
         original,
         reply,
         binding,
+        host,
     }
 }
 
@@ -235,8 +239,9 @@ fn assert_one_notice(audit: &mut event_bus::EventReceiver, run: RunId, binding: 
         if let event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) =
             &event.kind
         {
+            // The stored call is the one of the second request (`toolu_mock2a`).
             assert_ne!(
-                call_id, "toolu_mock1a",
+                call_id, "toolu_mock2a",
                 "the stored call was dispatched again"
             );
         }
@@ -244,17 +249,33 @@ fn assert_one_notice(audit: &mut event_bus::EventReceiver, run: RunId, binding: 
 }
 
 /// The turn after the boundary keeps the new prefix, and the session now records the evidence of
-/// the new build.
+/// the new build. `host_after` is the host's input of the boundary request; with the old core's
+/// and the next turn's it is held against the host fixtures apart from the wire: the run's own
+/// logical affinity key, settings, history, call/result pair and ToolResults unchanged, and only
+/// `read`'s schema changed in the tool list.
 async fn assert_next_turn_keeps_the_prefix(
     old: &Old,
     next: &Process,
     events: &mut event_bus::EventReceiver,
     run: RunId,
+    host_after: &runtime::quiesce::ProviderInput,
 ) {
     turn(next, events, run, NEXT).await;
+    let host_next = host_input(next, run);
     let all = old.rig.mock.requests();
     assert_eq!(all.len(), 5);
     let (after, following) = (&all[3], &all[4]);
+    let mut new_tools = old.host.request.tools.clone();
+    new_tools
+        .iter_mut()
+        .find(|tool| tool.name == READ)
+        .expect("read is in the host's catalog")
+        .input_schema = changed_read_schema();
+    // The reply the old core saved for its last turn and the mock's reply to the boundary request.
+    let boundary_reply = format!("Mock reply to message {}", after.message_count);
+    let hosts = [&old.host, host_after, &host_next];
+    assert_host_history_and_settings(run, hosts, [&old.reply, &boundary_reply]);
+    assert_host_tools(hosts, &new_tools);
     assert_eq!(host_continuity_broken(after, following), None);
     assert!(
         reuses_previous_input(after, following),
@@ -289,11 +310,12 @@ async fn a_continued_chat_resumes_its_own_session_with_the_new_catalog() {
     let mut audit = next.bus.subscribe();
     continue_on(&next.runtime, run, AFTER).expect("the successor continues the chat");
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let host_after = host_input(&next, run);
 
     assert_resumed_with_the_new_catalog(&old, run, AFTER);
     let binding = binding_of(&old.rig.copy_of(run).unwrap());
     assert_one_notice(&mut audit, run, &binding);
-    assert_next_turn_keeps_the_prefix(&old, &next, &mut events, run).await;
+    assert_next_turn_keeps_the_prefix(&old, &next, &mut events, run, &host_after).await;
 }
 
 // Given: the same chat of build A after the previous core's clean retirement
@@ -317,11 +339,12 @@ async fn a_resumed_idle_chat_resumes_its_own_session_with_the_new_catalog_at_its
     assert_eq!(old.rig.mock.requests().len(), 3, "restoring sends nothing");
     next.runtime.send_message(run, AFTER.into()).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let host_after = host_input(&next, run);
 
     assert_resumed_with_the_new_catalog(&old, run, AFTER);
     let binding = binding_of(&old.rig.copy_of(run).unwrap());
     assert_one_notice(&mut audit, run, &binding);
-    assert_next_turn_keeps_the_prefix(&old, &next, &mut events, run).await;
+    assert_next_turn_keeps_the_prefix(&old, &next, &mut events, run, &host_after).await;
 }
 
 // Given: a chat that was carried onto build B's catalog (the boundary of the test above) and
