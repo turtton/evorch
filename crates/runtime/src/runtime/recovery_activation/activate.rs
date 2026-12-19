@@ -504,6 +504,9 @@ impl AgentRuntime {
             cancellation::HookPoint::RecoveryPublished,
             &paused.controls[0].1,
         );
+        // Restored runs start when the gate opens: subscribe the shared plan projector first, so
+        // their phase changes project the stored leaves however each leaf was made.
+        self.start_plan_projector();
         // All durable and process-local relationships are now connected.
         gate.send_replace(true);
         #[cfg(test)]

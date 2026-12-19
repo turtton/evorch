@@ -215,6 +215,13 @@ pub(super) fn assert_transition(
                 })
                 .or_else(|| {
                     super::candidate_send_description::expected_description(&before.0, &before.1)
+                })
+                .or_else(|| {
+                    let old = before.1.as_str()?;
+                    crate::module_fix_delegate_fixture::plan_omit::expected_description(
+                        &before.0, old,
+                    )
+                    .map(Value::String)
                 });
         assert_eq!(
             after.1,

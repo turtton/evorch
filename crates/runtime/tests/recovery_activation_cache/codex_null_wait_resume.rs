@@ -13,11 +13,14 @@ enum Kind {
     AllNullWait,
     /// An awaited delegate whose optional properties are all `null`.
     NullDelegate,
+    /// The same all-null wait on a conversation root whose child has a leaf an earlier build
+    /// created for a `delegate` without `plan_task_id`.
+    LegacyLeafWait,
 }
 
 fn parent_call(kind: Kind) -> (ScriptedResponse, Value, &'static str) {
     match kind {
-        Kind::AllNullWait => {
+        Kind::AllNullWait | Kind::LegacyLeafWait => {
             let input = json!({"run_id": null, "run_ids": null, "mode": null});
             (call(WAIT_ID, "wait", input.clone()), input, WAIT_ID)
         }
@@ -60,9 +63,40 @@ fn outputs<'a>(request: &'a Value, id: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+/// Waits until `condition` holds: it is read first and again after every event of the bus, which
+/// only wakes it (the kind and the run of an event are never looked at), so a state reached at
+/// any point is seen. A run that ended is reported instead of waited for.
+async fn settle(
+    events: &mut EventReceiver,
+    runtime: &AgentRuntime,
+    runs: [RunId; 2],
+    mut condition: impl FnMut() -> bool,
+) {
+    loop {
+        if condition() {
+            return;
+        }
+        for run in runs {
+            let state = runtime.host_completed_output(run);
+            assert!(
+                !matches!(
+                    state,
+                    Some(runtime::HostCompletedOutput::Finished(_))
+                        | Some(runtime::HostCompletedOutput::NotCompleted(
+                            AgentRunPhase::Stopped | AgentRunPhase::Done | AgentRunPhase::Error
+                        ))
+                ),
+                "{run} ended: {state:?}"
+            );
+        }
+        drop(events.recv().await.expect("the bus stays open"));
+    }
+}
+
 async fn restore_and_finish(kind: Kind) {
     let wire = Wire::Codex;
     let (parent_response, raw_input, call_id) = parent_call(kind);
+    let conversation = kind == Kind::LegacyLeafWait;
     let h = harness_with_wire(
         wire,
         vec![text_response("parent ready")],
@@ -89,6 +123,7 @@ async fn restore_and_finish(kind: Kind) {
             RunConfig {
                 interactive: true,
                 keep_alive: true,
+                conversation,
                 ..Default::default()
             },
         )
@@ -96,7 +131,7 @@ async fn restore_and_finish(kind: Kind) {
     through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
     let child_wait = call("child-wait", "wait", json!({"run_id": parent.to_string()}));
     let child = match kind {
-        Kind::AllNullWait => {
+        Kind::AllNullWait | Kind::LegacyLeafWait => {
             // The live direct child waits for its parent, so the parent's wait has a source.
             h.mock.enqueue(vec![child_wait, parent_response]);
             let child = old
@@ -223,6 +258,35 @@ async fn restore_and_finish(kind: Kind) {
             },
         )
         .unwrap();
+    let leaf = format!(
+        "{}:1",
+        storage::conversation_plan::plan_id_for_thread("wire-recovery-thread")
+    );
+    if conversation {
+        // What the build before this change left for the child: a leaf it created for a `delegate`
+        // without `plan_task_id`, linked, written by storage alone. Nothing of the successor
+        // binds or projects it.
+        use storage::conversation_plan::{
+            PlanLinkBind, PlanLinkKind, PlanLinkSource, PlanLinkTarget,
+        };
+        storage
+            .handle()
+            .bind_conversation_plan_link(PlanLinkBind {
+                thread_id: "wire-recovery-thread".into(),
+                source: PlanLinkSource {
+                    kind: PlanLinkKind::Delegate,
+                    source_id: child.to_string(),
+                    parent_run_id: Some(parent.to_string()),
+                    generation: 0,
+                },
+                target: PlanLinkTarget::Create {
+                    title: format!("worker {child}"),
+                },
+                initial_status: event_bus::PlanTaskStatus::Pending,
+                stamp: 0,
+            })
+            .unwrap();
+    }
     let requests_before = h
         .mock
         .recorded_requests()
@@ -258,13 +322,14 @@ async fn restore_and_finish(kind: Kind) {
                 RunConfig {
                     interactive: true,
                     keep_alive: true,
+                    conversation,
                     ..Default::default()
                 },
             ),
             (
                 child,
                 match kind {
-                    Kind::AllNullWait => RunConfig {
+                    Kind::AllNullWait | Kind::LegacyLeafWait => RunConfig {
                         interactive: true,
                         keep_alive: true,
                         ..Default::default()
@@ -274,6 +339,35 @@ async fn restore_and_finish(kind: Kind) {
             ),
         ]),
     };
+    if conversation {
+        // The core renews the trusted thread binding before activation (recovery_startup.rs).
+        restarted
+            .bind_thread_root("wire-recovery-thread", parent)
+            .unwrap();
+    }
+    let thread_plan = |restarted: &AgentRuntime| {
+        let tree = restarted
+            .conversation_plan_tree("wire-recovery-thread", None, None)
+            .unwrap();
+        let links = storage
+            .handle()
+            .conversation_plan_links("wire-recovery-thread")
+            .unwrap();
+        (tree.nodes.len(), links)
+    };
+    if conversation {
+        let (nodes, links) = thread_plan(&restarted);
+        let status = restarted
+            .conversation_plan_task("wire-recovery-thread", &leaf)
+            .unwrap()
+            .node
+            .status;
+        assert_eq!(
+            (nodes, links.len(), status),
+            (1, 1, Some(event_bus::PlanTaskStatus::Pending)),
+            "the legacy leaf is Pending and the only link"
+        );
+    }
     let (activated, publication) = {
         let reservation = restarted
             .reserve_automatic_activation(&paused.claim().manifest_id)
@@ -285,8 +379,30 @@ async fn restore_and_finish(kind: Kind) {
     assert_eq!(activated.len(), 2);
     publication.release();
     // Both runs are parked in their restored waits; nothing was sent while they were.
-    through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
-    through_phase(&mut events, child, AgentRunPhase::Waiting).await;
+    if conversation {
+        // No message, bind, projection or request is made after the activation: only the
+        // activation itself can start what makes the leaf follow the restored child.
+        let waiting = |run: RunId| {
+            restarted.host_completed_output(run)
+                == Some(runtime::HostCompletedOutput::NotCompleted(
+                    AgentRunPhase::Waiting,
+                ))
+        };
+        settle(&mut events, &restarted, [parent, child], || {
+            waiting(parent)
+                && waiting(child)
+                && restarted
+                    .conversation_plan_task("wire-recovery-thread", &leaf)
+                    .unwrap()
+                    .node
+                    .status
+                    == Some(event_bus::PlanTaskStatus::InProgress)
+        })
+        .await;
+    } else {
+        through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+        through_phase(&mut events, child, AgentRunPhase::Waiting).await;
+    }
     assert_eq!(
         h.mock
             .recorded_requests()
@@ -305,6 +421,25 @@ async fn restore_and_finish(kind: Kind) {
         1,
         "the restored delegate is bound to its original child, not spawned again"
     );
+    if conversation {
+        let (nodes, links) = thread_plan(&restarted);
+        assert_eq!(nodes, 1, "no leaf was added");
+        assert!(
+            links.len() == 1
+                && links[0].active
+                && links[0].source_id == child.to_string()
+                && links[0].task_id == leaf,
+            "{links:?}"
+        );
+        let history = restarted
+            .conversation_plan_history("wire-recovery-thread", None, None)
+            .unwrap();
+        assert!(!history.entries.is_empty());
+        for entry in history.entries {
+            let event_bus::ConversationPlanEvent::Changed { cause, .. } = entry.event.unwrap();
+            assert_eq!(cause, event_bus::PlanChangeCause::RuntimeLink);
+        }
+    }
 
     // The wait ends: the parent's by a message to it, the delegate by its child finishing.
     match kind {
@@ -322,8 +457,37 @@ async fn restore_and_finish(kind: Kind) {
             ]);
             restarted.send_message(child, "signal".into()).unwrap();
         }
+        Kind::LegacyLeafWait => {
+            // The child answers first; its finished turn ends the parent's all-null wait.
+            h.mock.enqueue(vec![
+                text_response("child finished"),
+                text_response("parent observed the child"),
+            ]);
+            restarted.send_message(child, "signal".into()).unwrap();
+        }
     }
-    through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    if conversation {
+        // The parent was in `Waiting` before this: what it reached now is its resumed turn.
+        let turn = |run: RunId, text: &str| {
+            restarted.host_completed_output(run)
+                == Some(runtime::HostCompletedOutput::TurnCompleted(Some(
+                    text.into(),
+                )))
+        };
+        settle(&mut events, &restarted, [parent, child], || {
+            turn(child, "child finished")
+                && turn(parent, "parent observed the child")
+                && restarted
+                    .conversation_plan_task("wire-recovery-thread", &leaf)
+                    .unwrap()
+                    .node
+                    .status
+                    == Some(event_bus::PlanTaskStatus::Completed)
+        })
+        .await;
+    } else {
+        through_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    }
     let sent: Vec<Value> = h
         .mock
         .recorded_requests()
@@ -381,4 +545,15 @@ async fn an_all_null_wait_is_restored_and_finishes_once_after_a_planned_restart(
 #[tokio::test]
 async fn a_null_delegate_wait_is_restored_without_a_second_child_after_a_planned_restart() {
     restore_and_finish(Kind::NullDelegate).await;
+}
+
+// Given: a conversation root waits for a live child whose leaf an earlier build created for a
+// `delegate` without `plan_task_id`, and the process restarts planned in the middle of that wait
+// When: the component is activated, with no bind, message or request after it
+// Then: the leaf follows the restored child (InProgress while it waits), and when a message
+// finishes the child's turn it is Completed, the parent's resumed turn completes, and the whole
+// script has run: no request was made before the child was woken
+#[tokio::test]
+async fn a_leaf_an_earlier_build_made_for_a_child_is_followed_after_a_recovery_activation() {
+    restore_and_finish(Kind::LegacyLeafWait).await;
 }

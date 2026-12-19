@@ -12,6 +12,8 @@
 mod claude_agent_sdk_support;
 #[path = "claude_agent_sdk_restart/completed_batch.rs"]
 mod completed_batch;
+#[path = "claude_agent_sdk_restart/delegate_plan_omit.rs"]
+mod delegate_plan_omit;
 #[path = "claude_agent_sdk_restart/evaluator_report.rs"]
 mod evaluator_report;
 #[path = "evaluator_report_fixture/mod.rs"]

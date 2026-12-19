@@ -52,8 +52,9 @@ struct Held {
     requests_sent: usize,
 }
 
-/// The root sends its first request (`before_delegate` responses first), delegates a
-/// background child, and is held at its next request; the child is held at its first.
+/// The root sends its first request (`before_delegate` responses first), adds a leaf for a
+/// background child, delegates it to that leaf, and is held at its next request; the child is held
+/// at its first.
 async fn held(
     before_delegate: Vec<providers::ChatResponse>,
     then: Vec<providers::ChatResponse>,
@@ -61,13 +62,19 @@ async fn held(
     let mut w = World::new();
     let root_gate = w.gate("ROOT").await;
     let child_gate = w.gate("CHILD-R").await;
-    let manual = before_delegate.len() as u32;
+    let before = before_delegate.len() as u32;
     let mut script = before_delegate;
+    script.push(plan_add(
+        "pd",
+        u64::from(before),
+        json!([{"op":"add","client_ref":"w","title":"worker"}]),
+    ));
     script.push(delegate(
         "d1",
         "CHILD-R work",
-        json!({"background":true,"name":"worker"}),
+        json!({"background":true,"plan_task_id":World::task_id(before + 1)}),
     ));
+    let manual = before + 1;
     script.extend(then);
     w.script("ROOT", script).await;
     w.model
@@ -92,7 +99,7 @@ async fn held(
         }
     }
     let child = RunId::new(2);
-    w.leaf_is(&World::task_id(manual + 1), PlanTaskStatus::InProgress)
+    w.leaf_is(&World::task_id(manual), PlanTaskStatus::InProgress)
         .await;
     Held {
         w,
@@ -333,7 +340,7 @@ async fn wait_root_requests(w: &World, count: usize) {
 #[tokio::test]
 async fn a_root_with_only_a_running_child_is_never_reminded_however_long_it_works() {
     let reads = plan_reads(1, 40);
-    let total = 1 + reads.len() + 1;
+    let total = 2 + reads.len() + 1;
     let h = held(vec![], [reads, vec![done()]].concat()).await;
     h.drive(total).await;
     assert_eq!(reminders_seen(&h.w.requests_of("ROOT").await), 0);
@@ -343,7 +350,7 @@ async fn a_root_with_only_a_running_child_is_never_reminded_however_long_it_work
 #[tokio::test]
 async fn a_root_with_a_manual_leaf_is_reminded_once_and_the_child_never() {
     let reads = plan_reads(1, 45);
-    let total = 2 + reads.len() + 1;
+    let total = 3 + reads.len() + 1;
     let h = held(
         vec![plan_add(
             "p1",
@@ -362,7 +369,7 @@ async fn a_root_with_a_manual_leaf_is_reminded_once_and_the_child_never() {
 #[tokio::test]
 async fn a_root_whose_child_failed_is_reminded_once_after_the_leaf_stopped_changing() {
     let reads = plan_reads(1, 30);
-    let total = 1 + reads.len() + 1;
+    let total = 2 + reads.len() + 1;
     let mut h = held(vec![], [reads, vec![done()]].concat()).await;
     h.child_gate.notify_one();
     let _ = h.w.runtime.wait(h.child).await;
@@ -373,11 +380,10 @@ async fn a_root_whose_child_failed_is_reminded_once_after_the_leaf_stopped_chang
     h.end().await;
 }
 
-/// With the automatic leaf of a delegated run or a lane in place, a start through the tools
-/// makes the plan non-empty, so the empty-plan reminder cannot arise from them (the tests
-/// above and the cache e2e cover that). Its positive case therefore starts children by an
-/// internal API that does not bind a leaf, and hands what they produce to the state the same
-/// way `spawn_delegate` and `publish_budget` do: the root records the start it issued, the
+/// A `delegate` that names no leaf leaves the plan empty, so starts through the tools can
+/// raise the empty-plan reminder too (the cache e2e covers that end to end). This case starts
+/// children by an internal API that binds no leaf, and hands what they produce to the state the
+/// same way `spawn_delegate` and `publish_budget` do: the root records the start it issued, the
 /// runtime's own registration (`lanes.started`, written when a child is registered) reports it.
 #[tokio::test]
 async fn two_registered_starts_while_the_plan_is_empty_are_counted_from_the_runtimes_registration()

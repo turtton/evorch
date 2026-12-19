@@ -355,40 +355,129 @@ async fn a_given_reminder_is_neither_lost_nor_repeated_by_a_restore_or_a_compact
     h.runtime.wait(run).await.unwrap();
 }
 
-/// Through the tools, each start makes the delegated run's own leaf, so the plan is not empty
-/// after the first: two starts never produce the empty-plan reminder.
+/// The empty-plan reminder as the runtime defines it.
+const EMPTY: &str = "[Plan reminder] Two assignments started while the plan was empty.";
+
+fn delegation(id: &str, prompt: &str, leaf: Option<&str>) -> ScriptedResponse {
+    let mut input = json!({"target":{"role":"worker"},"prompt":prompt});
+    if let Some(leaf) = leaf {
+        input["plan_task_id"] = json!(leaf);
+    }
+    ScriptedResponse::tool_call(id, MODEL, 0, id, "delegate", [input.to_string()])
+}
+
+/// A `delegate` that names no leaf adds nothing to the plan, so two such starts leave it empty and
+/// raise the empty-plan reminder: once, as the last user message of the first request of the
+/// root after the second start, never in a request of a child, on a wire that only appends.
 #[tokio::test]
-async fn two_delegations_through_the_tools_leave_a_plan_that_is_not_empty_and_no_reminder() {
-    let delegate = |id: &str, prompt: &str| {
-        ScriptedResponse::tool_call(
-            id,
-            MODEL,
-            0,
-            id,
-            "delegate",
-            [json!({"target":{"role":"worker"},"prompt":prompt}).to_string()],
-        )
-    };
+async fn two_delegations_without_a_leaf_leave_the_plan_empty_and_raise_the_empty_plan_reminder() {
     let script = vec![
-        delegate("first", "First change"),
+        delegation("first", "First change", None),
         text_response("First done"),
-        delegate("second", "Second change"),
+        delegation("second", "Second change", None),
         text_response("Second done"),
         text_response("All done"),
     ];
     let mut h = harness(script, 1_000_000);
     let (_config, _db) = store(&mut h);
     let run = conversation(&h, Role::Orchestrator, "plan-reminder-delegates");
-    let _ = through_phase(&mut h.receiver, run, AgentRunPhase::Done).await;
+    let events = through_phase(&mut h.receiver, run, AgentRunPhase::Done).await;
     let requests = chat_requests(&h);
     assert_eq!(requests.len(), 5);
+    assert_eq!(h.mock.remaining_scripts(), 0);
+    let plan = h
+        .runtime
+        .conversation_plan_summary("plan-reminder-delegates")
+        .unwrap();
+    assert_eq!((plan.progress.node_count, plan.revision), (0, 0));
+    let issuer = |index: usize| {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Provider(ProviderEvent::RequestCompleted {
+                    run_id: Some(id), ..
+                }) => Some(id.clone()),
+                _ => None,
+            })
+            .nth(index)
+            .unwrap()
+    };
+    let root: Vec<usize> = (0..5).filter(|n| issuer(*n) == run.to_string()).collect();
+    assert_eq!(root, [0, 2, 4], "a child answers each of the others");
+    let seen: Vec<usize> = (0..5)
+        .filter(|n| {
+            user_contents(&requests[*n])
+                .iter()
+                .any(|t| t.starts_with(EMPTY))
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [4],
+        "once, in the root's request after the second start"
+    );
+    let last = user_contents(&requests[4]);
+    assert!(
+        last.last().unwrap().starts_with(EMPTY),
+        "the last user message"
+    );
+    assert_eq!(
+        last.iter()
+            .filter(|t| t.starts_with("[Plan reminder]"))
+            .count(),
+        1
+    );
+    for (before, next) in [(0, 2), (2, 4)] {
+        assert_eq!(
+            requests[next]["tools"], requests[0]["tools"],
+            "tools and order"
+        );
+        assert_append_only(h.wire.protocol(), &requests[before], &requests[next]).unwrap();
+    }
+    let usage = completed_requests(&events, run);
+    assert_eq!(usage.len(), 3);
+    assert!(
+        usage[1].1 >= usage[0].0 && usage[2].1 >= usage[1].0,
+        "{usage:?}"
+    );
+    assert!(events.iter().all(|e| !matches!(&e.kind,
+        EventKind::Diagnostic(d) if d.code == "CacheRegression")));
+}
+
+/// Naming a leaf with `plan_task_id` follows it, so the plan is not empty and no reminder arises.
+#[tokio::test]
+async fn two_delegations_that_name_a_leaf_leave_a_plan_that_is_not_empty_and_no_reminder() {
+    let leaf = |n: u32| {
+        format!(
+            "{}:{n}",
+            storage::conversation_plan::plan_id_for_thread("plan-reminder-named")
+        )
+    };
+    let script = vec![
+        update(
+            "seed",
+            0,
+            json!([add("First leaf", "pending"), add("Second leaf", "pending")]),
+        ),
+        delegation("first", "First change", Some(&leaf(1))),
+        text_response("First done"),
+        delegation("second", "Second change", Some(&leaf(2))),
+        text_response("Second done"),
+        text_response("All done"),
+    ];
+    let mut h = harness(script, 1_000_000);
+    let (_config, _db) = store(&mut h);
+    let run = conversation(&h, Role::Orchestrator, "plan-reminder-named");
+    let _ = through_phase(&mut h.receiver, run, AgentRunPhase::Done).await;
+    let requests = chat_requests(&h);
+    assert_eq!(requests.len(), 6);
     assert!(requests.iter().all(|request| {
         !request.to_string().contains(STALLED)
             && !request.to_string().contains("Two assignments started")
     }));
     let plan = h
         .runtime
-        .conversation_plan_summary("plan-reminder-delegates")
+        .conversation_plan_summary("plan-reminder-named")
         .unwrap();
     assert_eq!(plan.progress.node_count, 2);
 }

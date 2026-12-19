@@ -14,8 +14,8 @@
 use super::*;
 use event_bus::PlanTaskStatus;
 use storage::conversation_plan::{
-    PLAN_TITLE_MAX_BYTES, PlanLinkBind, PlanLinkKind, PlanLinkOutcome, PlanLinkProjection,
-    PlanLinkSource, PlanLinkTarget, ProjectionGuard,
+    PlanLinkBind, PlanLinkKind, PlanLinkOutcome, PlanLinkProjection, PlanLinkSource,
+    PlanLinkTarget, ProjectionGuard,
 };
 
 /// Where the children the runtime keeps a leaf for are, in memory. Storage owns the truth:
@@ -137,32 +137,6 @@ impl PlanLinks {
 pub(crate) struct DelegatePlanRequest {
     /// The top-level `plan_task_id` of the call, when it named a leaf.
     pub(crate) task_id: Option<String>,
-    /// The `name` the parent gave the child, the source of the new leaf's title.
-    pub(crate) name: Option<String>,
-    pub(crate) role: crate::Role,
-}
-
-/// A usable title: the parent's own words, cut to the title limit, never a prompt or output.
-pub(super) fn leaf_title(request: &DelegatePlanRequest, child: RunId) -> String {
-    let name = request
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control));
-    match name {
-        Some(name) => {
-            let mut end = name.len().min(PLAN_TITLE_MAX_BYTES);
-            while !name.is_char_boundary(end) {
-                end -= 1;
-            }
-            name[..end].to_owned()
-        }
-        None => fallback_title(request.role, child),
-    }
-}
-
-fn fallback_title(role: crate::Role, child: RunId) -> String {
-    format!("{} {child}", format!("{role:?}").to_lowercase())
 }
 
 /// Every refusal of an explicit `plan_task_id` starts with this, so the history tools can hide
@@ -191,91 +165,61 @@ pub(super) fn refusal(error: &StorageError) -> String {
 }
 
 impl AgentRuntime {
-    /// Links the child about to start to a leaf of the delegating root's plan: the named leaf,
-    /// or a new top-level one when the call named none. Called after every other check and
-    /// before the child is started, so a refusal here starts nothing.
+    /// Links the child about to start to the leaf of the delegating root's plan that the call
+    /// named. Called after every other check and before the child is started, so a refusal here
+    /// starts nothing.
     ///
-    /// A call that names no leaf never fails for the plan's sake: a plan that is full or
-    /// cannot be reached leaves the child untracked and says so in a diagnostic. A caller
-    /// that is not a conversation's root has no plan to follow: a named leaf is refused for
-    /// it and nothing is linked otherwise.
+    /// A call that names no leaf leaves the plan alone: no leaf and no link are made, and
+    /// nothing is checked or reported for the plan's sake. A caller that is not a
+    /// conversation's root has no plan to follow: a named leaf is refused for it.
     pub(crate) fn bind_delegate_plan(
         &self,
         state: &crate::agent_loop::LoopState,
         child: RunId,
         request: &DelegatePlanRequest,
     ) -> Result<(), String> {
-        let explicit = request.task_id.is_some();
+        let Some(task_id) = request.task_id.as_deref() else {
+            return Ok(());
+        };
         let eligible = conversation_root(state)
             && self.has_run_store()
             && self.goal_thread(state.caller_run_id()).is_some();
         if !eligible {
-            return if explicit {
-                Err(
-                    "invalid_request: plan_task_id names a task of the conversation's own plan; \
-                     only the conversation's root has one; nothing was started"
-                        .into(),
-                )
-            } else {
-                Ok(())
-            };
+            return Err(
+                "invalid_request: plan_task_id names a task of the conversation's own plan; \
+                 only the conversation's root has one; nothing was started"
+                    .into(),
+            );
         }
         let caller = Caller {
             run: state.caller_run_id(),
             mailbox: &state.task.mailbox,
         };
         let parent_run = Some(caller.run.to_string());
-        let bind_with = |store: &StorageHandle, thread: &str, title: String| {
-            store.bind_conversation_plan_link(PlanLinkBind {
-                thread_id: thread.to_owned(),
-                source: PlanLinkSource {
-                    kind: PlanLinkKind::Delegate,
-                    source_id: child.to_string(),
-                    parent_run_id: parent_run.clone(),
-                    generation: 0,
-                },
-                target: match &request.task_id {
-                    Some(task_id) => PlanLinkTarget::Existing {
-                        task_id: task_id.clone(),
+        let thread = self.with_plan_authority(&caller, |store, thread| {
+            store
+                .bind_conversation_plan_link(PlanLinkBind {
+                    thread_id: thread.to_owned(),
+                    source: PlanLinkSource {
+                        kind: PlanLinkKind::Delegate,
+                        source_id: child.to_string(),
+                        parent_run_id: parent_run.clone(),
+                        generation: 0,
                     },
-                    None => PlanLinkTarget::Create { title },
-                },
-                initial_status: PlanTaskStatus::Pending,
-                stamp: 0,
-            })
-        };
-        let outcome = self.with_plan_authority(&caller, |store, thread| {
-            let mut result = bind_with(store, thread, leaf_title(request, child));
-            if matches!(result, Err(StorageError::SecretDetected { .. })) && !explicit {
-                result = bind_with(store, thread, fallback_title(request.role, child));
-            }
-            result
+                    target: PlanLinkTarget::Existing {
+                        task_id: task_id.to_owned(),
+                    },
+                    initial_status: PlanTaskStatus::Pending,
+                    stamp: 0,
+                })
                 .map(|applied| {
                     self.notify_plan(&applied);
                     thread.to_owned()
                 })
-                .map_err(|error| {
-                    if explicit {
-                        refusal(&error)
-                    } else {
-                        format!("plan_rejected: {}", storage_error(error))
-                    }
-                })
-        });
-        match outcome {
-            Ok(thread) => {
-                self.shared.plan_links.track(child, &thread);
-                Ok(())
-            }
-            Err(reason) if explicit => Err(reason),
-            Err(reason) => {
-                self.emit_link_diagnostic(
-                    caller.run,
-                    format!("the delegated run {child} is not tracked in the plan: {reason}"),
-                );
-                Ok(())
-            }
-        }
+                .map_err(|error| refusal(&error))
+        })?;
+        self.shared.plan_links.track(child, &thread);
+        Ok(())
     }
 
     pub(super) fn emit_lane_link_diagnostic(&self, thread: Option<String>, detail: String) {
@@ -496,15 +440,17 @@ impl AgentRuntime {
 
     /// Starts, once per runtime, the task that follows every phase change.
     pub(super) fn start_delegate_projector(&self, handle: &tokio::runtime::Handle) {
-        if !self
-            .shared
-            .plan_links
-            .projector_started
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+        use std::sync::atomic::Ordering;
+        let started = &self.shared.plan_links.projector_started;
+        if started.load(Ordering::Acquire) {
+            return;
+        }
+        // Subscribe before claiming the start: a caller that finds it claimed returns only after
+        // the claimant's receiver exists, so no phase change after that return is missed.
+        let mut turns = self.shared.turn_version.subscribe();
+        if !started.swap(true, Ordering::AcqRel) {
             let weak = self.downgrade();
             let tails = Arc::clone(&self.shared.dispatch_tails);
-            let mut turns = self.shared.turn_version.subscribe();
             handle.spawn(async move {
                 while turns.changed().await.is_ok() {
                     // Phase changes include terminal publication during shutdown.

@@ -332,8 +332,6 @@ pub(crate) fn spawn_delegate(
     }
     let plan_request = crate::conversation_plan::link::DelegatePlanRequest {
         task_id: args.plan_task_id.clone(),
-        name: args.name.clone(),
-        role,
     };
     let mut refused = None;
     let mut bound = None;

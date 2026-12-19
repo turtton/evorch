@@ -3,7 +3,6 @@
 //! The scripted model routes each run by the first words of its prompt and holds a child at
 //! a gate the test opens, so every state of a child is reached by an explicit step, and the
 //! leaf is awaited through the plan change events the runtime publishes after commit.
-use super::super::link::DelegatePlanRequest;
 use super::*;
 use crate::escalation_review::support::SingleQuestion as _;
 use crate::escalation_review::support::{
@@ -216,6 +215,17 @@ pub(super) fn done() -> ChatResponse {
     text_response("done", FinishReason::Stop)
 }
 
+/// A `plan_update` that fills an empty plan with one open top-level leaf per title, numbered
+/// from 1: the leaves a `delegate` then names with `plan_task_id`.
+pub(super) fn add_leaves(id: &str, titles: &[&str]) -> ChatResponse {
+    let operations: Vec<Value> = titles
+        .iter()
+        .enumerate()
+        .map(|(n, title)| json!({"op":"add","client_ref":format!("t{n}"),"title":title}))
+        .collect();
+    plan_add(id, 0, Value::Array(operations))
+}
+
 #[tokio::test]
 async fn a_background_child_gets_a_leaf_that_follows_it_and_a_redelivery_adds_nothing() {
     let mut w = World::new();
@@ -223,10 +233,11 @@ async fn a_background_child_gets_a_leaf_that_follows_it_and_a_redelivery_adds_no
     w.script(
         "ROOT",
         vec![
+            add_leaves("p1", &["explore"]),
             delegate(
                 "d1",
                 "CHILD-A work",
-                json!({"background":true,"name":"explore"}),
+                json!({"background":true,"plan_task_id":World::task_id(1)}),
             ),
             done(),
         ],
@@ -251,8 +262,10 @@ async fn a_background_child_gets_a_leaf_that_follows_it_and_a_redelivery_adds_no
     assert!(detail.result.is_empty() && detail.blocker.is_empty());
     gate.notify_one();
     w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
+    let causes = w.causes();
+    assert_eq!(causes[0], PlanChangeCause::ModelUpdate);
     assert!(
-        w.causes()
+        causes[1..]
             .iter()
             .all(|c| *c == PlanChangeCause::RuntimeLink)
     );
@@ -284,7 +297,12 @@ async fn a_foreground_child_leaves_its_leaf_completed_before_the_parent_reads_th
     w.script(
         "ROOT",
         vec![
-            delegate("d1", "CHILD-B work", json!({"name":"review"})),
+            add_leaves("p1", &["review"]),
+            delegate(
+                "d1",
+                "CHILD-B work",
+                json!({"plan_task_id":World::task_id(1)}),
+            ),
             tool_response("read", "plan_read", json!({"view":"tree"})),
             done(),
         ],
@@ -319,16 +337,17 @@ async fn parallel_children_each_keep_their_own_leaf_and_finish_in_any_order() {
     w.script(
         "ROOT",
         vec![
+            add_leaves("p1", &["one", "two"]),
             tool_responses([
                 (
                     "d1",
                     "delegate",
-                    json!({"target":{"role":"worker"},"prompt":"CHILD-1 a","name":"one"}),
+                    json!({"target":{"role":"worker"},"prompt":"CHILD-1 a","plan_task_id":World::task_id(1)}),
                 ),
                 (
                     "d2",
                     "delegate",
-                    json!({"target":{"role":"worker"},"prompt":"CHILD-2 b","name":"two"}),
+                    json!({"target":{"role":"worker"},"prompt":"CHILD-2 b","plan_task_id":World::task_id(2)}),
                 ),
             ]),
             tool_response("read", "plan_read", json!({"view":"tree"})),
@@ -380,10 +399,11 @@ async fn a_child_that_ends_badly_leaves_a_state_and_no_text_of_its_error() {
         w.script(
             "ROOT",
             vec![
+                add_leaves("p1", &["risky"]),
                 delegate(
                     "d1",
                     "CHILD-E work",
-                    json!({"background":true,"name":"risky"}),
+                    json!({"background":true,"plan_task_id":World::task_id(1)}),
                 ),
                 done(),
             ],
@@ -435,10 +455,11 @@ async fn an_interactive_child_is_completed_at_its_turn_and_running_again_after_a
     w.script(
         "ROOT",
         vec![
+            add_leaves("p1", &["talk"]),
             delegate(
                 "d1",
                 "CHILD-I work",
-                json!({"background":true,"interactive":true,"name":"talk"}),
+                json!({"background":true,"interactive":true,"plan_task_id":World::task_id(1)}),
             ),
             done(),
         ],
@@ -474,10 +495,11 @@ async fn changing_a_tracked_leaf_to_another_state_ends_the_tracking_for_good() {
     w.script(
         "ROOT",
         vec![
+            add_leaves("p1", &["managed"]),
             delegate(
                 "d1",
                 "CHILD-M work",
-                json!({"background":true,"name":"managed"}),
+                json!({"background":true,"plan_task_id":World::task_id(1)}),
             ),
             done(),
         ],
@@ -539,12 +561,15 @@ async fn the_end_of_the_roots_turn_keeps_a_tracked_leaf_and_interrupts_a_manual_
             plan_add(
                 "p1",
                 0,
-                json!([{"op":"add","client_ref":"m","title":"by hand","status":"in_progress"}]),
+                json!([
+                    {"op":"add","client_ref":"m","title":"by hand","status":"in_progress"},
+                    {"op":"add","client_ref":"t","title":"tracked"}
+                ]),
             ),
             delegate(
                 "d1",
                 "CHILD-R work",
-                json!({"background":true,"name":"tracked"}),
+                json!({"background":true,"plan_task_id":World::task_id(2)}),
             ),
             done(),
         ],
@@ -707,7 +732,11 @@ async fn a_child_cannot_reach_the_parents_plan_and_hears_nothing_of_it() {
                 0,
                 json!([{"op":"add","client_ref":"m","title":CANARY,"description":CANARY}]),
             ),
-            delegate("d1", "CHILD-P work", json!({"name":"isolated"})),
+            delegate(
+                "d1",
+                "CHILD-P work",
+                json!({"name":"isolated","plan_task_id":leaf}),
+            ),
             done(),
         ],
     )
@@ -747,8 +776,9 @@ async fn a_child_cannot_reach_the_parents_plan_and_hears_nothing_of_it() {
         let (text, error) = result_of(child_requests.last().unwrap(), call).unwrap();
         assert!(error && !text.contains(CANARY), "{call}: {text}");
     }
-    // The manual leaf is untouched and every change after the first came from the runtime.
-    assert_eq!(w.status(&leaf), Some(PlanTaskStatus::Pending));
+    // The child's forged completion changed nothing: the leaf is Completed because the child
+    // finished, and every change after the first came from the runtime.
+    assert_eq!(w.status(&leaf), Some(PlanTaskStatus::Completed));
     let causes = w.causes();
     assert_eq!(causes[0], PlanChangeCause::ModelUpdate);
     assert!(
@@ -758,83 +788,112 @@ async fn a_child_cannot_reach_the_parents_plan_and_hears_nothing_of_it() {
     );
     let (returned, _) = result_of(w.requests_of("ROOT").await.last().unwrap(), "d1").unwrap();
     assert!(
-        !returned.contains(CANARY) && !returned.contains(&World::task_id(2)),
+        !returned.contains(CANARY)
+            && !returned.contains(&leaf)
+            && !returned.contains(&World::task_id(2)),
         "{returned}"
     );
 }
 
+// Given: an empty plan and a full one, a foreground and a background delegation
+// When: the root delegates without `plan_task_id`
+// Then: no leaf and no link are made, the plan does not move, nothing is reported for the plan
+//       and the child runs and finishes normally
 #[tokio::test]
-async fn a_full_plan_never_stops_a_child_and_says_the_run_is_untracked() {
-    let mut w = World::new();
-    let operations: Vec<PlanOperation> = (0..storage::conversation_plan::PLAN_MAX_NODES)
-        .map(|n| PlanOperation::Add {
-            client_ref: format!("t{n}"),
-            parent: None,
-            position: None,
-            title: "task".into(),
-            description: None,
-            weight: None,
-            status: Some(PlanTaskStatus::Completed),
-        })
-        .collect();
-    let mut revision = 0;
-    for chunk in operations.chunks(32) {
-        revision = w
-            .handle()
-            .update_conversation_plan(PlanUpdate {
-                thread_id: THREAD.into(),
-                expected_revision: revision,
-                source_run_id: None,
-                operations: chunk.to_vec(),
-            })
-            .unwrap()
-            .revision;
-    }
-    w.script(
-        "ROOT",
-        vec![
-            delegate("d1", "CHILD-FULL work", json!({"name":"overflow"})),
-            done(),
-        ],
-    )
-    .await;
-    w.script(
-        "CHILD-FULL",
-        vec![text_response("ran anyway", FinishReason::Stop)],
-    )
-    .await;
-    let root = w.start_root();
-    w.runtime.wait(root).await.unwrap();
-    let requests = w.requests_of("ROOT").await;
-    let (returned, error) = result_of(requests.last().unwrap(), "d1").unwrap();
-    assert!(!error && returned.contains("ran anyway"), "{returned}");
-    assert_eq!(w.revision(), revision, "the plan was not touched");
-    assert!(
-        w.handle()
-            .conversation_plan_links(THREAD)
-            .unwrap()
-            .is_empty()
-    );
-    let mut untracked = false;
-    loop {
-        let event = w.events.recv().await.expect("the bus stays open");
-        match event.kind {
-            EventKind::Diagnostic(d) if d.code == "conversation_plan_link_failed" => {
-                assert!(d.detail.contains("not tracked"), "{}", d.detail);
-                untracked = true;
+async fn a_delegation_without_a_leaf_leaves_the_plan_alone_whatever_the_plan_holds() {
+    for (full, background) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut w = World::new();
+        let mut revision = 0;
+        if full {
+            let operations: Vec<PlanOperation> = (0..storage::conversation_plan::PLAN_MAX_NODES)
+                .map(|n| PlanOperation::Add {
+                    client_ref: format!("t{n}"),
+                    parent: None,
+                    position: None,
+                    title: "task".into(),
+                    description: None,
+                    weight: None,
+                    status: Some(PlanTaskStatus::Completed),
+                })
+                .collect();
+            for chunk in operations.chunks(32) {
+                revision = w
+                    .handle()
+                    .update_conversation_plan(PlanUpdate {
+                        thread_id: THREAD.into(),
+                        expected_revision: revision,
+                        source_run_id: None,
+                        operations: chunk.to_vec(),
+                    })
+                    .unwrap()
+                    .revision;
             }
-            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                run_id,
-                to: AgentRunPhase::Done,
-                ..
-            }) if run_id == root.to_string() => break,
-            _ => {}
         }
+        let nodes = w
+            .runtime
+            .conversation_plan_tree(THREAD, None, None)
+            .unwrap()
+            .nodes
+            .len();
+        w.script(
+            "ROOT",
+            vec![
+                delegate(
+                    "d1",
+                    "CHILD-FULL work",
+                    json!({"background":background,"name":"overflow"}),
+                ),
+                done(),
+            ],
+        )
+        .await;
+        w.script(
+            "CHILD-FULL",
+            vec![text_response("ran anyway", FinishReason::Stop)],
+        )
+        .await;
+        let root = w.start_root();
+        w.runtime.wait(root).await.unwrap();
+        w.runtime.wait(RunId::new(2)).await.unwrap();
+        let requests = w.requests_of("ROOT").await;
+        let (returned, error) = result_of(requests.last().unwrap(), "d1").unwrap();
+        assert!(!error, "{returned}");
+        assert!(
+            background || returned.contains("ran anyway"),
+            "full={full}: {returned}"
+        );
+        assert_eq!(w.requests_of("CHILD-FULL").await.len(), 1);
+        assert_eq!(
+            w.revision(),
+            revision,
+            "full={full}: the plan was not touched"
+        );
+        assert_eq!(
+            w.runtime
+                .conversation_plan_tree(THREAD, None, None)
+                .unwrap()
+                .nodes
+                .len(),
+            nodes,
+            "full={full}: no leaf was made"
+        );
+        assert!(
+            w.handle()
+                .conversation_plan_links(THREAD)
+                .unwrap()
+                .is_empty(),
+            "full={full}: no link was made"
+        );
+        // Every event of the run is already on the bus: none of them is a plan diagnostic.
+        for event in w.events.drain_pending_snapshot() {
+            if let EventKind::Diagnostic(d) = event.kind {
+                assert_ne!(d.code, "conversation_plan_link_failed", "{}", d.detail);
+            }
+        }
+        // The projector has nothing to follow, so the child's end leaves the plan as it was.
+        w.runtime.project_delegate_link(RunId::new(2));
+        assert_eq!(w.revision(), revision);
     }
-    assert!(
-        untracked,
-        "no diagnostic told the parent the run is untracked"
-    );
 }
 
 #[tokio::test]
@@ -946,43 +1005,35 @@ async fn after_a_restart_a_leaf_whose_child_is_gone_is_interrupted_at_the_roots_
     );
 }
 
-#[test]
-fn a_title_is_the_parents_name_cut_at_a_character_boundary_or_a_short_fallback() {
-    let request = |name: Option<&str>| DelegatePlanRequest {
-        task_id: None,
-        name: name.map(str::to_owned),
-        role: Role::Worker,
-    };
-    let child = RunId::new(7);
-    let long = "あ".repeat(200);
-    let cut = super::super::link::leaf_title(&request(Some(&long)), child);
-    assert!(cut.len() <= storage::conversation_plan::PLAN_TITLE_MAX_BYTES);
-    assert!(long.starts_with(&cut) && !cut.is_empty());
-    for unusable in [None, Some(""), Some("   "), Some("a\u{7}b")] {
-        let title = super::super::link::leaf_title(&request(unusable), child);
-        assert_eq!(title, "worker run-7", "{unusable:?}");
-    }
-    assert_eq!(
-        super::super::link::leaf_title(&request(Some("  tidy  ")), child),
-        "tidy"
-    );
-}
-
 #[tokio::test]
 async fn a_saved_child_restored_by_a_message_is_followed_again_without_a_new_delegation() {
+    saved_child_restored_by_a_message_is_followed_again(false).await;
+}
+
+// Given: a leaf that an earlier build created for a `delegate` without `plan_task_id`
+// When: the saved child is restored by a message
+// Then: the leaf is followed again like a named one: such links are neither migrated nor dropped
+#[tokio::test]
+async fn a_leaf_an_earlier_build_made_for_a_saved_child_is_followed_after_a_message_restores_it() {
+    saved_child_restored_by_a_message_is_followed_again(true).await;
+}
+
+async fn saved_child_restored_by_a_message_is_followed_again(legacy: bool) {
     let mut w = World::new();
-    w.script(
-        "ROOT",
-        vec![
-            delegate(
-                "d1",
-                "CHILD-R work",
-                json!({"background":true,"name":"saved"}),
-            ),
-            done(),
-        ],
-    )
-    .await;
+    let delegating = if legacy {
+        delegate("d1", "CHILD-R work", json!({"background":true}))
+    } else {
+        delegate(
+            "d1",
+            "CHILD-R work",
+            json!({"background":true,"plan_task_id":World::task_id(1)}),
+        )
+    };
+    let mut script = vec![delegating, done()];
+    if !legacy {
+        script.insert(0, add_leaves("p1", &["saved"]));
+    }
+    w.script("ROOT", script).await;
     w.script("CHILD-R", vec![text_response("first", FinishReason::Stop)])
         .await;
     let root = w.start_root();
@@ -990,6 +1041,31 @@ async fn a_saved_child_restored_by_a_message_is_followed_again_without_a_new_del
     let leaf = World::task_id(1);
     let child = RunId::new(2);
     w.runtime.wait(child).await.unwrap();
+    if legacy {
+        assert!(
+            w.handle()
+                .conversation_plan_links(THREAD)
+                .unwrap()
+                .is_empty()
+        );
+        // What the earlier build stored for the finished child: a created leaf, linked.
+        w.handle()
+            .bind_conversation_plan_link(PlanLinkBind {
+                thread_id: THREAD.into(),
+                source: PlanLinkSource {
+                    kind: PlanLinkKind::Delegate,
+                    source_id: child.to_string(),
+                    parent_run_id: Some(root.to_string()),
+                    generation: 0,
+                },
+                target: PlanLinkTarget::Create {
+                    title: "worker run-2".into(),
+                },
+                initial_status: PlanTaskStatus::Completed,
+                stamp: 0,
+            })
+            .unwrap();
+    }
     w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
 
     // A new runtime on the same storage has delegated nothing: only the saved link says that
@@ -1055,10 +1131,11 @@ async fn a_child_waiting_for_an_answer_is_blocked_only_while_a_blocking_question
     w.script(
         "ROOT",
         vec![
+            add_leaves("p1", &["asks"]),
             delegate(
                 "d1",
                 "CHILD-Q work",
-                json!({"background":true,"name":"asks"}),
+                json!({"background":true,"plan_task_id":World::task_id(1)}),
             ),
             done(),
         ],
@@ -1131,10 +1208,11 @@ async fn a_finished_child_continued_by_an_answer_is_followed_again_without_a_new
     w.script(
         "ROOT",
         vec![
+            add_leaves("p1", &["asked"]),
             delegate(
                 "d1",
                 "CHILD-A work",
-                json!({"background":true,"name":"asked"}),
+                json!({"background":true,"plan_task_id":World::task_id(1)}),
             ),
             done(),
         ],

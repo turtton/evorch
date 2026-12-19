@@ -29,6 +29,8 @@ pub(super) struct PredecessorCatalog {
     pub candidate_send: bool,
     /// The previous build's `delegate` before the `module-fix` category, for this model family.
     pub module_fix: Option<crate::module_fix_delegate_fixture::Effective>,
+    /// The previous build's `delegate` before a call without `plan_task_id` stopped creating a leaf.
+    pub plan_omit: Option<crate::module_fix_delegate_fixture::Effective>,
     pub lane_list_closed: bool,
     pub reminder_tools: bool,
     /// Besides the reminder tools, the old build also lacked `history_read`, which no role
@@ -84,6 +86,7 @@ impl PredecessorCatalog {
             || self.lane_detach
             || self.candidate_send
             || self.module_fix.is_some()
+            || self.plan_omit.is_some()
         {
             return self.catalog_before_the_mark(successor);
         }
@@ -191,6 +194,9 @@ impl PredecessorCatalog {
         }
         if let Some(family) = self.module_fix {
             return crate::module_fix_delegate_fixture::old_effective(successor, family);
+        }
+        if let Some(family) = self.plan_omit {
+            return crate::module_fix_delegate_fixture::plan_omit::old_effective(successor, family);
         }
         if self.lane_revisions {
             return super::lane_revision_description::old_tools(successor);

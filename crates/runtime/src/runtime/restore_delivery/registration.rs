@@ -236,8 +236,9 @@ impl AgentRuntime {
         if let Some(entry) = runs.get_mut(&run_id) {
             entry._join = Some(join);
         }
-        // Every restore of a saved run ends here, so a delegated child's leaf is followed again
-        // however the run came back; the runs registry is held, so this only schedules.
+        // A run restored by a message or an answer ends here, so a delegated child's leaf is
+        // followed again; a recovery activation starts the shared plan projector itself (see
+        // `activate_component_reserved`). The runs registry is held, so this only schedules.
         self.follow_restored_delegate(run_id);
         Ok(())
     }

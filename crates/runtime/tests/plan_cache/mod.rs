@@ -610,19 +610,24 @@ async fn fork_and_rewind_seeds_append_one_unplanned_notice_without_editing_sourc
     assert_eq!(h.mock.remaining_scripts(), 0);
 }
 
-/// A delegated child moves the parent's leaf between two of the parent's requests. Nothing
-/// of that reaches the parent's prompt: the result of the read it already sent is unchanged,
-/// the request after the delegation carries no plan state, and only the next explicit
-/// `plan_read` shows the new version, on a wire that stays append-only.
+/// A delegated child moves the leaf it was given between two of the parent's requests. Nothing
+/// of that reaches the parent's prompt: the results it already sent are unchanged, the request
+/// after the delegation carries no plan state, and only the next explicit `plan_read` shows the
+/// new version, on a wire that stays append-only.
 #[tokio::test]
 async fn a_child_moving_the_leaf_changes_only_the_next_explicit_read_and_keeps_the_prefix() {
+    let leaf = format!(
+        "{}:1",
+        storage::conversation_plan::plan_id_for_thread("delegating-plan")
+    );
     let mut h = harness(
         vec![
             read("before"),
+            update("seed", 0, json!([add("Delegated work", "pending")])),
             call(
                 "delegate",
                 "delegate",
-                json!({"target":{"role":"worker"},"prompt":"Do the delegated work"}),
+                json!({"target":{"role":"worker"},"prompt":"Do the delegated work","plan_task_id":leaf}),
             ),
             text_response("child output"),
             read("after"),
@@ -645,7 +650,7 @@ async fn a_child_moving_the_leaf_changes_only_the_next_explicit_read_and_keeps_t
         .unwrap();
     let events = through_phase(&mut h.receiver, run, AgentRunPhase::Done).await;
     let requests = chat_requests(&h);
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 6);
     assert_eq!(h.mock.remaining_scripts(), 0);
     let usage: Vec<_> = events
         .iter()
@@ -660,15 +665,15 @@ async fn a_child_moving_the_leaf_changes_only_the_next_explicit_read_and_keeps_t
             _ => None,
         })
         .collect();
-    assert_eq!(usage.len(), 5);
-    let root: Vec<usize> = (0..5).filter(|n| usage[*n].0 == run.to_string()).collect();
-    assert_eq!(root, [0, 1, 3, 4], "the child's request is the third");
+    assert_eq!(usage.len(), 6);
+    let root: Vec<usize> = (0..6).filter(|n| usage[*n].0 == run.to_string()).collect();
+    assert_eq!(root, [0, 1, 2, 4, 5], "the child's request is the fourth");
 
     let plan = h
         .runtime
         .conversation_plan_summary("delegating-plan")
         .unwrap();
-    // The bind and the completion, and the running state when the follower saw it in time.
+    // The seeded leaf and its completion, and the running state when the follower saw it in time.
     assert!(plan.revision >= 2, "{}", plan.revision);
     let plan_id = plan.plan_id.unwrap();
     for pair in root.windows(2) {
@@ -680,21 +685,52 @@ async fn a_child_moving_the_leaf_changes_only_the_next_explicit_read_and_keeps_t
 
     let sent = tool_result_text(&requests[1], "before");
     assert_eq!(result(&requests[1], "before")["revision"], 0);
-    for index in [3, 4] {
+    let seeded = tool_result_text(&requests[2], "seed");
+    for index in [2, 4, 5] {
         assert_eq!(
             tool_result_text(&requests[index], "before"),
             sent,
             "a result already sent is never rewritten"
         );
     }
+    for index in [4, 5] {
+        assert_eq!(
+            tool_result_text(&requests[index], "seed"),
+            seeded,
+            "a result already sent is never rewritten"
+        );
+    }
     assert!(
-        !requests[3].to_string().contains(&plan_id),
+        !tool_result_text(&requests[4], "delegate").contains(&plan_id),
         "the request after the delegation carries no plan state"
+    );
+    // Everything appended after the last pre-delegation request (the delegate call and its
+    // result, and anything the runtime might add on its own) carries no plan state; only
+    // the leaf the call itself named, which is the model's own argument, may appear.
+    let sent_len = requests[2]["messages"].as_array().unwrap().len();
+    let appended: Vec<&Value> = requests[4]["messages"].as_array().unwrap()[sent_len..]
+        .iter()
+        .collect();
+    assert!(
+        appended
+            .iter()
+            .any(|message| message["tool_call_id"] == "delegate"),
+        "the delegate result is part of the appended messages"
+    );
+    let appended = serde_json::to_string(&appended).unwrap();
+    assert_eq!(
+        appended.matches(leaf.as_str()).count(),
+        1,
+        "only the delegate call's own plan_task_id names the leaf: {appended}"
+    );
+    assert!(
+        !appended.replace(leaf.as_str(), "").contains(&plan_id),
+        "nothing appended after the delegation carries unrequested plan state: {appended}"
     );
     for request in &requests {
         assert!(notices(request).is_empty());
     }
-    let after = result(&requests[4], "after");
+    let after = result(&requests[5], "after");
     assert_eq!(after["revision"], plan.revision);
     assert_eq!(after["plan_id"], plan_id.as_str());
     assert_eq!(after["nodes"][0]["status"], "completed");

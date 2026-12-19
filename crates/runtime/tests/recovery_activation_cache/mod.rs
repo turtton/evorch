@@ -23,6 +23,7 @@ mod codex_nullable_record;
 mod cold_chat;
 #[cfg(target_os = "linux")]
 mod cold_reviewer;
+mod delegate_plan_omit;
 mod evaluation_wait;
 mod evaluator_report;
 mod evaluator_start_description;
@@ -117,6 +118,13 @@ enum SchemaCase {
     /// The same on the catalog of a lane root.
     ModuleFixLaneRoot,
     ModuleFixUnchanged,
+    /// A `delegate` without `plan_task_id` stopped creating a plan leaf: two strings of `delegate` changed.
+    PlanOmit,
+    /// The same on a GPT-family model, whose `delegate` also carries the subagent context note.
+    PlanOmitGpt,
+    /// The same on the catalog of a lane root.
+    PlanOmitLaneRoot,
+    PlanOmitUnchanged,
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
@@ -506,6 +514,7 @@ async fn recover_case(
         SchemaCase::AskUserLaneRoot
             | SchemaCase::AskUserLaneRootUnchanged
             | SchemaCase::ModuleFixLaneRoot
+            | SchemaCase::PlanOmitLaneRoot
     )
     .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
@@ -519,8 +528,21 @@ async fn recover_case(
         schema_case,
         SchemaCase::ModuleFix | SchemaCase::ModuleFixGpt | SchemaCase::ModuleFixLaneRoot
     );
-    let module_fix = module_fix_change || matches!(schema_case, SchemaCase::ModuleFixUnchanged);
-    let module_fix_family = if matches!(schema_case, SchemaCase::ModuleFixGpt) {
+    let plan_omit_change = matches!(
+        schema_case,
+        SchemaCase::PlanOmit | SchemaCase::PlanOmitGpt | SchemaCase::PlanOmitLaneRoot
+    );
+    // Both change only `delegate`, and the call the old build made is not made again by either.
+    let module_fix = module_fix_change
+        || plan_omit_change
+        || matches!(
+            schema_case,
+            SchemaCase::ModuleFixUnchanged | SchemaCase::PlanOmitUnchanged
+        );
+    let module_fix_family = if matches!(
+        schema_case,
+        SchemaCase::ModuleFixGpt | SchemaCase::PlanOmitGpt
+    ) {
         module_fix_delegate_fixture::Effective::Gpt
     } else {
         module_fix_delegate_fixture::Effective::Generic
@@ -571,6 +593,7 @@ async fn recover_case(
         || lane_answer
         || candidate_send
         || module_fix_change
+        || plan_omit_change
         || lane_revisions
         || lane_list_closed
         || categories
@@ -590,6 +613,7 @@ async fn recover_case(
                 | SchemaCase::LaneDetachUnchanged
                 | SchemaCase::CandidateSendUnchanged
                 | SchemaCase::ModuleFixUnchanged
+                | SchemaCase::PlanOmitUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
@@ -762,6 +786,7 @@ async fn recover_case(
             lane_detach,
             candidate_send,
             module_fix: module_fix_change.then_some(module_fix_family),
+            plan_omit: plan_omit_change.then_some(module_fix_family),
             lane_list_closed,
             categories,
             wait_liveness,
@@ -1126,6 +1151,7 @@ async fn recover_case(
             || lane_detach
             || candidate_send
             || module_fix_change
+            || plan_omit_change
             || lane_list_closed
             || categories
             || review_of
@@ -1220,6 +1246,7 @@ async fn recover_case(
                 || lane_detach
                 || candidate_send
                 || module_fix_change
+                || plan_omit_change
                 || lane_list_closed
                 || categories
                 || shell_poll
@@ -1978,6 +2005,21 @@ async fn recover_case(
             module_fix_family,
         );
     }
+    if plan_omit_change {
+        delegate_plan_omit::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+            module_fix_family,
+        );
+    }
     if module_fix {
         module_fix_category::assert_reexecution_absent(
             h.wire,
@@ -1988,7 +2030,10 @@ async fn recover_case(
             h.mock.remaining_scripts(),
         );
     }
-    if matches!(schema_case, SchemaCase::ModuleFixUnchanged) {
+    if matches!(
+        schema_case,
+        SchemaCase::ModuleFixUnchanged | SchemaCase::PlanOmitUnchanged
+    ) {
         module_fix_category::assert_unchanged(h.wire, &requests, after_index);
     }
     assert_system_kept(&requests);

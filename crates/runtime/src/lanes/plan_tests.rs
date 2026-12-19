@@ -513,7 +513,7 @@ async fn a_restarted_runtime_follows_a_lane_it_knows_only_from_the_ledger() {
 }
 
 #[tokio::test]
-async fn a_lanes_own_delegation_changes_only_the_lanes_plan_and_the_lead_plan_stays_hidden() {
+async fn a_lanes_own_delegation_without_a_leaf_changes_no_plan_and_the_lead_plan_stays_hidden() {
     let mut f = Fixture::new();
     let lead = f.lead().await;
     let secret = f.add_leaf("lead", CANARY);
@@ -528,7 +528,8 @@ async fn a_lanes_own_delegation_changes_only_the_lanes_plan_and_the_lead_plan_st
         .task_id;
     let settled = f.revision("lead");
 
-    // The lane delegates; its own plan gets the leaf, the lead's plan does not move.
+    // The lane delegates without naming a leaf: neither its own plan nor the lead's moves.
+    let lane_settled = f.revision(&lane.thread_id);
     f.runtime
         .send_message(
             lane.root_run_id,
@@ -545,7 +546,8 @@ async fn a_lanes_own_delegation_changes_only_the_lanes_plan_and_the_lead_plan_st
         .expect("the lane delegated");
     f.runtime.wait(child).await.unwrap();
     assert_eq!(f.revision("lead"), settled);
-    assert_eq!(f.plan(&lane.thread_id).nodes.len(), 1);
+    assert_eq!(f.revision(&lane.thread_id), lane_settled);
+    assert!(f.plan(&lane.thread_id).nodes.is_empty());
 
     // A forged plan edit from the lane names the lead's thread and plan, and changes neither.
     f.runtime
