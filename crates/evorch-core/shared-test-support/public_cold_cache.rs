@@ -47,11 +47,18 @@ pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
     } else {
         Replace::PublicStop
     };
-    drive_with_origin(artifact, changed_catalog, false, replace);
+    drive_with_origin(artifact, changed_catalog, false, replace, false);
 }
 
 pub(super) fn drive_from_planned_successor(artifact: &ProductArtifact) {
-    drive_with_origin(artifact, false, true, Replace::PublicStop);
+    drive_with_origin(artifact, false, true, Replace::PublicStop, false);
+}
+
+/// A core started without providers gets its first one from a reload, then the run it serves is
+/// cold-resumed by a build of the same catalog: the tools it recorded are those of a core started
+/// with providers (#1750).
+pub(super) fn drive_first_provider_after_boot(artifact: &ProductArtifact) {
+    drive_with_origin(artifact, false, false, Replace::PublicStop, true);
 }
 
 /// The same contract with the GUI's Update as the way the core is replaced.
@@ -61,14 +68,23 @@ pub(super) fn drive_update(
     changed_catalog: bool,
     update: &mut dyn UpdateReplace,
 ) {
-    drive_with_origin(artifact, changed_catalog, false, Replace::Update(update));
+    drive_with_origin(
+        artifact,
+        changed_catalog,
+        false,
+        Replace::Update(update),
+        false,
+    );
 }
 
+/// The first provider is applied by a reload after the core booted without one
+/// (`providers_after_boot`).
 fn drive_with_origin(
     artifact: &ProductArtifact,
     changed_catalog: bool,
     planned_successor: bool,
     mut replace: Replace<'_>,
+    providers_after_boot: bool,
 ) {
     let env = IsolatedEnv::new();
     let model = "mock-model";
@@ -102,7 +118,11 @@ fn drive_with_origin(
         "type = \"openai-compatible\"",
         "type = \"openai\"\napi_protocol = \"openai-responses\"",
     );
-    std::fs::write(path, config).unwrap();
+    std::fs::write(&path, &config).unwrap();
+    let provider_text = providers_after_boot.then_some(config);
+    if provider_text.is_some() {
+        std::fs::write(&path, "[compaction]\ncontext_window_tokens = 1000000\n").unwrap();
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -159,6 +179,10 @@ fn drive_with_origin(
     let (run, client, stream, epoch) = rt.block_on(async {
         let client = connect(&socket, "responses-before-cold", LocalSurface::Desktop).await;
         let mut stream = wire::subscribe_all(&client).await;
+        if let Some(text) = &provider_text {
+            std::fs::write(&path, text).unwrap();
+            reload_models(&client, &mut stream, "first-provider-reload").await;
+        }
         let run = client
             .command(chat("before-cold", "Read the plan and reply."))
             .await
@@ -247,6 +271,15 @@ fn drive_with_origin(
             assert_eq!(tx.components[0].disposition, RestartDisposition::Activated);
             assert_eq!(tx.expected.len(), 1, "{tx:?}");
             assert_eq!(tx.expected[0].run_id, run.as_str());
+            if providers_after_boot {
+                for tool in runtime::compiled_standard_tool_catalog() {
+                    assert!(
+                        tx.metadata.old_builtin_tool_names.contains(&tool.name),
+                        "{} is not a recorded build tool: {tx:?}",
+                        tool.name
+                    );
+                }
+            }
             if let Some(existing) = &existing_claims {
                 let claims = db().recovery_claims().unwrap();
                 let new: Vec<_> = claims
@@ -407,6 +440,44 @@ fn drive_with_origin(
     }
     assert_eq!(next.1, first.0, "{usage:?}");
     assert_eq!(provider.remaining_scripts(), 0);
+}
+
+/// Applies the saved file to the running core and waits for the end of the operation.
+async fn reload_models(
+    client: &workbench_client::WorkbenchClient,
+    stream: &mut workbench_client::Subscription,
+    id: &str,
+) {
+    use workbench_protocol::{
+        commands::Command,
+        events::UiEvent,
+        ids::OperationId,
+        namespaces::settings::{ReloadModels, SettingsCommand, SettingsEvent},
+        operation::OperationState,
+    };
+    let id = OperationId::new(id).unwrap();
+    client
+        .command(Command::Settings(SettingsCommand::ReloadModels(
+            ReloadModels {
+                operation_id: id.clone(),
+            },
+        )))
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        if let UiEvent::Settings(SettingsEvent::SettingsOperationCompleted { operation }) =
+            event.event
+            && operation.operation.operation_id == id
+        {
+            assert_eq!(
+                operation.operation.state,
+                OperationState::Ready,
+                "{operation:?}"
+            );
+            return;
+        }
+    }
+    panic!("the subscription ended before the reload finished");
 }
 
 /// A core that cold-activated a clean stop can itself be restarted: the live

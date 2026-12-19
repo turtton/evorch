@@ -184,7 +184,8 @@ async fn assert_role_requests(
     saved: &config::Config,
     requests: &mut mpsc::UnboundedReceiver<Value>,
     browser_fixture: bool,
-) {
+) -> serde_json::Map<String, Value> {
+    let mut sent_tools = serde_json::Map::new();
     let model = core.runtime.project_model_snapshot(&options.project_root);
     for (role, name) in [
         Role::Orchestrator,
@@ -232,6 +233,7 @@ async fn assert_role_requests(
                 )
             });
         assert_eq!(request["model"], MODEL);
+        sent_tools.insert(name.to_owned(), request["tools"].clone());
         if role == Role::Evaluator || (role == Role::WebResearcher && browser_fixture) {
             let prefix = if role == Role::Evaluator {
                 "eval_"
@@ -246,6 +248,25 @@ async fn assert_role_requests(
         }
     }
     assert!(requests.try_recv().is_err());
+    sent_tools
+}
+
+/// What a core offers every role, with the directories of this run made comparable: the
+/// build-owned catalog a restart records and the tools each role's first request carries.
+fn tool_surface(
+    core: &BootstrappedHost,
+    sent_tools: serde_json::Map<String, Value>,
+    directories: &[&std::path::Path],
+) -> Value {
+    let mut surface = serde_json::json!({
+        "restart_catalog": core.runtime.restart_builtin_tool_catalog(&[]),
+        "sent_tools": sent_tools,
+    })
+    .to_string();
+    for directory in directories {
+        surface = surface.replace(directory.to_str().unwrap(), "<dir>");
+    }
+    serde_json::from_str(&surface).unwrap()
 }
 
 #[tokio::test]
@@ -268,6 +289,7 @@ async fn startup_flow_fixture() {
         ));
     }
     let mut unconfigured_result = None;
+    let mut unconfigured_surface = None;
     for configured in [false, true] {
         let dir = test_socket_dir::SplitDir::new();
         let project = dir.path().join("project");
@@ -343,7 +365,7 @@ async fn startup_flow_fixture() {
         ) else {
             panic!("expected preview");
         };
-        assert_eq!(preview.started_without_providers, !configured);
+        assert!(!preview.started_without_providers);
         assert_eq!(preview.rows.len(), 9);
         assert!(preview.can_approve());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_only);
@@ -378,17 +400,8 @@ async fn startup_flow_fixture() {
             assert_eq!(unconfigured_result.as_deref(), Some(saved_text.as_str()));
         } else {
             unconfigured_result = Some(saved_text);
-            assert_ne!(
-                core.runtime
-                    .project_model_snapshot(&options.project_root)
-                    .selected_model(Role::Worker, None),
-                format!("local/{MODEL}")
-            );
-            core.shutdown().await.unwrap();
-            drop(core);
-            core = boot(&options).await;
         }
-        assert_role_requests(
+        let sent_tools = assert_role_requests(
             &core,
             &options,
             &saved,
@@ -396,6 +409,19 @@ async fn startup_flow_fixture() {
             browser_executable.is_some(),
         )
         .await;
+        let directories = [
+            options.project_root.as_path(),
+            options.config_dir.as_path(),
+            dir.path(),
+        ];
+        let surface = tool_surface(&core, sent_tools, &directories);
+        if configured {
+            // The core that got its provider from a reload offers exactly what a core started
+            // with it does, so a restart recovers its runs with the same catalog.
+            assert_eq!(unconfigured_surface.as_ref(), Some(&surface));
+        } else {
+            unconfigured_surface = Some(surface);
+        }
         core.shutdown().await.unwrap();
     }
     mock.abort();
@@ -484,7 +510,7 @@ async fn setup_flow_fixture() {
     let shadow = options.config_dir.join("skills/evorch-setup");
     std::fs::create_dir_all(&shadow).unwrap();
     std::fs::write(shadow.join("SKILL.md"), "---\nname: evorch-setup\ndescription: A user-level override.\n---\nUSER SKILL OVERRIDE BODY\n").unwrap();
-    let mut core = boot_guided(&options, &guide).await;
+    let core = boot_guided(&options, &guide).await;
     let start = |core: &BootstrappedHost, revision: SettingsRevision| {
         core.host.lock().unwrap().handle_command(
             Command::Conversation(ConversationCommand::StartSetup(StartSetup {
@@ -499,8 +525,40 @@ async fn setup_flow_fixture() {
         )
     };
     let reduced = start(&core, snapshot(&core).revision).unwrap_err();
-    assert!(reduced.message.contains("Restart"), "{reduced:?}");
+    assert!(!reduced.message.contains("Restart"), "{reduced:?}");
     assert!(mock.recorded_requests().is_empty());
+    let availability = core
+        .host
+        .lock()
+        .unwrap()
+        .handle_query(
+            &SessionId::new("initial-routing-test").unwrap(),
+            &Query::Conversation(
+                workbench_protocol::conversation::ConversationQuery::GetSetupAvailability {},
+            ),
+            &crate::provenance::local_desktop(),
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            availability,
+            QueryReply::Conversation(
+                workbench_protocol::conversation::ConversationReply::SetupAvailability {
+                    started_without_providers: false
+                }
+            )
+        ),
+        "{availability:?}"
+    );
+    // Still no provider: the reload applies the file as it is and the core stays usable.
+    operation(
+        &core,
+        SettingsCommand::ReloadModels(ReloadModels {
+            operation_id: op("apply-empty"),
+        }),
+    )
+    .await;
+    assert!(snapshot(&core).apply_failure.is_none());
     let provider_only = format!(
         r#"version = 3
 [providers.local]
@@ -512,7 +570,8 @@ default_model = "{MODEL}"
 "#,
         mock.base_url()
     );
-    // External edit emulates writing and reloading a provider on this reduced core.
+    // External edit emulates writing a provider; the reload applies it to this core without a
+    // restart (#1750).
     std::fs::write(&path, &provider_only).unwrap();
     operation(
         &core,
@@ -528,12 +587,7 @@ default_model = "{MODEL}"
         }),
     )
     .await;
-    assert!(start(&core, snapshot(&core).revision).is_err());
     assert!(mock.recorded_requests().is_empty());
-    core.shutdown().await.unwrap();
-    drop(core);
-
-    let core = boot_guided(&options, &guide).await;
     assert!(core.config.routing.routes.is_empty());
     let mut events = core.runtime.event_bus().subscribe();
     let revision = snapshot(&core).revision;

@@ -82,7 +82,8 @@ impl ExecutionComponents {
         })
     }
 
-    /// No child is spawned while constructing a planned successor executor.
+    /// No child is spawned while constructing a planned successor executor. Also the executor of
+    /// a core started without providers whose model a reload can set (#1750).
     pub fn planned(
         bus: Arc<EventBus>,
         root: PathBuf,
@@ -106,7 +107,8 @@ impl ExecutionComponents {
         })
     }
 
-    /// An unconfigured core can serve health without requiring bwrap or exposing tools.
+    /// For a core without providers whose fixed test-seam model is never replaced: it can serve
+    /// health without requiring bwrap or exposing tools.
     /// The legacy GUI deliberately keeps production tools, including in demo mode.
     pub fn unconfigured(bus: Arc<EventBus>, root: PathBuf) -> Result<Self, runtime::RuntimeError> {
         Ok(Self {
