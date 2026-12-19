@@ -195,6 +195,110 @@ async fn a_session_that_waited_for_its_slot_keeps_its_input_catalog_and_prefix()
     rig.settle().await;
 }
 
+/// Reads the bus until `run` waits on the profile's request limit.
+async fn until_waiting_on_capacity(events: &mut event_bus::EventReceiver, rig: &Rig, run: RunId) {
+    loop {
+        events.recv().await.expect("the bus stays open");
+        let waiting = rig.runtime.list_agents().into_iter().any(|agent| {
+            agent.run_id == run && agent.waiting == Some(WaitingObservation::ProviderCapacity)
+        });
+        if waiting {
+            return;
+        }
+    }
+}
+
+// Given: an SDK profile (SDK-capable by its configuration) with a limit of one slot, which run A
+// holds (its request is held at the SDK's upstream); run B has a follow-up waiting for it and run
+// C then starts and waits too.
+// When: the held request is released and the slot is returned.
+// Then: nothing of B or C was sent while they waited, then the requests reach the provider in the
+// order they began to wait, B's follow-up and then C's first request, and both runs finish their
+// turn, whichever of the two reports first.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_waiting_on_an_sdk_capable_profile_reach_the_provider_in_arrival_order() {
+    use event_bus::{EventKind, LifecycleEvent};
+    let one_slot = |config: &mut config::Config| {
+        config
+            .providers
+            .get_mut(PROFILE)
+            .unwrap()
+            .max_concurrent_requests = std::num::NonZeroU32::new(1);
+    };
+    let rig = Rig::start_configured(one_slot).await.with_storage();
+    let mut events = rig.bus.subscribe();
+
+    let run_b = rig.chat("sdk-fifo-b", &opening("BBBB-2222", "bravo"));
+    until_phase(&mut events, run_b, AgentRunPhase::Waiting).await;
+
+    // Run A's next request is held at the mock and keeps the only slot.
+    let run_a = rig.chat("sdk-fifo-a", &opening("AAAA-1111", "alpha"));
+    until_phase(&mut events, run_a, AgentRunPhase::Waiting).await;
+    rig.runtime
+        .send_message(run_a, "alpha again [hold]".into())
+        .unwrap();
+    rig.mock.wait_requests(3).await;
+    let before = rig.mock.requests().len();
+
+    rig.runtime
+        .send_message(run_b, "B-AFTER-WAIT".into())
+        .unwrap();
+    until_waiting_on_capacity(&mut events, &rig, run_b).await;
+    let run_c = rig.chat("sdk-fifo-c", &opening("CCCC-3333", "charlie"));
+    until_waiting_on_capacity(&mut events, &rig, run_c).await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        before,
+        "nothing is sent while the profile is full"
+    );
+
+    rig.mock.release();
+    let ids = [run_a, run_b, run_c].map(|run| run.to_string());
+    let mut done = [false; 3];
+    while !done.iter().all(|done| *done) {
+        let event = events.recv().await.expect("the bus stays open");
+        let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            &event.kind
+        else {
+            continue;
+        };
+        let Some(index) = ids.iter().position(|id| id == &run_id.to_string()) else {
+            continue;
+        };
+        match to {
+            AgentRunPhase::Waiting => done[index] = true,
+            AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
+                panic!("run {run_id} ended instead of finishing its turn: {event:?}")
+            }
+            _ => {}
+        }
+    }
+
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), before + 2);
+    let first_of = |needle: &str| {
+        requests
+            .iter()
+            .position(|request| request.body["messages"].to_string().contains(needle))
+            .unwrap_or_else(|| panic!("no request carries {needle}"))
+    };
+    let b_follow_up = requests
+        .iter()
+        .position(|request| request.last_user_text.contains("B-AFTER-WAIT"))
+        .expect("B's follow-up reached the provider");
+    assert!(
+        b_follow_up < first_of("CCCC-3333"),
+        "the first request after the slot returned is B's follow-up, then C's first request"
+    );
+    assert!(b_follow_up >= before);
+
+    for run in [run_a, run_b, run_c] {
+        rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    }
+    rig.settle().await;
+}
+
 /// What the run's error phase said (the reason the lead and the user see).
 fn error_reason(events: &[event_bus::Event]) -> String {
     events

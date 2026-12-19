@@ -665,14 +665,12 @@ pub struct ProviderProfileConfig {
     pub show_quota: Option<bool>,
     /// Inference backend (`anthropic-subscription` only. ADR 0048). When omitted, the default for new runs applies
     /// (`agent-sdk`; it can start only when the startup material of a dedicated profile, such as `sdk_live`, is complete).
-    /// To go back to the old native backend, state `backend = { type = "native" }` explicitly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<super::ProviderBackendConfig>,
     /// Provides the live startup material for `agent-sdk` (bundle, dedicated store, expected account) while
     /// `backend` is omitted (`anthropic-subscription` only). Combining it with an explicit `backend = { type = "agent-sdk" }`
     /// that carries its own `live` or `offline_mock` is a configuration error; one that carries neither (only
-    /// `max_resident_sessions`) is accepted and takes its launch material from here. It can be combined with an explicit `native`: new runs use native, and this material remains only as
-    /// startup material for finishing existing SDK runs.
+    /// `max_resident_sessions`) is accepted and takes its launch material from here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sdk_live: Option<super::AgentSdkLive>,
     /// Where this profile sends what the Claude Agent SDK cannot do (`anthropic-subscription` only).
@@ -705,38 +703,32 @@ impl ProviderProfileConfig {
         self.stop_at_quota_used_percent.is_some() || self.stop_below_balance_usd.is_some()
     }
 
-    /// Whether this profile has both the native and the Agent SDK client (`anthropic-subscription`
-    /// with `anthropic-messages`). Both share the one `max_concurrent_requests` bucket; this does
-    /// not depend on the backend a new run picks.
+    /// Whether this profile has the Agent SDK client (`anthropic-subscription` with
+    /// `anthropic-messages`). It does not depend on the backend a new run picks.
     pub fn has_subscription_clients(&self) -> bool {
         self.provider_type == ProviderTypeConfig::AnthropicSubscription
             && self.api_protocol == ApiProtocolConfig::AnthropicMessages
     }
 
     /// この profile の quota を取得できるか。種別が対応していても、新規 run が `agent-sdk` の
-    /// profile (明示、または `backend` 省略の既定) は取得しない (取得は native の認証・refresh で
-    /// 実サービスへ接続するため。ADR 0048: SDK の profile は native の認証を起動しない)。
+    /// profile (明示、または `backend` 省略の既定) は取得しない (取得は OAuth の認証・refresh で
+    /// 実サービスへ接続するため。ADR 0048: SDK の profile はその認証を起動しない)。
     pub fn quota_supported(&self) -> bool {
         self.provider_type.quota_supported()
             && self.new_run_backend() != Some(super::SubscriptionBackend::AgentSdk)
     }
 
     /// 新規・空の run がこの profile で使う subscription backend。`anthropic-subscription` 以外は
-    /// `None`。明示の `backend` があればそれ、省略なら `agent-sdk` (ADR 0048 段階 3)。
+    /// `None`。常に `agent-sdk` (ADR 0048)。
     /// 既存の run はこの値ではなく、開始時に保存した選択に従う。
     pub fn new_run_backend(&self) -> Option<super::SubscriptionBackend> {
         if self.provider_type != ProviderTypeConfig::AnthropicSubscription {
             return None;
         }
-        Some(match &self.backend {
-            Some(super::ProviderBackendConfig::Native) => super::SubscriptionBackend::Native,
-            Some(super::ProviderBackendConfig::AgentSdk { .. }) | None => {
-                super::SubscriptionBackend::AgentSdk
-            }
-        })
+        Some(super::SubscriptionBackend::AgentSdk)
     }
 
-    /// `backend` が backend の選択として明示されているか (`native` も含む)。起動材料を持たない
+    /// `backend` が backend の選択として明示されているか。起動材料を持たない
     /// `agent-sdk` (`max_resident_sessions` だけを書いたもの) は上限の置き場であって選択ではなく、
     /// 省略時と同じく明示とは数えない: 既存 run の backend 判定を変えてはならない。
     pub fn backend_is_explicit(&self) -> bool {

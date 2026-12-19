@@ -3934,3 +3934,96 @@ async fn a_changed_credential_is_checked_over_the_store_the_session_holds() {
     assert_eq!(mock.requests().len(), 1);
     assert_nothing_left(&mut run).await;
 }
+
+/// The record format this build reads (`BINDING_FORMAT` of the SDK's store).
+const RECORD_FORMAT: u32 = 2;
+
+/// Writes the SDK session record found in `run`'s directory, claiming to be `owner`'s and in
+/// `format`.
+fn write_record(run: &str, owner: &str, profile: &str, format: u32) {
+    let dir = providers::provider::claude_agent_sdk::run_copy_dir(run).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = json!({
+        "format": format, "run_id": owner, "profile": profile, "account": "account",
+        "session_id": "session",
+        "versions": {"protocol": 1, "sdk": "sdk", "claude_code": "cli", "node": "node"},
+        "model": live_rig::MODEL, "system_digest": "s", "catalog_digest": "c",
+        "max_output_tokens": null, "effort": null,
+        "host": {"messages": 0, "fingerprint": "f"}, "sdk": null,
+        "pending": [], "turns": 0, "holder": 0,
+    });
+    std::fs::write(dir.join("binding.json"), record.to_string()).unwrap();
+}
+
+// Given: four runs that each send a history (user, assistant, user): one with no session record
+//        (as a run that never began on the SDK has none), and three whose record is of an older
+//        format, of a newer format, or owned by another run
+// When: each sends on the product client, and then a new run with no history sends on it
+// Then: each of the four is refused on its own with a reason, with nothing sent to the service
+//       and no process launched, and the new run is answered
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_with_history_and_no_usable_session_record_is_refused_and_the_next_run_is_served() {
+    let rig = live_rig::LiveRig::new().await;
+    let profile = rig.settings.profile.clone();
+    write_record(
+        "run-old-format",
+        "run-old-format",
+        &profile,
+        RECORD_FORMAT - 1,
+    );
+    write_record(
+        "run-new-format",
+        "run-new-format",
+        &profile,
+        RECORD_FORMAT + 1,
+    );
+    write_record(
+        "run-other-owner",
+        "run-someone-else",
+        &profile,
+        RECORD_FORMAT,
+    );
+    let user = |text: &str| live_rig::LiveRig::text(providers::Role::User, text);
+    let history = [
+        user("one"),
+        live_rig::LiveRig::text(providers::Role::Assistant, "answer"),
+        user("two"),
+    ];
+    let sent_before = rig.mock.requests().len();
+    let launched_before = rig.ledger.child_stats().registered;
+    for run in [
+        "run-missing",
+        "run-old-format",
+        "run-new-format",
+        "run-other-owner",
+    ] {
+        let refused = rig
+            .send(run, &history)
+            .await
+            .expect_err("a history without a usable record is refused");
+        let reason = refused.to_string();
+        assert!(!reason.trim().is_empty(), "{run}");
+        if run == "run-missing" {
+            assert!(
+                reason.contains("no Claude Agent SDK session record"),
+                "{run}: {reason}"
+            );
+        }
+        assert_eq!(
+            rig.mock.requests().len(),
+            sent_before,
+            "{run}: nothing sent"
+        );
+        assert_eq!(
+            rig.ledger.child_stats().registered,
+            launched_before,
+            "{run}: nothing launched"
+        );
+    }
+    let fresh = rig
+        .send("run-fresh", &[user("hello")])
+        .await
+        .expect("a run with no history is served");
+    assert!(reply_text(&fresh).starts_with("Mock reply"), "{fresh:?}");
+    assert_eq!(rig.mock.requests().len(), sent_before + 1);
+}

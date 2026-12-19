@@ -671,7 +671,7 @@ fn failed(code: ErrorCode) -> OperationState {
 
 // Given: a login of a saved provider that waits for the code, and an unrelated settings change that
 //        is saved but not applied
-// When: the provider is renamed, removed, set to native or given an `sdk_live`, and the code is pasted
+// When: the provider is renamed, removed or given an `sdk_live`, and the code is pasted
 // Then: each ends the login as refused, nothing is written for the provider, nothing is left, and
 //       the unrelated change is neither applied nor lost
 #[tokio::test(flavor = "multi_thread")]
@@ -687,16 +687,12 @@ default_model = 'm'\n";
         bundle().display(),
         "0".repeat(32)
     );
-    let changes: [(&str, String); 4] = [
+    let changes: [(&str, String); 3] = [
         (
             "renamed",
             SAVED.replace("claude-personal", "claude-renamed") + other,
         ),
         ("removed", format!("version = 3\n{other}")),
-        (
-            "native",
-            format!("{SAVED}backend = {{ type = 'native' }}\n{other}"),
-        ),
         ("sdk_live", format!("{SAVED}{sdk_live}{other}")),
     ];
     for (name, text) in changes {
@@ -792,52 +788,6 @@ async fn a_lost_record_is_never_replaced_by_another_accounts_sign_in() {
         Readiness::BindingLost
     );
     rig.assert_nothing_left();
-}
-
-// Given: a profile that was on the native backend with a token in the keychain
-// When: its native row is removed from the file, the status is refreshed and the person signs in
-// Then: the slot is the SDK's and Missing without a keychain read, the sign-in makes it Present,
-//       and the keychain was never asked
-#[tokio::test(flavor = "multi_thread")]
-async fn moving_a_native_profile_to_the_sdk_reads_no_keychain_and_signs_in() {
-    let native = SAVED.to_owned() + "backend = { type = 'native' }\n";
-    let mut rig = Rig::new(&native).await;
-    rig.keyring.token.store(true, Ordering::SeqCst);
-    rig.run(AuthCommand::RefreshCredentials(RefreshCredentials {
-        operation_id: op("refresh-0"),
-    }));
-    rig.settled("refresh-0").await;
-    let native_slot = rig.slot("claude-personal");
-    assert!(native_slot.sdk.is_none(), "native stays a keychain slot");
-    assert!(matches!(native_slot.state, CredentialState::Present { .. }));
-    assert!(rig.keyring.asked.load(Ordering::SeqCst) > 0);
-    assert_eq!(
-        rig.change_config("move-1", SAVED).await,
-        OperationState::Ready
-    );
-    let asked = rig.keyring.asked.load(Ordering::SeqCst);
-    rig.run(AuthCommand::RefreshCredentials(RefreshCredentials {
-        operation_id: op("refresh-1"),
-    }));
-    rig.settled("refresh-1").await;
-    let slot = rig.slot("claude-personal");
-    assert!(slot.sdk.is_some(), "{slot:?}");
-    assert_eq!(slot.state, CredentialState::Missing);
-    assert_eq!(
-        rig.keyring.asked.load(Ordering::SeqCst),
-        asked,
-        "no keychain read"
-    );
-    rig.sign_in("login-1", "claude-personal").await;
-    rig.run(AuthCommand::RefreshCredentials(RefreshCredentials {
-        operation_id: op("refresh-2"),
-    }));
-    rig.settled("refresh-2").await;
-    assert!(matches!(
-        rig.slot("claude-personal").state,
-        CredentialState::Present { .. }
-    ));
-    assert_eq!(rig.keyring.asked.load(Ordering::SeqCst), asked);
 }
 
 // Given: a login that waits for its code

@@ -5,7 +5,7 @@
 //!
 //! The core is bootstrapped (the production composition, including the artifact
 //! wiring) and the turns of one conversation cross the production routing and
-//! HTTP adapters, for the Chat Completions and the subscription (Claude) wire.
+//! HTTP adapters, for the Chat Completions wire.
 //! The assertions read the recorded requests: the tool array is byte-identical
 //! across the turns whether the helper is absent, not started, running, crashed
 //! or restarted; the input-derived cache prefix only grows (tool success, a
@@ -50,10 +50,8 @@ fn tool_names(provider: &cache::Provider, request: &Value) -> Vec<String> {
         .expect("the request carries its tools")
         .iter()
         .map(|tool| {
-            let name = match provider {
-                cache::Provider::Api(_) => &tool["function"]["name"],
-                cache::Provider::Claude(_) => &tool["name"],
-            };
+            let cache::Provider::Api(_) = provider;
+            let name = &tool["function"]["name"];
             name.as_str().expect("a tool has a name").to_owned()
         })
         .collect()
@@ -69,14 +67,8 @@ fn offers_inspect(provider: &cache::Provider, request: &Value) -> usize {
 /// The tool result the request carries last, as the provider received it.
 fn last_tool_result(provider: &cache::Provider, request: &Value) -> String {
     let messages = request["messages"].as_array().expect("a message array");
-    let message = match provider {
-        cache::Provider::Api(_) => messages.iter().rev().find(|m| m["role"] == "tool"),
-        cache::Provider::Claude(_) => messages.iter().rev().find(|m| {
-            m["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
-        }),
-    };
+    let cache::Provider::Api(_) = provider;
+    let message = messages.iter().rev().find(|m| m["role"] == "tool");
     message.expect("a tool result was sent").to_string()
 }
 
@@ -142,9 +134,9 @@ struct Running {
 }
 
 impl World {
-    async fn new(subscription: bool) -> Self {
+    async fn new() -> Self {
         let project = cache::Project::new();
-        let provider = cache::Provider::new(subscription).await;
+        let provider = cache::Provider::new().await;
         let config = cache::configuration(&provider);
         let root = project.root().canonicalize().unwrap();
         let user = root.join("user");
@@ -422,8 +414,8 @@ async fn data_plane_traffic(running: &Running, world: &World, artifact: &str) {
 /// The catalog is the same whether the helper was never started, is running, was
 /// killed, or cannot be started at all; the tool results differ, the wire prefix
 /// only grows.
-async fn catalog_scenario(subscription: bool, helper: Helper) {
-    let world = World::new(subscription).await;
+async fn catalog_scenario(helper: Helper) {
+    let world = World::new().await;
     let mut running = world.boot(helper, None).await;
     let started_before = running.core.spawn_ledger.children().len();
     // Helper not started yet: a failed call, then a capture (no helper needed).
@@ -537,17 +529,13 @@ async fn catalog_scenario(subscription: bool, helper: Helper) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_catalog_and_prefix_stay_frozen_when_the_helper_cannot_be_started() {
-    for subscription in [false, true] {
-        catalog_scenario(subscription, Helper::Absent).await;
-    }
+    catalog_scenario(Helper::Absent).await;
 }
 
 #[cfg(feature = "renderer-test-helper")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_catalog_and_prefix_stay_frozen_while_the_helper_is_not_started_running_and_crashed() {
-    for subscription in [false, true] {
-        catalog_scenario(subscription, Helper::Fake).await;
-    }
+    catalog_scenario(Helper::Fake).await;
 }
 
 /// A conversation last sent by a core without the provider meets one tools-only
@@ -556,57 +544,55 @@ async fn the_catalog_and_prefix_stay_frozen_while_the_helper_is_not_started_runn
 /// next turns reuse the new prefix.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conversation_from_before_the_provider_gets_one_tools_only_boundary() {
-    for subscription in [false, true] {
-        let world = World::new(subscription).await;
-        let hidden = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let mut running = world.boot(Helper::Absent, Some(hidden.clone())).await;
-        world
-            .turn(&mut running, true, cache::GOAL, vec![cache::answer()])
-            .await;
-        world
-            .turn(&mut running, false, "One more", vec![cache::answer()])
-            .await;
-        hidden.store(false, std::sync::atomic::Ordering::SeqCst);
-        world
-            .turn(
-                &mut running,
-                false,
-                "After the upgrade",
-                vec![cache::answer()],
-            )
-            .await;
-        world
-            .turn(&mut running, false, "And again", vec![cache::answer()])
-            .await;
-        let requests = world.provider.requests();
-        assert_eq!(requests.len(), 4);
-        for request in &requests[..2] {
-            assert_eq!(
-                offers_inspect(&world.provider, request),
-                0,
-                "pre-F2 catalog"
-            );
-        }
-        cache::assert_frozen(&world.provider, &requests[..2]);
-        // The boundary: the tool array differs by exactly `inspect_artifact`...
-        let before = tool_names(&world.provider, &requests[1]);
-        let after = tool_names(&world.provider, &requests[2]);
-        let added: Vec<_> = after.iter().filter(|name| !before.contains(name)).collect();
-        assert_eq!(added.len(), 1, "{added:?}");
-        assert!(added[0].ends_with(runtime::artifacts::INSPECT_ARTIFACT));
-        assert_eq!(after.len(), before.len() + 1);
-        // ...and nothing else: with the old array put back, the request is an
-        // ordinary append (same settings, system and affinity, same history).
-        let mut as_before = requests[2].clone();
-        as_before["tools"] = requests[1]["tools"].clone();
-        mock_openai::cache_contract::assert_append_only(
-            world.provider.protocol(),
-            &requests[1],
-            &as_before,
+    let world = World::new().await;
+    let hidden = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut running = world.boot(Helper::Absent, Some(hidden.clone())).await;
+    world
+        .turn(&mut running, true, cache::GOAL, vec![cache::answer()])
+        .await;
+    world
+        .turn(&mut running, false, "One more", vec![cache::answer()])
+        .await;
+    hidden.store(false, std::sync::atomic::Ordering::SeqCst);
+    world
+        .turn(
+            &mut running,
+            false,
+            "After the upgrade",
+            vec![cache::answer()],
         )
-        .unwrap();
-        // After the boundary the catalog is frozen and the prefix reused.
-        assert_frozen_with_artifact_tool(&world.provider, &requests[2..]);
-        world.finish(running).await;
+        .await;
+    world
+        .turn(&mut running, false, "And again", vec![cache::answer()])
+        .await;
+    let requests = world.provider.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[..2] {
+        assert_eq!(
+            offers_inspect(&world.provider, request),
+            0,
+            "pre-F2 catalog"
+        );
     }
+    cache::assert_frozen(&world.provider, &requests[..2]);
+    // The boundary: the tool array differs by exactly `inspect_artifact`...
+    let before = tool_names(&world.provider, &requests[1]);
+    let after = tool_names(&world.provider, &requests[2]);
+    let added: Vec<_> = after.iter().filter(|name| !before.contains(name)).collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(added[0].ends_with(runtime::artifacts::INSPECT_ARTIFACT));
+    assert_eq!(after.len(), before.len() + 1);
+    // ...and nothing else: with the old array put back, the request is an
+    // ordinary append (same settings, system and affinity, same history).
+    let mut as_before = requests[2].clone();
+    as_before["tools"] = requests[1]["tools"].clone();
+    mock_openai::cache_contract::assert_append_only(
+        world.provider.protocol(),
+        &requests[1],
+        &as_before,
+    )
+    .unwrap();
+    // After the boundary the catalog is frozen and the prefix reused.
+    assert_frozen_with_artifact_tool(&world.provider, &requests[2..]);
+    world.finish(running).await;
 }

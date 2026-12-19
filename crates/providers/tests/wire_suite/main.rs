@@ -9,7 +9,6 @@
 
 mod anthropic_contract;
 mod anthropic_reasoning;
-mod claude_extra_usage;
 mod image_blocks;
 mod images;
 mod malformed_tool_replay;

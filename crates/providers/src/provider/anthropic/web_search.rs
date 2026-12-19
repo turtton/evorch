@@ -10,7 +10,6 @@ use serde_json::json;
 use super::{ANTHROPIC_PROTOCOL, AnthropicClient, MessagesRequest};
 use crate::http::UsageEmitter;
 use crate::observe::AttemptObserver;
-use crate::provider::claude;
 use crate::wire::anthropic::{WireContentBlock, WireMessage, WireMessagesRequest, WireRole};
 use crate::{
     FinishReason, HostedWebSearch, HostedWebSearchError, HostedWebSearchRequest,
@@ -57,21 +56,14 @@ impl HostedWebSearch for AnthropicClient {
             )
             .with_known_secret(&auth.api_key);
             let attempt = async {
-                let (prepared, context) = self
-                    .authenticated_request_with_tools(
-                        auth,
-                        &wire,
-                        Some(self.timeout),
-                        Some(&observation),
-                        Some(&tools),
-                    )
+                let prepared = self
+                    .authenticated_request_with_tools(auth, &wire, Some(self.timeout), Some(&tools))
                     .map_err(sanitize)?;
                 observer.emit_started();
                 let response = prepared.execute().await.map_err(sanitize)?;
                 if !response.is_success() {
                     return Err(http_error(response).await);
                 }
-                let request_id = response.request_id().map(str::to_owned);
                 let body = read_response(response).await?;
                 let (usage, stop_reason) = completed_usage(&body)?;
                 // Completed cost is recorded before validating search output or awaiting
@@ -117,9 +109,6 @@ impl HostedWebSearch for AnthropicClient {
                     }
                     _ => Err(invalid("Anthropic web search did not finish normally").into()),
                 }?;
-                if let Some(context) = context {
-                    context.complete(request_id.as_deref(), body["id"].as_str());
-                }
                 Ok(outcome)
             }
             .await;
@@ -155,10 +144,7 @@ impl AnthropicClient {
             text: text.to_owned(),
             cache_control: None,
         };
-        let mut system = vec![text(SEARCH_INSTRUCTIONS)];
-        if self.claude_oauth {
-            system.insert(0, text(claude::CLAUDE_SYSTEM_IDENTITY));
-        }
+        let system = vec![text(SEARCH_INSTRUCTIONS)];
         Ok(MessagesRequest {
             wire: WireMessagesRequest {
                 model: request.model.clone(),
@@ -173,21 +159,11 @@ impl AnthropicClient {
                 temperature: None,
                 stream: false,
             },
-            metadata: self.claude_oauth.then(|| {
-                claude::request_metadata(
-                    &self
-                        .claude_installation_id
-                        .unwrap_or_else(claude::process_installation_id),
-                    self.claude_account_id.as_deref(),
-                    &self.claude_session_id,
-                    request.observation.as_ref().map(|o| o.run_id.as_str()),
-                )
-            }),
             reasoning: self.reasoning_controls(
                 &request.model,
                 MAX_TOKENS,
                 request.reasoning_effort.as_deref(),
-            )?,
+            ),
         })
     }
 }

@@ -40,16 +40,6 @@ pub fn compose_production_model_shared(
         .user_config_dir
         .clone()
         .or_else(config::user_config_dir);
-    if user_dir.is_none()
-        && config.providers.values().any(|profile| {
-            profile.provider_type == config::ProviderTypeConfig::AnthropicSubscription
-        })
-    {
-        return Err(routing::RoutingError::InvalidProfile {
-            reason: "Claude installation identity requires a user configuration directory".into(),
-        }
-        .into());
-    }
     compose_routed_model_shared(
         config,
         routing::ComposeDeps {
@@ -60,9 +50,6 @@ pub fn compose_production_model_shared(
             factory: routing::factory::FactoryOptions {
                 codex_lock_dir: user_dir.as_ref().map(|directory| directory.join("locks")),
                 claude_sdk_config_dir: user_dir.clone(),
-                claude_installation_id_path: user_dir.map(|directory| {
-                    directory.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE)
-                }),
                 ..Default::default()
             },
         },

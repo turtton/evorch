@@ -35,9 +35,9 @@ struct Composed {
     core: BootstrappedHost,
 }
 
-async fn compose(subscription: bool) -> Composed {
+async fn compose() -> Composed {
     let project = cache::Project::new();
-    let provider = cache::Provider::new(subscription).await;
+    let provider = cache::Provider::new().await;
     let config = cache::configuration(&provider);
     std::fs::create_dir_all(project.root().join("user")).unwrap();
     // The host reads the project directory from the sidebar in its config dir.
@@ -100,64 +100,63 @@ async fn compose(subscription: bool) -> Composed {
 #[tokio::test]
 async fn core_mcp_cache_e2e_keeps_schema_order_and_prefix_across_config_reload() {
     use std::sync::atomic::Ordering;
-    for subscription in [false, true] {
-        let Composed {
-            project,
-            provider,
-            mut provider_events,
-            mut core,
-        } = compose(subscription).await;
-        let mut h = cache::Harness {
-            runtime: core.runtime.clone(),
-            receiver: core.runtime.event_bus().subscribe(),
-        };
-        provider.enqueue(vec![cache::call(cache::READ), cache::answer()]);
-        let run = cache::start(&h);
-        cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        project.peer.tools.lock().unwrap().push(json!({
-            "name":"added","inputSchema":{"type":"object"}
-        }));
-        project.write_config("roles=[\"worker\",\"planner\"]");
-        project.approve();
-        provider.enqueue(vec![cache::call(cache::READ), cache::answer()]);
-        core.runtime
-            .send_message(run, "Continue after reload".into())
-            .unwrap();
-        cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 4);
-        cache::assert_frozen(&provider, &requests);
-        assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
-        assert_eq!(cache::external_tools(&provider, &requests[0]).len(), 3);
-        let mut completions = Vec::new();
-        while completions.len() < 4 {
-            let event = provider_events.recv().await.unwrap();
-            if matches!(
-                event.kind,
-                event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
-            ) {
-                completions.push(event);
-            }
-        }
-        cache::assert_usage_reuse(&completions, 4);
-        core.runtime
-            .stop(run, runtime::StopScope::SelfOnly)
-            .unwrap();
-        core.runtime.wait(run).await.unwrap();
-        provider.enqueue(vec![cache::call(cache::READ), cache::answer()]);
-        let fresh = cache::start(&h);
-        cache::through(&mut h.receiver, fresh, AgentRunPhase::Waiting).await;
-        let requests = provider.requests();
-        assert_eq!(cache::external_tools(&provider, &requests[4]).len(), 4);
-        mock_openai::cache_contract::assert_append_only(
-            provider.protocol(),
-            &requests[4],
-            &requests[5],
-        )
+
+    let Composed {
+        project,
+        provider,
+        mut provider_events,
+        mut core,
+    } = compose().await;
+    let mut h = cache::Harness {
+        runtime: core.runtime.clone(),
+        receiver: core.runtime.event_bus().subscribe(),
+    };
+    provider.enqueue(vec![cache::call(cache::READ), cache::answer()]);
+    let run = cache::start(&h);
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    project.peer.tools.lock().unwrap().push(json!({
+        "name":"added","inputSchema":{"type":"object"}
+    }));
+    project.write_config("roles=[\"worker\",\"planner\"]");
+    project.approve();
+    provider.enqueue(vec![cache::call(cache::READ), cache::answer()]);
+    core.runtime
+        .send_message(run, "Continue after reload".into())
         .unwrap();
-        provider.assert_drained();
-        core.shutdown().await.unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    cache::assert_frozen(&provider, &requests);
+    assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
+    assert_eq!(cache::external_tools(&provider, &requests[0]).len(), 3);
+    let mut completions = Vec::new();
+    while completions.len() < 4 {
+        let event = provider_events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
+        ) {
+            completions.push(event);
+        }
     }
+    cache::assert_usage_reuse(&completions, 4);
+    core.runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    core.runtime.wait(run).await.unwrap();
+    provider.enqueue(vec![cache::call(cache::READ), cache::answer()]);
+    let fresh = cache::start(&h);
+    cache::through(&mut h.receiver, fresh, AgentRunPhase::Waiting).await;
+    let requests = provider.requests();
+    assert_eq!(cache::external_tools(&provider, &requests[4]).len(), 4);
+    mock_openai::cache_contract::assert_append_only(
+        provider.protocol(),
+        &requests[4],
+        &requests[5],
+    )
+    .unwrap();
+    provider.assert_drained();
+    core.shutdown().await.unwrap();
 }
 
 fn send(core: &BootstrappedHost, command: McpCommand) {
@@ -202,7 +201,7 @@ async fn core_mcp_cache_e2e_area_commands_change_new_runs_and_never_the_old_pref
         provider,
         mut provider_events,
         mut core,
-    } = compose(false).await;
+    } = compose().await;
     let mut events = core
         .host
         .lock()

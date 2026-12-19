@@ -40,11 +40,10 @@ const SECOND_STATE: &str = "state-2";
 const REFUSED_KEY: &str = "refused-cursor-key";
 const CONFIG: &str = "version = 3\n\
 [providers.sub]\n\
-type = 'anthropic-subscription'\n\
-backend = { type = 'native' }\n\
-credential = { type = 'keyring', service = 'evorch', account = 'claude-acct' }\n\
-models = ['claude-test']\n\
-default_model = 'claude-test'\n\
+type = 'openai-codex'\n\
+credential = { type = 'keyring', service = 'evorch', account = 'sub-acct' }\n\
+models = ['gpt-5']\n\
+default_model = 'gpt-5'\n\
 [providers.sdkdefault]\n\
 type = 'anthropic-subscription'\n\
 credential = { type = 'keyring', service = 'evorch', account = 'sdk-acct' }\n\
@@ -491,7 +490,7 @@ async fn a_planned_restart_during_the_login_wait_seals_without_waiting_for_the_l
     assert_eq!(view.phase, LoginPhase::Settled);
     assert!(view.authorize_url.is_none() && !view.accepts_input);
     assert!(f.probe.completed.lock().unwrap().is_empty());
-    assert_eq!(f.store.value("claude-acct"), None);
+    assert_eq!(f.store.value("sub-acct"), None);
     // A late answer meets the closed gate; nothing revives the login.
     assert!(f.submit("login-1", "late#state-1").is_err());
     assert!(f.probe.completed.lock().unwrap().is_empty());
@@ -506,7 +505,7 @@ async fn a_shutdown_during_the_login_wait_settles_it_as_cancelled_shutdown() {
     assert!(gate.transition(1, HostRestartPhase::ShuttingDown));
     let settled = f.settled("login-1").await;
     assert_eq!(settled.operation.state, cancelled(CancelReason::Shutdown));
-    assert_eq!(f.store.value("claude-acct"), None);
+    assert_eq!(f.store.value("sub-acct"), None);
 }
 
 #[tokio::test]
@@ -523,7 +522,7 @@ async fn a_callback_that_meets_a_closed_gate_writes_nothing() {
     let settled = f.settled("login-1").await;
     assert_eq!(settled.operation.state, cancelled(CancelReason::Restart));
     assert!(f.probe.completed.lock().unwrap().is_empty());
-    assert_eq!(f.store.value("claude-acct"), None);
+    assert_eq!(f.store.value("sub-acct"), None);
 }
 
 /// Waits until the login waits again with the second authorize.
@@ -562,7 +561,7 @@ async fn a_refused_code_makes_the_login_wait_for_a_new_authorize() {
         LoginInputRejection::StateMismatch,
         "the first authorize's state is over"
     );
-    assert_eq!(f.store.value("claude-acct"), None);
+    assert_eq!(f.store.value("sub-acct"), None);
 
     assert_eq!(
         f.paste("login-1", "fresh#state-2"),
@@ -574,10 +573,7 @@ async fn a_refused_code_makes_the_login_wait_for_a_new_authorize() {
         *f.probe.completed.lock().unwrap(),
         vec!["stale".to_owned(), "fresh".to_owned()]
     );
-    assert_eq!(
-        f.store.value("claude-acct").as_deref(),
-        Some("token-of-fresh")
-    );
+    assert_eq!(f.store.value("sub-acct").as_deref(), Some("token-of-fresh"));
     assert_eq!(f.probe.retries.load(Ordering::SeqCst), 1);
 }
 
@@ -644,7 +640,7 @@ async fn a_second_refusal_ends_the_login() {
         settled.operation.state
     );
     assert_eq!(f.probe.retries.load(Ordering::SeqCst), 1);
-    assert_eq!(f.store.value("claude-acct"), None);
+    assert_eq!(f.store.value("sub-acct"), None);
     assert_eq!(f.login("login-1").phase, LoginPhase::Settled);
 }
 
@@ -685,10 +681,7 @@ async fn a_pasted_input_is_checked_against_the_login_and_used_once() {
     let settled = f.settled("login-1").await;
     assert_eq!(settled.operation.state, OperationState::Ready);
     assert_eq!(*f.probe.completed.lock().unwrap(), vec!["first".to_owned()]);
-    assert_eq!(
-        f.store.value("claude-acct").as_deref(),
-        Some("token-of-first")
-    );
+    assert_eq!(f.store.value("sub-acct").as_deref(), Some("token-of-first"));
     assert!(matches!(
         f.rejected("login-1", "third#state-1"),
         LoginInputRejection::AlreadyUsed | LoginInputRejection::NotWaiting
@@ -718,7 +711,7 @@ async fn of_the_loopback_and_a_paste_only_the_first_is_committed() {
         vec!["from-loopback".to_owned()]
     );
     assert_eq!(
-        f.store.value("claude-acct").as_deref(),
+        f.store.value("sub-acct").as_deref(),
         Some("token-of-from-loopback")
     );
 }
@@ -828,7 +821,7 @@ async fn a_key_is_saved_deleted_and_never_run_twice_for_one_operation_id() {
             let slot = |name: &str| status.slots.iter().find(|s| s.profile == name).unwrap();
             assert_eq!(slot("key").state, CredentialState::Missing);
             assert_eq!(slot("key").login, None);
-            assert_eq!(slot("sub").login, Some(LoginMethod::Claude));
+            assert_eq!(slot("sub").login, Some(LoginMethod::Codex));
         }
         other => panic!("{other:?}"),
     }
@@ -983,7 +976,7 @@ async fn no_secret_leaves_the_credential_store() {
         }
     }
     // The secrets did reach the store, and only the store.
-    assert!(f.store.value("claude-acct").unwrap().contains(SENTINEL));
+    assert!(f.store.value("sub-acct").unwrap().contains(SENTINEL));
     assert!(f.store.value("key-acct").unwrap().contains(SENTINEL));
     for (label, text) in seen {
         assert!(!text.contains(SENTINEL), "{label} carries a secret: {text}");
@@ -1464,12 +1457,12 @@ async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same(
     }
 }
 
-// Given: a Claude subscription profile with no `backend` (its new runs use the SDK, which runs
-//        on a dedicated profile), next to one that chose native
-// When: the credential status is read and a login is started for each
+// Given: a Claude subscription profile (its runs use the SDK, which runs on a dedicated profile),
+//        next to a Codex profile
+// When: the credential status is read and a login is started for the Claude one
 // Then: the SDK profile offers no keychain login, and its StartLogin goes to the SDK sign-in
 //       (this fixture's starter has none, so it fails) without touching the keychain starter;
-//       the native profile keeps its login
+//       the Codex profile keeps its login
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_on_the_sdk_default_offers_no_browser_login() {
     let mut f = Fixture::new();
@@ -1482,7 +1475,7 @@ async fn a_profile_on_the_sdk_default_offers_no_browser_login() {
         AuthReply::Status(status) => {
             let slot = |name: &str| status.slots.iter().find(|s| s.profile == name).unwrap();
             assert_eq!(slot("sdkdefault").login, None);
-            assert_eq!(slot("sub").login, Some(LoginMethod::Claude));
+            assert_eq!(slot("sub").login, Some(LoginMethod::Codex));
         }
         other => panic!("{other:?}"),
     }

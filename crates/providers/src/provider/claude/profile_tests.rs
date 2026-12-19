@@ -46,66 +46,6 @@ fn model_effort_levels_match_accepted_reasoning_controls() {
 }
 
 #[test]
-fn oauth_headers_match_cli_identity_without_authentication_or_credit_opt_in() {
-    let profile = ClaudeWireProfile;
-    for enabled in [false, true] {
-        let controls = profile
-            .reasoning("claude-sonnet-4-6", 8192, enabled.then_some("high"))
-            .unwrap();
-        let headers = profile.headers("session-id", &controls).unwrap();
-        assert_eq!(headers["user-agent"], CLAUDE_USER_AGENT);
-        assert!(CLAUDE_USER_AGENT.contains(CLAUDE_CODE_VERSION));
-        assert!(CLAUDE_SYSTEM_IDENTITY.starts_with("You are Claude Code,"));
-        assert_eq!(headers["x-claude-code-session-id"], "session-id");
-        assert_eq!(headers["x-stainless-package-version"], "0.128.0");
-        assert_eq!(headers["x-stainless-runtime-version"], "v26.12.1");
-        assert_eq!(headers["accept-encoding"], "gzip, deflate, br, zstd");
-        assert_eq!(headers["anthropic-dangerous-direct-browser-access"], "true");
-        let betas = headers["anthropic-beta"].to_str().unwrap();
-        assert_eq!(betas.contains("effort-2025-11-24"), enabled);
-        assert!(!betas.contains("thinking-display-updates"));
-        assert!(!betas.contains("context-1m"));
-        assert!(!betas.contains("fallback-credit"));
-        assert!(!headers.contains_key("authorization"));
-        assert!(!headers.contains_key("x-api-key"));
-    }
-    assert!(
-        profile
-            .headers("bad\r\nheader", &ClaudeReasoningControls::default())
-            .is_err()
-    );
-    for (arch, expected) in [("x86_64", "x64"), ("aarch64", "arm64"), ("x86", "x86")] {
-        assert_eq!(stainless_arch(arch), expected);
-    }
-    for (os, expected) in [
-        ("linux", "Linux"),
-        ("macos", "MacOS"),
-        ("windows", "Windows"),
-        ("freebsd", "FreeBSD"),
-        ("openbsd", "OpenBSD"),
-    ] {
-        assert_eq!(stainless_os(os), expected);
-    }
-    assert_eq!(stainless_arch("riscv64"), "other::riscv64");
-    assert_eq!(stainless_os("netbsd"), "Other::netbsd");
-}
-
-#[test]
-fn optional_betas_follow_the_fields_actually_sent() {
-    let profile = ClaudeWireProfile;
-    for (model, effort_beta) in [("claude-sonnet-4-5", false), ("claude-opus-4-5", true)] {
-        let controls = profile.reasoning(model, 8192, Some("high")).unwrap();
-        let headers = profile.headers("session", &controls).unwrap();
-        let betas = headers["anthropic-beta"].to_str().unwrap();
-        assert_eq!(betas.contains("effort-2025-11-24"), effort_beta);
-        assert!(!betas.contains("thinking-display-updates"));
-        assert!(!betas.contains("advanced-tool-use"));
-        assert!(!betas.contains("mid-conversation-system"));
-        assert!(!betas.contains("thinking-binding-controls"));
-    }
-}
-
-#[test]
 fn adaptive_models_emit_effort_and_preserve_thinking_across_tool_turns() {
     let profile = ClaudeWireProfile;
     for model in ["claude-sonnet-4-6", "claude-opus-4-6", "claude-opus-4-7"] {

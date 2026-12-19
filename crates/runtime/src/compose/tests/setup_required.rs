@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use config::SubscriptionBackend::{AgentSdk, Native};
+use config::SubscriptionBackend::AgentSdk;
 use routing::factory::SubscriptionClients;
 
 use super::*;
@@ -55,7 +55,6 @@ pub(super) struct Fixture {
     model: RoutedModel,
     ready: Arc<AtomicBool>,
     sdk: Requests,
-    native: Requests,
     plain: Vec<Requests>,
 }
 
@@ -69,7 +68,7 @@ impl Fixture {
 }
 
 /// A route `[profile-0, profile-1, profile-2]` in which `profile-{sdk_at}` is a Claude
-/// subscription profile with a native and an SDK client, and the others are plain providers.
+/// subscription profile with an SDK client, and the others are plain providers.
 pub(super) fn fixture(
     sdk_at: usize,
     sdk_ready: bool,
@@ -77,7 +76,7 @@ pub(super) fn fixture(
 ) -> Fixture {
     let (mut model, recordings) = super::fallback::fixture(vec![None, None, None]);
     let ready = Arc::new(AtomicBool::new(sdk_ready));
-    let (sdk, native): (Requests, Requests) = (Arc::default(), Arc::default());
+    let sdk: Requests = Arc::default();
     let sdk_client: Arc<dyn ProviderClient> = Arc::new(Sdk {
         ready: Arc::clone(&ready),
         inner: StubClient {
@@ -92,10 +91,6 @@ pub(super) fn fixture(
     provider.profile.provider_type = ProviderType::AnthropicSubscription;
     provider.profile.new_run_backend = Some(AgentSdk);
     provider.subscription = Some(SubscriptionClients {
-        native: Arc::new(StubClient {
-            result: Ok(response()),
-            requests: Arc::clone(&native),
-        }),
         sdk: Arc::clone(&sdk_client),
     });
     provider.client = sdk_client;
@@ -149,7 +144,6 @@ pub(super) fn fixture(
         model,
         ready,
         sdk,
-        native,
         plain: recordings
             .into_iter()
             .enumerate()
@@ -255,7 +249,6 @@ async fn a_new_run_and_a_named_selection_are_refused_and_nothing_moves_on() {
     model.admit(&behind, Role::Worker).await.unwrap();
 
     assert!(fixture.sdk.lock().unwrap().is_empty());
-    assert!(fixture.native.lock().unwrap().is_empty());
     assert_eq!(fixture.plain_sent(), 0);
 }
 
@@ -377,39 +370,31 @@ async fn a_send_after_the_set_up_was_lost_ends_without_moving_on() {
     assert_eq!(fixture.plain_sent(), 0);
 }
 
-// Given: a run fixed to native on a profile whose SDK is not set up, and a run with no saved
-//        choice (it predates the choice)
-// When: each is admitted and sends
-// Then: both reach the profile's native client and are never refused
+// Given: a run saved with the retired `native` choice on a profile whose SDK is not set up, and a
+//        run with no saved choice (it predates the choice)
+// When: each is admitted
+// Then: both are judged by the SDK, the only backend left, and refused before anything is sent
 #[tokio::test]
-async fn a_run_fixed_to_native_is_not_judged_by_the_sdk() {
+async fn a_run_saved_without_a_usable_choice_is_judged_by_the_sdk() {
     let fixture = fixture(0, false, None);
     let model = &fixture.model;
     let pin = crate::RoutePinRecord {
         chain: crate::compose::backend::BACKEND_PIN_CHAIN.into(),
         position: 0,
         profile: "profile-0".into(),
-        model: Native.as_str().into(),
+        model: "native".into(),
         attributes: Default::default(),
     };
-    model.restore_route_pins("native", &[pin]);
-    model
-        .admit(&invocation("native"), Role::Worker)
-        .await
-        .unwrap();
-    complete(model, "native").await.unwrap();
-    assert_eq!(fixture.native.lock().unwrap().len(), 1);
-
-    model
-        .admit(&invocation("predates"), Role::Worker)
-        .await
-        .unwrap();
-    complete(model, "predates").await.unwrap();
-    assert_eq!(fixture.native.lock().unwrap().len(), 2);
+    model.restore_route_pins("retired", &[pin]);
+    for run in ["retired", "predates"] {
+        let error = model
+            .admit(&invocation(run), Role::Worker)
+            .await
+            .unwrap_err();
+        assert_eq!(refused(&error), "profile-0", "{run}");
+    }
     assert!(fixture.sdk.lock().unwrap().is_empty());
-    // The run with no saved choice stays on native, while a new run (what StartSetup asks about) on
-    // the same profile is judged by the profile's own choice and is refused.
-    assert!(model.new_run_setup_problem("profile-0").is_some());
+    assert_eq!(fixture.plain_sent(), 0);
 }
 
 // Given: a profile that is not set up, and the same profile once it is
@@ -492,7 +477,7 @@ impl ProviderClient for Counting {
 }
 
 /// The route of [`fixture`] with its head not set up and nothing verified yet, behind which sit
-/// a native Claude subscription profile (`profile-1`) and an API-key provider (`profile-2`); every
+/// a Claude subscription profile (`profile-1`) and an API-key provider (`profile-2`); every
 /// catalog lookup and every request they would receive is counted.
 struct Cold {
     model: RoutedModel,
@@ -505,7 +490,6 @@ impl Cold {
         let Fixture {
             mut model,
             sdk,
-            native,
             plain,
             ..
         } = fixture(0, false, capacity);
@@ -519,7 +503,7 @@ impl Cold {
         };
         let head = model.providers.get_mut("profile-0").unwrap();
         head.client = counting(Arc::clone(&head.client), "profile-0");
-        let behind_native: Requests = Arc::clone(&plain[0]);
+        let behind_head: Requests = Arc::clone(&plain[0]);
         let stub = |requests: &Requests| -> Arc<dyn ProviderClient> {
             Arc::new(StubClient {
                 result: Ok(response()),
@@ -528,20 +512,19 @@ impl Cold {
         };
         let second = model.providers.get_mut("profile-1").unwrap();
         second.profile.provider_type = ProviderType::AnthropicSubscription;
-        second.profile.new_run_backend = Some(Native);
-        let native_client = counting(stub(&behind_native), "profile-1");
+        second.profile.new_run_backend = Some(AgentSdk);
+        let behind_client = counting(stub(&behind_head), "profile-1");
         second.subscription = Some(SubscriptionClients {
-            native: Arc::clone(&native_client),
-            sdk: counting(stub(&behind_native), "profile-1"),
+            sdk: Arc::clone(&behind_client),
         });
-        second.client = native_client;
+        second.client = behind_client;
         let third = model.providers.get_mut("profile-2").unwrap();
         third.client = counting(stub(&plain[1]), "profile-2");
         model.verification = tokio::sync::OnceCell::new();
         Self {
             model,
             catalog,
-            requests: vec![sdk, native, behind_native, Arc::clone(&plain[1])],
+            requests: vec![sdk, behind_head, Arc::clone(&plain[1])],
         }
     }
 
@@ -554,7 +537,7 @@ impl Cold {
     }
 }
 
-// Given: a head that is not set up and has not been verified, with a native Claude subscription
+// Given: a head that is not set up and has not been verified, with a Claude subscription
 //        profile and an API-key provider behind it
 // When: a new run, a named head, a final-review run and a staged final-review run are admitted
 // Then: each is refused with the typed refusal before any catalog lookup, and neither provider
@@ -590,21 +573,12 @@ async fn an_unset_head_is_refused_before_a_catalog_lookup_or_a_request_reaches_a
     }
 }
 
-// Given: a run whose saved choice is the SDK, on a profile that now chooses native for new runs
-//        and whose SDK is not set up
-// When: the run is admitted again, and a new run on the same profile is admitted
-// Then: the restored run is refused by its saved choice and nothing is sent; the new run goes to
-//       the native client
+// Given: a run whose saved choice is the SDK, on a profile whose SDK is not set up
+// When: the run is admitted again
+// Then: the restored run is refused by its saved choice and nothing is sent
 #[tokio::test]
 async fn a_run_restored_on_the_sdk_is_refused_again_by_its_saved_choice() {
-    let mut fixture = fixture(0, false, None);
-    fixture
-        .model
-        .providers
-        .get_mut("profile-0")
-        .unwrap()
-        .profile
-        .new_run_backend = Some(Native);
+    let fixture = fixture(0, false, None);
     let pin = crate::RoutePinRecord {
         chain: crate::compose::backend::BACKEND_PIN_CHAIN.into(),
         position: 0,
@@ -619,14 +593,6 @@ async fn a_run_restored_on_the_sdk_is_refused_again_by_its_saved_choice() {
         .await
         .unwrap_err();
     assert_eq!(refused(&error), "profile-0");
-
-    model.pin_new_run_backends("fresh");
-    model
-        .admit(&invocation("fresh"), Role::Worker)
-        .await
-        .unwrap();
-    complete(model, "fresh").await.unwrap();
-    assert_eq!(fixture.native.lock().unwrap().len(), 1);
     assert!(fixture.sdk.lock().unwrap().is_empty());
     assert_eq!(fixture.plain_sent(), 0);
 }

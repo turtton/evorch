@@ -1031,13 +1031,6 @@ fn configured_routed_model(
     let user_dir = user_config_dir
         .map(Path::to_path_buf)
         .or_else(config::user_config_dir);
-    if user_dir.is_none()
-        && config.providers.values().any(|profile| {
-            profile.provider_type == config::ProviderTypeConfig::AnthropicSubscription
-        })
-    {
-        return Err("Claude installation identity requires a user configuration directory".into());
-    }
     runtime::compose::compose_routed_model(
         config,
         routing::ComposeDeps {
@@ -1047,8 +1040,6 @@ fn configured_routed_model(
             catalog: model::ModelCatalog::new(),
             factory: routing::factory::FactoryOptions {
                 codex_lock_dir: user_dir.as_ref().map(|dir| dir.join("locks")),
-                claude_installation_id_path: user_dir
-                    .map(|dir| dir.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE)),
                 ..Default::default()
             },
         },

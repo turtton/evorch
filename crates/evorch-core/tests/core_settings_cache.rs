@@ -61,148 +61,146 @@ mod slot_mode;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_turns_around_the_reload_hook_keep_the_sent_prefix_on_the_production_wire() {
-    for subscription in [false, true] {
-        let project = cache::Project::new();
-        let provider = cache::Provider::new(subscription).await;
-        let config = cache::configuration(&provider);
-        let root = project.root().canonicalize().unwrap();
-        let user = root.join("user");
-        std::fs::create_dir_all(&user).unwrap();
-        let store = SidebarStore::new(user.join("sidebar.json"));
-        let mut document = SidebarDocument::default();
-        document
-            .sidebar
-            .add_project(StateProject::new("p"), "repo", &root)
-            .unwrap();
-        document.sidebar.threads.push(ThreadRecord::new(
-            StateThread::new("t1"),
-            StateProject::new("p"),
-            "first",
-        ));
-        document.sidebar.refresh_derived();
-        {
-            let lock = store.lock().unwrap();
-            store.write(&lock, &document).unwrap();
-        }
-        project
-            .secrets
-            .set(
-                "claude",
-                &sandbox::Secret::from(
-                    serde_json::json!({
-                        "access_token": "fixture-mcp-token",
-                        "refresh_token": "fixture-refresh",
-                        "expires_at": 4_102_444_800u64
-                    })
-                    .to_string(),
-                ),
-            )
-            .unwrap();
-        let provider_bus = Arc::new(event_bus::EventBus::new(4096));
-        let mut provider_events = provider_bus.subscribe();
-        let model = workbench_host::bootstrap::models::compose_production_model(
-            &config,
-            &workbench_host::bootstrap::models::ProductionModel {
-                load_options: config::LoadOptions {
-                    user_config_dir: Some(user.clone()),
-                    ..Default::default()
-                },
-                credential_store: project.secrets.clone(),
-                bus: provider_bus.clone(),
-                env: Arc::new(routing::MapEnv::from_iter([(
-                    "MCP_CACHE_KEY",
-                    "fixture-key",
-                )])),
-                model_catalog_dir: Some(test_support::model_catalog_dir()),
-            },
-        )
+    let project = cache::Project::new();
+    let provider = cache::Provider::new().await;
+    let config = cache::configuration(&provider);
+    let root = project.root().canonicalize().unwrap();
+    let user = root.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let store = SidebarStore::new(user.join("sidebar.json"));
+    let mut document = SidebarDocument::default();
+    document
+        .sidebar
+        .add_project(StateProject::new("p"), "repo", &root)
         .unwrap();
-        let mut core = BootstrappedHost::open_with_test_seams(
-            BootstrapOptions {
-                config_dir: user.clone(),
-                project_root: root.clone(),
-                ownership_root: project.sockets().to_path_buf(),
-            },
-            TestSeams {
-                model,
-                sandbox: Arc::new(Unisolated),
-            },
-        )
-        .await
-        .unwrap();
-        let mut h = cache::Harness {
-            runtime: core.runtime.clone(),
-            receiver: core.runtime.event_bus().subscribe(),
-        };
-        provider.enqueue(vec![cache::answer()]);
-        let run: runtime::RunId = {
-            let send = SendChat {
-                project: ProjectId::new("p").unwrap(),
-                thread: ThreadId::new("t1").unwrap(),
-                // The production Claude transport requires a UUID prompt identity.
-                submission_id: SubmissionId::new("00000000-0000-4000-8000-000000000009").unwrap(),
-                composer_role: ComposerRole::Worker,
-                text: cache::GOAL.into(),
-                skills: vec![],
-                attachments: vec![],
-                model_preference: None,
-                fork_seed: None,
-                thread_review: None,
-            };
-            let mut host = core.host.lock().unwrap();
-            host.reserve_new_chat_thread(&send).unwrap();
-            host.handle_command(
-                Command::Conversation(
-                    workbench_protocol::namespaces::ConversationCommand::SendChat(send),
-                ),
-                local_desktop(),
-            )
-            .unwrap()
-            .run_id
-            .unwrap()
-            .as_str()
-            .parse()
-            .unwrap()
-        };
-        cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-
-        // The hook a settings save ends with, the one the Evaluator's reload tool
-        // uses. The test seam's fixed model is not replaced, so this only shows that
-        // calling it between two turns leaves the sent prefix alone.
-        (core
-            .evaluator
-            .reload
-            .get()
-            .expect("the models are composed"))()
-        .unwrap();
-
-        provider.enqueue(vec![cache::answer()]);
-        core.runtime
-            .send_message(run, "Continue after the reload".into())
-            .unwrap();
-        cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
-
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 2);
-        cache::assert_frozen(&provider, &requests);
-        let mut completions = Vec::new();
-        while completions.len() < 2 {
-            let event = provider_events.recv().await.unwrap();
-            if matches!(
-                event.kind,
-                event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
-            ) {
-                completions.push(event);
-            }
-        }
-        cache::assert_usage_reuse(&completions, 2);
-        provider.assert_drained();
-        core.runtime
-            .stop(run, runtime::StopScope::SelfOnly)
-            .unwrap();
-        core.runtime.wait(run).await.unwrap();
-        core.shutdown().await.unwrap();
+    document.sidebar.threads.push(ThreadRecord::new(
+        StateThread::new("t1"),
+        StateProject::new("p"),
+        "first",
+    ));
+    document.sidebar.refresh_derived();
+    {
+        let lock = store.lock().unwrap();
+        store.write(&lock, &document).unwrap();
     }
+    project
+        .secrets
+        .set(
+            "claude",
+            &sandbox::Secret::from(
+                serde_json::json!({
+                    "access_token": "fixture-mcp-token",
+                    "refresh_token": "fixture-refresh",
+                    "expires_at": 4_102_444_800u64
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    let provider_bus = Arc::new(event_bus::EventBus::new(4096));
+    let mut provider_events = provider_bus.subscribe();
+    let model = workbench_host::bootstrap::models::compose_production_model(
+        &config,
+        &workbench_host::bootstrap::models::ProductionModel {
+            load_options: config::LoadOptions {
+                user_config_dir: Some(user.clone()),
+                ..Default::default()
+            },
+            credential_store: project.secrets.clone(),
+            bus: provider_bus.clone(),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "MCP_CACHE_KEY",
+                "fixture-key",
+            )])),
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+        },
+    )
+    .unwrap();
+    let mut core = BootstrappedHost::open_with_test_seams(
+        BootstrapOptions {
+            config_dir: user.clone(),
+            project_root: root.clone(),
+            ownership_root: project.sockets().to_path_buf(),
+        },
+        TestSeams {
+            model,
+            sandbox: Arc::new(Unisolated),
+        },
+    )
+    .await
+    .unwrap();
+    let mut h = cache::Harness {
+        runtime: core.runtime.clone(),
+        receiver: core.runtime.event_bus().subscribe(),
+    };
+    provider.enqueue(vec![cache::answer()]);
+    let run: runtime::RunId = {
+        let send = SendChat {
+            project: ProjectId::new("p").unwrap(),
+            thread: ThreadId::new("t1").unwrap(),
+            // The production Claude transport requires a UUID prompt identity.
+            submission_id: SubmissionId::new("00000000-0000-4000-8000-000000000009").unwrap(),
+            composer_role: ComposerRole::Worker,
+            text: cache::GOAL.into(),
+            skills: vec![],
+            attachments: vec![],
+            model_preference: None,
+            fork_seed: None,
+            thread_review: None,
+        };
+        let mut host = core.host.lock().unwrap();
+        host.reserve_new_chat_thread(&send).unwrap();
+        host.handle_command(
+            Command::Conversation(
+                workbench_protocol::namespaces::ConversationCommand::SendChat(send),
+            ),
+            local_desktop(),
+        )
+        .unwrap()
+        .run_id
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
+    };
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+
+    // The hook a settings save ends with, the one the Evaluator's reload tool
+    // uses. The test seam's fixed model is not replaced, so this only shows that
+    // calling it between two turns leaves the sent prefix alone.
+    (core
+        .evaluator
+        .reload
+        .get()
+        .expect("the models are composed"))()
+    .unwrap();
+
+    provider.enqueue(vec![cache::answer()]);
+    core.runtime
+        .send_message(run, "Continue after the reload".into())
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    cache::assert_frozen(&provider, &requests);
+    let mut completions = Vec::new();
+    while completions.len() < 2 {
+        let event = provider_events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
+        ) {
+            completions.push(event);
+        }
+    }
+    cache::assert_usage_reuse(&completions, 2);
+    provider.assert_drained();
+    core.runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    core.runtime.wait(run).await.unwrap();
+    core.shutdown().await.unwrap();
 }
 
 struct Idle;
@@ -320,8 +318,8 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
     // name is private to this test file, and nothing else reads it.
     unsafe { std::env::set_var(KEY_VARIABLE, "fixture-key") };
     let project = cache::Project::new();
-    let first = cache::Provider::new(false).await;
-    let second = cache::Provider::new(false).await;
+    let first = cache::Provider::new().await;
+    let second = cache::Provider::new().await;
     let first_url = first.profile().base_url;
     let second_url = second.profile().base_url;
     let root = project.root().canonicalize().unwrap();
@@ -527,7 +525,7 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
     };
 
     let project = cache::Project::new();
-    let provider = cache::Provider::new(false).await;
+    let provider = cache::Provider::new().await;
     let config = cache::configuration(&provider);
     let root = project.root().canonicalize().unwrap();
     let user = root.join("user");
@@ -747,10 +745,8 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
     // The wire is the Responses one: Chat Completions sends no cache key, and this scenario
     // must show the affinity key (the run's id) and a ToolResult both survive the saves.
     let project = cache::Project::new();
-    let provider = cache::Provider::new(false).await;
-    let cache::Provider::Api(mock) = &provider else {
-        panic!("the API mock");
-    };
+    let provider = cache::Provider::new().await;
+    let cache::Provider::Api(mock) = &provider;
     let mut config = cache::configuration(&provider);
     {
         let profile = config.providers.get_mut("fixture").unwrap();
@@ -1117,7 +1113,7 @@ async fn saving_escalation_changes_a_live_thread_without_resetting_its_provider_
     };
 
     let project = cache::Project::new();
-    let provider = cache::Provider::new(false).await;
+    let provider = cache::Provider::new().await;
     let root = project.root().canonicalize().unwrap();
     let user = root.join("user");
     std::fs::create_dir_all(&user).unwrap();
@@ -1398,7 +1394,7 @@ async fn pinning_a_threads_review_setting_changes_its_next_call_without_resettin
     use workbench_protocol::namespaces::{WorkspaceCommand, WorkspaceQuery, WorkspaceReply};
 
     let project = cache::Project::new();
-    let provider = cache::Provider::new(false).await;
+    let provider = cache::Provider::new().await;
     let root = project.root().canonicalize().unwrap();
     let user = root.join("user");
     std::fs::create_dir_all(&user).unwrap();

@@ -21,7 +21,6 @@ use event_bus::{
 use mock_openai::cache_contract::{
     CacheProtocol, assert_append_only, assert_compaction_transition,
 };
-use mock_openai::claude_contract::claude_model_input;
 use routing::MapEnv;
 use runtime::idle_compaction::{IdleClock, ManualArchive, ManualIdleClock, ThreadArchive};
 use runtime::{
@@ -95,16 +94,13 @@ struct EndpointState {
 struct ClaudeEndpoint {
     state: Arc<Mutex<EndpointState>>,
     count: Arc<watch::Sender<usize>>,
-    /// The plain Anthropic API (`x-api-key`, no billing envelope) instead of the subscription.
-    api: bool,
 }
 
 impl ClaudeEndpoint {
-    fn new(api: bool) -> Self {
+    fn new() -> Self {
         Self {
             state: Arc::default(),
             count: Arc::new(watch::channel(0).0),
-            api,
         }
     }
 
@@ -140,13 +136,7 @@ fn is_summary_request(model_input: &Value) -> bool {
 
 impl Respond for ClaudeEndpoint {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        // This independent decoder verifies the fingerprint and checksum before
-        // removing only the billing envelope and normalizing the one-hour marker.
-        let model_input = if self.api {
-            serde_json::from_slice(&request.body).unwrap()
-        } else {
-            claude_model_input(&request.body).unwrap()
-        };
+        let model_input: Value = serde_json::from_slice(&request.body).unwrap();
         let wire: Value = serde_json::from_slice(&request.body).unwrap();
         let mut normalized = model_input.clone();
         for message in normalized["messages"].as_array_mut().unwrap() {
@@ -193,7 +183,7 @@ impl Respond for ClaudeEndpoint {
         let (block, reason) = if summary {
             match state.summaries.pop_front() {
                 Some(SummaryReply::ToolUse) => (
-                    json!({"type":"tool_use","id":"idle-tool","name":"_read","input":{"index":9}}),
+                    json!({"type":"tool_use","id":"idle-tool","name":"read","input":{"index":9}}),
                     "tool_use",
                 ),
                 Some(SummaryReply::Slow) => {
@@ -210,7 +200,7 @@ impl Respond for ClaudeEndpoint {
             }
             match state.replies.pop_front() {
                 Some(Reply::Tool) => (
-                    json!({"type":"tool_use","id":format!("read-{index}"),"name":"_read","input":{"index":index}}),
+                    json!({"type":"tool_use","id":format!("read-{index}"),"name":"read","input":{"index":index}}),
                     "tool_use",
                 ),
                 Some(Reply::Text(text)) => (json!({"type":"text","text":text}), "end_turn"),
@@ -310,7 +300,7 @@ fn base_config(server_uri: &str) -> Config {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
-            provider_type: ProviderTypeConfig::AnthropicSubscription,
+            provider_type: ProviderTypeConfig::Anthropic,
             api_protocol: ApiProtocolConfig::AnthropicMessages,
             base_url: server_uri.to_owned(),
             credential: CredentialRefConfig::Keyring {
@@ -322,7 +312,7 @@ fn base_config(server_uri: &str) -> Config {
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
-            backend: Some(config::ProviderBackendConfig::Native),
+            backend: None,
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
@@ -361,8 +351,7 @@ impl World {
         let directory = tempfile::tempdir().unwrap();
         let mut config = base_config(&server.uri());
         adjust(&mut config);
-        let api = config.providers["claude"].provider_type == ProviderTypeConfig::Anthropic;
-        let endpoint = ClaudeEndpoint::new(api);
+        let endpoint = ClaudeEndpoint::new();
         Mock::given(method("GET"))
             .and(path("/v1/models"))
             .respond_with(
@@ -372,20 +361,15 @@ impl World {
             .mount(&server)
             .await;
         let post = Mock::given(method("POST")).and(path("/v1/messages"));
-        let post = if api {
-            post.and(header("x-api-key", "fixture-api-key"))
-        } else {
-            post.and(header("authorization", "Bearer fixture-idle-token"))
-        };
-        post.respond_with(endpoint.clone()).mount(&server).await;
+        post.and(header("x-api-key", "fixture-api-key"))
+            .respond_with(endpoint.clone())
+            .mount(&server)
+            .await;
         let store =
             Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
-        let secret = if api {
-            "fixture-api-key".to_owned()
-        } else {
-            json!({"access_token":"fixture-idle-token","refresh_token":"fixture-refresh","expires_at":4102444800u64}).to_string()
-        };
-        store.set("claude", &Secret::from(secret)).unwrap();
+        store
+            .set("claude", &Secret::from("fixture-api-key".to_owned()))
+            .unwrap();
         let bus = Arc::new(EventBus::new(4096));
         let receiver = bus.subscribe();
         let mut executor = ToolExecutor::new(bus.clone());

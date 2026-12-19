@@ -11,14 +11,9 @@ where it lives, and under which license it is used.
 - License: MIT. Copyright (c) 2025 Mario Zechner, (c) 2025-2026 Can Bölük,
   (c) 2026 Stencil Labs, Inc. Full text:
   [`crates/providers/src/provider/cursor/OMP-LICENSE`](crates/providers/src/provider/cursor/OMP-LICENSE).
-- Used in:
-  - the Cursor provider, `crates/providers/src/provider/cursor/` (protocol, wire
-    format, OAuth, model routes, quota, error classification), adapted from
-    revision `1263bcd83293946b445e0561fc49a464366f0ead`;
-  - parts of the Claude provider, `crates/providers/src/provider/claude/`
-    (`identity.rs` request identity, `quota.rs` usage normalization, and the
-    OAuth transport strategy documented in `docs/dev/claude-compatibility.md`),
-    following revision `470b7efb67673960d37e3e64584669e6e9caad1c`.
+- Used in the Cursor provider, `crates/providers/src/provider/cursor/` (protocol, wire
+  format, OAuth, model routes, quota, error classification), adapted from
+  revision `1263bcd83293946b445e0561fc49a464366f0ead`.
 - The exact scope is described in
   [`crates/providers/src/provider/OMP-NOTICE.md`](crates/providers/src/provider/OMP-NOTICE.md).
 

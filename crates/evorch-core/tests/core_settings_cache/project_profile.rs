@@ -55,7 +55,7 @@ impl World {
     async fn open() -> Self {
         unsafe { std::env::set_var(KEY_VARIABLE, "fixture-key") };
         let project = cache::Project::new();
-        let first = cache::Provider::new(false).await;
+        let first = cache::Provider::new().await;
         // The second endpoint serves another model, so a run that moves there changes its model
         // as well as its endpoint.
         let second = cache::Provider::Api(

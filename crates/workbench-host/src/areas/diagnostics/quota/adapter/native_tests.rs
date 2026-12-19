@@ -67,51 +67,6 @@ async fn codex_native_percentage_anomalies_keep_windows_and_other_values() {
 }
 
 #[tokio::test]
-async fn claude_native_percentage_anomalies_do_not_remove_windows() {
-    use providers::provider::claude::{ClaudeTokenBundle, InMemoryClaudeTokenStore};
-    for used in [
-        json!(-0.1),
-        json!(100.1),
-        json!("NaN"),
-        json!("inf"),
-        json!("-inf"),
-    ] {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/oauth/usage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "five_hour": {"utilization": used, "resets_at": "2033-05-18T03:33:20Z"},
-                "seven_day": {"utilization": 25}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let store = Arc::new(InMemoryClaudeTokenStore::new());
-        store
-            .save(&ClaudeTokenBundle {
-                access_token: "fixture-access".into(),
-                refresh_token: "fixture-refresh".into(),
-                expires_at: u64::MAX,
-                account_id: None,
-                email: None,
-                org_id: None,
-                org_name: None,
-            })
-            .unwrap();
-        let mut native = Native::Claude(
-            ClaudeQuotaClient::new(&server.uri(), Duration::from_secs(10)).unwrap(),
-            ClaudeOAuthClient::new(ClaudeOAuthConfig {
-                token_url: format!("{}/token", server.uri()),
-                ..Default::default()
-            })
-            .unwrap(),
-            store,
-        );
-        assert_unknown_first(&native.fetch().await.unwrap().windows);
-    }
-}
-
-#[tokio::test]
 async fn cursor_native_percentage_anomalies_keep_legacy_and_unified_windows() {
     use providers::provider::cursor::{CursorTokenBundle, InMemoryCursorTokenStore};
     for used in [
@@ -630,8 +585,8 @@ async fn a_window_of_the_wrong_type_is_a_protocol_issue_not_an_empty_answer() {
 }
 
 // Given: a subscription profile on the offline agent-sdk backend with stored credentials
-// When: quota is configured, started and reloaded
-// Then: no quota request and no refresh is ever sent; a native profile is queried
+// When: quota is configured and started
+// Then: it has no quota source: nothing is built for it and nothing is published
 mod agent_sdk_profiles {
     use super::*;
     use crate::areas::diagnostics::quota::{Parts, Quotas, profiles};
@@ -640,7 +595,6 @@ mod agent_sdk_profiles {
         ProviderBackendConfig, ProviderProfileConfig, ProviderTypeConfig,
         types::AgentSdkOfflineMock,
     };
-    use providers::provider::claude::ClaudeTokenBundle;
     use std::sync::Mutex;
     use tokio::sync::{mpsc, watch};
 
@@ -656,13 +610,12 @@ mod agent_sdk_profiles {
         })
     }
 
-    fn config_of(server: &str, backend: Option<ProviderBackendConfig>) -> config::Config {
+    fn config_of(backend: Option<ProviderBackendConfig>) -> config::Config {
         let mut config = config::Config::default();
         config.providers.insert(
             "work".into(),
             ProviderProfileConfig {
                 provider_type: ProviderTypeConfig::AnthropicSubscription,
-                base_url: server.into(),
                 credential: fixture_credential(),
                 backend,
                 ..Default::default()
@@ -671,48 +624,18 @@ mod agent_sdk_profiles {
         config
     }
 
-    /// A stored login that is still valid, so that even a wrong native path would
-    /// not need the (real) refresh endpoint.
-    fn stored_login() -> (tempfile::TempDir, Arc<dyn sandbox::CredentialStore>) {
-        let bundle = ClaudeTokenBundle {
-            access_token: "fixture-access".into(),
-            refresh_token: "fixture-refresh".into(),
-            expires_at: u64::MAX,
-            account_id: None,
-            email: None,
-            org_id: None,
-            org_name: None,
-        };
-        keyring_store(&serde_json::to_string(&bundle).unwrap())
-    }
-
-    async fn usage_server() -> MockServer {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/oauth/usage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "five_hour": {"utilization": 10, "resets_at": "2033-05-18T03:33:20Z"},
-                "seven_day": {"utilization": 25}
-            })))
-            .mount(&server)
-            .await;
-        server
-    }
-
     struct Running {
         service: Quotas,
         tasks: crate::areas::AreaTasks,
-        config: Arc<Mutex<config::Config>>,
-        changed: watch::Sender<u64>,
-        events: mpsc::UnboundedReceiver<()>,
         built: Arc<std::sync::atomic::AtomicUsize>,
+        _changed: watch::Sender<u64>,
         _dir: tempfile::TempDir,
     }
 
     fn start(config: config::Config) -> Running {
-        let (_dir, store) = stored_login();
+        let (_dir, store) = keyring_store("fixture-login");
         let tasks = crate::areas::AreaTasks::new(tokio::runtime::Handle::current());
-        let (events, announced) = mpsc::unbounded_channel();
+        let (events, _announced) = mpsc::unbounded_channel();
         let (changed, updates) = watch::channel(0);
         let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let initial = profiles(&config);
@@ -728,7 +651,6 @@ mod agent_sdk_profiles {
             initial,
             changed: updates,
             load: Arc::new(move || Some(profiles(&load.lock().unwrap()))),
-            // The production backend builder: a native profile reaches its server.
             fetch: Arc::new(move |profile| {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 create(profile, store.clone())
@@ -739,45 +661,15 @@ mod agent_sdk_profiles {
         Running {
             service,
             tasks,
-            config,
-            changed,
-            events: announced,
             built,
+            _changed: changed,
             _dir,
         }
     }
 
-    async fn requests(server: &MockServer) -> usize {
-        server.received_requests().await.unwrap().len()
-    }
-
-    async fn until_requests(server: &MockServer, count: usize) {
-        for _ in 0..200 {
-            if requests(server).await >= count {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("the server never saw {count} request(s)");
-    }
-
     #[tokio::test]
-    async fn a_native_subscription_profile_is_queried() {
-        let server = usage_server().await;
-        let running = start(config_of(
-            &server.uri(),
-            Some(ProviderBackendConfig::Native),
-        ));
-        running.service.get();
-        until_requests(&server, 1).await;
-        assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 1);
-        running.tasks.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_agent_sdk_profile_with_a_stored_login_sends_nothing() {
-        let server = usage_server().await;
-        let config = config_of(&server.uri(), backend());
+    async fn an_agent_sdk_profile_with_a_stored_login_has_no_quota_source() {
+        let config = config_of(backend());
         assert!(profiles(&config).is_empty());
         assert!(!config.providers["work"].quota_supported());
         assert!(!config.providers["work"].show_quota_enabled());
@@ -787,72 +679,8 @@ mod agent_sdk_profiles {
         // service has nothing to send; joining its tasks lets any pending work end first.
         running.tasks.shutdown().await.unwrap();
         assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(requests(&server).await, 0);
         assert!(running.service.snapshot().profiles.is_empty());
     }
-
-    #[tokio::test]
-    async fn switching_a_queried_profile_to_agent_sdk_leaves_no_old_fetch() {
-        let server = usage_server().await;
-        let mut running = start(config_of(
-            &server.uri(),
-            Some(ProviderBackendConfig::Native),
-        ));
-        running.service.get();
-        until_requests(&server, 1).await;
-        // The first answer is published.
-        while running
-            .service
-            .snapshot()
-            .profiles
-            .iter()
-            .all(|p| p.windows.is_empty())
-        {
-            running.events.recv().await.unwrap();
-        }
-        *running.config.lock().unwrap() = config_of(&server.uri(), backend());
-        running.changed.send_modify(|n| *n += 1);
-        while !running.service.snapshot().profiles.is_empty() {
-            running.events.recv().await.unwrap();
-        }
-        assert!(profiles(&running.config.lock().unwrap()).is_empty());
-        let seen = requests(&server).await;
-        running.tasks.shutdown().await.unwrap();
-        assert_eq!(requests(&server).await, seen, "no request after the switch");
-        assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-}
-
-async fn claude_fetched(body: Value) -> Fetched {
-    use providers::provider::claude::{ClaudeTokenBundle, InMemoryClaudeTokenStore};
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/oauth/usage"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(body))
-        .mount(&server)
-        .await;
-    let store = Arc::new(InMemoryClaudeTokenStore::new());
-    store
-        .save(&ClaudeTokenBundle {
-            access_token: "fixture-access".into(),
-            refresh_token: "fixture-refresh".into(),
-            expires_at: u64::MAX,
-            account_id: None,
-            email: None,
-            org_id: None,
-            org_name: None,
-        })
-        .unwrap();
-    let mut native = Native::Claude(
-        ClaudeQuotaClient::new(&server.uri(), Duration::from_secs(10)).unwrap(),
-        ClaudeOAuthClient::new(ClaudeOAuthConfig {
-            token_url: format!("{}/token", server.uri()),
-            ..Default::default()
-        })
-        .unwrap(),
-        store,
-    );
-    native.fetch().await.unwrap()
 }
 
 fn basis(used_bp: Option<u16>, used_unknown: bool) -> QuotaBasis {
@@ -925,64 +753,10 @@ async fn kimi_judges_only_windows_whose_period_the_structure_fixes() {
     );
 }
 
-// Given: Claude responses whose judged windows are only some of those it shows
-// Then: model-scoped windows, other kinds and the model keys are shown but not judged; the
-//       `api_limits` spelling is read; a window the display drops is still judged
-#[tokio::test]
-async fn claude_judges_unscoped_session_and_weekly_windows_only() {
-    let scoped = claude_fetched(json!({"limits": [
-        {"kind": "weekly", "percent": 99, "scope": {"model": {"id": "m"}}}
-    ]}))
-    .await;
-    assert_eq!(scoped.windows.len(), 1);
-    assert_eq!(scoped.basis, basis(None, true));
-
-    let legacy_models = claude_fetched(json!({
-        "seven_day_opus": {"utilization": 99},
-        "five_hour": {"utilization": 20}
-    }))
-    .await;
-    assert_eq!(legacy_models.basis, basis(Some(2000), false));
-
-    let spelled = claude_fetched(json!({"api_limits": [
-        {"kind": "session", "percent": 30, "scope": null},
-        {"kind": "weekly", "percent": 88, "scope": {"model": null}}
-    ]}))
-    .await;
-    assert_eq!(spelled.basis, basis(Some(8800), false));
-
-    let crowded = claude_fetched(json!({"limits": [
-        {"kind": "5h", "percent": 1},
-        {"kind": "session", "percent": 96}
-    ]}))
-    .await;
-    assert_eq!(
-        crowded.basis.used_bp,
-        Some(9600),
-        "a display de-duplication does not hide it"
-    );
-}
-
 // Given: a response with more windows than the display keeps, the judged and highest last
 // Then: the shown windows are cut as before, and the basis still has the highest value
 #[tokio::test]
 async fn a_judged_window_past_the_display_limit_still_decides() {
-    let mut entries: Vec<Value> = (0..9)
-        .map(|n| json!({"kind": format!("other{n}"), "percent": 1}))
-        .collect();
-    entries.push(json!({"kind": "weekly", "percent": 97}));
-    let claude = claude_fetched(json!({ "limits": entries })).await;
-    assert_eq!(
-        claude.windows.len(),
-        MAX_QUOTA_WINDOWS - 1,
-        "one place is kept for extra usage"
-    );
-    assert!(
-        claude.windows.iter().all(|w| w.label != "7d"),
-        "the judged window is not among the shown ones"
-    );
-    assert_eq!(claude.basis.used_bp, Some(9700));
-
     let ids = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"];
     let many: Vec<_> = (0..9)
         .map(|n| ApiKeyQuotaWindow {

@@ -75,35 +75,30 @@ pub enum AgentSdkSetup {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum SubscriptionBackend {
-    /// Legacy self-implemented OAuth Messages communication.
-    Native,
     /// Resident Claude Agent SDK.
     AgentSdk,
 }
 
 impl SubscriptionBackend {
-    /// 設定・保存で使う語 (`native` / `agent-sdk`)。
+    /// 設定・保存で使う語 (`agent-sdk`)。
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Native => "native",
             Self::AgentSdk => "agent-sdk",
         }
     }
 
-    /// [`Self::as_str`] の逆。知らない語は `None`。
+    /// [`Self::as_str`] の逆。知らない語 (廃止された `native` を含む) は `None`。
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Native, Self::AgentSdk]
+        [Self::AgentSdk]
             .into_iter()
             .find(|backend| backend.as_str() == text)
     }
 }
 
 /// Inference backend of the profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ProviderBackendConfig {
-    /// Legacy self-implemented OAuth Messages communication.
-    Native,
     /// Resident Claude Agent SDK. At most one of `offline_mock` and `live` may be given. With neither, the
     /// launch material comes from the same place as when `backend` is omitted (the managed sign-in made from the
     /// settings, or the profile's `sdk_live`); this form is then only a place to set `max_resident_sessions`.
@@ -124,49 +119,6 @@ pub enum ProviderBackendConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_resident_sessions: Option<std::num::NonZeroU32>,
     },
-}
-
-/// Deserialization shape of [`ProviderBackendConfig`], which deserializes through it by hand (so
-/// the schema is still derived from the enum itself). serde's internally tagged enums accept
-/// extra keys on a unit variant even under `deny_unknown_fields`, so `native` is spelled as an
-/// empty struct variant here: a key such as `max_resident_sessions` on `native` is then rejected
-/// at load instead of being silently ignored. Keep the variants and fields in step with
-/// [`ProviderBackendConfig`].
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
-enum ProviderBackendWire {
-    Native {},
-    AgentSdk {
-        #[serde(default)]
-        offline_mock: Option<AgentSdkOfflineMock>,
-        #[serde(default)]
-        live: Option<AgentSdkLive>,
-        #[serde(default)]
-        max_resident_sessions: Option<std::num::NonZeroU32>,
-    },
-}
-
-impl From<ProviderBackendWire> for ProviderBackendConfig {
-    fn from(wire: ProviderBackendWire) -> Self {
-        match wire {
-            ProviderBackendWire::Native {} => Self::Native,
-            ProviderBackendWire::AgentSdk {
-                offline_mock,
-                live,
-                max_resident_sessions,
-            } => Self::AgentSdk {
-                offline_mock,
-                live,
-                max_resident_sessions,
-            },
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ProviderBackendConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        ProviderBackendWire::deserialize(deserializer).map(Self::from)
-    }
 }
 
 /// `max_resident_sessions` を省略したときの上限。
@@ -193,10 +145,7 @@ impl ProviderBackendConfig {
         }
         let Self::AgentSdk {
             offline_mock, live, ..
-        } = self
-        else {
-            return None;
-        };
+        } = self;
         let offline_mock = match (offline_mock, live) {
             (Some(offline_mock), None) => offline_mock,
             (None, Some(live)) => return live_problem(live),
@@ -231,16 +180,14 @@ impl ProviderBackendConfig {
         matches!(self, Self::AgentSdk { .. })
     }
 
-    /// この profile が書いた (または既定の) 上限。`native` には適用先がなく `None`。
+    /// この profile が書いた (または既定の) 上限。
     /// 実効値は core 全体で一つで、[`crate::Config::resident_session_limit`] が決める。
     pub fn max_resident_sessions(&self) -> Option<u32> {
-        match self {
-            Self::Native => None,
-            Self::AgentSdk {
-                max_resident_sessions,
-                ..
-            } => Some(max_resident_sessions.map_or(DEFAULT_MAX_RESIDENT_SESSIONS, |n| n.get())),
-        }
+        let Self::AgentSdk {
+            max_resident_sessions,
+            ..
+        } = self;
+        Some(max_resident_sessions.map_or(DEFAULT_MAX_RESIDENT_SESSIONS, |n| n.get()))
     }
 }
 
@@ -386,19 +333,13 @@ mod tests {
             ProviderTypeConfig::Cursor,
         ] {
             assert!(
-                ProviderBackendConfig::Native
+                sdk("127.0.0.1:1", "/nix/store/x")
                     .problem(provider_type)
                     .is_some_and(|reason| reason.contains("anthropic-subscription")),
                 "{provider_type:?}"
             );
-            assert!(
-                sdk("127.0.0.1:1", "/nix/store/x")
-                    .problem(provider_type)
-                    .is_some()
-            );
         }
         let subscription = ProviderTypeConfig::AnthropicSubscription;
-        assert_eq!(ProviderBackendConfig::Native.problem(subscription), None);
         assert_eq!(
             sdk("127.0.0.1:1", "/nix/store/x").problem(subscription),
             None
@@ -432,15 +373,12 @@ mod tests {
             max_resident_sessions: None,
         };
         assert_eq!(live_only.problem(subscription), None);
-        let both = match sdk("127.0.0.1:1", "/nix/store/x") {
-            ProviderBackendConfig::AgentSdk { offline_mock, .. } => {
-                ProviderBackendConfig::AgentSdk {
-                    offline_mock,
-                    live: Some(chosen),
-                    max_resident_sessions: None,
-                }
-            }
-            ProviderBackendConfig::Native => unreachable!(),
+        let ProviderBackendConfig::AgentSdk { offline_mock, .. } =
+            sdk("127.0.0.1:1", "/nix/store/x");
+        let both = ProviderBackendConfig::AgentSdk {
+            offline_mock,
+            live: Some(chosen),
+            max_resident_sessions: None,
         };
         assert!(
             both.problem(subscription)
@@ -507,7 +445,7 @@ mod tests {
     // Given: the agent-sdk backend with and without `max_resident_sessions`
     // When: it is parsed and its limit asked for
     // Then: an omitted key is the default, a positive number is taken as it is, and zero,
-    //       a negative or a non-integer value is a configuration error; a native backend has none
+    //       a negative or a non-integer value is a configuration error
     #[test]
     fn the_resident_session_limit_defaults_and_rejects_invalid_values() {
         let table = |limit: &str| {
@@ -535,7 +473,28 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(ProviderBackendConfig::Native.max_resident_sessions(), None);
+    }
+
+    // Given: the retired `native` backend, with and without a key of the SDK backend
+    // When: it is parsed
+    // Then: it is an ordinary unknown variant, and the SDK forms are still accepted
+    #[test]
+    fn the_retired_native_backend_is_an_unknown_variant() {
+        for text in [
+            "type = \"native\"",
+            "type = \"native\"\nmax_resident_sessions = 2\n",
+        ] {
+            let error = toml::from_str::<ProviderBackendConfig>(text).unwrap_err();
+            assert!(error.to_string().contains("unknown variant"), "{error}");
+        }
+        assert_eq!(
+            toml::from_str::<ProviderBackendConfig>(
+                "type = \"agent-sdk\"\nmax_resident_sessions = 2\n"
+            )
+            .unwrap()
+            .max_resident_sessions(),
+            Some(2)
+        );
     }
 
     #[test]

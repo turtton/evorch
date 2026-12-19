@@ -107,8 +107,6 @@ struct Profile {
 /// the SDK needs: the three read the same configuration and answer different questions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SdkClass {
-    /// New runs use the native backend: the keychain login, as before.
-    Native,
     /// New runs use the SDK and the configuration file holds its launch material (`sdk_live` or
     /// `backend = agent-sdk`): nothing is signed in from here.
     ConfigFile,
@@ -118,7 +116,6 @@ enum SdkClass {
 
 fn sdk_class(profile: &config::ProviderProfileConfig) -> Option<SdkClass> {
     Some(match profile.new_run_backend()? {
-        config::SubscriptionBackend::Native => SdkClass::Native,
         config::SubscriptionBackend::AgentSdk if profile.sdk_setup().is_some() => {
             SdkClass::ConfigFile
         }
@@ -129,7 +126,7 @@ fn sdk_class(profile: &config::ProviderProfileConfig) -> Option<SdkClass> {
 impl Profile {
     /// Whether the credential of this profile is the SDK's own: never the keychain's.
     fn uses_sdk(&self) -> bool {
-        matches!(self.sdk, Some(SdkClass::Managed | SdkClass::ConfigFile))
+        self.sdk.is_some()
     }
 
     fn copy(&self) -> Self {
@@ -238,7 +235,7 @@ fn login_of(profile: &config::ProviderProfileConfig) -> Option<LoginMethod> {
     match sdk_class(profile) {
         Some(SdkClass::Managed) => Some(LoginMethod::ClaudeAgentSdk),
         Some(SdkClass::ConfigFile) => None,
-        Some(SdkClass::Native) | None => login_method(profile.provider_type),
+        None => login_method(profile.provider_type),
     }
 }
 
@@ -246,7 +243,6 @@ fn login_of(profile: &config::ProviderProfileConfig) -> Option<LoginMethod> {
 fn login_method(kind: config::ProviderTypeConfig) -> Option<LoginMethod> {
     match kind {
         config::ProviderTypeConfig::OpenAiCodex => Some(LoginMethod::Codex),
-        config::ProviderTypeConfig::AnthropicSubscription => Some(LoginMethod::Claude),
         config::ProviderTypeConfig::Cursor => Some(LoginMethod::Cursor),
         _ => None,
     }
@@ -946,16 +942,12 @@ impl Inner {
                     None => {}
                 }
                 let store = self.credentials.clone();
-                Self::blocking(move || {
-                    routing::factory::with_claude_credential_exclusive(&store, &account, || {
-                        store.set(&account, &value)
-                    })
-                })
-                .await?
-                .map_err(|_| Failure {
-                    code: ErrorCode::StorageUnavailable,
-                    message: "the credential could not be saved",
-                })?;
+                Self::blocking(move || store.set(&account, &value))
+                    .await?
+                    .map_err(|_| Failure {
+                        code: ErrorCode::StorageUnavailable,
+                        message: "the credential could not be saved",
+                    })?;
             }
             Work::Delete {
                 profile,
@@ -1001,16 +993,12 @@ impl Inner {
                         .then_some(REVOCATION_UNCONFIRMED));
                 }
                 let store = self.credentials.clone();
-                Self::blocking(move || {
-                    routing::factory::with_claude_credential_exclusive(&store, &account, || {
-                        store.delete(&account)
-                    })
-                })
-                .await?
-                .map_err(|_| Failure {
-                    code: ErrorCode::StorageUnavailable,
-                    message: "the credential could not be deleted",
-                })?;
+                Self::blocking(move || store.delete(&account))
+                    .await?
+                    .map_err(|_| Failure {
+                        code: ErrorCode::StorageUnavailable,
+                        message: "the credential could not be deleted",
+                    })?;
             }
         }
         self.reread().await.map(|()| None)
@@ -1283,7 +1271,7 @@ impl Inner {
                     message: "this provider is set up in the configuration file",
                 });
             }
-            Some(SdkClass::Native) | None => {}
+            None => {}
         }
         let method = profile.login.ok_or(Failure {
             code: ErrorCode::InvalidRequest,

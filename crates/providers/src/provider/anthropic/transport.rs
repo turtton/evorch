@@ -1,4 +1,4 @@
-//! Keep API and subscription transports distinct at the HTTP boundary.
+//! The HTTP boundary of the API-key Anthropic client.
 
 use std::pin::Pin;
 
@@ -8,13 +8,11 @@ use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::ProviderError;
 use crate::http::{map_request_error, map_response_error};
-use crate::provider::claude::{oauth, transport as claude};
-use crate::{ProviderAuth, ProviderError};
 
 pub(super) enum PreparedRequest {
     Api(reqwest::Client, reqwest::Request),
-    Claude(wreq::Client, wreq::Request),
 }
 
 impl PreparedRequest {
@@ -23,49 +21,30 @@ impl PreparedRequest {
         Ok(Self::Api(client, request.map_err(map_request_error)?))
     }
 
-    pub fn claude(builder: wreq::RequestBuilder) -> Result<Self, ProviderError> {
-        let (client, request) = builder.build_split();
-        Ok(Self::Claude(
-            client,
-            request.map_err(claude::map_transport_error)?,
-        ))
-    }
-
     pub async fn execute(self) -> Result<HttpResponse, ProviderError> {
-        match self {
-            Self::Api(client, request) => client
-                .execute(request)
-                .await
-                .map(HttpResponse::Api)
-                .map_err(map_request_error),
-            Self::Claude(client, request) => client
-                .execute(request)
-                .await
-                .map(HttpResponse::Claude)
-                .map_err(claude::map_transport_error),
-        }
+        let Self::Api(client, request) = self;
+        client
+            .execute(request)
+            .await
+            .map(HttpResponse::Api)
+            .map_err(map_request_error)
     }
 }
 
 pub(super) enum HttpResponse {
     Api(reqwest::Response),
-    Claude(wreq::Response),
 }
 
 impl HttpResponse {
     pub fn status(&self) -> u16 {
-        match self {
-            Self::Api(response) => response.status().as_u16(),
-            Self::Claude(response) => response.status().as_u16(),
-        }
+        let Self::Api(response) = self;
+        response.status().as_u16()
     }
 
     pub fn retry_after(&self) -> Option<std::time::Duration> {
-        let headers = match self {
-            Self::Api(response) => response.headers(),
-            Self::Claude(response) => response.headers(),
-        };
-        headers
+        let Self::Api(response) = self;
+        response
+            .headers()
             .get(reqwest::header::RETRY_AFTER)?
             .to_str()
             .ok()?
@@ -75,76 +54,52 @@ impl HttpResponse {
             .map(std::time::Duration::from_secs)
     }
 
-    pub fn request_id(&self) -> Option<&str> {
-        let headers = match self {
-            Self::Api(response) => response.headers(),
-            Self::Claude(response) => response.headers(),
-        };
-        headers.get("request-id")?.to_str().ok()
-    }
-
     pub fn is_success(&self) -> bool {
-        match self {
-            Self::Api(response) => response.status().is_success(),
-            Self::Claude(response) => response.status().is_success(),
-        }
+        let Self::Api(response) = self;
+        response.status().is_success()
     }
 
-    /// The API-key path keeps the raw body (structured-output and context-window
-    /// classification parse it); the Claude path surfaces a sanitized detail.
-    pub async fn error(self, auth: &ProviderAuth) -> ProviderError {
-        match self {
-            Self::Api(response) => map_response_error(response).await,
-            Self::Claude(response) => claude::response_error(response, auth).await,
-        }
+    /// The raw body is kept: structured-output and context-window classification parse it.
+    pub async fn error(self) -> ProviderError {
+        let Self::Api(response) = self;
+        map_response_error(response).await
     }
 
     pub async fn json<T: DeserializeOwned>(self) -> Result<T, ProviderError> {
-        match self {
-            Self::Api(response) => {
-                response
-                    .json()
-                    .await
-                    .map_err(|error| ProviderError::InvalidJson {
-                        detail: error.to_string(),
-                    })
-            }
-            Self::Claude(response) => {
-                response
-                    .json()
-                    .await
-                    .map_err(|_| ProviderError::InvalidJson {
-                        detail: "invalid Claude response JSON".into(),
-                    })
-            }
-        }
+        let Self::Api(response) = self;
+        response
+            .json()
+            .await
+            .map_err(|error| ProviderError::InvalidJson {
+                detail: error.to_string(),
+            })
     }
 
     pub async fn bounded_json(self) -> Result<Value, ProviderError> {
-        match self {
-            Self::Api(response) => oauth::bounded_json(response)
-                .await
-                .map_err(|_| invalid_models()),
-            Self::Claude(response) => claude::bounded_json(response)
-                .await
-                .map_err(|_| invalid_models()),
-        }
+        let Self::Api(response) = self;
+        bounded_json(response).await.map_err(|()| invalid_models())
     }
 
     pub fn bytes_stream(self) -> Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>> {
-        match self {
-            Self::Api(response) => Box::pin(
-                response
-                    .bytes_stream()
-                    .map(|chunk| chunk.map_err(map_request_error)),
-            ),
-            Self::Claude(response) => Box::pin(
-                response
-                    .bytes_stream()
-                    .map(|chunk| chunk.map_err(claude::map_transport_error)),
-            ),
-        }
+        let Self::Api(response) = self;
+        Box::pin(
+            response
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(map_request_error)),
+        )
     }
+}
+
+/// Reads a JSON body of at most 1 MiB; anything longer or not JSON is an error.
+async fn bounded_json(mut response: reqwest::Response) -> Result<Value, ()> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if bytes.len().saturating_add(chunk.len()) > 1024 * 1024 {
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ())
 }
 
 fn invalid_models() -> ProviderError {

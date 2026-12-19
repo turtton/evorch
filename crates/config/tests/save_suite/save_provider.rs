@@ -407,7 +407,7 @@ fn show_quota_defaults_follow_the_provider_kind() {
         assert_eq!(supported(kind, Some(false)), (true, false), "{kind:?}");
     }
     // A Claude subscription profile that starts new runs on the SDK (the default) has no quota fetch:
-    // it would use the native credentials. Only an explicit native backend has one.
+    // it would use the OAuth credentials. An explicit backend does not change that.
     let claude = |backend: Option<config::ProviderBackendConfig>| {
         let profile = config::ProviderProfileConfig {
             provider_type: ProviderTypeConfig::AnthropicSubscription,
@@ -418,8 +418,12 @@ fn show_quota_defaults_follow_the_provider_kind() {
     };
     assert_eq!(claude(None), (false, false));
     assert_eq!(
-        claude(Some(config::ProviderBackendConfig::Native)),
-        (true, true)
+        claude(Some(config::ProviderBackendConfig::AgentSdk {
+            offline_mock: None,
+            live: None,
+            max_resident_sessions: None,
+        })),
+        (false, false)
     );
     for kind in [
         ProviderTypeConfig::Anthropic,

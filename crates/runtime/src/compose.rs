@@ -241,17 +241,6 @@ fn compose_runtime_inner(
             model_identity: ModelIdentity::Fixed,
         },
         ModelSource::Configured => {
-            if user_dir.is_none()
-                && input.config.providers.values().any(|profile| {
-                    profile.provider_type == config::ProviderTypeConfig::AnthropicSubscription
-                })
-            {
-                return Err(RoutingError::InvalidProfile {
-                    reason: "Claude installation identity requires a user configuration directory"
-                        .into(),
-                }
-                .into());
-            }
             let model = compose_routed_model(
                 input.config,
                 ComposeDeps {
@@ -263,9 +252,6 @@ fn compose_runtime_inner(
                         codex_catalog_cache: Some(catalog_cache.clone()),
                         codex_lock_dir: user_dir.as_ref().map(|directory| directory.join("locks")),
                         claude_sdk_config_dir: user_dir.clone(),
-                        claude_installation_id_path: user_dir.as_ref().map(|directory| {
-                            directory.join(providers::provider::claude::CLAUDE_INSTALLATION_ID_FILE)
-                        }),
                         ..Default::default()
                     },
                 },
@@ -467,15 +453,12 @@ impl RoutedModel {
             provider.client = Arc::clone(&wrapped) as Arc<dyn providers::ProviderClient>;
             self.capacity_clients.insert((name.clone(), None), wrapped);
             if let Some(clients) = &mut provider.subscription {
-                for (backend, client) in [
-                    (config::SubscriptionBackend::Native, &mut clients.native),
-                    (config::SubscriptionBackend::AgentSdk, &mut clients.sdk),
-                ] {
-                    let wrapped = wrap(client);
-                    *client = Arc::clone(&wrapped) as Arc<dyn providers::ProviderClient>;
-                    self.capacity_clients
-                        .insert((name.clone(), Some(backend)), wrapped);
-                }
+                let wrapped = wrap(&clients.sdk);
+                clients.sdk = Arc::clone(&wrapped) as Arc<dyn providers::ProviderClient>;
+                self.capacity_clients.insert(
+                    (name.clone(), Some(config::SubscriptionBackend::AgentSdk)),
+                    wrapped,
+                );
             }
         }
         self.capacity = capacity;
@@ -1543,7 +1526,7 @@ impl RoutedModel {
                 });
             }
             // An escalation review the SDK serves: whatever goes wrong with it refuses the review
-            // (no other member of a chain, no prompt-only request, never native).
+            // (no other member of a chain, no prompt-only request).
             let sdk_review = backend == Some(config::SubscriptionBackend::AgentSdk)
                 && invocation.purpose == event_bus::RequestPurpose::EscalationReview
                 && output_schema.is_some();
@@ -1779,7 +1762,7 @@ impl RoutedModel {
             let accepts_images = self
                 .accepts_images(messages, &route.profile, base_model_id)
                 .await;
-            // The structure of what the run holds is checked before any projection: a native
+            // The structure of what the run holds is checked before any projection: a tool
             // call's input is text once it is projected and would escape the check.
             crate::tool_input_secret::check_messages(
                 messages.iter().enumerate(),

@@ -171,7 +171,7 @@ async fn a_sign_of_paid_overflow_stops_the_run_with_its_reason_shown() {
     let seen = events.drain_pending_snapshot();
     let reason = error_reason(&seen);
     assert!(
-        reason.contains("Extra Usage") && reason.contains("native"),
+        reason.contains("Extra Usage") && !reason.contains("native"),
         "{reason}"
     );
     assert_eq!(live.rig.mock.requests().len(), 1);
@@ -181,7 +181,7 @@ async fn a_sign_of_paid_overflow_stops_the_run_with_its_reason_shown() {
 //        reference)
 // When: the core composes it and a new run asks for a turn
 // Then: the composition still succeeds and the run is refused before it starts, with a reason that
-//       says the profile is not set up for the SDK backend and does not offer the native client;
+//       says the profile is not set up for the SDK backend;
 //       nothing started or reached any service
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_that_is_not_set_up_for_the_sdk_refuses_the_new_run_before_it_starts() {

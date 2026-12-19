@@ -73,7 +73,6 @@ fn a_backend_with_only_the_limit_takes_its_launch_from_the_default_path() {
     assert!(!profile.backend_is_explicit());
 
     for choice in [
-        "backend = { type = \"native\" }".to_owned(),
         format!("backend = {{ type = \"agent-sdk\", live = {LIVE} }}"),
         format!("backend = {{ type = \"agent-sdk\", offline_mock = {MOCK} }}"),
     ] {
@@ -125,28 +124,21 @@ fn the_other_rules_of_the_sdk_backend_are_unchanged() {
     assert_eq!(path, "providers.b.backend.max_resident_sessions");
 }
 
-// Given: a `native` backend that carries a key it has no use for (#1837)
+// Given: the retired `native` backend, bare or with a key
 // When: the configuration is loaded
-// Then: the key is refused at load and named in the error instead of being silently ignored,
-//       while a bare `native` backend still loads
+// Then: the whole configuration is refused as an unknown variant, like any other unknown backend
 #[test]
-fn a_native_backend_refuses_the_resident_session_limit() {
+fn the_retired_native_backend_fails_the_whole_configuration() {
     for extra in [
+        "backend = { type = \"native\" }",
         "backend = { type = \"native\", max_resident_sessions = 4 }",
-        "backend = { type = \"native\", some_unknown_key = true }",
     ] {
         let error = subscription(extra).expect_err(extra).to_string();
-        let key = if extra.contains("max_resident_sessions") {
-            "max_resident_sessions"
-        } else {
-            "some_unknown_key"
-        };
         assert!(
-            error.contains(key),
-            "the error should name `{key}` for {extra}: {error}"
+            error.contains("unknown variant"),
+            "the error should be an unknown variant for {extra}: {error}"
         );
     }
-    assert!(subscription("backend = { type = \"native\" }").is_ok());
 }
 
 // Given: agent-sdk profiles that name the limit, omit it, or disagree

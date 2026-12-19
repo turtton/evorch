@@ -245,7 +245,7 @@ async fn a_manual_notice_asked_for_twice_keeps_the_sent_prefix_on_the_production
 
 async fn scenario(manual: bool) {
     let project = cache::Project::new();
-    let provider = cache::Provider::new(false).await;
+    let provider = cache::Provider::new().await;
     let config = cache::configuration(&provider);
     let root = project.root().canonicalize().unwrap();
     let head = checkout(&root);

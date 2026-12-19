@@ -52,7 +52,7 @@ impl BranchWorld {
         store.write(&lock, &document).unwrap();
         Self {
             project,
-            provider: cache::Provider::new(false).await,
+            provider: cache::Provider::new().await,
         }
     }
 

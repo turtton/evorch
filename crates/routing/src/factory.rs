@@ -8,9 +8,6 @@ use event_bus::EventBus;
 use providers::ProviderClient;
 use providers::error::ProviderError;
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
-use providers::provider::claude::{
-    ClaudeClient, ClaudeInstallationId, ClaudeTokenBundle, ClaudeTokenStore, RefreshBasis,
-};
 use providers::provider::codex::siwc::{SIWC_AUTH_BASE_URL, SiwcAccount, SiwcConfig, SiwcError};
 use providers::provider::codex::{CODEX_API_BASE_URL, CodexClient, CodexConfig};
 use providers::provider::cursor::{
@@ -20,87 +17,10 @@ use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
 use sandbox::credential::{CredentialStore, Secret};
 
-use crate::credential_cache::{Refreshed, SecretCache, shared_cache};
 use crate::{CredentialRef, ProviderProfile, RoutingError};
 
 /// provider request の既定タイムアウト。
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Claude OAuth bundles live in the credential store, never in config or GUI state.
-pub struct CredentialStoreClaudeTokenStore {
-    store: Arc<dyn CredentialStore>,
-    key: String,
-    cache: Arc<SecretCache>,
-}
-
-impl CredentialStoreClaudeTokenStore {
-    pub fn new(store: Arc<dyn CredentialStore>, key: String) -> Self {
-        let cache = shared_cache(&store, &key);
-        Self { store, key, cache }
-    }
-}
-
-impl ClaudeTokenStore for CredentialStoreClaudeTokenStore {
-    fn refresh_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
-        subscription_refresh_lock("claude", &self.key)
-    }
-    fn load(&self) -> Result<Option<ClaudeTokenBundle>, ProviderError> {
-        let Some(secret) = self
-            .cache
-            .read(self.store.as_ref(), &self.key)
-            .map_err(credential_store_failure)?
-        else {
-            return Ok(None);
-        };
-        serde_json::from_str(secret.expose())
-            .map(Some)
-            .map_err(|_| ProviderError::InvalidJson {
-                detail: "Stored Claude credentials are invalid; sign in again".into(),
-            })
-    }
-
-    fn save(&self, bundle: &ClaudeTokenBundle) -> Result<(), ProviderError> {
-        let json = serde_json::to_string(bundle).map_err(|_| ProviderError::InvalidJson {
-            detail: "Could not encode Claude credentials".into(),
-        })?;
-        self.cache
-            .write(self.store.as_ref(), &self.key, &Secret::from(json))
-            .map_err(credential_store_failure)
-    }
-
-    fn load_for_refresh(&self) -> Result<Option<(ClaudeTokenBundle, RefreshBasis)>, ProviderError> {
-        // Taken before the read: a deletion in between then supersedes this refresh.
-        let basis = RefreshBasis(self.cache.epoch());
-        Ok(self.load()?.map(|bundle| (bundle, basis)))
-    }
-
-    fn save_refreshed(
-        &self,
-        bundle: &ClaudeTokenBundle,
-        basis: RefreshBasis,
-    ) -> Result<(), ProviderError> {
-        let json = serde_json::to_string(bundle).map_err(|_| ProviderError::InvalidJson {
-            detail: "Could not encode Claude credentials".into(),
-        })?;
-        let outcome = self
-            .cache
-            .write_refreshed(self.store.as_ref(), &self.key, &Secret::from(json), basis.0)
-            .map_err(credential_store_failure)?;
-        match outcome {
-            Refreshed::Saved => Ok(()),
-            Refreshed::Superseded => Err(ProviderError::Request(
-                "Claude credentials were changed while refreshing; sign in again".into(),
-            )),
-        }
-    }
-
-    fn invalidate_cache(&self, rejected: &ClaudeTokenBundle) {
-        self.cache.reject_matching(|secret| {
-            serde_json::from_str::<ClaudeTokenBundle>(secret.expose())
-                .is_ok_and(|cached| cached == *rejected)
-        });
-    }
-}
 
 /// Native Cursor browser and API key credential storage adapter.
 pub struct CredentialStoreCursorTokenStore {
@@ -175,9 +95,6 @@ pub struct FactoryOptions {
     pub auth_base_url_override: Option<String>,
     /// provider request timeout の上書き。`None` なら60秒。
     pub request_timeout: Option<Duration>,
-    /// Claude subscription installation seed. API-key clients never access this path.
-    /// Library callers without a path share a process-local seed.
-    pub claude_installation_id_path: Option<PathBuf>,
     /// Where the cross-process locks of Codex credentials live. Every production construction
     /// passes the user config directory's `locks`; `None` (libraries, tests) serializes within
     /// this process only.
@@ -235,8 +152,8 @@ impl FactoryOptions {
 
 /// プロファイルから対応する provider client を構築します。
 ///
-/// Codex、Claude OAuth、Cursor はネイティブ protocol と
-/// [`CredentialRef::Keyring`] を要求します。Claude API は Anthropic Messages、
+/// Codex と Cursor はネイティブ protocol と [`CredentialRef::Keyring`] を要求します。
+/// Claude subscription は Agent SDK、Claude API は Anthropic Messages、
 /// OpenAI API は OpenAI Responses、OpenAI 互換・Kimi は OpenAI Completions を使用します。
 /// OpenRouter は OpenAI 互換 (Chat Completions) の汎用 client を使います。
 /// GitHub Copilot は未実装で、[`RoutingError::UnsupportedProviderType`] を返します。
@@ -256,7 +173,7 @@ pub fn build_provider_client(
     match profile.provider_type {
         model::ProviderType::Cursor => build_cursor(profile, store, event_bus, options),
         model::ProviderType::Anthropic | model::ProviderType::AnthropicSubscription => {
-            build_new_run_claude(profile, store, event_bus, options)
+            build_new_run_claude(profile, event_bus, options)
         }
         model::ProviderType::OpenAiCodex => build_codex(profile, store, event_bus, options),
         model::ProviderType::OpenAi => build_openai(profile, event_bus, options),
@@ -375,25 +292,12 @@ fn build_agent_sdk(
     }
 }
 
-/// The two clients of a subscription profile: the native one and the resident SDK's. Both exist
-/// so that each run uses the one it started with; a side that cannot be built is a client that
-/// refuses with the reason. Building them starts no process and reads no credential.
+/// The clients of a subscription profile: the resident SDK's. A client that cannot be built is
+/// one that refuses with the reason. Building it starts no process and reads no credential.
 #[derive(Clone)]
 pub struct SubscriptionClients {
-    /// The native OAuth Messages client.
-    pub native: Arc<dyn ProviderClient>,
     /// The resident Claude Agent SDK client.
     pub sdk: Arc<dyn ProviderClient>,
-}
-
-impl SubscriptionClients {
-    /// The client of `backend`.
-    pub fn of(&self, backend: config::SubscriptionBackend) -> Arc<dyn ProviderClient> {
-        match backend {
-            config::SubscriptionBackend::Native => Arc::clone(&self.native),
-            config::SubscriptionBackend::AgentSdk => Arc::clone(&self.sdk),
-        }
-    }
 }
 
 const CLIENT_CAPABILITIES: providers::ProviderCapabilities = providers::ProviderCapabilities {
@@ -441,31 +345,20 @@ fn sdk_not_set_up(profile: &ProviderProfile) -> crate::UnavailableClient {
     )
 }
 
-/// Builds both clients of a subscription profile. A side that cannot be built stands in as a
-/// client that refuses with the reason, unless the configuration chose that side explicitly.
+/// Builds the client of a subscription profile. When it cannot be built it stands in as a
+/// client that refuses with the reason, unless the configuration chose the backend explicitly.
 ///
 /// # Errors
-/// The side the profile explicitly chose cannot be built.
+/// The backend the profile explicitly chose cannot be built.
 pub fn build_subscription_clients(
     profile: &ProviderProfile,
-    store: Arc<dyn CredentialStore>,
     event_bus: Option<Arc<EventBus>>,
     options: &FactoryOptions,
 ) -> Result<SubscriptionClients, RoutingError> {
-    let explicit = |wanted| profile.backend_explicit && profile.new_run_backend == Some(wanted);
-    let native = match build_claude(profile, store, event_bus.clone(), options) {
-        Ok(client) => Arc::from(client),
-        Err(error) if explicit(config::SubscriptionBackend::Native) => return Err(error),
-        Err(error) => Arc::new(crate::UnavailableClient::new(
-            format!("the native Claude client is unavailable: {error}"),
-            profile.models.clone(),
-            CLIENT_CAPABILITIES,
-        )) as Arc<dyn ProviderClient>,
-    };
     let sdk = match &profile.sdk_setup {
         Some(setup) => match build_agent_sdk(profile, setup, event_bus) {
             Ok(client) => Arc::from(client),
-            Err(error) if explicit(config::SubscriptionBackend::AgentSdk) => return Err(error),
+            Err(error) if profile.backend_explicit => return Err(error),
             Err(error) => Arc::new(crate::UnavailableClient::new(
                 format!("the Claude Agent SDK backend is unavailable: {error}"),
                 profile.models.clone(),
@@ -474,12 +367,11 @@ pub fn build_subscription_clients(
         },
         None => Arc::from(managed_sdk(profile, options, event_bus)),
     };
-    Ok(SubscriptionClients { native, sdk })
+    Ok(SubscriptionClients { sdk })
 }
 
 fn build_new_run_claude(
     profile: &ProviderProfile,
-    store: Arc<dyn CredentialStore>,
     event_bus: Option<Arc<EventBus>>,
     options: &FactoryOptions,
 ) -> Result<Box<dyn ProviderClient>, RoutingError> {
@@ -495,12 +387,11 @@ fn build_new_run_claude(
             None => Ok(managed_sdk(profile, options, event_bus)),
         };
     }
-    build_claude(profile, store, event_bus, options)
+    build_claude(profile, event_bus, options)
 }
 
 fn build_claude(
     profile: &ProviderProfile,
-    store: Arc<dyn CredentialStore>,
     event_bus: Option<Arc<EventBus>>,
     options: &FactoryOptions,
 ) -> Result<Box<dyn ProviderClient>, RoutingError> {
@@ -518,30 +409,9 @@ fn build_claude(
     let fail = |error| RoutingError::InvalidProfile {
         reason: format!("Could not build Claude client: {error}"),
     };
-    if profile.provider_type == model::ProviderType::Anthropic {
-        return AnthropicClient::new(config)
-            .map(|client| Box::new(client.with_profile(&profile.name)) as Box<dyn ProviderClient>)
-            .map_err(fail);
-    }
-    let CredentialRef::Keyring { account, .. } = &profile.credential else {
-        return Err(RoutingError::InvalidProfile {
-            reason: "Claude OAuth requires a keyring credential reference".into(),
-        });
-    };
-    let tokens = Arc::new(CredentialStoreClaudeTokenStore::new(store, account.clone()));
-    let mut client = ClaudeClient::new(config, tokens).map_err(fail)?;
-    if let Some(path) = &options.claude_installation_id_path {
-        client =
-            client.with_installation_id(ClaudeInstallationId::load_or_create(path).map_err(fail)?);
-    }
-    if let Some(base) = &options.auth_base_url_override {
-        let oauth = providers::provider::claude::ClaudeOAuthConfig {
-            token_url: format!("{}/v1/oauth/token", base.trim_end_matches('/')),
-            ..Default::default()
-        };
-        client = client.with_oauth_config(oauth).map_err(fail)?;
-    }
-    Ok(Box::new(client.with_profile(&profile.name)))
+    AnthropicClient::new(config)
+        .map(|client| Box::new(client.with_profile(&profile.name)) as Box<dyn ProviderClient>)
+        .map_err(fail)
 }
 
 fn build_codex(
@@ -745,17 +615,6 @@ fn v1_base_url(base_url: &str, default: &str) -> String {
     } else {
         format!("{base}/v1")
     }
-}
-
-/// Runs `change` (a GUI key edit or logout that replaces or removes the stored credential) ordered
-/// against the cache writing a kept token back, and on success drops the in-memory copy so a later
-/// outage or write-back cannot revive it.
-pub fn with_claude_credential_exclusive<T, E>(
-    store: &Arc<dyn CredentialStore>,
-    key: &str,
-    change: impl FnOnce() -> Result<T, E>,
-) -> Result<T, E> {
-    shared_cache(store, key).exclusive(change)
 }
 
 /// [`CredentialError`] を provider 契約のエラーへ写像する。

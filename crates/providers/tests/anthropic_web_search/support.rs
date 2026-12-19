@@ -2,77 +2,20 @@ use std::sync::Arc;
 
 use event_bus::EventBus;
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
-use providers::provider::claude::{
-    ClaudeClient, ClaudeOAuthConfig, ClaudeTokenBundle, ClaudeTokenStore, InMemoryClaudeTokenStore,
-};
 use providers::{ChatRequest, HostedWebSearchRequest, ObservationContext, ProviderClient, Usage};
 use serde_json::{Value, json};
 use wiremock::MockServer;
 
-pub fn bundle(account: &str, token: &str, expires_at: u64) -> ClaudeTokenBundle {
-    ClaudeTokenBundle {
-        access_token: token.into(),
-        refresh_token: "secret-refresh".into(),
-        expires_at,
-        account_id: Some(account.into()),
-        email: None,
-        org_id: None,
-        org_name: None,
-    }
-}
-
-pub fn store() -> Arc<InMemoryClaudeTokenStore> {
-    let store = Arc::new(InMemoryClaudeTokenStore::new());
-    store
-        .save(&bundle(
-            "secret-account",
-            "secret-subscription-token",
-            u64::MAX,
-        ))
-        .unwrap();
-    store
-}
-
-pub fn claude(
-    server: &MockServer,
-    store: Arc<InMemoryClaudeTokenStore>,
-    event_bus: Option<Arc<EventBus>>,
-) -> ClaudeClient {
-    ClaudeClient::new(
-        AnthropicConfig {
+pub fn client(server: &MockServer, event_bus: Option<Arc<EventBus>>) -> Box<dyn ProviderClient> {
+    Box::new(
+        AnthropicClient::new(AnthropicConfig {
             base_url: server.uri(),
             event_bus,
             ..Default::default()
-        },
-        store,
+        })
+        .unwrap()
+        .with_profile("selected-profile"),
     )
-    .unwrap()
-    .with_profile("selected-profile")
-    .with_oauth_config(ClaudeOAuthConfig {
-        token_url: format!("{}/token", server.uri()),
-        ..Default::default()
-    })
-    .unwrap()
-}
-
-pub fn client(
-    server: &MockServer,
-    oauth: bool,
-    event_bus: Option<Arc<EventBus>>,
-) -> Box<dyn ProviderClient> {
-    if oauth {
-        Box::new(claude(server, store(), event_bus))
-    } else {
-        Box::new(
-            AnthropicClient::new(AnthropicConfig {
-                base_url: server.uri(),
-                event_bus,
-                ..Default::default()
-            })
-            .unwrap()
-            .with_profile("selected-profile"),
-        )
-    }
 }
 
 pub fn request() -> HostedWebSearchRequest {

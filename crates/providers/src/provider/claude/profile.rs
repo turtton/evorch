@@ -1,24 +1,10 @@
-//! Pinned Claude CLI transport identity and model-validated reasoning controls.
+//! Claude reasoning profile shared by the API-key client and the Agent SDK: model-validated
+//! reasoning controls and effort levels.
 
-use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::borrow::Cow;
 
 use crate::ProviderError;
-
-pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.322";
-pub(crate) const CLAUDE_SDK_VERSION: &str = "0.128.0";
-pub(crate) const CLAUDE_RUNTIME_VERSION: &str = "v26.12.1";
-pub const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.322 (external, cli)";
-pub const CLAUDE_SYSTEM_IDENTITY: &str =
-    "You are Claude Code, Anthropic's official CLI for Claude.";
-pub const CLAUDE_INFERENCE_BETAS: &str = concat!(
-    "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,",
-    "thinking-token-count-2026-05-13,context-management-2025-06-27,",
-    "prompt-caching-scope-2026-01-05,",
-    "extended-cache-ttl-2025-04-11"
-);
 
 /// Updating this pinned profile is a release decision, never a mid-run mutation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -48,73 +34,6 @@ impl ClaudeWireProfile {
     /// whatever effort is (or is not) selected.
     pub fn always_thinks(&self, model: &str) -> bool {
         model_mode(model).is_some_and(ModelMode::requires_thinking)
-    }
-
-    pub fn requires_default_temperature(&self, model: &str) -> bool {
-        model_mode(model).is_some_and(|mode| mode.supports_xhigh() || mode.requires_thinking())
-    }
-
-    /// Authentication is deliberately supplied by the caller, not this profile.
-    pub fn headers(
-        &self,
-        session_id: &str,
-        controls: &ClaudeReasoningControls,
-    ) -> Result<HeaderMap, ProviderError> {
-        let mut headers = HeaderMap::new();
-        for (name, value) in [
-            ("accept", "application/json"),
-            ("content-type", "application/json"),
-            ("user-agent", CLAUDE_USER_AGENT),
-            ("x-stainless-lang", "js"),
-            ("x-stainless-package-version", CLAUDE_SDK_VERSION),
-            ("x-stainless-retry-count", "0"),
-            ("x-stainless-runtime", "node"),
-            ("x-stainless-runtime-version", CLAUDE_RUNTIME_VERSION),
-            ("x-stainless-timeout", "600"),
-            ("anthropic-dangerous-direct-browser-access", "true"),
-            ("anthropic-version", "2023-06-01"),
-            ("x-app", "cli"),
-            ("connection", "keep-alive"),
-            ("accept-encoding", "gzip, deflate, br, zstd"),
-        ] {
-            headers.insert(name, HeaderValue::from_static(value));
-        }
-        for (name, value) in [
-            ("x-stainless-arch", stainless_arch(std::env::consts::ARCH)),
-            ("x-stainless-os", stainless_os(std::env::consts::OS)),
-        ] {
-            headers.insert(
-                name,
-                HeaderValue::from_str(&value).map_err(|_| {
-                    ProviderError::Request("Claude platform identity is invalid".into())
-                })?,
-            );
-        }
-        headers.insert(
-            "x-claude-code-session-id",
-            HeaderValue::from_str(session_id).map_err(|_| {
-                ProviderError::Request("Claude session identity is not a valid HTTP header".into())
-            })?,
-        );
-        let mut betas: Vec<_> = CLAUDE_INFERENCE_BETAS
-            .split(',')
-            .filter(|beta| *beta != "extended-cache-ttl-2025-04-11")
-            .collect();
-        if controls
-            .output_config
-            .as_ref()
-            .is_some_and(|value| value["effort"].is_string())
-        {
-            betas.push("effort-2025-11-24");
-        }
-        betas.push("extended-cache-ttl-2025-04-11");
-        headers.insert(
-            "anthropic-beta",
-            HeaderValue::from_str(&betas.join(",")).map_err(|_| {
-                ProviderError::Request("Claude inference beta profile is invalid".into())
-            })?,
-        );
-        Ok(headers)
     }
 
     /// Reasoning controls for the plain Anthropic API (`x-api-key`) transport.
@@ -240,16 +159,12 @@ impl ModelMode {
         )
     }
 
-    fn supports_xhigh(self) -> bool {
-        matches!(self, Self::AdaptiveXhigh | Self::AdaptiveRequiredXhigh)
-    }
-
     fn requires_thinking(self) -> bool {
         matches!(self, Self::AdaptiveRequired | Self::AdaptiveRequiredXhigh)
     }
 }
 
-/// Explicit reasoning efforts accepted by the Claude subscription transport for this model.
+/// Explicit reasoning efforts accepted for this model.
 /// Unknown model IDs have no supported explicit effort; an unspecified effort remains valid.
 pub fn effort_levels(model: &str) -> &'static [&'static str] {
     model_mode(model).map_or(&[], ModelMode::effort_levels)
@@ -294,26 +209,6 @@ fn model_mode(model: &str) -> Option<ModelMode> {
         }
     }
     None
-}
-
-fn stainless_arch(arch: &'static str) -> Cow<'static, str> {
-    match arch {
-        "x86_64" => "x64".into(),
-        "aarch64" => "arm64".into(),
-        "x86" => "x86".into(),
-        _ => format!("other::{arch}").into(),
-    }
-}
-
-fn stainless_os(os: &'static str) -> Cow<'static, str> {
-    match os {
-        "linux" => "Linux".into(),
-        "macos" => "MacOS".into(),
-        "windows" => "Windows".into(),
-        "freebsd" => "FreeBSD".into(),
-        "openbsd" => "OpenBSD".into(),
-        _ => format!("Other::{os}").into(),
-    }
 }
 
 #[cfg(test)]

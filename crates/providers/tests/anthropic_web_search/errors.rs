@@ -49,58 +49,56 @@ async fn completed_usage_survives_missing_search_malformed_content_and_server_to
             "content":{"type":"web_search_tool_result_error", "error_code":code, "message":"private upstream body"}
         }])));
     }
-    for oauth in [false, true] {
-        for body in &cases {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let bus = Arc::new(EventBus::new(16));
-            let mut receiver = bus.subscribe();
-            let client = client(&server, oauth, Some(bus));
-            let mut request = request();
-            let recorded = Arc::new(Mutex::new(Vec::new()));
-            let observed = recorded.clone();
-            request.usage_sink = Some(Arc::new(move |usage| observed.lock().unwrap().push(usage)));
-            let error = client
-                .hosted_web_search()
-                .unwrap()
-                .search(&ProviderAuth::new("private-key"), &request)
-                .await
-                .unwrap_err();
-            assert!(matches!(error, HostedWebSearchError::Provider(_)));
-            match body["content"][1]["content"]["error_code"].as_str() {
-                Some("unavailable") => assert!(matches!(
-                    error,
-                    HostedWebSearchError::Provider(ProviderError::Http { status: 503, .. })
-                )),
-                Some("too_many_requests") => assert!(matches!(
-                    error,
-                    HostedWebSearchError::Provider(ProviderError::RateLimited { .. })
-                )),
-                Some(_) => assert!(matches!(
-                    error,
-                    HostedWebSearchError::Provider(ProviderError::Request(_))
-                )),
-                None => {}
-            }
-            assert!(!format!("{error:?} {error}").contains("private"));
-            assert_eq!(*recorded.lock().unwrap(), [usage()]);
-            let (mut accounted, mut completed) = (0, 0);
-            while let Some(event) = receiver.recv().now_or_never() {
-                match event.unwrap().kind {
-                    EventKind::Usage(_) => accounted += 1,
-                    EventKind::Provider(ProviderEvent::RequestCompleted { .. }) => completed += 1,
-                    EventKind::Provider(ProviderEvent::RequestFailed { .. }) => {
-                        panic!("completed usage owns terminal event")
-                    }
-                    _ => {}
-                }
-            }
-            assert_eq!((accounted, completed), (1, 1));
+    for body in &cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let bus = Arc::new(EventBus::new(16));
+        let mut receiver = bus.subscribe();
+        let client = client(&server, Some(bus));
+        let mut request = request();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let observed = recorded.clone();
+        request.usage_sink = Some(Arc::new(move |usage| observed.lock().unwrap().push(usage)));
+        let error = client
+            .hosted_web_search()
+            .unwrap()
+            .search(&ProviderAuth::new("private-key"), &request)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HostedWebSearchError::Provider(_)));
+        match body["content"][1]["content"]["error_code"].as_str() {
+            Some("unavailable") => assert!(matches!(
+                error,
+                HostedWebSearchError::Provider(ProviderError::Http { status: 503, .. })
+            )),
+            Some("too_many_requests") => assert!(matches!(
+                error,
+                HostedWebSearchError::Provider(ProviderError::RateLimited { .. })
+            )),
+            Some(_) => assert!(matches!(
+                error,
+                HostedWebSearchError::Provider(ProviderError::Request(_))
+            )),
+            None => {}
         }
+        assert!(!format!("{error:?} {error}").contains("private"));
+        assert_eq!(*recorded.lock().unwrap(), [usage()]);
+        let (mut accounted, mut completed) = (0, 0);
+        while let Some(event) = receiver.recv().now_or_never() {
+            match event.unwrap().kind {
+                EventKind::Usage(_) => accounted += 1,
+                EventKind::Provider(ProviderEvent::RequestCompleted { .. }) => completed += 1,
+                EventKind::Provider(ProviderEvent::RequestFailed { .. }) => {
+                    panic!("completed usage owns terminal event")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((accounted, completed), (1, 1));
     }
 }
 
@@ -121,7 +119,7 @@ async fn incomplete_or_invalid_usage_is_not_accounted_and_continuations_are_boun
             .expect(1)
             .mount(&server)
             .await;
-        let client = client(&server, false, None);
+        let client = client(&server, None);
         let mut request = request();
         request.usage_sink = Some(Arc::new(|_| {
             panic!("incomplete usage must not be accounted")
@@ -142,7 +140,7 @@ async fn incomplete_or_invalid_usage_is_not_accounted_and_continuations_are_boun
         .expect(3)
         .mount(&server)
         .await;
-    let client = client(&server, true, None);
+    let client = client(&server, None);
     let mut request = request();
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let observed = recorded.clone();
@@ -197,39 +195,37 @@ async fn only_explicit_search_tool_rejection_permits_fallback() {
     for status in [401, 403, 404, 422, 429, 500, 501, 503] {
         cases.push((status, unsupported.clone(), false));
     }
-    for oauth in [false, true] {
-        for (status, body, fallback) in &cases {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(
-                    ResponseTemplate::new(*status)
-                        .insert_header("retry-after", "7")
-                        .set_body_json(body),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
-            let error = client(&server, oauth, None)
-                .hosted_web_search()
-                .unwrap()
-                .search(&ProviderAuth::new("private-key"), &request())
-                .await
-                .unwrap_err();
-            assert_eq!(
-                matches!(error, HostedWebSearchError::Unsupported),
-                *fallback,
-                "{status}: {error:?}"
-            );
-            assert!(!format!("{error:?} {error}").contains("private"));
-            if let HostedWebSearchError::Provider(error) = error {
-                if *status != 200 {
-                    assert_eq!(error.status(), Some(*status));
-                }
-                if *status == 429 {
-                    assert!(
-                        matches!(error, ProviderError::RateLimited { retry_after: Some(value) } if value.as_secs() == 7)
-                    );
-                }
+    for (status, body, fallback) in &cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(*status)
+                    .insert_header("retry-after", "7")
+                    .set_body_json(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = client(&server, None)
+            .hosted_web_search()
+            .unwrap()
+            .search(&ProviderAuth::new("private-key"), &request())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            matches!(error, HostedWebSearchError::Unsupported),
+            *fallback,
+            "{status}: {error:?}"
+        );
+        assert!(!format!("{error:?} {error}").contains("private"));
+        if let HostedWebSearchError::Provider(error) = error {
+            if *status != 200 {
+                assert_eq!(error.status(), Some(*status));
+            }
+            if *status == 429 {
+                assert!(
+                    matches!(error, ProviderError::RateLimited { retry_after: Some(value) } if value.as_secs() == 7)
+                );
             }
         }
     }
@@ -237,28 +233,26 @@ async fn only_explicit_search_tool_rejection_permits_fallback() {
 
 #[tokio::test]
 async fn malformed_and_oversized_response_bodies_are_sanitized() {
-    for oauth in [false, true] {
-        for body in [
-            "private-invalid-json".to_owned(),
-            format!("{{\"private\":\"{}\"}}", "x".repeat(1024 * 1024)),
-        ] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(200).set_body_string(body))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let error = client(&server, oauth, None)
-                .hosted_web_search()
-                .unwrap()
-                .search(&ProviderAuth::new("private-key"), &request())
-                .await
-                .unwrap_err();
-            assert!(matches!(
-                error,
-                HostedWebSearchError::Provider(ProviderError::InvalidJson { .. })
-            ));
-            assert!(!format!("{error:?} {error}").contains("private"));
-        }
+    for body in [
+        "private-invalid-json".to_owned(),
+        format!("{{\"private\":\"{}\"}}", "x".repeat(1024 * 1024)),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = client(&server, None)
+            .hosted_web_search()
+            .unwrap()
+            .search(&ProviderAuth::new("private-key"), &request())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            HostedWebSearchError::Provider(ProviderError::InvalidJson { .. })
+        ));
+        assert!(!format!("{error:?} {error}").contains("private"));
     }
 }

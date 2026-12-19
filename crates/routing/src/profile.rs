@@ -22,7 +22,7 @@ pub struct ProviderProfile {
     /// 新規・空の run がこの profile で使う subscription backend (`anthropic-subscription` 以外は
     /// `None`)。既存の run は開始時に保存した選択に従う。
     pub new_run_backend: Option<config::SubscriptionBackend>,
-    /// `backend` が設定で明示されているか (`native` も含む)。
+    /// `backend` が設定で明示されているか。
     pub backend_explicit: bool,
     /// `agent-sdk` を起動する材料。`None` のとき SDK を選んだ run は開始できない。
     pub sdk_setup: Option<config::AgentSdkSetup>,

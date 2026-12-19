@@ -1420,7 +1420,7 @@ async fn a_sign_of_paid_overflow_stops_the_run_and_sends_nothing_more() {
     let first = rig.send("run-billing", &first_turn("hello there")).await;
     let stopped = first.expect_err("the sign ends the step").to_string();
     assert!(
-        stopped.contains("Extra Usage") && stopped.contains("native"),
+        stopped.contains("Extra Usage") && !stopped.contains("native"),
         "{stopped}"
     );
     rig.settle().await;

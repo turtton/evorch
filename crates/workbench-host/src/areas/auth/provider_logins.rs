@@ -1,4 +1,4 @@
-//! The real providers behind [`LoginStarter`]: Codex and Claude read their
+//! The real providers behind [`LoginStarter`]: Codex reads its
 //! callback from a loopback listener of the core host (or from a pasted
 //! redirect URL), Cursor polls the provider until the person finished in the
 //! browser. The token exchange and the credential store are the same code the
@@ -7,10 +7,6 @@ use super::login::{BoxFuture, Callback, LoginFailure, LoginFlow, LoginStarter, S
 use providers::{
     ProviderError,
     provider::{
-        claude::{
-            ClaudeLoginRequest, ClaudeOAuthClient, ClaudeOAuthConfig, ClaudeOAuthError,
-            ClaudeTokenStore,
-        },
         codex::siwc::{
             CODEX_AGENT_HOST_ID_FILE, CodexAgentHostId, LoginBasis, LoginCallback, LoginOutcome,
             LoginRequest, LoopbackError, LoopbackServer, RevokeStatus, SIWC_CALLBACK_PORTS,
@@ -19,14 +15,9 @@ use providers::{
         cursor::{CursorLoginRequest, CursorOAuthClient, CursorOAuthConfig, CursorTokenStore},
     },
 };
-use reqwest::Url as AuthorizeUrl;
-use routing::factory::{
-    CredentialStoreClaudeTokenStore, CredentialStoreCursorTokenStore, FactoryOptions,
-};
+use routing::factory::{CredentialStoreCursorTokenStore, FactoryOptions};
 use sandbox::{CredentialStore, Secret};
 use std::{
-    io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -35,7 +26,6 @@ use std::{
 };
 use workbench_protocol::namespaces::auth::{LoginInputRejection, LoginMethod};
 
-const CLAUDE_PORT: u16 = 54545;
 /// How long a blocking listener goes without looking at its stop flag.
 const LISTENER_SLICE: Duration = Duration::from_millis(100);
 
@@ -112,10 +102,12 @@ impl LoginStarter for ProviderLogins {
         let account = account.to_owned();
         Ok(match method {
             LoginMethod::Codex => Arc::new(CodexFlow::begin(self, store, &account)?),
-            LoginMethod::Claude => Arc::new(ClaudeFlow::begin(store, account)?),
             LoginMethod::Cursor => Arc::new(CursorFlow::begin(store, account)?),
-            // The Agent SDK sign-in is not a keyring login; the auth area starts it itself.
-            LoginMethod::ClaudeAgentSdk => return Err(LoginFailure::Unavailable),
+            // The Agent SDK sign-in is not a keyring login; the auth area starts it itself. The
+            // keyring login of a Claude subscription is retired.
+            LoginMethod::Claude | LoginMethod::ClaudeAgentSdk => {
+                return Err(LoginFailure::Unavailable);
+            }
         })
     }
 
@@ -191,16 +183,6 @@ fn provider_failure(error: &ProviderError) -> LoginFailure {
     }
 }
 
-fn claude_failure(error: &ClaudeOAuthError) -> LoginFailure {
-    match error {
-        ClaudeOAuthError::Timeout | ClaudeOAuthError::Transport => LoginFailure::Network,
-        ClaudeOAuthError::Callback
-        | ClaudeOAuthError::ReauthenticationRequired
-        | ClaudeOAuthError::HttpStatus(_) => LoginFailure::Rejected,
-        ClaudeOAuthError::Configuration | ClaudeOAuthError::Protocol => LoginFailure::Unavailable,
-    }
-}
-
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, LoginFailure> {
@@ -222,76 +204,6 @@ async fn drain<T: Send + Sync + 'static>(slot: &Mutex<Option<Arc<T>>>) {
         })
         .await;
     }
-}
-
-/// The code of a redirect URL of `path` on the loopback host, after the
-/// `state` of the login was compared. Any other URL, a repeated or missing
-/// parameter, or an `error` parameter is `Malformed`.
-fn code_of_redirect(
-    url: &AuthorizeUrl,
-    path: &str,
-    state: &str,
-) -> Result<String, LoginInputRejection> {
-    if !matches!(url.scheme(), "http" | "https")
-        || !matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
-        || url.path() != path
-    {
-        return Err(LoginInputRejection::Malformed);
-    }
-    let (mut code, mut seen_state) = (None, None);
-    for (key, value) in url.query_pairs() {
-        match key.as_ref() {
-            "code" if code.is_none() => code = Some(value.into_owned()),
-            "state" if seen_state.is_none() => seen_state = Some(value.into_owned()),
-            "code" | "state" | "error" => return Err(LoginInputRejection::Malformed),
-            _ => {}
-        }
-    }
-    let seen_state = seen_state.ok_or(LoginInputRejection::Malformed)?;
-    if seen_state != state {
-        return Err(LoginInputRejection::StateMismatch);
-    }
-    code.filter(|code| !code.is_empty() && !code.chars().any(char::is_whitespace))
-        .ok_or(LoginInputRejection::Malformed)
-}
-
-/// The request line of a callback received on a loopback socket.
-fn read_request_target(stream: &mut std::net::TcpStream) -> Option<String> {
-    stream.set_nonblocking(false).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    let mut bytes = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    while bytes.len() <= 8192 && !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
-    if bytes.len() > 8192 {
-        return None;
-    }
-    let line = std::str::from_utf8(&bytes).ok()?.lines().next()?;
-    let mut parts = line.split_whitespace();
-    (parts.next()? == "GET").then_some(())?;
-    parts.next().map(str::to_owned)
-}
-
-fn respond(stream: &mut std::net::TcpStream, accepted: bool) {
-    let (status, body) = if accepted {
-        ("200 OK", "Authorization received. Return to evorch.")
-    } else {
-        (
-            "400 Bad Request",
-            "Invalid callback. Return to evorch and retry.",
-        )
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
 }
 
 // ---- Codex ----------------------------------------------------------------
@@ -525,144 +437,6 @@ impl LoginFlow for CodexFlow {
     }
 }
 
-// ---- Claude ---------------------------------------------------------------
-
-struct ClaudeFlow {
-    client: ClaudeOAuthClient,
-    listener: Mutex<Option<Arc<TcpListener>>>,
-    login: Mutex<Option<ClaudeLoginRequest>>,
-    authorize_url: String,
-    state: String,
-    tokens: Arc<CredentialStoreClaudeTokenStore>,
-}
-
-impl ClaudeFlow {
-    fn begin(credentials: Arc<dyn CredentialStore>, account: String) -> Result<Self, LoginFailure> {
-        let client =
-            ClaudeOAuthClient::new(ClaudeOAuthConfig::default()).map_err(|e| claude_failure(&e))?;
-        let login = client.begin().map_err(|e| claude_failure(&e))?;
-        // A busy port leaves the pasted input as the way to finish.
-        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, CLAUDE_PORT)))
-            .ok()
-            .filter(|listener| listener.set_nonblocking(true).is_ok())
-            .map(Arc::new);
-        Ok(Self {
-            authorize_url: login.authorize_url.clone(),
-            state: login.state.clone(),
-            client,
-            listener: Mutex::new(listener),
-            login: Mutex::new(Some(login)),
-            tokens: Arc::new(CredentialStoreClaudeTokenStore::new(credentials, account)),
-        })
-    }
-
-    fn normalized(code: &str, state: &str) -> Callback {
-        Callback::new(format!("{code}#{state}"))
-    }
-}
-
-impl LoginFlow for ClaudeFlow {
-    fn authorize_url(&self) -> String {
-        self.authorize_url.clone()
-    }
-
-    fn accepts_input(&self) -> bool {
-        true
-    }
-
-    fn check_input(&self, input: &str) -> Result<Callback, LoginInputRejection> {
-        let input = input.trim();
-        if let Ok(url) = AuthorizeUrl::parse(input) {
-            return code_of_redirect(&url, "/callback", &self.state)
-                .map(|code| Self::normalized(&code, &self.state));
-        }
-        // The console shows `code#state`. A bare code has no state to check.
-        let (code, state) = input
-            .split_once('#')
-            .ok_or(LoginInputRejection::Malformed)?;
-        if code.is_empty() || code.chars().any(char::is_whitespace) {
-            return Err(LoginInputRejection::Malformed);
-        }
-        if state != self.state {
-            return Err(LoginInputRejection::StateMismatch);
-        }
-        Ok(Self::normalized(code, state))
-    }
-
-    fn wait_loopback(
-        &self,
-        stop: Arc<AtomicBool>,
-    ) -> BoxFuture<'_, Result<Callback, LoginFailure>> {
-        let listener = self
-            .listener
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(listener) = listener else {
-            return Box::pin(std::future::pending());
-        };
-        let state = self.state.clone();
-        Box::pin(async move {
-            blocking(move || {
-                loop {
-                    if stop.load(Ordering::SeqCst) {
-                        return Err(LoginFailure::Unavailable);
-                    }
-                    match listener.accept() {
-                        Ok((mut stream, peer)) => {
-                            if !peer.ip().is_loopback() {
-                                continue;
-                            }
-                            let code = read_request_target(&mut stream).and_then(|target| {
-                                let url = AuthorizeUrl::parse(&format!("http://localhost{target}"))
-                                    .ok()?;
-                                code_of_redirect(&url, "/callback", &state).ok()
-                            });
-                            respond(&mut stream, code.is_some());
-                            if let Some(code) = code {
-                                return Ok(Self::normalized(&code, &state));
-                            }
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(LISTENER_SLICE.min(Duration::from_millis(25)));
-                        }
-                        Err(_) => return Err(LoginFailure::Unavailable),
-                    }
-                }
-            })
-            .await?
-        })
-    }
-
-    fn complete(&self, callback: Callback) -> BoxFuture<'_, Result<Option<u64>, LoginFailure>> {
-        Box::pin(async move {
-            let login = self
-                .login
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-                .ok_or(LoginFailure::Unavailable)?;
-            let bundle = self
-                .client
-                .complete(login, callback.expose())
-                .await
-                .map_err(|e| claude_failure(&e))?;
-            let expires = bundle.expires_at;
-            let lock = self.tokens.refresh_lock();
-            let _guard = lock.lock().await;
-            let tokens = self.tokens.clone();
-            blocking(move || tokens.save(&bundle))
-                .await?
-                .map_err(|_| LoginFailure::StoreUnavailable)?;
-            Ok(Some(expires))
-        })
-    }
-
-    fn release(&self) -> BoxFuture<'_, ()> {
-        Box::pin(drain(&self.listener))
-    }
-}
-
 // ---- Cursor ---------------------------------------------------------------
 
 struct CursorFlow {
@@ -740,38 +514,6 @@ impl LoginFlow for CursorFlow {
 mod tests {
     use super::*;
 
-    fn url(text: &str) -> AuthorizeUrl {
-        AuthorizeUrl::parse(text).unwrap()
-    }
-
-    #[test]
-    fn a_redirect_is_read_only_for_its_path_and_state() {
-        let ok = url("http://localhost:1455/auth/callback?code=abc&state=s1");
-        assert_eq!(
-            code_of_redirect(&ok, "/auth/callback", "s1").unwrap(),
-            "abc"
-        );
-        assert_eq!(
-            code_of_redirect(&ok, "/auth/callback", "s2"),
-            Err(LoginInputRejection::StateMismatch)
-        );
-        for bad in [
-            "http://localhost:1455/other?code=abc&state=s1",
-            "http://evil.example/auth/callback?code=abc&state=s1",
-            "http://localhost:1455/auth/callback?code=abc",
-            "http://localhost:1455/auth/callback?state=s1",
-            "http://localhost:1455/auth/callback?code=a&code=b&state=s1",
-            "http://localhost:1455/auth/callback?code=abc&state=s1&error=denied",
-            "ftp://localhost/auth/callback?code=abc&state=s1",
-        ] {
-            assert_eq!(
-                code_of_redirect(&url(bad), "/auth/callback", "s1"),
-                Err(LoginInputRejection::Malformed),
-                "{bad}"
-            );
-        }
-    }
-
     fn store() -> (tempfile::TempDir, Arc<dyn CredentialStore>) {
         let dir = tempfile::tempdir().unwrap();
         let store = sandbox::FileCredentialStore::open(dir.path()).unwrap();
@@ -804,7 +546,7 @@ mod tests {
     }
 
     fn query_of(url: &str) -> std::collections::HashMap<String, String> {
-        AuthorizeUrl::parse(url)
+        reqwest::Url::parse(url)
             .unwrap()
             .query_pairs()
             .into_owned()
@@ -919,24 +661,5 @@ mod tests {
         );
         assert!(!flow.retry().await, "one authorize again per attempt");
         flow.release().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_released_claude_login_gives_its_port_back() {
-        let (_dir, store) = store();
-        let flow = ClaudeFlow::begin(store, "account".into()).unwrap();
-        assert!(
-            flow.listener.lock().unwrap().is_some(),
-            "the callback port is free for this test"
-        );
-        let stop = Arc::new(AtomicBool::new(false));
-        let waiting = flow.wait_loopback(stop.clone());
-        let (outcome, ()) = tokio::join!(waiting, async {
-            stop.store(true, Ordering::SeqCst);
-            flow.release().await;
-        });
-        assert!(outcome.is_err());
-        TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, CLAUDE_PORT)))
-            .expect("the port was given back");
     }
 }

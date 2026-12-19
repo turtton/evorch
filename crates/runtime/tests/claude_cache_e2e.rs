@@ -5,7 +5,6 @@ use config::{
 use event_bus::{
     CacheBaselineMissing, CacheComparison, EventBus, EventKind, ProviderEvent, RequestPurpose,
 };
-use mock_openai::claude_contract::claude_model_input;
 use providers::{ContentBlock, Message, Role as MessageRole, ToolResultContent, ToolSpec};
 use routing::{ComposeDeps, MapEnv};
 use runtime::{AgentInvocationContext, AgentModel, ModelPreference, Role};
@@ -21,7 +20,7 @@ mod module_fix_delegate_fixture;
 struct Oracle {
     /// The `max_tokens` the run sending the next request must carry.
     expected_max_tokens: u64,
-    /// Identity metadata of each request (the subscription transport derives it from the run).
+    /// Identity metadata of each request (an API-key request carries none).
     metadata: Vec<Value>,
     requests: Vec<Value>,
     model_inputs: Vec<Value>,
@@ -53,21 +52,14 @@ struct ClaudeEndpoint(Arc<Mutex<Oracle>>);
 impl Respond for ClaudeEndpoint {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let oauth = request.headers.contains_key("authorization");
-        if !oauth {
-            let leaks = request
-                .headers
-                .keys()
-                .map(|name| name.as_str().to_owned())
-                .filter(|name| name == "anthropic-beta" || name.starts_with("x-stainless-"))
-                .collect::<Vec<_>>();
-            self.0.lock().unwrap().api_key_header_leaks.extend(leaks);
-        }
-        let model_input = if oauth {
-            claude_model_input(&request.body).unwrap()
-        } else {
-            body.clone()
-        };
+        let leaks = request
+            .headers
+            .keys()
+            .map(|name| name.as_str().to_owned())
+            .filter(|name| name == "anthropic-beta" || name.starts_with("x-stainless-"))
+            .collect::<Vec<_>>();
+        self.0.lock().unwrap().api_key_header_leaks.extend(leaks);
+        let model_input = body.clone();
         if body["tools"].as_array().is_some_and(|tools| {
             tools
                 .iter()
@@ -128,11 +120,9 @@ impl Respond for ClaudeEndpoint {
             .max()
             .unwrap_or(0) as u64;
         let total = prompt.len() as u64;
-        let tool_name = match (turn, oauth) {
-            (0, true) => "_read",
-            (0, false) => "read",
-            (_, true) => "_mcp__evorch__inspect_run",
-            (_, false) => "inspect_run",
+        let tool_name = match turn {
+            0 => "read",
+            _ => "inspect_run",
         };
         let tool_input = if turn == 0 {
             json!({"path":"report.txt","offset":1,"limit":20})
@@ -255,12 +245,11 @@ async fn refreshed_catalog(limit: u64) -> Arc<catalog::ModelCatalog> {
 
 /// Mounts the Claude endpoint and composes the production routed model against it.
 /// `effort_levels` is the model's explicit `effort_levels` configuration, if any.
-async fn harness(oauth: bool, effort_levels: Option<Vec<String>>, posts: u64) -> Harness {
-    harness_with_limit(oauth, effort_levels, posts, Limit::Preset(128_000)).await
+async fn harness(effort_levels: Option<Vec<String>>, posts: u64) -> Harness {
+    harness_with_limit(effort_levels, posts, Limit::Preset(128_000)).await
 }
 
 async fn harness_with_limit(
-    oauth: bool,
     effort_levels: Option<Vec<String>>,
     posts: u64,
     limit: Limit,
@@ -268,12 +257,8 @@ async fn harness_with_limit(
     let server = MockServer::start().await;
     let oracle = Arc::new(Mutex::new(Oracle::default()));
     let token = TOKEN;
-    let auth_header = if oauth { "authorization" } else { "x-api-key" };
-    let auth_value = if oauth {
-        format!("Bearer {token}")
-    } else {
-        token.to_owned()
-    };
+    let auth_header = "x-api-key";
+    let auth_value = token.to_owned();
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .and(header(auth_header, &auth_value))
@@ -301,29 +286,18 @@ async fn harness_with_limit(
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
-            provider_type: if oauth {
-                ProviderTypeConfig::AnthropicSubscription
-            } else {
-                ProviderTypeConfig::Anthropic
-            },
+            provider_type: ProviderTypeConfig::Anthropic,
             api_protocol: ApiProtocolConfig::AnthropicMessages,
             base_url: server.uri(),
-            credential: if oauth {
-                CredentialRefConfig::Keyring {
-                    service: "evorch".into(),
-                    account: "claude".into(),
-                }
-            } else {
-                CredentialRefConfig::Env {
-                    var: "CLAUDE_KEY".into(),
-                }
+            credential: CredentialRefConfig::Env {
+                var: "CLAUDE_KEY".into(),
             },
             models: vec![config::ModelEntryConfig::enabled("claude-sonnet-4-6")],
             default_model: "claude-sonnet-4-6".into(),
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
-            backend: oauth.then_some(config::ProviderBackendConfig::Native),
+            backend: None,
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
@@ -372,7 +346,7 @@ async fn harness_with_limit(
     }
 }
 
-async fn exercise(oauth: bool, effort: Option<&str>) {
+async fn exercise(effort: Option<&str>) {
     // The model lists its efforts explicitly, as the GUI picker requires for API profiles.
     let levels = effort.map(|_| ["low", "medium", "high"].map(str::to_owned).to_vec());
     let Harness {
@@ -382,7 +356,7 @@ async fn exercise(oauth: bool, effort: Option<&str>) {
         bus,
         _credentials,
         _catalog,
-    } = harness(oauth, levels, 5).await;
+    } = harness(levels, 5).await;
     let mut events = bus.subscribe();
     let invocation = AgentInvocationContext {
         attempts: None,
@@ -460,7 +434,7 @@ async fn exercise(oauth: bool, effort: Option<&str>) {
                 )
                 .unwrap()
                 .expect("selected Claude provider supports hosted search");
-            assert_eq!(search.name(), if oauth { "claude" } else { "anthropic" });
+            assert_eq!(search.name(), "anthropic");
             let result = search
                 .search(
                     &format!("source {index}"),
@@ -491,27 +465,25 @@ async fn exercise(oauth: bool, effort: Option<&str>) {
     }
     let oracle = oracle.lock().unwrap();
     assert_eq!(oracle.searches.len(), 2);
-    if !oauth {
-        // Hosted web search requests follow the same effort contract as chat requests, and
-        // neither carries subscription-only controls or headers.
-        for body in oracle.searches.iter().chain(&oracle.requests) {
-            assert!(body.get("context_management").is_none());
-            match effort {
-                Some(effort) => {
-                    assert_eq!(
-                        body["thinking"],
-                        json!({"type":"adaptive","display":"summarized"})
-                    );
-                    assert_eq!(body["output_config"], json!({"effort": effort}));
-                }
-                None => {
-                    assert!(body.get("thinking").is_none());
-                    assert!(body.get("output_config").is_none());
-                }
+    // Hosted web search requests follow the same effort contract as chat requests, and
+    // neither carries subscription-only controls or headers.
+    for body in oracle.searches.iter().chain(&oracle.requests) {
+        assert!(body.get("context_management").is_none());
+        match effort {
+            Some(effort) => {
+                assert_eq!(
+                    body["thinking"],
+                    json!({"type":"adaptive","display":"summarized"})
+                );
+                assert_eq!(body["output_config"], json!({"effort": effort}));
+            }
+            None => {
+                assert!(body.get("thinking").is_none());
+                assert!(body.get("output_config").is_none());
             }
         }
-        assert_eq!(oracle.api_key_header_leaks, Vec::<String>::new());
     }
+    assert_eq!(oracle.api_key_header_leaks, Vec::<String>::new());
     assert_eq!(search_usage.lock().unwrap().len(), 2);
     assert_eq!(oracle.cached[0], 0);
     // The effort reaches the wire (and so the input-derived mock cache key) identically on
@@ -522,7 +494,7 @@ async fn exercise(oauth: bool, effort: Option<&str>) {
     for body in &oracle.requests {
         assert_eq!(reasoning(body), reasoning(&oracle.requests[0]));
     }
-    if let (Some(effort), false) = (effort, oauth) {
+    if let Some(effort) = effort {
         assert_eq!(
             oracle.requests[0]["thinking"],
             json!({"type":"adaptive","display":"summarized"})
@@ -577,11 +549,9 @@ async fn exercise(oauth: bool, effort: Option<&str>) {
         );
         assert_eq!(blocks[2]["type"], "tool_use");
         assert_eq!(blocks[2]["id"], format!("call-{turn}"));
-        let expected_name = match (turn, oauth) {
-            (0, true) => "_read",
-            (0, false) => "read",
-            (_, true) => "_mcp__evorch__inspect_run",
-            (_, false) => "inspect_run",
+        let expected_name = match turn {
+            0 => "read",
+            _ => "inspect_run",
         };
         assert_eq!(blocks[2]["name"], expected_name);
         if turn == 0 {
@@ -645,17 +615,12 @@ async fn exercise(oauth: bool, effort: Option<&str>) {
 
 #[tokio::test]
 async fn claude_api_key_runtime_tool_turns_and_hosted_search_preserve_prefix() {
-    exercise(false, None).await;
+    exercise(None).await;
 }
 
 #[tokio::test]
 async fn claude_api_key_runtime_with_reasoning_effort_preserves_prefix() {
-    exercise(false, Some("medium")).await;
-}
-
-#[tokio::test]
-async fn claude_oauth_runtime_tool_turns_and_hosted_search_preserve_prefix() {
-    exercise(true, None).await;
+    exercise(Some("medium")).await;
 }
 
 // Given: one run on an API-key profile whose model lists its efforts, as selected from the picker
@@ -673,7 +638,7 @@ async fn claude_api_key_effort_change_is_a_boundary_and_the_new_setting_is_reuse
         bus,
         _credentials,
         _catalog,
-    } = harness(false, Some(levels), 4).await;
+    } = harness(Some(levels), 4).await;
     let mut events = bus.subscribe();
     let mut messages = vec![
         Message {
@@ -827,10 +792,10 @@ async fn claude_api_key_effort_change_is_a_boundary_and_the_new_setting_is_reuse
 }
 
 /// The `delegate` of an Orchestrator changing to offer another Worker category is one tools-only
-/// boundary in the encoders of both credentials: not append-only, none of the old history reused,
+/// boundary in the encoder: not append-only, none of the old history reused,
 /// then the new prefix is reused. This is a statement about the encoder only; it does not show a
 /// run can be restored, which the runtime tests do.
-async fn claude_delegate_change_is_one_tools_boundary(oauth: bool) {
+async fn claude_delegate_change_is_one_tools_boundary() {
     use module_fix_delegate_fixture::{
         Effective, assert_delegate_transition, expected_successor, recorded,
     };
@@ -841,7 +806,7 @@ async fn claude_delegate_change_is_one_tools_boundary(oauth: bool) {
         bus,
         _credentials,
         _catalog,
-    } = harness(oauth, None, 4).await;
+    } = harness(None, 4).await;
     let mut events = bus.subscribe();
     let mut messages = vec![
         Message {
@@ -924,12 +889,7 @@ async fn claude_delegate_change_is_one_tools_boundary(oauth: bool) {
             next,
         )
     };
-    // The subscription transport names a host tool as the CLI does.
-    let name = if oauth {
-        "_mcp__evorch__delegate"
-    } else {
-        "delegate"
-    };
+    let name = "delegate";
     let delegate_of = |input: &Value| {
         input["tools"]
             .as_array()
@@ -991,12 +951,7 @@ async fn claude_delegate_change_is_one_tools_boundary(oauth: bool) {
 
 #[tokio::test]
 async fn claude_api_key_delegate_change_is_one_tools_boundary_and_the_new_prefix_is_reused() {
-    claude_delegate_change_is_one_tools_boundary(false).await;
-}
-
-#[tokio::test]
-async fn claude_oauth_delegate_change_is_one_tools_boundary_and_the_new_prefix_is_reused() {
-    claude_delegate_change_is_one_tools_boundary(true).await;
+    claude_delegate_change_is_one_tools_boundary().await;
 }
 
 fn refresh_tools() -> Vec<ToolSpec> {
@@ -1104,8 +1059,8 @@ impl Conversation {
 // Then: every request of A keeps its limit, prefix, settings and affinity (the mock cache is
 // derived from the received bytes, `assert_append_only` is an independent oracle), while B starts
 // with the refreshed limit and keeps its own prefix afterwards.
-async fn refresh_between_tool_turns(oauth: bool) {
-    let harness = harness_with_limit(oauth, None, 6, Limit::Catalog(128_000)).await;
+async fn refresh_between_tool_turns() {
+    let harness = harness_with_limit(None, 6, Limit::Catalog(128_000)).await;
     let tools = refresh_tools();
     let mut events = harness.bus.subscribe();
     let mut run_a = Conversation::new("refresh-run-a");
@@ -1182,11 +1137,7 @@ async fn refresh_between_tool_turns(oauth: bool) {
             assert_eq!(oracle.metadata[position], oracle.metadata[run[0]]);
         }
     }
-    if oauth {
-        assert_ne!(oracle.metadata[a[0]], oracle.metadata[b[0]]);
-    } else {
-        assert_eq!(oracle.api_key_header_leaks, Vec::<String>::new());
-    }
+    assert_eq!(oracle.api_key_header_leaks, Vec::<String>::new());
     drop(oracle);
     assert!(events.drain_pending_snapshot().iter().all(
         |event| !matches!(&event.kind, EventKind::Diagnostic(d) if d.code == "CacheRegression")
@@ -1195,10 +1146,5 @@ async fn refresh_between_tool_turns(oauth: bool) {
 
 #[tokio::test]
 async fn claude_api_key_catalog_refresh_keeps_admitted_runs_and_applies_to_new_runs() {
-    refresh_between_tool_turns(false).await;
-}
-
-#[tokio::test]
-async fn claude_oauth_catalog_refresh_keeps_admitted_runs_and_applies_to_new_runs() {
-    refresh_between_tool_turns(true).await;
+    refresh_between_tool_turns().await;
 }

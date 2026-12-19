@@ -6,7 +6,6 @@ use providers::{
     ProviderAuth, ProviderError,
     provider::{
         ApiKeyQuotaWindow,
-        claude::{ClaudeOAuthClient, ClaudeOAuthConfig, ClaudeQuotaClient, ClaudeTokenStore},
         codex::quota::{CodexQuotaClient, QuotaConfig, QuotaError},
         cursor::{
             CursorOAuthClient, CursorOAuthConfig, CursorQuotaClient, CursorQuotaConfig,
@@ -23,11 +22,6 @@ use workbench_protocol::namespaces::diagnostics::*;
 
 enum Native {
     Codex(Box<CodexQuotaClient>),
-    Claude(
-        ClaudeQuotaClient,
-        ClaudeOAuthClient,
-        Arc<dyn ClaudeTokenStore>,
-    ),
     Cursor(
         CursorQuotaClient,
         CursorOAuthClient,
@@ -166,8 +160,8 @@ pub(super) fn create(
     store: Arc<dyn sandbox::CredentialStore>,
 ) -> Result<Box<dyn Backend>, QuotaIssue> {
     use config::types::provider::{
-        CLAUDE_DEFAULT_BASE_URL, CURSOR_DEFAULT_BASE_URL, KIMI_DEFAULT_BASE_URL,
-        NEURALWATT_DEFAULT_BASE_URL, OPENCODE_GO_DEFAULT_BASE_URL, OPENROUTER_DEFAULT_BASE_URL,
+        CURSOR_DEFAULT_BASE_URL, KIMI_DEFAULT_BASE_URL, NEURALWATT_DEFAULT_BASE_URL,
+        OPENCODE_GO_DEFAULT_BASE_URL, OPENROUTER_DEFAULT_BASE_URL,
     };
     let native = match profile.kind {
         // The numbers come from the Codex CLI's own login file, not from this profile's sign-in:
@@ -175,19 +169,8 @@ pub(super) fn create(
         QuotaProvider::Codex => Native::Codex(Box::new(
             CodexQuotaClient::new(QuotaConfig::default()).map_err(classify_codex)?,
         )),
-        QuotaProvider::Claude => Native::Claude(
-            ClaudeQuotaClient::new(
-                base(profile, CLAUDE_DEFAULT_BASE_URL),
-                Duration::from_secs(10),
-            )
-            .map_err(classify)?,
-            ClaudeOAuthClient::new(ClaudeOAuthConfig::default())
-                .map_err(|_| issue(QuotaIssueCode::Protocol))?,
-            Arc::new(routing::factory::CredentialStoreClaudeTokenStore::new(
-                store,
-                account(profile)?,
-            )),
-        ),
+        // No Claude quota client exists any more; `quota_profile` never offers this kind.
+        QuotaProvider::Claude => return Err(issue(QuotaIssueCode::Protocol)),
         QuotaProvider::Cursor => Native::Cursor(
             CursorQuotaClient::new(CursorQuotaConfig {
                 base_url: base(profile, CURSOR_DEFAULT_BASE_URL).into(),
@@ -362,49 +345,6 @@ impl Backend for Native {
                     })
                 })
                 .collect()
-            }
-            Self::Claude(client, oauth, store) => {
-                let snapshot = client
-                    .fetch_quota_for_store(store.as_ref(), oauth)
-                    .await
-                    .map_err(classify)?;
-                if let Some(error) = snapshot.last_error {
-                    return Err(classify(error));
-                }
-                for used in &snapshot.basis_used_percents {
-                    basis.judged(remaining_basis_points(*used));
-                }
-                let mut out: Vec<_> = snapshot
-                    .windows
-                    .into_iter()
-                    .take(MAX_QUOTA_WINDOWS - 1)
-                    .enumerate()
-                    .map(|(i, w)| {
-                        window(
-                            format!("window-{i}"),
-                            &w.label,
-                            percent(w.used_percent).map(|_| 100.0 - w.used_percent),
-                            w.resets_at.and_then(|t| millis(t.timestamp())),
-                        )
-                    })
-                    .collect();
-                if let Some(extra) = snapshot.extra_usage {
-                    let cap = extra.limit_usd.filter(|v| v.is_finite() && *v > 0.0);
-                    let mut w = window(
-                        "extra".into(),
-                        "Extra usage",
-                        cap.map(|cap| 100.0 - extra.used_usd / cap * 100.0),
-                        None,
-                    );
-                    if extra.used_usd.is_finite() {
-                        w.usage_label = Some(text(&cap.map_or_else(
-                            || format!("$ {:.2} used; cap unavailable", extra.used_usd),
-                            |cap| format!("$ {:.2} / $ {cap:.2}", extra.used_usd),
-                        )));
-                    }
-                    out.push(w);
-                }
-                out
             }
             Self::Cursor(client, oauth, store) => client
                 .fetch_for_store(store.as_ref(), oauth)

@@ -11,7 +11,6 @@ use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use providers::message::video::{self, METADATA_CALL, READ_CALL};
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
-use providers::provider::claude::{ClaudeClient, ClaudeOAuthConfig, InMemoryClaudeTokenStore};
 use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
 use providers::{
@@ -330,24 +329,9 @@ async fn clients_that_cannot_read_video_refuse_the_declaration_before_anything_l
     })
     .unwrap();
     let compatible = OpenAiCompatibleClient::new(server.uri(), "contract", TIMEOUT, None).unwrap();
-    let store = std::sync::Arc::new(InMemoryClaudeTokenStore::new());
-    let claude = ClaudeClient::new(
-        AnthropicConfig {
-            base_url: server.uri(),
-            ..Default::default()
-        },
-        store,
-    )
-    .unwrap()
-    .with_oauth_config(ClaudeOAuthConfig {
-        token_url: format!("{}/token", server.uri()),
-        ..Default::default()
-    })
-    .unwrap();
     let clients: Vec<(&str, &dyn ProviderClient)> = vec![
         ("anthropic", &anthropic),
         ("openai-compatible", &compatible),
-        ("claude", &claude),
     ];
     for (label, client) in clients {
         assert_declaration_unsupported(label, &client.send(&auth(), &request).await.unwrap_err());
