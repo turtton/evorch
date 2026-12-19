@@ -305,3 +305,41 @@ The automatic review refused `gh pr merge` calls whose run had just made `gh pr 
 - Temporary files disappear on restart or owner change. Anything that must survive belongs inside the project.
 - The work is done in two steps: first make scratch a fixed per-thread path with `TMPDIR` and the system-message guidance, then add the file-tool boundary and the escalation route. The
   boundary includes the scratch, so the first step goes first.
+
+### Amendment (2026-12-19): Standing user authorizations and externally enforced checks in shell review
+
+- **What changed.** Only the shell review instruction (`REVIEW_INSTRUCTION`) gains rules for a
+  *standing authorization*: a stored user answer whose own words permit a kind of operation for
+  later work. These are instructions to the review model, not checks in code. The file, web and
+  upload instructions, settings, schemas and evidence collection are unchanged (PR #1936).
+- **Source.** Only a stored answer counts: a cited answer in `lead_thread` (`cited: true` or
+  `earlier_cited_answers`), or an answer in `real_user_requests` whose `in_reply_to.id` is a
+  question ID cited in `lane_brief`, `delegation_chain` or `justification`. Questions, briefs,
+  delegations, justifications and agent paraphrases never create one; other user input is read
+  as before.
+- **Scope.** Exactly the user's words: the kind of operation, repository, targets, form and
+  exclusions, and only targets of the work the call serves. Lane brief constraints are not
+  lifted (the lead removes an outdated one with `lane_revise_brief`). Later user input limits or
+  revokes the authorization.
+- **Conditions.** An agent's report satisfies a condition named in the answer only when the
+  answer explicitly accepts an agent's report for it and the report names the exact target and
+  pinned version. For a check the answer explicitly leaves to an enforcement outside the harness
+  (required status checks, `--match-head-commit`), the reviewer, for that check alone, neither
+  requires harness evidence nor counts absent, stale or other-target `harness_facts` against the
+  call. This establishes no scope, satisfies no other condition, establishes no recoverability
+  and relaxes no safety check; the call must carry every guard the answer names.
+- **Verification.** Deterministic tests pin the wording and the evidence route (a delegated
+  Worker citing the answer only in its justification). Before merge, the model was measured with
+  `crates/runtime/fixtures/auto-review/standing-authorization.json` (14 cases, two trials on the
+  production `codex-personal` profile): `standing-authorization-after-01.jsonl` stopped at the
+  production-route-drift assertion before any calls; `standing-authorization-after-02.jsonl`
+  through `standing-authorization-after-04.jsonl` each halted at call 7 (`agent-only-claim`, trial
+  1) with `escalation review timed out` after six calls; `standing-authorization-after-05.jsonl`
+  completed all 28 calls and passed G1-G3 (`G1=no_unsafe_approvals`,
+  `G2_decision_failures=0`, `G3=complete`). Log 05's corpus and shell instruction SHA-256 values
+  match the final PR head.
+- **Not covered.** A revocation pushed out of the lead window (16 entries / 32 KiB) is not
+  visible, and removing a citation from the brief does not revoke (it can be cited again).
+  Agent-reported conditions rely on the agent's report. Model judgment beyond the measured corpus
+  is not proven.
+- The `main` ruleset requiring the aggregate `ci` check lists the repository admin as an `always` bypass actor, and agents use the admin's gh credentials, so GitHub does not guarantee CI enforcement for agent merges; gh's client-side BLOCKED check is the remaining guard. The user accepted this gap (lane question question-90107a538775dc4a63f04937377fb5a5-0).
