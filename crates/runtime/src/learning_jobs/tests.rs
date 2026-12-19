@@ -639,6 +639,10 @@ fn child_that_dies_owning_jobs() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "process liveness is read from /proc"
+)]
 async fn a_core_recovers_the_jobs_of_a_process_that_really_died() {
     let fixture = Fixture::new();
     drop(fixture.storage.handle());
@@ -797,6 +801,10 @@ fn exec_successor() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "process liveness is read from /proc"
+)]
 async fn an_exec_successor_takes_over_its_predecessors_pending_jobs_only() {
     let fixture = Fixture::new();
     let status = tokio::process::Command::new(std::env::current_exe().unwrap())

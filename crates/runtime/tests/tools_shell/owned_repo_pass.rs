@@ -153,6 +153,10 @@ fn argv(words: &[&str]) -> Vec<String> {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn an_owned_repository_runs_the_fixed_argv_without_a_model_review() {
     let w = World::new(vec![]).await;
     let mut events = w.bus.subscribe();
@@ -201,6 +205,10 @@ async fn an_owned_repository_runs_the_fixed_argv_without_a_model_review() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn comments_are_run_by_number_with_the_repository_named() {
     let w = World::new(vec![]).await;
     let result = w
@@ -221,6 +229,10 @@ async fn comments_are_run_by_number_with_the_repository_named() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn an_organization_administrator_owns_the_repository() {
     let fake = FakeGh::new(
         USER_JSON,
@@ -236,6 +248,10 @@ async fn an_organization_administrator_owns_the_repository() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn a_review_prompt_in_effect_neither_widens_nor_narrows_the_pass() {
     let w = World::new(vec![deny()]).await;
     let dir = tempfile::tempdir().expect("config dir");
@@ -258,6 +274,10 @@ async fn a_review_prompt_in_effect_neither_widens_nor_narrows_the_pass() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn a_stdin_continuation_is_reviewed_with_the_directory_the_job_runs_in() {
     let w = World::new(vec![approve()]).await;
     let held = w.fake.hold(3);
@@ -307,6 +327,10 @@ async fn a_stdin_continuation_is_reviewed_with_the_directory_the_job_runs_in() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn what_is_not_owned_is_reviewed_and_runs_as_typed_once_approved() {
     let cases = [
         (
@@ -352,6 +376,10 @@ async fn what_is_not_owned_is_reviewed_and_runs_as_typed_once_approved() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn a_probe_that_fails_never_refuses_the_call_itself() {
     for (name, setup) in [("gh fails", 1), ("second call fails", 2)] {
         let w = World::new(vec![approve()]).await;
@@ -412,6 +440,10 @@ async fn calls_outside_the_three_commands_are_reviewed_without_a_probe() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn the_repository_hint_is_in_the_agent_result_once_and_never_in_the_record() {
     const UNNAMED: &str = "gh issue create --title t --body b";
     // A model refusal, then a review that cannot be made.
@@ -445,6 +477,10 @@ async fn the_repository_hint_is_in_the_agent_result_once_and_never_in_the_record
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the owned repository probe runs on Linux only"
+)]
 async fn the_pass_does_not_move_the_denial_streak() {
     // Two refusals, a pass, then a third refusal: the streak is still counted across the pass.
     let w = World::new(vec![deny(), deny(), deny()]).await;

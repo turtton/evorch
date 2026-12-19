@@ -111,6 +111,10 @@ fn isolated_output_process(test: &str, directory: &std::path::Path) -> bool {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "needs a path longer than PATH_MAX of Apple systems"
+)]
 async fn a_result_already_cut_is_not_cut_again_into_a_second_artifact_or_a_whole_text() {
     // An output directory with a very long path: the reference after the preview is long
     // enough to push the content over the ceiling a second time.

@@ -278,6 +278,7 @@ async fn an_installed_leaf_refuses_every_request_while_the_composition_is_incomp
 /// or Agent caller cannot release or resume it, and a verified local request
 /// reaches the facade, which refuses a cold graph.
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn the_installed_leaf_serves_a_verified_local_client_and_refuses_web_and_agent() {
     let (core, _) = Installed::start(true).await;
     core.boot.admin.publish_for_test();

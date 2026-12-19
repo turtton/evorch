@@ -547,6 +547,10 @@ fn require_atime_updates() {
 // Control for the sentinel: a real attempt to open a database at that path is detected,
 // and a file nobody opened is not reported.
 #[test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "APFS does not update access times on read"
+)]
 fn the_sentinel_detects_an_attempt_to_open_a_database() {
     require_atime_updates();
     let dir = tempfile::tempdir().unwrap();
@@ -568,6 +572,10 @@ fn the_sentinel_detects_an_attempt_to_open_a_database() {
 // as a changed stamp; the existing credentials file must be byte for byte the
 // same afterwards, and nothing may appear.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "APFS does not update access times on read"
+)]
 async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
     require_atime_updates();
     use std::os::unix::fs::PermissionsExt;

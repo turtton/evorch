@@ -1037,6 +1037,15 @@
             # 呼び出し元の RUSTC_WRAPPER を優先し、空文字(RUSTC_WRAPPER=)なら無効のままにする。
             # 未設定のときの既定値は rustcWrapperDefault(upstream は sccache、フォークは空)。
             export RUSTC_WRAPPER="''${RUSTC_WRAPPER-${rustcWrapperDefault}}"
+            ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+              # macOS の /tmp と /var は /private 配下への symlink。製品コードは
+              # パスを正規化して返すので、テストが一時ディレクトリの正規形と
+              # 比べられるように TMPDIR を実体のパスにしておく。
+              if [ -n "''${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+                TMPDIR="$(cd "$TMPDIR" && pwd -P)"
+                export TMPDIR
+              fi
+            ''}
             if [ -e .git ]; then
               lefthook install >/dev/null 2>&1 || echo "evorch: lefthook install failed (non-fatal)" >&2
             fi

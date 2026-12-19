@@ -553,6 +553,10 @@ async fn a_directory_declared_inside_an_allowed_one_while_running_is_named_for_w
 //       reads there
 // Then: it is never told that Workers lost access, and the Worker does read the file
 #[tokio::test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "/etc, /home and /var are links on Apple systems"
+)]
 async fn withdrawing_a_system_directory_changes_nothing_workers_are_told_or_read() {
     let dirs = Dirs::new();
     let system = PathBuf::from("/etc");

@@ -262,6 +262,10 @@ impl World {
 //       relationship, so the later input journals nothing and wakes nobody; the relay was started
 //       with the production argv and nothing of the lead's conversation reached the cluster
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn the_cluster_the_link_and_the_conversation_keep_the_same_ledger_with_a_real_cluster() {
     let mut w = World::open().await;
     let artifact = serde_json::json!({"kind": "sha256", "value": "a".repeat(64)});
@@ -570,6 +574,10 @@ impl World {
 // Then: the cluster refuses the close as stale and the lead is told with the current values; the
 //       close on those values is applied, once
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_close_on_a_stale_ready_is_refused_with_the_current_values_and_then_applies() {
     let mut w = World::open().await;
     let artifact = serde_json::json!({"kind": "sha256", "value": "b".repeat(64)});
@@ -699,6 +707,10 @@ impl World {
 //       the right one, all of it without a person acting for the lead; the worker resumes with
 //       exactly the answers given, and the cluster applied the answer once
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_lead_answers_the_group_of_a_real_worker_and_only_that_group() {
     let mut w = World::open().await;
     let (gate, arrivals) = w
@@ -874,12 +886,20 @@ async fn route_to_user_then_user_answers(recover: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_question_routed_to_the_user_is_answered_in_the_cluster_ui_and_the_live_requester_resumes()
  {
     route_to_user_then_user_answers(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_question_routed_to_the_user_is_answered_after_the_cluster_restarted_and_the_recovered_requester_resumes()
  {
     route_to_user_then_user_answers(true).await;
@@ -891,6 +911,10 @@ async fn a_question_routed_to_the_user_is_answered_after_the_cluster_restarted_a
 //       notice the cluster journaled once; after the restart the lane starts, exactly once, and
 //       that does not journal another failure
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_lane_that_could_not_start_is_started_once_when_the_cluster_can_admit_it() {
     let mut w = World::open_with(|_| cluster_config_without_provider()).await;
     w.settle().await;
@@ -956,6 +980,10 @@ async fn a_lane_that_could_not_start_is_started_once_when_the_cluster_can_admit_
 //       result the cluster stored, which names the cluster's one close; the lane ends with that
 //       one terminal row
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_close_whose_reply_was_lost_is_answered_from_the_stored_result_after_the_terminal_row() {
     let mut w = World::open().await;
     let artifact = serde_json::json!({"kind": "sha256", "value": "c".repeat(64)});
@@ -1086,6 +1114,10 @@ async fn a_close_whose_reply_was_lost_is_answered_from_the_stored_result_after_t
 //       receipt the transaction wrote (same lane, nothing created again); no start failure is
 //       journaled; and the lead's lane is open on that lane
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_lane_whose_open_committed_before_its_start_is_started_once_by_the_startup_scan() {
     let mut w = World::open().await;
     w.cluster.stop().await;

@@ -126,22 +126,31 @@ impl ConfigIdentity {
         &self.identity
     }
     pub fn socket(&self, parent: &Path) -> io::Result<PathBuf> {
-        let dir = private_runtime_directory(parent)?;
-        let socket = dir.join(format!("{}.sock", &self.identity[..32]));
-        if socket.as_os_str().as_bytes().len() >= 104 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "core IPC parent is too long",
-            ));
-        }
-        Ok(socket)
+        self.socket_in(&private_runtime_directory(parent)?)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "core IPC parent is too long")
+            })
     }
+    /// The socket in `dir`, unless its path would not fit in `sun_path`.
+    fn socket_in(&self, dir: &Path) -> Option<PathBuf> {
+        let socket = dir.join(format!("{}.sock", &self.identity[..32]));
+        (socket.as_os_str().as_bytes().len() < 104).then_some(socket)
+    }
+    /// The socket below `runtime`, or below `fallback` when there is no runtime directory
+    /// or it is too deep to hold a socket name (as a runtime directory placed in macOS's
+    /// per-user temporary directory is).
     pub fn socket_with_runtime_dir(
         &self,
         runtime: Option<&Path>,
         fallback: &Path,
     ) -> io::Result<PathBuf> {
-        self.socket(&runtime_parent(runtime, fallback)?)
+        if runtime.is_some() {
+            let dir = private_runtime_directory(&runtime_parent(runtime, fallback)?)?;
+            if let Some(socket) = self.socket_in(&dir) {
+                return Ok(socket);
+            }
+        }
+        self.socket(fallback)
     }
     pub fn default_socket(&self) -> io::Result<PathBuf> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
@@ -339,7 +348,11 @@ impl LaunchGuard {
             return Err(unsafe_path());
         }
         // Check existence before constructing an OwnedFd from untrusted CLI input.
+        #[cfg(target_os = "linux")]
         fs::metadata(format!("/proc/self/fd/{fd}"))?;
+        // SAFETY: only queried; nothing takes ownership before the check passes.
+        #[cfg(not(target_os = "linux"))]
+        rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(fd) })?;
         // SAFETY: caller transfers exclusive ownership.
         let file = unsafe { File::from_raw_fd(fd) };
         rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::CLOEXEC)?;
@@ -355,12 +368,11 @@ impl LaunchGuard {
         {
             return Err(unsafe_path());
         }
+        // Without fdinfo, lock through this description again: a description that
+        // already holds the exclusive lock keeps it, and one that does not cannot take
+        // it while the launcher's description holds it.
         #[cfg(not(target_os = "linux"))]
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "launch adoption requires Linux fdinfo",
-        ));
-        #[cfg(target_os = "linux")]
+        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| unsafe_path())?;
         Ok(Self {
             config: config.clone(),
             file,
@@ -600,6 +612,33 @@ mod tests {
             bind_private_socket(&path).is_err(),
             "an existing path is never replaced"
         );
+    }
+
+    // Given: a runtime directory too deep to hold the socket name, and a short fallback
+    // When: the socket is placed
+    // Then: it goes below the fallback, and a runtime directory that fits is still used
+    #[test]
+    fn a_runtime_directory_too_deep_for_a_socket_falls_back() {
+        let config = tempfile::tempdir().unwrap();
+        fs::set_permissions(config.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let identity = ConfigIdentity::new(config.path()).unwrap();
+        let fallback = tempfile::tempdir_in("/tmp").unwrap();
+        let fallback = fs::canonicalize(fallback.path()).unwrap();
+        let deep = tempfile::tempdir().unwrap();
+        let deep = fs::canonicalize(deep.path()).unwrap().join("d".repeat(100));
+        fs::DirBuilder::new().mode(0o700).create(&deep).unwrap();
+
+        let socket = identity
+            .socket_with_runtime_dir(Some(&deep), &fallback)
+            .unwrap();
+        assert!(socket.starts_with(&fallback), "{}", socket.display());
+
+        let short = fallback.join("r");
+        fs::DirBuilder::new().mode(0o700).create(&short).unwrap();
+        let socket = identity
+            .socket_with_runtime_dir(Some(&short), &fallback)
+            .unwrap();
+        assert!(socket.starts_with(&short), "{}", socket.display());
     }
 
     #[test]

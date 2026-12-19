@@ -342,6 +342,10 @@ mod tests {
     // Then: it is in that directory, private, this user's, with a name of the host's own shape,
     //       and two areas never share a name
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn an_area_is_made_private_below_a_private_runtime_directory() {
         let base = scratch();
         let first = RelayArea::make_in(&[runtime(base.path())], uid()).unwrap();
@@ -364,6 +368,10 @@ mod tests {
     // When: an area is made
     // Then: nothing is made in an unfit one, nothing behind a link, and the fit one is used
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn an_unfit_runtime_directory_is_skipped_and_the_next_base_is_used() {
         let fit_base = scratch();
         let root = scratch();
@@ -430,6 +438,10 @@ mod tests {
     // Then: only its own directory goes; a neighbour of the same prefix, its content and an
     //       unrelated file stay, and an area that was replaced by another directory is not removed
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn dropping_removes_only_its_own_area() {
         let base = scratch();
         let neighbour = base.path().join(format!("{PREFIX}0123456789abcdef"));

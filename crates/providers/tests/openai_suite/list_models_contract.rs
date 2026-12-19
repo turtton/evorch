@@ -120,6 +120,10 @@ async fn returns_transport_error_when_connection_is_refused() {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let base_url = format!("http://{}", socket.local_addr().unwrap());
+    // Apple systems drop a connection to a bound socket that does not listen
+    // instead of refusing it, so the port is only refused once it is free.
+    #[cfg(target_vendor = "apple")]
+    drop(socket);
     // When: connecting to that port.
     let result = providers::list_models(&base_url, &ProviderAuth::new("key")).await;
     // Then: the connection error uses the transport variant.

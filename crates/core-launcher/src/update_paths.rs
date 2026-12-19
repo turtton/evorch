@@ -95,6 +95,10 @@ mod tests {
     fn output() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
+        // BSD gives new files the group of their directory and silently drops
+        // a setgid bit its owner is not a member of, so the fixture must be in
+        // our own group for the setgid case to be set at all.
+        std::os::unix::fs::chown(&root, None, Some(rustix::process::getgid().as_raw())).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::write(root.join("bin/gui"), "#!/bin/sh\n").unwrap();
         mode(&root.join("bin/gui"), 0o755);

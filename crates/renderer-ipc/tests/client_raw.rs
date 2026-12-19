@@ -140,7 +140,14 @@ fn damaged_frames_end_the_connection_and_fail_what_is_pending() {
         };
         // The client refuses a bad frame as soon as it has read the meta, so it may
         // close before the body is written: a failed write is the refusal itself.
-        let _ = write_message(&peer.frames, Kind::Frame, &meta, &body, wide);
+        // On its own thread: a body larger than the socket buffer (as on Apple
+        // systems) blocks the write until the client's end is closed.
+        let writer = {
+            let frames = peer.frames.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let _ = write_message(&frames, Kind::Frame, &meta, &body, wide);
+            })
+        };
         let result = waiting.join().unwrap();
         assert!(
             matches!(
@@ -154,6 +161,8 @@ fn damaged_frames_end_the_connection_and_fail_what_is_pending() {
             CloseReason::ProtocolViolation(_)
         ));
         assert!(client.wait_frame(None).is_none());
+        drop(client);
+        writer.join().unwrap();
     }
 }
 

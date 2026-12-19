@@ -380,6 +380,10 @@ mod tests {
     // When: choosing what a run may mount
     // Then: only the unrelated ones remain, in declaration order
     #[test]
+    #[cfg_attr(
+        target_vendor = "apple",
+        ignore = "/etc, /home and /var are links on Apple systems"
+    )]
     fn protected_paths_their_parents_and_their_children_are_never_mounted() {
         let declared = paths(&[
             "/srv/reference",

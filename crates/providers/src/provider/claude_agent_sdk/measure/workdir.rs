@@ -90,6 +90,10 @@ mod tests {
     // When: the base is asked for again, and after someone else can open it
     // Then: it is made 0700, taken again as it is, and refused once it is open to others
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn the_base_is_private_or_refused() {
         let root = root();
         let base = private_base(root.path()).unwrap();
@@ -108,6 +112,10 @@ mod tests {
     // Then: the two share no path (the copy of the same run ID is somewhere else for each) and
     //       the first start's copy is untouched
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn two_starts_share_no_path_and_ending_one_leaves_the_other() {
         let root = root();
         let base = private_base(root.path()).unwrap();

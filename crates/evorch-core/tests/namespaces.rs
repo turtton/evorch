@@ -75,6 +75,7 @@ async fn error_code(stream: &mut UnixStream, request: Value) -> ErrorCode {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a planned restart needs Linux")]
 async fn a_version_1_client_is_refused_and_only_implemented_capabilities_are_offered() {
     let dir = test_socket_dir::SplitDir::new();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

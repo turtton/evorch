@@ -293,6 +293,10 @@ async fn foreground_web_health_handshake_rejection_and_sigterm_release_the_lock(
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn startup_reports_omitted_codex_api_protocol_on_stderr() {
     let dir = test_socket_dir::SplitDir::new();
     std::fs::write(

@@ -487,6 +487,10 @@ mod tests {
     // Then: it needs a sign-in bound to nothing, and afterwards it is ready for that account with
     //       the record durable and the credential in its store
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn a_first_sign_in_binds_the_account_and_then_moves_the_credential() {
         let f = fixture();
         assert_eq!(
@@ -514,6 +518,10 @@ mod tests {
     // When: account B signs in over it
     // Then: nothing is written, and A's credential is still in place
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn a_different_account_is_refused_and_nothing_is_written() {
         let f = fixture();
         f.profile.commit(&account(), &f.checked).unwrap();
@@ -534,6 +542,10 @@ mod tests {
     // When: it is read, and any account signs in
     // Then: the binding is lost, the sign-in is refused, and the store is not replaced
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn a_lost_record_is_never_repaired_by_a_sign_in() {
         let f = fixture();
         f.profile.commit(&account(), &f.checked).unwrap();
@@ -608,6 +620,10 @@ mod tests {
     //       credential; the credential has not moved; and a second commit completes it
     #[cfg(feature = "live-test-endpoints")]
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn a_commit_that_fails_anywhere_is_never_ready_and_can_be_made_again() {
         let unbound = Readiness::SignInRequired { bound: None };
         let bound = Readiness::SignInRequired {
@@ -756,6 +772,10 @@ mod tests {
     // When: a sign-in of an account is prechecked
     // Then: the free name and the same account pass; the others are refused, and nothing is written
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn a_precheck_tells_the_states_apart_and_writes_nothing() {
         let f = fixture();
         assert!(f.profile.precheck(&account()).is_ok(), "a free name");

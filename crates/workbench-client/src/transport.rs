@@ -276,7 +276,8 @@ mod tests {
         let (client, accepted) = tokio::join!(UnixTransport::connect(&path), listener.accept());
         let (server, _) = accepted.unwrap();
         // Both ends live in this process, so each sees this process's id.
-        assert_eq!(client.unwrap().peer_pid(), Some(std::process::id()));
+        let client = client.unwrap();
+        assert_eq!(client.peer_pid(), Some(std::process::id()));
         assert_eq!(
             UnixTransport::new(server).peer_pid(),
             Some(std::process::id())

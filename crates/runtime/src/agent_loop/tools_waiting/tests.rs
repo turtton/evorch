@@ -1027,6 +1027,7 @@ impl crate::AgentModel for NeverGranted {
 //       or changed. (The same with a real run in a table: see the E2E test of the clean stop
 //       that retires a waiting restart summary.)
 #[tokio::test(start_paused = true)]
+#[cfg_attr(not(target_os = "linux"), ignore = "a clean stop needs Linux")]
 async fn a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement()
  {
     use crate::compaction::sdk_stopped::RECORD;

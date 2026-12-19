@@ -87,6 +87,10 @@ async fn wait_for_published_stop(core: &BootstrappedHost, waiting: u32) {
 // Then: the run stays held with nothing sent anywhere after the save; the reload ends the stop
 //       (its source changed), and the run sends exactly once, to the second endpoint
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_run_held_by_a_quota_stop_sends_to_the_endpoint_saved_while_it_waited() {
     unsafe { std::env::set_var(KEY_VARIABLE, "fixture-key") };
     let project = cache::Project::new();

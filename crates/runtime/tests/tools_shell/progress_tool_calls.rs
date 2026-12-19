@@ -509,6 +509,10 @@ async fn real_truncated_reads_ignore_limits_that_return_the_same_bytes() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "needs a path longer than PATH_MAX of Apple systems"
+)]
 async fn limited_read_artifacts_do_not_create_new_observations() {
     // A valid long path makes the read footer exceed the generic output ceiling.
     // The limiter replaces the read metadata and generates a new artifact per call.

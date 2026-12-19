@@ -453,6 +453,7 @@ async fn every_operation_rejects_unverified_humans_agents_and_system_before_audi
     h.shutdown().await;
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn audit_accept_and_start_fail_closed_for_all_five_irreversible_effects() {
     let graph = ConfirmedGraph {
         binding: GraphCas {
@@ -500,6 +501,7 @@ async fn audit_accept_and_start_fail_closed_for_all_five_irreversible_effects() 
     }
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn cancel_and_status_bypass_pending_ack_and_full_general_capacity() {
     let mut h = Harness::new(&request("op"));
     h.port.hold_accept.store(true, Ordering::SeqCst);
@@ -547,6 +549,7 @@ async fn cancel_and_status_bypass_pending_ack_and_full_general_capacity() {
     assert_eq!(h.facade.effects.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn lost_ack_readback_and_caller_disconnect_never_repeat_effect() {
     let mut h = Harness::new(&request("once"));
     h.port.lose_accept_ack.store(true, Ordering::SeqCst);
@@ -576,6 +579,7 @@ async fn lost_ack_readback_and_caller_disconnect_never_repeat_effect() {
     tasks.shutdown().await.unwrap();
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn stale_target_after_durable_accept_is_conflict_before_continuation() {
     let mut h = Harness::new(&request("stale"));
     h.port.hold_accept.store(true, Ordering::SeqCst);
@@ -598,6 +602,7 @@ async fn stale_target_after_durable_accept_is_conflict_before_continuation() {
     );
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn outcome_record_failure_is_unknown_and_not_reexecuted() {
     let mut h = Harness::new(&request("unknown"));
     h.port.fail_finalize.store(true, Ordering::SeqCst);
@@ -612,6 +617,7 @@ async fn outcome_record_failure_is_unknown_and_not_reexecuted() {
     assert_eq!(h.port.record("unknown").state, AuditState::Started);
 }
 #[tokio::test(start_paused = true)]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn response_budget_never_releases_a_still_owned_writer_command() {
     let (port, mut events) = Port::new();
     port.hold_accept.store(true, Ordering::SeqCst);
@@ -661,6 +667,7 @@ impl OperationReader for Port {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn operation_readback_hides_foreign_existence_and_unknown_never_reexecutes() {
     let mut h = Harness::new(&request("private"));
     h.port.fail_finalize.store(true, Ordering::SeqCst);
@@ -761,6 +768,7 @@ async fn operation_readback_hides_foreign_existence_and_unknown_never_reexecutes
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn registered_continuation_survives_commit_error_or_panic() {
     for mode in [1, 2] {
         let mut h = Harness::new(&request("registered"));
@@ -782,6 +790,7 @@ async fn registered_continuation_survives_commit_error_or_panic() {
     }
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn every_interrupt_binding_is_rechecked_after_audit_before_effect() {
     let binding = InterruptBinding {
         restart_id: id("restart"),
@@ -824,6 +833,7 @@ async fn every_interrupt_binding_is_rechecked_after_audit_before_effect() {
     }
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn reused_operation_id_with_different_contents_conflicts_without_second_effect() {
     let mut h = Harness::new(&request("idempotent"));
     h.submit(request("idempotent"))
@@ -850,6 +860,7 @@ async fn reused_operation_id_with_different_contents_conflicts_without_second_ef
 /// The collector's own refusal reaches the caller; only an inventory it can
 /// read, and that is not empty, is the generic binding conflict.
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn an_unobservable_inventory_refuses_with_its_own_error_and_a_blocker_with_conflict() {
     let h = Harness::new(&request("unobservable"));
     let unobservable = WorkbenchError::new(
@@ -898,6 +909,7 @@ async fn an_unobservable_inventory_refuses_with_its_own_error_and_a_blocker_with
     h.shutdown().await;
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn missing_owned_collection_and_old_epoch_fail_before_audit() {
     let h = Harness::new(&request("epoch"));
     let mut old = request("epoch");
@@ -979,6 +991,7 @@ fn owned_inspection_compares_every_thread_and_control_expectation() {
     }
 }
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn owned_same_id_is_readback_before_inspection_even_after_control_and_thread_advance() {
     for resume in [false, true] {
         let c = owned_request();
@@ -1017,6 +1030,7 @@ async fn owned_same_id_is_readback_before_inspection_even_after_control_and_thre
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn only_a_bound_request_can_defer_finalization_to_recovery_and_all_release_slots() {
     for (intent, bind, deferred) in [
         (request("bound-request"), true, true),
@@ -1063,6 +1077,7 @@ async fn only_a_bound_request_can_defer_finalization_to_recovery_and_all_release
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn service_passes_actual_connection_to_inspect_commit_query_and_fast_status() {
     let intent = request("transport-context");
     let h = Harness::new(&intent);

@@ -426,7 +426,17 @@ mod tests {
 
     async fn exchange(relay: &EgressRelay, request: &[u8]) -> Vec<u8> {
         let mut client = UnixStream::connect(relay.socket_path()).await.unwrap();
-        client.write_all(request).await.unwrap();
+        // The relay may close before it has read all of a refused request; the
+        // rest then cannot be sent, which is not the outcome under test.
+        if let Err(error) = client.write_all(request).await {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "{error}"
+            );
+        }
         let mut response = Vec::new();
         let mut chunk = [0u8; 256];
         while let Ok(Ok(read)) =

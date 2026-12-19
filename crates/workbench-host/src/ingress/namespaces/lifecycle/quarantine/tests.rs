@@ -425,6 +425,7 @@ async fn an_unverified_or_foreign_caller_reaches_neither_a_view_nor_the_store() 
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn a_confirmed_discard_succeeds_and_the_revocation_survives_a_reload() {
     let (_dir, h) = Harness::new(true);
     let item = h.item().await;
@@ -447,6 +448,7 @@ async fn a_confirmed_discard_succeeds_and_the_revocation_survives_a_reload() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn a_stale_revision_is_refused_before_any_effect() {
     let (_dir, h) = Harness::new(false);
     let item = h.item().await;
@@ -469,6 +471,7 @@ async fn a_stale_revision_is_refused_before_any_effect() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn a_change_between_inspection_and_the_write_ends_as_a_conflict_without_a_revocation() {
     let (_dir, h) = Harness::new(false);
     let item = h.item().await;
@@ -487,6 +490,7 @@ async fn a_change_between_inspection_and_the_write_ends_as_a_conflict_without_a_
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn repeating_the_same_operation_does_not_apply_it_again() {
     let (_dir, h) = Harness::new(true);
     let item = h.item().await;
@@ -517,6 +521,7 @@ async fn repeating_the_same_operation_does_not_apply_it_again() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn a_revoked_graph_with_cleanup_left_is_never_reported_as_success() {
     let (_dir, h) = Harness::new(true);
     let item = h.item().await;
@@ -544,6 +549,7 @@ async fn a_revoked_graph_with_cleanup_left_is_never_reported_as_success() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn a_lost_acknowledgement_is_settled_from_storage_without_a_second_write() {
     let (_dir, h) = Harness::new(false);
     let item = h.item().await;
@@ -563,6 +569,7 @@ async fn a_lost_acknowledgement_is_settled_from_storage_without_a_second_write()
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn an_adopted_graph_is_not_this_leafs_to_discard() {
     let (_dir, h) = Harness::new(false);
     h.sql("UPDATE restart_transactions SET adopted_epoch=2");
@@ -605,6 +612,7 @@ async fn a_discard_needs_explicit_confirmation_and_the_current_epoch() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
 async fn threads_with_no_disposal_record_are_never_reported_as_a_successful_discard() {
     use storage::recovery::graph_progress::{
         GraphDisposalProgressKey, GraphDisposalStep, GraphThreadProgressWrite,

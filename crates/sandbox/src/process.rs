@@ -249,10 +249,14 @@ mod legacy {
         }
 
         pub(crate) async fn exited(&self) -> io::Result<()> {
+            // Subscribed before the first look, so an exit between the look and
+            // the await still wakes it.
+            let mut child_signals =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
             loop {
                 match self.group.leader() {
                     Some(leader) if !has_exited(leader)? => {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        child_signals.recv().await;
                     }
                     _ => return Ok(()),
                 }

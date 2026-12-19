@@ -655,8 +655,7 @@ async fn modern_http_closes_without_cancel_notification() {
         client.await.unwrap().unwrap_err().kind,
         McpErrorKind::Cancelled
     );
-    let mut b = [0; 1];
-    assert_eq!(request.stream.read(&mut b).await.unwrap(), 0);
+    assert_closed(&mut request.stream).await;
     transport
         .cancel(CancelRequest {
             id: RpcId::Number(1),
@@ -740,8 +739,7 @@ async fn legacy_http_cancels_same_session() {
     assert_eq!(notification.headers["mcp-protocol-version"], "2025-11-25");
     // The peer may wait for the cancelled stream to close before accepting the
     // side-channel notification. No timeout is used as an EOF detector.
-    let mut b = [0; 1];
-    assert_eq!(call.stream.read(&mut b).await.unwrap(), 0);
+    assert_closed(&mut call.stream).await;
     reply(&mut notification, 202, &[], &Value::Null).await;
     assert_eq!(
         client.await.unwrap().unwrap_err().kind,
@@ -826,5 +824,15 @@ async fn public_plain_http_is_rejected_even_if_approved() {
                 .await
                 .is_ok()
         );
+    }
+}
+
+/// The client closed its end of `stream`. A close with a response still unread
+/// arrives as a reset on Apple systems instead of an end of stream.
+async fn assert_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    let mut b = [0; 1];
+    match stream.read(&mut b).await {
+        Ok(read) => assert_eq!(read, 0),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
     }
 }

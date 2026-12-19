@@ -94,6 +94,10 @@ fn skipped(report: &Report, reason: &str) -> bool {
 }
 
 #[test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "APFS refuses file names that are not UTF-8"
+)]
 fn dry_run_sizes_and_selective_idempotent_removal() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("eval");

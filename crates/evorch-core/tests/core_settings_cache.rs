@@ -313,6 +313,10 @@ async fn settle(
 /// replaces. The core is opened with the production composition of that part;
 /// only the startup project's model and the sandbox are test seams.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_the_sent_prefix() {
     // The production model reads its key from the process environment; the
     // name is private to this test file, and nothing else reads it.
@@ -736,6 +740,10 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversation_alone() {
     use workbench_protocol::namespaces::settings::{
         BindingSettingsView, BindingValue, ChainEntry, RouteCandidate, RouteEdit, SaveRoleBinding,

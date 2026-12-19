@@ -108,7 +108,11 @@ mod tests {
     async fn interactive_output_is_combined() {
         let result =
             execute(json!({"command": "echo out; echo err >&2", "interactive": true})).await;
-        let normalized = result.content.replace("\r\n", "\n");
+        let normalized = result
+            .content
+            .replace("\r\n", "\n")
+            // Apple terminals echo that VEOF as `^D` and two backspaces over it.
+            .replace("^D\u{8}\u{8}", "");
         let output = normalized
             .strip_prefix("exit_code: 0\n")
             .expect("exit code");

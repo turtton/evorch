@@ -446,7 +446,9 @@ fn only_blob_files_are_touched() {
     .unwrap();
     std::fs::write(blobs.join(format!("{}.tar.gz", sha(2))), b"x").unwrap();
     std::fs::create_dir(blobs.join(format!("{}.png", sha(3)))).unwrap();
-    std::os::unix::fs::symlink("/etc/hostname", blobs.join(format!("{}.png", sha(4)))).unwrap();
+    let outside = store.dir.join("outside.txt");
+    std::fs::write(&outside, b"kept").unwrap();
+    std::os::unix::fs::symlink(&outside, blobs.join(format!("{}.png", sha(4)))).unwrap();
     store.add_blob(&sha(9));
 
     let report = store.collect();
@@ -455,7 +457,7 @@ fn only_blob_files_are_touched() {
     assert_eq!(report.blobs_unlinked, 1, "{report:?}");
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 6);
-    assert!(Path::new("/etc/hostname").exists());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"kept");
 }
 
 // Given: more metas than one start may open / When: starts repeat / Then: marking

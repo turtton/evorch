@@ -710,6 +710,10 @@ async fn dropping_the_caller_kills_the_group_and_returns_the_reservation() {
 // --- T6: the store holds at most eight files ----------------------------------
 
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "counts open descriptors through /proc"
+)]
 async fn the_ninth_file_evicts_the_oldest_and_closes_its_descriptor() {
     let fx = fixture(|_| frames_script(1, 10));
     let access = fx.access(SMALL);

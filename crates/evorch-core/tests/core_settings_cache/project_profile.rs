@@ -372,6 +372,10 @@ impl World {
 //       started during the selection reach the second endpoint; `r`, which selected nothing,
 //       and the runs `q` starts after the clear stay on the first
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn an_idle_conversation_keeps_its_models_and_only_new_runs_use_the_selection() {
     let mut w = World::open().await;
     let a_q = w
@@ -506,6 +510,10 @@ async fn an_idle_conversation_keeps_its_models_and_only_new_runs_use_the_selecti
 // Then: the child's request reaches the second endpoint (the selection), and the parent's next
 //       requests still extend what it sent to the first (wire and cache)
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_child_of_an_old_conversation_uses_the_selection_while_the_parent_does_not() {
     let mut w = World::open().await;
     let parent = w
@@ -561,6 +569,10 @@ async fn a_child_of_an_old_conversation_uses_the_selection_while_the_parent_does
 // Then: the name is a candidate, the selection is accepted and sends no request, and the run `q`
 //       starts afterwards reaches the endpoint that configuration routes to (wire and cache)
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_configuration_an_included_file_defines_can_be_selected_and_serves_new_runs() {
     let mut w = World::open().await;
     let reply = w
@@ -762,12 +774,20 @@ async fn restore_after_selecting(project: &str, profile: &str, pin_kept: bool) {
 //       and extends the sent prefix, and when the route is gone it switches once to the new
 //       chain and then extends that prefix
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_restored_conversation_follows_the_saved_selection_of_a_non_startup_project() {
     restore_after_selecting("q", "kept", true).await;
     restore_after_selecting("q", "alt", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn a_restored_conversation_follows_the_saved_selection_of_the_startup_project() {
     restore_after_selecting("p", "kept", true).await;
     restore_after_selecting("p", "alt", false).await;
@@ -836,11 +856,19 @@ async fn explicit_reload_takes_an_old_conversation_to_the_saved_selection(projec
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn an_explicit_reload_takes_an_old_conversation_to_the_saved_selection() {
     explicit_reload_takes_an_old_conversation_to_the_saved_selection("q").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
 async fn an_explicit_reload_takes_an_old_conversation_of_the_startup_project_to_the_saved_selection()
  {
     explicit_reload_takes_an_old_conversation_to_the_saved_selection("p").await;

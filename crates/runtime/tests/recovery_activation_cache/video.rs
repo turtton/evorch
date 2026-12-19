@@ -545,6 +545,7 @@ async fn a_restart_after_an_update_of_a_run_that_is_not_offered_video_has_no_bou
     cold_restart(true).await;
 }
 
+#[cfg(target_os = "linux")]
 const COLD_THREAD: &str = "video-cold-boot";
 
 /// E7 and E11 through the clean-stop seal: the predecessor build is stopped cleanly, and this
@@ -552,6 +553,7 @@ const COLD_THREAD: &str = "video-cold-boot";
 /// one this build sends (`clean_stop.rs`), so the preview already says whether the update is a
 /// boundary: it is one exactly when the run is offered video, and then only the declaration
 /// changes.
+#[cfg(target_os = "linux")]
 async fn cold_boot(seeded: bool) {
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
     let mut script = vec![text_response("completed")];
@@ -729,12 +731,14 @@ async fn cold_boot(seeded: bool) {
 
 /// E7 (cold boot from a clean-stop seal): the declaration is the one tools-only boundary of
 /// an update, and the next turn reuses the new prefix (P).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_cold_boot_after_an_update_adds_the_video_declaration_at_one_tools_only_boundary() {
     cold_boot(false).await;
 }
 
 /// E11 (cold boot): a run that is not offered video has no boundary at the update.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_cold_boot_after_an_update_of_a_run_that_is_not_offered_video_has_no_boundary() {
     cold_boot(true).await;

@@ -1411,7 +1411,7 @@ mod tests {
         std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let runtime = tempfile::Builder::new()
             .prefix("evc")
-            .tempdir_in("/tmp")
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
             .unwrap();
         std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let binary = CoreBinary::explicit(&std::env::current_exe().unwrap()).unwrap();

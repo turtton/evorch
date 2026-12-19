@@ -1908,6 +1908,10 @@ mod tests {
     // When: the socket of the check of a changed credential is bound below that area
     // Then: it binds too, and its path is the shorter
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the Claude Agent SDK provider runs on Linux only"
+    )]
     fn the_relay_socket_of_a_check_binds_wherever_the_sessions_own_does() {
         use std::os::unix::net::UnixListener;
         let base = tempfile::Builder::new()

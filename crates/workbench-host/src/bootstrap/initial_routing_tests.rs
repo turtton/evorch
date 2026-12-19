@@ -25,6 +25,10 @@ const RESPONSE: &str = concat!(
 );
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 fn startup_initial_routing_with_and_without_existing_provider() {
     let dir = tempfile::tempdir().unwrap();
     // The env credential is scoped to the child process, not the concurrently running tests.
@@ -429,6 +433,10 @@ async fn startup_flow_fixture() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 fn setup_conversation_routes_without_writing_until_approved() {
     let dir = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -1018,6 +1026,10 @@ impl runtime::setup::SetupGuideSource for GateGuide {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
 fn a_pending_guide_delays_only_the_first_model_request() {
     let dir = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
