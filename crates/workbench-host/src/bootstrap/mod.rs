@@ -653,32 +653,44 @@ impl BootstrappedHost {
                 cli: None,
             });
         let evaluations = evaluations.with_spawn_ledger(spawn_ledger.clone());
-        let planned_sandbox = if planned && !config.providers.is_empty() {
+        let planned_bwrap = || -> Result<Arc<sandbox::bwrap::PlannedBwrap>, BootstrapError> {
             let boundary =
                 runtime::network::sandbox_boundary_for_startup(options.project_root.clone())?;
-            Some(Arc::new(sandbox::bwrap::PlannedBwrap::new(
+            Ok(Arc::new(sandbox::bwrap::PlannedBwrap::new(
                 sandbox::BwrapConfig::from_boundary(boundary),
                 spawn_ledger.clone(),
             )))
+        };
+        let planned_sandbox = if planned && !config.providers.is_empty() {
+            Some(planned_bwrap()?)
         } else {
             None
         };
-        // Health stays available without providers, tools or a production sandbox.
+        // A core whose model a reload can set builds the executor of a core started with
+        // providers, so a provider applied later runs and is recovered with the same tools
+        // (#1750). Its own sandbox is never probed: health needs no bwrap, and every run builds
+        // its own sandbox and executor (`with_sandbox_root`) before its first request.
+        let unprobed_sandbox = if config.providers.is_empty() && seams.is_none() {
+            Some(planned_bwrap()?)
+        } else {
+            None
+        };
         let components::ExecutionComponents {
             executor,
             workspace,
-        } = if config.providers.is_empty() {
-            components::ExecutionComponents::unconfigured(
-                bus.clone(),
-                options.project_root.clone(),
-            )?
-        } else if let Some(sandbox) = &planned_sandbox {
+        } = if let Some(sandbox) = planned_sandbox.as_ref().or(unprobed_sandbox.as_ref()) {
             components::ExecutionComponents::planned(
                 bus.clone(),
                 options.project_root.clone(),
                 &config,
                 evaluation_tools,
                 sandbox.clone(),
+            )?
+        } else if config.providers.is_empty() {
+            // A test seam's fixed model is never replaced: no tools, no production sandbox.
+            components::ExecutionComponents::unconfigured(
+                bus.clone(),
+                options.project_root.clone(),
             )?
         } else {
             components::ExecutionComponents::production_owned(
@@ -730,20 +742,26 @@ impl BootstrappedHost {
         // Before any run is restored: a run that asks for a session from here on is held to the
         // configured limit on resident SDK sessions.
         runtime::apply_resident_session_limit(&config);
-        let live = if fixed_model.is_none() && !config.providers.is_empty() {
-            Some(Arc::new(runtime::compose::SwitchableModel::new(
+        // Without providers the switchable model starts out unconfigured and the first
+        // reload that finds providers replaces it (#1750).
+        let live = if fixed_model.is_none() {
+            let initial: Arc<dyn runtime::AgentModel> = if config.providers.is_empty() {
+                Arc::new(runtime::compose::UnconfiguredModel)
+            } else {
                 models::compose_production_model_shared(
                     &config,
                     &production,
                     provider_capacity.clone(),
-                )?,
-            )))
+                )?
+            };
+            Some(Arc::new(runtime::compose::SwitchableModel::new(initial)))
         } else {
             None
         };
         #[cfg(any(test, feature = "test-support"))]
         let routed_identity = live
             .as_ref()
+            .filter(|_| !config.providers.is_empty())
             .map(|model| runtime::compose::ModelIdentity::Routed {
                 profiles: model
                     .available_profiles()
@@ -779,9 +797,6 @@ impl BootstrappedHost {
             env: Arc::new(routing::ProcessEnv),
             model_source: match fixed_model {
                 Some(model) => ModelSource::Fixed(model),
-                None if config.providers.is_empty() => {
-                    ModelSource::Fixed(Arc::new(runtime::compose::UnconfiguredModel))
-                }
                 None => ModelSource::Fixed(live.as_ref().unwrap().clone()),
             },
             workspace: if seeded { None } else { Some(workspace) },
@@ -907,11 +922,18 @@ impl BootstrappedHost {
                     .ok_or_else(|| "the core is stopping".to_owned())?;
                 project_registry.prepare(root, candidate, runtime)
             });
+        // Whether `live` holds a composed model. Until it does, a file without providers is
+        // applied as it is (#1750); afterwards the core reloads like one started with providers.
+        let live_composed = Arc::new(std::sync::atomic::AtomicBool::new(
+            !config.providers.is_empty(),
+        ));
         let reload_models: crate::areas::ReloadModels = Arc::new(move || {
+            use std::sync::atomic::Ordering;
             let config =
                 config::Config::load_strict(&production.load_options).map_err(|e| e.to_string())?;
             let replacement = live
                 .as_ref()
+                .filter(|_| live_composed.load(Ordering::Acquire) || !config.providers.is_empty())
                 .map(|_| {
                     models::compose_production_model_shared(
                         &config,
@@ -924,6 +946,7 @@ impl BootstrappedHost {
             reload_registry.reload()?;
             if let Some((live, model)) = live.as_ref().zip(replacement) {
                 live.replace(model);
+                live_composed.store(true, Ordering::Release);
             }
             // Every replacement is built and in place: only now do the limits change.
             provider_capacity.apply_config(&config);

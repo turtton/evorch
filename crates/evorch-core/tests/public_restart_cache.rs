@@ -191,6 +191,11 @@ fn cold_responses_keep_affinity_full_prefix_and_tool_result_through_the_next_tur
 }
 
 #[test]
+fn a_core_started_without_providers_cold_resumes_a_run_after_its_first_provider() {
+    public_cold_cache::drive_first_provider_after_boot(&ProductArtifact::require());
+}
+
+#[test]
 fn a_planned_successor_publicly_stops_and_cold_activates_only_its_captured_graph() {
     public_cold_cache::drive_from_planned_successor(&ProductArtifact::require());
 }

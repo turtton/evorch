@@ -120,13 +120,6 @@ impl CommandHost {
             return Err(setup::denied());
         }
         let settings = &self.areas.settings;
-        if settings.started_without_providers()? {
-            return Err(WorkbenchError::new(
-                ErrorCode::Conflict,
-                "Restart the core to start the Settings assistant.",
-                RetryAdvice::AfterReconnect,
-            ));
-        }
         // Before anything is created for the thread: a provider that is not set up refuses the
         // run at its admission, and the user is told so here instead of seeing a thread that
         // ends at once. Judged from what a new run on the provider would use, never from the

@@ -392,10 +392,6 @@ impl Inner {
 }
 
 impl SettingsArea {
-    pub(crate) fn started_without_providers(&self) -> Result<bool, WorkbenchError> {
-        Ok(self.inner()?.store.startup().providers.is_empty())
-    }
-
     pub(crate) fn submit_setup_proposal(
         &self,
         source: crate::projection::ProjectionSource,

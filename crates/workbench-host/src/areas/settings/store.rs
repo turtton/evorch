@@ -507,7 +507,9 @@ impl ConfigStore {
             destination: path.display().to_string(),
             provider: command.provider,
             default_model: String::new(),
-            started_without_providers: self.startup().providers.is_empty(),
+            // Since #1750 no core needs a restart to start the Settings assistant; a core from
+            // before it reported `true` here to ask for one.
+            started_without_providers: false,
             rows: Vec::new(),
             problems: Vec::new(),
         };

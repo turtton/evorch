@@ -260,7 +260,9 @@ impl CommandHost {
                 review: self.areas.settings.setup_review(&target.thread)?,
             },
             ConversationQuery::GetSetupAvailability {} => ConversationReply::SetupAvailability {
-                started_without_providers: self.areas.settings.started_without_providers()?,
+                // Since #1750 no core needs a restart to start the Settings assistant; a core from
+                // before it reported `true` here to ask for one.
+                started_without_providers: false,
             },
             ConversationQuery::ListReminders(q) => {
                 ConversationReply::Reminders(self.list_reminders(q)?)
