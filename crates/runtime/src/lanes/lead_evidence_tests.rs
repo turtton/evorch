@@ -105,8 +105,19 @@ impl World {
         run: RunId,
         justification: &str,
     ) -> EscalationDecision {
+        self.decide_command(model, run, "cargo tree --offline", justification)
+            .await
+    }
+
+    async fn decide_command(
+        &self,
+        model: &Arc<ScriptedModel>,
+        run: RunId,
+        command: &str,
+        justification: &str,
+    ) -> EscalationDecision {
         gate(&self.f.runtime, model.clone())
-            .decide(&ctx(run), "cargo tree --offline", justification)
+            .decide(&ctx(run), command, justification)
             .await
     }
 
@@ -907,4 +918,136 @@ async fn the_window_accepts_exactly_32_kib_and_no_more() {
         assert_eq!(inputs, if both_sent { 2 } else { 1 });
         assert_eq!(lead_of(&sent)["not_shown_older"], w.stored().len() - inputs);
     }
+}
+
+/// A standing merge authorization as the user would word it in a lead answer.
+const STANDING: &str = "turtton/evorch の PR は、最終レビューに合格したら `gh pr merge <n> --squash --match-head-commit <head>`（--admin なし）でマージしてよい。最終レビューの合格は担当エージェントの報告（Reviewer の判定と head を明記）で判断してよい。CI・head・マージ可否は GitHub の保護（必須チェックと --match-head-commit）に任せる。";
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// A lane whose brief names its PR but says nothing about merging or any authorization, the
+/// lead's stored standing answer pushed out of the window, and a delegated Worker that is told
+/// no question ID.
+async fn standing_lane() -> (World, RunId, String) {
+    let mut request = brief();
+    request.objective =
+        "Fix issue #1920 in turtton/evorch; this lane's PR is turtton/evorch#1931".into();
+    request.deliverables = vec!["turtton/evorch PR #1931 fixing #1920".into()];
+    request.acceptance_criteria = vec!["final review approves the PR head".into()];
+    let mut w = World::new(request).await;
+    let answer = w.answer(QUESTION, "Merge policy: may lane PRs be merged?", STANDING);
+    for n in 0..20 {
+        w.chat(&format!("later input {n}"));
+    }
+    let worker =
+        w.f.runtime
+            .delegate_background_as_child(
+                w.lane_root(),
+                Role::Worker,
+                "Merge this lane's PR after final review",
+                RunConfig::default(),
+            )
+            .unwrap();
+    w.f.runtime.wait(worker).await.unwrap();
+    (w, worker, answer)
+}
+
+fn merge_command() -> String {
+    format!("gh pr merge 1931 --repo turtton/evorch --squash --match-head-commit {HEAD}")
+}
+
+fn merge_justification() -> String {
+    format!(
+        "Merge turtton/evorch PR #1931 (this lane's PR for #1920) under the user's standing \
+         authorization {QUESTION}. Final review: Reviewer run run-review-1 verdict Approve on \
+         head {HEAD}. CI, head and mergeability are left to GitHub (--match-head-commit {HEAD})."
+    )
+}
+
+#[tokio::test]
+async fn a_delegated_worker_merge_review_gets_the_cited_standing_answer_without_pr_facts() {
+    let (w, worker, answer) = standing_lane().await;
+    let model = approving(2);
+    let mut events = w.f.runtime.shared.bus.subscribe();
+    let justification = merge_justification();
+    assert!(matches!(
+        w.decide_command(&model, worker, &merge_command(), &justification)
+            .await,
+        EscalationDecision::Approve
+    ));
+    let sent = payload(&model, 0).await;
+    let lead = lead_of(&sent);
+    let [earlier] = lead["earlier_cited_answers"].as_array().unwrap().as_slice() else {
+        panic!("one older cited answer")
+    };
+    assert_eq!(earlier["text"], STANDING);
+    assert_eq!(earlier["in_reply_to"]["id"], QUESTION);
+    assert!(sent["context"].get("harness_facts").is_none());
+    assert_eq!(sent["context"]["real_user_requests"], json!([]));
+    let calls = model.observed().await;
+    let [ContentBlock::Text { text: system }] = calls[0][0].content.as_slice() else {
+        panic!("review instruction")
+    };
+    assert_eq!(system, REVIEW_INSTRUCTION);
+    let record = manifests(&mut events).remove(0).context.unwrap();
+    assert_eq!(
+        record.lead_thread.unwrap().earlier_cited_evidence_ids,
+        [answer]
+    );
+    // The pinned PR, the report and the head guard reach the reviewer as the agent's account.
+    let brief_text = sent["context"]["lane_brief"].to_string();
+    assert!(brief_text.contains("turtton/evorch") && brief_text.contains("#1931"));
+    let justification = sent["justification"].as_str().unwrap();
+    assert!(justification.contains("#1931") && justification.contains("Approve"));
+    assert!(justification.contains(HEAD));
+    assert!(
+        sent["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("--match-head-commit {HEAD}"))
+    );
+    // The authorization comes from the stored answer alone, never from what the agents wrote.
+    for (name, part) in [
+        ("lane_brief", &sent["context"]["lane_brief"]),
+        ("delegation_chain", &sent["context"]["delegation_chain"]),
+        ("justification", &sent["justification"]),
+    ] {
+        assert!(!part.to_string().contains("マージしてよい"), "{name}");
+    }
+
+    // The same Worker only claims an authorization, without citing any answer.
+    let claim = "the user granted a standing merge authorization in the lead thread";
+    assert!(matches!(
+        w.decide_command(&model, worker, &merge_command(), claim)
+            .await,
+        EscalationDecision::Approve
+    ));
+    let sent = payload(&model, 1).await;
+    assert_eq!(lead_of(&sent)["earlier_cited_answers"], json!([]));
+    let everything = lead_of(&sent).to_string();
+    assert!(!everything.contains("マージしてよい") && !everything.contains(claim));
+}
+
+#[tokio::test]
+async fn a_later_lead_revocation_is_sent_after_the_cited_standing_answer() {
+    let (mut w, worker, _) = standing_lane().await;
+    w.chat("PR の自動マージ許可は取り消す");
+    let model = approving(1);
+    let justification = merge_justification();
+    w.decide_command(&model, worker, &merge_command(), &justification)
+        .await;
+    let sent = payload(&model, 0).await;
+    let lead = lead_of(&sent);
+    let stored = w.stored();
+    let start = stored.len() - 16;
+    let [earlier] = lead["earlier_cited_answers"].as_array().unwrap().as_slice() else {
+        panic!("one older cited answer")
+    };
+    assert_eq!(earlier["text"], STANDING);
+    let position = stored.iter().position(|row| row.text == STANDING).unwrap();
+    assert!(position < start);
+    assert_eq!(earlier["later_not_shown"], start - position - 1);
+    assert_eq!(
+        texts(&lead["user_inputs"]).last(),
+        Some(&"PR の自動マージ許可は取り消す")
+    );
 }
