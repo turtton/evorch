@@ -59,10 +59,25 @@ async fn held_marked(count: usize, marker: &str) -> Held {
         .unwrap();
     until_approval(&mut events).await;
     until_approval(&mut asked).await;
+    held_of(rig, run, registry, asked, count, 0, 0)
+}
+
+/// The run held for approval, read from what it stored: `earlier` is the number of turns that
+/// ran before the held step and `earlier_executed` the number of calls of the fixture's host tools
+/// among them.
+fn held_of(
+    rig: Rig,
+    run: RunId,
+    registry: Arc<sandbox::approval::ApprovalRegistry>,
+    asked: event_bus::EventReceiver,
+    count: usize,
+    earlier: usize,
+    earlier_executed: usize,
+) -> Held {
     let original = rig.mock.requests().last().unwrap().clone();
     let sent_before = rig.mock.requests().len();
-    assert_eq!(sent_before, 1);
-    assert_eq!(rig.executed.count(), 0, "the call is held");
+    assert_eq!(sent_before, 1 + 2 * earlier);
+    assert_eq!(rig.executed.count(), earlier_executed, "the call is held");
     let old_copy = rig.copy_of(run).expect("the run has a copy");
     let record = binding_of(&old_copy);
     assert_eq!(record["sdk"], Value::Null, "the SDK confirmed no position");
@@ -146,6 +161,11 @@ struct Changes<'a> {
     forge: Option<&'a dyn Fn(&Rig)>,
     edit_copy: Option<&'a dyn Fn(&std::path::Path)>,
     compaction: Option<config::CompactionConfig>,
+    /// The process that takes over, when it needs more than the host tools (cold boot only).
+    next_process: Option<&'a dyn Fn(&Rig) -> Process>,
+    /// What the stop does to the run while it waits for its safe point (cold boot only), instead
+    /// of answering the approval the run is held at.
+    during_stop: Option<&'a dyn Fn()>,
 }
 
 async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -> Restarted {
@@ -176,11 +196,21 @@ async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -
                 forged,
                 edit_copy: changes.edit_copy,
                 compaction: changes.compaction,
+                next_process: changes.next_process,
                 ..Cold::default()
             };
-            cold_boot_of(rig, run, original, Value::Null, cold, || {
-                approve(&registry, count, asked)
-            })
+            let during_stop = changes.during_stop;
+            cold_boot_of(
+                rig,
+                run,
+                original,
+                Value::Null,
+                cold,
+                || match during_stop {
+                    Some(during_stop) => during_stop(),
+                    None => approve(&registry, count, asked),
+                },
+            )
             .await
         }
         How::Planned => {
@@ -1336,4 +1366,292 @@ async fn a_batch_outside_the_catalog_on_the_first_request_after_a_restart_that_c
             .is_err()
     );
     assert_eq!(restarted.rig.mock.requests().len(), sent_before + 1);
+}
+
+const SHELL: &str = "shell";
+/// The step that is still running when the stop comes; the stop cuts it short.
+const INTERRUPTED_STEP: usize = 15;
+const INTERRUPTED_RESULT: &str = "shell job: job-173\nstatus: failed\ncursor: 0\nexit_code: -1";
+
+fn shell_step(n: usize) -> String {
+    format!(
+        r#"[call-tool:{SHELL}:{}]"#,
+        json!({"command": format!("sleep 20; echo step {n} >> progress.log")})
+    )
+}
+
+/// What a `shell` was asked to run, as (call ID, command), in order.
+type Commands = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// A `shell` that answers with nothing, except for the interrupted step: that one announces that
+/// it started and then runs until the stop interrupts it, which it reports as the failure a
+/// killed command leaves (`exit_code: -1`). It runs nothing and waits for no time.
+struct SilentShell {
+    ran: Commands,
+    started: Arc<tokio::sync::Notify>,
+    interrupt: Arc<tokio::sync::Notify>,
+}
+
+impl SilentShell {
+    async fn run(&self, call: String, input: Value) -> Result<tools::ToolResult, tools::ToolError> {
+        let command = input["command"].as_str().unwrap_or_default().to_owned();
+        let running = command.contains(&format!("step {INTERRUPTED_STEP} "));
+        self.ran.lock().unwrap().push((call, command));
+        if !running {
+            return Ok(tools::ToolResult::success(""));
+        }
+        self.started.notify_one();
+        self.interrupt.notified().await;
+        Ok(tools::ToolResult::error(INTERRUPTED_RESULT))
+    }
+}
+
+#[async_trait::async_trait]
+impl tools::Tool for SilentShell {
+    fn name(&self) -> &str {
+        SHELL
+    }
+
+    fn description(&self) -> &str {
+        HOST_TOOL_DESCRIPTION
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        })
+    }
+
+    fn permissions(&self) -> tools::Permissions {
+        tools::Permissions::read_only()
+    }
+
+    async fn execute(&self, input: Value) -> Result<tools::ToolResult, tools::ToolError> {
+        self.run(String::new(), input).await
+    }
+
+    async fn execute_with_context(
+        &self,
+        ctx: &tools::ToolExecutionContext,
+        input: Value,
+    ) -> Result<tools::ToolResult, tools::ToolError> {
+        self.run(ctx.call_id.clone().unwrap_or_default(), input)
+            .await
+    }
+}
+
+/// A run whose earlier turns each ran one `shell` step (empty result, `steps` of them), and
+/// whose last step is the one still running (it announced that it started) when the core is
+/// asked to stop. `interrupt` is what ends that step.
+async fn running_after_shell_steps(steps: usize) -> (Held, Commands, Arc<tokio::sync::Notify>) {
+    let ran = Commands::default();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let interrupt = Arc::new(tokio::sync::Notify::new());
+    let tool = Arc::new(SilentShell {
+        ran: ran.clone(),
+        started: started.clone(),
+        interrupt: interrupt.clone(),
+    });
+    let rig = Rig::start_observing_mcp_custom(
+        |executor, _| {
+            executor.register(tool).unwrap();
+        },
+        |_| {},
+    )
+    .await
+    .with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig
+        .runtime
+        .delegate_chat(
+            THREAD,
+            runtime::Role::Worker,
+            format!("go {}", shell_step(1)),
+            run_config(),
+        )
+        .unwrap();
+    for n in 1..=steps {
+        until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+        if n < steps {
+            rig.runtime.send_message(run, shell_step(n + 1)).unwrap();
+        }
+    }
+    rig.runtime
+        .send_message(run, shell_step(INTERRUPTED_STEP))
+        .unwrap();
+    started.notified().await;
+    assert_eq!(ran.lock().unwrap().len(), steps + 1, "the last step runs");
+    let registry = sandbox::approval::ApprovalRegistry::for_bus(&rig.bus);
+    let asked = rig.bus.subscribe();
+    (
+        held_of(rig, run, registry, asked, 1, steps, 0),
+        ran,
+        interrupt,
+    )
+}
+
+// Given: a run that ran 14 `shell` steps with empty results in earlier turns, then started a
+//        15th, which is still running when the core is asked to stop; the stop interrupts it, it
+//        fails with `exit_code: -1`, and its result is held by the host and not given to the SDK
+//        session
+// When: the restart summarizes the finished batch for a new session
+// Then: B (the first input after the restart) shows the failed 15th call in the results column
+//       and records the 14 earlier calls (name, input, outcome and original) in order; no
+//       earlier call and not the 15th is run again (only B's own call is new, told apart by its
+//       call ID); and the request after B and the next normal turn keep the input before them as
+//       a wire prefix
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_summary_records_the_silent_steps_before_the_interrupted_one() {
+    const STEPS: usize = INTERRUPTED_STEP - 1;
+    let (held, ran, interrupt) = running_after_shell_steps(STEPS).await;
+    let (call, sent_before) = (held.call.clone(), held.sent_before);
+    let next_process = |rig: &Rig| {
+        let tool = Arc::new(SilentShell {
+            ran: ran.clone(),
+            started: Arc::default(),
+            interrupt: Arc::default(),
+        });
+        rig.next_process_custom(vec![tool], |_| {})
+    };
+    let interrupt_running_step = || interrupt.notify_one();
+    let mut restarted = restart(
+        held,
+        How::Cold,
+        Catalog::Same,
+        Changes {
+            next_process: Some(&next_process),
+            during_stop: Some(&interrupt_running_step),
+            ..Changes::default()
+        },
+    )
+    .await;
+    let run = restarted.run;
+    assert!(restarted.refusal.is_none(), "{:?}", restarted.refusal);
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent_before + 2,
+        "B and the request after its call"
+    );
+    let (b, continued) = (&requests[sent_before], &requests[sent_before + 1]);
+    assert_eq!(b.message_count, 1);
+    let raw = stored_messages(restarted.rig.dir.path(), run);
+    let earlier = earlier_calls_record(&raw, &call);
+    assert_eq!(earlier.matches("- 呼出し=").count(), STEPS, "{earlier}");
+    let [text] = host_first_input_texts(b).try_into().expect("B is one text");
+    assert!(
+        text.contains(&earlier),
+        "B carries the record of the earlier calls: {text}"
+    );
+    // The failed 15th call, in the results column: its result is the one the interrupted step
+    // left in the stored history.
+    assert!(
+        text.contains(&format!(
+            "### 1/1 呼出し=\"{call}\" 名前=\"{SHELL}\" 結果=error"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("> exit_code: -1"), "{text}");
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("- 呼出し="))
+        .collect();
+    assert_eq!(rows.len(), STEPS, "{text}");
+    for (index, row) in rows.iter().enumerate() {
+        assert!(
+            row.contains(&format!("名前=\"{SHELL}\" 結果=completed")),
+            "{row}"
+        );
+        let command = format!("sleep 20; echo step {} >> progress.log", index + 1);
+        assert!(
+            text.contains(&format!("> {}\n", json!({ "command": command }))),
+            "step {}",
+            index + 1
+        );
+    }
+
+    // Nothing stored was run again: the 14 steps and the interrupted one ran once, under the
+    // call IDs the history holds, then B's own call, under a call ID of the new session (it
+    // repeats the goal's command, so the ID is what tells it from step 1).
+    let stored_ids: Vec<String> = raw
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_owned())
+        .collect();
+    let commands = ran.lock().unwrap().clone();
+    let expected: Vec<(String, String)> = (1..=INTERRUPTED_STEP)
+        .zip(&stored_ids)
+        .map(|(n, id)| {
+            (
+                id.clone(),
+                format!("sleep 20; echo step {n} >> progress.log"),
+            )
+        })
+        .collect();
+    assert_eq!(commands[..INTERRUPTED_STEP], expected[..]);
+    let [dispatched] = &commands[INTERRUPTED_STEP..] else {
+        panic!("only B's own call is new: {commands:?}");
+    };
+    assert_eq!(dispatched.1, "sleep 20; echo step 1 >> progress.log");
+    assert!(
+        !stored_ids[..INTERRUPTED_STEP].contains(&dispatched.0),
+        "B's call has a new ID"
+    );
+    assert_eq!(
+        original_calls(continued),
+        std::slice::from_ref(&dispatched.0)
+    );
+
+    // The request after B holds B as a prefix, on the wire and by the host's own input; so does
+    // the next normal turn after it.
+    let host_n = host_input(&restarted.process, run);
+    let instructions = vec![
+        host_n
+            .request
+            .messages
+            .iter()
+            .filter(|message| message.role == providers::Role::System)
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                providers::ContentBlock::Text { text } => text.as_str(),
+                other => panic!("a system message holds only text: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    ];
+    assert_eq!(
+        host_continuity_broken_with(b, continued, &instructions),
+        None
+    );
+    assert!(
+        reuses_previous_input(b, continued),
+        "the request after B reused {} of {} bytes",
+        continued.cached_bytes,
+        b.prompt_bytes
+    );
+    turn(
+        &restarted.process,
+        &mut restarted.events,
+        run,
+        "the next normal turn",
+    )
+    .await;
+    let requests = restarted.rig.mock.requests();
+    let next = requests.last().unwrap();
+    assert_eq!(
+        host_continuity_broken_with(continued, next, &instructions),
+        None
+    );
+    assert!(
+        reuses_previous_input(continued, next),
+        "the next normal turn reused {} of {} bytes",
+        next.cached_bytes,
+        continued.prompt_bytes
+    );
+    finish(restarted).await;
 }

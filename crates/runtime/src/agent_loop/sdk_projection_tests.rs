@@ -109,11 +109,15 @@ fn count(haystack: &str, needle: &str) -> usize {
 fn results_column(body: &str) -> &str {
     let from = body.find("## 完了済み結果").expect("a results column");
     let rest = &body[from..];
-    let to = ["## 古い経過", "さらに古い経過の範囲参照"]
-        .iter()
-        .filter_map(|next| rest.find(next))
-        .min()
-        .unwrap_or(rest.len());
+    let to = [
+        "## 古い経過",
+        "## 実行済みの呼出し",
+        "さらに古い経過の範囲参照",
+    ]
+    .iter()
+    .filter_map(|next| rest.find(next))
+    .min()
+    .unwrap_or(rest.len());
     &rest[..to]
 }
 
@@ -211,15 +215,17 @@ async fn the_body_does_not_grow_with_the_number_of_boundaries() {
         assert_boundary(&state, &goal, Some(&note), round);
         bodies.push(body(&state));
     }
-    // Once the kept fields are full, a later boundary differs from the 8th only in the
-    // numbers (rounds, positions): one more byte per boundary would show as another letter.
+    // Once the kept fields and the recorded calls are full (24 calls from the 9th round on;
+    // three are left out, and counted, from the 10th), a later boundary differs from the 10th
+    // only in the numbers (rounds, positions): one more byte per boundary would show as
+    // another letter.
     let digitless = |text: &str| {
         text.chars()
             .filter(|ch| !ch.is_ascii_digit())
             .collect::<String>()
     };
-    let settled = digitless(&bodies[7]);
-    for (index, later) in bodies.iter().enumerate().skip(8) {
+    let settled = digitless(&bodies[9]);
+    for (index, later) in bodies.iter().enumerate().skip(10) {
         assert_eq!(digitless(later), settled, "round {}", index + 1);
     }
     let progress = &state
@@ -229,7 +235,11 @@ async fn the_body_does_not_grow_with_the_number_of_boundaries() {
         .sdk_projection
         .as_ref()
         .unwrap();
-    assert!(progress.progress.len() <= 8 * 4);
+    assert!(progress.progress.len() <= 8 * 4 + 24);
+    assert!(
+        progress.omitted_calls > 0,
+        "the calls that do not fit are counted"
+    );
     assert!(
         progress.folded.is_some(),
         "older progress folds into one range"

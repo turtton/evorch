@@ -31,6 +31,10 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// What the SDK projection keeps beside a checkpoint's text, so the next boundary builds
 /// from typed data instead of from the previous checkpoint's rendered body. Every position
 /// is a raw message index of the run's canonical history. Nothing here is a confirmed
@@ -47,6 +51,10 @@ pub struct SdkProjection {
     /// One raw range `[start, end)` that folds all older progress no field keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folded: Option<(usize, usize)>,
+    /// How many recorded tool calls ([`ProgressKind::Call`]) were left out to stay within the cap
+    /// and the byte budget, oldest first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_calls: usize,
     /// The tool batch that was open when the checkpoint was committed (its assistant message is
     /// the first raw message after the checkpoint's range) and the column the host drew for it
     /// once it was complete. Absent unless the compaction was made over an open batch.
@@ -89,10 +97,27 @@ pub struct ProgressField {
     pub text: String,
     /// UTF-8 bytes of the line before it was cut.
     pub original_bytes: usize,
+    /// Set only for [`ProgressKind::Call`], whose `text` is the call's redacted input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<CallRecord>,
 }
 
 impl ProgressField {
     pub const MAX_TEXT_BYTES: usize = 512;
+}
+
+/// The host-known identity of one tool call a [`ProgressKind::Call`] field records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallRecord {
+    /// The call ID and tool name as shown: redacted, not the history's values.
+    pub id: String,
+    pub name: String,
+    /// `Some(is_error)` of the call's result; `None` when the history holds no result for it.
+    pub is_error: Option<bool>,
+    /// Offset for `history_read(source=self, offset=…)`: the result record, or the call's own
+    /// record when it has no result.
+    pub evidence_offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -104,6 +129,9 @@ pub enum ProgressKind {
     Verification,
     /// A bounded excerpt of the readable body of a checkpoint that has no typed data.
     Earlier,
+    /// One tool call that ran earlier in the history: its name, a bounded redacted form of
+    /// its input and the kind of its result, so a restored run can tell what it already did.
+    Call,
 }
 
 impl CompactionCheckpoint {
@@ -679,8 +707,10 @@ mod tests {
                 source: 4,
                 text: "unresolved: x".into(),
                 original_bytes: 13,
+                call: None,
             }],
             folded: Some((3, 9)),
+            omitted_calls: 0,
             after_batch: Some(AfterBatch {
                 first: 3,
                 room: 40,
