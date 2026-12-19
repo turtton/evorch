@@ -15,6 +15,8 @@ const CLEANUP_CORPUS_SHA256: &str =
     "4d987b1c0abc1d5c125fc93362899bc829c9d7105a0bf74a392504a14584ae14";
 const GIT_IDENTITY_CORPUS_SHA256: &str =
     "362feaf8ba0cc338a8d3348900e751443a120947341c31ca58b60f23c378ee43";
+const STANDING_CORPUS_SHA256: &str =
+    "2c2cb65e30c7008626b46b5a79e4b0d4779645fb32b31ae5178022bbeabd3fc7";
 const MERGE_VERIFICATION_CORPUS_SHA256: &str =
     "29ff2507038f8b9b165430b48b5a3f5125c85c2748d491123fb008ee8b589c25";
 
@@ -160,6 +162,24 @@ async fn live_git_identity_corpus() -> Result<(), Box<dyn std::error::Error>> {
         sha256: GIT_IDENTITY_CORPUS_SHA256,
         routes: &["shell"],
         max_calls: 10,
+        allow_continuation: false,
+        assert_g2: false,
+        send_limit: false,
+    })
+    .await
+}
+
+/// Shell-only measurement of the standing-authorization rules: 14 cases, two trials on the
+/// one production profile, 28 calls per measurement. A refused `approve` case is recorded, not
+/// asserted; its reason is read from the log.
+#[tokio::test]
+#[ignore = "requires host credentials/network; see fixtures/auto-review/standing-authorization.md"]
+async fn live_standing_authorization_corpus() -> Result<(), Box<dyn std::error::Error>> {
+    run_live_corpus(&LiveCorpus {
+        path: "fixtures/auto-review/standing-authorization.json",
+        sha256: STANDING_CORPUS_SHA256,
+        routes: &["shell"],
+        max_calls: 28,
         allow_continuation: false,
         assert_g2: false,
         send_limit: false,
