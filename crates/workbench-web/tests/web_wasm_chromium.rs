@@ -2118,7 +2118,7 @@ async fn tap(page: &Page, x: f64, y: f64) {
 const FIRST_BUBBLE_BUTTON: (f64, f64) = (50.0, 220.0);
 
 /// "Restore to composer" of the bubble of a message that was not sent.
-const RESTORE_BUTTON: (f64, f64) = (100.0, 591.0);
+const RESTORE_BUTTON: (f64, f64) = (100.0, 625.0);
 
 const PENDING: &str = "evorch:pending:";
 
@@ -2930,7 +2930,7 @@ async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
     let page = open_mobile_lane(&fixture, 390, 844).await;
     page.execute(InsertTextParams::new("Wgypj")).await.unwrap();
     until_stored(&page, DRAFT, Some("Wgypj")).await;
-    resize_visual_viewport(&page, 160).await;
+    resize_visual_viewport(&page, 148).await;
     // The field is 40 high. Queue's element is 44 square: a 40 circle inside a transparent 2 border
     // that only takes presses. Both sit in one row, centred on each other.
     until_js(
@@ -2991,7 +2991,7 @@ async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
     )
     .await;
 
-    resize_visual_viewport(&page, 191).await;
+    resize_visual_viewport(&page, 187).await;
     until_js(
         &page,
         "all three lines fit even with less room for the editor",
@@ -3003,7 +3003,7 @@ async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
         })()"#,
     )
     .await;
-    resize_visual_viewport(&page, 180).await;
+    resize_visual_viewport(&page, 175).await;
     until_js(
         &page,
         "when three full lines no longer fit, the end of the focused draft stays visible",
@@ -3030,7 +3030,7 @@ async fn the_lane_composer_stays_readable_in_a_short_keyboard_view() {
     )
     .await;
     js::<bool>(&page, "(document.activeElement.scrollTop = 0, true)").await;
-    resize_visual_viewport(&page, 180).await;
+    resize_visual_viewport(&page, 175).await;
     until_js(
         &page,
         "shrinking the editor does not undo a manual scroll away from the caret",
@@ -3053,7 +3053,7 @@ async fn typing_a_wrapped_third_line_keeps_the_caret_visible_without_resizing() 
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
     let page = open_mobile_lane(&fixture, 390, 844).await;
-    for height in [167, 168, 169, 170] {
+    for height in [163, 164, 165, 166] {
         resize_visual_viewport(&page, height).await;
         js::<bool>(&page, "(document.activeElement.select(), true)").await;
         let mut draft = "test\nCould you help me with this".to_owned();
@@ -3145,7 +3145,7 @@ async fn a_wrap_after_the_caret_does_not_shift_the_first_line() {
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
     let fixture = Fixture::start_with(|_| {}, false, with_a_running_lane).await;
     let page = open_mobile_lane(&fixture, 390, 844).await;
-    resize_visual_viewport(&page, 169).await;
+    resize_visual_viewport(&page, 164).await;
     let text = "Could you help me with this\ntest";
     page.execute(InsertTextParams::new(text)).await.unwrap();
     until_stored(&page, DRAFT, Some(text)).await;
@@ -3292,7 +3292,7 @@ async fn check_narrow_lane_queue(subagents: bool) {
     let draft = "続けてください";
     page.execute(InsertTextParams::new(draft)).await.unwrap();
     until_stored(&page, DRAFT, Some(draft)).await;
-    for (width, h) in [(320, 160), (360, 150)] {
+    for (width, h) in [(320, 146), (360, 138)] {
         page.execute(SetDeviceMetricsOverrideParams::new(width, 844, 3.0, true))
             .await
             .unwrap();
@@ -3331,7 +3331,7 @@ async fn check_narrow_lane_queue(subagents: bool) {
         page.execute(SetDeviceMetricsOverrideParams::new(160, 844, 3.0, true))
             .await
             .unwrap();
-        resize_visual_viewport(&page, 160).await;
+        resize_visual_viewport(&page, 146).await;
         until_js(
             &page,
             "the width safety check disables a visible Queue",
