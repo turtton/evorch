@@ -653,3 +653,162 @@ async fn the_same_answers_from_another_backend_run_as_before() {
     world.runtime.stop(run, crate::StopScope::SelfOnly).unwrap();
     world.until(run, AgentRunPhase::Stopped).await;
 }
+
+const SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const WORKDIR: &str = "/work/repo";
+
+/// A `shell` that answers a view and a checks call with fixed, complete output and, for a merge,
+/// records what the merge review would be given for this very call.
+struct ShellProbe {
+    shared: Arc<std::sync::OnceLock<std::sync::Weak<crate::runtime::Shared>>>,
+    items: Arc<Mutex<Vec<Option<crate::escalation_review::RunVerification>>>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for ShellProbe {
+    fn name(&self) -> &str {
+        "shell"
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+
+    async fn execute(&self, _: serde_json::Value) -> Result<ToolResult, ToolError> {
+        unreachable!("the context is always supplied")
+    }
+
+    async fn execute_with_context(
+        &self,
+        ctx: &tools::ToolExecutionContext,
+        args: serde_json::Value,
+    ) -> Result<ToolResult, ToolError> {
+        let command = args["command"].as_str().unwrap_or_default();
+        if command.starts_with("gh pr view") {
+            return Ok(ToolResult::success(format!(
+                "exit_code: 0\n{}\n",
+                serde_json::json!({"state": "OPEN", "headRefOid": SHA})
+            )));
+        }
+        if command.starts_with("gh pr checks") {
+            return Ok(ToolResult::success(
+                "exit_code: 0\nbuild\tpass\t1m\turl\t\n",
+            ));
+        }
+        let shared = self
+            .shared
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap();
+        self.items
+            .lock()
+            .unwrap()
+            .push(shared.run_verifications.item_for(
+                ctx.run_id.parse().unwrap(),
+                ctx.call_id.as_deref().unwrap(),
+                command,
+                std::path::Path::new(WORKDIR),
+                tools::tools::shell_escalation::ShellAccess::Network,
+                std::time::Instant::now(),
+            ));
+        Ok(ToolResult::success("exit_code: 0\n"))
+    }
+}
+
+fn shell_call(id: &str, command: String) -> ChatResponse {
+    reply(
+        vec![call_with(
+            id,
+            "shell",
+            serde_json::json!({"command": command, "cwd": WORKDIR, "sandbox_access": "network",
+                "justification": "check"}),
+        )],
+        FinishReason::ToolUse,
+        0,
+    )
+}
+
+/// Plays `script` for a run that views, checks and merges with a `shell` that reports the item
+/// the merge review would carry. `held_at` is the answer after which the provider holds a rejected
+/// batch, if the script has one.
+async fn merge_review_items(
+    script: Vec<ChatResponse>,
+    held: Option<HeldView>,
+    held_at: usize,
+) -> Vec<Option<crate::escalation_review::RunVerification>> {
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("rejection.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(1024));
+    let events = bus.subscribe();
+    let shared = Arc::new(std::sync::OnceLock::new());
+    let items = Arc::new(Mutex::new(Vec::new()));
+    let mut executor =
+        ToolExecutor::new(bus.clone()).with_policy(sandbox::ApprovalPolicy::allow_all());
+    executor
+        .register(Arc::new(ShellProbe {
+            shared: shared.clone(),
+            items: items.clone(),
+        }))
+        .unwrap();
+    let mut provider = Provider::new(script, held);
+    provider.held_at = held_at;
+    let provider = Arc::new(provider);
+    let runtime = AgentRuntime::new(bus, Arc::new(executor), provider.clone())
+        .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+    shared.set(Arc::downgrade(&runtime.shared)).unwrap();
+    let mut world = World {
+        _dir: dir,
+        _storage: storage,
+        runtime,
+        events,
+        provider,
+        recorded: Arc::default(),
+    };
+    let run = world.chat(RunConfig::default());
+    world.until(run, AgentRunPhase::Waiting).await;
+    world.runtime.stop(run, crate::StopScope::SelfOnly).unwrap();
+    world.until(run, AgentRunPhase::Stopped).await;
+    let recorded = items.lock().unwrap();
+    recorded.clone()
+}
+
+// Given: a view and checks, then a batch the Claude Agent SDK rejected, then a merge /
+// When: the merge would be reviewed / Then: it gets no item; the same sequence without the
+// rejected batch gets one
+#[tokio::test]
+async fn an_sdk_rejected_batch_between_checks_and_merge_voids_the_verification() {
+    let merge = format!("gh pr merge 12 --squash --match-head-commit {SHA}");
+    let verified = |extra: Vec<ChatResponse>| {
+        let mut script = vec![
+            shell_call("v", "gh pr view 12 --json state,headRefOid".into()),
+            shell_call("c", "gh pr checks 12".into()),
+        ];
+        script.extend(extra);
+        script.extend([shell_call("m", merge.clone()), text("done")]);
+        script
+    };
+
+    let items = merge_review_items(verified(vec![]), None, 0).await;
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0].is_some(),
+        "without the rejection the merge is verified"
+    );
+
+    let items = merge_review_items(
+        verified(vec![batch(&["toolu_b"], 0)]),
+        Some(held(&["toolu_b"])),
+        3,
+    )
+    .await;
+    assert_eq!(items.len(), 1);
+    assert!(items[0].is_none(), "the rejected batch voids the record");
+}

@@ -142,6 +142,10 @@ pub struct ReviewedContext {
     /// keys as the payload text has them), so it can be recomputed from the payload alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_facts: Option<Digest>,
+    /// The `run_verification` item as sent, by hash and size. Absent when the payload had none.
+    /// Same digest rule as `harness_facts`, over `context.run_verification`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_verification: Option<Digest>,
     /// Exact ledger revision and digest of the bounded evidence as sent, never its body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lane_brief: Option<LaneBriefRecord>,
@@ -461,6 +465,10 @@ impl ReviewContext {
                 let value = serde_json::to_value(facts).unwrap_or_default();
                 Digest::of(&value.to_string())
             }),
+            run_verification: self.run_verification.as_ref().map(|item| {
+                let value = serde_json::to_value(item).unwrap_or_default();
+                Digest::of(&value.to_string())
+            }),
         }
     }
 }
@@ -469,6 +477,9 @@ impl ReviewContext {
 /// [`Audit::conclude`] or, when the review is dropped after sending (an
 /// interrupted tool call), as `cancelled`.
 pub(super) struct Audit {
+    // Live evaluation only; never part of the production manifest.
+    #[cfg(test)]
+    pub(super) model_error: Option<crate::RuntimeError>,
     attempts: AttemptLog,
     sink: Option<ManifestSink>,
     manifest: ReviewManifest,
@@ -486,6 +497,8 @@ impl Audit {
     ) -> Self {
         Self {
             attempts: AttemptLog::default(),
+            #[cfg(test)]
+            model_error: None,
             sink: context.and_then(|context| context.audit.sink.clone()),
             manifest: ReviewManifest {
                 version: MANIFEST_VERSION,

@@ -650,6 +650,8 @@ Network access of `shell` is requested with the command's `sandbox_access = "net
 The default `isolated` isolates the network. `network` keeps the filesystem isolation and allows network access for that command only, and `unsandboxed` removes both isolations.
 The latter two need a non-empty reason, and the decision in the table above applies per call.
 
+Under `auto`, a `gh pr merge <n> --<method> --match-head-commit <sha>` review can see the same run's own preceding `gh pr view <n> --json …` and `gh pr checks <n>` results when they are run as two separate, plain calls just before the merge, with no other shell call in between (ADR 0033, amendment 2026-12-18).
+
 ### JSON Schema
 
 The JSON Schema generated automatically from `Config` by `schemars` is published as a versioned artifact (ADR 0014).
