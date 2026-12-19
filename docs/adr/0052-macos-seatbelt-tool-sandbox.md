@@ -267,8 +267,7 @@ descriptor and PTY requirements below are met (implementation step 8).
 - HOME mirrors of allowed directories and the automatic cache aliases become symbolic links under the
   private HOME that point at the host paths. A link grants nothing, because the target's own rule
   decides.
-- Links are changed only while no sandboxed command of that scratch is running, so no running
-  process can interfere with the change:
+- Links are changed only while no tracked sandboxed command of that scratch is running:
   - The host opens each parent from the scratch root one component at a time with
     `O_NOFOLLOW | O_DIRECTORY`. `symlinkat` and `unlinkat` act on the last component without following
     it. An existing entry that is not the expected link is an error, and nothing is changed through it.
@@ -279,8 +278,16 @@ descriptor and PTY requirements below are met (implementation step 8).
     running command. Until then a newly allowed directory is reachable at its host path (its rule
     applies at once), only its HOME alias is missing; a link left for a withdrawn directory grants
     nothing, because the target's rule is gone.
+  - An escaped descendant (gap 2) is not tracked, so it may still run during a change, and its older
+    profile may not protect the parents of a new link. The design does not rely on its absence. A link
+    grants nothing by construction, every host operation goes through descriptors opened without
+    following links, and such a process can only move directories within the writable regions of its
+    own run. So the worst case is a link created, or an entry the host checked as its own link and that
+    was replaced just before removal, in a writable region the process could already change itself.
+    Nothing outside those regions is touched, and no access is granted.
   - Tests build the interference with barriers: a parent renamed, replaced by a symlink or pre-created
-    as a file before a change, and a declaration change while a command runs.
+    as a file before a change, a declaration change while a command runs, and an untracked process
+    renaming a parent during a change.
 - Layouts that need an overlay, where a subtree of one alias has a different source (an explicit mirror
   inside a cache alias, overlapping mirrors), cannot be expressed with one link. They are rejected
   before launch with an error naming the conflict, and listed as a compatibility gap.
@@ -299,18 +306,21 @@ descriptor and PTY requirements below are met (implementation step 8).
   `sandbox-exec`. Ownership does not move: the launcher is the owner's child and the leader of the new
   session and group that the adapter creates, the target runs in that same group, and the owner keeps
   killing the group before it reaps the launcher, as `ProcessGroup` does now. The launcher reaps the
-  target and exits with its status. States:
-  1. started, holding the read end of a pipe from the core (end-of-file means the core is gone, so no
-     pid is watched and none can be reused);
+  target. States:
+  1. started, holding one end of a socket pair whose other end the core keeps. It is the control
+     channel in both directions; end-of-file on it means the core is gone, so no pid is watched and none
+     can be reused;
   2. reports its pid to the owner and waits; the owner registers the group in the ledger and then
      acknowledges. Without the acknowledgement (registration failed, fence closed, core gone) the
      launcher exits and nothing is executed;
   3. forks the target, which executes `sandbox-exec`;
   4. running: on end-of-file from the core it kills its group;
-  5. target exited: the launcher reaps it, sends the status to the owner over the pipe and keeps
-     running, so the group id stays reserved and supervised; on end-of-file from the core it kills
-     the group;
-  6. the owner kills what is left of the group and reaps the launcher, as `ProcessGroup` does now.
+  5. target exited: the launcher reaps it, sends the status to the owner over the control channel and
+     keeps running, so the group id stays reserved and supervised; on end-of-file from the core, or a
+     failed send, it kills the group. The launcher ignores `SIGPIPE`, so a core that died during the
+     send is handled as owner loss and not as a launcher crash;
+  6. the owner kills what is left of the group and reaps the launcher, as `ProcessGroup` does now. The
+     status received in step 5 is the run's result; the launcher's own exit status is not used.
   A lost launcher after step 2 is treated like a lost guard on Linux (unconfirmed stop). Tests cover
   each transition with pipe and PTY launches, including core death during step 2 and between steps 5
   and 6.
