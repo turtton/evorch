@@ -270,6 +270,40 @@ impl Service {
         let manual_due = family
             .as_ref()
             .is_some_and(|s| self.grace.family_due(s, now_ns));
+        // The file holds the membership last saved. A lane detach, move or reattach
+        // commits in the ledger without this lock; the file catches up only when a
+        // saved repair is ACKed, which needs this lock too. Observe the writer's
+        // thread-ledger fence, then the ledger: a change committed before the
+        // observation shows as pending (it cannot be ACKed while this lock is held);
+        // one whose write starts later revokes the observation, checked again right
+        // before the hint and the removal. The removal is linearized at that last
+        // check; it is not exclusive with a write starting after it. The cursor
+        // already moved on; a later round looks at `id` again.
+        let ledger = if manual_due {
+            let Some(observed) = self
+                .mirror
+                .as_ref()
+                .and_then(storage::StorageHandle::observe_thread_ledger)
+            else {
+                report.hold("StaleRevision");
+                return Ok(());
+            };
+            if db
+                .management_projection_pending()
+                .map_err(|_| "membership projection read failed")?
+            {
+                report.hold("MembershipProjectionPending");
+                return Ok(());
+            }
+            Some(observed)
+        } else {
+            None
+        };
+        let ledger_current = || {
+            ledger
+                .as_ref()
+                .is_some_and(storage::ThreadLedgerObservation::is_current)
+        };
         let close = if !manual
             && !state.recovery_pending()
             && let Some(writer) = &self.mirror
@@ -291,6 +325,11 @@ impl Service {
             report.hold("ArchiveGracePending");
         }
         if manual_due || close.is_some() {
+            // Hint decision point: the removal below has its own last check.
+            if manual_due && !ledger_current() {
+                report.hold("StaleRevision");
+                return Ok(());
+            }
             if let Some(hint) = &self.scratch_hint {
                 hint(&id);
                 report.scratch_hints = 1;
@@ -307,6 +346,11 @@ impl Service {
                     report.hold("AttachmentCleanupPending");
                 }
             } else {
+                // Only a family archive gets here (it is never a close candidate).
+                if !ledger_current() {
+                    report.hold("StaleRevision");
+                    return Ok(());
+                }
                 report.attachment_calls = 1;
                 root.remove_thread(&id)
                     .map_err(|_| "AttachmentCleanupPending")?;

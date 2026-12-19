@@ -2088,3 +2088,37 @@ fn a_database_failure_reading_a_report_still_fails_the_listing() {
     let err = f.handle().lane_list(list_request(None)).unwrap_err();
     assert!(!err.is_data_decode_error(), "{err:?}");
 }
+
+#[test]
+fn management_projection_is_pending_from_a_detach_until_a_saved_repair_acks_it() {
+    // Given: an attached lane at its creation revision.
+    let f = Fixture::new();
+    let handle = f.handle();
+    handle.create_lane(new_lane(1, 10)).unwrap();
+    assert!(!f.database().management_projection_pending().unwrap());
+
+    // When: it is detached.
+    handle
+        .apply_lane_management_transition(
+            storage::lane_management::LaneManagementRequest {
+                operation_id: "transition:20".into(),
+                lane_id: "lane-001".into(),
+                expected_management_revision: 1,
+                action: storage::lane_management::LaneManagementAction::Detach,
+            },
+            storage::lane_management::LaneManagementActor::User,
+            None,
+            20,
+        )
+        .unwrap();
+
+    // Then: the change is pending until a saved repair ACKs exactly that revision.
+    assert!(f.database().management_projection_pending().unwrap());
+    let snapshot = handle
+        .sidebar_projection_snapshot(vec!["thread-001".into()])
+        .unwrap();
+    handle
+        .project_sidebar_threads(vec![], snapshot.fence, true)
+        .unwrap();
+    assert!(!f.database().management_projection_pending().unwrap());
+}
