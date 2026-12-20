@@ -73,17 +73,25 @@ fn credentials_round_trip_below_a_private_dacl() {
 #[test]
 fn trusted_child_is_owned_before_its_first_instruction() {
     let mut command = OwnedCommand::new(
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe"),
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe"),
     );
     command
-        .args(["/d", "/c", "echo hello"])
+        .args(["/d", "/c", "echo", "hello"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = OwnedSession::spawn(&mut command).unwrap();
     assert!(child.id().is_some());
     let mut stdout = child.take_stdout().unwrap();
-    assert!(child.wait().unwrap().success());
+    let mut stderr = child.take_stderr().unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "{status}: {}",
+        std::io::read_to_string(&mut stderr).unwrap()
+    );
     assert_eq!(
         std::io::read_to_string(&mut stdout).unwrap().trim(),
         "hello"

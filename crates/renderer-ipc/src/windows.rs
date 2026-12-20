@@ -187,9 +187,98 @@ impl Helper {
     }
 }
 
+/// A verified local preview held against replacement during the desktop handoff.
+pub struct ExternalPage {
+    path: PathBuf,
+    _directory: File,
+    _page: File,
+}
+
+/// Keep the page for the asynchronous reader. The name and extension are
+/// generated here, never taken from the title or the model. Mark generated
+/// HTML as Internet content and refuse filesystems without zone streams.
+pub fn prepare_external_page(base: &Path, html: &[u8]) -> io::Result<ExternalPage> {
+    let dir = base.join(format!("evorch-{}", Uuid::new_v4()));
+    windows_security::create_private(&dir)?;
+    let directory = open_private(&dir)?;
+    let path = dir.join("page.html");
+    let mut file = create_file(
+        &path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ,
+        CREATE_NEW,
+    )?;
+    file.write_all(html)?;
+    file.flush()?;
+    let id = windows_security::identity(&file)?;
+    drop(file);
+    let mut zone = File::create_new(dir.join("page.html:Zone.Identifier"))?;
+    zone.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
+    drop(zone);
+    let page = create_file(&path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING)?;
+    if windows_security::identity(&page)? != id {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(ExternalPage {
+        path,
+        _directory: directory,
+        _page: page,
+    })
+}
+
+impl ExternalPage {
+    pub fn open(self) -> io::Result<()> {
+        use std::{os::windows::ffi::OsStrExt, ptr::null};
+        use windows_sys::Win32::{
+            System::Com::*,
+            UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        };
+        let path: Vec<_> = self.path.as_os_str().encode_wide().chain([0]).collect();
+        let verb: Vec<_> = "open\0".encode_utf16().collect();
+        // SAFETY: this is the dedicated desktop worker. The initialized apartment,
+        // pinned file and terminated strings live through the synchronous call.
+        unsafe {
+            let code = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            if code < 0 {
+                return Err(io::Error::other(format!(
+                    "COM initialization failed ({code:#x})"
+                )));
+            }
+            let result = ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                path.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+            CoUninitialize();
+            if result as isize <= 32 {
+                return Err(io::Error::other(format!(
+                    "Windows rejected the HTML handoff ({})",
+                    result as isize
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_page_is_private_marked_and_pinned_until_handoff() -> io::Result<()> {
+        let base = std::env::temp_dir();
+        let page = prepare_external_page(&base, b"<h1>example</h1>")?;
+        let dir = page.path.parent().unwrap().to_owned();
+        assert_eq!(fs::read(&page.path)?, b"<h1>example</h1>");
+        assert!(fs::read_to_string(dir.join("page.html:Zone.Identifier"))?.contains("ZoneId=3"));
+        assert!(fs::remove_file(&page.path).is_err());
+        drop(page);
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn collect_only_confirmed_profiles_after_last_owner_exits() -> io::Result<()> {

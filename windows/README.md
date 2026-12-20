@@ -54,7 +54,10 @@ cargo build --locked --release -p evorch-renderer --lib
 * Agent commands requiring filesystem and network isolation fail closed.
   Windows Job Objects manage helper lifetime only. The interactive local
   terminal runs with the signed-in user's permissions.
-* Linux-specific Claude Agent SDK isolation, desktop portal integration,
+* Opening HTML in the system default app requires NTFS zone streams.
+  The verified page is saved in a private temporary directory and marked
+  as Internet content before the Windows shell receives it.
+* Linux-specific Claude Agent SDK isolation,
   automatic update/restart and administrative operations are unavailable.
 * Live read-only WAL inspection, untracked symlink replay in evaluations,
   atomic exchange of improvement proposals and orphan scratch cleanup

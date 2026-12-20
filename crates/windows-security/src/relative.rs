@@ -61,12 +61,37 @@ fn child(
     kind: u32,
     disposition: u32,
 ) -> io::Result<File> {
-    let mut units = component(path)?;
+    open_relative(directory, &mut component(path)?, access, kind, disposition)
+}
+
+/// An empty NT relative name reopens the directory itself. Request enumeration
+/// rights on this handle only. A duplicated handle would share the cursor.
+pub fn enumeration_cursor(directory: &File) -> io::Result<File> {
+    open_relative(
+        directory,
+        &mut [],
+        FILE_LIST_DIRECTORY,
+        FILE_DIRECTORY_FILE,
+        FILE_OPEN,
+    )
+}
+
+fn open_relative(
+    directory: &File,
+    units: &mut [u16],
+    access: u32,
+    kind: u32,
+    disposition: u32,
+) -> io::Result<File> {
     let len = (units.len() * 2) as u16;
     let name = UNICODE_STRING {
         Length: len,
         MaximumLength: len,
-        Buffer: units.as_mut_ptr(),
+        Buffer: if units.is_empty() {
+            null_mut()
+        } else {
+            units.as_mut_ptr()
+        },
     };
     let attrs = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,

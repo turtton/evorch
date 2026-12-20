@@ -1,14 +1,8 @@
 //! NT handle-relative operations for the shared region walk.
 use super::*;
-use std::os::windows::{
-    ffi::OsStringExt,
-    io::{AsRawHandle, FromRawHandle},
-};
+use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
 use windows_security::relative;
-use windows_sys::Win32::{
-    Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
-    Storage::FileSystem::*,
-};
+use windows_sys::Win32::{Foundation::ERROR_NO_MORE_FILES, Storage::FileSystem::*};
 
 fn child(name: &OsStr) -> io::Result<&Path> {
     let path = Path::new(name);
@@ -130,19 +124,7 @@ pub fn list_directory_names(dir: &File) -> io::Result<Vec<OsString>> {
 
 /// Read a fresh enumeration cursor on the already-pinned object, never its path.
 pub fn list_directory_names_bounded(dir: &File, limit: usize) -> io::Result<Vec<OsString>> {
-    // SAFETY: the input handle is live and a successful reopen gives us ownership.
-    let handle = unsafe {
-        ReOpenFile(
-            dir.as_raw_handle(),
-            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let handle = unsafe { File::from_raw_handle(handle) };
+    let handle = relative::enumeration_cursor(dir)?;
     if windows_security::identity(&handle)? != windows_security::identity(dir)? {
         return Err(changed(Path::new(".")));
     }

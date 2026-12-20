@@ -1041,7 +1041,7 @@ impl Features {
 
     /// A person asked for a page in the system's default app. The words of why not when it
     /// cannot be taken up now.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn request_external(
         &mut self,
         open: super::transcript::artifacts::OpenArtifact,
@@ -1058,7 +1058,7 @@ impl Features {
     }
 
     /// The next note of the default-app requests for the status line, and whether more wait.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn take_external_notice(&mut self) -> Option<(String, bool)> {
         self.browser_mut()?.take_external_notice()
     }
@@ -2114,7 +2114,7 @@ impl<'a> DockPass<'a> {
                 if let Some(wait) = browser.drive_inline(&mut ctx) {
                     ui.ctx().request_repaint_after(wait);
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 browser.drive_external(&mut ctx);
             }
         }

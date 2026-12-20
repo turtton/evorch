@@ -1137,7 +1137,7 @@ impl CoreClientScreen {
                 Err(error) => shared.status = error,
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let mut shared = self
                 .shared
@@ -1204,7 +1204,7 @@ fn open_in_default_app(
     open: transcript::artifacts::OpenArtifact,
     window: &egui::Context,
 ) {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let (connected, capabilities) = (shared.connected, shared.capabilities.clone());
         if let Err(why) = shared
@@ -1214,13 +1214,13 @@ fn open_in_default_app(
             shared.status = why;
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = (shared, open, window);
 }
 
 /// Says in the status line what became of the pages asked for in the default app: one note a
 /// pass, so each is seen, and another pass is asked for while more wait.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn say_external_notices(shared: &mut Shared, window: &egui::Context) {
     if let Some((note, more)) = shared.features.take_external_notice() {
         shared.status = note;
