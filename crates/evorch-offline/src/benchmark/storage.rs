@@ -89,16 +89,57 @@ pub struct Baseline {
     pub poisoned: Option<String>,
 }
 
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> BenchmarkResult<T> {
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+/// A report may contain many trials. All reads share one Windows budget.
+pub(super) struct MetadataReader {
+    #[cfg(windows)]
+    remaining: u64,
+}
+
+impl MetadataReader {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            remaining: windows_security::appcontainer::SnapshotLimits::default().bytes,
+        }
+    }
+
+    pub fn json<T: serde::de::DeserializeOwned>(&mut self, path: &Path) -> BenchmarkResult<T> {
+        #[cfg(windows)]
+        let bytes = super::windows::private::read(path, &mut self.remaining)?;
+        #[cfg(not(windows))]
+        let bytes = std::fs::read(path)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+pub(super) fn present(path: &Path) -> BenchmarkResult<bool> {
+    #[cfg(windows)]
+    return super::windows::private::present(path);
+    #[cfg(not(windows))]
+    Ok(path.try_exists()?)
+}
+
+pub(super) fn publish(path: &Path, bytes: &[u8]) -> BenchmarkResult<()> {
+    #[cfg(windows)]
+    return super::windows::private::publish(path, bytes);
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("missing record parent"))?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(bytes)?;
+        file.persist(path)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> BenchmarkResult<()> {
-    // Atomic replacement keeps a crashed trial visibly incomplete.
-    let temporary = path.with_extension("json.pending");
-    std::fs::write(&temporary, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(temporary, path)?;
-    Ok(())
+    #[cfg(windows)]
+    return super::windows::private::write_json(path, value);
+    #[cfg(not(windows))]
+    publish(path, &serde_json::to_vec_pretty(value)?)
 }
 
 /// Copy source files only. Symlinks and special files cannot acquire authority
@@ -227,9 +268,9 @@ impl BenchmarkRecorder for Recorder {
         let snapshot = state.store.capture_all().map_err(|e| e.to_string())?;
         write_json(&self.directory.join("checkpoint.json"), checkpoint)
             .map_err(|e| e.to_string())?;
-        std::fs::write(
-            self.directory.join("checkpoint-snapshot.txt"),
-            snapshot.as_str(),
+        publish(
+            &self.directory.join("checkpoint-snapshot.txt"),
+            snapshot.as_str().as_bytes(),
         )
         .map_err(|e| e.to_string())?;
         state.checkpoint = Some(checkpoint.clone());

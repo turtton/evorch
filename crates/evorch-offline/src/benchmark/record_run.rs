@@ -72,8 +72,9 @@ pub async fn record(
     };
     // Publish failure evidence only after this call has created the
     // output exclusively. Hold its lease through the final publication.
-    let _lease = Lease::acquire(&absolute_output)?;
+    let mut lease = Lease::acquire(&absolute_output)?;
     let result = record_inner(
+        &mut lease,
         spec,
         absolute_output.clone(),
         user_config_dir,
@@ -87,6 +88,8 @@ pub async fn record(
             &absolute_output.join("failure.json"),
             &serde_json::json!({"status":"error", "error":error.to_string()}),
         )?;
+    } else {
+        lease.published();
     }
     result
 }
@@ -171,6 +174,7 @@ fn refuse_settings_database_output(
 }
 
 async fn record_inner(
+    lease: &mut Lease,
     spec: TaskSpec,
     absolute_output: PathBuf,
     user_config_dir: Option<PathBuf>,
@@ -192,6 +196,8 @@ async fn record_inner(
         sandbox,
     };
     let mut store = SnapshotStore::open(&workspace, &absolute_output.join("snapshots"))?;
+    #[cfg(windows)]
+    let _directories = super::windows::private::BoundDirectories::record(&absolute_output)?;
     let initial = store.capture_all()?;
     write_json(&absolute_output.join("spec.json"), &spec)?;
     let recorder = Arc::new(Recorder {
@@ -222,6 +228,7 @@ async fn record_inner(
         max_elapsed: ResourceLimit::Bounded(Duration::from_secs(spec.budget.timeout_seconds)),
         ..Default::default()
     };
+    lease.executing();
     let run = runtime.delegate_background(
         Role::Orchestrator,
         spec.root_prompt.clone(),
@@ -277,7 +284,7 @@ async fn record_inner(
             .as_ref()
             .is_some_and(|(phase, _, _)| *phase != AgentRunPhase::Done)
             || (state.checkpoint.is_some() && state.local.is_none())
-            || absolute_output.join("poisoned.json").exists()
+            || super::storage::present(&absolute_output.join("poisoned.json"))?
         {
             Some("selected delegation did not complete; process teardown is not proven".into())
         } else {

@@ -219,6 +219,30 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         daybreak: Default::default(),
         speed: Default::default(),
     };
+    // The captured role alone cannot select a different category on replay.
+    let path = output.join("baseline.json");
+    let saved = std::fs::read(&path).unwrap();
+    let mut changed = baseline.clone();
+    changed.checkpoint.as_mut().unwrap().category = None;
+    std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let error = replay(
+        &output,
+        "wrong-category",
+        candidate.clone(),
+        user.clone(),
+        env(),
+        SandboxChoice::DirectUnchecked,
+        Some(test_support::model_catalog_dir()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("checkpoint do not match"),
+        "{error}"
+    );
+    assert!(!output.join("trials").exists());
+    std::fs::write(path, saved).unwrap();
+
     let same = replay(
         &output,
         "same-model",

@@ -258,26 +258,62 @@ pub(super) fn millis(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
-pub(super) struct Lease(PathBuf);
+pub(super) struct Lease {
+    #[cfg(not(windows))]
+    path: PathBuf,
+    #[cfg(windows)]
+    marker: Option<windows_security::relative::Removal>,
+    retain: bool,
+}
+
 impl Lease {
     pub fn acquire(root: &Path) -> BenchmarkResult<Self> {
         let path = root.join("active.lock");
+        let conflict = |error: &dyn std::fmt::Display| {
+            invalid(format!(
+                "benchmark already active or interrupted ({}): {error}",
+                path.display()
+            ))
+        };
+        #[cfg(not(windows))]
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .map_err(|error| {
-                invalid(format!(
-                    "benchmark already active or interrupted ({}): {error}",
-                    path.display()
-                ))
-            })?;
-        Ok(Self(path))
+            .map_err(|error| conflict(&error))?;
+        #[cfg(windows)]
+        let marker = super::windows::private::lock(root).map_err(|error| conflict(&error))?;
+        Ok(Self {
+            #[cfg(not(windows))]
+            path,
+            #[cfg(windows)]
+            marker: Some(marker),
+            retain: false,
+        })
+    }
+
+    // An interrupted future or failed poison publication cannot prove that
+    // another run can safely reuse this workspace.
+    pub fn executing(&mut self) {
+        self.retain = true;
+    }
+
+    pub fn published(&mut self) {
+        self.retain = false;
     }
 }
+
 impl Drop for Lease {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.retain {
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&self.path);
+        #[cfg(windows)]
+        if let Some(marker) = self.marker.take() {
+            let _ = marker.remove();
+        }
     }
 }
 

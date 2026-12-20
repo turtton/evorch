@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, fs::File, io::Write};
 enum Operation {
     Copy,
     Inventory,
+    Pristine,
     Check,
 }
 
@@ -99,7 +100,7 @@ impl Walk {
                     }
                     output.flush()?;
                 }
-                Operation::Inventory => {
+                Operation::Inventory | Operation::Pristine => {
                     let mut bytes = vec![0; size.try_into()?];
                     input.read_exact(&mut bytes)?;
                     self.files.insert(path, bytes);
@@ -121,6 +122,10 @@ pub(in crate::benchmark) fn copy_fixture(source: &Path, destination: &Path) -> B
     let dest = Directory::pin(destination)?;
     Walk::start(source, Some(dest.handle()), Operation::Copy)?;
     Ok(())
+}
+
+pub(super) fn pristine_inventory(workspace: &Path) -> BenchmarkResult<BTreeMap<PathBuf, Vec<u8>>> {
+    Ok(Walk::start(workspace, None, Operation::Pristine)?.files)
 }
 
 pub(in crate::benchmark) fn file_inventory(

@@ -14,6 +14,7 @@ use windows_security::{
     overlap, relative,
 };
 
+pub(super) mod private;
 mod tree;
 pub(super) use tree::{copy_fixture, file_inventory, reject_git_metadata};
 

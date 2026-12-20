@@ -186,3 +186,122 @@ fn pinned_suffixes_compare_only_the_components_below_the_same_object() {
         Some(Path::new(""))
     );
 }
+
+#[test]
+fn private_record_publication_is_atomic_and_only_confirms_missing_files() {
+    use private::{present, publish, read};
+    let temp = Fixture::new();
+    let record = temp.root.join("record");
+    let (_spec, _guards) = temp.prepare(&record).unwrap();
+    let path = record.join("report.json");
+    let alias = record.join("alias");
+    assert!(!present(&path).unwrap());
+    publish(&path, b"first").unwrap();
+    publish(&path, b"second").unwrap();
+    let mut budget = 7;
+    assert_eq!(read(&path, &mut budget).unwrap(), b"second");
+    assert!(read(&path, &mut budget).is_err());
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(present(&path).is_err());
+    assert!(publish(&path, b"unexpected").is_err());
+    assert_eq!(fs::read(&alias).unwrap(), b"second");
+    fs::remove_file(alias).unwrap();
+    fs::write(record.join("report.json:hidden"), "stream").unwrap();
+    assert!(present(&path).is_err());
+    assert!(publish(&path, b"unexpected").is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"second");
+}
+
+#[test]
+fn lease_closes_the_exact_marker_or_leaves_interruption_evidence() {
+    use crate::benchmark::engine::Lease;
+    let temp = Fixture::new();
+    let root = temp.root.join("record");
+    let (_spec, _guards) = temp.prepare(&root).unwrap();
+    let lock = root.join("active.lock");
+    let mut lease = Lease::acquire(&root).unwrap();
+    lease.executing();
+    assert!(Lease::acquire(&root).is_err());
+    assert!(fs::rename(&lock, root.join("other")).is_err());
+    assert!(fs::remove_file(&lock).is_err());
+    lease.published();
+    drop(lease);
+    assert!(!lock.exists());
+    let mut interrupted = Lease::acquire(&root).unwrap();
+    interrupted.executing();
+    drop(interrupted);
+    assert!(lock.is_file());
+    assert!(Lease::acquire(&root).is_err());
+}
+
+#[test]
+fn report_discovery_is_read_only_and_never_follows_a_trial_redirect() {
+    let temp = Fixture::new();
+    let root = temp.root.join("record");
+    let (_spec, _guards) = temp.prepare(&root).unwrap();
+    assert!(private::trial_paths(&root).unwrap().is_empty());
+    assert!(!root.join("trials").exists());
+    let trial = private::trial(&root, "First").unwrap();
+    assert!(private::trial(&root, "FIRST").is_err());
+    assert_eq!(private::trial_paths(&root).unwrap(), [trial.path()]);
+    drop(trial);
+    if symlink_dir(temp.root.join("user"), root.join(r"trials\linked")).is_ok() {
+        assert!(private::trial_paths(&root).is_err());
+    }
+}
+
+#[test]
+fn replay_requires_the_same_directories_and_exact_trusted_inventory() {
+    use crate::benchmark::{
+        Baseline, Trial,
+        storage::{Metrics, protected_files, skipped_evaluation},
+    };
+    let temp = Fixture::new();
+    let root = temp.root.join("record");
+    let (spec, _guards) = temp.prepare(&root).unwrap();
+    let workspace = root.join("workspace");
+    let trusted = root.join("verifier-fixture");
+    copy_fixture(&spec.fixture_dir, &workspace).unwrap();
+    copy_fixture(&workspace, &trusted).unwrap();
+    windows_security::create_private(&root.join("snapshots")).unwrap();
+    drop(private::BoundDirectories::record(&root).unwrap());
+    let original_files = file_inventory(&workspace).unwrap();
+    let mut baseline = Baseline {
+        version: 1,
+        user_config_dir: Some(temp.root.join("user")),
+        initial_snapshot: "0".repeat(40),
+        checkpoint_snapshot: None,
+        checkpoint: None,
+        local: None,
+        full: Trial {
+            name: "test".into(),
+            candidate: None,
+            phase: event_bus::AgentRunPhase::Done,
+            final_text: None,
+            error: None,
+            diff: String::new(),
+            metrics: Metrics::default(),
+            evaluation: skipped_evaluation(),
+        },
+        protected: protected_files(&spec, &original_files).unwrap(),
+        spec,
+        workspace: workspace.clone(),
+        original_files,
+        poisoned: None,
+    };
+    let prepare = |record: &Baseline| {
+        private::Replay::prepare(&root, record, None, Some(&temp.root.join("cache")))
+    };
+    drop(prepare(&baseline).unwrap());
+    fs::write(trusted.join("verify.exe"), b"replacement").unwrap();
+    assert!(prepare(&baseline).is_err());
+    fs::write(trusted.join("verify.exe"), b"stand-in").unwrap();
+    let original = std::mem::take(&mut baseline.protected);
+    assert!(prepare(&baseline).is_err());
+    baseline.protected = original;
+    drop(prepare(&baseline).unwrap());
+    fs::rename(&workspace, root.join("old-workspace")).unwrap();
+    windows_security::create_private(&workspace).unwrap();
+    assert!(prepare(&baseline).is_err());
+    assert!(!root.join("trials").exists());
+}

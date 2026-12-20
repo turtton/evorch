@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::BenchmarkResult;
-use super::storage::{Baseline, Trial, read_json, write_json};
+use super::storage::{Baseline, MetadataReader, Trial, present, publish, write_json};
 
 /// Mechanical outcomes plus baseline downstream evidence for human evaluation.
 /// The evidence is not injected into candidate replay or scored by another LLM.
@@ -16,22 +16,36 @@ pub struct BenchmarkReport {
 }
 
 pub fn read_report(directory: &Path) -> BenchmarkResult<BenchmarkReport> {
-    let baseline = read_json(&directory.join("baseline.json"))?;
+    #[cfg(windows)]
+    let root = super::windows::private::directory(directory)?;
+    #[cfg(windows)]
+    let directory = root.path();
+    let mut reader = MetadataReader::new();
+    let baseline = reader.json(&directory.join("baseline.json"))?;
     let mut trials = Vec::new();
     let mut incomplete = Vec::new();
-    if directory.join("trials").exists() {
-        let mut entries =
-            std::fs::read_dir(directory.join("trials"))?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            if !entry.file_type()?.is_dir() {
-                continue;
+    #[cfg(windows)]
+    let mut entries = super::windows::private::trial_paths(directory)?;
+    #[cfg(not(windows))]
+    let mut entries = {
+        let mut paths = Vec::new();
+        if directory.join("trials").try_exists()? {
+            for entry in std::fs::read_dir(directory.join("trials"))? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    paths.push(entry.path());
+                }
             }
-            if entry.path().join("trial.json").exists() {
-                trials.push(read_json(&entry.path().join("trial.json"))?);
-            } else {
-                incomplete.push(entry.file_name().to_string_lossy().into_owned());
-            }
+        }
+        paths
+    };
+    entries.sort();
+    for path in entries {
+        let file = path.join("trial.json");
+        if present(&file)? {
+            trials.push(reader.json(&file)?);
+        } else {
+            incomplete.push(path.file_name().unwrap().to_string_lossy().into_owned());
         }
     }
     Ok(BenchmarkReport {
@@ -43,7 +57,7 @@ pub fn read_report(directory: &Path) -> BenchmarkResult<BenchmarkReport> {
 pub(crate) fn save_report(directory: &Path) -> BenchmarkResult<()> {
     let report = read_report(directory)?;
     write_json(&directory.join("report.json"), &report)?;
-    std::fs::write(directory.join("report.md"), report.markdown())?;
+    publish(&directory.join("report.md"), report.markdown().as_bytes())?;
     Ok(())
 }
 

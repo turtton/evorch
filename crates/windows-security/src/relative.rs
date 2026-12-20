@@ -327,6 +327,21 @@ pub fn remove_checked(
 /// Never follow a reparse point or accept a multiply linked file.
 pub struct Removal(File);
 impl Removal {
+    /// Exclusively create a non-shared marker in a pinned private directory.
+    /// Closing without explicit removal leaves interruption evidence behind.
+    pub fn create_lock(parent: &File, name: &Path) -> io::Result<Self> {
+        verify_private_directory(parent)?;
+        check_name(name.to_str().ok_or_else(denied)?)?;
+        Ok(Self(open_relative(
+            parent,
+            &mut component(name)?,
+            FILE_GENERIC_WRITE | DELETE,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_CREATE,
+            0,
+        )?))
+    }
+
     pub fn open(parent: &File, name: &Path) -> io::Result<Self> {
         Self::for_removal(parent, name, None)
     }
