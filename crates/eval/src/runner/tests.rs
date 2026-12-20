@@ -911,6 +911,103 @@ async fn a_cancel_during_the_first_replay_leaves_it_incomplete_and_starts_no_oth
 }
 
 #[tokio::test]
+async fn a_lost_supervisor_stops_other_arms_and_keeps_the_unfinished_workspace_locked() {
+    let fixture = Fixture::new().await;
+    let mut args = fixture.args(Some("[agents.worker.generation]\ntemperature = 0.2\n"));
+    args.verify = Some("touch should-not-run".into());
+    let out = args.output.clone().unwrap();
+    let deps = fixture.deps(vec![text("done")], vec![decision("finish", "")]);
+    let failure = lifecycle::ON_AGENT
+        .scope(
+            Box::new(|ledger| {
+                ledger.admit().unwrap().spawn_worker("lost", async {
+                    panic!("lost supervisor");
+                });
+            }),
+            run_with_cleanup(
+                args,
+                deps,
+                |_| panic!("no finished arm"),
+                |_, _| panic!("no cleanup"),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(failure, EvalError::Retirement(_)), "{failure}");
+    assert_eq!(fixture.agents.lock().unwrap().len(), 1);
+    let arm = out.join("runs/baseline-1");
+    assert!(!arm.join(output::DATABASE_CLOSED_FILE).exists());
+    assert!(!arm.join("workspace/should-not-run").exists());
+    assert!(read_json(&out.join(output::MANIFEST_FILE))["finished_at"].is_null());
+    assert_busy(&out);
+    assert!(arm.join("workspace").is_dir());
+}
+
+fn assert_busy(out: &Path) {
+    let report = crate::cleanup::clean(&[out.to_owned()], None, Default::default());
+    assert!(
+        matches!(&report.entries[..],[crate::cleanup::Entry{action:crate::cleanup::Action::Skip(reason),..}] if reason=="busy"),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn dropped_driver_retains_the_runner_lock_until_its_last_worker_settles() {
+    let fixture = Fixture::new().await;
+    let args = fixture.args(None);
+    let out = args.output.clone().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let deps = fixture.deps(
+        vec![Step::Gated {
+            entered: entered.clone(),
+            release: Arc::new(tokio::sync::Notify::new()),
+            then: Box::new(Step::Hang),
+        }],
+        vec![],
+    );
+    let worker = Arc::new(tokio::sync::Notify::new());
+    let hold = worker.clone();
+    let (send, mut recv) = tokio::sync::watch::channel(None);
+    let run = lifecycle::ON_AGENT.scope(
+        Box::new(move |ledger| {
+            let worker = hold.clone();
+            ledger.admit().unwrap().spawn_worker("slow", async move {
+                worker.notified().await;
+            });
+            send.send_replace(Some(ledger.watch_fence()));
+        }),
+        run(args, deps, |_| panic!("driver abandoned")),
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            _ = entered.notified()=>{},
+            result = run=> panic!("driver should be waiting: {result:?}"),
+        }
+        let mut fence = recv.borrow_and_update().clone().unwrap();
+        fence.changed().await.unwrap();
+        assert_busy(&out);
+        worker.notify_one();
+        let file = std::fs::File::open(out.join(".workspace.lock")).unwrap();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert!(
+            !out.join("runs/baseline-1")
+                .join(output::DATABASE_CLOSED_FILE)
+                .exists()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn an_unrebuildable_start_is_refused_before_any_replay() {
     // Given: a recorded thread whose source repository has since lost its history.
     let fixture = Fixture::new().await;

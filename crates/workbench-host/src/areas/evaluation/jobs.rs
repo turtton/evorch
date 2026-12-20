@@ -969,9 +969,10 @@ fn failed_run(error: &EvalError, scrub: &Scrub) -> Ended {
         EvalError::Overlay(_) | EvalError::Common(_) | EvalError::Comparison(_) => {
             (EvaluationJobFailure::Overlay, ErrorCode::InvalidRequest)
         }
-        EvalError::Io(_) | EvalError::Credential(_) | EvalError::CredentialTask(_) => {
-            (EvaluationJobFailure::Io, ErrorCode::StorageUnavailable)
-        }
+        EvalError::Io(_)
+        | EvalError::Credential(_)
+        | EvalError::CredentialTask(_)
+        | EvalError::Retirement(_) => (EvaluationJobFailure::Io, ErrorCode::StorageUnavailable),
         EvalError::Preflight { .. } => (EvaluationJobFailure::Preflight, ErrorCode::InvalidRequest),
     };
     Ended::failed(failure, code, scrub.text(&error.to_string()))

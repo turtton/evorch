@@ -14,13 +14,16 @@ use routing::EnvLookup;
 use runtime::tool_descriptions::BuiltinCatalog;
 use runtime::{
     AgentModel, ExecutionPolicy, ModelSource, ProjectTrust, Role, RunConfig, RunStore,
-    RuntimeComposition, compose_runtime, production_executor_with_config,
+    RuntimeComposition, compose_runtime,
 };
 use sandbox::credential::CredentialStore;
 #[cfg(not(windows))]
 use sandbox::{BwrapSandbox, SandboxConfig};
 use sandbox::{DirectSandbox, Sandbox};
 use tools::ToolExecutor;
+
+mod lifecycle;
+use lifecycle::{PhaseError, drive_in};
 
 use crate::changes::{self, Changes};
 use crate::cost::PriceTable;
@@ -135,6 +138,8 @@ pub enum EvalError {
     Credential(#[from] sandbox::CredentialError),
     #[error("credential initialization task failed: {0}")]
     CredentialTask(#[from] tokio::task::JoinError),
+    #[error("evaluation teardown could not be confirmed, workspace retained: {0}")]
+    Retirement(#[source] std::io::Error),
     #[error("evaluation preflight failed: {reason}; report: {}", report.display())]
     Preflight { reason: String, report: PathBuf },
 }
@@ -387,7 +392,7 @@ pub async fn run_with_cleanup(
     let result = async {
         let manifest_path = dir.join(output::MANIFEST_FILE);
         output::write_json(&manifest_path, &manifest)?;
-        let context = Context {
+        let context = Arc::new(Context {
             trust: mirrored_trust(user_config_dir.as_deref(), &thread.project_root),
             guard: Arc::clone(&guard),
             identity,
@@ -400,7 +405,7 @@ pub async fn run_with_cleanup(
             inputs_guard,
             credentials,
             deps,
-        };
+        });
         let mut runs = Vec::new();
         let preflight = preflight::check(&context, &configurations, &dir).await;
         let preflight_path = dir.join(preflight::REPORT_FILE);
@@ -467,8 +472,9 @@ pub async fn run_with_cleanup(
         })
     }
     .await;
-    if !keep_workspace {
-        on_cleanup(&dir, &guard.cleanup());
+    if !keep_workspace && !matches!(&result, Err(EvalError::Retirement(_))) {
+        let report = guard.cleanup_after().await;
+        on_cleanup(&dir, &report);
     }
     // Cleanup warnings must not hide the original evaluation result/error.
     result
@@ -690,7 +696,7 @@ fn because<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String
 }
 
 async fn replay_once(
-    context: &Context,
+    context: &Arc<Context>,
     overlay: Option<&toml::Value>,
     run_dir: &Path,
     nonce: &str,
@@ -726,9 +732,9 @@ async fn replay_once(
     };
     let replay = match drive_in(context, overlay, &workspace, run_dir, nonce).await {
         Ok(replay) => replay,
-        Err(reason) => ReplayOutcome {
+        Err(error) => ReplayOutcome {
             status: Status::Failed,
-            reason,
+            reason: error.evidence()?,
             user_turns: 0,
             tokens: 0,
             tool_calls: 0,
@@ -741,7 +747,10 @@ async fn replay_once(
     // `drive_in` has dropped its runtime, bridge and storage, so the database has no
     // writer from here on, whatever the workspace work below takes.
     output::mark_database_closed(run_dir);
-    let finished = context.finish_workspace(&workspace).await;
+    let finished = match context.finish_workspace(&workspace).await {
+        Ok(result) => Ok(result),
+        Err(error) => Err(error.evidence()?),
+    };
     let verification = match &context.verify {
         Some(command) if !driver::is_cancelled(context.deps.cancel.as_ref()) => {
             Some(verify_in(context, &workspace.project_dir, command).await)
@@ -824,7 +833,7 @@ fn shell_environment() -> Vec<(String, String)> {
 }
 
 impl Context {
-    async fn finish_workspace(&self, workspace: &Workspace) -> Result<WorkspaceResult, String> {
+    async fn finish_workspace(&self, workspace: &Workspace) -> Result<WorkspaceResult, PhaseError> {
         #[cfg(not(windows))]
         {
             let workspace = workspace.clone();
@@ -836,24 +845,20 @@ impl Context {
             })
             .await
             .map_err(because("workspace measurement task"))?
+            .map_err(PhaseError::Failed)
         }
         #[cfg(windows)]
         {
             let ledger = sandbox::SpawnLedger::new();
+            let owner = self.own_phase(ledger.clone(), None, None);
             let (_keep, cancel) = tokio::sync::watch::channel(false);
             let result = workspace
                 .measure(&ledger, self.deps.cancel.as_ref().unwrap_or(&cancel))
                 .await;
-            ledger.close_fence();
-            ledger
-                .reap_all_children()
-                .await
-                .map_err(because("measurement process"))?;
-            ledger
-                .join_workers()
-                .await
-                .map_err(because("measurement owner"))?;
-            result.map_err(because("workspace measurement"))
+            owner.finish().await.map_err(PhaseError::Retirement)?;
+            result
+                .map_err(because("workspace measurement"))
+                .map_err(PhaseError::Failed)
         }
     }
 }
@@ -904,132 +909,6 @@ async fn verify_in(context: &Context, project: &Path, command: &str) -> Verifica
         context.deps.cancel.as_ref(),
     )
     .await
-}
-
-/// Compose a fresh runtime for the prepared clone, drive the replay, and
-/// close the runtime before the run's database is flushed and released.
-async fn drive_in(
-    context: &Context,
-    overlay: Option<&toml::Value>,
-    workspace: &Workspace,
-    run_dir: &Path,
-    nonce: &str,
-) -> Result<ReplayOutcome, String> {
-    let project = workspace.project_dir.clone();
-    let role = context.thread.role;
-    let mut config = load_config(context.user_config_dir.as_deref(), Some(&project), overlay)
-        .map_err(because("configuration"))?;
-    config.tools.browser.enabled = false;
-    let bus = Arc::new(EventBus::new(BUS_CAPACITY));
-    let storage_config = storage::StorageConfig {
-        db_path: run_dir.join(output::DATABASE_FILE),
-        ..storage::StorageConfig::default()
-    };
-    let storage =
-        storage::Storage::open(storage_config.clone()).map_err(because("run database"))?;
-    let pricing = Arc::new(RwLock::new(UsagePricing::new(
-        config.providers.clone(),
-        context.deps.catalog.clone(),
-    )));
-    let mut bridge = OwnedStorageBridge::spawn(
-        Arc::clone(&bus),
-        storage,
-        |handle| StorageBridge::new(handle, "eval").with_usage_ledger(pricing),
-        BRIDGE_FLUSH_INTERVAL,
-    )
-    .map_err(because("run database"))?;
-    let outcome = {
-        let executor = match context.deps.isolation {
-            Isolation::Production => production_executor_with_config(
-                Arc::clone(&bus),
-                &ExecutionPolicy::for_role(role),
-                project.clone(),
-                &config,
-            )
-            .map_err(because("tool sandbox"))?,
-            Isolation::DirectUnchecked => {
-                let executor = ToolExecutor::with_standard_tools_in(
-                    Arc::clone(&bus),
-                    Arc::new(DirectSandbox::new_unchecked()),
-                    Some(project.clone()),
-                )
-                .with_web_tools()
-                .map_err(because("web tools"))?;
-                executor.set_file_boundary(&sandbox::SandboxBoundary::new(project.clone()));
-                Arc::new(executor)
-            }
-        };
-        let model_source = match &context.deps.models {
-            Some(models) => ModelSource::Fixed((models.agent)(&bus)),
-            None => ModelSource::Configured,
-        };
-        let runtime = compose_runtime(RuntimeComposition {
-            config: &config,
-            user_config_dir: context.user_config_dir.clone(),
-            model_catalog_dir: None,
-            bus: Arc::clone(&bus),
-            executor,
-            credential_store: Arc::clone(&context.credentials),
-            env: Arc::clone(&context.deps.env),
-            model_source,
-            workspace: None,
-        })
-        .map_err(because("model composition"))?
-        .runtime
-        .with_run_store(
-            RunStore::open(&storage_config, bridge.handle()).map_err(because("run database"))?,
-        );
-        let runtime = match context.deps.isolation {
-            Isolation::Production => runtime.with_sandbox_root(project.clone()),
-            Isolation::DirectUnchecked => runtime,
-        }
-        .with_thread_replay_web_fetch_review()
-        .with_shell_environment(shell_environment())
-        .with_system_prompt_preamble(format!("Run identifier: {nonce}"));
-        let runtime = if let Some(placement) = context
-            .deps
-            .replay_cpu_placement(&context.thread.project_root)
-        {
-            runtime.with_replay_shell_cpu(placement)
-        } else {
-            runtime
-        };
-        runtime
-            .set_project_root(project.clone())
-            .map_err(because("project root"))?;
-        runtime.set_project_trust(project.clone(), context.trust);
-        runtime.set_sandbox_escalation(config::EscalationApproval::Off, false);
-        runtime.set_web_tools_enabled(true);
-        let simulator =
-            UserSimulator::new(simulator_model(context, &bus)?, &context.thread.thread_id);
-        capture_base_context(&runtime, role, &project, run_dir).await;
-        driver::drive(Replay {
-            runtime: &runtime,
-            bus: &bus,
-            thread: &context.thread,
-            simulator: &simulator,
-            budget: &context.budget,
-            prices: Arc::new(PriceTable::new(
-                config.providers.clone(),
-                context.deps.catalog.clone(),
-            )),
-            chat: RunConfig {
-                conversation: true,
-                interactive: true,
-                keep_alive: true,
-                category: replay_category(role),
-                project_root: Some(project),
-                ..RunConfig::default()
-            },
-            cancel: context.deps.cancel.clone(),
-        })
-        .await
-    };
-    if let Err(error) = bridge.flush() {
-        tracing::warn!(%error, "evaluation run database flush failed");
-    }
-    bridge.shutdown();
-    Ok(outcome)
 }
 
 /// Record the initial system and tools size this replay's own runtime composes,

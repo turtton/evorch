@@ -66,7 +66,7 @@ pub(super) async fn evaluate(
     };
     // From the first possible dispatch to the last reaped process, even
     // cancellation of this future must not remove the workspace.
-    let owner = super::engine::ProcessOwner::new(job.ledger.clone(), None);
+    let owner = runtime::ProcessOwner::new(job.ledger.clone(), None);
     job.directory.disable_cleanup(true);
     let result = job
         .executor

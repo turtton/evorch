@@ -5,7 +5,8 @@ use std::time::Duration;
 use event_bus::{AgentRunPhase, Event, EventBus};
 use routing::EnvLookup;
 use runtime::{
-    AgentRuntime, ModelSource, RunId, RuntimeComposition, benchmark_executor, compose_runtime,
+    AgentRuntime, ModelSource, ProcessOwner, RunId, RuntimeComposition, benchmark_executor,
+    compose_runtime,
 };
 use sandbox::{DirectSandbox, SpawnLedger};
 use tools::ToolExecutor;
@@ -307,63 +308,6 @@ impl Drop for Lease {
             let _ = marker.remove();
         }
     }
-}
-
-/// An independent task owns retirement from before the first dispatch.
-/// Dropping the sender requests cancellation. Dropping the join handle while
-/// already finishing leaves that same task in charge of reaping the children.
-pub(super) struct ProcessOwner {
-    done: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<BenchmarkResult<()>>,
-}
-
-impl ProcessOwner {
-    pub(super) fn new(ledger: SpawnLedger, runtime: Option<AgentRuntime>) -> Self {
-        let (done, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            if stopped.await.is_err()
-                && let Some(runtime) = &runtime
-            {
-                for agent in runtime.list_agents() {
-                    if matches!(
-                        agent.phase,
-                        AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
-                    ) {
-                        let _ = runtime.cancel_subtree(agent.run_id);
-                    }
-                }
-            }
-            finish_children(ledger).await
-        });
-        Self { done, task }
-    }
-
-    pub(super) async fn finish(self) -> BenchmarkResult<()> {
-        let _ = self.done.send(());
-        self.task.await?
-    }
-}
-
-/// Complete one entire process lifetime before accepting its results or
-/// reusing its workspace. A timed-out fence still leaves the lease retained.
-async fn finish_children(ledger: SpawnLedger) -> BenchmarkResult<()> {
-    tokio::time::timeout(Duration::from_secs(30), async move {
-        let ledger = tokio::task::spawn_blocking(move || {
-            ledger.close_fence();
-            ledger.stop_all_children();
-            ledger
-        })
-        .await?;
-        let (children, workers) = tokio::join!(ledger.reap_all_children(), ledger.join_workers());
-        children?;
-        workers?;
-        if ledger.worker_stats().panicked != 0 {
-            return Err(invalid("benchmark supervisor panicked"));
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| invalid("benchmark process teardown could not be confirmed"))?
 }
 
 #[cfg(test)]

@@ -126,6 +126,7 @@ jobs:
           $runtimeTests = @(
             'pull_requests::environment::tests::',
             'git_read::tests::',
+            'runtime::process_owner::tests::',
             'snapshot::tests::',
             'benchmark::windows::tests::',
             'cancelled_callback_keeps_the_snapshot_store_until_its_worker_exits',

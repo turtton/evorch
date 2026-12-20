@@ -270,6 +270,26 @@ impl RunnerGuard {
         acquire().map_err(|problem| io::Error::other(problem.reason))
     }
 
+    pub(crate) async fn cleanup_after(self: &std::sync::Arc<Self>) -> Report {
+        let guard = self.clone();
+        #[cfg(test)]
+        let hook = HOOK.with(|h| h.take());
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            HOOK.with(|slot| slot.replace(hook));
+            guard.cleanup()
+        })
+        .await
+        .unwrap_or_else(|error| Report {
+            entries: vec![Entry {
+                path: self.root.path.clone(),
+                action: Action::Failed(format!("workspace cleanup task: {error}")),
+                size: Size::NotMeasured,
+            }],
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn cleanup(&self) -> Report {
         let mut report = Report::default();
         workspaces(&self.root, false, false, &mut report);
@@ -493,11 +513,11 @@ fn remove(parent: &Dir, name: &CStr, expected: &Stat, directory: bool) -> Result
 #[cfg(not(test))]
 fn sync_point(_: &Path) {}
 #[cfg(test)]
-type Hook = Box<dyn FnOnce(&Path)>;
+type Hook = Box<dyn FnOnce(&Path) + Send>;
 #[cfg(test)]
 thread_local! { static HOOK: std::cell::RefCell<Option<Hook>> = Default::default(); }
 #[cfg(test)]
-pub(crate) fn on_workspace_opened(hook: impl FnOnce(&Path) + 'static) {
+pub(crate) fn on_workspace_opened(hook: impl FnOnce(&Path) + Send + 'static) {
     HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 #[cfg(test)]
