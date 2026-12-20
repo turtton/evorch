@@ -212,8 +212,12 @@ cargo build --locked --release -p evorch-renderer --lib
   verifies the token, child restriction and Job membership before resuming
   each process. Job Objects manage process lifetime. Isolation refuses
   other external commands, child creation, longer pipelines and network-only
-  requests. The interpreter reads a snapshot of the selected
-  workspace. Additional allowed directories and host caches are not mounted.
+  requests. The default snapshot covers the selected workspace. To read
+  a different allowed directory or this thread's attachments, set `cwd`
+  to the absolute path of the directory you need. Only that directory and
+  its children are copied for the command. Use relative paths inside it.
+  Revoking a declaration stops pending launches. A running process retains
+  only its private copy. Host caches are excluded from automatic sharing.
   The snapshot is bounded to 32,768 entries, 512 MiB and 64 levels. Reparse
   points, hard-linked files, named data streams and changing inputs fail
   validation. Instances with a protected directory inside the project or

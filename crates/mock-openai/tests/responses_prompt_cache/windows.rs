@@ -39,8 +39,15 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("marker.txt"), "stable-input\r\n").unwrap();
     let ledger = sandbox::SpawnLedger::new();
+    let extra = root.path().join("資料");
+    std::fs::create_dir(&extra).unwrap();
+    let extra = extra.canonicalize().unwrap();
+    std::fs::write(extra.join("marker.txt"), "stable-input-extra\r\n").unwrap();
+    let paths = sandbox::LivePaths::default();
+    let boundary = sandbox::SandboxBoundary::new(project.clone())
+        .with_allowed(paths.clone(), sandbox::PathAccess::ReadOnly);
     let policy =
-        sandbox::platform::detect_owned(sandbox::SandboxConfig::new(project.clone()), &ledger)
+        sandbox::platform::detect_owned(sandbox::SandboxConfig::from_boundary(boundary), &ledger)
             .unwrap();
     let shell = Shell::new(policy)
         .with_default_cwd(project.clone())
@@ -86,7 +93,15 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             "shell",
             [r#"{"command":"echo stable-input", "interactive":true}"#],
         ),
-        ScriptedResponse::text_stream("resp-6", "m", ["Done."]),
+        ScriptedResponse::tool_call(
+            "resp-6",
+            "m",
+            0,
+            "call-6",
+            "shell",
+            [json!({"command":"type marker.txt","cwd":extra}).to_string()],
+        ),
+        ScriptedResponse::text_stream("resp-7", "m", ["Done."]),
     ]);
     let client = OpenAiClient::new(OpenAiConfig {
         base_url: server.base_url(),
@@ -101,7 +116,12 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         }],
     }];
     let mut previous = 0;
-    for step in 0..6 {
+    for step in 0..7 {
+        match step {
+            5 => paths.set(vec![extra.clone()]),
+            6 => paths.set(vec![]),
+            _ => (),
+        }
         let response = client
             .send(&auth, &request(messages.clone(), &shell))
             .await
@@ -109,7 +129,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(response.usage.cache_read_tokens, previous);
         assert!(response.usage.input_tokens > previous);
         previous = response.usage.input_tokens;
-        if step == 5 {
+        if step == 6 {
             assert_eq!(response.finish_reason, FinishReason::Stop);
             break;
         }
@@ -120,6 +140,9 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(name, "shell");
         let result = shell.execute(input.clone()).await.unwrap();
         assert_eq!(result.is_error, step == 0, "{}", result.content);
+        if step == 5 {
+            assert!(result.content.contains("stable-input-extra"));
+        }
         if step >= 1 {
             assert!(result.content.contains("stable-input"));
         }
@@ -137,7 +160,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         });
     }
     let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::Codex, &pair[0].body, &pair[1].body).unwrap();
     }
@@ -151,6 +174,14 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         spec["description"].as_str().unwrap()
     };
     assert!(description("shell").contains("cmd.exe"));
+    for name in ["run_js", "shell"] {
+        assert!(description(name).contains("thread attachment directory"));
+    }
+    assert!(
+        requests[6].body["input"]
+            .to_string()
+            .contains("stable-input-extra")
+    );
     assert!(description("run_js").contains("dir /b | findstr"));
     assert!(description("shell").contains("type README.md | findstr"));
     assert!(description("shell").contains("single command in ConPTY"));
@@ -163,5 +194,5 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         std::fs::read_to_string(project.join("marker.txt")).unwrap(),
         "stable-input\r\n"
     );
-    assert_eq!(ledger.child_stats().reaped, 5);
+    assert_eq!(ledger.child_stats().reaped, 6);
 }

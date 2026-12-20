@@ -92,6 +92,23 @@ impl LivePaths {
         )
     }
 
+    /// Linearize one Windows process resume against revocation. Even a
+    /// remove-and-readd publishes a different allocation.
+    #[cfg(windows)]
+    pub(crate) fn hold(
+        &self,
+        expected: &Arc<[PathBuf]>,
+    ) -> std::io::Result<std::sync::RwLockReadGuard<'_, Arc<[PathBuf]>>> {
+        let current = self
+            .0
+            .read()
+            .map_err(|_| std::io::ErrorKind::PermissionDenied)?;
+        if !Arc::ptr_eq(&current, expected) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(current)
+    }
+
     pub fn set(&self, paths: Vec<PathBuf>) {
         *self
             .0

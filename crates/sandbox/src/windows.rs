@@ -6,11 +6,12 @@ use crate::{
 };
 use std::{
     io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use windows_security::{identity, overlap, relative};
 
+mod directory;
 mod owner;
 pub(crate) use owner::Unconfirmed;
 pub use owner::{Child, issue_cli, restart_resolver};
@@ -27,7 +28,7 @@ struct Workspace {
     configured: PathBuf,
     root: PathBuf,
     id: Object,
-    protected: Vec<PathBuf>,
+    boundary: SandboxBoundary,
 }
 
 /// A single-use request. There is deliberately no conversion to a raw
@@ -37,7 +38,7 @@ pub struct IsolatedProcess {
     pub(crate) purpose: Purpose,
     workspace: Arc<Workspace>,
     ledger: Option<SpawnLedger>,
-    cwd: PathBuf,
+    cwd: directory::Directory,
     command: windows_security::appcontainer::Invocation,
     interactive: bool,
 }
@@ -114,28 +115,28 @@ impl Workspace {
         if identity(&relative::open_root(&root)?)? != id || !relative::local_ntfs(&root, &file)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        // The workspace is always the last mount and always readable. The
-        // snapshot walks only its own pinned subtree, without resolving links,
-        // importing caches, extra bindings or thread directories.
-        let protected = boundary
-            .thread_read_only
-            .iter()
-            .map(|dir| dir.path().to_owned())
-            .chain(boundary.scratch.iter().cloned())
-            .collect();
         Ok(Self {
             configured,
             root,
             id,
-            protected,
+            boundary: boundary.clone(),
         })
     }
 
-    fn check(&self) -> io::Result<()> {
-        if identity(&relative::open_root(&self.configured)?)? != self.id {
+    fn pin(&self) -> io::Result<Vec<std::fs::File>> {
+        let pins = relative::pin_directory(&self.configured)?;
+        if identity(pins.last().ok_or(io::ErrorKind::PermissionDenied)?)? != self.id
+            || identity(&relative::open_root(&self.root)?)? != self.id
+        {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        for excluded in &self.protected {
+        for excluded in self
+            .boundary
+            .thread_read_only
+            .iter()
+            .map(|d| d.path())
+            .chain(self.boundary.scratch.as_deref())
+        {
             if overlap(&self.root, &crate::upload::normalized_root(excluded)?)? {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -143,25 +144,16 @@ impl Workspace {
                 ));
             }
         }
-        Ok(())
+        Ok(pins)
     }
 
     fn relative_cwd(&self, cwd: Option<&Path>) -> Result<PathBuf, SandboxError> {
         let cwd = cwd.unwrap_or(&self.root);
-        let relative = cwd
-            .strip_prefix(&self.configured)
-            .or_else(|_| cwd.strip_prefix(&self.root))
-            .map_err(|_| {
+        let relative = directory::below(cwd, &self.configured)
+            .or_else(|| directory::below(cwd, &self.root))
+            .ok_or_else(|| {
                 unavailable("Windows isolation requires cwd inside the selected workspace")
             })?;
-        if relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Err(unavailable(
-                "cwd must name an exact directory below the workspace",
-            ));
-        }
         Ok(relative.to_owned())
     }
 }
@@ -222,7 +214,7 @@ impl Sandbox for WindowsSandbox {
             purpose,
             workspace: workspace.clone(),
             ledger: self.ledger.clone(),
-            cwd: PathBuf::new(),
+            cwd: directory::Directory::Project(PathBuf::new()),
             command,
             interactive: false,
         }))
@@ -244,7 +236,7 @@ impl Sandbox for WindowsSandbox {
             .workspace
             .as_ref()
             .map_err(|e| unavailable(e.to_owned()))?;
-        let cwd = workspace.relative_cwd(spec.cwd.as_deref())?;
+        let cwd = directory::Directory::shell(workspace, spec.cwd.as_deref())?;
         Ok(ShellLaunch::Isolated(IsolatedProcess {
             purpose: Purpose::Shell,
             workspace: workspace.clone(),

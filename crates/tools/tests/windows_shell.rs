@@ -2,6 +2,8 @@
 
 #[path = "windows_shell/checker.rs"]
 mod checker;
+#[path = "windows_shell/directory.rs"]
+mod directory;
 #[path = "windows_shell/lsp.rs"]
 mod lsp;
 #[path = "windows_shell/video.rs"]
@@ -190,6 +192,7 @@ Write-Output"#;
     );
     isolated_pipes(&shell, &ledger, &project, &review).await;
     isolated_terminals(&shell, &ledger, &review).await;
+    directory::selected_subtree_only(&project, &ledger).await;
     let commands = review.0.lock().unwrap();
     let last = commands.len() - 1;
     assert!(commands[last - 2].starts_with("# Windows PowerShell -NoProfile (interactive ConPTY)"));

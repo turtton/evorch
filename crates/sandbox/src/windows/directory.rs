@@ -1,0 +1,198 @@
+//! Select a single read-only source using the common mount precedence.
+//! Never import an external grant's siblings or expose the host path to a job.
+use super::{Object, Workspace, unavailable};
+use crate::{BoundaryRegion, LivePaths, SandboxError, upload::normalized_root};
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::windows::fs::OpenOptionsExt,
+    path::{Component, Path, PathBuf, Prefix},
+    sync::{Arc, RwLockReadGuard},
+};
+use windows_security::{identity, overlap, relative};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+
+fn denied() -> io::Error {
+    io::ErrorKind::PermissionDenied.into()
+}
+
+// A canonical Windows path often has a verbatim prefix while the caller
+// supplies a DOS path. Compare components exactly, including their case.
+fn local(path: &Path) -> Option<(u8, &Path)> {
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return None;
+    };
+    if parts.next()? != Component::RootDir {
+        return None;
+    }
+    let rest = parts.as_path();
+    if rest.as_os_str().is_empty() || !parts.all(|p| matches!(p, Component::Normal(_))) {
+        return None;
+    }
+    Some((drive, rest))
+}
+
+pub(super) fn below<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    let (drive, tail) = local(path)?;
+    let (volume, base) = local(root)?;
+    if drive != volume {
+        return None;
+    }
+    tail.strip_prefix(base).ok()
+}
+
+#[derive(Debug)]
+pub(super) enum Directory {
+    Project(PathBuf),
+    External(Request),
+}
+
+#[derive(Debug)]
+pub(super) struct Request {
+    path: PathBuf,
+    generation: Option<Generation>,
+}
+
+#[derive(Debug)]
+struct Generation {
+    paths: LivePaths,
+    expected: Arc<[PathBuf]>,
+}
+
+impl Directory {
+    pub(super) fn shell(workspace: &Workspace, cwd: Option<&Path>) -> Result<Self, SandboxError> {
+        if let Ok(relative) = workspace.relative_cwd(cwd) {
+            return Ok(Self::Project(relative));
+        }
+        let rejected =
+            || unavailable("cwd must be in the selected workspace or an allowed local directory");
+        let path = cwd.ok_or_else(rejected)?;
+        let boundary = &workspace.boundary;
+        let generation = boundary.allowed().map(|a| Generation {
+            paths: a.paths.clone(),
+            expected: a.paths.get(),
+        });
+        // Cheap lexical rejection only. Selection and every filesystem
+        // operation, including validation of a private root, run on the owner.
+        let allowed = generation
+            .as_ref()
+            .into_iter()
+            .flat_map(|g| g.expected.iter());
+        if !allowed
+            .chain(&boundary.read_only)
+            .chain(
+                boundary
+                    .read_write
+                    .iter()
+                    .filter(|_| !boundary.is_scratch_only_writes()),
+            )
+            .map(PathBuf::as_path)
+            .chain(boundary.thread_read_only.iter().map(|d| d.path()))
+            .any(|root| below(path, root).is_some())
+        {
+            return Err(rejected());
+        }
+        Ok(Self::External(Request {
+            path: path.into(),
+            generation,
+        }))
+    }
+}
+
+impl Request {
+    pub(super) fn pin(self, workspace: &Workspace) -> io::Result<External> {
+        let mut view = workspace.boundary.clone().without_tool_caches();
+        view.system.clear();
+        view.host_home = None;
+        view.scratch = None;
+        if let Some(g) = &self.generation {
+            drop(g.paths.hold(&g.expected)?);
+            view.allowed.as_mut().ok_or_else(denied)?.paths = LivePaths::new(g.expected.to_vec());
+        }
+        let region = view
+            .regions()
+            .into_iter()
+            .rev()
+            .find(|r| below(&self.path, &r.path).is_some())
+            .ok_or_else(denied)?;
+        let relative = below(&self.path, &region.path).ok_or_else(denied)?;
+        let pins = relative::pin_directory(&self.path)?;
+        let selected = pins.last().ok_or_else(denied)?;
+        let grant = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&region.path)?;
+        let root = self.path.canonicalize()?;
+        let id = identity(selected)?;
+        if identity(&relative::open_directory(&grant, relative)?)? != id
+            || !relative::local_ntfs(&root, selected)?
+            || overlap(&workspace.root, &root)?
+        {
+            return Err(denied());
+        }
+        let external = External {
+            root,
+            id,
+            grant,
+            region,
+            generation: self.generation,
+            pins,
+        };
+        external.validate(workspace)?;
+        Ok(external)
+    }
+}
+
+pub(super) struct External {
+    pub root: PathBuf,
+    pub id: Object,
+    grant: File,
+    region: BoundaryRegion,
+    generation: Option<Generation>,
+    pins: Vec<File>,
+}
+
+impl External {
+    pub(super) fn hold(&self) -> io::Result<Option<RwLockReadGuard<'_, Arc<[PathBuf]>>>> {
+        self.generation
+            .as_ref()
+            .map(|g| g.paths.hold(&g.expected))
+            .transpose()
+    }
+
+    pub(super) fn validate(&self, workspace: &Workspace) -> io::Result<()> {
+        drop(self.hold()?);
+        if identity(&relative::open_root(&self.root)?)? != self.id
+            || identity(self.pins.last().ok_or_else(denied)?)? != self.id
+            || identity(&relative::open_root(&self.region.path)?)? != identity(&self.grant)?
+        {
+            return Err(denied());
+        }
+        if let Some(expected) = self.region.identity
+            && !expected.matches_file(&self.grant)?
+        {
+            return Err(denied());
+        }
+        if let Some(scratch) = workspace.boundary.scratch()
+            && overlap(&self.root, &normalized_root(scratch)?)?
+        {
+            return Err(denied());
+        }
+        // Stale thread roots are omitted from the shared mount plan. A
+        // broader declaration must never substitute for the missing pin.
+        for dir in &workspace.boundary.thread_read_only {
+            if overlap(&self.root, &normalized_root(dir.path())?)?
+                && (self.region.path != dir.path() || self.region.identity != Some(dir.identity()))
+            {
+                return Err(denied());
+            }
+        }
+        Ok(())
+    }
+}

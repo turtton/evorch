@@ -1,6 +1,9 @@
 //! One ledger-owned blocking worker per Job. No file copy, Win32 wait or
 //! package cleanup on the async executor, including cancellation and Drop.
-use super::IsolatedProcess;
+use super::{
+    IsolatedProcess,
+    directory::{Directory, External},
+};
 use crate::{
     ScratchRoot, SpawnLedger,
     ledger::{Admission, ChildEntry, ChildKind, SpawnError},
@@ -230,19 +233,31 @@ impl Launch {
         self.check()?;
         let mut session = match plan {
             Request::Isolated(shell) => {
-                shell.workspace.check()?;
+                let _project = shell.workspace.pin()?;
+                let (cwd, external) = match shell.cwd {
+                    Directory::Project(path) => (path, None),
+                    Directory::External(request) => {
+                        (Default::default(), Some(request.pin(&shell.workspace)?))
+                    }
+                };
+                let (root, id) = external
+                    .as_ref()
+                    .map_or((&shell.workspace.root, shell.workspace.id), |dir| {
+                        (&dir.root, dir.id)
+                    });
                 let staging = ScratchRoot::ephemeral()?;
-                let session = Session::prepare(
-                    staging.parent(),
-                    &shell.workspace.root,
-                    shell.workspace.id,
-                    &shell.cwd,
-                    shell.command,
-                    &mut || self.check(),
-                )?;
+                let session =
+                    Session::prepare(staging.parent(), root, id, &cwd, shell.command, &mut || {
+                        self.check()?;
+                        if let Some(dir) = &external {
+                            drop(dir.hold()?);
+                        }
+                        Ok(())
+                    })?;
                 Running::Isolated(Box::new(Isolation {
                     purpose: shell.purpose,
                     workspace: shell.workspace,
+                    external,
                     interactive: shell.interactive,
                     session,
                     staging: ManuallyDrop::new(staging),
@@ -280,9 +295,17 @@ impl Launch {
     }
 
     fn start(&mut self, session: &mut Running, entry: &mut Option<ChildEntry>) -> io::Result<()> {
-        if let Running::Isolated(active) = session {
-            active.workspace.check()?;
-        }
+        // Resolve and verify while the ledger can still close its fence.
+        // Keep both sets of directory handles through every ResumeThread.
+        let project = if let Running::Isolated(active) = session {
+            let project = active.workspace.pin()?;
+            if let Some(dir) = &active.external {
+                dir.validate(&active.workspace)?;
+            }
+            Some(project)
+        } else {
+            None
+        };
         let admission = admit_before_resume(&self.ledger)?;
         self.check()?;
         let (kind, label, streams) = match session {
@@ -302,7 +325,7 @@ impl Launch {
         self.check()?;
         // Linearize cancellation with each ResumeThread, never with disk
         // access or a wait for a child. The admission covers every stage.
-        let authorize = || {
+        let authorize = || -> io::Result<_> {
             self.check()?;
             let cancelled = self.cancel.borrow();
             if *cancelled || self.done.is_closed() {
@@ -314,7 +337,12 @@ impl Launch {
             Ok(cancelled)
         };
         match session {
-            Running::Isolated(active) => active.session.resume_with(authorize)?,
+            Running::Isolated(active) => {
+                active.session.resume_with(|| {
+                    let generation = active.external.as_ref().map(External::hold).transpose()?;
+                    Ok((authorize()?, generation))
+                })?;
+            }
             Running::Host(kind, host) => {
                 let _guard = authorize()?;
                 if *kind == ChildKind::IssueSubmission {
@@ -325,6 +353,10 @@ impl Launch {
             }
         }
         drop(admission);
+        drop(project);
+        if let Running::Isolated(active) = session {
+            active.external = None;
+        }
         self.ready
             .take()
             .expect("only one launch per session")
@@ -337,6 +369,7 @@ struct Isolation {
     purpose: super::Purpose,
     interactive: bool,
     workspace: Arc<super::Workspace>,
+    external: Option<External>,
     session: Session,
     // Keep the lease through uncertain retirement and unwinding. A collector
     // must not remove a stage that could still be in use.
