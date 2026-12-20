@@ -667,6 +667,14 @@ pub trait Responder {
     /// # Errors
     /// A query this fixture must answer but cannot: the capture fails with the text.
     fn answer(&mut self, feature: FeatureId, query: &Query) -> Result<Answered, String>;
+
+    /// The committed rows of a subagent's pane; empty when the fixture keeps none for it.
+    ///
+    /// # Errors
+    /// A row of the fixture that cannot be turned into a message: the capture fails with the text.
+    fn run_messages(&mut self, _run: &RunId) -> Result<Vec<CommittedMessage>, String> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct Built {
@@ -979,11 +987,17 @@ impl Built {
                     answered = true;
                     continue;
                 }
-                // A fixture with its own responder has no transcripts to give a subagent pane:
-                // the page it reads is empty.
+                // A fixture with its own responder gives a subagent pane what the responder
+                // keeps for the run (its first page only); the pages of a thread are empty.
                 if let (Action::History(thread, run, older), true) =
                     (&action, self.responder.is_some())
                 {
+                    let rows = match (run, self.responder.as_mut()) {
+                        (Some((run, _)), Some(responder)) if !*older => {
+                            responder.run_messages(run)?
+                        }
+                        _ => Vec::new(),
+                    };
                     let mut shared = self
                         .shared
                         .lock()
@@ -992,7 +1006,7 @@ impl Built {
                         Some((run, _)) => {
                             shared
                                 .cache
-                                .run_history_page(run.as_str(), page(Vec::new()), *older);
+                                .run_history_page(run.as_str(), page(rows), *older);
                         }
                         None => {
                             shared

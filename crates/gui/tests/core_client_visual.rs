@@ -497,8 +497,8 @@ fn readme_scenarios_are_well_formed() {
 
 // Given: the two committed README fixtures
 // Then: they carry where each value came from, every run they show is attributed to its thread,
-//       and what each shot is about is in them (an open lane, two subagents, a plan with two
-//       states, the five roles, a week of requests)
+//       and what each shot is about is in them (an open lane, two subagents with a transcript,
+//       a completed plan, the five roles, a week of requests)
 #[test]
 fn the_readme_fixture_meets_the_conditions_of_its_shots() {
     let fixture = readme::Fixture::load().expect("the fixtures load");
@@ -543,18 +543,23 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
         .as_deref()
         .expect("a plan thread");
     let plan = &measured.plans[plan_thread];
-    let statuses: std::collections::BTreeSet<String> = plan
-        .tree
-        .value
-        .nodes
-        .iter()
-        .take(8)
-        .filter_map(|node| node.status.map(|s| format!("{s:?}")))
-        .collect();
-    assert!(
-        statuses.len() >= 2,
-        "two states among the first eight nodes: {statuses:?}"
-    );
+    // The plan is a dummy at the user's request: every task is completed, and the progress
+    // the band and the sidebar draw says so (no blocked count).
+    assert!(plan.tree.value.nodes.len() >= 2);
+    for plans in measured.plans.values() {
+        let progress = &plans.tree.value.progress;
+        assert_eq!(progress.leaf_counts.completed, progress.leaf_count);
+        assert_eq!(progress.weighted_ppm.completed, 1_000_000);
+        assert_eq!(plans.summary.value.progress, *progress);
+        assert!(
+            plans
+                .tree
+                .value
+                .nodes
+                .iter()
+                .all(|node| { node.status.is_none_or(|s| format!("{s:?}") == "Completed") })
+        );
+    }
     for node in &plan.tree.value.nodes {
         assert!(
             inputs.plan_titles[plan_thread].contains_key(&node.task_id),
@@ -563,11 +568,47 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
         );
     }
 
-    for role in ["orchestrator", "explorer", "planner", "worker", "reviewer"] {
+    for run in measured
+        .runs
+        .values()
+        .filter(|r| r.view.value.summary.parent_run.is_some())
+    {
+        let key = run
+            .view
+            .value
+            .summary
+            .id
+            .as_str()
+            .trim_start_matches("run-");
+        let rows = fixture
+            .run_messages(key)
+            .expect("the transcript rows parse");
+        assert!(rows.len() >= 2, "the subagent {key} has a transcript");
+    }
+
+    for role in [
+        "orchestrator",
+        "explorer",
+        "worker",
+        "reviewer",
+        "web_researcher",
+        "planner",
+        "advisor",
+        "multimodal_looker",
+        "evaluator",
+        "compactor",
+    ] {
         assert!(
             !inputs.settings.roles[role].is_empty(),
             "{role} has a chain"
         );
+        for member in &inputs.settings.roles[role] {
+            assert!(
+                inputs.settings.routes.contains_key(&member.route),
+                "{role}: no route {}",
+                member.route
+            );
+        }
     }
     assert!(measured.usage.last_7_days.value.totals.requests >= 1);
 }
@@ -635,7 +676,14 @@ fn every_readme_scenario_builds_and_shows_its_content() {
             "subagents-and-lanes" => &["Total cost", "Lane · "],
             "cache-tps-ttft" => &["cache ", "tok/s (avg ", "TTFT "],
             "plan" => &["Plan ", "complete"],
-            "role-agents" => &["Orchestrator", "Explorer", "Planner", "Worker", "Reviewer"],
+            "role-agents" => &[
+                "Orchestrator",
+                "Explorer",
+                "Planner",
+                "Worker",
+                "Reviewer",
+                "7 / 7 set",
+            ],
             "usage" => &["Codex · ", "OpenCode Go · ", "Cache read"],
             other => panic!("no expectation for {other}"),
         };
@@ -656,5 +704,11 @@ fn every_readme_scenario_builds_and_shows_its_content() {
             );
         }
         assert!(!has("Loading usage"), "{} is still loading", spec.id);
+        assert!(
+            !has("No events"),
+            "{} shows an empty subagent pane",
+            spec.id
+        );
+        assert!(!has("No route"), "{} shows a role without a route", spec.id);
     }
 }

@@ -39,7 +39,7 @@ use workbench_protocol::{
     },
     operation::{OperationState, OperationView},
     queries::{Query, QueryReply},
-    views::{Page, ProjectSummary, ThreadSummary},
+    views::{CommittedMessage, Page, ProjectSummary, ThreadSummary},
     wire::Revision,
 };
 
@@ -135,6 +135,22 @@ pub struct InMessage {
 pub struct InRun {
     pub key: String,
     pub name: String,
+    /// What the pane of this subagent shows: short English paraphrases of its real messages.
+    #[serde(default)]
+    pub transcript: Vec<InRunMessage>,
+}
+
+/// One row of a subagent's transcript: a message, or (role `tool`) a finished tool call.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InRunMessage {
+    pub role: String,
+    pub text: String,
+    /// The tool a `tool` row calls, and the one line that names what it acted on.
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,6 +166,9 @@ pub struct InSettings {
     pub providers: Vec<InProvider>,
     pub routes: BTreeMap<String, Vec<InCandidate>>,
     pub roles: BTreeMap<String, Vec<InMember>>,
+    /// The categories a role is set for, by role, then category (Worker, Reviewer, Advisor).
+    #[serde(default)]
+    pub categories: BTreeMap<String, BTreeMap<String, Vec<InMember>>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -445,6 +464,43 @@ impl Fixture {
             }
         }
         Ok(items)
+    }
+
+    /// The committed rows of a subagent's pane: its recorded paraphrase, in order.
+    ///
+    /// # Errors
+    /// A row of the fixture that cannot be turned into a message.
+    pub fn run_messages(&self, key: &str) -> Result<Vec<CommittedMessage>, String> {
+        let Some(run) = self.inputs.runs.iter().find(|r| r.key == key) else {
+            return Ok(Vec::new());
+        };
+        let thread = &self
+            .measured
+            .runs
+            .get(key)
+            .ok_or_else(|| format!("no measured run {key}"))?
+            .thread;
+        let rows: Vec<Value> = run
+            .transcript
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let tool = (row.role == "tool").then(|| {
+                    json!({
+                        "tool_name": row.tool.as_deref().unwrap_or("shell"),
+                        "call_id": format!("call-{key}-{index}"),
+                        "input_summary": row.summary, "status": "succeeded",
+                    })
+                });
+                json!({
+                    "thread": thread_id(thread), "run": run_id(key), "index": index.to_string(),
+                    "role": row.role,
+                    "content": {"type": "inline", "payload": {"text": row.text}},
+                    "tool": tool,
+                })
+            })
+            .collect();
+        typed_all(rows)
     }
 
     fn run_detail(&self, key: &str, with_context: bool) -> Result<RunDetail, String> {
@@ -966,12 +1022,19 @@ impl Answers {
             .roles
             .iter()
             .map(|(role, chain)| {
+                let categories: Vec<Value> = settings
+                    .categories
+                    .get(role)
+                    .into_iter()
+                    .flatten()
+                    .map(|(category, members)| {
+                        json!({"category": category, "binding": {"models": members_json(members)}})
+                    })
+                    .collect();
                 json!({
                     "role": Self::role_address(role),
-                    "binding": {"models": chain.iter().map(|m| json!({
-                        "route": m.route, "reasoning_effort": m.reasoning_effort,
-                    })).collect::<Vec<_>>()},
-                    "categories": [],
+                    "binding": {"models": members_json(chain)},
+                    "categories": categories,
                 })
             })
             .collect();
@@ -1021,16 +1084,16 @@ impl Answers {
                 }
                 other => format!("agents.roles.{other}"),
             };
-            let items: Vec<String> = members
-                .iter()
-                .map(|m| match &m.reasoning_effort {
-                    Some(effort) => {
-                        format!("{{ route = {:?}, reasoning_effort = {effort:?} }}", m.route)
-                    }
-                    None => format!("{{ route = {:?} }}", m.route),
-                })
-                .collect();
-            document.push_str(&format!("\n[{header}]\nmodels = [{}]\n", items.join(", ")));
+            document.push_str(&format!(
+                "\n[{header}]\nmodels = [{}]\n",
+                chain_toml(members)
+            ));
+            for (category, members) in settings.categories.get(role).into_iter().flatten() {
+                document.push_str(&format!(
+                    "\n[{header}.categories.{category}]\nmodels = [{}]\n",
+                    chain_toml(members)
+                ));
+            }
         }
         let revision = SettingsRevision::new("a".repeat(64)).map_err(|e| e.to_string())?;
         Ok(SettingsSnapshot {
@@ -1077,6 +1140,24 @@ impl Answers {
     }
 }
 
+fn members_json(chain: &[InMember]) -> Vec<Value> {
+    chain
+        .iter()
+        .map(|m| json!({"route": m.route, "reasoning_effort": m.reasoning_effort}))
+        .collect()
+}
+
+fn chain_toml(chain: &[InMember]) -> String {
+    let items: Vec<String> = chain
+        .iter()
+        .map(|m| match &m.reasoning_effort {
+            Some(effort) => format!("{{ route = {:?}, reasoning_effort = {effort:?} }}", m.route),
+            None => format!("{{ route = {:?} }}", m.route),
+        })
+        .collect();
+    items.join(", ")
+}
+
 fn kind_word(kind: ProviderKind) -> String {
     serde_json::to_value(kind)
         .ok()
@@ -1085,6 +1166,11 @@ fn kind_word(kind: ProviderKind) -> String {
 }
 
 impl Responder for Answers {
+    fn run_messages(&mut self, run: &RunId) -> Result<Vec<CommittedMessage>, String> {
+        self.fixture
+            .run_messages(run.as_str().trim_start_matches("run-"))
+    }
+
     fn answer(&mut self, _feature: FeatureId, query: &Query) -> Result<Answered, String> {
         match query {
             Query::Workspace(q) => self.workspace(q),

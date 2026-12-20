@@ -43,7 +43,7 @@ You can also choose them yourself in the **Agent Roles** tab of Model Settings; 
 ![Subagents and lanes](docs/assets/screenshots/subagents-and-lanes.png)
 
 The Orchestrator hands work to subagents and opens lanes, threads that run in parallel. The sidebar
-lists each thread's lanes, and the Agents tab shows every subagent with its status.
+lists each thread's lanes, and the Agents tab shows every subagent with its status and transcript.
 
 ### Cache hit rate, TPS and TTFT
 

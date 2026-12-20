@@ -12,16 +12,20 @@ number and state comes from `crates/gui/visual-support/readme/measured.json`: an
 author's running core to the same read-only queries the GUI sends, each with the time it was
 retrieved. They are not one snapshot. A wall time that was still running is shown as retrieved. The
 quota bars are the author's own reading, with the time it was recorded. Provider profile names are
-replaced by neutral ones. A value the core did not return stays a dash.
+replaced by neutral ones. A value the core did not return stays a dash. The subagent transcripts are
+short English paraphrases. The role chains and routes are the author's settings, read from the
+running core's read-only settings query. One exception to the measured values: the task states of
+the plan are all set to completed (a dummy plan, at the author's request); its titles are from the
+real plan.
 
 All shots are 2560×1600 (a 1280×800 window at twice the pixel density) in the `graphite` theme.
 
 | File | What the shot must show | Scenario (`--set readme`) |
 | --- | --- | --- |
-| `subagents-and-lanes.png` | The lead thread with an open lane in the sidebar, the Lanes tab, and the Agents tab with two or more subagents, each with its status. | `subagents-and-lanes` |
+| `subagents-and-lanes.png` | The lead thread with an open lane in the sidebar, the Lanes tab, and the Agents tab with two or more subagents, each with its status and a transcript pane. | `subagents-and-lanes` |
 | `cache-tps-ttft.png` | The status line with the cache hit rate, TPS and TTFT of the latest request next to their averages, and a finished subagent card with cost, cache hit rate, TPS, TTFT and wall time. No minimum value is required. | `cache-tps-ttft` |
-| `plan.png` | The plan band and the Plan tab of a thread whose first tasks are in at least two states. The fixture does not load the plan history. | `plan` |
-| `role-agents.png` | The Agent Roles tab with the Orchestrator, Explorer, Planner, Worker and Reviewer, each with its model chain from the author's settings. | `role-agents` |
+| `plan.png` | The plan band and the Plan tab of a thread whose tasks are all completed (a dummy plan). The fixture does not load the plan history. | `plan` |
+| `role-agents.png` | The Agent Roles tab with every role (core agents, specialists and system roles) and its model chain from the author's settings. | `role-agents` |
 | `usage.png` | The Usage tab, Overview over the last 7 days, the cost of today in the footer, and the remaining quota: Codex 7d at 15%, OpenCode Go 5h, Weekly and Monthly at 100% (the author's reading of 2026-12-19). | `usage` |
 
 ## How the shots are made
