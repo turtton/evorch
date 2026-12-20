@@ -23,6 +23,8 @@ pub(super) struct Stage {
     pub roots: Roots,
     pub package: Package,
     pub cpu: Option<crate::job::CpuQuota>,
+    /// Identity of the one explicitly selected executable copy, if any.
+    pub selected_image: Option<(u64, u64)>,
     pub(super) snapshot: File,
     _pins: Vec<File>,
 }
@@ -70,6 +72,7 @@ impl Stage {
             package,
             snapshot: work,
             cpu: None,
+            selected_image: None,
             _pins: pins,
         })
     }

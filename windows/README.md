@@ -242,8 +242,16 @@ The desktop can run without this add-on.
 * For searching, sorting and comparing files, use the system copies of
   `findstr`, `sort` and `fc`. Pass literal arguments and put double quotes
   around a whole argument containing spaces. Expansion, redirection and
-  shell metacharacters in utility arguments are refused. Pipe output
-  from `type`, `dir`, `echo` or a supported utility through up to three
+  shell metacharacters in utility arguments are refused.
+* Run a program in the selected project with an explicit relative name
+  such as `.\bin\check.exe "two words"` or `".\bin\my app.exe"`. Match the
+  spelling and case of each component. Arguments follow the literal rules
+  above. Only the verified private copy runs. Its adjacent libraries are
+  inside the same isolation boundary. Programs that need child processes,
+  a writable project, or the host's search path will fail. External allowed
+  directories and attachments cannot supply executables.
+* Pipe output from a project program, `type`, `dir`, `echo` or a supported
+  utility through up to three
   filters. Each filter can be `sort` (no options) or `findstr` (one pattern
   and optional `/i`, `/n`, `/l`, `/v`, `/r`, `/x` switches).
   Try `type README.md | findstr /i build | sort` or `dir /b | sort`.

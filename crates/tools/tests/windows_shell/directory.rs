@@ -24,6 +24,11 @@ pub(super) async fn selected_subtree_only(project: &Path, ledger: &SpawnLedger) 
     let read = json!({"command":"type input.txt | findstr shared", "cwd":selected});
     assert!(shell.execute(read.clone()).await.is_err());
     paths.set(vec![root]);
+    for cwd in [&selected, attachment.path()] {
+        let attempt = json!({"command":r".\input.exe", "cwd":cwd});
+        assert!(shell.execute(attempt).await.is_err());
+    }
+    assert_eq!(ledger.child_stats().registered, before);
     let output = shell.execute(read.clone()).await.unwrap();
     assert!(
         !output.is_error && output.content.contains("shared-input"),

@@ -87,6 +87,23 @@ async fn cancellation_ownership_deadline_and_fence_precede_creation() {
     assert!(matches!(expired,Err(e) if e.kind()==io::ErrorKind::TimedOut));
     ledger.close_fence();
     assert!(spawn(ledger.clone(), None).await.is_err());
+    let ShellLaunch::Isolated(project) = sandbox
+        .prepare_shell(ShellSpec {
+            script: r".\missing.exe".into(),
+            interactive: false,
+            cwd: None,
+            extra_env: vec![],
+        })
+        .unwrap()
+    else {
+        panic!("expected a restricted project launch")
+    };
+    assert!(
+        project
+            .spawn(Some(&ledger), cancel, None, false)
+            .await
+            .is_err()
+    );
     ledger.join_workers().await.unwrap();
     assert_eq!(ledger.child_stats().registered, 0);
     assert_eq!(ledger.child_stats().unconfirmed, 0);

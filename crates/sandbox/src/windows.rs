@@ -237,6 +237,11 @@ impl Sandbox for WindowsSandbox {
             .as_ref()
             .map_err(|e| unavailable(e.to_owned()))?;
         let cwd = directory::Directory::shell(workspace, spec.cwd.as_deref())?;
+        if command.requires_project() && !matches!(cwd, directory::Directory::Project(_)) {
+            return Err(unavailable(
+                "Only the selected project can supply an isolated executable",
+            ));
+        }
         Ok(ShellLaunch::Isolated(IsolatedProcess {
             purpose: Purpose::Shell(None),
             workspace: workspace.clone(),

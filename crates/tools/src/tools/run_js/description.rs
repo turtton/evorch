@@ -60,7 +60,7 @@ pub fn render(tools: &[(String, Value)], limits: &config::RunJsConfig) -> String
     #[cfg(unix)]
     let survey = "To cover many files (a count, a survey), do not read them one by one: run one shell command that counts or extracts (git ls-files -z | xargs -0 wc -l, grep -c, awk) and aggregate its output here.";
     #[cfg(windows)]
-    let survey = "Use isolated cmd.exe builtins such as dir or type. Use relative paths in the read-only project snapshot. For an allowed directory or a thread attachment directory, set cwd to its absolute path. Only that subtree and temporary per-job files will be available. Use findstr, sort and fc with literal arguments. Pipe dir, type, echo or utility output through up to three findstr or sort filters, for example dir /b | findstr /i txt | sort. Other external programs and network access are unavailable inside tools.shell.";
+    let survey = "Use isolated cmd.exe builtins such as dir or type. Use relative paths in the read-only project snapshot. For an allowed directory or a thread attachment directory, set cwd to its absolute path. Only that subtree and temporary per-job files will be available. Use findstr, sort and fc with literal arguments. Run a project executable with an explicit relative path like ./bin/check.exe, exact case and literal arguments. Child processes are blocked. Pipe project program, dir, type, echo or utility output through up to three findstr or sort filters, for example dir /b | findstr /i txt | sort. Other external programs and network access are unavailable inside tools.shell.";
     let seconds = limits.default_timeout_ms.div_ceil(1000);
     format!(
         "{BASE_DESCRIPTION}\n\

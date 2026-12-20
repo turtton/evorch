@@ -33,6 +33,7 @@ impl Default for Limits {
 
 pub(super) enum Layout<'a> {
     Workspace(&'a Path),
+    Executable { cwd: &'a Path, image: &'a Path },
     Repository(&'a Path),
 }
 
@@ -87,7 +88,7 @@ impl Project {
         source: &Path,
         expected: Object,
         layout: Layout<'_>,
-        mut limits: Limits,
+        limits: Limits,
         check: Check<'_>,
         package: super::token::Package,
     ) -> io::Result<Self> {
@@ -106,36 +107,46 @@ impl Project {
         }
         relative::require_unnamed_stream(source_dir)?;
         Self::build(parent, package, Some((&roots, expected)), |stage| {
-            let mut buffer = vec![0u8; 64 * 1024];
+            let mut import = Import {
+                remaining: limits,
+                buffer: vec![0u8; 64 * 1024],
+                selected: None,
+            };
             let grant = super::stage::read_grant(&stage.package)?;
             let tree = relative::StagedObjects::with_acl(&grant, |objects| {
                 // A separate read-only subtree keeps imported project
                 // files out of the Git loader and synthetic metadata.
                 let nested;
-                let (destination, depth) = match layout {
-                    Layout::Workspace(_) => (&stage.snapshot, 0),
+                let (destination, depth, selection) = match layout {
+                    Layout::Workspace(_) => (&stage.snapshot, 0, None),
+                    Layout::Executable { cwd, image } => {
+                        (&stage.snapshot, 0, Some(cwd.join(image)))
+                    }
                     Layout::Repository(_) => {
                         nested = objects.create(&stage.snapshot, Path::new("source"), true)?;
                         stage.cwd.push("source");
-                        (&nested, 1)
+                        (&nested, 1, None)
                     }
                 };
-                copy_dir(
+                import.copy_dir(
                     source_dir,
                     destination,
                     objects,
-                    &mut limits,
                     depth,
-                    &mut buffer,
+                    selection.as_deref(),
                     check,
                 )
             })?;
+            if matches!(layout, Layout::Executable { .. }) {
+                stage.selected_image = Some(import.selected.ok_or_else(denied)?);
+            }
             verify(source_dir, &tree, check)?;
             relative::require_unnamed_stream(source_dir)?;
             // Reject aliases, absolute paths and short-name spellings. Do not
             // resolve the working directory again through the live host path.
             let mut entries = tree.as_slice();
-            let (Layout::Workspace(cwd) | Layout::Repository(cwd)) = layout;
+            let (Layout::Workspace(cwd) | Layout::Repository(cwd) | Layout::Executable { cwd, .. }) =
+                layout;
             for part in cwd.components() {
                 let Component::Normal(name) = part else {
                     return Err(denied());
@@ -237,69 +248,77 @@ fn names(dir: &File, max: usize, check: Check<'_>) -> io::Result<Vec<OsString>> 
     Ok(names)
 }
 
-fn copy_dir(
-    source: &File,
-    destination: &File,
-    objects: &relative::StagedObjects<'_>,
-    remaining: &mut Limits,
-    depth: usize,
-    buffer: &mut [u8],
-    check: Check<'_>,
-) -> io::Result<Vec<Item>> {
-    if depth > remaining.depth {
-        return Err(io::ErrorKind::InvalidData.into());
+struct Import {
+    remaining: Limits,
+    buffer: Vec<u8>,
+    selected: Option<Object>,
+}
+
+impl Import {
+    fn copy_dir(
+        &mut self,
+        source: &File,
+        destination: &File,
+        objects: &relative::StagedObjects<'_>,
+        depth: usize,
+        selected: Option<&Path>,
+        check: Check<'_>,
+    ) -> io::Result<Vec<Item>> {
+        if depth > self.remaining.depth {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let names = names(source, self.remaining.entries, check)?;
+        self.remaining.entries -= names.len();
+        let mut items = Vec::with_capacity(names.len());
+        for name in names {
+            check()?;
+            let path = Path::new(&name);
+            // Only follow the exact enumerated spelling, never a Win32 short
+            // name or case alias. Remember the *copy* while its creation
+            // handle is still open. A later name lookup cannot select a peer.
+            let tail = selected.and_then(|path| path.strip_prefix(&name).ok());
+            let mut handle = relative::open_source(source, path)?;
+            let meta = handle.metadata()?;
+            let modified = meta.modified()?;
+            let bytes = meta.len();
+            let children = if meta.is_dir() {
+                if depth == self.remaining.depth {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let dest = objects.create(destination, path, true)?;
+                Some(self.copy_dir(&handle, &dest, objects, depth + 1, tail, check)?)
+            } else if meta.is_file() {
+                self.remaining.bytes = self
+                    .remaining
+                    .bytes
+                    .checked_sub(bytes)
+                    .ok_or(io::ErrorKind::FileTooLarge)?;
+                let mut out = objects.create(destination, path, false)?;
+                let mut left = bytes;
+                while left > 0 {
+                    check()?;
+                    let chunk = left.min(self.buffer.len() as u64) as usize;
+                    handle.read_exact(&mut self.buffer[..chunk])?;
+                    out.write_all(&self.buffer[..chunk])?;
+                    left -= chunk as u64;
+                }
+                if tail.is_some_and(|rest| rest.as_os_str().is_empty()) {
+                    self.selected = Some(identity(&out)?);
+                }
+                None
+            } else {
+                return Err(denied());
+            };
+            items.push(Item {
+                name,
+                handle,
+                modified,
+                bytes,
+                children,
+            });
+        }
+        Ok(items)
     }
-    let names = names(source, remaining.entries, check)?;
-    remaining.entries -= names.len();
-    let mut items = Vec::with_capacity(names.len());
-    for name in names {
-        check()?;
-        let path = Path::new(&name);
-        let mut handle = relative::open_source(source, path)?;
-        let meta = handle.metadata()?;
-        let modified = meta.modified()?;
-        let bytes = meta.len();
-        let children = if meta.is_dir() {
-            if depth == remaining.depth {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let dest = objects.create(destination, path, true)?;
-            Some(copy_dir(
-                &handle,
-                &dest,
-                objects,
-                remaining,
-                depth + 1,
-                buffer,
-                check,
-            )?)
-        } else if meta.is_file() {
-            remaining.bytes = remaining
-                .bytes
-                .checked_sub(bytes)
-                .ok_or(io::ErrorKind::FileTooLarge)?;
-            let mut out = objects.create(destination, path, false)?;
-            let mut left = bytes;
-            while left > 0 {
-                check()?;
-                let chunk = left.min(buffer.len() as u64) as usize;
-                handle.read_exact(&mut buffer[..chunk])?;
-                out.write_all(&buffer[..chunk])?;
-                left -= chunk as u64;
-            }
-            None
-        } else {
-            return Err(denied());
-        };
-        items.push(Item {
-            name,
-            handle,
-            modified,
-            bytes,
-            children,
-        });
-    }
-    Ok(items)
 }
 
 fn verify(dir: &File, items: &[Item], check: Check<'_>) -> io::Result<()> {

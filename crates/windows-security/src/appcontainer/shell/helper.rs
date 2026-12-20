@@ -11,6 +11,25 @@ pub(super) enum Standalone {
 }
 
 impl Image {
+    /// This executable and its siblings are untrusted project content.
+    /// Only the restricted LPAC loader receives the private staged path.
+    pub(super) fn workspace(stage: &stage::Stage, image: &Path) -> io::Result<Self> {
+        let expected = stage.selected_image.ok_or_else(denied)?;
+        let path = stage.cwd.join(image);
+        let mut pins = relative::pin_parents(&path)?;
+        let file = File::options()
+            .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        if identity(&file)? != expected || !file.metadata()?.is_file() {
+            return Err(denied());
+        }
+        relative::require_unnamed_stream(&file)?;
+        pins.push(file);
+        Ok(Self { path, _pins: pins })
+    }
+
     /// Select the static, machine-installed tools as one pair. Stage only
     /// the requested image. The media path never enters the private tree.
     pub(super) fn media(

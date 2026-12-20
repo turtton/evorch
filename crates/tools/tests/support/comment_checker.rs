@@ -30,6 +30,12 @@ fn comments(content: &str) -> HashSet<String> {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // Reuse this standalone test binary in the project-executable smoke
+    // test, without linking another fixture into every tools test build.
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "--project-fixture") {
+        return workspace_fixture(&args[1..]);
+    }
     if args == ["--descendant"] {
         let mut stream = ready("checker.child.sock");
         block(&mut stream);
@@ -155,6 +161,32 @@ fn main() {
         std::process::exit(2);
     }
     println!("ignored stdout");
+}
+
+#[cfg(windows)]
+fn workspace_fixture(args: &[String]) {
+    let cwd = std::env::current_dir().unwrap();
+    assert!(cwd.ends_with("workspace/試験"));
+    assert!(
+        std::env::current_exe()
+            .unwrap()
+            .ends_with("試験/bin/check tool.exe")
+    );
+    assert_eq!(std::fs::read("example.txt").unwrap(), b"original");
+    assert!(std::fs::write("example.txt", b"changed").is_err());
+    assert!(std::fs::File::create_new("escaped").is_err());
+    if args == ["--read"] {
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        println!("project-stdin={}", input.trim_end());
+        return;
+    }
+    if args == ["--exit"] {
+        std::process::exit(19);
+    }
+    assert_eq!(args, ["two words", "", "文字"]);
+    println!("not-selected");
+    println!("project-argv-ok");
 }
 
 // A standalone checker receives the same argv and JSON even though

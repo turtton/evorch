@@ -53,6 +53,58 @@ impl Fixture {
 }
 
 #[test]
+fn explicit_workspace_image_is_pinned_to_the_selected_copy() {
+    let f = Fixture::new();
+    let sub = f.project.join("日本語/bin");
+    fs::create_dir(&sub).unwrap();
+    let source = sub.join("standalone program.exe");
+    fs::write(&source, b"inert").unwrap();
+    let script = r#"".\bin\standalone program.exe""#;
+    for bad in [
+        r".\bin\missing.exe",
+        r".\bin\STANDA~1.EXE",
+        r#"".\Bin\standalone program.exe""#,
+        r#"".\bin\Standalone program.exe""#,
+    ] {
+        assert!(f.prepare(bad, &mut || Ok(())).is_err(), "{bad}");
+        f.clean();
+    }
+    let mut cancel = || {
+        // Cancel after the destination is created while copying the file.
+        let path = fs::read_dir(&f.parent)?.next().transpose()?;
+        if path.is_some_and(|p| {
+            p.path()
+                .join("workspace/日本語/bin/standalone program.exe")
+                .exists()
+        }) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    };
+    let result = f.prepare(script, &mut cancel);
+    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+    f.clean();
+    let session = f.prepare(script, &mut || Ok(())).unwrap();
+    let staged = session
+        .resources
+        .as_ref()
+        .unwrap()
+        .project
+        .stage
+        .cwd
+        .join("bin/standalone program.exe");
+    fs::write(&source, b"changed").unwrap();
+    assert_eq!(fs::read(&staged).unwrap(), b"inert");
+    assert!(fs::remove_file(&staged).is_err());
+    assert!(fs::write(&staged, b"replacement").is_err());
+    drop(session);
+    f.clean();
+    fs::hard_link(&source, sub.join("second.exe")).unwrap();
+    assert!(f.prepare(script, &mut || Ok(())).is_err());
+    f.clean();
+}
+
+#[test]
 fn session_cancellation_never_resumes_a_suspended_child() {
     let f = Fixture::new();
     let mut calls = 0;

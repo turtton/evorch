@@ -57,6 +57,10 @@ impl Stage {
 enum Kind {
     Script(OsString),
     GitDiff(Option<String>),
+    WorkspaceExecutable {
+        image: PathBuf,
+        args: Vec<OsString>,
+    },
     Video {
         tool: MediaTool,
         args: Vec<OsString>,
@@ -185,13 +189,20 @@ impl Invocation {
         }
     }
 
+    /// Explicit project binaries cannot be selected from attachment or
+    /// external read grants. Only the first stage can name a binary.
+    pub fn requires_project(&self) -> bool {
+        matches!(self.first.0, Kind::WorkspaceExecutable { .. })
+    }
+
     pub(in crate::appcontainer) fn layout<'a>(
-        &self,
+        &'a self,
         cwd: &'a std::path::Path,
     ) -> Option<Layout<'a>> {
         match &self.first.0 {
             Kind::Standalone { .. } | Kind::Video { .. } => None,
             Kind::GitDiff(_) => Some(Layout::Repository(cwd)),
+            Kind::WorkspaceExecutable { image, .. } => Some(Layout::Executable { cwd, image }),
             _ => Some(Layout::Workspace(cwd)),
         }
     }
@@ -299,6 +310,31 @@ impl Command {
 
     fn parse(script: String) -> io::Result<Self> {
         let text = script.trim_start_matches([' ', '\t']);
+        let start = text.strip_prefix('"').unwrap_or(text);
+        if start.starts_with(r".\") || start.starts_with("./") {
+            let mut words = literal_arguments(text)?.into_iter();
+            let program = words.next().ok_or_else(invalid)?;
+            let name = program.to_str().ok_or_else(invalid)?;
+            let relative = name
+                .strip_prefix(r".\")
+                .or_else(|| name.strip_prefix("./"))
+                .ok_or_else(invalid)?;
+            let mut image = PathBuf::new();
+            for part in relative.split(['/', '\\']) {
+                crate::relative::check_name(part).map_err(|_| invalid())?;
+                image.push(part);
+            }
+            if !image
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                return Err(invalid());
+            }
+            return Ok(Self(Kind::WorkspaceExecutable {
+                image,
+                args: words.collect(),
+            }));
+        }
         let (name, rest) = split_name(text);
         // DIR probes the volume root even for /B. An LPAC can list
         // its working directory but must not acquire rights on that root.
@@ -354,6 +390,9 @@ impl Command {
                 Image::standalone(stage, tool, &image, workspace, &forbidden, check)?,
                 Bound::Executable(args),
             ),
+            Kind::WorkspaceExecutable { image, args } => {
+                (Image::workspace(stage, &image)?, Bound::Executable(args))
+            }
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
             Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
             Kind::GitDiff(path) => {
@@ -406,6 +445,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_project_executable_requires_exact_components_and_whole_literal_arguments() {
+        let command = Invocation::parse(r#"".\日本語\my app.EXE" "" "a b" | sort"#.into()).unwrap();
+        assert!(command.requires_project());
+        let Kind::WorkspaceExecutable { image, args } = &command.first.0 else {
+            panic!()
+        };
+        assert_eq!(image, &PathBuf::from(r"日本語\my app.EXE"));
+        assert_eq!(args, &["", "a b"]);
+        assert!(
+            Invocation::parse("./bin/check.exe".into())
+                .unwrap()
+                .requires_project()
+        );
+        for bad in [
+            r".\..\other.exe",
+            r".\bin\\app.exe",
+            r"././app.exe",
+            r".\\share\app.exe",
+            r".\D:\other.exe",
+            r".\COM1.exe",
+            r".\x:app.exe",
+            r".\abc.\a.exe",
+            r".\app.cmd",
+            r".\a.exe.",
+            r#"".\a.exe ""#,
+            r#"".\a.exe"x"#,
+            r".\a.exe >x",
+            r".\a.exe %TEMP%",
+            r".\a.exe ^&",
+            r".\a.exe & echo",
+            r".\a.exe || echo",
+            r"echo x | .\app.exe",
+            r#"".\unclosed.exe"#,
+        ] {
+            assert!(Invocation::parse(bad.to_owned()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn direct_commands_are_pinned_names_with_literal_arguments() {
         let plan =
             Invocation::parse(r#"  FiNdStR.ExE /n "two words" "日本語 dir\data.txt" """#.into())
@@ -418,13 +496,13 @@ mod tests {
             args,
             ["/n", "two words", r"日本語 dir\data.txt", ""].map(OsString::from)
         );
-        for command in [
-            r".\findstr.exe needle",
-            "echo hello&&type a",
-            "set /p var=",
-            "sorter",
-            "dir /b",
-        ] {
+        let project = Invocation::parse(r".\findstr.exe needle".into()).unwrap();
+        let Kind::WorkspaceExecutable { image, args } = project.first.0 else {
+            panic!("a project tool must never select the system utility")
+        };
+        assert_eq!(image, PathBuf::from("findstr.exe"));
+        assert_eq!(args, [OsString::from("needle")]);
+        for command in ["echo hello&&type a", "set /p var=", "sorter", "dir /b"] {
             assert!(matches!(
                 Invocation::parse(command.into()).unwrap().first.0,
                 Kind::Script(_)
