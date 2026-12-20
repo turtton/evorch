@@ -6,6 +6,7 @@ use std::io;
 pub(super) struct Settings {
     pub autocrlf: bool,
     pub quote_path: bool,
+    pub ignore_case: bool,
 }
 
 impl Default for Settings {
@@ -14,6 +15,7 @@ impl Default for Settings {
         Self {
             autocrlf: true,
             quote_path: true,
+            ignore_case: false,
         }
     }
 }
@@ -78,9 +80,7 @@ impl Settings {
                 "autocrlf" => settings.autocrlf = boolean(value)?,
                 // core.eol affects checkout, not the conversion to the index.
                 "eol" if !matches!(value, "lf" | "crlf" | "native") => return Err(unsupported()),
-                "ignorecase" => {
-                    boolean(value)?;
-                }
+                "ignorecase" => settings.ignore_case = boolean(value)?,
                 "quotepath" => settings.quote_path = boolean(value)?,
                 "repositoryformatversion" if value != "0" => return Err(unsupported()),
                 "bare" | "filemode" | "sparsecheckout" if boolean(value)? => {
@@ -108,6 +108,7 @@ mod tests {
             Settings {
                 autocrlf: false,
                 quote_path: false,
+                ignore_case: true,
             }
         );
         assert!(

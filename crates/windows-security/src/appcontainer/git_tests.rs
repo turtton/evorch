@@ -302,3 +302,58 @@ fn rejects_linked_worker_images_and_locks_the_identity_during_copy() {
     );
     assert_eq!(fs::read(&exe).unwrap(), b"fixture");
 }
+
+#[test]
+fn isolated_diff_obeys_tracked_lf_rules_with_or_without_autocrlf() {
+    if !requested() {
+        return;
+    }
+    const RULES: &str = "# selected data\n/crates/runtime/skills/builtin/** text eol=lf\n/crates/issue-report/fixtures/*.md text eol=lf\n";
+    let fixture = Fixture::new();
+    let path = |name: &str| fixture.workspace.join(name);
+    let names = [
+        "crates/runtime/skills/builtin/example/SKILL.md",
+        "crates/runtime/skills/sibling/a.txt",
+        "crates/issue-report/fixtures/example.md",
+        "crates/issue-report/fixtures/alternate.MD",
+        "crates/issue-report/fixtures/nested/a.md",
+        "crates/issue-report/fixtures/data.txt",
+    ];
+    let attributes = path(".gitattributes");
+    fs::write(&attributes, RULES).unwrap();
+    for name in names {
+        let target = path(name);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "first\noriginal\n").unwrap();
+    }
+    fixture.git(&["add", "."]);
+    for name in names {
+        fs::write(path(name), "first\r\nreplacement\r\n").unwrap();
+    }
+    for autocrlf in ["true", "false"] {
+        fixture.git(&["config", "core.autocrlf", autocrlf]);
+        for ignore_case in ["true", "false"] {
+            fixture.git(&["config", "core.ignorecase", ignore_case]);
+            let git = fixture.git(&["diff"]);
+            assert!(!git.is_empty());
+            assert_eq!(
+                fixture.worker("", None, true),
+                git,
+                "{autocrlf} {ignore_case}"
+            );
+        }
+    }
+    // A path filter cannot hide modified, missing or unsupported attributes.
+    let selected = Some(names[0]);
+    fs::write(&attributes, format!("{RULES}# changed\n")).unwrap();
+    fixture.worker("", selected, false);
+    fs::remove_file(&attributes).unwrap();
+    fixture.worker("", selected, false);
+    fs::write(&attributes, RULES).unwrap();
+    fs::write(path("crates/.gitattributes"), "*.md filter=unavailable\n").unwrap();
+    fixture.worker("", selected, false);
+    fs::remove_file(path("crates/.gitattributes")).unwrap();
+    fs::write(&attributes, "*.md filter=unavailable\n").unwrap();
+    fixture.git(&["add", ".gitattributes"]);
+    fixture.worker("", selected, false);
+}

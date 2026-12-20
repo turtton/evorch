@@ -1,5 +1,6 @@
 //! Read only explicitly staged worktree files, index and local objects.
 //! No Git startup, global configuration, external drivers or hooks.
+mod attributes;
 mod config;
 mod index;
 mod patch;
@@ -34,14 +35,16 @@ impl Directories {
             let names = match self.0.entry(current.clone()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    if current.join(".gitattributes").try_exists()? {
+                    let names = fs::read_dir(&current)?
+                        .map(|item| item.map(|f| f.file_name()))
+                        .collect::<io::Result<HashSet<_>>>()?;
+                    if names.iter().any(|name| {
+                        name.eq_ignore_ascii_case(".gitattributes")
+                            && (current != root || name != ".gitattributes")
+                    }) {
                         return Err(unsupported());
                     }
-                    e.insert(
-                        fs::read_dir(&current)?
-                            .map(|item| item.map(|f| f.file_name()))
-                            .collect::<io::Result<_>>()?,
-                    )
+                    e.insert(names)
                 }
             };
             current.push(part);
@@ -55,6 +58,18 @@ impl Directories {
         }
         read(&current, MAX_FILE as u64).map(Some)
     }
+}
+
+fn original<'a>(
+    store: &gix_odb::Handle,
+    entry: &index::Entry<'_>,
+    buffer: &'a mut Vec<u8>,
+) -> io::Result<&'a [u8]> {
+    let object = store.find(&entry.id, buffer).map_err(|_| unsupported())?;
+    if object.kind != Blob || object.data.len() > MAX_FILE || blob_id(object.data)? != entry.id {
+        return Err(unsupported());
+    }
+    Ok(object.data)
 }
 
 fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
@@ -78,6 +93,8 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
         },
     )?;
     let mut directories = Directories::default();
+    let attributes =
+        attributes::Attributes::load(root, &mut directories, &entries, &store, &settings)?;
     let mut buf = Vec::new();
     let mut patch = patch::Patch::default();
     let mut remaining = 512usize << 20;
@@ -92,18 +109,19 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
         {
             continue;
         }
-        let original = store.find(&entry.id, &mut buf).map_err(|_| unsupported())?;
-        if original.kind != Blob
-            || original.data.len() > MAX_FILE
-            || blob_id(original.data)? != entry.id
-        {
-            return Err(unsupported());
-        }
+        let original = original(&store, &entry, &mut buf)?;
         let new = directories.worktree(root, entry.path)?;
         remaining = remaining
-            .checked_sub(original.data.len() + new.as_ref().map_or(0, Vec::len))
+            .checked_sub(original.len() + new.as_ref().map_or(0, Vec::len))
             .ok_or(io::ErrorKind::FileTooLarge)?;
-        patch.append(&store, &settings, &entry, original.data, new)?;
+        patch.append(
+            &store,
+            &settings,
+            &entry,
+            original,
+            new,
+            attributes.force_text(entry.path),
+        )?;
     }
     Ok(patch.0)
 }

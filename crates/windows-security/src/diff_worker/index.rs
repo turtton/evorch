@@ -49,7 +49,7 @@ impl<'a> Names<'a> {
         while let Some(part) = parts.next() {
             crate::relative::check_name(part)?;
             let folded = part.to_uppercase();
-            if matches!(folded.as_str(), ".GIT" | ".GITATTRIBUTES") {
+            if folded == ".GIT" || (folded == ".GITATTRIBUTES" && path != ".gitattributes") {
                 return Err(unsupported());
             }
             let id = self.0.len() + 1;
@@ -194,6 +194,8 @@ mod tests {
             "sub/AUX.txt",
             "COM1",
             "dir/.gitattributes",
+            ".GitAttributes",
+            ".gitattributes/dir",
         ] {
             assert!(check(&fixture(name, 0o100644, b"")).is_err(), "{name}");
         }
