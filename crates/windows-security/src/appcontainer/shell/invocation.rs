@@ -10,6 +10,9 @@ use super::{
 };
 use std::{ffi::OsString, fs::File, io, path::PathBuf, sync::Arc};
 
+mod verifier;
+pub use verifier::Verifier;
+
 pub enum MediaTool {
     Probe,
     Decode,
@@ -34,6 +37,7 @@ struct Command(Kind);
 
 pub(in crate::appcontainer) struct Pinned {
     pub first: Stage,
+    pub verifier: bool,
     pub tail: Vec<Stage>,
 }
 
@@ -60,6 +64,7 @@ impl Stage {
 }
 
 enum Kind {
+    Verifier(Arc<Verifier>),
     Script(OsString),
     GitDiff(Option<String>),
     Search(Search, Vec<OsString>),
@@ -129,6 +134,14 @@ impl Invocation {
             tail,
             edit_data: false,
         })
+    }
+
+    pub fn verifier(plan: Arc<Verifier>) -> Self {
+        Self {
+            first: Command(Kind::Verifier(plan)),
+            tail: Vec::new(),
+            edit_data: false,
+        }
     }
 
     /// A trusted user-configured checker receives only the fixed protocol
@@ -229,7 +242,10 @@ impl Invocation {
     /// Keep explicit project binaries and bundled search commands out
     /// of attachment and external read grants, even in a pipeline.
     pub fn requires_project(&self) -> bool {
-        matches!(self.first.0, Kind::WorkspaceExecutable { .. }) || self.uses_search()
+        matches!(
+            self.first.0,
+            Kind::WorkspaceExecutable { .. } | Kind::Verifier(_)
+        ) || self.uses_search()
     }
 
     pub(in crate::appcontainer) fn layout<'a>(
@@ -239,13 +255,22 @@ impl Invocation {
         let image = match &self.first.0 {
             Kind::Standalone { .. } | Kind::Video { .. } => return Ok(None),
             Kind::WorkspaceExecutable { image, .. } => Some(image.as_path()),
+            Kind::Verifier(plan) if cwd.as_os_str().is_empty() => Some(plan.image.as_path()),
+            Kind::Verifier(_) => return Err(invalid()),
+            _ => None,
+        };
+        let expected = match &self.first.0 {
+            Kind::Verifier(plan) => Some(&plan.expected),
             _ => None,
         };
         Ok(Some(Layout {
+            expected,
             cwd,
             image,
             edit_data: self.edit_data,
-            nested: matches!(self.first.0, Kind::GitDiff(_)) || self.uses_search(),
+            nested: expected.is_some()
+                || matches!(self.first.0, Kind::GitDiff(_))
+                || self.uses_search(),
             scope: match &self.first.0 {
                 Kind::Search(..) if !cwd.as_os_str().is_empty() => Scope::Search(cwd),
                 Kind::GitDiff(Some(path)) => {
@@ -268,6 +293,7 @@ impl Invocation {
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Pinned> {
         Ok(Pinned {
+            verifier: matches!(self.first.0, Kind::Verifier(_)),
             first: self.first.pin(stage, workspace, 0, check)?,
             tail: self
                 .tail
@@ -450,6 +476,10 @@ impl Command {
             } => (
                 Image::standalone(stage, tool, &image, workspace, &forbidden, check)?,
                 Bound::Executable(args),
+            ),
+            Kind::Verifier(plan) => (
+                plan.install(stage, check)?,
+                Bound::Executable(plan.args.clone()),
             ),
             Kind::WorkspaceExecutable { image, args } => {
                 (Image::workspace(stage, &image)?, Bound::Executable(args))

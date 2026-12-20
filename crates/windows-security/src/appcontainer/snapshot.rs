@@ -33,7 +33,10 @@ impl Default for Limits {
     }
 }
 
+pub(super) type Inventory = std::collections::BTreeMap<PathBuf, Option<[u8; 32]>>;
+
 pub(super) struct Layout<'a> {
+    pub expected: Option<&'a Inventory>,
     pub cwd: &'a Path,
     pub image: Option<&'a Path>,
     pub edit_data: bool,
@@ -87,6 +90,7 @@ impl Project {
             Layout {
                 cwd,
                 image: None,
+                expected: None,
                 edit_data: false,
                 nested: false,
                 scope: Scope::Full,
@@ -111,6 +115,8 @@ impl Project {
         if limits.depth > ceiling.depth
             || limits.entries > ceiling.entries
             || limits.bytes > ceiling.bytes
+            || layout.expected.is_some()
+                && (layout.edit_data || !layout.nested || layout.image.is_none())
             || !matches!(layout.scope, Scope::Full) && (layout.edit_data || layout.image.is_some())
         {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -135,37 +141,53 @@ impl Project {
                 } else {
                     (&stage.snapshot, 0)
                 };
-                let mut copy = |writable: Option<&relative::StagedObjects<'_>>| {
-                    let mut import = Import {
-                        remaining: limits,
-                        buffer: vec![0u8; 64 * 1024],
-                        selected: None,
-                        objects,
-                        writable,
-                        path: PathBuf::new(),
-                        edits: writable.map(|_| Manifest::new(source, expected)),
+                let mut copy =
+                    |writable: Option<&relative::StagedObjects<'_>>,
+                     files: &relative::StagedObjects<'_>| {
+                        let mut import = Import {
+                            remaining: limits,
+                            buffer: vec![0u8; 64 * 1024],
+                            selected: None,
+                            objects,
+                            files,
+                            expected: layout.expected,
+                            verified: 0,
+                            writable,
+                            path: PathBuf::new(),
+                            edits: writable.map(|_| Manifest::new(source, expected)),
+                        };
+                        let tree = import.copy_dir(
+                            source_dir,
+                            destination,
+                            depth,
+                            selection.as_deref(),
+                            &layout.scope,
+                            check,
+                        )?;
+                        if layout
+                            .expected
+                            .is_some_and(|tree| tree.len() != import.verified)
+                        {
+                            return Err(denied());
+                        }
+                        if selection.is_some() {
+                            stage.selected_image = Some(import.selected.ok_or_else(denied)?);
+                        }
+                        if let Some(manifest) = import.edits {
+                            stage.edits = Some((manifest, destination.try_clone()?));
+                        }
+                        Ok(tree)
                     };
-                    let tree = import.copy_dir(
-                        source_dir,
-                        destination,
-                        depth,
-                        selection.as_deref(),
-                        &layout.scope,
-                        check,
-                    )?;
-                    if selection.is_some() {
-                        stage.selected_image = Some(import.selected.ok_or_else(denied)?);
-                    }
-                    if let Some(manifest) = import.edits {
-                        stage.edits = Some((manifest, destination.try_clone()?));
-                    }
-                    Ok(tree)
-                };
                 if layout.edit_data {
                     let grant = format!("(A;;GRGW;;;{})S:(ML;;NW;;;LW)", stage.package.string()?);
-                    relative::StagedObjects::with_acl(&grant, |edit| copy(Some(edit)))
+                    relative::StagedObjects::with_acl(&grant, |edit| copy(Some(edit), objects))
+                } else if layout.expected.is_some() {
+                    // Permit directory traversal, but never load code from the
+                    // verifier's cwd. Only its separately pinned image gets GX.
+                    let grant = format!("(A;;GR;;;{})", stage.package.string()?);
+                    relative::StagedObjects::with_acl(&grant, |files| copy(None, files))
                 } else {
-                    copy(None)
+                    copy(None, objects)
                 }
             })?;
             let mut remaining = limits.entries;
@@ -280,6 +302,9 @@ pub(super) use scope::Scope;
 
 struct Import<'a> {
     objects: &'a relative::StagedObjects<'a>,
+    files: &'a relative::StagedObjects<'a>,
+    expected: Option<&'a Inventory>,
+    verified: usize,
     writable: Option<&'a relative::StagedObjects<'a>>,
     path: PathBuf,
     edits: Option<Manifest>,
@@ -322,9 +347,20 @@ impl Import<'_> {
             }
             let modified = meta.modified()?;
             let bytes = meta.len();
-            if self.edits.is_some() {
+            let track_path = self.edits.is_some() || self.expected.is_some();
+            if track_path {
                 self.path.push(path);
             }
+            let expected = if let Some(tree) = self.expected {
+                let digest = *tree.get(&self.path).ok_or_else(denied)?;
+                if digest.is_some() != meta.is_file() {
+                    return Err(denied());
+                }
+                self.verified += 1;
+                digest
+            } else {
+                None
+            };
             let children = if meta.is_dir() {
                 if depth == self.remaining.depth {
                     return Err(io::ErrorKind::InvalidData.into());
@@ -344,9 +380,9 @@ impl Import<'_> {
                         .is_some_and(|edits| edits.eligible(&self.path, &meta))
                 });
                 let mut out = writable
-                    .unwrap_or(self.objects)
+                    .unwrap_or(self.files)
                     .create(destination, path, false)?;
-                let mut digest = writable.map(|_| Sha256::new());
+                let mut digest = (writable.is_some() || expected.is_some()).then(Sha256::new);
                 let mut left = bytes;
                 while left > 0 {
                     check()?;
@@ -359,12 +395,19 @@ impl Import<'_> {
                     left -= chunk as u64;
                 }
                 if let Some(digest) = digest {
-                    self.edits.as_mut().ok_or_else(denied)?.record(
-                        self.path.clone(),
-                        (source, &handle),
-                        (destination, &out),
-                        digest.finalize().into(),
-                    )?;
+                    let digest = digest.finalize().into();
+                    if let Some(expected) = expected {
+                        if digest != expected {
+                            return Err(denied());
+                        }
+                    } else {
+                        self.edits.as_mut().ok_or_else(denied)?.record(
+                            self.path.clone(),
+                            (source, &handle),
+                            (destination, &out),
+                            digest,
+                        )?;
+                    }
                 }
                 if tail.is_some_and(|rest| rest.as_os_str().is_empty()) {
                     self.selected = Some(identity(&out)?);
@@ -373,7 +416,7 @@ impl Import<'_> {
             } else {
                 return Err(denied());
             };
-            if self.edits.is_some() {
+            if track_path {
                 self.path.pop();
             }
             items.push(Item {

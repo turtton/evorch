@@ -80,4 +80,4 @@ tokio-rustls = { workspace = true }
 # Unix-domain control streams of the two test fixture binaries.
 uds_windows = "1.2"
 windows-security = { path = "../windows-security" }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_LibraryLoader"] }

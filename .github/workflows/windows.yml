@@ -93,8 +93,11 @@ jobs:
           try {
             $env:EVORCH_TEST_GIT_WORKER = Join-Path $dir 'evorch-git-worker.exe'
             Copy-Item -LiteralPath target/debug/evorch-git-worker.exe -Destination $env:EVORCH_TEST_GIT_WORKER
-            cargo test --locked -p windows-security --features diff-worker -- --show-output
-            if ($LASTEXITCODE) { throw 'Windows isolation tests failed' }
+            $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
+            cargo test --locked -p windows-security --features diff-worker -- --show-output | Tee-Object -Variable isolated
+            if ($LASTEXITCODE -or !($isolated -match 'verifier_runs_the_bound_program_with_data_only_input_and_reaps_timeouts .* ok')) {
+              throw 'Windows isolation tests failed or the verifier was missing'
+            }
           } finally {
             Remove-Item -LiteralPath $dir -Recurse -Force
           }
@@ -115,6 +118,7 @@ jobs:
             'pull_requests::environment::tests::',
             'git_read::tests::',
             'snapshot::tests::',
+            'benchmark::windows::tests::',
             'scratch::conditional_reset::tests::',
             'reset_empties_and_release_deletes_the_thread_directory',
             'ownership_roots_get_separate_fixed_parents',
@@ -127,10 +131,10 @@ jobs:
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             cargo test --locked --release -p gui --lib -- @gui | Tee-Object -Variable screens
             $guiExit = $LASTEXITCODE
-            cargo test --locked --no-fail-fast -p workbench-host -p runtime --lib -- @hostTests @runtimeTests | Tee-Object -Variable services
+            cargo test --locked --no-fail-fast -p workbench-host -p runtime -p evorch-offline --lib -- @hostTests @runtimeTests | Tee-Object -Variable services
             $lines = @($screens) + @($services)
           } else {
-            cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime --lib -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
+            cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime -p evorch-offline --lib -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
           }
           if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
           if (-not ($lines -match 'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body .* ok')) {

@@ -37,6 +37,10 @@ fn main() {
         return workspace_fixture(&args[1..]);
     }
     #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "--benchmark-fixture") {
+        return benchmark_fixture(&args[1..]);
+    }
+    #[cfg(windows)]
     if args == ["--publish-search"] {
         std::fs::write("notes.txt", b"updated").unwrap();
         println!("published");
@@ -236,4 +240,70 @@ fn isolated(mode: &str) {
         }
         _ => panic!("unexpected prompt"),
     }
+}
+
+#[cfg(windows)]
+fn benchmark_fixture(args: &[String]) {
+    use std::fs;
+    let cwd = std::env::current_dir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    assert!(cwd.ends_with("workspace/source"));
+    assert!(exe.ends_with("workspace/verifier-bin/verify.exe"));
+    assert_eq!(fs::read_dir(exe.parent().unwrap()).unwrap().count(), 1);
+    assert!(Command::new(exe).arg("--blocked").status().is_err());
+    assert!(fs::File::create_new("new-file").is_err());
+    assert!(fs::write("answer.txt", "good").is_err());
+    if args == ["--wait"] {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        panic!("the supervisor must stop the verifier");
+    }
+    if args == ["--large"] {
+        std::io::stdout().write_all(&vec![b'x'; 512 << 10]).unwrap();
+        std::process::exit(7);
+    }
+    assert_eq!(args, ["two words", "", "文字"]);
+    assert!(!fs::exists("target/poison").unwrap());
+    assert_eq!(fs::read(".gitignore").unwrap(), b"ignored.txt\n");
+    assert!(
+        fs::read_to_string("verify.sh")
+            .unwrap()
+            .starts_with("test ! -e")
+    );
+    if fs::exists("planted.dll").unwrap() {
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use windows_sys::Win32::{
+            Storage::FileSystem::FILE_EXECUTE,
+            System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW},
+        };
+        assert!(fs::read("planted.dll").unwrap().starts_with(b"MZ"));
+        assert_eq!(
+            fs::File::options()
+                .access_mode(FILE_EXECUTE)
+                .open("planted.dll")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied,
+        );
+        let path: Vec<u16> = cwd
+            .join("planted.dll")
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: the absolute filename is terminated. Request a loader
+        // mapping without running any DLL initialization or resolving imports.
+        let dll = unsafe {
+            LoadLibraryExW(
+                path.as_ptr(),
+                std::ptr::null_mut(),
+                DONT_RESOLVE_DLL_REFERENCES,
+            )
+        };
+        assert!(dll.is_null(), "a data file was loadable as executable code");
+        println!("loader-denied");
+    }
+    if fs::read("answer.txt").unwrap() != b"good" {
+        std::process::exit(7);
+    }
+    println!("verified");
 }
