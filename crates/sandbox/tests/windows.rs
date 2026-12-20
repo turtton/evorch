@@ -16,13 +16,15 @@ fn unsupported_isolation_never_launches_a_named_program() {
     let unowned = sandbox::production_sandbox(config.clone()).unwrap();
     let owned = sandbox::platform::detect_owned(config.clone(), &ledger).unwrap();
     for platform in [owned, unowned] {
-        assert!(platform.with_network_access().is_err());
+        let network = platform.with_network_access().unwrap();
+        assert!(network.with_network_access().is_err());
         let command = sandbox::CommandSpec {
             program: "cmd.exe".into(),
             args: vec![],
             cwd: None,
             extra_env: vec![],
         };
+        assert!(network.wrap(command.clone()).is_err());
         assert!(platform.wrap(command).is_err());
     }
     assert_eq!(ledger.child_stats().registered, 0);
@@ -53,13 +55,46 @@ async fn planned_shell_keeps_the_ready_gate_and_its_original_ledger() {
         cwd: root.path().to_owned(),
         forbidden: vec![].into(),
     };
+    assert!(sandbox.with_network_access().is_err());
     assert!(sandbox.prepare_shell(spec()).is_err());
     assert!(sandbox.prepare_process(checker()).is_err());
     assert_eq!(ledger.child_stats().registered, 0);
     sandbox.initialize().unwrap();
     sandbox.initialize().unwrap();
     assert!(sandbox.prepare_process(checker()).is_ok());
-    assert!(sandbox.with_network_access().is_err());
+    let network = sandbox.with_network_access().unwrap();
+    assert!(network.prepare_process(checker()).is_err());
+    assert!(network.prepare_shell(spec()).is_err());
+    let read = || ShellSpec {
+        script: "curl --head https://example.org/artifact".into(),
+        ..spec()
+    };
+    assert!(
+        network
+            .prepare_shell(ShellSpec {
+                interactive: true,
+                ..read()
+            })
+            .is_err()
+    );
+    assert!(
+        network
+            .prepare_shell(ShellSpec {
+                extra_env: vec![("HOME".into(), "x".into())],
+                ..read()
+            })
+            .is_err()
+    );
+    let ShellLaunch::PublicRead(plan) = network.prepare_shell(read()).unwrap() else {
+        panic!("a network command must not resolve to a child")
+    };
+    assert!(plan.belongs_to(&ledger));
+    assert!(plan.matches_review("curl --head https://example.org/artifact"));
+    assert!(!plan.matches_review("curl https://example.org/artifact"));
+    assert!(!plan.belongs_to(&SpawnLedger::new()));
+    let request = plan.into_request();
+    assert!(request.is_head());
+    assert_eq!(request.url().as_str(), "https://example.org/artifact");
     assert_eq!(ledger.child_stats().registered, 0);
     let (_sender, cancel) = tokio::sync::watch::channel(false);
     let unowned = sandbox::platform::detect(config).unwrap();

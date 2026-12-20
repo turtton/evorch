@@ -280,6 +280,12 @@ impl JobRegistry {
         }
         let auto_yield = ctx.shell_wait_policy == crate::executor::ShellWaitPolicy::AutoYield;
         let timeout_ms = launch_timeout_ms(timeout_ms, synchronous, auto_yield);
+        #[cfg(windows)]
+        let timeout_ms = if matches!(&wrapped, ShellLaunch::PublicRead(_)) {
+            Some(public_read_timeout_ms(timeout_ms))
+        } else {
+            timeout_ms
+        };
         let started = tokio::time::Instant::now();
         // Created before the job exists and held for the whole wait: creating it
         // reserves input that is already pending for the next request.
@@ -295,6 +301,20 @@ impl JobRegistry {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            #[cfg(windows)]
+            if let ShellLaunch::PublicRead(read) = &wrapped
+                && (!ledger.as_ref().is_some_and(|owner| read.belongs_to(owner))
+                    || !escalated.as_ref().is_some_and(|approved| {
+                        approved.access == ShellAccess::Network
+                            && read.matches_review(&approved.command)
+                    })
+                    || pinned_env.is_some()
+                    || interactive)
+            {
+                return Err(invalid(
+                    "A reviewed HTTPS read requires its own network approval and run ledger",
+                ));
+            }
             let admission =
                 sandbox::ledger::SpawnLedger::admit_optional(ledger.as_ref()).map_err(io_failed)?;
             let job = {
@@ -539,6 +559,10 @@ impl JobRegistry {
                 // Approval for launching a program is not approval for arbitrary
                 // future commands fed to an unsandboxed interactive interpreter.
                 if let Some(escalated) = &job.escalated {
+                    #[cfg(windows)]
+                    if escalated.access == ShellAccess::Network {
+                        return Err(invalid("A reviewed HTTPS read has no stdin"));
+                    }
                     let command = format!(
                         "{}\n[stdin continuation; close_stdin={}]\n{}",
                         escalated.command, args.close_stdin, input
@@ -964,6 +988,22 @@ fn invalid(detail: &str) -> ToolError {
 /// stops a hung command; only a direct synchronous call has none.
 fn launch_timeout_ms(requested: Option<u64>, synchronous: bool, auto_yield: bool) -> Option<u64> {
     requested.or((!synchronous || auto_yield).then_some(DEFAULT_TIMEOUT_MS))
+}
+
+#[cfg(any(windows, test))]
+fn public_read_timeout_ms(requested: Option<u64>) -> u64 {
+    const MAX: u64 = 60_000;
+    requested.unwrap_or(MAX).min(MAX)
+}
+
+#[test]
+fn public_read_timeout_is_shared_by_the_job_and_its_receipt() {
+    for (requested, expected) in [(None, 60_000), (Some(5), 5), (Some(150_000), 60_000)] {
+        for (synchronous, auto_yield) in [(true, false), (true, true), (false, false)] {
+            let budget = launch_timeout_ms(requested, synchronous, auto_yield);
+            assert_eq!(public_read_timeout_ms(budget), expected);
+        }
+    }
 }
 
 pub(super) fn validate_yield(ms: u64, action: &str) -> Result<(), ToolError> {

@@ -261,8 +261,8 @@ The desktop can run without this add-on.
   Less Privileged AppContainer with a fresh identity for each job. The launcher
   verifies the token, child restriction and Job membership before resuming
   each process. Job Objects manage process lifetime. Isolation refuses
-  other external commands, child creation, longer pipelines and network-only
-  requests. The default snapshot covers the selected workspace. To read
+  other external commands, child creation and longer pipelines.
+  The default snapshot covers the selected workspace. To read
   a different allowed directory or this thread's attachments, set `cwd`
   to the absolute path of the directory you need. Only that directory and
   its children are copied for the command. Use relative paths inside it.
@@ -272,6 +272,17 @@ The desktop can run without this add-on.
   points, hard-linked files, named data streams and changing inputs fail
   validation. Instances with a protected directory inside the project or
   with extra tool environment overrides cannot start isolated commands.
+* For a public HTTPS read, use `sandbox_access=network` and give a
+  justification. The only accepted commands are `curl https://example.org/path`
+  and `curl --head https://example.org/path`. The existing escalation policy
+  reviews the command before DNS resolution. Core makes one request in Rust.
+  No network capability is granted to an executable. Use a lowercase public
+  domain and a literal path without query strings, fragments or escapes.
+  Redirects, proxy settings, credentials, custom ports, local destinations,
+  input, pipelines and terminals are unavailable. GET returns a successful
+  response body up to 5 MiB without compression. HEAD returns the status
+  and selected content metadata. The maximum wait is 60 seconds. Stopping
+  a request cannot undo a transmission already made.
 * Explicit host shell requests use Windows PowerShell without a profile.
   They require a justification and follow the same escalation settings as
   Linux, including separate decisions for stdin. The default is automatic

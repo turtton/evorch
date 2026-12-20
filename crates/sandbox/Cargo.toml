@@ -33,6 +33,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

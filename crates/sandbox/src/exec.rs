@@ -146,6 +146,8 @@ pub enum ShellLaunch {
     Command(WrappedCommand),
     #[cfg(windows)]
     Isolated(crate::windows::IsolatedProcess),
+    #[cfg(windows)]
+    PublicRead(crate::windows::NetworkRead),
 }
 
 impl ShellLaunch {
@@ -154,6 +156,8 @@ impl ShellLaunch {
             Self::Command(command) => command.preflight(),
             #[cfg(windows)]
             Self::Isolated(_) => Ok(()), // Checked against the pinned snapshot on the owner thread.
+            #[cfg(windows)]
+            Self::PublicRead(_) => Ok(()), // Parsed before escalation, resolved after approval.
         }
     }
 
@@ -162,6 +166,8 @@ impl ShellLaunch {
             Self::Command(command) => &command.program,
             #[cfg(windows)]
             Self::Isolated(_) => "cmd.exe (isolated)",
+            #[cfg(windows)]
+            Self::PublicRead(_) => "reviewed HTTPS read",
         }
     }
 }

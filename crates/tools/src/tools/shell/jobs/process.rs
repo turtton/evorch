@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+#[cfg(any(windows, test))]
+mod network;
+
 #[cfg(windows)]
 enum IsolatedLaunch {
     Ended(Completion),
@@ -104,6 +107,11 @@ pub(super) async fn run_pipe(
             .map_err(|error| job.launch_failed(&wrapped.program, error))?;
 
             (PipeChild::Command(child), timeout)
+        }
+        #[cfg(windows)]
+        ShellLaunch::PublicRead(plan) => {
+            drop(input);
+            return Ok(network::run(job, plan.into_request(), cancel, timeout).await);
         }
         #[cfg(windows)]
         ShellLaunch::Isolated(plan) => {
@@ -267,6 +275,10 @@ pub(super) async fn run_pty(
                 group,
                 timeout,
             )
+        }
+        #[cfg(windows)]
+        ShellLaunch::PublicRead(_) => {
+            return Err(io_failed("HTTPS reads do not support interactive jobs"));
         }
         #[cfg(windows)]
         ShellLaunch::Isolated(plan) => {

@@ -220,6 +220,17 @@ impl Sandbox for WindowsSandbox {
         }))
     }
 
+    fn with_network_access(&self) -> Result<Arc<dyn Sandbox>, SandboxError> {
+        Ok(Arc::new(NetworkOnly {
+            workspace: self
+                .workspace
+                .as_ref()
+                .map_err(|e| unavailable(e.to_owned()))?
+                .clone(),
+            ledger: self.ledger.clone(),
+        }))
+    }
+
     fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
         if !spec.extra_env.is_empty() {
             return Err(unavailable(
@@ -249,6 +260,59 @@ impl Sandbox for WindowsSandbox {
             cwd,
             command,
             interactive: spec.interactive,
+        }))
+    }
+}
+
+// A network-only request cannot be turned into a raw command or a
+// network-capable token. It runs in the existing reviewed shell job.
+struct NetworkOnly {
+    workspace: Arc<Workspace>,
+    ledger: Option<SpawnLedger>,
+}
+
+pub struct NetworkRead {
+    command: String,
+    request: crate::network::PublicRead,
+    ledger: Option<SpawnLedger>,
+}
+
+impl NetworkRead {
+    pub fn matches_review(&self, command: &str) -> bool {
+        self.command == command
+    }
+
+    pub fn belongs_to(&self, ledger: &SpawnLedger) -> bool {
+        self.ledger
+            .as_ref()
+            .is_none_or(|owner| owner.same_instance(ledger))
+    }
+
+    pub fn into_request(self) -> crate::network::PublicRead {
+        self.request
+    }
+}
+
+impl Sandbox for NetworkOnly {
+    fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, SandboxError> {
+        Err(unavailable(
+            "Windows network-only access cannot launch a process",
+        ))
+    }
+
+    fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
+        if spec.interactive || !spec.extra_env.is_empty() {
+            return Err(unavailable(
+                "HTTPS reads cannot use a terminal or environment overrides",
+            ));
+        }
+        // Preserve normal directory selection rules. The request itself
+        // never receives a path or opens any host/project file.
+        directory::Directory::shell(&self.workspace, spec.cwd.as_deref())?;
+        Ok(ShellLaunch::PublicRead(NetworkRead {
+            request: crate::network::PublicRead::parse(&spec.script)?,
+            command: spec.script,
+            ledger: self.ledger.clone(),
         }))
     }
 }

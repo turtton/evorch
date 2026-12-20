@@ -8,6 +8,8 @@ mod directory;
 mod executable;
 #[path = "windows_shell/lsp.rs"]
 mod lsp;
+#[path = "windows_shell/network.rs"]
+mod network;
 #[path = "windows_shell/video.rs"]
 mod video;
 
@@ -196,6 +198,7 @@ Write-Output"#;
     isolated_terminals(&shell, &ledger, &review).await;
     directory::selected_subtree_only(&project, &ledger).await;
     executable::run_nested_project_tool(&shell, &ledger, &project).await;
+    network::approval_does_not_authorize_a_process(&project).await;
     let commands = review.0.lock().unwrap();
     let last = commands.len() - 1;
     assert!(commands[last - 2].starts_with("# Windows PowerShell -NoProfile (interactive ConPTY)"));
