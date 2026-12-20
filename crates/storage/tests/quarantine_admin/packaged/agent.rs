@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use std::{fs, time::SystemTime};
 use workspace_state::{ProjectId, SidebarState, TrustState};
 
+#[path = "agent/replay.rs"]
+mod replay;
+
 const MODEL: &str = "mock-model";
 const ANSWER: &str = "Packaged agent finished.";
 const FILE: &str = "src/example.rs";
@@ -96,9 +99,18 @@ fn verify_wire(
         .into_iter()
         .filter(|r| r.method == "POST")
         .collect();
-    assert_eq!(requests.len(), expected.len() + 1);
     assert_eq!(mock.remaining_scripts(), 0);
-    for request in &requests {
+    verify_loop(&requests, marker, prompt, expected)
+}
+
+fn verify_loop(
+    requests: &[mock_openai::RecordedRequest],
+    marker: &str,
+    prompt: &str,
+    expected: &[Call],
+) -> Vec<String> {
+    assert_eq!(requests.len(), expected.len() + 1);
+    for request in requests {
         assert_eq!(request.path, "/v1/chat/completions");
         assert_eq!(request.body["model"], MODEL);
     }
@@ -163,24 +175,31 @@ fn verify_usage(config: &Path, requests: usize) {
         background, 0,
         "packaged fixture must not start a learning job"
     );
+    let rows = usage(&db);
+    assert_eq!(rows[0].2, 0);
+    assert_reuse(&rows, requests);
+}
+
+fn usage(db: &rusqlite::Connection) -> Vec<(String, u64, u64)> {
     let mut stmt = db.prepare(
         "SELECT run_id, input_tokens, cache_read_tokens FROM usage_requests WHERE model=?1 AND status='ok' ORDER BY at_ns, rowid"
     ).unwrap();
-    let rows = stmt
-        .query_map([MODEL], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u64>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    stmt.query_map([MODEL], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u64>(1)?,
+            row.get::<_, u64>(2)?,
+        ))
+    })
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap()
+}
+
+fn assert_reuse(rows: &[(String, u64, u64)], requests: usize) {
     assert_eq!(rows.len(), requests, "{rows:?}");
     assert!(!rows[0].0.is_empty());
-    assert!(rows[0].1 > 0);
-    assert_eq!(rows[0].2, 0);
+    assert!(rows[0].1 > rows[0].2);
     for pair in rows.windows(2) {
         assert_eq!(pair[0].0, pair[1].0);
         assert!(pair[1].1 > pair[0].1);
@@ -197,6 +216,22 @@ async fn run_agent(
     marker: &str,
     calls: &[Call],
 ) -> Vec<String> {
+    let responses = agent_turn(calls);
+    let mock =
+        StreamingMockOpenAi::spawn_with_prompt_cache_models(responses, vec![MODEL.to_owned()]);
+    configure(desktop, project, &mock.base_url(), role);
+    let mut server = desktop.command("evorch-core");
+    server.env("EVORCH_TEST_KEY", "offline-test-key");
+    let core = desktop.start(server).await;
+    let output = record(desktop, project, role, prompt).await;
+    desktop.stop(core).await;
+    assert_eq!(output, ANSWER);
+    let results = verify_wire(&mock, marker, prompt, calls);
+    verify_usage(desktop.config, calls.len() + 1);
+    results
+}
+
+fn agent_turn(calls: &[Call]) -> Vec<ScriptedResponse> {
     let mut responses: Vec<_> = calls
         .iter()
         .map(|call| {
@@ -211,12 +246,10 @@ async fn run_agent(
         })
         .collect();
     responses.push(ScriptedResponse::text_stream("done", MODEL, [ANSWER]));
-    let mock =
-        StreamingMockOpenAi::spawn_with_prompt_cache_models(responses, vec![MODEL.to_owned()]);
-    configure(desktop, project, &mock.base_url(), role);
-    let mut server = desktop.command("evorch-core");
-    server.env("EVORCH_TEST_KEY", "offline-test-key");
-    let core = desktop.start(server).await;
+    responses
+}
+
+async fn record(desktop: &Desktop<'_>, project: &Path, role: &str, prompt: &str) -> String {
     let output = timeout(
         Duration::from_secs(60),
         desktop
@@ -228,17 +261,16 @@ async fn run_agent(
             .output(),
     )
     .await;
-    desktop.stop(core).await;
     let output = output.expect("packaged agent run timed out").unwrap();
     assert!(
         output.status.success(),
         "CLI: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), ANSWER);
-    let results = verify_wire(&mock, marker, prompt, calls);
-    verify_usage(desktop.config, calls.len() + 1);
-    results
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
 }
 
 fn sentinel(root: &Path) -> String {
@@ -306,7 +338,7 @@ async fn packaged_agent_reads_the_project_and_reuses_the_prompt_prefix() {
 
 // Only synthetic input reaches host Git, before the Core starts. The
 // packaged agent has neither this PATH nor the fixture's Git environment.
-async fn track_source(project: &Path) {
+async fn track_source(project: &Path, commit: bool) {
     #[cfg(windows)]
     let git = {
         let exe = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(r"Git\cmd\git.exe");
@@ -315,12 +347,26 @@ async fn track_source(project: &Path) {
     };
     #[cfg(unix)]
     let git = PathBuf::from("/usr/bin/git");
-    for args in [
+    let mut setup = vec![
         &["init", "--template="][..],
         &["config", "core.autocrlf", "false"],
         &["config", "core.filemode", "false"],
         &["add", "--", FILE],
-    ] {
+    ];
+    if commit {
+        setup.push(&[
+            "-c",
+            "user.name=Workspace",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "initial",
+        ]);
+    }
+    for args in setup {
         let mut command = Command::new(&git);
         command.env_clear();
         #[cfg(windows)]
@@ -366,7 +412,7 @@ async fn packaged_worker_edits_source_and_verifies_the_git_patch() {
     let marker = sentinel(root.path());
     fs::create_dir(project.join("src")).unwrap();
     fs::write(project.join(FILE), format!("// {marker}\n{OLD}\n")).unwrap();
-    track_source(&project).await;
+    track_source(&project, false).await;
     let index = project.join(".git/index");
     let before = fs::read(&index).unwrap();
     let results = run_agent(

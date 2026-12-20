@@ -89,7 +89,8 @@ if ($TestWorker -or $TestRecovery) {
                 $recovery = $test[0].executable
                 $suite = & $recovery --ignored --list
                 if ($LASTEXITCODE -or !($suite -match 'packaged_agent_reads_the_project_and_reuses_the_prompt_prefix: test') -or
-                    !($suite -match 'packaged_worker_edits_source_and_verifies_the_git_patch: test')) {
+                    !($suite -match 'packaged_worker_edits_source_and_verifies_the_git_patch: test') -or
+                    !($suite -match 'packaged_core_replays_a_captured_thread_and_verifies_both_arms: test')) {
                     throw 'The packaged agent integration test is missing'
                 }
                 & $recovery --include-ignored --nocapture

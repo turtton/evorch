@@ -200,7 +200,9 @@ Keep the bundled executables unchanged and retain their license files.
 The optional `-TestRecovery` check runs the packaged CLI and Core against
 a local mock provider and isolated databases. It checks that an agent can
 read a project file through the isolated shell and that its next request
-reuses the previous input. It also verifies that a discard requires confirmation,
+reuses the previous input. It also compares two replays of one captured
+thread, checks the verification results and provider request sequence,
+and tests missing workers and verifiers. It verifies that a discard requires confirmation,
 that blocked operations stay blocked and that a second cold start preserves
 one discard and its audit record.
 
@@ -215,7 +217,7 @@ The build script binds Core and the other clients to the SHA-256 of each
 packaged worker. If signing executables, sign `evorch-js-worker.exe` and
 `evorch-git-worker.exe` before computing their digests and building clients.
 Keep matching versions together. Windows rejects runtime worker overrides.
-A plain Cargo build without those digests leaves `run_js` and `git_diff`
+A plain Cargo build without those digests leaves `run_js`, `git_diff` and replay measurement
 unavailable.
 
 ## Offline HTML preview
@@ -248,6 +250,48 @@ page contents, blocked navigation, screenshots and profile cleanup. Copy
 the verified `target\renderer-add-on\renderer` directory to `target\release`.
 Omit `-Release` for debug builds. Choose a fresh `-Destination` for each run.
 The desktop can run without this add-on.
+
+## Replay a recorded conversation
+
+Install Git for Windows for all users in Program Files before starting
+a conversation in a local repository. The Core records the start commit,
+working changes and eligible untracked files. Keep that checkout and its
+history available. A directory inside a repository is a valid project root.
+
+Use the workbench evaluation view or run the following command in PowerShell.
+Replace `THREAD_ID` with the recorded thread and supply a candidate TOML file
+that changes an agent setting. This runs the original configuration and the
+candidate once each. Each run can send the recorded task and project content
+to your configured providers and incur charges.
+
+```powershell
+.\evorch.exe eval run --thread THREAD_ID --candidate .\change.toml --repeat 1 --output comparison --no-report --verify 'type example.rs'
+```
+
+Choose a verification command appropriate to the project. Use the same syntax
+as the isolated Windows shell. Verification sees a read-only copy of the
+final project. Both the agent shell and verification receive
+`CARGO_NET_OFFLINE=true`. The verifier gets no input or network access.
+
+The Core builds each replay in a fresh private repository with a local
+origin. Before contacting a provider it checks that the installed Git worker
+can reproduce the recorded tree and that the verifier can be staged. Results
+under `eval\comparison` in the configuration directory include the manifest,
+preflight checks, per-run outcomes and patches. The live checkout is unchanged.
+Use a new output name for another comparison. Use `--keep-workspace` to
+retain the clones. After an interruption, review `evorch.exe eval clean --dry-run`
+before removing retained workspaces.
+
+Use a regular checkout with its own `.git` directory. The recorded commit
+must be available locally. Replays support SHA-1 and SHA-256. The isolated
+worker enforces the file and attribute limits described below for
+`git_diff`. Private snapshots are bounded, including Git objects. An
+unsupported checkout fails preflight. The Windows capture step currently
+refuses configured clean and process filters, including Git LFS, even
+when no file uses the filter.
+
+The installed comparison test runs in debug builds. Release activation
+is pending that test on Windows.
 
 ## Frozen benchmark runs
 
