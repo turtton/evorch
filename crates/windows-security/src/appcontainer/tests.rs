@@ -180,7 +180,8 @@ fn qualify_io() {
     let root = Path::new(&root);
     assert!(std::env::var_os(SECRET).is_some());
     let stage = fixture_for_helper(&root.join("one"));
-    let other = fixture(&root.join("two"));
+    let sibling = Profile::new().unwrap();
+    let other = fixture_with(&root.join("two"), sibling.id);
     let profile = root.join("profile");
     assert_eq!(
         std::env::var_os("USERPROFILE").as_deref(),
@@ -207,7 +208,19 @@ fn qualify_io() {
         &other.workspace.join("input.txt"),
     ]
     .map(|p| p.to_str().unwrap().to_string());
-    let text = fixture::direct(&stage, "io", &args);
+    // A separate live Job, held suspended throughout the test. Both PIDs
+    // are owned by this test and cannot be reused while the checks run.
+    let (peer, output) = start(&other, "exit /b 0");
+    // SAFETY: this test retains the verified process handle through retirement.
+    let peer_id = unsafe { GetProcessId(peer.process.as_raw_handle()) };
+    assert_ne!(peer_id, 0);
+    let mut input = vec![std::process::id().to_string(), peer_id.to_string()];
+    input.extend(args);
+    let text = fixture::direct(&stage, "io", &input);
+    peer.retire().unwrap();
+    drop((peer, output));
+    sibling.close().unwrap();
+    assert!(text.contains("process boundaries checked"), "{text}");
     assert!(text.contains("確認済み"), "{text}");
     assert_eq!(
         fs::read_to_string(stage.scratch.join("output.txt")).unwrap(),

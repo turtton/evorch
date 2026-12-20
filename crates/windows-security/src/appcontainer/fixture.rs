@@ -91,6 +91,9 @@ fn launch(stage: &Stage, mode: &str, args: &[String], policy: process::Children)
     let fixture = install(stage, mode, args);
     let (input, mut write) = io::pipe().unwrap();
     let (read, output) = io::pipe().unwrap();
+    // Only the single-test helper process creates an inheritable marker.
+    // No other spawn in this process can compete for it.
+    let sentinel = (mode == "io").then(|| inheritance_sentinel(stage));
     let began = Instant::now();
     let child = Suspended::in_job(
         stage,
@@ -104,6 +107,12 @@ fn launch(stage: &Stage, mode: &str, args: &[String], policy: process::Children)
     .unwrap();
     drop((input, output));
     child.verify(stage).unwrap();
+    if let Some((file, path)) = sentinel {
+        drop(file);
+        // The primary is still suspended. If the launch inherited the exclusive
+        // handle, the second open would still be blocked.
+        File::open(path).expect("only the explicit streams may be inherited");
+    }
     let drain = drain(read);
     child.resume().unwrap();
     let file = stage.scratch.join("fixture.pid");
@@ -179,6 +188,48 @@ fn launch(stage: &Stage, mode: &str, args: &[String], policy: process::Children)
     assert_eq!(code.unwrap(), 0, "{text}");
     assert!(text.contains("fixture completed"), "{text}");
     text
+}
+
+fn inheritance_sentinel(stage: &Stage) -> (File, PathBuf) {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let path = stage.workspace.parent().unwrap().join("inheritance test");
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert_eq!(File::open(&path).unwrap_err().raw_os_error(), Some(32));
+    // SAFETY: this private fixture owns the file until the suspended launch completes.
+    let ok = unsafe {
+        SetHandleInformation(
+            file.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    };
+    assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    (file, path)
+}
+
+fn check_process_boundary(pid: u32) {
+    assert_ne!(pid, 0);
+    assert_ne!(pid, std::process::id());
+    // Test each permission independently. No memory or handles are read
+    // from either test process, even if a permission is incorrectly granted.
+    for right in [PROCESS_VM_READ, PROCESS_DUP_HANDLE, PROCESS_TERMINATE] {
+        // SAFETY: the parent owns and holds both processes live for this check.
+        let handle = unsafe { OpenProcess(right, 0, pid) };
+        if !handle.is_null() {
+            // SAFETY: successful OpenProcess returns a new owned handle.
+            drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+            panic!("unexpected process access {right:#x}");
+        }
+        assert_eq!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }
 
 fn denied<T>(result: io::Result<T>) {
@@ -283,6 +334,9 @@ fn child() {
     assert_eq!(line.trim_end(), "go");
     match mode {
         "io" => {
+            check_process_boundary(args.next().unwrap().parse().unwrap());
+            check_process_boundary(args.next().unwrap().parse().unwrap());
+            println!("process boundaries checked");
             assert!(env::var_os(SECRET).is_none());
             assert_eq!(temp, Path::new(args.next().unwrap()));
             assert!(env::var_os("USERPROFILE").as_deref() == Some(temp.as_os_str()));
