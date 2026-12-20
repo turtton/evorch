@@ -229,6 +229,12 @@ fn child() {
     let mut args = inputs.lines();
     let mode = args.next().unwrap();
     let temp = PathBuf::from(env::var_os("EVORCH_SCRATCH").expect("synthetic scratch"));
+    if mode == "peer" {
+        denied(fs::read(args.next().unwrap()));
+        denied(File::options().write(true).open("input.txt"));
+        assert_eq!(fs::read_to_string("input.txt").unwrap(), "確認済み");
+        return super::peer::run();
+    }
     if mode == "terminal" {
         use std::io::IsTerminal;
         assert!(io::stdin().is_terminal());

@@ -7,6 +7,8 @@ pub(super) mod fixture;
 mod git;
 #[path = "network_tests.rs"]
 mod network;
+#[path = "peer_tests.rs"]
+mod peer;
 #[path = "pipeline.rs"]
 mod pipeline;
 #[path = "terminal_tests.rs"]
