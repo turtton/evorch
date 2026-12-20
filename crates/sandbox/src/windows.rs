@@ -313,6 +313,9 @@ impl Sandbox for WindowsSandbox {
 
     fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
         let command = parse_shell(spec.script, &spec.extra_env)?;
+        if spec.interactive && command.requires_pipes() {
+            return Err(unavailable("Isolated Git commands require ordinary pipes"));
+        }
         let workspace = self
             .workspace
             .as_ref()
@@ -320,7 +323,7 @@ impl Sandbox for WindowsSandbox {
         let cwd = directory::Directory::shell(workspace, spec.cwd.as_deref())?;
         if command.requires_project() && !matches!(cwd, directory::Directory::Project(_)) {
             return Err(unavailable(
-                "Isolated project executables and search commands require a project working directory",
+                "Isolated project executables, Git and search commands require a project working directory",
             ));
         }
         Ok(ShellLaunch::Isolated(IsolatedProcess {

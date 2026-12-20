@@ -540,3 +540,43 @@ fn isolated_diff_matches_git_for_auto_text_and_overlapping_root_rules() {
         assert_eq!(f.worker("", None, true), expected);
     }
 }
+
+#[test]
+fn isolated_git_shell_diff_and_list_match_nearest_repository_without_writes() {
+    if !requested() {
+        return;
+    }
+    let f = Fixture::new();
+    let path = |name: &str| f.workspace.join(name);
+    let query = |cwd: &str, cmd: &str| f.execute(cwd, Invocation::parse(cmd.into()).unwrap(), true);
+    for name in [
+        "root",
+        "sub folder/例.txt",
+        "sub folder/some text",
+        "sub folder/deleted",
+    ] {
+        fs::write(path(name), b"before\r\n").unwrap();
+    }
+    f.git(&["add", "."]);
+    fs::write(path("root"), b"also shown from subfolder\r\n").unwrap();
+    fs::write(path("sub folder/例.txt"), b"after\r\n").unwrap();
+    fs::remove_file(path("sub folder/deleted")).unwrap();
+    fs::write(path("sub folder/untracked"), b"do not list").unwrap();
+    for quote in ["true", "false"] {
+        f.git(&["config", "core.quotepath", quote]);
+        let all = f.git(&["diff"]);
+        let listed = f.git(&["-C", "sub folder", "ls-files"]);
+        assert!(String::from_utf8_lossy(&all).contains("also shown from subfolder"));
+        assert!(String::from_utf8_lossy(&listed).contains("deleted"));
+        let index = fs::read(path(".git/index")).unwrap();
+        assert_eq!(query("sub folder", "git diff"), all);
+        assert_eq!(query("sub folder", "git ls-files"), listed);
+        assert_eq!(fs::read(path(".git/index")).unwrap(), index);
+        assert_eq!(fs::read(path("sub folder/例.txt")).unwrap(), b"after\r\n");
+        assert!(!path(".git/index.lock").exists());
+    }
+    f.git(&["-C", "sub folder", "init", "--template="]);
+    f.git(&["-C", "sub folder", "add", "untracked"]);
+    assert_eq!(query("sub folder", "git ls-files"), b"untracked\n");
+    assert!(query("sub folder", "git diff").is_empty());
+}

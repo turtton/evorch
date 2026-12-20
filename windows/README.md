@@ -343,6 +343,11 @@ for diagnosis and use a new output directory.
   Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
   Git for Windows line endings unless the repository sets `core.autocrlf`.
   Each object or working file and the entire patch must fit in 16 MiB.
+* Run `git diff` or `git ls-files` as a single isolated command with no
+  flags, pipes or terminal. Both use the same pinned worker. The former
+  shows unstaged changes in the nearest project repository. The latter
+  lists tracked names relative to the current directory, including paths
+  deleted from the working tree. Neither command writes the index.
 * The default isolated shell accepts one line of Windows `cmd.exe`
   builtins, including `type` and `set`. The commands `dir` and `dir /b`
   list files and directories by name without querying the volume root.

@@ -237,3 +237,4 @@
 | #1954 | Yes | 1 | 0 | 0 | unavailable | Git index object formats in the isolated diff worker (F3). B approved. R2 verified Git's case-sensitive object format values. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Shared Git attribute matching and CRLF conversion for isolated diffs and replay (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Bound decoded names in the v4 Git index reader used by diff and replay (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
+| #1954 | Yes | 0 | 0 | 0 | unavailable | Project-only shell queries with the pinned Git worker (F1, F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |

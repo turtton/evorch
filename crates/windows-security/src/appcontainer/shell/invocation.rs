@@ -38,7 +38,7 @@ struct Command(Kind);
 
 pub(in crate::appcontainer) struct Pinned {
     pub first: Stage,
-    pub verifier: bool,
+    pub requires_pipes: bool,
     pub tail: Vec<Stage>,
 }
 
@@ -117,6 +117,9 @@ impl Invocation {
         }
         let producer = producer.trim_matches([' ', '\t']);
         let first = Command::parse(producer.to_owned(), false)?;
+        if matches!(first.0, Kind::Git(_)) {
+            return Err(invalid());
+        }
         if matches!(first.0, Kind::Script(_)) {
             let (name, args) = split_name(producer);
             if !["echo", "type", "dir"]
@@ -265,12 +268,17 @@ impl Invocation {
             .any(|item| matches!(item.0, Kind::Search(..)))
     }
 
-    /// Keep explicit project binaries and bundled search commands out
+    /// A verifier or Git worker uses only its typed pipe protocol.
+    pub fn requires_pipes(&self) -> bool {
+        matches!(self.first.0, Kind::Verifier(_) | Kind::Git(_))
+    }
+
+    /// Keep project binaries, Git and bundled search commands out
     /// of attachment and external read grants, even in a pipeline.
     pub fn requires_project(&self) -> bool {
         matches!(
             self.first.0,
-            Kind::WorkspaceExecutable { .. } | Kind::Verifier(_)
+            Kind::WorkspaceExecutable { .. } | Kind::Verifier(_) | Kind::Git(_)
         ) || self.uses_search()
     }
 
@@ -324,7 +332,7 @@ impl Invocation {
     ) -> io::Result<Pinned> {
         stage.cargo_offline = self.cargo_offline;
         Ok(Pinned {
-            verifier: matches!(self.first.0, Kind::Verifier(_)),
+            requires_pipes: self.requires_pipes(),
             first: self.first.pin(stage, workspace, 0, check)?,
             tail: self
                 .tail
@@ -449,6 +457,21 @@ impl Command {
             }));
         }
         let (name, rest) = split_name(text);
+        if name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe") {
+            // This is a closed set of operations. No argument from the
+            // command line is forwarded to the worker or to a host Git.
+            let operation = match rest.trim_matches([' ', '\t']) {
+                "diff" if !filter => git::Operation::Diff(None),
+                "ls-files" if !filter => git::Operation::ListFiles,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "isolated Git accepts git diff and git ls-files as standalone commands",
+                    ));
+                }
+            };
+            return Ok(Self(Kind::Git(operation)));
+        }
         if let Some(tool) = Search::resolve(name) {
             let args = tool.arguments(&literal_arguments(rest)?, filter)?;
             return Ok(Self(Kind::Search(tool, args)));
@@ -569,6 +592,32 @@ fn literal_arguments(mut text: &str) -> io::Result<Vec<OsString>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_shell_commands_are_read_only_project_operations() {
+        for script in ["git diff", "git ls-files", "  GIT.EXE\tls-files  "] {
+            let mut invocation = Invocation::parse(script.into()).unwrap();
+            assert!(invocation.requires_project() && invocation.requires_pipes());
+            invocation.allow_project_edits();
+            assert!(!invocation.edit_data);
+            assert!(matches!(invocation.first.0, Kind::Git(_)));
+        }
+        for script in [
+            "git diff > patch",
+            "git diff -- path",
+            "git diff || echo bad",
+            "git diff | sort",
+            "echo x | git ls-files",
+            "git ls-files && type secret",
+            "git -c core.pager=helper diff",
+            "git --measure-replay",
+            "git --list-files",
+            "git.exe update-index",
+            "git %COMMAND%",
+        ] {
+            assert!(Invocation::parse(script.into()).is_err(), "{script}");
+        }
+    }
 
     #[test]
     fn explicit_project_executable_requires_exact_components_and_whole_literal_arguments() {

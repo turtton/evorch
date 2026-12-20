@@ -70,14 +70,7 @@ impl Patch {
         if new.as_deref() == Some(old) {
             return Ok(());
         }
-        let label = |prefix| {
-            let path = format!("{prefix}/{}", entry.path);
-            if settings.quote_path {
-                gix_quote::ansi_c::quote(path.as_str().into()).to_string()
-            } else {
-                path
-            }
-        };
+        let label = |prefix| settings.quote(&format!("{prefix}/{}", entry.path));
         let a = label("a");
         let b = label("b");
         writeln!(self, "diff --git {a} {b}")?;

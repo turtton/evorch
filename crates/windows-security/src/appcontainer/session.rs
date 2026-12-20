@@ -151,10 +151,10 @@ impl Session {
         else {
             return Err(denied());
         };
-        if command.verifier || !command.tail.is_empty() || command.first.input.is_some() {
+        if command.requires_pipes || !command.tail.is_empty() || command.first.input.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Windows verifiers, pipelines and file input require ordinary pipes",
+                "Windows verifiers, Git, pipelines and file input require ordinary pipes",
             ));
         }
         let stage = &project.stage;

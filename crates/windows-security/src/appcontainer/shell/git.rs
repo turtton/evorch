@@ -7,12 +7,20 @@ pub(super) use repository::resolve;
 
 pub(super) enum Operation {
     Diff(Option<String>),
+    ListFiles,
     Measure(crate::measurement::Baseline),
 }
 impl Operation {
     pub(super) fn prepare(self, stage: &stage::Stage) -> io::Result<Vec<OsString>> {
         match self {
             Self::Diff(path) => repository::prepare(stage, path.as_deref()),
+            Self::ListFiles => {
+                // Derive the cwd relative to the *nearest* repository in
+                // the immutable project, using the same checks as git_diff.
+                let mut args = repository::prepare(stage, Some("."))?;
+                args.insert(0, "--list-files".into());
+                Ok(args)
+            }
             Self::Measure(baseline) => {
                 let root = stage.workspace.join("source");
                 if root != stage.cwd {

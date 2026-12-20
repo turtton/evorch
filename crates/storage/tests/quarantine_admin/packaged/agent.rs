@@ -437,12 +437,39 @@ async fn packaged_worker_edits_source_and_verifies_the_git_patch() {
                 name: "git_diff",
                 args: json!({"path":FILE}),
             },
+            #[cfg(windows)]
+            Call {
+                id: "call-shell-diff",
+                name: "shell",
+                args: json!({"command":"git diff"}),
+            },
+            #[cfg(windows)]
+            Call {
+                id: "call-shell-files",
+                name: "shell",
+                args: json!({"command":"git ls-files","cwd":"src"}),
+            },
         ],
     )
     .await;
     let read = &results[0];
     assert!(read.contains(&marker) && read.contains(OLD), "read: {read}");
-    for diff in &results[1..] {
+    #[cfg(windows)]
+    {
+        assert!(
+            results[3].contains("exit_code: 0") && results[3].contains(&format!("-{OLD}\n+{NEW}")),
+            "{}",
+            results[3]
+        );
+        assert!(
+            results[4].contains("exit_code: 0")
+                && results[4].contains("example.rs")
+                && !results[4].contains(FILE),
+            "{}",
+            results[4]
+        );
+    }
+    for diff in &results[1..3] {
         assert!(diff.contains(&format!("-{OLD}\n+{NEW}")), "change: {diff}");
     }
     let patch = &results[2];

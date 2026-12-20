@@ -90,7 +90,12 @@ fn objects(git: &Path, hash: gix_hash::Kind) -> io::Result<gix_odb::Handle> {
     )
 }
 
-fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
+enum Query<'a> {
+    Diff(Option<&'a str>),
+    ListFiles(&'a str),
+}
+
+fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
     let settings = repository::validate(&git)?;
     let index = git.join("index");
@@ -99,12 +104,30 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
     }
     let data = read(&index, 64 << 20)?;
     let entries = index::parse(&data, settings.format)?;
+    let mut patch = patch::Patch::default();
+    let filter = match operation {
+        Query::Diff(path) => path,
+        Query::ListFiles(cwd) => {
+            let prefix = if cwd == "." {
+                String::new()
+            } else {
+                format!("{cwd}/")
+            };
+            // The validated index is already in Git's byte order. A
+            // deleted worktree file remains tracked until removed there.
+            for entry in entries {
+                if let Some(name) = entry.path.strip_prefix(&prefix) {
+                    writeln!(patch, "{}", settings.quote(name))?;
+                }
+            }
+            return Ok(patch.0);
+        }
+    };
     let store = objects(&git, settings.format)?;
     let mut directories = Directories::default();
     let mut attributes =
         attributes::Attributes::load(root, &mut directories, &entries, &store, &settings)?;
     let mut buf = Vec::new();
-    let mut patch = patch::Patch::default();
     let mut remaining = 512usize << 20;
     for entry in entries {
         if let Some(path) = filter
@@ -149,7 +172,12 @@ pub fn run() -> io::Result<()> {
             .lock()
             .write_all(&measure::run(&root, baseline)?);
     }
-    let root = PathBuf::from(first);
+    let list = first == "--list-files";
+    let root = PathBuf::from(if list {
+        args.next().ok_or_else(unsupported)?
+    } else {
+        first
+    });
     let filter = args
         .next()
         .map(|s| s.into_string().map_err(|_| unsupported()))
@@ -157,6 +185,11 @@ pub fn run() -> io::Result<()> {
     if !root.is_absolute() || args.next().is_some() {
         return Err(unsupported());
     }
-    let output = patch(&root, filter.as_deref())?;
+    let operation = if list {
+        Query::ListFiles(filter.as_deref().ok_or_else(unsupported)?)
+    } else {
+        Query::Diff(filter.as_deref())
+    };
+    let output = query(&root, operation)?;
     io::stdout().lock().write_all(&output)
 }

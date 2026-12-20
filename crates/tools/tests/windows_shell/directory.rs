@@ -25,8 +25,10 @@ pub(super) async fn selected_subtree_only(project: &Path, ledger: &SpawnLedger) 
     assert!(shell.execute(read.clone()).await.is_err());
     paths.set(vec![root]);
     for cwd in [&selected, attachment.path()] {
-        let attempt = json!({"command":r".\input.exe", "cwd":cwd});
-        assert!(shell.execute(attempt).await.is_err());
+        for command in [r".\input.exe", "git diff", "git ls-files"] {
+            let attempt = json!({"command":command, "cwd":cwd});
+            assert!(shell.execute(attempt).await.is_err());
+        }
     }
     assert_eq!(ledger.child_stats().registered, before);
     let output = shell.execute(read.clone()).await.unwrap();

@@ -224,6 +224,15 @@ async fn isolated_pipes(
     use std::fs;
     let approvals = review.0.lock().unwrap().len();
     let calls = ledger.child_stats().registered;
+    for command in ["git diff", "git ls-files"] {
+        assert!(
+            shell
+                .execute(json!({"command":command,"interactive":true}))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(ledger.child_stats().registered, calls);
     let subdir = project.join("日本語");
     fs::create_dir(&subdir).unwrap();
     fs::write(subdir.join("source.txt"), "隔離した読み取り").unwrap();

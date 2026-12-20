@@ -39,6 +39,14 @@ fn boolean(value: &str) -> io::Result<bool> {
 }
 
 impl Settings {
+    pub(super) fn quote(&self, path: &str) -> String {
+        if self.quote_path {
+            gix_quote::ansi_c::quote(path.into()).to_string()
+        } else {
+            path.to_owned()
+        }
+    }
+
     /// Only accept the simple config subset whose section boundaries
     /// we understand. Includes, line continuations and external content
     /// filters could give the same staged bytes a different meaning.
