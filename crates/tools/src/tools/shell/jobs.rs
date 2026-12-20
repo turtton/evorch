@@ -312,7 +312,7 @@ impl JobRegistry {
                 if jobs.len() >= MAX_RETAINED {
                     let removable = jobs
                         .iter()
-                        .filter(|(_, job)| job.can_forget())
+                        .filter(|(_, job)| job.can_evict())
                         .map(|(id, _)| id.clone())
                         .min();
                     if let Some(id) = removable {
@@ -490,9 +490,10 @@ impl JobRegistry {
             .by_handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // An unknown teardown must remain visible to the run's final snapshot.
-        // Successful synchronous calls retain their existing immediate removal.
-        if job.can_forget() {
+        // Pre-launch failure is safe to drain, but it cannot supply the
+        // supervisor receipt required by scratch snapshots. Keep the
+        // terminal record visible until normal release or capacity eviction.
+        if job.teardown.load(std::sync::atomic::Ordering::Acquire) {
             jobs.remove(&job.id);
             handles.remove(&job.handle);
         }
@@ -1093,9 +1094,10 @@ impl Job {
             .teardown = Teardown::Confirmed;
     }
 
-    // A failed preflight can be discarded after observation. Only an actual
-    // teardown proof can mint the receipt on the opaque job identity.
-    fn can_forget(&self) -> bool {
+    // Only under capacity pressure may an observed, known pre-launch
+    // failure be evicted without a teardown receipt. An uncertain
+    // retirement is never a candidate.
+    fn can_evict(&self) -> bool {
         let state = self
             .state
             .lock()

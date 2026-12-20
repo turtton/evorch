@@ -838,15 +838,15 @@ async fn only_observed_terminal_jobs_with_a_known_outcome_can_be_evicted() {
         let (registry, job, _input) = fixture();
         let identity = registry.snapshots("owner").pop().unwrap().identity;
         job.state.lock().unwrap().teardown = teardown;
-        assert!(!job.can_forget());
+        assert!(!job.can_evict());
         job.complete(Completion {
             status: "failed",
             exit_code: None,
             error: Some("failure".into()),
         });
-        assert!(!job.can_forget());
+        assert!(!job.can_evict());
         job.state.lock().unwrap().observed = true;
-        assert_eq!(job.can_forget(), teardown != Teardown::Unconfirmed);
+        assert_eq!(job.can_evict(), teardown != Teardown::Unconfirmed);
         assert_eq!(
             identity.teardown_confirmed(),
             teardown == Teardown::Confirmed
