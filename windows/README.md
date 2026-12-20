@@ -240,7 +240,17 @@ The desktop can run without this add-on.
   `tools.shell` in JavaScript. For example, run `type README.md` from the
   project root. A command can redirect temporary output to
   `"%EVORCH_SCRATCH%\result.txt"`. This directory is private to one job.
-  Use the file tools to edit project files.
+* In a writable project, a successful isolated command can change one
+  existing ordinary `.txt`, `.md`, `.csv` or `.tsv` file up to 4 MiB.
+  For example, `echo done>>notes.txt` appends a line. The job edits a
+  private copy. Core checks the original identity and contents, confirms
+  process and profile cleanup, then commits once using Transactional NTFS.
+  If a stop or timeout wins before commit, the original stays unchanged.
+  A late stop cannot undo an admitted commit. Multiple changed files,
+  concurrent host edits and changed access declarations prevent publication.
+  At most 4,096 files and 64 MiB qualify per snapshot. Hidden paths, agent
+  instructions, build manifests, external directories, thread attachments
+  and scratch-only roles stay protected. Use the file tools for other edits.
 * For searching, sorting and comparing files, use the system copies of
   `findstr`, `sort` and `fc`. Pass literal arguments and put double quotes
   around a whole argument containing spaces. Expansion, redirection and
@@ -250,7 +260,7 @@ The desktop can run without this add-on.
   spelling and case of each component. Arguments follow the literal rules
   above. Only the verified private copy runs. Its adjacent libraries are
   inside the same isolation boundary. Programs that need child processes,
-  a writable project, or the host's search path will fail. External allowed
+  unrestricted project writes, or the host's search path will fail. External allowed
   directories and attachments cannot supply executables.
 * Pipe output from a project program, `type`, `dir`, `echo` or a supported
   utility through up to three

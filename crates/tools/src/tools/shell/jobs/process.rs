@@ -33,7 +33,7 @@ async fn launch_isolated(
     let end = timeout.map(|value| std::time::Instant::now() + value);
     let launched = plan
         .with_shell_cpu(cpu)
-        .spawn(job.ledger.as_ref(), cancel.clone(), end, job.synchronous)
+        .spawn_supervised(job.ledger.as_ref(), cancel.clone(), end, job.synchronous)
         .await;
     let child = match launched {
         Ok(child) => child,
@@ -61,6 +61,73 @@ async fn launch_isolated(
         Box::new(child),
         end.map(|at| at.saturating_duration_since(std::time::Instant::now())),
     ))
+}
+
+// When a stop races the final transaction, only the owner's receipt can
+// say whether an authorized change reached the workspace.
+#[cfg(windows)]
+fn after_edit(
+    outcome: Option<sandbox::windows::EditOutcome>,
+    receipt: Result<(), ToolError>,
+    streams: Result<Completion, ToolError>,
+) -> Result<Completion, ToolError> {
+    use sandbox::windows::EditOutcome;
+    // An uncertain commit must never be hidden by a secondary I/O error.
+    receipt?;
+    let completion = streams.map_err(|error| {
+        if outcome == Some(EditOutcome::Committed) {
+            io_failed(format!(
+                "project edit committed, stream handling failed ({error})"
+            ))
+        } else {
+            error
+        }
+    })?;
+    Ok(match outcome {
+        Some(EditOutcome::Committed) => Completion {
+            status: "completed",
+            exit_code: Some(0),
+            error: None,
+        },
+        Some(EditOutcome::TimedOut) => Completion {
+            status: "timed_out",
+            exit_code: None,
+            error: Some("timed out before applying the project edit".into()),
+        },
+        Some(EditOutcome::Cancelled) if completion.status != "timed_out" => Completion {
+            status: "cancelled",
+            exit_code: None,
+            error: None,
+        },
+        _ => completion,
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn final_edit_receipt_precedes_late_stop_or_drain_failure() {
+    use sandbox::windows::EditOutcome;
+    let drain = || Err(io_failed("lost stream"));
+    let receipt = Err(io_failed("project edit outcome unknown"));
+    let error = after_edit(None, receipt, drain()).err().unwrap();
+    assert!(error.to_string().contains("project edit outcome unknown"));
+    let committed = || Some(EditOutcome::Committed);
+    let error = after_edit(committed(), Ok(()), drain()).err().unwrap();
+    assert!(error.to_string().contains("project edit committed"));
+    assert!(error.to_string().contains("lost stream"));
+    for status in ["timed_out", "cancelled"] {
+        let stopped = Completion {
+            status,
+            exit_code: None,
+            error: None,
+        };
+        let done = after_edit(committed(), Ok(()), Ok(stopped.clone())).unwrap();
+        assert_eq!((done.status, done.exit_code), ("completed", Some(0)));
+        assert_eq!(
+            after_edit(None, Ok(()), Ok(stopped)).unwrap().status,
+            status
+        );
+    }
 }
 
 pub(super) async fn run_pipe(
@@ -136,6 +203,10 @@ pub(super) async fn run_pipe(
     let result = async {
         let mut stdout = stdout.ok_or_else(|| io_failed("missing stdout"))?;
         let mut stderr = stderr.ok_or_else(|| io_failed("missing stderr"))?;
+        #[cfg(windows)]
+        if let PipeChild::Isolated(child) = &mut child {
+            child.acknowledge_setup();
+        }
         let timer = deadline(remaining);
         tokio::pin!(timer);
         let mut out = [0u8; 8192];
@@ -182,12 +253,17 @@ pub(super) async fn run_pipe(
     }.await;
     let reaped = child.kill_and_wait().await;
     #[cfg(windows)]
-    if let PipeChild::Isolated(child) = &child
-        && child.retirement_confirmed()
-    {
-        // Report any file cleanup error without stranding the run's drain.
-        job.confirm_teardown();
-        job.mark_exited();
+    if let PipeChild::Isolated(child) = &child {
+        if child.retirement_confirmed() {
+            // Report any file cleanup error without stranding the run's drain.
+            job.confirm_teardown();
+            job.mark_exited();
+        }
+        return after_edit(
+            child.edit_outcome(),
+            reaped.map(|_| ()).map_err(io_failed),
+            result,
+        );
     }
     reaped.map_err(io_failed)?;
     job.mark_exited();
@@ -337,6 +413,10 @@ pub(super) async fn run_pty(
         }
         Ok(())
     });
+    #[cfg(windows)]
+    if let PtyWait::Isolated(child) = &mut waiting {
+        child.acknowledge_setup();
+    }
     let timer = deadline(remaining);
     tokio::pin!(timer);
     let mut reaped = false;
@@ -369,9 +449,21 @@ pub(super) async fn run_pty(
         wait_error = waiting.wait(job).await.err();
     }
     let read_result = reader_task.await;
-    writer.finish().await.map_err(io_failed)?;
-    killed.map_err(io_failed)?;
-    read_result.map_err(io_failed)??;
+    let streams = writer
+        .finish()
+        .await
+        .map_err(io_failed)
+        .and(killed.map_err(io_failed))
+        .and(read_result.map_err(io_failed).and_then(|result| result));
+    #[cfg(windows)]
+    if let PtyWait::Isolated(child) = &waiting {
+        return after_edit(
+            child.edit_outcome(),
+            wait_error.map_or(Ok(()), Err),
+            streams.map(|()| completion),
+        );
+    }
+    streams?;
     if let Some(error) = wait_error {
         return Err(error);
     }

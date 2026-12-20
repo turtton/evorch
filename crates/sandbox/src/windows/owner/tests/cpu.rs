@@ -2,7 +2,11 @@ use super::*;
 use crate::ShellCpuBudget;
 use std::{
     num::NonZeroU32,
-    sync::{Mutex, atomic::AtomicUsize, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 #[tokio::test]

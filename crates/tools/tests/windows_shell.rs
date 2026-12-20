@@ -4,6 +4,8 @@
 mod checker;
 #[path = "windows_shell/directory.rs"]
 mod directory;
+#[path = "windows_shell/edits.rs"]
+mod edits;
 #[path = "windows_shell/executable.rs"]
 mod executable;
 #[path = "windows_shell/lsp.rs"]
@@ -55,7 +57,8 @@ async fn isolated_pipes_and_approved_host_scripts_have_distinct_authority() {
     let project = root.path().join("試行 with spaces");
     std::fs::create_dir(&project).unwrap();
     let ledger = SpawnLedger::new();
-    let policy = platform::detect_owned(SandboxConfig::new(project.clone()), &ledger).unwrap();
+    let read_only = sandbox::SandboxBoundary::new(project.clone()).scratch_only_writes();
+    let policy = platform::detect_owned(SandboxConfig::from_boundary(read_only), &ledger).unwrap();
     let shell = Shell::new(policy)
         .with_spawn_ledger(ledger.clone())
         .with_default_cwd(project.clone());
@@ -198,6 +201,7 @@ Write-Output"#;
     isolated_terminals(&shell, &ledger, &review).await;
     directory::selected_subtree_only(&project, &ledger).await;
     executable::run_nested_project_tool(&shell, &ledger, &project).await;
+    edits::supervised_shell_edits(&project, &ledger).await;
     network::approval_does_not_authorize_a_process(&project).await;
     let commands = review.0.lock().unwrap();
     let last = commands.len() - 1;

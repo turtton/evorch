@@ -1,4 +1,4 @@
-//! Select a single read-only source using the common mount precedence.
+//! Select a project or a single read-only source using the common mount precedence.
 //! Never import an external grant's siblings or expose the host path to a job.
 use super::{Object, Workspace, unavailable};
 use crate::{LivePaths, SandboxError, SnapshotRegion, upload::normalized_root};
@@ -60,9 +60,22 @@ pub(super) struct Request {
 }
 
 #[derive(Debug)]
-struct Generation {
+pub(super) struct Generation {
     paths: LivePaths,
     expected: Arc<[PathBuf]>,
+}
+
+impl Generation {
+    pub(super) fn capture(workspace: &Workspace) -> Option<Self> {
+        workspace.boundary.allowed().map(|a| Self {
+            paths: a.paths.clone(),
+            expected: a.paths.get(),
+        })
+    }
+
+    pub(super) fn hold(&self) -> io::Result<RwLockReadGuard<'_, Arc<[PathBuf]>>> {
+        self.paths.hold(&self.expected)
+    }
 }
 
 impl Directory {
@@ -74,10 +87,7 @@ impl Directory {
             || unavailable("cwd must be in the selected workspace or an allowed local directory");
         let path = cwd.ok_or_else(rejected)?;
         let boundary = &workspace.boundary;
-        let generation = boundary.allowed().map(|a| Generation {
-            paths: a.paths.clone(),
-            expected: a.paths.get(),
-        });
+        let generation = Generation::capture(workspace);
         // Cheap lexical rejection only. Selection and every filesystem
         // operation, including validation of a private root, run on the owner.
         let allowed = generation
@@ -112,7 +122,7 @@ impl Request {
         view.host_home = None;
         view.scratch = None;
         if let Some(g) = &self.generation {
-            drop(g.paths.hold(&g.expected)?);
+            drop(g.hold()?);
             view.allowed.as_mut().ok_or_else(denied)?.paths = LivePaths::new(g.expected.to_vec());
         }
         // Walk the original, lexically admitted path without following links.
@@ -165,10 +175,7 @@ pub(super) struct External {
 
 impl External {
     pub(super) fn hold(&self) -> io::Result<Option<RwLockReadGuard<'_, Arc<[PathBuf]>>>> {
-        self.generation
-            .as_ref()
-            .map(|g| g.paths.hold(&g.expected))
-            .transpose()
+        self.generation.as_ref().map(Generation::hold).transpose()
     }
 
     pub(super) fn validate(&self, workspace: &Workspace) -> io::Result<()> {

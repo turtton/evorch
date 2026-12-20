@@ -1,5 +1,6 @@
 //! One ledger-owned blocking worker per Job. No file copy, Win32 wait or
 //! package cleanup on the async executor, including cancellation and Drop.
+mod edits;
 use super::{
     IsolatedProcess,
     directory::{Directory, External},
@@ -9,15 +10,14 @@ use crate::{
     ledger::{Admission, ChildEntry, ChildKind, SpawnError},
     owned::{OwnedGroup, OwnedPtyMaster},
 };
+pub use edits::EditOutcome;
+use edits::{Control, Permit};
 use std::{
     io,
     mem::ManuallyDrop,
     os::windows::{io::OwnedHandle, process::ExitStatusExt},
     process::ExitStatus,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -25,7 +25,7 @@ use tokio::{
     sync::{Semaphore, oneshot, watch},
 };
 use windows_security::{
-    appcontainer::Session,
+    appcontainer::{PendingEdit, Session},
     job::{Host, IssueCommand, Pipes, ProcessGroup, Retired},
 };
 
@@ -72,7 +72,8 @@ struct Launch {
     deadline: Option<Instant>,
     ready: Option<Ready>,
     done: Done,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Control>,
+    permit: Option<Permit>,
 }
 
 impl IsolatedProcess {
@@ -92,6 +93,31 @@ impl IsolatedProcess {
         deadline: Option<Instant>,
         synchronous: bool,
     ) -> io::Result<Child> {
+        self.launch(job_ledger, cancel, deadline, synchronous, false)
+            .await
+    }
+
+    /// Only the shell supervisor can acknowledge a working stream setup.
+    /// An unacknowledged launch can never publish an edit.
+    pub async fn spawn_supervised(
+        self,
+        job_ledger: Option<&SpawnLedger>,
+        cancel: watch::Receiver<bool>,
+        deadline: Option<Instant>,
+        synchronous: bool,
+    ) -> io::Result<Child> {
+        self.launch(job_ledger, cancel, deadline, synchronous, true)
+            .await
+    }
+
+    async fn launch(
+        self,
+        job_ledger: Option<&SpawnLedger>,
+        cancel: watch::Receiver<bool>,
+        deadline: Option<Instant>,
+        synchronous: bool,
+        supervised: bool,
+    ) -> io::Result<Child> {
         let ledger = match (&self.ledger, job_ledger) {
             (Some(owner), Some(job)) if !owner.same_instance(job) => {
                 return Err(io::Error::other(
@@ -101,7 +127,7 @@ impl IsolatedProcess {
             (Some(owner), _) | (None, Some(owner)) => owner.clone(),
             (None, None) => return Err(io::Error::other("Isolated jobs require a spawn ledger")),
         };
-        Request::Isolated(self)
+        Request::Isolated(Box::new(self), supervised)
             .spawn(ledger, cancel, deadline, synchronous)
             .await
     }
@@ -135,7 +161,7 @@ pub async fn issue_cli(
 }
 
 enum Request {
-    Isolated(IsolatedProcess),
+    Isolated(Box<IsolatedProcess>, bool),
     Issue(IssueCommand),
     Resolver(Vec<String>),
 }
@@ -150,7 +176,7 @@ impl Request {
     ) -> io::Result<Child> {
         let issue = matches!(self, Self::Issue(_));
         let (name, join, slot) = match self {
-            Self::Isolated(_) => (
+            Self::Isolated(..) => (
                 "windows-isolation",
                 "windows-isolation-join",
                 Some(
@@ -164,9 +190,11 @@ impl Request {
         };
         let (ready, pending) = oneshot::channel();
         let (done, receipt) = oneshot::channel();
-        let stop = Arc::<AtomicBool>::default();
+        let stop = Arc::<Control>::default();
+        let (permit, attached) = Permit::request(&self).unzip();
         let mut launch = Launch {
             stop: stop.clone(),
+            permit,
             ledger: ledger.clone(),
             cancel,
             deadline,
@@ -207,7 +235,7 @@ impl Request {
             .map_err(|_| unconfirmed(io::Error::other("Windows process owner was lost")))??;
         // At this point ResumeThread succeeded. Even a missing pipe
         // cannot prove that an issue was not sent.
-        Child::attach(streams, receipt, synchronous, stop)
+        Child::attach(streams, receipt, synchronous, stop, attached)
             .await
             .map_err(|error| {
                 if issue && !crate::owned::launch_cleanup_unconfirmed(&error) {
@@ -241,13 +269,21 @@ impl Launch {
     fn run(&mut self, plan: Request) -> io::Result<ExitStatus> {
         self.check()?;
         let mut session = match plan {
-            Request::Isolated(shell) => {
+            Request::Isolated(mut shell, _) => {
                 let cpu = match &shell.purpose {
                     super::Purpose::Shell(Some(placement)) => placement.prepare(self.deadline),
                     _ => None,
                 };
                 self.check()?;
                 let _project = shell.workspace.pin()?;
+                if let Some(permit) = &self.permit {
+                    if permit.validate(std::path::Path::new("")).is_ok() {
+                        shell.command.allow_project_edits();
+                    } else {
+                        // A missing grant must never enable a staging write.
+                        self.permit = None;
+                    }
+                }
                 let (cwd, external) = match shell.cwd {
                     Directory::Project(path) => (path, None),
                     Directory::External(request) => {
@@ -299,7 +335,7 @@ impl Launch {
                 }
                 // A stop capability sends an immediate Job kill. If the OS
                 // did not accept it, force the bounded retirement path below.
-                if self.stop.load(Ordering::Acquire) {
+                if self.stop.stopped() {
                     return Ok(ExitStatus::from_raw(1));
                 }
                 match session.wait(Duration::from_secs(1)) {
@@ -308,10 +344,32 @@ impl Launch {
                 }
             }
         });
-        let retired = confirm_retirement(&self.ledger, entry, session.retire())?;
+        let mut edit = Ok(None);
+        let collect = self.permit.is_some() && result.as_ref().is_ok_and(ExitStatus::success);
+        let mut published = Ok(true);
+        let proof = session
+            .retire(collect.then_some(&mut edit))
+            .inspect(|retired| {
+                if retired.cleanup.is_ok()
+                    && let Some(permit) = self.permit.take()
+                {
+                    published = edit.and_then(|pending| match pending {
+                        Some(edit) => permit.publish(
+                            self,
+                            entry.as_ref().ok_or(io::ErrorKind::Interrupted)?,
+                            edit,
+                        ),
+                        None => Ok(true),
+                    });
+                }
+            });
+        let retired = confirm_retirement(&self.ledger, entry, proof)?;
         retired
             .cleanup
             .map_err(|e| io::Error::other(format!("Windows sandbox cleanup failed: {e}")))?;
+        if !published? {
+            return Ok(ExitStatus::from_raw(1));
+        }
         result
     }
 
@@ -320,6 +378,9 @@ impl Launch {
         // Keep both sets of directory handles through every ResumeThread.
         let project = if let Running::Isolated(active) = session {
             let project = active.workspace.pin()?;
+            if let Some(permit) = &self.permit {
+                permit.validate(std::path::Path::new(""))?;
+            }
             if let Some(dir) = &active.external {
                 dir.validate(&active.workspace)?;
             }
@@ -361,7 +422,8 @@ impl Launch {
             Running::Isolated(active) => {
                 active.session.resume_with(|| {
                     let generation = active.external.as_ref().map(External::hold).transpose()?;
-                    Ok((authorize()?, generation))
+                    let write = self.permit.as_ref().map(Permit::hold).transpose()?;
+                    Ok((authorize()?, generation, write))
                 })?;
             }
             Running::Host(kind, host) => {
@@ -408,10 +470,16 @@ impl Running {
             Self::Host(_, host) => host.wait(timeout),
         }
     }
-    fn retire(self) -> io::Result<Retired> {
+    fn retire(self, edit: Option<&mut io::Result<Option<PendingEdit>>>) -> io::Result<Retired> {
         match self {
             Self::Isolated(active) => {
-                let retired = active.session.retire()?;
+                let retired = if let Some(edit) = edit {
+                    let retired = active.session.retire_with_edits()?;
+                    *edit = retired.edit;
+                    retired.process
+                } else {
+                    active.session.retire()?
+                };
                 drop(ManuallyDrop::into_inner(active.staging));
                 Ok(retired)
             }
@@ -447,7 +515,8 @@ fn confirm_retirement(
 /// keeps every resource needed to reap the process even if a task disappears.
 pub struct Child {
     group: OwnedGroup,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Control>,
+    attached: Option<mpsc::Sender<()>>,
     terminal: Option<OwnedPtyMaster>,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
@@ -461,11 +530,13 @@ impl Child {
         streams: Streams,
         done: oneshot::Receiver<io::Result<ExitStatus>>,
         synchronous: bool,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Control>,
+        attached: Option<mpsc::Sender<()>>,
     ) -> io::Result<Self> {
         let mut child = Self {
             group: OwnedGroup::from_isolated(streams.group().clone()),
             stop,
+            attached,
             done,
             outcome: None,
             terminal: None,
@@ -500,6 +571,18 @@ impl Child {
         Ok(child)
     }
 
+    /// Call once after registering the Job and setting up both I/O directions.
+    pub fn acknowledge_setup(&mut self) {
+        if let Some(sender) = self.attached.take() {
+            let _ = sender.send(());
+        }
+    }
+
+    /// Read only after waiting for the owner receipt.
+    pub fn edit_outcome(&self) -> Option<EditOutcome> {
+        self.stop.outcome()
+    }
+
     /// After I/O delivery the owner sends a result only after retirement.
     /// A cleanup failure can accompany a proven retirement. A lost owner,
     /// missing join or failed Job proof always carries Unconfirmed.
@@ -529,6 +612,7 @@ impl Child {
     }
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        drop(self.attached.take());
         if self.outcome.is_none() {
             let result = (&mut self.done).await.unwrap_or_else(|_| {
                 Err(unconfirmed(io::Error::other(
@@ -546,8 +630,7 @@ impl Child {
         }
     }
     pub fn kill(&self) -> io::Result<()> {
-        if self.outcome.is_none() {
-            self.stop.store(true, Ordering::Release);
+        if self.outcome.is_none() && self.stop.stop() {
             self.group.kill()?;
         }
         Ok(())
@@ -561,9 +644,7 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if self.outcome.is_none() {
-            let _ = self.group.kill();
-        }
+        let _ = self.kill();
     }
 }
 

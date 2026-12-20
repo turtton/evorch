@@ -1,5 +1,6 @@
 mod cpu;
 mod directory;
+mod edits;
 
 use super::*;
 use crate::{

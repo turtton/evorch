@@ -14,7 +14,7 @@ use windows_security::{identity, overlap, relative};
 mod directory;
 mod owner;
 pub(crate) use owner::Unconfirmed;
-pub use owner::{Child, issue_cli, restart_resolver};
+pub use owner::{Child, EditOutcome, issue_cli, restart_resolver};
 
 type Object = (u64, u64);
 

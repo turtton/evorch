@@ -240,6 +240,22 @@ impl ChildEntry {
         self.id
     }
 
+    /// Serialize a Windows edit decision with per-child and global stops.
+    /// Hold this only for a state transition, never while doing file I/O.
+    #[cfg(windows)]
+    pub(crate) fn admit_publication(&self) -> std::io::Result<impl Drop + '_> {
+        let inner = self.inner.as_ref().ok_or(std::io::ErrorKind::Interrupted)?;
+        let table = locked(&inner.children);
+        if table
+            .live
+            .get(&self.id)
+            .is_none_or(|entry| entry.stop_requested)
+        {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(table)
+    }
+
     /// The owner reaped the leader: remove the child from the ledger.
     pub fn reaped(mut self) {
         if let Some(inner) = self.inner.take() {

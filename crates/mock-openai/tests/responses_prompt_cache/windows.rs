@@ -43,7 +43,8 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     std::fs::create_dir(&extra).unwrap();
     let extra = extra.canonicalize().unwrap();
     std::fs::write(extra.join("marker.txt"), "stable-input-extra\r\n").unwrap();
-    let paths = sandbox::LivePaths::default();
+    // An explicit read-only declaration protects even an overlapping project.
+    let paths = sandbox::LivePaths::new(vec![project.clone()]);
     let boundary = sandbox::SandboxBoundary::new(project.clone())
         .with_allowed(paths.clone(), sandbox::PathAccess::ReadOnly);
     let policy =
@@ -101,7 +102,23 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             "shell",
             [json!({"command":"type marker.txt","cwd":extra}).to_string()],
         ),
-        ScriptedResponse::text_stream("resp-7", "m", ["Done."]),
+        ScriptedResponse::tool_call(
+            "resp-7",
+            "m",
+            0,
+            "call-7",
+            "shell",
+            [r#"{"command":"echo stable-input-new>>marker.txt&&type marker.txt"}"#],
+        ),
+        ScriptedResponse::tool_call(
+            "resp-8",
+            "m",
+            0,
+            "call-8",
+            "shell",
+            [r#"{"command":"type marker.txt"}"#],
+        ),
+        ScriptedResponse::text_stream("resp-9", "m", ["Done."]),
     ]);
     let client = OpenAiClient::new(OpenAiConfig {
         base_url: server.base_url(),
@@ -116,10 +133,10 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         }],
     }];
     let mut previous = 0;
-    for step in 0..7 {
+    for step in 0..9 {
         match step {
             5 => paths.set(vec![extra.clone()]),
-            6 => paths.set(vec![]),
+            1 | 6 => paths.set(vec![]),
             _ => (),
         }
         let response = client
@@ -129,7 +146,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(response.usage.cache_read_tokens, previous);
         assert!(response.usage.input_tokens > previous);
         previous = response.usage.input_tokens;
-        if step == 6 {
+        if step == 8 {
             assert_eq!(response.finish_reason, FinishReason::Stop);
             break;
         }
@@ -140,6 +157,18 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(name, "shell");
         let result = shell.execute(input.clone()).await.unwrap();
         assert_eq!(result.is_error, step == 0, "{}", result.content);
+        if step < 6 {
+            assert_eq!(
+                std::fs::read(project.join("marker.txt")).unwrap(),
+                b"stable-input\r\n"
+            );
+        } else {
+            assert!(
+                result.content.contains("stable-input-new"),
+                "{}",
+                result.content
+            );
+        }
         if step == 5 {
             assert!(result.content.contains("stable-input-extra"));
         }
@@ -160,7 +189,17 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         });
     }
     let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 9);
+    assert!(
+        !requests[6].body["input"]
+            .to_string()
+            .contains("stable-input-new")
+    );
+    assert!(
+        requests[8].body["input"]
+            .to_string()
+            .contains("stable-input-new")
+    );
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::Codex, &pair[0].body, &pair[1].body).unwrap();
     }
@@ -176,6 +215,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     assert!(description("shell").contains("cmd.exe"));
     for name in ["run_js", "shell"] {
         assert!(description(name).contains("thread attachment directory"));
+        assert!(description(name).contains("one existing"));
     }
     assert!(
         requests[6].body["input"]
@@ -192,7 +232,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     );
     assert_eq!(
         std::fs::read_to_string(project.join("marker.txt")).unwrap(),
-        "stable-input\r\n"
+        "stable-input\r\nstable-input-new\r\n"
     );
-    assert_eq!(ledger.child_stats().reaped, 6);
+    assert_eq!(ledger.child_stats().reaped, 8);
 }
