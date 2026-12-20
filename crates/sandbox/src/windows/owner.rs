@@ -343,7 +343,7 @@ impl Launch {
                     _ => None,
                 };
                 self.check()?;
-                let project = shell.pin_project()?;
+                let _project = shell.pin_project()?;
                 if let Some(permit) = &self.permit {
                     if permit.validate(std::path::Path::new("")).is_ok() {
                         shell.command.allow_project_edits();
