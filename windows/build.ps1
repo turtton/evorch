@@ -21,19 +21,22 @@ $env:EVORCH_WINDOWS_JS_SHA256 = (Get-FileHash -Algorithm SHA256 $worker).Hash
 cargo build @flags -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
 if ($LASTEXITCODE) { throw 'Desktop build failed' }
 if ($TestWorker) {
-    # Copy the harness beside the actual packaged worker for this test.
+    # Use the same private installation layout as smoke.ps1. Hosted runners
+    # may grant other users write access to the checkout drive.
     $artifacts = cargo test @flags -p tools --test windows_js --no-run --message-format=json-render-diagnostics
     if ($LASTEXITCODE) { throw 'Windows JS test build failed' }
     $test = @($artifacts | ForEach-Object { $_ | ConvertFrom-Json } |
         Where-Object { $_.target.name -eq 'windows_js' -and $_.executable })
     if ($test.Count -ne 1) { throw 'Expected one Windows JS test binary' }
-    $harness = "target/$profileName/windows_js-$([guid]::NewGuid()).exe"
-    Copy-Item $test[0].executable $harness
+    $install = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA "evorch-js-$([guid]::NewGuid())")
+    $harness = Join-Path $install.FullName 'windows_js.exe'
     try {
+        Copy-Item $test[0].executable $harness
+        Copy-Item $worker $install.FullName
         $env:EVORCH_TEST_JS_REQUIRED = "1"
         & $harness --nocapture
         if ($LASTEXITCODE) { throw 'Windows JS worker test failed' }
     } finally {
-        Remove-Item -LiteralPath $harness
+        Remove-Item -LiteralPath $install.FullName -Recurse -Force
     }
 }
