@@ -27,9 +27,9 @@ pub struct BwrapSandbox {
     config: SandboxConfig,
     scratch: PathBuf,
     _owned_scratch: Option<Arc<crate::scratch::Scratch>>,
-    /// The probe showed this bubblewrap cannot bind a descriptor. Only Linux
-    /// probes; elsewhere no launch passes descriptors at all.
-    fd_binds_refused: bool,
+    /// Why this bubblewrap cannot bind a descriptor, when its probe showed so.
+    /// Only Linux probes; elsewhere no launch passes descriptors at all.
+    fd_binds_refused: Option<String>,
 }
 
 impl BwrapSandbox {
@@ -41,8 +41,7 @@ impl BwrapSandbox {
         program: &Path,
         config: SandboxConfig,
     ) -> Result<Self, SandboxError> {
-        probe(program)?;
-        let fd_binds_refused = !binds_descriptors(program, None);
+        let fd_binds_refused = probe_with_fd_binds(program, None)?;
         Self::from_probed_program(program, config, fd_binds_refused)
     }
 
@@ -51,15 +50,14 @@ impl BwrapSandbox {
         ledger: &crate::SpawnLedger,
     ) -> Result<Self, SandboxError> {
         let program = automatic_program()?;
-        probe_owned(&program, Some(ledger))?;
-        let fd_binds_refused = !binds_descriptors(&program, Some(ledger));
+        let fd_binds_refused = probe_with_fd_binds(&program, Some(ledger))?;
         Self::from_probed_program(&program, config, fd_binds_refused)
     }
 
     fn from_probed_program(
         program: &Path,
         config: SandboxConfig,
-        fd_binds_refused: bool,
+        fd_binds_refused: Option<String>,
     ) -> Result<Self, SandboxError> {
         let unavailable = |error: std::io::Error| SandboxError::Unavailable {
             detail: format!("/var/tmp の作業領域を作成できません: {error}"),
@@ -108,10 +106,20 @@ impl BwrapSandbox {
     /// bubblewrap by pathname, which it would resolve again: `pin` opens it
     /// without following any link, once per source, and every mount of that
     /// source binds the same descriptor, each mount in a slot of its own. A
-    /// source replaced by a link after it was pinned therefore redirects none of its mounts. A
-    /// source that no longer opens that way is left out where leaving it out
-    /// only withholds access; where it is a read-only mount over a writable
-    /// one, leaving it out would widen access, and wrapping fails.
+    /// source replaced by a link after it was pinned therefore redirects none
+    /// of its mounts.
+    ///
+    /// A mount inside one bound from a descriptor, whose source is the matching
+    /// path inside that source, is opened through that descriptor too: the
+    /// command sees that path through the descriptor, so this mount covers the
+    /// same file even after the outer source was renamed away and replaced.
+    /// When the path does not exist there, nothing is left to cover and the
+    /// mount is omitted.
+    ///
+    /// An automatic cache whose source does not exist is omitted together with
+    /// its projections. Any other source that cannot be opened is left out
+    /// where that only withholds access; where it is a read-only mount over a
+    /// writable one, leaving it out would widen access, and wrapping fails.
     fn argv_with_pins(
         &self,
         spec: &CommandSpec,
@@ -119,63 +127,92 @@ impl BwrapSandbox {
         pin: &mut dyn FnMut(&Path) -> std::io::Result<std::os::fd::OwnedFd>,
     ) -> Result<(Vec<String>, InheritedFds), SandboxError> {
         use crate::boundary::PathAccess;
+        struct Emitted<'a> {
+            mount: &'a BoundaryMount,
+            fd: Option<Arc<std::os::fd::OwnedFd>>,
+        }
         let mut args = vec!["--die-with-parent".to_owned()];
         let mut fds = Vec::new();
         let mut pinned = std::collections::HashMap::new();
-        let mut writable = Vec::<&Path>::new();
+        let mut emitted = Vec::<Emitted>::new();
         if self.config.isolate_processes {
             args.push("--unshare-pid".to_owned());
         }
         let boundary = &self.config.boundary;
-        for mount in mounts.iter().filter(|m| !m.cache || m.host.exists()) {
-            if mount.fixed_root {
+        for mount in mounts {
+            let restricts = mount.access == PathAccess::ReadOnly
+                && emitted.iter().any(|e| {
+                    e.mount.access == PathAccess::ReadWrite
+                        && mount.sandbox.starts_with(&e.mount.sandbox)
+                });
+            let refuse = |error: &dyn std::fmt::Display| {
+                Err(SandboxError::InvalidSpec {
+                    detail: format!(
+                        "cannot pin {} to bind it read-only at {}: {error}",
+                        mount.host.display(),
+                        mount.sandbox.display()
+                    ),
+                })
+            };
+            let beneath = emitted
+                .iter()
+                .rev()
+                .find(|e| mount.sandbox.starts_with(&e.mount.sandbox))
+                .and_then(|e| {
+                    let parent = e.fd.as_ref()?;
+                    let relative = mount.sandbox.strip_prefix(&e.mount.sandbox).ok()?;
+                    (!relative.as_os_str().is_empty() && mount.host == e.mount.host.join(relative))
+                        .then(|| (Arc::clone(parent), relative.to_owned()))
+                });
+            let fd = if let Some((parent, relative)) = beneath {
+                match pin_beneath(&parent, &relative) {
+                    Ok(fd) => Some(Arc::new(fd)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) if restricts => return refuse(&error),
+                    Err(_) => continue,
+                }
+            } else if mount.cache && !mount.host.exists() {
+                continue;
+            } else if mount.fixed_root {
                 let fd = pinned
                     .entry(mount.host.as_path())
                     .or_insert_with(|| pin(&mount.host).map(Arc::new).map_err(|e| e.to_string()))
                     .clone();
-                let fd = match fd {
-                    Ok(fd) => fd,
-                    Err(error)
-                        if mount.access == PathAccess::ReadOnly
-                            && writable.iter().any(|w| mount.sandbox.starts_with(w)) =>
-                    {
-                        return Err(SandboxError::InvalidSpec {
+                match fd {
+                    Ok(fd) => Some(fd),
+                    Err(error) if restricts => return refuse(&error),
+                    Err(_) => continue,
+                }
+            } else {
+                None
+            };
+            match &fd {
+                Some(fd) => {
+                    if let Some(error) = &self.fd_binds_refused {
+                        return Err(SandboxError::Unavailable {
                             detail: format!(
-                                "cannot pin {} to bind it read-only at {}: {error}",
-                                mount.host.display(),
-                                mount.sandbox.display()
+                                "{} cannot bind a descriptor (--bind-fd/--ro-bind-fd), which {} needs; \
+                                 use a newer bubblewrap, such as the one the flake pins ({error})",
+                                self.program.display(),
+                                mount.host.display()
                             ),
                         });
                     }
-                    Err(_) => continue,
-                };
-                if self.fd_binds_refused {
-                    return Err(SandboxError::Unavailable {
-                        detail: format!(
-                            "{} cannot bind a descriptor (--bind-fd/--ro-bind-fd), which {} needs; \
-                             use a newer bubblewrap, such as the one the flake pins",
-                            self.program.display(),
-                            mount.host.display()
-                        ),
-                    });
+                    let slot = 3 + fds.len();
+                    fds.push(Arc::clone(fd));
+                    args.extend([
+                        mount.fd_flag().to_owned(),
+                        slot.to_string(),
+                        mount.sandbox.to_string_lossy().into_owned(),
+                    ]);
                 }
-                let slot = 3 + fds.len();
-                fds.push(fd);
-                args.extend([
-                    mount.fd_flag().to_owned(),
-                    slot.to_string(),
-                    mount.sandbox.to_string_lossy().into_owned(),
-                ]);
-            } else {
-                args.extend([
+                None => args.extend([
                     mount.flag().to_owned(),
                     mount.host.to_string_lossy().into_owned(),
                     mount.sandbox.to_string_lossy().into_owned(),
-                ]);
+                ]),
             }
-            if mount.access == PathAccess::ReadWrite {
-                writable.push(&mount.sandbox);
-            }
+            emitted.push(Emitted { mount, fd });
         }
         args.extend(["--dev".to_owned(), "/dev".to_owned()]);
         args.extend(["--proc".to_owned(), "/proc".to_owned()]);
@@ -198,37 +235,53 @@ impl BwrapSandbox {
 /// so the descriptor names the source the plan chose or nothing. A final
 /// component that is a link is refused as well.
 fn pin_source(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{Mode, OFlags};
-    use std::path::Component;
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|_| std::io::Error::other("bind source is not a plain absolute path"))?;
+    let root = rustix::fs::open("/", pin_flags().0, rustix::fs::Mode::empty())?;
+    pin_beneath(&root, relative)
+}
+
+/// The open flags of a directory on the way and of the last component.
+fn pin_flags() -> (rustix::fs::OFlags, rustix::fs::OFlags) {
+    use rustix::fs::OFlags;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let (directory, leaf) = (
+    return (
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
     );
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let (directory, leaf) = (
+    return (
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
     );
-    let refused = || std::io::Error::other("bind source is not a plain absolute path");
-    let mut components = path.components();
-    if components.next() != Some(Component::RootDir) {
-        return Err(refused());
-    }
-    let names = components
+}
+
+/// Opens `relative` below the directory `base` the way [`pin_source`] opens a
+/// path below `/`: plain components only, no link followed, a final link refused.
+fn pin_beneath(
+    base: &std::os::fd::OwnedFd,
+    relative: &Path,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::path::Component;
+    let (directory, leaf) = pin_flags();
+    let names = relative
+        .components()
         .map(|component| match component {
             Component::Normal(name) => Ok(name),
-            _ => Err(refused()),
+            _ => Err(std::io::Error::other(
+                "bind source is not a plain absolute path",
+            )),
         })
         .collect::<std::io::Result<Vec<_>>>()?;
-    let mut current = rustix::fs::open("/", directory, Mode::empty())?;
+    let mut current = base.try_clone()?;
     for (index, name) in names.iter().enumerate() {
         let flags = if index + 1 == names.len() {
             leaf
         } else {
             directory
         };
-        current = rustix::fs::openat(&current, *name, flags, Mode::empty())?;
+        current = rustix::fs::openat(&current, *name, flags, rustix::fs::Mode::empty())?;
     }
     if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&current)?.st_mode)
         == rustix::fs::FileType::Symlink
@@ -314,12 +367,8 @@ impl Sandbox for BwrapSandbox {
     }
 }
 
-/// Runs bubblewrap once with the features every sandbox here needs.
-pub(crate) fn probe(program: &Path) -> Result<(), SandboxError> {
-    probe_owned(program, None)
-}
-
-/// [`probe`] whose process is registered in `ledger`, when there is one: once
+/// Runs bubblewrap once with the features every sandbox here needs. Its
+/// process is registered in `ledger`, when there is one: once
 /// the ledger's spawn fence is closed the probe does not start.
 pub(crate) fn probe_owned(
     program: &Path,
@@ -357,19 +406,33 @@ pub(crate) fn probe_owned(
     }
 }
 
-/// Whether `program` binds a source passed as a descriptor (`--ro-bind-fd`),
-/// tried with `/` opened like a pinned source. A bubblewrap without the flag,
-/// or a probe that does not run, counts as unable; mounts that need it then
-/// refuse to wrap instead of falling back to pathnames.
+/// Probes `program` with a descriptor bind (`--ro-bind-fd`) first, so a capable
+/// bubblewrap costs one launch. When that fails, the plain probe decides
+/// whether the sandbox is usable at all; if it is, the result keeps the
+/// descriptor probe's error, and a mount that needs a descriptor refuses to
+/// wrap with it instead of falling back to a pathname.
 ///
-/// Only Linux passes descriptors to a launch, so elsewhere nothing is run.
-fn binds_descriptors(program: &Path, ledger: Option<&crate::SpawnLedger>) -> bool {
+/// Only Linux passes descriptors to a launch, so elsewhere only the plain probe runs.
+fn probe_with_fd_binds(
+    program: &Path,
+    ledger: Option<&crate::SpawnLedger>,
+) -> Result<Option<String>, SandboxError> {
     if !cfg!(target_os = "linux") {
-        return true;
+        probe_owned(program, ledger)?;
+        return Ok(None);
     }
-    let Ok(root) = pin_source(Path::new("/")) else {
-        return false;
-    };
+    match probe_fd_binds(program, ledger) {
+        Ok(()) => Ok(None),
+        Err(fd_error) => {
+            probe_owned(program, ledger)?;
+            Ok(Some(fd_error))
+        }
+    }
+}
+
+/// The plain probe's features plus `/` bound from a descriptor opened like a pinned source.
+fn probe_fd_binds(program: &Path, ledger: Option<&crate::SpawnLedger>) -> Result<(), String> {
+    let root = pin_source(Path::new("/")).map_err(|error| error.to_string())?;
     let mut command = crate::owned::OwnedCommand::new(program);
     command
         .args([
@@ -391,7 +454,18 @@ fn binds_descriptors(program: &Path, ledger: Option<&crate::SpawnLedger>) -> boo
         &mut command,
     )
     .and_then(|session| session.output(None))
-    .is_ok_and(|output| output.status.success())
+    .map_err(|error| error.to_string())
+    .and_then(|output| {
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the descriptor-bind probe ended with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    })
 }
 
 /// The bubblewrap that [`BwrapSandbox::detect`] and [`BwrapSandbox::detect_owned`] find on their
@@ -476,7 +550,7 @@ mod tests {
             config,
             scratch: owned.path().to_path_buf(),
             _owned_scratch: Some(owned),
-            fd_binds_refused: false,
+            fd_binds_refused: None,
         }
     }
 
@@ -834,7 +908,7 @@ mod tests {
             program: PathBuf::from("bwrap"),
             scratch: scratch.path().to_path_buf(),
             _owned_scratch: None,
-            fd_binds_refused: false,
+            fd_binds_refused: None,
             config,
         };
         let argv = sandbox.build_argv(&spec(None)).unwrap();
@@ -912,7 +986,7 @@ mod tests {
             program: PathBuf::from("bwrap"),
             scratch: path.clone(),
             _owned_scratch: None,
-            fd_binds_refused: false,
+            fd_binds_refused: None,
             config,
         };
         let wrapped = sandbox.wrap(spec(None)).unwrap();
@@ -1096,7 +1170,7 @@ mod tests {
             program: PathBuf::from("bwrap"),
             scratch: scratch.path().to_path_buf(),
             _owned_scratch: None,
-            fd_binds_refused: false,
+            fd_binds_refused: None,
             config: SandboxConfig::from_boundary(boundary),
         };
         let argv = sandbox.build_argv(&spec(None)).unwrap();
@@ -1292,6 +1366,101 @@ mod tests {
         );
     }
 
+    // Given: a writable source pinned at a destination and a read-only child mounted by pathname
+    // inside it / When: the source is renamed away and replaced by an empty directory right after
+    // it is pinned / Then: the child is still bound read-only, from the original source's child,
+    // so it does not turn writable through the pinned parent.
+    #[test]
+    fn a_child_inside_a_pinned_source_is_opened_through_that_source() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (source, moved, scratch) = (
+            root.join("cargo/registry/src"),
+            root.join("moved"),
+            root.join("scratch"),
+        );
+        let locked = source.join("locked");
+        for dir in [&locked, &scratch] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let destination = "/tmp/home/.cargo/registry/src";
+        let child = BoundaryMount {
+            fixed_root: false,
+            ..fixed(
+                &locked,
+                "/tmp/home/.cargo/registry/src/locked",
+                PathAccess::ReadOnly,
+            )
+        };
+        let mounts = [
+            scratch_mount(&scratch),
+            fixed(&source, destination, PathAccess::ReadWrite),
+            child,
+        ];
+        let sandbox = sandbox(SandboxConfig::new(root.join("project")));
+        let (args, fds) = sandbox
+            .argv_with_pins(&spec(None), &mounts, &mut |path| {
+                let fd = pin_source(path)?;
+                std::fs::rename(&source, &moved).unwrap();
+                std::fs::create_dir(&source).unwrap();
+                Ok(fd)
+            })
+            .unwrap();
+
+        let bind = args
+            .windows(3)
+            .find(|a| a[2] == "/tmp/home/.cargo/registry/src/locked")
+            .expect("the child is still bound");
+        assert_eq!(bind[0], "--ro-bind-fd", "{args:?}");
+        let stat = rustix::fs::fstat(&*fds.0[bind[1].parse::<usize>().unwrap() - 3]).unwrap();
+        let original = std::fs::metadata(moved.join("locked")).unwrap();
+        assert_eq!(
+            (stat.st_dev as u64, stat.st_ino as u64),
+            (original.dev(), original.ino())
+        );
+    }
+
+    // Given: a read-only custom CARGO_HOME inside an allowed HOME subtree, with one cache present
+    // and the others absent / When: wrapping / Then: the absent caches and their projections are
+    // omitted together and the wrap succeeds, while the present cache is still bound read-only.
+    #[test]
+    fn absent_cache_families_are_omitted_instead_of_failing_the_wrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let shared = home.join("shared");
+        let cargo = shared.join("cargo");
+        std::fs::create_dir_all(cargo.join("registry/src")).unwrap();
+        let mut boundary = SandboxBoundary::new(root.join("project"))
+            .cargo_cache(&cargo)
+            .with_allowed(LivePaths::new(vec![shared.clone()]), PathAccess::ReadOnly);
+        boundary.host_home = Some(home.clone());
+        boundary.rustup_home = None;
+        let sandbox = sandbox(SandboxConfig::from_boundary(boundary));
+        let plan = sandbox
+            .config
+            .boundary
+            .mount_plan(Some(&sandbox.scratch), false);
+        assert!(
+            plan.mounts
+                .iter()
+                .any(|m| m.sandbox == Path::new("/tmp/home/.cargo/git/checkouts")),
+            "the plan holds the absent cache"
+        );
+
+        let (args, _) = sandbox.argv_for_mounts(&spec(None), &plan.mounts).unwrap();
+        assert!(
+            !args.iter().any(|arg| arg.contains("git/checkouts")),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|a| a[0] == "--ro-bind-fd" && a[2] == "/tmp/home/.cargo/registry/src"),
+            "{args:?}"
+        );
+    }
+
     // Given: a bubblewrap whose probe could not bind a descriptor / When: wrapping a plan with
     // and without a pinned source / Then: the first fails as unavailable instead of falling back to
     // a pathname, and the second wraps.
@@ -1302,7 +1471,7 @@ mod tests {
         let source = root.join("cache");
         std::fs::create_dir_all(&source).unwrap();
         let mut sandbox = sandbox(SandboxConfig::new(root.join("project")));
-        sandbox.fd_binds_refused = true;
+        sandbox.fd_binds_refused = Some("probe failed".into());
 
         let error = sandbox
             .argv_with_pins(

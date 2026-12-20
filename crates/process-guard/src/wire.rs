@@ -87,12 +87,13 @@ pub fn frame(kind: Kind, payload: &[u8]) -> io::Result<Vec<u8>> {
 #[derive(Default, Debug)]
 pub struct Decoder {
     bytes: Vec<u8>,
-    /// Stream offset of `bytes[0]`.
-    offset: u64,
-    /// Descriptors not yet bound to a frame, each with the stream range of the
-    /// read that carried them. The sender attaches them to the first byte of a
-    /// [`Kind::LaunchFds`] frame, so that read holds the frame's first byte.
-    attached: Vec<(std::ops::Range<u64>, Vec<OwnedFd>)>,
+    /// Frames decoded so far.
+    decoded: u64,
+    /// Descriptors that arrived with the first byte of frame number `.0`, not
+    /// yet decoded. Reads stop at frame boundaries, and descriptors are taken
+    /// only from a read that begins a frame, so they belong to exactly that
+    /// frame, which must be a [`Kind::LaunchFds`] declaring their count.
+    pending: Option<(u64, Vec<OwnedFd>)>,
     /// The descriptors of the one [`Kind::LaunchFds`] frame decoded so far.
     bound: Option<Vec<OwnedFd>>,
     launch_fds_seen: bool,
@@ -125,47 +126,67 @@ impl Decoder {
             return Ok(None);
         }
         let p = self.bytes[16..len + 16].to_vec();
-        let start = self.offset;
         self.bytes.drain(..len + 16);
-        self.offset += (len + 16) as u64;
-        if kind == Kind::LaunchFds {
-            self.bind(start, &p)?;
-        }
-        // A read wholly consumed without a LaunchFds frame starting in it carried
-        // descriptors for some other frame.
-        if self
-            .attached
-            .iter()
-            .any(|(range, _)| range.end <= self.offset)
-        {
-            return Err(invalid("guard descriptors outside LaunchFds"));
+        let number = self.decoded;
+        self.decoded += 1;
+        let fds = match self.pending.take() {
+            Some((frame, fds)) if frame == number => Some(fds),
+            other => {
+                self.pending = other;
+                None
+            }
+        };
+        match (kind, fds) {
+            (Kind::LaunchFds, fds) => self.bind(fds, &p)?,
+            (_, Some(_)) => return Err(invalid("guard descriptors outside LaunchFds")),
+            (_, None) => {}
         }
         Ok(Some((kind, p)))
     }
-    fn bind(&mut self, start: u64, payload: &[u8]) -> io::Result<()> {
+    fn bind(&mut self, fds: Option<Vec<OwnedFd>>, payload: &[u8]) -> io::Result<()> {
         if std::mem::replace(&mut self.launch_fds_seen, true) {
             return Err(invalid("duplicate guard LaunchFds"));
         }
-        let at = self
-            .attached
-            .iter()
-            .position(|(range, _)| range.contains(&start))
-            .ok_or_else(|| invalid("guard LaunchFds without descriptors"))?;
-        let (_, fds) = self.attached.remove(at);
+        let fds = fds.ok_or_else(|| invalid("guard LaunchFds without descriptors"))?;
         if usize::try_from(integer(payload)?).ok() != Some(fds.len()) {
             return Err(invalid("guard descriptor count mismatch"));
         }
         self.bound = Some(fds);
         Ok(())
     }
-    /// Reads available bytes, keeping any `SCM_RIGHTS` descriptors that came
-    /// with them. A truncated or oversized set of descriptors is an error.
+    /// The bytes up to the end of the first frame not yet buffered whole, and
+    /// how many whole frames come before it. Zero bytes of that frame buffered
+    /// means the next read begins it.
+    fn boundary(&self) -> (usize, u64, bool) {
+        let mut at = 0;
+        let mut whole = 0;
+        loop {
+            let rest = self.bytes.len() - at;
+            if rest < 16 {
+                return (16 - rest, whole, rest == 0);
+            }
+            let len = u32::from_le_bytes(self.bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+            if len > FRAME_LIMIT {
+                // next_frame reports the length; read nothing past this header.
+                return (1, whole, false);
+            }
+            if rest < 16 + len {
+                return (16 + len - rest, whole, false);
+            }
+            at += 16 + len;
+            whole += 1;
+        }
+    }
+    /// Reads available bytes, never past the end of the frame being read, and
+    /// keeps `SCM_RIGHTS` descriptors only from a read that begins a frame. A
+    /// truncated, oversized or misplaced set of descriptors is an error.
     pub fn read(&mut self, s: &mut UnixStream) -> io::Result<usize> {
+        let (want, whole, begins_frame) = self.boundary();
         let mut b = [0u8; 8192];
         let mut control: Control = [0; 64];
         let mut iov = libc::iovec {
             iov_base: b.as_mut_ptr().cast(),
-            iov_len: b.len(),
+            iov_len: want.min(b.len()),
         };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
@@ -198,8 +219,10 @@ impl Decoder {
         }
         let n = n as usize;
         if !received.is_empty() {
-            let start = self.offset + self.bytes.len() as u64;
-            self.attached.push((start..start + n as u64, received));
+            if !begins_frame || self.pending.is_some() {
+                return Err(invalid("guard descriptors not at a frame start"));
+            }
+            self.pending = Some((self.decoded + whole, received));
         }
         self.push(&b[..n])?;
         Ok(n)
@@ -210,7 +233,7 @@ impl Decoder {
     }
     /// Whether descriptors arrived that no decoded frame has claimed yet.
     pub fn has_unbound_fds(&self) -> bool {
-        !self.attached.is_empty()
+        self.pending.is_some()
     }
 }
 pub fn poll(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<()> {
@@ -270,7 +293,15 @@ fn send_with_fds(
     fds: &[BorrowedFd<'_>],
     deadline: Option<Instant>,
 ) -> io::Result<()> {
-    let bytes = frame(kind, payload)?;
+    send_bytes_with_fds(s, &frame(kind, payload)?, fds, deadline)
+}
+/// Sends `bytes` with `fds` attached to the first byte.
+fn send_bytes_with_fds(
+    s: &mut UnixStream,
+    bytes: &[u8],
+    fds: &[BorrowedFd<'_>],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     let size = std::mem::size_of_val(fds);
     loop {
         if let Some(d) = deadline
@@ -303,7 +334,7 @@ fn send_with_fds(
         }
         let n = unsafe { libc::sendmsg(s.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
         if n > 0 {
-            return write_from(s, &bytes, n as usize, deadline);
+            return write_from(s, bytes, n as usize, deadline);
         }
         if n == 0 {
             return Err(invalid("guard write zero"));
@@ -601,8 +632,10 @@ mod tests {
         );
     }
 
-    // Given: a LaunchFds frame with no descriptors, with more than it declares, a second one, and
-    // descriptors on a chunk or after End / When: decoded / Then: each sequence is refused.
+    // Given: a bare LaunchFds frame followed by an End that carries descriptors, descriptors split
+    // over the partial reads of one frame, a LaunchFds frame with no descriptors, with more than it
+    // declares, a second one, and descriptors on a chunk or after End / When: decoded / Then: each
+    // sequence is refused.
     #[test]
     fn descriptors_outside_one_matching_launch_fds_frame_are_refused() {
         use std::os::fd::AsFd;
@@ -610,7 +643,24 @@ mod tests {
         let one = [a.as_fd()];
         let two = [a.as_fd(), b.as_fd()];
         type Sender<'a> = Box<dyn Fn(&mut UnixStream) + 'a>;
-        let cases: [(&str, Sender); 5] = [
+        let many = vec![a.as_fd(); 30];
+        let cases: [(&str, Sender); 7] = [
+            (
+                // Without frame-bounded reads Linux may return both frames in one read.
+                "without descriptors",
+                Box::new(|s| {
+                    send(s, Kind::LaunchFds, &1u32.to_le_bytes(), None).unwrap();
+                    send_with_fds(s, Kind::LaunchEnd, &[], &one, None).unwrap();
+                }),
+            ),
+            (
+                "not at a frame start",
+                Box::new(|s| {
+                    let bytes = frame(Kind::LaunchFds, &60u32.to_le_bytes()).unwrap();
+                    send_bytes_with_fds(s, &bytes[..8], &many, None).unwrap();
+                    send_bytes_with_fds(s, &bytes[8..], &many, None).unwrap();
+                }),
+            ),
             (
                 "without descriptors",
                 Box::new(|s| send(s, Kind::LaunchFds, &1u32.to_le_bytes(), None).unwrap()),

@@ -1,45 +1,85 @@
 //! A writable bind whose source the plan resolved is pinned by descriptor (`--bind-fd`), so a
-//! source swapped for a link after the command was wrapped cannot redirect it.
+//! source swapped for a link, or renamed away, after the command was wrapped cannot redirect it.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use sandbox::owned::OwnedSession;
 use sandbox::{
     BwrapSandbox, CommandSpec, LivePaths, PathAccess, Sandbox, SandboxBoundary, SandboxConfig,
+    WrappedCommand,
 };
 
 const FIXTURE: &str = "EVORCH_BWRAP_PINNED_FIXTURE";
+
+/// In the test process: runs the test `name` again in a child whose HOME and CARGO_HOME are a
+/// fixture, and returns `None`. In that child: returns the fixture root. Only the child gets the
+/// fixture HOME; the test process keeps its environment.
+fn fixture_root(name: &str) -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        return Some(PathBuf::from(root));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(FIXTURE, &root)
+        .env("HOME", &home)
+        .env("CARGO_HOME", home.join("shared/cargo"))
+        .env("RUSTUP_HOME", home.join(".rustup"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    None
+}
+
+/// Wraps `script` for `boundary`, with the sandbox that owns the scratch the command binds, or
+/// `None` when bubblewrap is unavailable here. A bubblewrap that cannot bind descriptors refuses
+/// this wrap as unavailable. With `EVORCH_REQUIRE_BWRAP` set, unavailable fails the test.
+fn wrap(boundary: SandboxBoundary, script: &str) -> Option<(WrappedCommand, BwrapSandbox)> {
+    let spec = CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: None,
+        extra_env: Vec::new(),
+    };
+    match BwrapSandbox::detect(SandboxConfig::from_boundary(boundary))
+        .and_then(|sandbox| Ok((sandbox.wrap(spec)?, sandbox)))
+    {
+        Ok(wrapped) => Some(wrapped),
+        Err(error @ sandbox::SandboxError::Unavailable { .. }) => {
+            assert!(
+                std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
+                "EVORCH_REQUIRE_BWRAP: {error}"
+            );
+            eprintln!("SKIP: bwrap unavailable: {error}");
+            None
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn run(wrapped: &WrappedCommand) -> Output {
+    OwnedSession::spawn(&mut wrapped.to_owned_command())
+        .unwrap()
+        .output(None)
+        .unwrap()
+}
 
 // Given: a Cargo cache inside a writable allowed HOME subtree, wrapped while its source was a
 // directory / When: the source is swapped for a link to a directory outside before the command
 // runs / Then: the write through the cache lands in the original source, not outside.
 #[test]
 fn a_cache_source_swapped_after_wrapping_still_binds_the_original() {
-    let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
-        // Only the child gets a fixture HOME; the test process keeps its environment.
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "a_cache_source_swapped_after_wrapping_still_binds_the_original",
-                "--nocapture",
-            ])
-            .env(FIXTURE, &root)
-            .env("HOME", &home)
-            .env("CARGO_HOME", home.join("shared/cargo"))
-            .env("RUSTUP_HOME", home.join(".rustup"))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
-        );
+    let Some(root) = fixture_root("a_cache_source_swapped_after_wrapping_still_binds_the_original")
+    else {
         return;
     };
     let shared = root.join("home/shared");
@@ -51,30 +91,11 @@ fn a_cache_source_swapped_after_wrapping_still_binds_the_original() {
     }
     let boundary = SandboxBoundary::new(project)
         .with_allowed(LivePaths::new(vec![shared]), PathAccess::ReadWrite);
-    let spec = CommandSpec {
-        program: "/bin/sh".into(),
-        args: vec![
-            "-c".into(),
-            "echo pinned > /tmp/home/.cargo/registry/src/written".into(),
-        ],
-        cwd: None,
-        extra_env: Vec::new(),
-    };
-    // A bubblewrap that cannot bind descriptors refuses this wrap as unavailable. The sandbox
-    // owns the scratch the command binds, so it lives until the command has run.
-    let wrapped = BwrapSandbox::detect(SandboxConfig::from_boundary(boundary))
-        .and_then(|sandbox| Ok((sandbox.wrap(spec)?, sandbox)));
-    let (wrapped, _sandbox) = match wrapped {
-        Ok(wrapped) => wrapped,
-        Err(error @ sandbox::SandboxError::Unavailable { .. }) => {
-            assert!(
-                std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
-                "EVORCH_REQUIRE_BWRAP: {error}"
-            );
-            eprintln!("SKIP: bwrap unavailable: {error}");
-            return;
-        }
-        Err(error) => panic!("{error}"),
+    let Some((wrapped, _sandbox)) = wrap(
+        boundary,
+        "echo pinned > /tmp/home/.cargo/registry/src/written",
+    ) else {
+        return;
     };
     assert!(!wrapped.fds.0.is_empty(), "{:?}", wrapped.args);
 
@@ -82,14 +103,54 @@ fn a_cache_source_swapped_after_wrapping_still_binds_the_original() {
     std::fs::rename(&source, &moved).unwrap();
     std::os::unix::fs::symlink(&outside, &source).unwrap();
 
-    let output = OwnedSession::spawn(&mut wrapped.to_owned_command())
-        .unwrap()
-        .output(None)
-        .unwrap();
+    let output = run(&wrapped);
     assert!(output.status.success(), "{output:?}");
     assert!(!outside.join("written").exists());
     assert_eq!(
         std::fs::read_to_string(Path::new(&moved).join("written")).unwrap(),
         "pinned\n"
     );
+}
+
+// Given: a writable Cargo cache with a read-only child region, wrapped while both were in place /
+// When: the cache source is renamed out of the allowed subtree and replaced by an empty directory
+// before the command runs / Then: the command still writes beside the child in the original
+// source, but cannot write into the child, which stays read-only.
+#[test]
+fn a_read_only_child_stays_read_only_after_its_writable_parent_is_renamed_away() {
+    let Some(root) =
+        fixture_root("a_read_only_child_stays_read_only_after_its_writable_parent_is_renamed_away")
+    else {
+        return;
+    };
+    let shared = root.join("home/shared");
+    let source = shared.join("cargo/registry/src");
+    let locked = source.join("locked");
+    let project = root.join("project");
+    for dir in [&locked, &project] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let boundary = SandboxBoundary::new(project)
+        .with_allowed(LivePaths::new(vec![shared]), PathAccess::ReadWrite)
+        .read_only(&locked);
+    let Some((wrapped, _sandbox)) = wrap(
+        boundary,
+        "echo beside > /tmp/home/.cargo/registry/src/beside; \
+         if echo inside > /tmp/home/.cargo/registry/src/locked/inside; then exit 9; fi",
+    ) else {
+        return;
+    };
+
+    let moved = root.join("moved");
+    std::fs::rename(&source, &moved).unwrap();
+    std::fs::create_dir(&source).unwrap();
+
+    let output = run(&wrapped);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(moved.join("beside")).unwrap(),
+        "beside\n"
+    );
+    assert!(!moved.join("locked/inside").exists());
+    assert!(!source.join("locked").exists());
 }

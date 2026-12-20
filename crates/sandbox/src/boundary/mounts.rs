@@ -162,8 +162,10 @@ impl SandboxBoundary {
                 ..BoundaryMount::direct(&cache.host, ReadOnly, false)
             };
             if source_cover.is_some() {
+                // Part of the cache family: omitted with the cache when its source is absent.
                 projections.push(BoundaryMount {
                     fixed_root: mount.fixed_root,
+                    cache: true,
                     ..BoundaryMount::alias(&host, &cache.sandbox, access, true)
                 });
                 early.push(mount);
@@ -287,9 +289,11 @@ fn project(
     optional: bool,
 ) -> Option<BoundaryMount> {
     if mirror.host.starts_with(path) {
-        // The alias binds the mirror's own source, so it keeps that source's fixing.
+        // The alias binds the mirror's own source, so it keeps that source's fixing
+        // and its cache family.
         Some(BoundaryMount {
             fixed_root: mirror.fixed_root,
+            cache: mirror.cache,
             ..BoundaryMount::alias(&mirror.host, &mirror.sandbox, access, optional)
         })
     } else {
