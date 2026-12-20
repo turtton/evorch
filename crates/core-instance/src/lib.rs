@@ -187,8 +187,8 @@ impl ConfigIdentity {
             return Err(unsafe_path());
         }
         #[cfg(windows)]
-        if windows_security::identity(&*actual._directory)?
-            != windows_security::identity(&*self._directory)?
+        if windows_security::identity(&actual._directory)?
+            != windows_security::identity(&self._directory)?
         {
             return Err(unsafe_path());
         }

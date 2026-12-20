@@ -22,6 +22,9 @@ use windows_sys::Win32::{
 };
 #[path = "console.rs"]
 mod console;
+#[cfg(test)]
+#[path = "mapping_tests.rs"]
+mod mapping_tests;
 #[path = "ticket.rs"]
 mod ticket;
 #[path = "transfer.rs"]
