@@ -28,8 +28,7 @@ use std::path::{Path, PathBuf};
 use apply_patch::{FileContents, PatchFs, Probe, TargetRole};
 use sandbox::PathAccess;
 use sandbox::pinned::{
-    ChildKind, ResolvedRegions, TargetKind, TargetSelection, create_temp_file, remove_child_file,
-    rename_child, stat_child,
+    ChildKind, ResolvedRegions, TargetKind, TargetSelection, remove_child_file, stat_child,
 };
 
 use crate::file_scope::{
@@ -230,20 +229,13 @@ impl PatchFs for PinnedPatchFs {
     ) -> io::Result<()> {
         let selection = self.changeable(entry)?;
         let held = open_entry_selected(selection)?;
-        let (mut file, temp) = create_temp_file(held.parent())?;
-        let written = (|| {
-            file.write_all(content.as_bytes())?;
-            file.flush()?;
-            if let Some(mode) = mode {
-                file.set_permissions(mode)?;
-            }
-            drop(file);
-            rename_child(held.parent(), &temp, held.name())
-        })();
-        if written.is_err() {
-            let _ = remove_child_file(held.parent(), &temp);
+        let mut file = held.stage()?;
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        if let Some(mode) = mode {
+            file.set_permissions(mode)?;
         }
-        written
+        file.install()
     }
 
     fn remove_file(&mut self, entry: &Path) -> io::Result<()> {

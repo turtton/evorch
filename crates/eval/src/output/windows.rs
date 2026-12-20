@@ -62,15 +62,9 @@ impl PinnedDir {
     }
     fn publish(&self, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
         plain(name)?;
-        let (mut file, partial) = pinned::create_temp_file(&self.fd)?;
-        let written = file.write_all(bytes).and_then(|()| file.flush());
-        drop(file);
-        let result = written.and_then(|()| {
-            relative::rename_with(&self.fd, Path::new(&partial), Path::new(name), replace)
-        });
-        if result.is_err() {
-            let _ = pinned::remove_child_file(&self.fd, &partial);
-        }
-        result
+        let mut file = relative::StagedFile::new(&self.fd)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.install(Path::new(name), replace)
     }
 }

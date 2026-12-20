@@ -73,8 +73,9 @@ jobs:
         shell: pwsh
         run: |
           $receipt = 'final_edit_receipt_precedes_late_stop_or_drain_failure'
-          cargo test --locked -p tools --lib -- $receipt "tools::git_diff::" "shell::jobs::wait_tests::" bounded_capture_retains_tail_and_counts_discarded_bytes checker_passes_replacement_provenance_to_its_returned_warning | Tee-Object -Variable cases
-          if ($LASTEXITCODE -or !($cases -match "$receipt .* ok")) {
+          $scoped = 'scoped_file_tools_publish_the_selected_entry'
+          cargo test --locked -p tools --lib -- $receipt $scoped a_patch_creates_missing_parents_and_new_files_through_the_boundary "tools::git_diff::" "shell::jobs::wait_tests::" bounded_capture_retains_tail_and_counts_discarded_bytes checker_passes_replacement_provenance_to_its_returned_warning | Tee-Object -Variable cases
+          if ($LASTEXITCODE -or !($cases -match "$receipt .* ok") -or !($cases -match "$scoped .* ok")) {
             throw 'Tool receipt and output tests did not pass'
           }
       - name: Test Windows isolation and compare the staged worker against Git for Windows

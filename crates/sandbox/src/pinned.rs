@@ -34,6 +34,9 @@ use rustix::io::Errno;
 
 use crate::boundary::{BoundaryRegion, BoundarySnapshot, PathAccess, RegionIdentity, resolve_root};
 
+mod staged;
+pub use staged::StagedEntry;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

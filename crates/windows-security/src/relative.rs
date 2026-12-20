@@ -404,7 +404,9 @@ mod enumerate;
 pub(crate) use enumerate::enumerate_checked;
 pub use enumerate::enumerate_from_start;
 mod snapshot;
+mod staged;
 pub(crate) use snapshot::{StagedObjects, open_source, require_unnamed_stream};
+pub use staged::StagedFile;
 
 mod transaction;
 pub use transaction::local_ntfs;

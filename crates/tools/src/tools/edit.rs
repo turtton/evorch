@@ -26,7 +26,7 @@ use crate::post_edit::{
 
 use std::path::{Path, PathBuf};
 
-use sandbox::pinned::{TargetSelection, create_temp_file, remove_child_file, rename_child};
+use sandbox::pinned::TargetSelection;
 
 use super::file_diff;
 use crate::error::ToolError;
@@ -702,26 +702,19 @@ pub(super) fn write_pinned(
 ) -> Result<(), ToolError> {
     let held = open_entry_selected(selection)
         .map_err(|error| io_error("一時ファイルの作成に失敗しました", error))?;
-    let (mut file, temp) = create_temp_file(held.parent())
+    let mut file = held
+        .stage()
         .map_err(|error| io_error("一時ファイルの作成に失敗しました", error))?;
-    let staged = (|| {
-        if let Some(mode) = mode {
-            file.set_permissions(mode)
-                .map_err(|error| io_error("ファイル権限の維持に失敗しました", error))?;
-        }
-        file.write_all(content.as_bytes())
-            .map_err(|error| io_error("一時ファイルへの書き込みに失敗しました", error))?;
-        file.flush()
-            .map_err(|error| io_error("一時ファイルのフラッシュに失敗しました", error))
-    })();
-    let replaced = staged.and_then(|()| {
-        rename_child(held.parent(), &temp, held.name())
-            .map_err(|error| io_error("一時ファイルの確定に失敗しました", error))
-    });
-    if replaced.is_err() {
-        let _ = remove_child_file(held.parent(), &temp);
+    if let Some(mode) = mode {
+        file.set_permissions(mode)
+            .map_err(|error| io_error("ファイル権限の維持に失敗しました", error))?;
     }
-    replaced
+    file.write_all(content.as_bytes())
+        .map_err(|error| io_error("一時ファイルへの書き込みに失敗しました", error))?;
+    file.flush()
+        .map_err(|error| io_error("一時ファイルのフラッシュに失敗しました", error))?;
+    file.install()
+        .map_err(|error| io_error("一時ファイルの確定に失敗しました", error))
 }
 
 /// 入出力の失敗を段階名付きの [`ToolError::Io`] へ変換する。

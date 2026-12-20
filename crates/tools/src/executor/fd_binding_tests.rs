@@ -580,6 +580,48 @@ fn patch(body: &str) -> serde_json::Value {
     json!({"input": format!("*** Begin Patch\n{body}\n*** End Patch")})
 }
 
+// Given a writable project boundary and one shared executor, every source
+// write must use the selected entry and leave no partial sibling behind.
+#[tokio::test]
+async fn scoped_file_tools_publish_the_selected_entry() {
+    let fixture = fixture();
+    let executor = bounded_executor(&fixture.project);
+    let relative = "dir/編集 test.rs";
+    let file = fixture.project.join(relative);
+    let before = tree(&fixture.outside);
+    for (tool, args, expected) in [
+        (
+            "write",
+            json!({"path": relative, "content": "first\n"}),
+            "first\n",
+        ),
+        (
+            "edit",
+            json!({"path": relative, "old_string":"first","new_string":"second"}),
+            "second\n",
+        ),
+        (
+            "write",
+            json!({"path": relative, "content": "third\n"}),
+            "third\n",
+        ),
+        (
+            "apply_patch",
+            patch(&format!("*** Update File: {relative}\n@@\n-third\n+fourth")),
+            "fourth\n",
+        ),
+    ] {
+        let result = call(&executor, tool, args).await.unwrap();
+        assert!(!result.is_error, "{tool}: {result:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            4
+        );
+        assert_eq!(tree(&fixture.outside), before);
+    }
+}
+
 // Given: a patch that was planned in full
 // When: a directory it writes into is replaced by a link out of the project before the commit
 // Then: the commit is refused with nothing changed outside, and nothing is reported as written

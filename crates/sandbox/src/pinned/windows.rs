@@ -89,12 +89,6 @@ pub fn create_child_file(
     Ok(file)
 }
 
-pub fn create_temp_file(dir: &File) -> io::Result<(File, OsString)> {
-    let name = OsString::from(format!(".tmp{}", uuid::Uuid::new_v4().simple()));
-    let file = relative::create_new(dir, child(&name)?)?;
-    Ok((file, name))
-}
-
 pub fn remove_child_file(dir: &File, name: &OsStr) -> io::Result<()> {
     relative::remove(dir, child(name)?)
 }
