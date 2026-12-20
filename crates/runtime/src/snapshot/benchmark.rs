@@ -45,6 +45,8 @@ impl SnapshotStore {
         let (files, manifest) = self
             .benchmark_tree(snapshot)?
             .ok_or_else(|| invalid_manifest("missing benchmark directory manifest"))?;
+        #[cfg(windows)]
+        self.validate_restore(&files, &manifest)?;
         // Refresh our private index so Git removes files introduced after capture.
         self.benchmark_git(&["add", "--force", "--all", "--", "."], None)?;
         self.benchmark_git(&["read-tree", "--reset", "-u", files.as_str()], None)?;
@@ -114,6 +116,10 @@ impl SnapshotStore {
                 "unsupported version or unsafe directory path",
             ));
         }
+        #[cfg(windows)]
+        for path in manifest.directories.iter().chain(manifest.modes.keys()) {
+            super::windows::validate_entry(path)?;
+        }
         Ok(Some((files, manifest)))
     }
 
@@ -123,6 +129,10 @@ impl SnapshotStore {
             relative: &Path,
             manifest: &mut WorkspaceManifest,
         ) -> Result<(), SnapshotError> {
+            #[cfg(windows)]
+            let parent = windows_security::relative::open_root(&root.join(relative))?;
+            #[cfg(windows)]
+            let mut names = BTreeSet::new();
             for entry in std::fs::read_dir(root.join(relative))? {
                 let entry = entry?;
                 let path = relative.join(entry.file_name());
@@ -132,6 +142,13 @@ impl SnapshotStore {
                         "Git metadata and attributes are unsupported",
                     ));
                 }
+                #[cfg(windows)]
+                let _pin = {
+                    super::windows::validate_entry(&path)?;
+                    unique_path(&mut names, &path)?;
+                    windows_security::relative::open_source(&parent, Path::new(&entry.file_name()))
+                        .map_err(|e| unsupported_entry(&path, &e.to_string()))?
+                };
                 let kind = entry.file_type()?;
                 if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() {
                     return Err(unsupported_entry(
@@ -162,6 +179,43 @@ impl SnapshotStore {
         Ok(manifest)
     }
 
+    // The JSON manifest does not enumerate the regular files. Check the
+    // tree as well before a checkout can create any name on Windows.
+    #[cfg(windows)]
+    fn validate_restore(
+        &self,
+        files: &SnapshotId,
+        manifest: &WorkspaceManifest,
+    ) -> Result<(), SnapshotError> {
+        let mut names = BTreeSet::new();
+        let mut admit = |path: &Path| -> Result<(), SnapshotError> {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && !manifest.directories.contains(parent)
+            {
+                return Err(invalid_manifest("missing directory"));
+            }
+            unique_path(&mut names, path)
+        };
+        for path in &manifest.directories {
+            admit(path)?;
+        }
+        let listing = self.benchmark_git(&["ls-tree", "-rz", files.as_str()], None)?;
+        for record in listing.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let (entry, path) = std::str::from_utf8(record)
+                .map_err(invalid_manifest)?
+                .split_once('\t')
+                .ok_or_else(|| invalid_manifest("invalid file entry"))?;
+            if !entry.starts_with("100644 blob ") || path.contains('\\') {
+                return Err(invalid_manifest("unsupported Windows file entry"));
+            }
+            let path = Path::new(path);
+            super::windows::validate_entry(path)?;
+            admit(path)?;
+        }
+        Ok(())
+    }
+
     fn restore_modes(&self, manifest: &WorkspaceManifest) -> Result<(), SnapshotError> {
         // Children first: a recorded directory mode may make its descendants
         // inaccessible once restored. Root permissions are restored last.
@@ -186,6 +240,21 @@ impl SnapshotStore {
         }
         Ok(())
     }
+}
+
+// Apply the same conservative comparison before capture and before
+// checkout, including for empty directories that Git does not track.
+#[cfg(windows)]
+fn unique_path(names: &mut BTreeSet<String>, path: &Path) -> Result<(), SnapshotError> {
+    let key = path
+        .to_str()
+        .ok_or(SnapshotError::InvalidStore)?
+        .replace('/', r"\")
+        .to_uppercase();
+    if !names.insert(key) {
+        return Err(invalid_manifest("conflicting Windows paths"));
+    }
+    Ok(())
 }
 
 fn unix_mode(metadata: &std::fs::Metadata) -> Option<u32> {

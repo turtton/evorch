@@ -47,7 +47,7 @@ impl StagedObjects<'_> {
 
 /// No sharing for writers or deleters, including those that were already
 /// writing. Retain the handle through the final comparison of all names.
-pub(crate) fn open_source(parent: &File, name: &Path) -> io::Result<File> {
+pub fn open_source(parent: &File, name: &Path) -> io::Result<File> {
     check_name(name.to_str().ok_or_else(denied)?)?;
     let file = open_relative(
         parent,
@@ -63,7 +63,7 @@ pub(crate) fn open_source(parent: &File, name: &Path) -> io::Result<File> {
 
 /// Do not silently discard an alternate stream such as Zone.Identifier.
 /// NTFS directories can have no streams, ordinary files have ::$DATA.
-pub(crate) fn require_unnamed_stream(file: &File) -> io::Result<()> {
+pub fn require_unnamed_stream(file: &File) -> io::Result<()> {
     let mut buffer = [0u64; 128];
     let directory = file.metadata()?.is_dir();
     // SAFETY: the aligned buffer has the supplied size. An insufficient

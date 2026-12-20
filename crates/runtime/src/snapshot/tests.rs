@@ -234,3 +234,6 @@ fn a_store_is_not_created_once_the_fence_is_closed() {
     assert!(!directory.join("repository").exists());
     assert_eq!(ledger.child_stats().registered, 0);
 }
+
+#[cfg(windows)]
+mod windows;

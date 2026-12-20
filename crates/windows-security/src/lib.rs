@@ -12,7 +12,8 @@ pub mod terminal;
 pub use private_file::{create_file, publish, replace_private_if};
 mod executable;
 pub use executable::{
-    system_powershell, validate_executable, validate_installation, validate_library,
+    system_directory, system_powershell, validate_executable, validate_installation,
+    validate_library,
 };
 
 use std::{

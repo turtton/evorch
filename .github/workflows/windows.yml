@@ -114,6 +114,7 @@ jobs:
           $runtimeTests = @(
             'pull_requests::environment::tests::',
             'git_read::tests::',
+            'snapshot::tests::',
             'scratch::conditional_reset::tests::',
             'reset_empties_and_release_deletes_the_thread_directory',
             'ownership_roots_get_separate_fixed_parents',

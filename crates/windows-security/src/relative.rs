@@ -376,7 +376,7 @@ pub fn create_directory(dir: &File, name: &Path) -> io::Result<File> {
     child(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE, FILE_CREATE)
 }
 
-pub(crate) fn check_name(name: &str) -> io::Result<()> {
+pub fn check_name(name: &str) -> io::Result<()> {
     component(Path::new(name))?;
     let stem = name
         .split('.')
@@ -405,7 +405,8 @@ pub(crate) use enumerate::enumerate_checked;
 pub use enumerate::enumerate_from_start;
 mod snapshot;
 mod staged;
-pub(crate) use snapshot::{StagedObjects, open_source, require_unnamed_stream};
+pub(crate) use snapshot::StagedObjects;
+pub use snapshot::{open_source, require_unnamed_stream};
 pub use staged::StagedFile;
 
 mod transaction;

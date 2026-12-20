@@ -17,7 +17,11 @@ use windows_sys::Win32::{
     System::WindowsProgramming::DRIVE_FIXED,
 };
 
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+use std::{
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    ptr::null_mut,
+};
 use windows_sys::Win32::{
     Globalization::lstrlenW,
     System::Com::CoTaskMemFree,
@@ -111,6 +115,7 @@ pub fn same_name(original: &Path, canonical: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 pub struct Directory {
     original: PathBuf,
     canonical: PathBuf,
@@ -142,6 +147,45 @@ impl Directory {
 
     pub fn original(&self) -> &Path {
         &self.original
+    }
+
+    /// For Win32 clients such as Git that do not accept verbatim paths.
+    /// Strip the prefix only after pinning, and prove the result names the
+    /// same directory, with exactly the same long name.
+    pub fn dos_path(&self) -> io::Result<&Path> {
+        let text = self.canonical.to_str().ok_or_else(denied)?;
+        let path = Path::new(text.strip_prefix(r"\\?\").unwrap_or(text));
+        local_name(path)?;
+        if path.as_os_str().encode_wide().count() >= 260
+            || identity(&relative::open_root(path)?)? != identity(self.handle())?
+            || path.canonicalize()?.as_os_str() != self.canonical.as_os_str()
+        {
+            return Err(denied());
+        }
+        Ok(path)
+    }
+
+    /// A traversal handle. Keep the directory pinned through the operation.
+    pub fn handle(&self) -> &File {
+        // pin requires a final handle even for the volume root.
+        self._pins.last().expect("pinned directory")
+    }
+
+    /// Compare the pinned objects as well as their long names. A volume
+    /// can be reachable through more than one local drive.
+    pub fn contains_directory(&self, other: &Self) -> io::Result<bool> {
+        if self.canonical.components().count() <= other.canonical.components().count()
+            && crate::overlap(&self.canonical, &other.canonical)?
+        {
+            return Ok(true);
+        }
+        let id = identity(self.handle())?;
+        for parent in &other._pins {
+            if identity(parent)? == id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The candidate and all its parents must be pinned independently
@@ -185,6 +229,47 @@ pub fn pin_executable(path: &Path) -> io::Result<(File, Vec<File>)> {
         return Err(denied());
     }
     Ok((file, parents))
+}
+
+/// The native Git for Windows executable in the machine installation.
+/// Do not search PATH, probe a project directory or invoke the cmd shim.
+#[derive(Debug)]
+pub struct MachineGit {
+    path: PathBuf,
+    _directory: Directory,
+    _image: File,
+}
+
+impl MachineGit {
+    pub fn pin() -> io::Result<Self> {
+        let base = Directory::pin(&program_files()?.join("Git"))?;
+        let bin = if base.original().join("ucrt64").try_exists()? {
+            r"ucrt64\bin"
+        } else {
+            r"mingw64\bin"
+        };
+        let directory = Directory::pin(&base.original().join(bin))?;
+        let path = directory.dos_path()?.join("git.exe");
+        // Git for Windows may hard link its own builtins. The ACL applies
+        // to the object, including its aliases. Hold the image against
+        // writes and deletion from all names, and validate its loader dir.
+        let image = File::options()
+            .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        validate_installation(&path)?;
+        same_name(&path, &path.canonicalize()?)?;
+        Ok(Self {
+            path,
+            _directory: directory,
+            _image: image,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 #[cfg(test)]

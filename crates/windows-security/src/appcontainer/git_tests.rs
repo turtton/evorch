@@ -1,8 +1,7 @@
 //! Git for Windows is the host-side oracle on a synthetic repository.
 //! The LPAC uses the Rust worker and never starts Git or reads host config.
 use super::*;
-use std::{fs::File, os::windows::fs::OpenOptionsExt, path::PathBuf};
-use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+use std::{fs::File, path::PathBuf};
 
 struct Fixture {
     temp: tempfile::TempDir,
@@ -29,24 +28,8 @@ impl Fixture {
     }
 
     fn git(&self, args: &[&str]) -> Vec<u8> {
-        let base = crate::installation::program_files().unwrap().join("Git");
-        let bin = if base.join("ucrt64").try_exists().unwrap() {
-            base.join(r"ucrt64\bin")
-        } else {
-            base.join(r"mingw64\bin")
-        };
-        let dir = crate::installation::Directory::pin(&bin).unwrap();
-        let exe = bin.join("git.exe");
-        // Machine Git may be hard linked. Only the oracle can use it.
-        let _pin = File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&exe)
-            .unwrap();
-        dir.require_member(&exe).unwrap();
-        crate::validate_installation(&exe).unwrap();
-        let mut command = Command::new(&exe);
+        let git = crate::installation::MachineGit::pin().unwrap();
+        let mut command = Command::new(git.path());
         for (key, _) in std::env::vars_os() {
             if key
                 .to_string_lossy()

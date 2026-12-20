@@ -14,7 +14,7 @@ pub fn system_powershell() -> io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-pub(crate) fn system_directory() -> io::Result<std::path::PathBuf> {
+pub fn system_directory() -> io::Result<std::path::PathBuf> {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = [0u16; 1024];
     // SAFETY: writable for the supplied number of UTF-16 units.
