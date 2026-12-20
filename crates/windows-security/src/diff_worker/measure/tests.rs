@@ -3,6 +3,13 @@ use super::*;
 use std::process::{Command, Stdio};
 
 fn git(repo: &Path, args: &[&str], input: &[u8]) -> String {
+    String::from_utf8(git_bytes(repo, args, input))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn git_bytes(repo: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
     #[cfg(windows)]
     let git = crate::installation::MachineGit::pin().unwrap();
     #[cfg(windows)]
@@ -54,7 +61,7 @@ fn git(repo: &Path, args: &[&str], input: &[u8]) -> String {
         "{args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    out.stdout
 }
 
 #[test]
@@ -189,5 +196,108 @@ fn reversible_measurement_matches_git_for_both_object_formats() {
         assert!(measure().is_ok());
         put(".git/config", b"[core]\n\tignorecase = false\n");
         assert!(measure().is_err());
+    }
+}
+
+#[test]
+fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
+    for format in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let run = |args: &[&str]| git(&root, args, &[]);
+        let put = |name: &str, data: &[u8]| fs::write(root.join(name), data).unwrap();
+        let status = |no_renames| query(&root, Query::Status { no_renames });
+        let check = |no_renames| {
+            let mut args = vec!["status", "--porcelain=v1", "--untracked-files=all"];
+            if no_renames {
+                args.push("--no-renames");
+            }
+            let expected = git_bytes(&root, &args, &[]);
+            let index = root.join(".git/index");
+            let before = fs::read(&index).ok();
+            let actual = status(no_renames).unwrap();
+            assert_eq!(
+                String::from_utf8(actual).unwrap(),
+                String::from_utf8(expected).unwrap()
+            );
+            assert_eq!(fs::read(index).ok(), before);
+        };
+        run(&[
+            "init",
+            "--template=",
+            "--initial-branch=main",
+            &format!("--object-format={format}"),
+        ]);
+        for (key, value) in [
+            ("core.filemode", "false"),
+            ("core.autocrlf", "false"),
+            ("core.ignorecase", "true"),
+        ] {
+            run(&["config", key, value]);
+        }
+        put("spaces and 子", b"untracked\n");
+        check(false);
+        fs::create_dir(root.join("dir")).unwrap();
+        for name in ["a", "b", "c", "d", "exec", "dir/file", "tracked.log"] {
+            put(name, b"original\n");
+        }
+        put(".gitignore", b"*.log\n!keep.log\n");
+        put(".gitattributes", b"* text=auto\n*.bin -text\n");
+        run(&["add", "."]);
+        run(&["add", "-f", "tracked.log"]);
+        check(false);
+        run(&["commit", "-qm", "base"]);
+        let head = run(&["rev-parse", "HEAD"]);
+        run(&["pack-refs", "--all"]);
+        check(false);
+        put("a", b"second\n");
+        run(&["commit", "-qam", "loose override"]);
+        check(false);
+        put("a", b"stage\r\n");
+        put("added", b"stage\r\n");
+        put("gone", b"stage\r\n");
+        run(&["add", "a", "added", "gone"]);
+        run(&["update-index", "--chmod=+x", "exec"]);
+        put("a", b"unstaged\r\n");
+        put("added", b"new\r\n");
+        fs::remove_file(root.join("gone")).unwrap();
+        fs::remove_file(root.join("b")).unwrap();
+        fs::create_dir(root.join("b")).unwrap();
+        put("b/child", b"untracked");
+        fs::remove_file(root.join("dir/file")).unwrap();
+        fs::remove_dir(root.join("dir")).unwrap();
+        put("dir", b"replacement");
+        put("tracked.log", b"tracked");
+        put("ignored.log", b"ignored");
+        put("keep.log", b"untracked");
+        put("spaces and 子", b"changed");
+        put("子 新", b"text");
+        check(false);
+        run(&["config", "core.quotepath", "false"]);
+        check(false);
+        run(&["update-index", "--force-remove", "d"]);
+        assert!(status(false).is_err(), "possible staged rename");
+        check(true);
+        put(".git/HEAD", format!("{head}\n").as_bytes());
+        check(true);
+        for bad in [
+            "ref: refs/heads/../main",
+            "ref: refs/remotes/origin/main",
+            "bad",
+        ] {
+            put(".git/HEAD", bad.as_bytes());
+            assert!(status(true).is_err(), "{bad}");
+        }
+        put(".git/HEAD", "f".repeat(head.len()).as_bytes());
+        assert!(
+            status(true).is_err(),
+            "a missing commit is not an unborn branch"
+        );
+        put(".git/HEAD", b"ref: refs/heads/main\n");
+        put(".git/refs/heads/main", b"bad\n");
+        assert!(
+            status(true).is_err(),
+            "a bad loose ref must not fall back to packed"
+        );
     }
 }

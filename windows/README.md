@@ -348,6 +348,12 @@ for diagnosis and use a new output directory.
   shows unstaged changes in the nearest project repository. The latter
   lists tracked names relative to the current directory, including paths
   deleted from the working tree. Neither command writes the index.
+* From the repository root, run `git status --short --untracked-files=all`
+  or `git status --porcelain=v1 --untracked-files=all`. Append `--no-renames`
+  for separate additions and deletions when both are staged. The worker
+  checks the local branch or detached HEAD and honors project ignore files.
+  It refuses settings that can change the report, including external exclude
+  files. Run status alone without pipes or an interactive terminal.
 * The default isolated shell accepts one line of Windows `cmd.exe`
   builtins, including `type` and `set`. The commands `dir` and `dir /b`
   list files and directories by name without querying the volume root.

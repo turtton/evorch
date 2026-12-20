@@ -96,3 +96,86 @@ pub(super) fn collect(origin: &Path, hash: Kind, budget: &mut Budget) -> io::Res
     }
     Ok(refs)
 }
+
+/// Resolve only HEAD. Do not walk remote refs, use the reflog, or ask
+/// Git to fetch a missing object. An empty result is an unborn branch.
+pub(super) fn head_tree(
+    git: &Path,
+    store: &gix_odb::Handle,
+    hash: Kind,
+    budget: &mut Budget,
+) -> io::Result<Option<ObjectId>> {
+    let packed = packed(git, hash)?;
+    if git.join("refs/replace").try_exists()?
+        || packed.keys().any(|name| name.starts_with("refs/replace/"))
+    {
+        return Err(unsupported());
+    }
+    let line = |path: &Path| -> io::Result<String> {
+        let mut data = read(path, 4096)?;
+        if data.last() == Some(&b'\n') {
+            data.pop();
+        }
+        String::from_utf8(data).map_err(|_| unsupported())
+    };
+    let head = line(&git.join("HEAD"))?;
+    let value = if let Some(name) = head.strip_prefix("ref: ") {
+        check_ref(name)?;
+        if !name.starts_with("refs/heads/") || name.split('/').count() > MAX_DEPTH {
+            return Err(unsupported());
+        }
+        let mut names = index::Names::default();
+        for key in packed.keys() {
+            names.insert(key)?;
+        }
+        names.check_spelling(name)?;
+        let mut path = git.to_owned();
+        // Check each spelling before using a case-insensitive filesystem.
+        for part in name.split('/') {
+            let mut found = false;
+            for child in fs::read_dir(&path)? {
+                let actual = child?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| unsupported())?;
+                if actual == part {
+                    found = true;
+                } else if actual.eq_ignore_ascii_case(part) {
+                    return Err(unsupported());
+                }
+            }
+            path.push(part);
+            if !found {
+                if path.try_exists()? {
+                    return Err(unsupported());
+                }
+                break;
+            }
+        }
+        let loose = git.join(name);
+        if loose.try_exists()? {
+            line(&loose)?
+        } else if let Some(id) = packed.get(name) {
+            id.clone()
+        } else {
+            return Ok(None);
+        }
+    } else {
+        head
+    };
+    if !oid(&value, hash.len_in_hex()) {
+        return Err(unsupported());
+    }
+    let id = ObjectId::from_hex(value.as_bytes()).map_err(|_| unsupported())?;
+    let mut buf = Vec::new();
+    let object = store.find(&id, &mut buf).map_err(|_| unsupported())?;
+    budget.consume(object.data.len())?;
+    if object.kind != gix_object::Kind::Commit
+        || gix_object::compute_hash(hash, object.kind, object.data).map_err(|_| unsupported())?
+            != id
+    {
+        return Err(unsupported());
+    }
+    let commit = gix_object::CommitRef::from_bytes(object.data, hash).map_err(|_| unsupported())?;
+    Ok(Some(commit.tree()))
+}

@@ -3,6 +3,7 @@
 //! configuration fingerprint come from the host, not from a ref in this copy.
 mod files;
 mod refs;
+pub(super) mod status;
 mod tree;
 use super::*;
 use crate::measurement::{Baseline, Measurement, ORIGIN_DIR};

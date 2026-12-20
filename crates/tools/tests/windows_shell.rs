@@ -224,7 +224,11 @@ async fn isolated_pipes(
     use std::fs;
     let approvals = review.0.lock().unwrap().len();
     let calls = ledger.child_stats().registered;
-    for command in ["git diff", "git ls-files"] {
+    for command in [
+        "git diff",
+        "git ls-files",
+        "git status --short --untracked-files=all",
+    ] {
         assert!(
             shell
                 .execute(json!({"command":command,"interactive":true}))

@@ -580,3 +580,49 @@ fn isolated_git_shell_diff_and_list_match_nearest_repository_without_writes() {
     assert_eq!(query("sub folder", "git ls-files"), b"untracked\n");
     assert!(query("sub folder", "git diff").is_empty());
 }
+
+#[test]
+fn isolated_status_reports_staged_unstaged_and_untracked_without_mutation() {
+    if !requested() {
+        return;
+    }
+    let f = Fixture::new();
+    let path = |name: &str| f.workspace.join(name);
+    let status = |format: &str, extra: &str, success| {
+        let cmd = format!("git status {format} --untracked-files=all{extra}");
+        f.execute("", Invocation::parse(cmd).unwrap(), success)
+    };
+    let check = |format: &str, extra: &str| {
+        let mut args = vec!["status", format, "--untracked-files=all"];
+        if !extra.is_empty() {
+            args.push(extra.trim());
+        }
+        let expected = f.git(&args);
+        let index = fs::read(path(".git/index")).ok();
+        assert_eq!(status(format, extra, true), expected);
+        assert_eq!(fs::read(path(".git/index")).ok(), index);
+        assert!(!path(".git/index.lock").exists());
+    };
+    fs::write(path("sub folder/例.txt"), b"first\r\n").unwrap();
+    check("--short", "");
+    fs::write(path("gone"), b"before\r\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "base"]);
+    f.git(&["pack-refs", "--all"]);
+    fs::write(path("sub folder/例.txt"), b"staged\r\n").unwrap();
+    fs::write(path("new"), b"new\r\n").unwrap();
+    f.git(&["add", "."]);
+    fs::write(path("sub folder/例.txt"), b"working\r\n").unwrap();
+    fs::write(path(".gitignore"), b"*.log\n").unwrap();
+    fs::write(path("ignored.log"), b"ignored\r\n").unwrap();
+    fs::write(path("sub folder/untracked"), b"show me").unwrap();
+    check("--porcelain=v1", "");
+    f.git(&["update-index", "--force-remove", "gone"]);
+    status("--short", "", false);
+    check("--short", " --no-renames");
+    assert_eq!(fs::read(path("gone")).unwrap(), b"before\r\n");
+    let cmd = Invocation::parse("git status --short --untracked-files=all".into()).unwrap();
+    assert!(f.prepare("sub folder", cmd).is_err());
+    fs::write(path(".git/HEAD"), b"ref: refs/heads/../invalid\n").unwrap();
+    status("--short", " --no-renames", false);
+}

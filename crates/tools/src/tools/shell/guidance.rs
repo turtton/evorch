@@ -14,7 +14,7 @@ pub(super) const COMMAND: &str = "Required for start. Use one line of cmd.exe bu
 pub(in crate::tools) const EDITS: &str = "With write permission one successful job can update up to eight existing project files together on Transactional NTFS. Each file must fit in 4 MiB. Supported extensions are .txt, .md, .csv, .tsv, .rs, .c, .h, .cpp, .hpp and .go. Protected files such as build.rs and external directories stay read-only. Use file tools for other project edits.";
 
 #[cfg(windows)]
-pub(in crate::tools) const SEARCH: &str = "In a project checkout use git diff for unstaged changes or git ls-files for tracked paths below cwd. Run each alone with no options, pipes or terminal. In the project, use bundled rg -n PATTERN, rg --files -g *.rs or fd -e rs. Set cwd to search just that subtree. rg honors local ignore files unless given --no-ignore. fd ignores those rules. Use separate flags and literal relative paths. For a pipeline filter give rg an explicit dash as in fd -e rs | rg tests -.";
+pub(in crate::tools) const SEARCH: &str = "In a project checkout use git diff for unstaged changes or git ls-files for tracked paths below cwd. From the repository root run git status --short --untracked-files=all and append --no-renames for staged additions with deletions. Run each alone with no other options, pipes or terminal. In the project, use bundled rg -n PATTERN, rg --files -g *.rs or fd -e rs. Set cwd to search just that subtree. rg honors local ignore files unless given --no-ignore. fd ignores those rules. Use separate flags and literal relative paths. For a pipeline filter give rg an explicit dash as in fd -e rs | rg tests -.";
 
 pub(super) fn description() -> &'static str {
     #[cfg(unix)]

@@ -463,10 +463,22 @@ impl Command {
             let operation = match rest.trim_matches([' ', '\t']) {
                 "diff" if !filter => git::Operation::Diff(None),
                 "ls-files" if !filter => git::Operation::ListFiles,
+                "status --porcelain=v1 --untracked-files=all"
+                | "status --short --untracked-files=all"
+                    if !filter =>
+                {
+                    git::Operation::Status { no_renames: false }
+                }
+                "status --porcelain=v1 --untracked-files=all --no-renames"
+                | "status --short --untracked-files=all --no-renames"
+                    if !filter =>
+                {
+                    git::Operation::Status { no_renames: true }
+                }
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "isolated Git accepts git diff and git ls-files as standalone commands",
+                        "run git diff, git ls-files or git status --short --untracked-files=all as a standalone command",
                     ));
                 }
             };
@@ -595,7 +607,12 @@ mod tests {
 
     #[test]
     fn git_shell_commands_are_read_only_project_operations() {
-        for script in ["git diff", "git ls-files", "  GIT.EXE\tls-files  "] {
+        for script in [
+            "git diff",
+            "git ls-files",
+            "git status --short --untracked-files=all",
+            "  GIT.EXE\tls-files  ",
+        ] {
             let mut invocation = Invocation::parse(script.into()).unwrap();
             assert!(invocation.requires_project() && invocation.requires_pipes());
             invocation.allow_project_edits();
@@ -603,6 +620,9 @@ mod tests {
             assert!(matches!(invocation.first.0, Kind::Git(_)));
         }
         for script in [
+            "git status --porcelain=v1 --untracked-files=all -z",
+            "git status --short --untracked-files=all | sort",
+            "git status --short --untracked-files=all && echo unsafe",
             "git diff > patch",
             "git diff -- path",
             "git diff || echo bad",

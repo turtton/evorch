@@ -49,11 +49,11 @@ pub(super) fn layout(git: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn validate(git: &Path) -> io::Result<Settings> {
+pub(super) fn validate(git: &Path, status: bool) -> io::Result<Settings> {
     layout(git)?;
     let config = git.join("config");
     if config.try_exists()? {
-        Settings::parse(&read(&config, 1024 * 1024)?)
+        Settings::parse(&read(&config, 1024 * 1024)?, status)
     } else {
         Ok(Settings::default())
     }

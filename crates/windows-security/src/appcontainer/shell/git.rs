@@ -8,6 +8,7 @@ pub(super) use repository::resolve;
 pub(super) enum Operation {
     Diff(Option<String>),
     ListFiles,
+    Status { no_renames: bool },
     Measure(crate::measurement::Baseline),
 }
 impl Operation {
@@ -19,6 +20,22 @@ impl Operation {
                 // the immutable project, using the same checks as git_diff.
                 let mut args = repository::prepare(stage, Some("."))?;
                 args.insert(0, "--list-files".into());
+                Ok(args)
+            }
+            Self::Status { no_renames } => {
+                let mut args = repository::prepare(stage, Some("."))?;
+                if !args.get(1).is_some_and(|cwd| cwd == ".") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "run isolated git status at the repository root",
+                    ));
+                }
+                let mode = if no_renames {
+                    "--status-no-renames"
+                } else {
+                    "--status"
+                };
+                args.insert(0, mode.into());
                 Ok(args)
             }
             Self::Measure(baseline) => {

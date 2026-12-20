@@ -50,7 +50,7 @@ impl Settings {
     /// Only accept the simple config subset whose section boundaries
     /// we understand. Includes, line continuations and external content
     /// filters could give the same staged bytes a different meaning.
-    pub(super) fn parse(input: &[u8]) -> io::Result<Self> {
+    pub(super) fn parse(input: &[u8], status: bool) -> io::Result<Self> {
         let mut settings = Self::default();
         enum Section {
             Core,
@@ -79,6 +79,7 @@ impl Settings {
                 let section = header.trim().split([' ', '\t', '.']).next().unwrap();
                 current = match section {
                     "core" if header.trim() == "core" => Section::Core,
+                    "status" | "color" | "diff" if status => return Err(unsupported()),
                     "extensions" if header.trim() == "extensions" => {
                         has_extensions = true;
                         Section::Extensions
@@ -133,6 +134,7 @@ impl Settings {
                 "bare" | "filemode" | "sparsecheckout" if boolean(value)? => {
                     return Err(unsupported());
                 }
+                "excludesfile" if status => return Err(unsupported()),
                 "worktree" | "attributesfile" => return Err(unsupported()),
                 _ => (),
             }
@@ -152,10 +154,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(input: &[u8]) -> io::Result<Settings> {
+        Settings::parse(input, false)
+    }
+
+    #[test]
+    fn status_rejects_local_output_and_external_ignore_overrides() {
+        for config in [
+            "[core]\nexcludesFile = elsewhere",
+            "[status]\nbranch = true",
+            "[color]\nstatus = always",
+            "[diff]\nrenames=copies",
+        ] {
+            assert!(Settings::parse(config.as_bytes(), true).is_err());
+            assert!(parse(config.as_bytes()).is_ok());
+        }
+    }
 
     #[test]
     fn preserves_local_text_and_quoting_choices_without_importing_programs() {
-        let settings = Settings::parse(
+        let settings = parse(
             b"[CoRE]\r\n autocrlf = no\r\n eol = \"lf\" ; comment\r\n quotePath = false\n ignorecase\n fsmonitor = run-me\n[diff]\nexternal = run-me\n[remote \"origin\"]\nautocrlf = true\n",
         ).unwrap();
         assert_eq!(
@@ -167,21 +185,14 @@ mod tests {
                 ignore_case: true,
             }
         );
-        assert!(
-            Settings::parse(b"[core]\nautocrlf = input")
-                .unwrap()
-                .autocrlf
-        );
+        assert!(parse(b"[core]\nautocrlf = input").unwrap().autocrlf);
     }
 
     #[test]
     fn repository_format_and_object_format_have_to_agree() {
         let version = "[core]\nrepositoryformatversion=1\n[extensions]\n";
         let valid = format!("{version}objectFormat = sha256\n");
-        assert_eq!(
-            Settings::parse(valid.as_bytes()).unwrap().format,
-            Kind::Sha256
-        );
+        assert_eq!(parse(valid.as_bytes()).unwrap().format, Kind::Sha256);
         for invalid in [
             format!("{version}objectFormat=other"),
             format!("{version}objectFormat=SHA256"),
@@ -192,7 +203,7 @@ mod tests {
             "[extensions]\nobjectformat=sha256".into(),
             "[core]\nrepositoryformatversion=0\n[extensions]\nobjectformat=sha256".into(),
         ] {
-            assert!(Settings::parse(invalid.as_bytes()).is_err(), "{invalid}");
+            assert!(parse(invalid.as_bytes()).is_err(), "{invalid}");
         }
     }
 
@@ -212,7 +223,7 @@ mod tests {
             "[core]\neol = lf -c arbitrary",
             "[core]\nsparsecheckout=1",
         ] {
-            assert!(Settings::parse(bad.as_bytes()).is_err(), "{bad}");
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
     }
 }
