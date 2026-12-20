@@ -304,7 +304,9 @@ pub fn remove(dir: &File, name: &Path) -> io::Result<()> {
     let source = child(dir, name, DELETE, FILE_NON_DIRECTORY_FILE, FILE_OPEN)?;
     delete(source)
 }
-/// Remove the selected entry only while holding the previously observed identity.
+/// Remove a selected cleanup entry, including read-only Git objects, only
+/// while holding the previously observed identity. Ordinary file removal
+/// does not opt into read-only deletion.
 pub fn remove_checked(
     dir: &File,
     name: &Path,
@@ -319,6 +321,28 @@ pub fn remove_checked(
     let source = child(dir, name, DELETE, kind, FILE_OPEN)?;
     if identity(&source)? != expected {
         return Err(denied());
+    }
+    if !is_directory && source.metadata()?.permissions().readonly() {
+        // Git for Windows marks loose objects and packs read-only. Apply
+        // the exception to this disposition only. Never clear attributes
+        // on a name or leave a surviving object writable on failure.
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        // SAFETY: the same identity-checked DELETE handle and fixed-size
+        // input remain live throughout the synchronous call.
+        if unsafe {
+            SetFileInformationByHandle(
+                source.as_raw_handle(),
+                FileDispositionInfoEx,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
     }
     delete(source)
 }
@@ -448,6 +472,32 @@ pub use symlink::create_local_symlink;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checked_cleanup_can_remove_readonly_git_objects_but_not_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open_root(tmp.path()).unwrap();
+        let name = Path::new("loose-object");
+        let path = tmp.path().join(name);
+        let other = tmp.path().join("other");
+        std::fs::write(&path, b"git object").unwrap();
+        let id = identity(&open_file(&dir, name).unwrap()).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        assert!(remove_checked(&dir, name, false, (id.0, id.1 ^ 1)).is_err());
+        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+        remove_checked(&dir, name, false, id).unwrap();
+        assert!(!path.try_exists().unwrap());
+
+        std::fs::write(&path, b"outside").unwrap();
+        let id = identity(&open_file(&dir, name).unwrap()).unwrap();
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(remove_checked(&dir, name, false, id).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"outside");
+        assert!(path.is_file());
+    }
+
     #[test]
     fn relative_operations_stay_inside_the_selected_directory() {
         let tmp = tempfile::tempdir().unwrap();

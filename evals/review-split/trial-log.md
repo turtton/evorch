@@ -238,3 +238,4 @@
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Shared Git attribute matching and CRLF conversion for isolated diffs and replay (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Bound decoded names in the v4 Git index reader used by diff and replay (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Project-only shell queries with the pinned Git worker (F1, F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
+| #1954 | Yes | 0 | 0 | 0 | unavailable | Checked Windows replay cleanup of read-only Git objects (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
