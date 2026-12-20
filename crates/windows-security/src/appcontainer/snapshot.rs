@@ -40,6 +40,7 @@ pub(super) struct Layout<'a> {
     pub cwd: &'a Path,
     pub image: Option<&'a Path>,
     pub edit_data: bool,
+    pub create: Option<&'a Path>,
     /// Reserve sibling directories for verified loader images.
     pub nested: bool,
     pub scope: Scope<'a>,
@@ -92,6 +93,7 @@ impl Project {
                 image: None,
                 expected: None,
                 edit_data: false,
+                create: None,
                 nested: false,
                 scope: Scope::Full,
             },
@@ -155,6 +157,7 @@ impl Project {
                             writable,
                             path: PathBuf::new(),
                             edits: writable.map(|_| Manifest::new(source, expected)),
+                            create: layout.create.map(|name| layout.cwd.join(name)),
                         };
                         let tree = import.copy_dir(
                             source_dir,
@@ -308,6 +311,7 @@ struct Import<'a> {
     writable: Option<&'a relative::StagedObjects<'a>>,
     path: PathBuf,
     edits: Option<Manifest>,
+    create: Option<PathBuf>,
     remaining: Limits,
     buffer: Vec<u8>,
     selected: Option<Object>,
@@ -426,6 +430,19 @@ impl Import<'_> {
                 bytes,
                 children,
             });
+        }
+        if let (Some(output), Some(writable), Some(edits)) =
+            (&self.create, self.writable, &mut self.edits)
+            && output.parent() == Some(self.path.as_path())
+        {
+            check()?;
+            if edits.reserve(output, source, destination, writable)? {
+                self.remaining.entries = self
+                    .remaining
+                    .entries
+                    .checked_sub(1)
+                    .ok_or(io::ErrorKind::FileTooLarge)?;
+            }
         }
         self.writable = inherited;
         Ok(items)

@@ -1,5 +1,5 @@
-//! A shell may edit private copies of existing project files. The host never grants a package
-//! access to the originals. Only the launch owner can commit a verified edit.
+//! A shell may edit private copies or one reserved output. Only the
+//! launch owner can commit verified bytes to the original project.
 use super::{Object, names};
 use crate::{denied, file_times, identity, relative};
 use sha2::{Digest, Sha256};
@@ -21,6 +21,7 @@ pub(in crate::appcontainer) struct Manifest {
     root: PathBuf,
     id: Object,
     files: Vec<Entry>,
+    create: Option<Creation>,
     total: u64,
 }
 
@@ -34,12 +35,23 @@ struct Entry {
     digest: [u8; 32],
 }
 
-/// Edits to existing files. Names and identities come from the
+struct Creation {
+    path: PathBuf,
+    parent: Object,
+    copy: (Object, Object),
+}
+
+enum Changes {
+    Existing(Vec<Change>),
+    New(Creation, Vec<u8>),
+}
+
+/// Names and identities come from the
 /// trusted importer. The caller cannot substitute another destination.
 pub struct PendingEdit {
     root: PathBuf,
     id: Object,
-    changes: Vec<Change>,
+    changes: Changes,
 }
 
 struct Change {
@@ -92,7 +104,13 @@ fn editable(path: &Path) -> bool {
             "Cargo.lock",
         ]
         .iter()
-        .any(|protected| name.eq_ignore_ascii_case(protected))
+        .any(|protected| {
+            if name.is_ascii() {
+                name.eq_ignore_ascii_case(protected)
+            } else {
+                crate::overlap(Path::new(name), Path::new(protected)).unwrap_or(true)
+            }
+        })
 }
 
 fn changed() -> io::Error {
@@ -120,17 +138,43 @@ impl Manifest {
             root: root.to_owned(),
             id,
             files: Vec::new(),
+            create: None,
             total: 0,
         }
     }
 
     pub(super) fn eligible(&self, path: &Path, meta: &Metadata) -> bool {
-        self.files.len() < MAX_FILES
+        self.files.len() + usize::from(self.create.is_some()) < MAX_FILES
             && meta.len() <= MAX_FILE
             && self.total + meta.len() <= MAX_TOTAL
             && !meta.permissions().readonly()
             && visible(meta)
             && editable(path)
+    }
+
+    // No permission to create directory entries is granted to the package.
+    // Only the host can reserve the exact name in the private snapshot.
+    pub(super) fn reserve(
+        &mut self,
+        path: &Path,
+        source: &File,
+        destination: &File,
+        writable: &relative::StagedObjects<'_>,
+    ) -> io::Result<bool> {
+        let name = Path::new(path.file_name().ok_or_else(denied)?);
+        if !editable(path) || !relative::absent(source, name)? {
+            return Ok(false);
+        }
+        if self.create.is_some() || self.files.len() >= MAX_FILES {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let file = writable.create(destination, name, false)?;
+        self.create = Some(Creation {
+            path: path.to_owned(),
+            parent: identity(source)?,
+            copy: pair((destination, &file))?,
+        });
+        Ok(true)
     }
 
     pub(super) fn record(
@@ -184,6 +228,26 @@ impl Manifest {
                 replacement: data,
             });
         }
+        if let Some(output) = self.create {
+            if !changes.is_empty() {
+                return Err(denied());
+            }
+            let name = Path::new(output.path.file_name().ok_or_else(denied)?);
+            let dir = relative::open_directory(snapshot, output.path.parent().ok_or_else(denied)?)?;
+            let file = relative::open_source(&dir, name)?;
+            if pair((&dir, &file))? != output.copy {
+                return Err(denied());
+            }
+            let bytes = read(&file)?;
+            if bytes.is_empty() || self.total + bytes.len() as u64 > MAX_TOTAL {
+                return Err(denied());
+            }
+            return Ok(Some(PendingEdit {
+                root: self.root,
+                id: self.id,
+                changes: Changes::New(output, bytes),
+            }));
+        }
         if changes.is_empty() {
             return Ok(None);
         }
@@ -197,7 +261,7 @@ impl Manifest {
         Ok(Some(PendingEdit {
             root: self.root,
             id: self.id,
-            changes,
+            changes: Changes::Existing(changes),
         }))
     }
 }
@@ -228,7 +292,14 @@ impl Entry {
 
 impl PendingEdit {
     pub fn relative_paths(&self) -> impl ExactSizeIterator<Item = &Path> {
-        self.changes.iter().map(|item| item.original.path.as_path())
+        let paths: Vec<_> = match &self.changes {
+            Changes::Existing(items) => items
+                .iter()
+                .map(|item| item.original.path.as_path())
+                .collect(),
+            Changes::New(output, _) => vec![output.path.as_path()],
+        };
+        paths.into_iter()
     }
 
     #[cfg(test)]
@@ -246,9 +317,32 @@ impl PendingEdit {
         if identity(&relative::open_root(&self.root)?)? != self.id {
             return Err(changed());
         }
-        let mut pins = Vec::with_capacity(self.changes.len());
+        let changes = match &self.changes {
+            Changes::Existing(changes) => changes,
+            Changes::New(output, bytes) => {
+                check()?;
+                let path = self.root.join(&output.path);
+                let pins = relative::pin_parents(&path)?;
+                let parent = pins.last().ok_or_else(denied)?;
+                let validate = || {
+                    check_parents(&pins, self.id)?;
+                    if identity(parent)? != output.parent || !editable(&output.path) {
+                        return Err(changed());
+                    }
+                    Ok(())
+                };
+                validate()?;
+                let result = relative::create_guarded(&path, parent, bytes, || {
+                    validate()?;
+                    check()?;
+                    gate()
+                })?;
+                return outcome(result);
+            }
+        };
+        let mut pins = Vec::with_capacity(changes.len());
         let mut checked = std::collections::BTreeSet::new();
-        for change in &self.changes {
+        for change in changes {
             check()?;
             let entry = &change.original;
             let path = self.root.join(&entry.path);
@@ -261,8 +355,7 @@ impl PendingEdit {
             // Require exact long names, once per distinct directory.
             if checked.insert(entry.source.0) {
                 let listing = names(parent, super::Limits::default().entries, &mut check)?;
-                for sibling in self
-                    .changes
+                for sibling in changes
                     .iter()
                     .filter(|s| s.original.source.0 == entry.source.0)
                 {
@@ -285,7 +378,7 @@ impl PendingEdit {
         }
         let updates = pins
             .iter()
-            .zip(&self.changes)
+            .zip(changes)
             .map(|((path, ancestors, expected), change)| {
                 Ok(relative::Replacement {
                     path,
@@ -299,7 +392,7 @@ impl PendingEdit {
         let mut committing = false;
         let result = relative::replace_guarded(
             &updates,
-            |index, file| self.changes[index].original.validate(file),
+            |index, file| changes[index].original.validate(file),
             check,
             || {
                 for (_, ancestors, _) in &pins {
@@ -311,15 +404,21 @@ impl PendingEdit {
             },
         );
         match result {
-            Ok(relative::Update::Committed) => Ok(()),
-            Ok(relative::Update::Changed) => Err(changed()),
-            Ok(relative::Update::Unsupported) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "project edits require Transactional NTFS, no edits applied",
-            )),
+            Ok(update) => outcome(update),
             Err(error) if committing => reconcile(&updates, error, read),
             Err(error) => Err(error),
         }
+    }
+}
+
+fn outcome(update: relative::Update) -> io::Result<()> {
+    match update {
+        relative::Update::Committed => Ok(()),
+        relative::Update::Changed => Err(changed()),
+        relative::Update::Unsupported => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "project edits require Transactional NTFS, no edits applied",
+        )),
     }
 }
 

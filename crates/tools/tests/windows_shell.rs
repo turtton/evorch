@@ -300,6 +300,7 @@ async fn isolated_pipes(
     for command in [
         format!(r#"findstr secret "{}""#, outside.display()),
         format!(r#"type "{}""#, outside.display()),
+        "echo denied>scratch-only.txt".to_owned(),
         r#"echo altered>>"日本語\source.txt""#.to_owned(),
         r#""%ComSpec%" /D /C echo unexpected-success"#.to_owned(),
     ] {
@@ -316,6 +317,7 @@ async fn isolated_pipes(
         fs::read_to_string(subdir.join("source.txt")).unwrap(),
         "隔離した読み取り"
     );
+    assert!(!project.join("scratch-only.txt").exists());
     let rejected = shell
         .execute(json!({"command":"echo refused", "cwd":project.parent().unwrap()}))
         .await;

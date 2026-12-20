@@ -204,3 +204,72 @@ async fn publication_decision_rejects_deadlines_and_closing_and_is_final() {
     entry.reaped();
     assert_eq!(ledger.child_stats().unconfirmed, 0);
 }
+
+#[tokio::test]
+async fn a_new_output_has_the_same_authorization_and_stop_receipt_as_an_existing_edit() {
+    for action in ["cancel", "revoke", "race", "commit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let ledger = SpawnLedger::new();
+        let paths = LivePaths::default();
+        let (stop, cancel) = watch::channel(false);
+        let mut shell = prepare(dir.path(), &paths, &ledger);
+        shell.command =
+            windows_security::appcontainer::Invocation::parse("echo created>new.txt".into())
+                .unwrap();
+        let end = Some(Instant::now() + Duration::from_secs(30));
+        let mut child = shell
+            .spawn_supervised(Some(&ledger), cancel, end, true)
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            child.take_stdout().unwrap().read_to_end(&mut output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(output.is_empty());
+        assert!(!path.try_exists().unwrap());
+        match action {
+            "cancel" => {
+                stop.send_replace(true);
+            }
+            "revoke" => paths.set(Vec::new()),
+            "race" => fs::write(&path, b"concurrent").unwrap(),
+            _ => {}
+        }
+        child.acknowledge_setup();
+        let result = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .unwrap();
+        match action {
+            "commit" => {
+                assert!(result.unwrap().success());
+                stop.send_replace(true);
+                assert!(child.kill_and_wait().await.unwrap().success());
+                assert_eq!(child.edit_outcome(), Some(EditOutcome::Committed));
+                assert_eq!(fs::read(&path).unwrap(), b"created\r\n");
+            }
+            "race" => {
+                assert!(result.is_err());
+                assert_eq!(fs::read(&path).unwrap(), b"concurrent");
+            }
+            "revoke" => assert!(result.is_err()),
+            _ => assert!(!result.unwrap().success()),
+        }
+        if matches!(action, "cancel" | "revoke") {
+            assert!(!path.try_exists().unwrap());
+        }
+        assert!(child.retirement_confirmed());
+        drop(child);
+        ledger.close_fence();
+        tokio::time::timeout(Duration::from_secs(20), ledger.join_workers())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.child_stats().reaped, 1);
+        assert_eq!(ledger.child_stats().unconfirmed, 0);
+    }
+}

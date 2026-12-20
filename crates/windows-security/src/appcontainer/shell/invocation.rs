@@ -305,6 +305,12 @@ impl Invocation {
             cwd,
             image,
             edit_data: self.edit_data,
+            create: match &self.first.0 {
+                Kind::Script(script) if self.edit_data && self.tail.is_empty() => {
+                    script.to_str().and_then(new_output)
+                }
+                _ => None,
+            },
             nested: self.cargo_offline
                 || expected.is_some()
                 || matches!(self.first.0, Kind::Git(_))
@@ -345,6 +351,44 @@ impl Invocation {
                 .collect::<io::Result<_>>()?,
         })
     }
+}
+
+// Infer only an unconditional, literal echo redirection. This recognizes
+// the name of a possible new output. It never rewrites the cmd script.
+fn new_output(script: &str) -> Option<&std::path::Path> {
+    let (verb, rest) = split_name(script.trim_start_matches([' ', '\t']));
+    if !verb.eq_ignore_ascii_case("echo")
+        || rest.contains(['%', '!', '^', '&', '|', '<', '(', ')'])
+        || rest.chars().any(|ch| ch.is_control() && ch != '\t')
+    {
+        return None;
+    }
+    let (body, target) = rest.split_once('>')?;
+    // A digit immediately before > can select a different descriptor.
+    if body.ends_with(|c: char| c.is_ascii_digit()) || body.contains('"') {
+        return None;
+    }
+    let text = body.trim();
+    if text.is_empty()
+        || ["on", "off", "/?"]
+            .iter()
+            .any(|v| text.eq_ignore_ascii_case(v))
+    {
+        return None;
+    }
+    let target = target
+        .strip_prefix('>')
+        .unwrap_or(target)
+        .trim_matches([' ', '\t']);
+    let name = if let Some(quoted) = target.strip_prefix('"') {
+        quoted.strip_suffix('"')?
+    } else if !target.contains([' ', '\t']) {
+        target
+    } else {
+        return None;
+    };
+    crate::relative::check_long_name(name).ok()?;
+    Some(std::path::Path::new(name))
 }
 
 fn split_name(text: &str) -> (&str, &str) {
@@ -593,6 +637,59 @@ fn literal_arguments(mut text: &str) -> io::Result<Vec<OsString>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_literal_echo_can_request_a_new_project_file() {
+        for (cmd, wanted) in [
+            ("echo data>out.txt", "out.txt"),
+            (
+                r#" ECHO hello world >>"日本語 notes.txt""#,
+                "日本語 notes.txt",
+            ),
+        ] {
+            assert_eq!(new_output(cmd), Some(std::path::Path::new(wanted)));
+            let mut invocation = Invocation::parse(cmd.into()).unwrap();
+            let target = |cmd: &Invocation| {
+                cmd.layout(std::path::Path::new(""))
+                    .unwrap()
+                    .unwrap()
+                    .create
+                    .map(std::path::Path::to_owned)
+            };
+            assert_eq!(target(&invocation), None);
+            invocation.allow_project_edits();
+            assert_eq!(target(&invocation), Some(PathBuf::from(wanted)));
+        }
+        for cmd in [
+            "echo>out.txt",
+            "echo   >out.txt",
+            "echo on >out.txt",
+            "echo OFF>out.txt",
+            "echo /?>out.txt",
+            "echo muted 2>out.txt",
+            "echo x1>>out.txt",
+            "echo a>out.txt>other.txt",
+            "echo a>>>out.txt",
+            "echo %HOME%>out.txt",
+            "echo a>!name!.txt",
+            "echo x^>out.txt",
+            "echo a >out.txt && echo b",
+            "echo a | sort>out.txt",
+            "echo (a)>out.txt",
+            "type in.txt>out.txt",
+            "echo a>sub/out.txt",
+            "echo a>../out.txt",
+            "echo a>foo:out.txt",
+            "echo a>COM1.txt",
+            "echo a>LONGNA~1.txt",
+            "echo a>one name.txt",
+            "echo a>\"broken.txt",
+            "echo a>\"a.txt\" extra",
+            "echo a>\"a.txt\"\"b.txt\"",
+        ] {
+            assert!(new_output(cmd).is_none(), "{cmd}");
+        }
+    }
 
     #[test]
     fn git_shell_commands_are_read_only_project_operations() {

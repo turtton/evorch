@@ -54,6 +54,18 @@ pub(super) async fn supervised_shell_edits(project: &Path, ledger: &SpawnLedger)
         };
         assert_eq!(fs::read_to_string(&notes).unwrap(), text);
     }
+    let output = dir.join("追加 notes.txt");
+    for interactive in [false, true] {
+        let result = shell
+            .execute(json!({
+                "command":r#"echo created>"追加 notes.txt""#,"cwd":"編集","interactive":interactive
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(fs::read(&output).unwrap(), b"created\r\n");
+        fs::remove_file(&output).unwrap();
+    }
     let source = dir.join("example.rs");
     fs::write(&source, "// old\r\n").unwrap();
     for interactive in [false, true] {

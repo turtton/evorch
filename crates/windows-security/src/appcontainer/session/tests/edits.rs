@@ -308,3 +308,84 @@ fn hidden_or_system_ancestors_deny_edits_at_import_and_at_commit() {
         f.clean();
     }
 }
+
+#[test]
+fn new_literal_output_requires_the_captured_parent_and_an_absent_name() {
+    for action in ["collision", "replaced-parent", "cancel", "commit"] {
+        let f = Fixture::new();
+        let parent = f.project.join("日本語");
+        let path = parent.join("新規 file.rs");
+        let before = std::time::Instant::now();
+        let pending = finish(start(&f, r#"echo // content>>"新規 file.rs""#), true)
+            .unwrap()
+            .unwrap();
+        f.clean();
+        assert!(
+            pending
+                .relative_paths()
+                .eq([Path::new("日本語/新規 file.rs")])
+        );
+        assert!(!path.try_exists().unwrap());
+        match action {
+            "collision" => fs::write(parent.join("新規 FILE.RS"), b"concurrent").unwrap(),
+            "replaced-parent" => {
+                fs::rename(&parent, f.project.join("old")).unwrap();
+                fs::create_dir(&parent).unwrap();
+            }
+            _ => {}
+        }
+        let result = pending.commit(|| match action {
+            "commit" => Ok(()),
+            "cancel" => Err(io::ErrorKind::Interrupted.into()),
+            _ => panic!("unsafe creation reached gate: {action}"),
+        });
+        if action == "commit" {
+            result.unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"// content\r\n");
+            eprintln!(
+                "LPAC isolated create and TxF commit: {:?}",
+                before.elapsed()
+            );
+        } else {
+            let error = result.unwrap_err();
+            if action == "cancel" {
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            }
+            if action == "collision" {
+                assert_eq!(fs::read(&path).unwrap(), b"concurrent");
+            } else {
+                assert!(!path.try_exists().unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn literal_output_cannot_create_rules_or_hidden_files_or_grant_directory_writes() {
+    let f = Fixture::new();
+    let dir = f.project.join("日本語");
+    for name in [
+        "build.rs",
+        "AGENTS.md",
+        "requirements.txt",
+        ".hidden.txt",
+        "new.exe",
+    ] {
+        assert!(
+            finish(start(&f, &format!("echo denied>{name}")), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!dir.join(name).try_exists().unwrap());
+    }
+    for script in [
+        "echo hi>new.txt&&echo extra>other.txt",
+        "echo hi>data.txt&&echo extra>new.txt",
+    ] {
+        assert!(finish(start(&f, script), false).unwrap().is_none());
+        assert!(!dir.join("new.txt").try_exists().unwrap());
+        assert!(!dir.join("other.txt").try_exists().unwrap());
+        assert_eq!(fs::read(dir.join("data.txt")).unwrap(), b"original");
+    }
+    f.clean();
+}

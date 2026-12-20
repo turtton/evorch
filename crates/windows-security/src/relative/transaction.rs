@@ -20,8 +20,8 @@ use windows_sys::Win32::{
     System::WindowsProgramming::DRIVE_FIXED,
 };
 
-#[cfg(test)]
 mod create;
+pub(crate) use create::{absent, create_guarded};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Update {

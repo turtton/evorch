@@ -242,3 +242,4 @@
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Read-only full porcelain status in the Windows Git worker (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Short and porcelain status from nested project directories in the same Git worker (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Exclusive creation for one new Windows project output (F3). B approved. R2 checked the metadata-only collision probe. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
+| #1954 | Yes | 0 | 0 | 0 | unavailable | A single verified new output after shell success with the same owner and policy (F3, F4). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
