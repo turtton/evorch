@@ -498,7 +498,7 @@ fn readme_scenarios_are_well_formed() {
 // Given: the two committed README fixtures
 // Then: they carry where each value came from, every run they show is attributed to its thread,
 //       and what each shot is about is in them (an open lane, two subagents with a transcript,
-//       a completed plan, the five roles, a week of requests)
+//       the plan with its original in-progress tasks, the five roles, a week of requests)
 #[test]
 fn the_readme_fixture_meets_the_conditions_of_its_shots() {
     let fixture = readme::Fixture::load().expect("the fixtures load");
@@ -543,22 +543,102 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
         .as_deref()
         .expect("a plan thread");
     let plan = &measured.plans[plan_thread];
-    // The plan is a dummy at the user's request: every task is completed, and the progress
-    // the band and the sidebar draw says so (no blocked count).
     assert!(plan.tree.value.nodes.len() >= 2);
-    for plans in measured.plans.values() {
+    use workbench_protocol::namespaces::execution::plan::PlanTaskStatus;
+    let expected_in_progress = [
+        ("lane-a", &[][..]),
+        ("lane-b", &["t003"][..]),
+        ("lead", &["t005", "t006"][..]),
+    ];
+    assert_eq!(measured.plans.len(), expected_in_progress.len());
+    for (thread, expected_ids) in expected_in_progress {
+        let plans = &measured.plans[thread];
         let progress = &plans.tree.value.progress;
-        assert_eq!(progress.leaf_counts.completed, progress.leaf_count);
-        assert_eq!(progress.weighted_ppm.completed, 1_000_000);
-        assert_eq!(plans.summary.value.progress, *progress);
+        let nodes = &plans.tree.value.nodes;
+        let actual_in_progress: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.status == Some(PlanTaskStatus::InProgress))
+            .map(|node| node.task_id.as_str())
+            .collect();
+        assert_eq!(actual_in_progress, expected_ids, "{thread}");
         assert!(
-            plans
-                .tree
-                .value
-                .nodes
-                .iter()
-                .all(|node| { node.status.is_none_or(|s| format!("{s:?}") == "Completed") })
+            nodes.iter().all(|node| matches!(
+                node.status,
+                Some(PlanTaskStatus::Completed | PlanTaskStatus::InProgress)
+            )),
+            "{thread} has an unexpected plan node state"
         );
+        for node in nodes {
+            let completed = node.status == Some(PlanTaskStatus::Completed);
+            let in_progress = node.status == Some(PlanTaskStatus::InProgress);
+            assert_eq!(node.progress_ppm.pending, 0, "{thread}/{}", node.task_id);
+            assert_eq!(
+                node.progress_ppm.completed,
+                if completed { 1_000_000 } else { 0 },
+                "{thread}/{}",
+                node.task_id
+            );
+            assert_eq!(
+                node.progress_ppm.in_progress,
+                if in_progress { 1_000_000 } else { 0 },
+                "{thread}/{}",
+                node.task_id
+            );
+            assert_eq!(node.progress_ppm.blocked, 0, "{thread}/{}", node.task_id);
+            assert_eq!(
+                node.progress_ppm.interrupted, 0,
+                "{thread}/{}",
+                node.task_id
+            );
+        }
+        assert_eq!(progress.leaf_counts.blocked, 0, "{thread}");
+        assert_eq!(progress.leaf_counts.pending, 0, "{thread}");
+        assert_eq!(progress.leaf_counts.interrupted, 0, "{thread}");
+        assert_eq!(progress.weighted_ppm.blocked, 0, "{thread}");
+        assert_eq!(progress.weighted_ppm.pending, 0, "{thread}");
+        assert_eq!(progress.weighted_ppm.interrupted, 0, "{thread}");
+        assert_eq!(
+            progress.leaf_counts.completed + progress.leaf_counts.in_progress,
+            progress.leaf_count,
+            "{thread}"
+        );
+        assert_eq!(
+            progress.weighted_ppm.completed + progress.weighted_ppm.in_progress,
+            1_000_000,
+            "{thread}"
+        );
+        assert_eq!(
+            progress.leaf_counts.in_progress,
+            expected_ids.len() as u32,
+            "{thread}"
+        );
+        let leaf_weight: u64 = nodes
+            .iter()
+            .filter(|node| node.child_count == 0)
+            .map(|node| u64::from(node.weight))
+            .sum();
+        let completed_weight: u64 = nodes
+            .iter()
+            .filter(|node| node.child_count == 0 && node.status == Some(PlanTaskStatus::Completed))
+            .map(|node| u64::from(node.weight))
+            .sum();
+        let in_progress_weight: u64 = nodes
+            .iter()
+            .filter(|node| node.child_count == 0 && node.status == Some(PlanTaskStatus::InProgress))
+            .map(|node| u64::from(node.weight))
+            .sum();
+        assert!(leaf_weight > 0, "{thread}");
+        assert_eq!(
+            u64::from(progress.weighted_ppm.completed),
+            completed_weight * 1_000_000 / leaf_weight,
+            "{thread}"
+        );
+        assert_eq!(
+            u64::from(progress.weighted_ppm.in_progress),
+            in_progress_weight * 1_000_000 / leaf_weight,
+            "{thread}"
+        );
+        assert_eq!(plans.summary.value.progress, *progress);
     }
     for node in &plan.tree.value.nodes {
         assert!(

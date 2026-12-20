@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "Each value is an answer of the running core at the time stamped beside it. The values are not one snapshot. Ids are synthetic: thr-<key>, run-<key>. Provider profile names were replaced by neutral ones (claude-api, claude-sub, codex-sub) after the tool wrote the file. Plan node states were set to completed at the user's request (a dummy plan is shown); the plan titles are from the real plan.",
+  "note": "Each value is an answer of the running core at the time stamped beside it. The values are not one snapshot. Ids are synthetic: thr-<key>, run-<key>. Provider profile names were replaced by neutral ones (claude-api, claude-sub, codex-sub) after the tool wrote the file. Blocked and other non-in-progress plan nodes are shown as completed at the user's request; in-progress nodes are unchanged; the plan titles are from the real plan.",
   "tool": {
     "example": "crates/evorch/examples/readme_measurements.rs",
     "commit": "3a32b515d9e776c2822e477f55a6a2728fadefba"
@@ -1623,15 +1623,15 @@
             "leaf_count": 5,
             "leaf_counts": {
               "pending": 0,
-              "in_progress": 0,
-              "completed": 5,
+              "in_progress": 1,
+              "completed": 4,
               "blocked": 0,
               "interrupted": 0
             },
             "weighted_ppm": {
               "pending": 0,
-              "in_progress": 0,
-              "completed": 1000000,
+              "in_progress": 200000,
+              "completed": 800000,
               "blocked": 0,
               "interrupted": 0
             }
@@ -1649,15 +1649,15 @@
             "leaf_count": 5,
             "leaf_counts": {
               "pending": 0,
-              "in_progress": 0,
-              "completed": 5,
+              "in_progress": 1,
+              "completed": 4,
               "blocked": 0,
               "interrupted": 0
             },
             "weighted_ppm": {
               "pending": 0,
-              "in_progress": 0,
-              "completed": 1000000,
+              "in_progress": 200000,
+              "completed": 800000,
               "blocked": 0,
               "interrupted": 0
             }
@@ -1701,12 +1701,12 @@
               "position": 2,
               "depth": 1,
               "weight": 1,
-              "status": "completed",
+              "status": "in_progress",
               "child_count": 0,
               "progress_ppm": {
                 "pending": 0,
-                "in_progress": 0,
-                "completed": 1000000,
+                "in_progress": 1000000,
+                "completed": 0,
                 "blocked": 0,
                 "interrupted": 0
               }
@@ -1760,15 +1760,15 @@
             "leaf_count": 8,
             "leaf_counts": {
               "pending": 0,
-              "in_progress": 0,
-              "completed": 8,
+              "in_progress": 2,
+              "completed": 6,
               "blocked": 0,
               "interrupted": 0
             },
             "weighted_ppm": {
               "pending": 0,
-              "in_progress": 0,
-              "completed": 1000000,
+              "in_progress": 250000,
+              "completed": 750000,
               "blocked": 0,
               "interrupted": 0
             }
@@ -1786,15 +1786,15 @@
             "leaf_count": 8,
             "leaf_counts": {
               "pending": 0,
-              "in_progress": 0,
-              "completed": 8,
+              "in_progress": 2,
+              "completed": 6,
               "blocked": 0,
               "interrupted": 0
             },
             "weighted_ppm": {
               "pending": 0,
-              "in_progress": 0,
-              "completed": 1000000,
+              "in_progress": 250000,
+              "completed": 750000,
               "blocked": 0,
               "interrupted": 0
             }
@@ -1870,12 +1870,12 @@
               "position": 4,
               "depth": 1,
               "weight": 1,
-              "status": "completed",
+              "status": "in_progress",
               "child_count": 0,
               "progress_ppm": {
                 "pending": 0,
-                "in_progress": 0,
-                "completed": 1000000,
+                "in_progress": 1000000,
+                "completed": 0,
                 "blocked": 0,
                 "interrupted": 0
               }
@@ -1886,12 +1886,12 @@
               "position": 5,
               "depth": 1,
               "weight": 1,
-              "status": "completed",
+              "status": "in_progress",
               "child_count": 0,
               "progress_ppm": {
                 "pending": 0,
-                "in_progress": 0,
-                "completed": 1000000,
+                "in_progress": 1000000,
+                "completed": 0,
                 "blocked": 0,
                 "interrupted": 0
               }
