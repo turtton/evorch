@@ -60,10 +60,11 @@ fn a_cache_source_swapped_after_wrapping_still_binds_the_original() {
         cwd: None,
         extra_env: Vec::new(),
     };
-    // A bubblewrap that cannot bind descriptors refuses this wrap as unavailable.
-    let wrapped = match BwrapSandbox::detect(SandboxConfig::from_boundary(boundary))
-        .and_then(|sandbox| sandbox.wrap(spec))
-    {
+    // A bubblewrap that cannot bind descriptors refuses this wrap as unavailable. The sandbox
+    // owns the scratch the command binds, so it lives until the command has run.
+    let wrapped = BwrapSandbox::detect(SandboxConfig::from_boundary(boundary))
+        .and_then(|sandbox| Ok((sandbox.wrap(spec)?, sandbox)));
+    let (wrapped, _sandbox) = match wrapped {
         Ok(wrapped) => wrapped,
         Err(error @ sandbox::SandboxError::Unavailable { .. }) => {
             assert!(

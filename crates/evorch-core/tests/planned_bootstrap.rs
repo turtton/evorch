@@ -204,9 +204,10 @@ models = [{{ route = "fixture" }}]
         f.advance();
         if scenario == "probe_success" {
             let ready = f.event("ready");
+            // The feature probe, then the descriptor-bind probe it passed on to.
             assert_eq!(
                 ready["probe"],
-                serde_json::json!({"registered":1,"reaped":1,"unconfirmed":0})
+                serde_json::json!({"registered":2,"reaped":2,"unconfirmed":0})
             );
             assert!(mock.received_requests().await.unwrap().is_empty());
             assert!(!git_marker.exists(), "learning awaits activation");
