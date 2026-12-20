@@ -64,7 +64,7 @@ pub(crate) fn platform_system_regions() -> Vec<PathBuf> {
                     std::fs::read_link("/var/db/xcode_select_link").ok(),
                     real,
                 );
-                regions.extend(selected.filter(|dir| !regions.contains(dir) && dir.is_dir()));
+                regions.extend(selected.filter(|dir| !regions.contains(dir)));
                 regions
             })
             .clone()
@@ -96,7 +96,7 @@ const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 
 /// The selected developer directory, found without starting `xcode-select`:
 /// the first of `DEVELOPER_DIR`, the link `xcode-select -s` writes, and the
-/// Command Line Tools whose real path is a developer directory. Any other
+/// Command Line Tools whose real path is an existing developer directory. Any other
 /// value is ignored, so the variable cannot add an arbitrary system region.
 #[cfg(target_os = "macos")]
 fn developer_dir(
@@ -111,7 +111,7 @@ fn developer_dir(
         .chain([PathBuf::from(COMMAND_LINE_TOOLS)])
         .filter(|path| path.is_absolute())
         .filter_map(|path| real(&path))
-        .find(|path| is_developer_dir(path))
+        .find(|path| is_developer_dir(path) && path.is_dir())
 }
 
 /// Whether the real path `path` is the Command Line Tools or the
@@ -298,6 +298,26 @@ mod tests {
                 PathBuf::from("/usr/bin"),
                 PathBuf::from("/System/Volumes/Preboot/Cryptexes/App"),
             ]
+        );
+    }
+
+    // Given: DEVELOPER_DIR naming a regular file at an app's Contents/Developer, and a valid
+    // selection after it / When: choosing / Then: the file is skipped and the selection wins.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_named_like_a_developer_directory_does_not_shadow_the_next_candidate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("File.app/Contents/Developer");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let xcode = root.join("Xcode.app/Contents/Developer");
+        std::fs::create_dir_all(&xcode).unwrap();
+        let real = |path: &Path| path.canonicalize().ok();
+        let variable = Some(file.into_os_string());
+        assert_eq!(
+            developer_dir(variable, Some(xcode.clone()), real),
+            Some(xcode)
         );
     }
 }
