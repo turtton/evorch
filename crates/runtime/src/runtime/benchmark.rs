@@ -9,8 +9,9 @@ pub(crate) fn production_executor(
 ) -> Result<Arc<tools::ToolExecutor>, RuntimeError> {
     // Global output artifacts may contain later baseline evidence. Benchmark
     // executors return artifacts inside the trial workspace instead.
+    // Linux-only (ADR 0052): it needs the PID namespace of `isolate_processes`, which only bwrap gives.
     let sandbox = sandbox::BwrapSandbox::detect(
-        sandbox::BwrapConfig::new(root.clone())
+        sandbox::SandboxConfig::new(root.clone())
             .allow_network(false)
             .isolate_processes(),
     )

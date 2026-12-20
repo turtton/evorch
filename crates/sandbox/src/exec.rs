@@ -122,7 +122,7 @@ pub trait Sandbox: Send + Sync {
     /// Return the same filesystem sandbox with access to the host network.
     /// Unsupported implementations fail closed instead of removing isolation.
     fn with_network_access(&self) -> Result<Arc<dyn Sandbox>, SandboxError> {
-        Err(SandboxError::BwrapUnavailable {
+        Err(SandboxError::Unavailable {
             detail: "network-only shell access is unavailable for this sandbox".into(),
         })
     }

@@ -4,13 +4,13 @@ use std::process::Stdio;
 
 use sandbox::owned::OwnedSession;
 use sandbox::upload::UploadBatch;
-use sandbox::{BwrapConfig, BwrapSandbox, CommandSpec, Sandbox, SandboxBoundary};
+use sandbox::{BwrapSandbox, CommandSpec, Sandbox, SandboxBoundary, SandboxConfig};
 
 #[test]
 fn default_bwrap_does_not_mount_browser_upload_staging() {
     let workspace = tempfile::tempdir().unwrap();
     let boundary = SandboxBoundary::new(workspace.path().canonicalize().unwrap());
-    let sandbox = match BwrapSandbox::detect(BwrapConfig::from_boundary(boundary.clone())) {
+    let sandbox = match BwrapSandbox::detect(SandboxConfig::from_boundary(boundary.clone())) {
         Ok(sandbox) => sandbox,
         Err(error) => {
             assert!(

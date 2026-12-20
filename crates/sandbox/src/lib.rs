@@ -5,6 +5,7 @@ pub mod attachments;
 pub mod boundary;
 pub mod bwrap;
 pub mod composition;
+pub mod config;
 mod cpu_budget;
 pub mod credential;
 #[cfg(unix)]
@@ -21,6 +22,8 @@ pub mod network;
 pub mod owned;
 #[cfg(unix)]
 pub mod pinned;
+pub mod planned;
+pub mod platform;
 pub mod policy;
 #[cfg(not(target_os = "linux"))]
 mod process;
@@ -35,8 +38,9 @@ pub use boundary::{
     AllowedRegions, BoundaryRegion, LivePaths, PathAccess, RegionIdentity, SandboxBoundary,
     ThreadReadDirectory, region_access,
 };
-pub use bwrap::{BwrapConfig, BwrapSandbox};
+pub use bwrap::BwrapSandbox;
 pub use composition::production_sandbox;
+pub use config::SandboxConfig;
 pub use cpu_budget::{ShellCpuBudget, ShellCpuPlacement};
 pub use credential::{
     CredentialStore, FileCredentialStore, KeyringGate, Secret, open_default, open_keychain_only,
@@ -49,6 +53,7 @@ pub use keychain::KeyringCredentialStore;
 pub use ledger::{Admission, ChildId, ChildKind, SpawnError, SpawnLedger};
 pub use minimal::MinimalSandbox;
 pub use network::NetworkPolicy;
+pub use planned::PlannedSandbox;
 pub use policy::{Action, ApprovalMode, ApprovalPolicy, Capabilities, PolicyDecision, resolve};
 pub use scratch::{BoundedError, BoundedRemoval, ScratchRoot};
 pub use session::SessionError;

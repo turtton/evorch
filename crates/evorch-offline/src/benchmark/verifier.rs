@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use event_bus::EventBus;
-use sandbox::{BwrapConfig, BwrapSandbox, DirectSandbox};
+use sandbox::{BwrapSandbox, DirectSandbox, SandboxConfig};
 use tools::{ToolExecutionContext, ToolExecutor};
 
 use super::storage::{Evaluation, copy_fixture, file_inventory, tampered_files};
@@ -88,8 +88,9 @@ async fn evaluate_inner(
     }
     let bus = Arc::new(EventBus::new(32));
     let sandbox: Arc<dyn sandbox::Sandbox> = match context.sandbox {
+        // Linux-only (ADR 0052): it needs the PID namespace of `isolate_processes`, which only bwrap gives.
         SandboxChoice::Production => Arc::new(BwrapSandbox::detect(
-            BwrapConfig::new(verify_workspace.clone())
+            SandboxConfig::new(verify_workspace.clone())
                 .isolate_processes()
                 .allow_network(false),
         )?),

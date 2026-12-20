@@ -943,7 +943,7 @@ pub(crate) async fn run_agent(
                     .and_then(|runtime| runtime.sandbox_factory.clone())
                 {
                     Some(factory) => factory.build(&state.policy, &mounts),
-                    None => crate::network::BwrapFactory.build(&state.policy, &mounts),
+                    None => crate::network::PlatformFactory.build(&state.policy, &mounts),
                 };
                 sandbox
                     .and_then(|sandbox| {

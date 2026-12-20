@@ -508,7 +508,7 @@ fn a_direct_session_survives_the_retirement_of_the_thread_that_created_it() {
 fn a_bwrap_session_survives_the_retirement_of_the_thread_that_created_it() {
     let workspace = tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).unwrap();
     let sandbox =
-        sandbox::BwrapSandbox::detect(sandbox::BwrapConfig::new(workspace.path().to_path_buf()))
+        sandbox::BwrapSandbox::detect(sandbox::SandboxConfig::new(workspace.path().to_path_buf()))
             .expect("bwrap required");
     survives_its_creator_thread(&sandbox, sandboxed("echo READY; read gate; exit 0"));
 }

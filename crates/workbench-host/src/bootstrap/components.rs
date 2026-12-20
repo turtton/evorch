@@ -53,13 +53,11 @@ impl ExecutionComponents {
                 workspace.project_root().to_path_buf(),
             )
             .map_err(sandbox_error)?;
-            Ok(Arc::new(
-                sandbox::BwrapSandbox::detect_owned(
-                    sandbox::BwrapConfig::from_boundary(boundary),
-                    &ledger,
-                )
-                .map_err(sandbox_error)?,
-            ))
+            sandbox::platform::detect_owned(
+                sandbox::SandboxConfig::from_boundary(boundary),
+                &ledger,
+            )
+            .map_err(sandbox_error)
         };
         #[cfg(any(test, feature = "test-support"))]
         let sandbox = match test_sandbox {
@@ -89,7 +87,7 @@ impl ExecutionComponents {
         root: PathBuf,
         config: &config::Config,
         host_tools: Vec<Arc<dyn tools::Tool>>,
-        sandbox: Arc<sandbox::bwrap::PlannedBwrap>,
+        sandbox: Arc<sandbox::PlannedSandbox>,
     ) -> Result<Self, runtime::RuntimeError> {
         let ledger = sandbox.ledger().clone();
         let workspace = WorkspaceSeam::production_owned(root, ledger.clone())?;
@@ -108,7 +106,7 @@ impl ExecutionComponents {
     }
 
     /// For a core without providers whose fixed test-seam model is never replaced: it can serve
-    /// health without requiring bwrap or exposing tools.
+    /// health without requiring a platform sandbox or exposing tools.
     /// The legacy GUI deliberately keeps production tools, including in demo mode.
     pub fn unconfigured(bus: Arc<EventBus>, root: PathBuf) -> Result<Self, runtime::RuntimeError> {
         Ok(Self {

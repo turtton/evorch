@@ -51,7 +51,7 @@ impl WorkspaceSeam {
     /// # Errors
     /// project root を canonicalize できない場合に [`RuntimeError::Workspace`] を返す。
     pub fn production(project_root: PathBuf) -> Result<Self, RuntimeError> {
-        Self::with_factory(project_root, Arc::new(crate::network::BwrapFactory))
+        Self::with_factory(project_root, Arc::new(crate::network::PlatformFactory))
     }
 
     /// Core composition: register every per-run sandbox probe in its central ledger.
@@ -61,7 +61,7 @@ impl WorkspaceSeam {
     ) -> Result<Self, RuntimeError> {
         Self::with_factory(
             project_root,
-            Arc::new(crate::network::OwnedBwrapFactory(ledger)),
+            Arc::new(crate::network::OwnedPlatformFactory(ledger)),
         )
     }
 

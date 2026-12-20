@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 
 use event_bus::{Event, EventBus, ToolEvent};
 use sandbox::{
-    Action, ApprovalGate, ApprovalOutcome, ApprovalPolicy, BwrapConfig, Capabilities, Sandbox,
+    Action, ApprovalGate, ApprovalOutcome, ApprovalPolicy, Capabilities, Sandbox, SandboxConfig,
     SandboxError, resolve,
 };
 
@@ -922,21 +922,22 @@ impl ToolExecutor {
     /// read / write / edit / apply_patch / grep / shell / git_diff の 7 標準ツールを登録し、
     /// production 用の fail-closed なサンドボックスを注入した実行器を生成する。
     ///
-    /// `sandbox::production_sandbox`（composition root）経由で `BwrapSandbox` を
-    /// 構築する。bwrap の検出に失敗した場合はフォールバックせずエラーを返す。
+    /// `sandbox::production_sandbox`（composition root）経由でプラットフォームの
+    /// サンドボックス（Linux では bwrap）を構築する。検出に失敗した場合はフォールバックせず
+    /// エラーを返す。
     /// web_search / web_fetch が必要な呼び出し元は返り値に
     /// [`ToolExecutor::with_web_tools`] を連鎖させること。
     ///
     /// # Errors
     ///
-    /// bwrap を検出・機能確認できない場合は `SandboxError` を返す。
+    /// プラットフォームのサンドボックスを検出・機能確認できない場合は `SandboxError` を返す。
     pub fn with_production_sandbox(
         event_bus: Arc<EventBus>,
-        config: BwrapConfig,
+        config: SandboxConfig,
     ) -> Result<Self, SandboxError> {
         let root = config.workspace_root().to_path_buf();
         let output_root =
-            crate::output::output_root().map_err(|error| SandboxError::BwrapUnavailable {
+            crate::output::output_root().map_err(|error| SandboxError::Unavailable {
                 detail: format!("temporary output directory: {error}"),
             })?;
         let config = config.ro_bind(output_root);

@@ -1,5 +1,5 @@
 use super::*;
-use crate::boundary::{LivePaths, PathAccess};
+use crate::boundary::{LivePaths, PathAccess, SandboxBoundary};
 use std::fs;
 use std::os::unix::fs::symlink;
 
@@ -8,7 +8,7 @@ fn fixture(home: &Path, paths: LivePaths, access: PathAccess) -> BwrapSandbox {
         .without_tool_caches()
         .with_allowed(paths, access);
     boundary.host_home = Some(home.into());
-    super::tests::sandbox(BwrapConfig::from_boundary(boundary))
+    super::tests::sandbox(SandboxConfig::from_boundary(boundary))
 }
 
 #[test]
