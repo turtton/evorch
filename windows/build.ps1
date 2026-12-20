@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-# Build the interpreter first. Hash the actual executable after signing, if any.
+# Build the two workers first. Hash the actual executables after signing, if any.
 param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff, [switch]$TestRecovery)
 $ErrorActionPreference = 'Stop'
 $flags = @('--locked')
@@ -8,16 +8,22 @@ if ($Release) { $flags += '--release'; $profileName = 'release' }
 $guest = 'target/wasm32-wasip1/release/evorch-js-worker.wasm'
 if (!(Test-Path $guest -PathType Leaf)) { throw "Build the WASI guest first ($guest)" }
 $env:EVORCH_JS_GUEST_WASM = (Resolve-Path $guest).Path
-cargo build @flags -p evorch-js-worker --bin evorch-js-worker
-if ($LASTEXITCODE) { throw 'Interpreter build failed' }
+# A previous build in the same PowerShell must not affect the worker image.
+$env:EVORCH_WINDOWS_GIT_SHA256 = $null
+cargo build @flags -p evorch-js-worker --bin evorch-js-worker -p windows-security --features windows-security/diff-worker --bin evorch-git-worker
+if ($LASTEXITCODE) { throw 'Worker build failed' }
 $worker = "target/$profileName/evorch-js-worker.exe"
-# Cargo can hard-link the binary into deps. The production file identity
-# check requires a single link, so replace only the top-level directory entry.
-$destination = (Resolve-Path $worker).Path
-$standalone = "$destination.$([guid]::NewGuid()).tmp"
-[IO.File]::Copy($destination, $standalone)
-[IO.File]::Move($standalone, $destination, $true)
+$gitWorker = "target/$profileName/evorch-git-worker.exe"
+# Cargo can hard-link each binary into deps. The production identity check
+# requires a single link, so replace only the top-level directory entries.
+foreach ($image in $worker, $gitWorker) {
+    $destination = (Resolve-Path $image).Path
+    $standalone = "$destination.$([guid]::NewGuid()).tmp"
+    [IO.File]::Copy($destination, $standalone)
+    [IO.File]::Move($standalone, $destination, $true)
+}
 $env:EVORCH_WINDOWS_JS_SHA256 = (Get-FileHash -Algorithm SHA256 $worker).Hash
+$env:EVORCH_WINDOWS_GIT_SHA256 = (Get-FileHash -Algorithm SHA256 $gitWorker).Hash
 # Link the second Core in the same build graph. No extra dependency build.
 $handoff = @()
 if ($TestHandoff) {
@@ -39,15 +45,19 @@ if ($TestWorker -or $TestRecovery) {
     $previousDesktop = $env:EVORCH_TEST_DESKTOP
     $previousWorker = $env:EVORCH_TEST_JS_REQUIRED
     try {
-        Copy-Item $worker $install.FullName
+        Copy-Item -Path $worker, $gitWorker -Destination $install.FullName
         if ($TestWorker) {
             $test = @($tests | Where-Object { $_.target.name -eq 'windows_js' })
             if ($test.Count -ne 1) { throw 'Expected one Windows JS test binary' }
             $harness = Join-Path $install.FullName 'windows_js.exe'
             Copy-Item $test[0].executable $harness
             $env:EVORCH_TEST_JS_REQUIRED = "1"
+            $suite = & $harness --list
+            if ($LASTEXITCODE -or !($suite -match 'git::packaged_worker_reports_unstaged_changes: test') -or !($suite -match 'verified_worker_runs_without_host_capabilities_and_reaps_on_drop: test')) {
+                throw 'A packaged worker test is missing'
+            }
             & $harness --nocapture
-            if ($LASTEXITCODE) { throw 'Windows JS worker test failed' }
+            if ($LASTEXITCODE) { throw 'Windows worker tests failed' }
         }
         if ($TestRecovery) {
             $test = @($tests | Where-Object { $_.target.name -eq 'quarantine_admin' })

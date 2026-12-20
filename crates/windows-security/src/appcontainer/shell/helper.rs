@@ -2,6 +2,7 @@
 //! Copy only pinned executables and approved libraries into the loader directory.
 use super::{super::stage, *};
 use crate::{denied, identity, installation};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use windows_sys::Win32::Storage::FileSystem::{FILE_EXECUTE, FILE_GENERIC_READ};
 
@@ -51,7 +52,7 @@ impl Image {
             }
         }
         let (other, _dirs) = installation::pin_executable(&base.join(sibling))?;
-        let mut image = Self::install(stage, None, vec![(name, file)], 256 << 20, check)?;
+        let mut image = Self::install(stage, None, (name, file), 256 << 20, None, check)?;
         image._pins.push(other);
         Ok(image)
     }
@@ -85,7 +86,7 @@ impl Image {
             Standalone::Checker => ("checker.exe", 64 << 20),
             Standalone::LanguageServer => ("language-server.exe", 256 << 20),
         };
-        Self::install(stage, None, vec![(name, file)], limit, check)
+        Self::install(stage, None, (name, file), limit, None, check)
     }
 
     /// Only accept pinned sources selected by a typed operation. Keep the
@@ -93,14 +94,14 @@ impl Image {
     pub(super) fn install(
         stage: &stage::Stage,
         subdirectory: Option<&'static str>,
-        files: Vec<(&'static str, File)>,
-        mut budget: u64,
+        (name, mut file): (&'static str, File),
+        budget: u64,
+        expected: Option<&str>,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         let grant = stage::read_grant(&stage.package)?;
         let mut pins = vec![];
         let mut base = stage.workspace.clone();
-        let name = files.first().ok_or_else(denied)?.0;
         relative::StagedObjects::with_acl(&grant, |objects| {
             let dir = match subdirectory {
                 Some(name) => {
@@ -111,34 +112,51 @@ impl Image {
                 None => return Err(denied()),
             };
             let mut buf = vec![0u8; 64 * 1024];
-            for (name, mut file) in files {
+            check()?;
+            let size = file.metadata()?.len();
+            if size == 0 || size > budget {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            let mut target = objects.create(&dir, Path::new(name), false)?;
+            let mut remaining = size;
+            while remaining > 0 {
                 check()?;
-                let size = file.metadata()?.len();
-                if size == 0 || size > budget {
-                    return Err(io::ErrorKind::FileTooLarge.into());
-                }
-                budget -= size;
-                let mut target = objects.create(&dir, Path::new(name), false)?;
+                let len = remaining.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..len])?;
+                target.write_all(&buf[..len])?;
+                remaining -= len as u64;
+            }
+            let id = identity(&target)?;
+            drop(target);
+            let mut pin = File::options()
+                .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(base.join(name))?;
+            if identity(&pin)? != id || pin.metadata()?.len() != size {
+                return Err(denied());
+            }
+            if let Some(expected) = expected {
+                // Authenticate the staged bytes through the same non-writable
+                // handle that remains pinned until the entire Job is retired.
+                relative::require_unnamed_stream(&pin)?;
+                let mut hash = Sha256::new();
                 let mut remaining = size;
                 while remaining > 0 {
                     check()?;
                     let len = remaining.min(buf.len() as u64) as usize;
-                    file.read_exact(&mut buf[..len])?;
-                    target.write_all(&buf[..len])?;
+                    pin.read_exact(&mut buf[..len])?;
+                    hash.update(&buf[..len]);
                     remaining -= len as u64;
                 }
-                let id = identity(&target)?;
-                drop(target);
-                let pin = File::options()
-                    .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
-                    .share_mode(FILE_SHARE_READ)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(base.join(name))?;
-                if identity(&pin)? != id || pin.metadata()?.len() != size {
-                    return Err(denied());
+                if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Windows Git worker does not match this build",
+                    ));
                 }
-                pins.push(pin);
             }
+            pins.push(pin);
             pins.push(dir);
             Ok(())
         })?;

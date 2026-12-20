@@ -1,0 +1,160 @@
+//! Keep the complete Git oracle suite in windows-security. This smaller
+//! fixture proves that the installed application can use that same worker.
+use sandbox::{SandboxConfig, SpawnLedger, platform};
+use serde_json::json;
+use std::{fs, path::Path, process::Command, time::Instant};
+use tools::{GitDiff, Tool, ToolError};
+
+const CASE: &str = "git::packaged_worker_reports_unstaged_changes";
+
+fn seed(workspace: &Path) {
+    // Only Git for Windows and fixture-controlled input, before any
+    // untrusted metadata or executables have been placed in the project.
+    let git = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+        .join(r"Git\cmd\git.exe");
+    windows_security::validate_installation(&git).unwrap();
+    for args in [
+        &["init", "--template="][..],
+        &["config", "core.autocrlf", "true"],
+        &["config", "core.filemode", "false"],
+        &["add", "."],
+    ] {
+        let mut cmd = Command::new(&git);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                cmd.env_remove(key);
+            }
+        }
+        let output = cmd
+            .current_dir(workspace)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", workspace.join("empty"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn check_installation() {
+    let current = std::env::current_exe().unwrap();
+    let temp = tempfile::tempdir_in(current.parent().unwrap()).unwrap();
+    let harness = temp.path().join("harness.exe");
+    fs::copy(&current, &harness).unwrap();
+    let worker = temp.path().join("evorch-git-worker.exe");
+    let rejected = |exe: &Path, reason: &str| {
+        let mut cmd = Command::new(exe);
+        cmd.args(["--exact", CASE, "--nocapture"])
+            .env("EVORCH_TEST_GIT_REFUSAL", reason);
+        if reason == "cannot override" {
+            cmd.env(
+                "EVORCH_GIT_WORKER",
+                current.with_file_name("evorch-git-worker.exe"),
+            );
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    rejected(&harness, "missing");
+    fs::write(&worker, b"other build").unwrap();
+    rejected(&harness, "does not match");
+    rejected(&current, "cannot override");
+}
+
+#[tokio::test]
+async fn packaged_worker_reports_unstaged_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work 日本語");
+    let sub = workspace.join("下");
+    fs::create_dir_all(&sub).unwrap();
+    let ledger = SpawnLedger::new();
+    let policy = platform::detect_owned(SandboxConfig::new(workspace.clone()), &ledger).unwrap();
+    let tool = GitDiff::new(policy).with_spawn_ledger(ledger.clone());
+    assert!(matches!(
+        tool.execute(json!({})).await,
+        Err(ToolError::NotAGitRepository { .. })
+    ));
+    fs::write(workspace.join("sibling.txt"), "sibling\r\n").unwrap();
+    fs::write(sub.join("項目 1.txt"), "initial\r\n").unwrap();
+    fs::write(workspace.join("staged.txt"), "staged-only\r\n").unwrap();
+    seed(&workspace);
+    let refusal = std::env::var("EVORCH_TEST_GIT_REFUSAL").ok().or_else(|| {
+        if option_env!("EVORCH_WINDOWS_GIT_SHA256").is_some() {
+            return None;
+        }
+        assert!(std::env::var_os("EVORCH_TEST_JS_REQUIRED").is_none());
+        Some("no packaged".into())
+    });
+    if let Some(reason) = refusal {
+        let Err(ToolError::SpawnFailed { detail, .. }) = tool.execute(json!({})).await else {
+            panic!("worker should have failed authentication: {reason}");
+        };
+        assert!(reason == "missing" || detail.contains(&reason), "{detail}");
+        assert_eq!(ledger.child_stats().registered, 0);
+        ledger.join_workers().await.unwrap();
+        return;
+    }
+    assert_eq!(tool.execute(json!({})).await.unwrap().content, "");
+    fs::write(workspace.join("sibling.txt"), "elsewhere\r\n").unwrap();
+    fs::write(sub.join("項目 1.txt"), "after\r\n").unwrap();
+    fs::write(workspace.join("evorch-git-worker.exe"), "shadow").unwrap();
+    let git = workspace.join(".git");
+    let index = fs::read(git.join("index")).unwrap();
+    let start = Instant::now();
+    for (request, nested, sibling) in [
+        (json!({}), true, true),
+        (json!({"cwd":sub}), true, true),
+        (json!({"cwd":"下","path":"項目 1.txt"}), true, false),
+        (json!({"cwd":"下","path":"../sibling.txt"}), false, true),
+        (json!({"path":"下/項目 1.txt"}), true, false),
+    ] {
+        let output = tool.execute(request).await.unwrap().content;
+        assert_eq!(output.contains("+after\n"), nested, "{output}");
+        assert_eq!(output.contains("+elsewhere\n"), sibling, "{output}");
+        assert!(!output.contains("staged-only"));
+    }
+    eprintln!("Packaged Git, five requests: {:?}", start.elapsed());
+    assert_eq!(fs::read(git.join("index")).unwrap(), index);
+    assert!(!git.join("index.lock").exists());
+    let count = ledger.child_stats().registered;
+    assert_eq!(count, 6);
+    for request in [
+        json!({"cwd":".."}),
+        json!({"cwd":".git"}),
+        json!({"cwd":".GiT/../下"}),
+        json!({"cwd":git.join("objects")}),
+        json!({"path":"../outside"}),
+        json!({"path":":(top)sibling.txt"}),
+        json!({"path":"stream:private"}),
+        json!({"path":".git/HEAD"}),
+    ] {
+        assert!(tool.execute(request).await.is_err());
+    }
+    assert_eq!(count, ledger.child_stats().registered);
+    fs::rename(&git, workspace.join("detached")).unwrap();
+    fs::write(&git, "gitdir: detached\n").unwrap();
+    assert!(tool.execute(json!({})).await.is_err());
+    ledger.close_fence();
+    assert!(tool.execute(json!({})).await.is_err());
+    ledger.join_workers().await.unwrap();
+    let stats = ledger.child_stats();
+    assert_eq!(
+        (stats.registered, stats.reaped, stats.unconfirmed),
+        (count, count, 0)
+    );
+    check_installation();
+}

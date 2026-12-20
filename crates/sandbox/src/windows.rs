@@ -45,6 +45,7 @@ pub struct IsolatedProcess {
 
 #[derive(Debug)]
 pub(crate) enum Purpose {
+    GitDiff,
     Video(String),
     LanguageServer,
     Shell(Option<crate::ShellCpuPlacement>),
@@ -54,6 +55,7 @@ pub(crate) enum Purpose {
 impl Purpose {
     fn kind(&self) -> crate::ChildKind {
         match self {
+            Self::GitDiff => crate::ChildKind::Other,
             Self::Shell(_) => crate::ChildKind::ShellJob,
             Self::Checker | Self::LanguageServer | Self::Video(_) => {
                 crate::ChildKind::SandboxSession
@@ -62,6 +64,7 @@ impl Purpose {
     }
     pub(crate) fn label(&self) -> &str {
         match self {
+            Self::GitDiff => "git-diff",
             Self::Shell(_) => "isolated-shell",
             Self::Checker => "comment-checker",
             Self::Video(label) => label,
@@ -69,7 +72,7 @@ impl Purpose {
         }
     }
     pub(crate) fn closed_stdin(&self) -> bool {
-        matches!(self, Self::Video(_))
+        matches!(self, Self::Video(_) | Self::GitDiff)
     }
 }
 
@@ -170,6 +173,7 @@ impl Sandbox for WindowsSandbox {
             .workspace
             .as_ref()
             .map_err(|e| unavailable(e.to_owned()))?;
+        let mut directory = PathBuf::new();
         let (purpose, command) = match spec {
             ProcessSpec::LanguageServer(command) => {
                 if command.cwd.is_some() || !command.extra_env.is_empty() {
@@ -206,15 +210,24 @@ impl Sandbox for WindowsSandbox {
                     prompt,
                 ),
             ),
-            ProcessSpec::GitDiff { .. } => {
-                return Err(unavailable("Isolated Git is unavailable on Windows"));
+            ProcessSpec::GitDiff { cwd, path } => {
+                use windows_security::appcontainer::Invocation;
+                let relative = if cwd.is_absolute() {
+                    workspace.relative_cwd(Some(&cwd))?
+                } else {
+                    cwd
+                };
+                directory = Invocation::git_cwd(&relative).map_err(|_| {
+                    unavailable("Git cwd must stay inside the selected project and outside .git")
+                })?;
+                (Purpose::GitDiff, Invocation::git_diff(path))
             }
         };
         Ok(ProcessLaunch::isolated(IsolatedProcess {
             purpose,
             workspace: workspace.clone(),
             ledger: self.ledger.clone(),
-            cwd: directory::Directory::Project(PathBuf::new()),
+            cwd: directory::Directory::Project(directory),
             command,
             interactive: false,
         }))

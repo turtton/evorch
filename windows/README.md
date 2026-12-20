@@ -1,7 +1,7 @@
 # Windows x64
 
 The Windows build uses the workspace's egui workbench, CLI, resident Core,
-offline helper and JavaScript worker on one Windows PC. WSL is unnecessary.
+offline helper, Git worker and JavaScript worker on one Windows PC. WSL is unnecessary.
 Windows support is in development. See the limitations below before using it
 for a project that requires automated command execution.
 
@@ -9,7 +9,7 @@ for a project that requires automated command execution.
 
 Extract the Windows workflow artifact. In PowerShell, change into its
 `target\debug` directory (or `target\release` for a manual build).
-Keep all five executables together in a directory writable only by trusted users.
+Keep all six executables together in a directory writable only by trusted users.
 
 ```powershell
 .\evorch-gui.exe
@@ -34,7 +34,7 @@ and confirm. The CLI waits for the successor and the workbench reconnects.
 Use `evorch.exe core restart status` to check progress after disconnecting.
 Planned restarts require single-link executables on a fixed local NTFS drive.
 
-To switch to a compatible installation, keep all five matching executables
+To switch to a compatible installation, keep all six matching executables
 together in each directory. Add a fixed target to the user
 `config.toml` and run `evorch.exe core restart request --target alternate`.
 
@@ -187,18 +187,19 @@ reuses the previous input. It also verifies that a discard requires confirmation
 that blocked operations stay blocked and that a second cold start preserves
 one discard and its audit record.
 
-The packaged worker embeds QuickJS compiled to WebAssembly. A separate
+The packaged JavaScript worker embeds QuickJS compiled to WebAssembly. A separate
 Windows interpreter runs the guest with only standard streams, clocks and
 randomness. The guest receives no filesystem mounts, host environment or
 network sockets. Core mediates tool calls and enforces the outer deadline.
 The interpreter limits linear memory to 512 MiB in addition to the configured
 QuickJS budget. As on Linux, `run_js` must be enabled in the tool settings.
 
-The build script binds Core and the other clients to the SHA-256 of the
-packaged worker. If signing executables, sign the worker before computing
-that digest and building clients. Keep matching versions together.
-Windows refuses the `EVORCH_JS_WORKER` override. A plain Cargo build
-without the packaged guest and digest leaves `run_js` unavailable.
+The build script binds Core and the other clients to the SHA-256 of each
+packaged worker. If signing executables, sign `evorch-js-worker.exe` and
+`evorch-git-worker.exe` before computing their digests and building clients.
+Keep matching versions together. Windows rejects runtime worker overrides.
+A plain Cargo build without those digests leaves `run_js` and `git_diff`
+unavailable.
 
 ## Offline HTML preview
 
@@ -233,6 +234,16 @@ The desktop can run without this add-on.
 
 ## Current limitations
 
+* `git_diff` compares the index with the working tree in a private,
+  read-only snapshot of a local Git repository. The bundled Rust worker
+  runs in a separate AppContainer. It never starts Git, hooks or external
+  diff programs. Set `cwd` inside the selected project. The optional
+  `path` is a literal file or subtree relative to that directory. A
+  checkout needs its own `.git` directory and a regular v2 or v3 SHA-1
+  index. Linked worktrees, sparse indexes, submodules, external objects,
+  attribute filters and merge conflicts are unsupported. The worker assumes
+  Git for Windows line endings unless the repository sets `core.autocrlf`.
+  Each object or working file and the entire patch must fit in 16 MiB.
 * The default isolated shell accepts one line of Windows `cmd.exe`
   builtins, including `type` and `set`. The commands `dir` and `dir /b`
   list files and directories by name without querying the volume root.

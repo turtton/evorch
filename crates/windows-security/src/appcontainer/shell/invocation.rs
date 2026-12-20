@@ -191,6 +191,12 @@ impl Invocation {
         }
     }
 
+    /// Validate the relative directory with the same component rules as
+    /// a Git path filter. Neither can traverse the repository metadata.
+    pub fn git_cwd(cwd: &std::path::Path) -> io::Result<PathBuf> {
+        git::resolve(PathBuf::new(), cwd)
+    }
+
     pub fn git_diff(path: Option<String>) -> Self {
         Self {
             first: Command(Kind::GitDiff(path)),

@@ -1,5 +1,7 @@
-//! Test the packaged interpreter with the production launcher and job ledger.
+//! Test both packaged workers with their production launchers and job ledger.
 #![cfg(windows)]
+#[path = "windows_js/git.rs"]
+mod git;
 use sandbox::SpawnLedger;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -85,6 +87,10 @@ async fn verified_worker_runs_without_host_capabilities_and_reaps_on_drop() {
     let check = |program: &std::path::Path, expected: &str| {
         let mut command = std::process::Command::new(program);
         command
+            .args([
+                "--exact",
+                "verified_worker_runs_without_host_capabilities_and_reaps_on_drop",
+            ])
             .env_remove("EVORCH_TEST_JS_REQUIRED")
             .env("EVORCH_TEST_JS_REFUSAL", expected);
         if expected == "cannot override" {

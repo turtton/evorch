@@ -23,7 +23,8 @@ fn repository(cwd: &Path, source: &Path) -> io::Result<PathBuf> {
     for dir in cwd.ancestors().take_while(|dir| dir.starts_with(source)) {
         let git = dir.join(".git");
         if git.try_exists()? {
-            if !git.is_dir()
+            if !std::fs::read_dir(dir)?.any(|e| e.is_ok_and(|entry| entry.file_name() == ".git"))
+                || !git.is_dir()
                 || !git.join("HEAD").is_file()
                 || !git.join("objects").is_dir()
                 || !git.join("refs").is_dir()
@@ -36,8 +37,10 @@ fn repository(cwd: &Path, source: &Path) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::NotFound, NotRepository))
 }
 
-fn filter(root: &Path, cwd: &Path, path: &Path) -> io::Result<OsString> {
-    let mut relative = cwd.strip_prefix(root).map_err(|_| denied())?.to_owned();
+pub(in crate::appcontainer::shell) fn resolve(
+    mut relative: PathBuf,
+    path: &Path,
+) -> io::Result<PathBuf> {
     for part in path.components() {
         match part {
             Component::Normal(name) => {
@@ -53,6 +56,14 @@ fn filter(root: &Path, cwd: &Path, path: &Path) -> io::Result<OsString> {
             _ => return Err(denied()),
         }
     }
+    Ok(relative)
+}
+
+fn filter(root: &Path, cwd: &Path, path: &Path) -> io::Result<OsString> {
+    let relative = resolve(
+        cwd.strip_prefix(root).map_err(|_| denied())?.to_owned(),
+        path,
+    )?;
     if relative.as_os_str().is_empty() {
         return Ok(".".into());
     }
@@ -67,7 +78,12 @@ pub(in crate::appcontainer::shell) fn prepare(
     stage: &stage::Stage,
     path: Option<&str>,
 ) -> io::Result<Vec<OsString>> {
-    let root = repository(&stage.cwd, &stage.workspace.join("source"))?;
+    let source = stage.workspace.join("source");
+    resolve(
+        PathBuf::new(),
+        stage.cwd.strip_prefix(&source).map_err(|_| denied())?,
+    )?;
+    let root = repository(&stage.cwd, &source)?;
     let filter = path
         .map(|p| filter(&root, &stage.cwd, Path::new(p)))
         .transpose()?;

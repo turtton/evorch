@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:LOCALAPPDATA ("evorch-test-" + [guid]::NewGuid())
 $bin = New-Item -ItemType Directory -Path "$root/bin" -Force
 $project = New-Item -ItemType Directory -Path "$root/テスト project"
-foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline', 'evorch-js-worker') {
+foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline', 'evorch-js-worker', 'evorch-git-worker') {
     Copy-Item "$BuildDir/$name.exe" $bin
 }
 $nextBin = New-Item -ItemType Directory -Path "$root/次の Core"
