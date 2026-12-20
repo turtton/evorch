@@ -220,7 +220,28 @@ async fn isolated_pipes(
         result.content
     );
     assert!(!subdir.join("test.txt").exists());
+    fs::write(subdir.join("findstr.exe"), "project shadow").unwrap();
+    fs::write(subdir.join("input rows.txt"), "other\r\nmarker\r\n").unwrap();
+    let result = shell
+        .execute(json!({
+            "command":"findstr",
+            "args":["marker", "\"input rows.txt\""],
+            "cwd":"日本語"
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !result.is_error && result.content.contains("marker") && !result.content.contains("other"),
+        "{}",
+        result.content
+    );
+    let before = ledger.child_stats().registered;
+    for command in ["findstr marker >copy", "sort %PATH%", "fc a && echo denied"] {
+        assert!(shell.execute(json!({"command": command})).await.is_err());
+    }
+    assert_eq!(ledger.child_stats().registered, before);
     for command in [
+        format!(r#"findstr secret "{}""#, outside.display()),
         format!(r#"type "{}""#, outside.display()),
         r#"echo altered>>"日本語\source.txt""#.to_owned(),
         r#""%ComSpec%" /D /C echo unexpected-success"#.to_owned(),

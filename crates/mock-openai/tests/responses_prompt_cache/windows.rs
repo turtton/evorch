@@ -61,7 +61,15 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             "shell",
             [r#"{"command":"type marker.txt"}"#],
         ),
-        ScriptedResponse::text_stream("resp-3", "m", ["Done."]),
+        ScriptedResponse::tool_call(
+            "resp-3",
+            "m",
+            0,
+            "call-3",
+            "shell",
+            [r#"{"command":"findstr stable marker.txt"}"#],
+        ),
+        ScriptedResponse::text_stream("resp-4", "m", ["Done."]),
     ]);
     let client = OpenAiClient::new(OpenAiConfig {
         base_url: server.base_url(),
@@ -76,7 +84,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         }],
     }];
     let mut previous = 0;
-    for step in 0..3 {
+    for step in 0..4 {
         let response = client
             .send(&auth, &request(messages.clone(), &shell))
             .await
@@ -84,7 +92,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(response.usage.cache_read_tokens, previous);
         assert!(response.usage.input_tokens > previous);
         previous = response.usage.input_tokens;
-        if step == 2 {
+        if step == 3 {
             assert_eq!(response.finish_reason, FinishReason::Stop);
             break;
         }
@@ -95,7 +103,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(name, "shell");
         let result = shell.execute(input.clone()).await.unwrap();
         assert_eq!(result.is_error, step == 0, "{}", result.content);
-        if step == 1 {
+        if step >= 1 {
             assert!(result.content.contains("stable-input"));
         }
         let tool_result = ContentBlock::ToolResult {
@@ -112,7 +120,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         });
     }
     let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::Codex, &pair[0].body, &pair[1].body).unwrap();
     }
@@ -136,5 +144,5 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         std::fs::read_to_string(project.join("marker.txt")).unwrap(),
         "stable-input"
     );
-    assert_eq!(ledger.child_stats().reaped, 2);
+    assert_eq!(ledger.child_stats().reaped, 3);
 }

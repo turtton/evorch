@@ -187,10 +187,11 @@ impl Launch {
                     &shell.workspace.root,
                     shell.workspace.id,
                     &shell.cwd,
+                    shell.command,
                     &mut || self.check(),
                 )?;
                 Running::Isolated(Box::new(Isolation {
-                    shell,
+                    workspace: shell.workspace,
                     session,
                     staging: ManuallyDrop::new(staging),
                 }))
@@ -223,7 +224,7 @@ impl Launch {
 
     fn start(&mut self, session: &mut Running, entry: &mut Option<ChildEntry>) -> io::Result<()> {
         if let Running::Isolated(active) = session {
-            active.shell.workspace.check()?;
+            active.workspace.check()?;
         }
         let admission = self.ledger.admit()?;
         self.check()?;
@@ -231,7 +232,7 @@ impl Launch {
             Running::Isolated(active) => (
                 ChildKind::ShellJob,
                 "isolated-shell",
-                active.session.start(active.shell.script.as_ref())?,
+                active.session.start()?,
             ),
             Running::Resolver(host) => (
                 ChildKind::RestartResolver,
@@ -265,7 +266,7 @@ impl Launch {
 }
 
 struct Isolation {
-    shell: IsolatedShell,
+    workspace: Arc<super::Workspace>,
     session: Session,
     // Keep the lease through uncertain retirement and unwinding. A collector
     // must not remove a stage that could still be in use.

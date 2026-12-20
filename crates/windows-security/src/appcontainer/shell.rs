@@ -1,5 +1,7 @@
-//! Pin the inbox command interpreter independently of PATH and ComSpec.
+//! Pin inbox applications independently of PATH, ComSpec and the project.
+mod invocation;
 use crate::{executable::system_directory, relative, validate_executable};
+pub use invocation::Invocation;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
@@ -9,13 +11,17 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
-pub(super) struct Shell {
+pub(super) struct Image {
     path: PathBuf,
     _pins: Vec<File>,
 }
-impl Shell {
+impl Image {
     pub fn installed() -> io::Result<Self> {
-        let path = system_directory()?.join("cmd.exe");
+        Self::system("cmd.exe")
+    }
+
+    fn system(name: &'static str) -> io::Result<Self> {
+        let path = system_directory()?.join(name);
         let mut pins = relative::pin_parents(&path)?;
         let exe = File::options()
             .read(true)
@@ -51,7 +57,7 @@ impl Shell {
 
 #[test]
 fn keeps_command_quotes_and_refuses_truncation() {
-    let cmd = Shell {
+    let cmd = Image {
         path: r"C:\Windows\system32\cmd.exe".into(),
         _pins: Vec::new(),
     };

@@ -99,7 +99,8 @@ async fn terminal_and_abandoned_starts_join_only_their_own_threads() {
     tokio::time::timeout(Duration::from_secs(30), async {
         for _ in 0..3 {
             let mut script = plan(sandbox.as_ref());
-            script.script = "echo ready".into();
+            script.command =
+                windows_security::appcontainer::Invocation::parse("echo ready".into()).unwrap();
             let mut child = script
                 .spawn(Some(&ledger), cancel.clone(), None, true)
                 .await

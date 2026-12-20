@@ -152,7 +152,13 @@ mod isolated {
         },
     };
 
-    struct Host(Shell);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const COMMANDS: [&str; 2] = ["type input.txt", "findstr isolated input.txt"];
+    struct Host {
+        shell: Shell,
+        calls: AtomicUsize,
+    }
     impl std::fmt::Debug for Host {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("isolated shell")
@@ -172,8 +178,9 @@ mod isolated {
         }
         async fn call(&self, call: ChildCall) -> ChildOutcome {
             assert_eq!(call.name, "shell");
-            assert_eq!(call.args, json!({"command":"type input.txt"}));
-            let result = self.0.execute(call.args.clone()).await.unwrap();
+            let index = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(call.args, json!({"command": COMMANDS[index]}));
+            let result = self.shell.execute(call.args.clone()).await.unwrap();
             ChildOutcome {
                 result: Ok(normalize("shell", &call.args, &result).into_value()),
                 is_error: result.is_error,
@@ -184,7 +191,10 @@ mod isolated {
             }
         }
         async fn drain_children(&self, _: &str) -> Result<(), String> {
-            self.0.drain_shell_jobs("").await.map_err(|e| e.to_string())
+            self.shell
+                .drain_shell_jobs("")
+                .await
+                .map_err(|e| e.to_string())
         }
     }
 
@@ -206,14 +216,18 @@ mod isolated {
             .with_default_cwd(project);
         let js = RunJs::new();
         js.set_spawn_ledger(ledger.clone());
+        let host = Arc::new(Host {
+            shell,
+            calls: AtomicUsize::new(0),
+        });
         let ctx = ToolExecutionContext {
             run_id: "test".into(),
             call_id: Some("parent".into()),
-            run_js_host: Some(Arc::new(Host(shell))),
+            run_js_host: Some(host.clone()),
             ..Default::default()
         };
         let result = js.execute_with_context(&ctx,json!({
-            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); return v.text.trim().toUpperCase();",
+            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); const line=await tools.shell({command:'findstr isolated input.txt'}); if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text); return line.text.trim().toUpperCase();",
             "timeout_ms":30000,
         })).await.unwrap();
         assert!(
@@ -222,8 +236,9 @@ mod isolated {
             result.content
         );
         let stats = ledger.child_stats();
-        assert_eq!(stats.registered, 2);
-        assert_eq!(stats.reaped, 2);
+        assert_eq!(host.calls.load(Ordering::SeqCst), COMMANDS.len());
+        assert_eq!(stats.registered, 3);
+        assert_eq!(stats.reaped, 3);
         assert_eq!(stats.unconfirmed, 0);
     }
 }

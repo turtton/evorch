@@ -58,7 +58,8 @@ pub(super) enum Children {
 }
 
 pub(super) enum Program<'a> {
-    Script(&'a super::shell::Shell, &'a OsStr),
+    Script(&'a super::shell::Image, &'a OsStr),
+    Executable(&'a super::shell::Image, &'a [OsString]),
     #[cfg(test)]
     Fixture(&'a super::tests::fixture::Installed),
 }
@@ -97,6 +98,13 @@ impl Suspended {
                 shell
                     .command_line(script)
                     .map_err(at("build cmd command line"))?,
+            ),
+            Program::Executable(image, args) => (
+                image.path(),
+                crate::startup::command_line(
+                    image.path().as_os_str(),
+                    args.iter().map(OsString::as_os_str),
+                )?,
             ),
             #[cfg(test)]
             Program::Fixture(fixture) => (fixture.path(), fixture.line()?),

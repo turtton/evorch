@@ -26,13 +26,18 @@ impl Fixture {
         }
     }
 
-    fn prepare(&self, check: &mut dyn FnMut() -> io::Result<()>) -> io::Result<Session> {
+    fn prepare(
+        &self,
+        command: &str,
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Session> {
         let expected = crate::identity(&crate::relative::open_root(&self.project)?)?;
         Session::prepare(
             &self.parent,
             &self.project,
             expected,
             Path::new("日本語"),
+            Invocation::parse(command.into())?,
             check,
         )
     }
@@ -50,7 +55,7 @@ impl Fixture {
 fn session_cancellation_never_resumes_a_suspended_child() {
     let f = Fixture::new();
     let mut calls = 0;
-    let failed = f.prepare(&mut || {
+    let failed = f.prepare("exit 1", &mut || {
         calls += 1;
         if calls < 4 {
             Ok(())
@@ -60,11 +65,11 @@ fn session_cancellation_never_resumes_a_suspended_child() {
     });
     assert!(matches!(failed,Err(e) if e.kind()==io::ErrorKind::Interrupted));
     f.clean();
-    let mut session = f.prepare(&mut || Ok(())).unwrap();
+    let mut session = f.prepare("exit 1", &mut || Ok(())).unwrap();
     assert!(session.resume().is_err());
-    let pipes = session.start("exit 1".as_ref()).unwrap();
+    let pipes = session.start().unwrap();
     let leader = pipes.group.leader().unwrap();
-    assert!(session.start("exit 0".as_ref()).is_err());
+    assert!(session.start().is_err());
     drop(session);
     assert!(crate::job::has_exited(leader).unwrap());
     assert!(pipes.group.leader().is_none());
@@ -77,16 +82,16 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
     fs::write(f.project.join("日本語/out.txt"), vec![b'x'; 131072]).unwrap();
     fs::write(f.project.join("日本語/err.txt"), vec![b'e'; 131072]).unwrap();
     let before = std::time::Instant::now();
-    let mut session = f.prepare(&mut || Ok(())).unwrap();
-    let staged = before.elapsed();
     let script =
         "set /p answer=&&set answer&&type data.txt&&type out.txt&&type err.txt 1>&2&&echo done";
+    let mut session = f.prepare(script, &mut || Ok(())).unwrap();
+    let staged = before.elapsed();
     let Pipes {
         mut input,
         output,
         error,
         group,
-    } = session.start(script.as_ref()).unwrap();
+    } = session.start().unwrap();
     let started = before.elapsed();
     let drain = |reader: io::PipeReader| {
         thread::spawn(move || {
@@ -132,8 +137,8 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
 #[test]
 fn dropping_a_running_owner_terminates_the_job_despite_an_external_control_clone() {
     let f = Fixture::new();
-    let mut session = f.prepare(&mut || Ok(())).unwrap();
-    let pipes = session.start("set /p answer=".as_ref()).unwrap();
+    let mut session = f.prepare("set /p answer=", &mut || Ok(())).unwrap();
+    let pipes = session.start().unwrap();
     let leader = pipes.group.leader().unwrap();
     session.resume().unwrap();
     assert!(matches!(session.wait(Duration::ZERO),Err(e) if e.kind()==io::ErrorKind::TimedOut));
@@ -146,7 +151,7 @@ fn dropping_a_running_owner_terminates_the_job_despite_an_external_control_clone
 #[test]
 fn workspace_cleanup_failure_does_not_erase_confirmed_process_retirement() {
     let f = Fixture::new();
-    let mut session = f.prepare(&mut || Ok(())).unwrap();
+    let mut session = f.prepare("exit 0", &mut || Ok(())).unwrap();
     // Keep an ordinary directory pin that denies DELETE even after the
     // session releases its own handles. Do not race a cleanup timer.
     let blocked = session
@@ -158,7 +163,7 @@ fn workspace_cleanup_failure_does_not_erase_confirmed_process_retirement() {
         .snapshot
         .try_clone()
         .unwrap();
-    let pipes = session.start("exit 0".as_ref()).unwrap();
+    let pipes = session.start().unwrap();
     let leader = pipes.group.leader().unwrap();
     let retired = session.retire().unwrap();
     assert!(retired.cleanup.is_err());
@@ -170,7 +175,8 @@ fn workspace_cleanup_failure_does_not_erase_confirmed_process_retirement() {
 #[test]
 fn retirement_removes_nested_objects_created_with_the_verified_default_owner() {
     let f = Fixture::new();
-    let mut session = f.prepare(&mut || Ok(())).unwrap();
+    let script = r#"md "%EVORCH_SCRATCH%\group"&&echo ready>"%EVORCH_SCRATCH%\group\output.txt""#;
+    let mut session = f.prepare(script, &mut || Ok(())).unwrap();
     let scratch = session
         .resources
         .as_ref()
@@ -179,8 +185,7 @@ fn retirement_removes_nested_objects_created_with_the_verified_default_owner() {
         .stage
         .scratch
         .clone();
-    let script = r#"md "%EVORCH_SCRATCH%\group"&&echo ready>"%EVORCH_SCRATCH%\group\output.txt""#;
-    let pipes = session.start(script.as_ref()).unwrap();
+    let pipes = session.start().unwrap();
     session.resume().unwrap();
     assert_eq!(session.wait(Duration::from_secs(30)).unwrap(), 0);
     drop(pipes);
@@ -200,5 +205,86 @@ fn retirement_removes_nested_objects_created_with_the_verified_default_owner() {
     );
     assert!(strict || session.scratch_owner.is_some());
     session.retire().unwrap().cleanup.unwrap();
+    f.clean();
+}
+
+fn utility(f: &Fixture, script: &str) -> (u32, String) {
+    let start = std::time::Instant::now();
+    let mut session = f.prepare(script, &mut || Ok(())).unwrap();
+    let staged = start.elapsed();
+    let Pipes {
+        input,
+        mut output,
+        mut error,
+        group,
+    } = session.start().unwrap();
+    drop(input);
+    let started = start.elapsed();
+    session.resume().unwrap();
+    // These fixed commands use only a few bytes of input and output.
+    let code = session.wait(Duration::from_secs(15)).unwrap();
+    let exited = start.elapsed();
+    let mut bytes = Vec::new();
+    output.read_to_end(&mut bytes).unwrap();
+    error.read_to_end(&mut bytes).unwrap();
+    session.retire().unwrap().cleanup.unwrap();
+    assert!(group.leader().is_none());
+    assert!(bytes.len() < 16_384);
+    eprintln!(
+        "LPAC utility stage {staged:?}, start {:?}, run {:?}, retire {:?}",
+        started - staged,
+        exited - started,
+        start.elapsed() - exited
+    );
+    f.clean();
+    (code, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[test]
+fn system_utilities_ignore_project_shadows_and_use_the_pinned_unicode_working_directory() {
+    let f = Fixture::new();
+    let cwd = f.project.join("日本語");
+    for name in ["findstr.exe", "sort.exe", "fc.exe"] {
+        fs::write(cwd.join(name), "not an executable").unwrap();
+    }
+    fs::write(cwd.join("test input.txt"), "zebra\r\nalpha\r\n").unwrap();
+    fs::write(cwd.join("copy.txt"), "zebra\r\nalpha\r\n").unwrap();
+    let mut failed = Vec::new();
+    for (command, expected) in [
+        (r#"findstr alpha "test input.txt""#, "alpha"),
+        (r#"sort.exe "test input.txt""#, "alpha\r\nzebra"),
+        (r#"FC "test input.txt" copy.txt"#, ""),
+    ] {
+        let (code, text) = utility(&f, command);
+        if code != 0 || !text.contains(expected) {
+            failed.push((command, code, text));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "system utility qualification failed: {failed:?}"
+    );
+}
+
+#[test]
+fn direct_read_is_confined_and_utility_waiting_on_stdin_can_be_retired() {
+    let f = Fixture::new();
+    let private = f._dir.path().join("private");
+    crate::create_private(&private).unwrap();
+    let secret = private.join("outside.txt");
+    fs::write(&secret, "private-marker\r\n").unwrap();
+    let (code, text) = utility(&f, &format!(r#"findstr marker "{}""#, secret.display()));
+    assert_ne!(code, 0);
+    assert!(!text.contains("private-marker"));
+    let mut session = f.prepare("findstr marker", &mut || Ok(())).unwrap();
+    let pipes = session.start().unwrap();
+    let leader = pipes.group.leader().unwrap();
+    session.resume().unwrap();
+    assert!(
+        matches!(session.wait(Duration::from_millis(100)), Err(error) if error.kind() == io::ErrorKind::TimedOut)
+    );
+    session.retire().unwrap().cleanup.unwrap();
+    assert!(crate::job::has_exited(leader).unwrap());
+    assert!(pipes.group.leader().is_none());
     f.clean();
 }

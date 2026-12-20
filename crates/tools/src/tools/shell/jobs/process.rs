@@ -115,7 +115,7 @@ pub(super) async fn run_pipe(
                         error: Some("timeout preparing the isolated command".into()),
                     });
                 }
-                Err(error) => return Err(job.launch_failed("cmd.exe (isolated)", error)),
+                Err(error) => return Err(job.launch_failed("isolated Windows command", error)),
             };
             (
                 PipeChild::Isolated(child),

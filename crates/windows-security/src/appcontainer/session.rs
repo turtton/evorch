@@ -1,14 +1,14 @@
 //! One blocking owner keeps the verified profile, project and Job together.
 //! A caller can receive pipes and a stop handle, never a raw child or token.
 use super::{
-    process::{Program, Suspended},
+    process::Suspended,
     profile::Profile,
-    shell::Shell,
+    shell::{Image, Invocation},
     snapshot::{Limits, Project},
     token::Package,
 };
 use crate::denied;
-use std::{ffi::OsStr, io, path::Path, time::Duration};
+use std::{io, path::Path, time::Duration};
 
 use crate::job::PipeSession;
 pub use crate::job::{Pipes, Retired};
@@ -16,12 +16,13 @@ pub use crate::job::{Pipes, Retired};
 struct Resources {
     profile: Profile,
     project: Project,
-    shell: Shell,
+    image: Image,
+    command: Invocation,
 }
 
 impl Resources {
     fn close(self, owner: Option<&super::ScratchOwner>) -> io::Result<()> {
-        drop(self.shell);
+        drop(self.image);
         let project = self.project.retire(owner);
         let profile = self.profile.close();
         match (project, profile) {
@@ -50,10 +51,11 @@ impl Session {
         source: &Path,
         expected: (u64, u64),
         cwd: &Path,
+        command: Invocation,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         check()?;
-        let shell = Shell::installed()?;
+        let image = command.pin()?;
         let profile = Profile::new()?;
         let package = Package::derive(profile.id)?;
         let project = Project::for_package(
@@ -69,26 +71,27 @@ impl Session {
             resources: Some(Resources {
                 profile,
                 project,
-                shell,
+                image,
+                command,
             }),
             job: PipeSession::default(),
             scratch_owner: None,
         })
     }
 
-    pub fn start(&mut self, script: &OsStr) -> io::Result<Pipes> {
-        let Some(Resources { project, shell, .. }) = self.resources.as_ref() else {
+    pub fn start(&mut self) -> io::Result<Pipes> {
+        let Some(Resources {
+            project,
+            image,
+            command,
+            ..
+        }) = self.resources.as_ref()
+        else {
             return Err(denied());
         };
         self.job.start(
             |input, output, error| {
-                Suspended::create(
-                    &project.stage,
-                    Program::Script(shell, script),
-                    input,
-                    output,
-                    error,
-                )
+                Suspended::create(&project.stage, command.program(image), input, output, error)
             },
             |child| {
                 self.scratch_owner = child.verify(&project.stage)?;

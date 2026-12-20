@@ -8,7 +8,7 @@ mod pipeline;
 
 use process::{Program, Suspended};
 use profile::Profile;
-use shell::Shell;
+use shell::Image as Shell;
 use stage::Stage;
 use std::{
     fs,

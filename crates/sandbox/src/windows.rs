@@ -1,5 +1,5 @@
-//! Only the fixed interpreter accepts shell scripts. The generic command,
-//! network and PTY interfaces cannot carry the isolation contract.
+//! Prepare an isolated command before handing it to the blocking owner.
+//! The generic command, network and PTY interfaces cannot carry this contract.
 use crate::{
     CommandSpec, Sandbox, SandboxBoundary, SandboxError, SpawnLedger, WrappedCommand,
     exec::{ShellLaunch, ShellSpec},
@@ -37,7 +37,7 @@ pub struct IsolatedShell {
     workspace: Arc<Workspace>,
     ledger: Option<SpawnLedger>,
     cwd: PathBuf,
-    script: String,
+    command: windows_security::appcontainer::Invocation,
 }
 
 fn unavailable(detail: impl Into<String>) -> SandboxError {
@@ -133,11 +133,12 @@ impl Sandbox for WindowsSandbox {
                 "Isolated Windows commands require ordinary pipes and a private environment",
             ));
         }
-        if spec.script.is_empty() || spec.script.contains(['\0', '\r', '\n']) {
-            return Err(SandboxError::InvalidSpec {
-                detail: "Windows isolation accepts one line of cmd.exe syntax".into(),
-            });
-        }
+        let command =
+            windows_security::appcontainer::Invocation::parse(spec.script).map_err(|error| {
+                SandboxError::InvalidSpec {
+                    detail: error.to_string(),
+                }
+            })?;
         let workspace = self
             .workspace
             .as_ref()
@@ -147,7 +148,7 @@ impl Sandbox for WindowsSandbox {
             workspace: workspace.clone(),
             ledger: self.ledger.clone(),
             cwd,
-            script: spec.script,
+            command,
         }))
     }
 }
