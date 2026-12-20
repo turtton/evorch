@@ -370,7 +370,7 @@ fn a_new_window_that_does_not_report_leaves_this_window_and_offers_a_choice() {
             if flow.choices.iter().any(|b| b.choice == Choice::EndUpdate))
     });
     assert!(
-        !Window::succeeded(&window.shared.lock().unwrap()),
+        !Driver::succeeded(&window.shared.lock().unwrap()),
         "an update whose new window did not report is not a success"
     );
     assert!(
