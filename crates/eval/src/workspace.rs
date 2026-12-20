@@ -92,48 +92,17 @@ pub struct WorkspaceResult {
     pub pushed_refs: Vec<RefChange>,
 }
 
-/// Whether a thread's recorded start can still be rebuilt from its source: the
-/// recorded directory is the top of a git work tree and holds the recorded head
-/// commit. It reads only: nothing is cloned, fetched, checked out or applied, no
-/// hook runs and no missing object is fetched lazily. The repository's current
-/// head may have moved on; only the recorded commit matters. A source that
-/// cannot be checked is refused, never assumed usable.
-///
-/// # Errors
-/// Why the start cannot be rebuilt: the repository is gone or is not a work
-/// tree top level, the commit is not in it, or the check itself failed.
-pub fn check_recorded_source(source: &Path, head_commit: &str) -> Result<(), PrepareError> {
-    let shown = source.display();
-    if !source.is_dir() {
-        return Err(PrepareError::NoSourceRepository(format!(
-            "{shown} does not exist"
-        )));
-    }
-    let top = match git::text(source, &["rev-parse", "--show-toplevel"]) {
-        Ok(top) => top,
-        Err(error) if error.is_not_a_work_tree() => {
-            return Err(PrepareError::NotWorkTree {
-                path: shown.to_string(),
-                cause: error,
-            });
-        }
-        Err(error) => return Err(PrepareError::SourceUnreadable(error)),
-    };
-    let same = match (Path::new(&top).canonicalize(), source.canonicalize()) {
-        (Ok(top), Ok(source)) => top == source,
-        _ => false,
-    };
-    if !same {
-        return Err(PrepareError::NoSourceRepository(format!(
-            "{shown} is not the top of a git work tree; it lies inside {top}"
-        )));
-    }
-    match git::commit_exists(source, head_commit) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(PrepareError::MissingCommit(head_commit.to_owned())),
-        Err(error) => Err(PrepareError::SourceUnreadable(error)),
-    }
-}
+#[cfg(not(windows))]
+mod unix;
+#[cfg(windows)]
+mod windows;
+pub use platform::check_recorded_source;
+#[cfg(not(windows))]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+#[cfg(windows)]
+pub(crate) use windows::validate_probe_base;
 
 /// Rebuild in `target` the history up to the recorded commit, read from `source`, and rebuild the recorded working tree there.
 ///
@@ -145,12 +114,9 @@ pub fn prepare(
     target: &Path,
     identity: &CommitIdentity,
 ) -> Result<Workspace, PrepareError> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| std::io::Error::other("workspace has no parent directory"))?;
-    std::fs::create_dir_all(parent)?;
-    check_recorded_source(source, &snapshot.head_commit)?;
-    let source = path_str(source)?;
+    let setup = platform::Preparation::new(source, snapshot, target)?;
+    let toplevel = setup.toplevel.clone();
+    let (git, clone_git) = setup.commands();
     let head = snapshot.head_commit.as_str();
     let branch = snapshot
         .head_ref
@@ -158,17 +124,12 @@ pub fn prepare(
         .and_then(|name| name.strip_prefix("refs/heads/"));
     let initial_branch = format!("--initial-branch={}", branch.unwrap_or(FALLBACK_BRANCH));
     // The fetched objects must hash the same way as the source's.
-    let object_format = format!(
-        "--object-format={}",
-        git::text(Path::new(source), &["rev-parse", "--show-object-format"])?
-    );
+    let object_format = format!("--object-format={}", setup.object_format);
 
     // The clone is built from nothing, not cloned: a clone would carry the source's later
     // branches, tags and objects (hardlinked for a local path) into a replay that must not
     // know about them.
-    std::fs::create_dir(target)?;
-    let toplevel = target.canonicalize()?;
-    git::run(
+    git.run(
         &toplevel,
         &["init", "--quiet", &initial_branch, &object_format],
     )?;
@@ -178,70 +139,17 @@ pub fn prepare(
         ("user.name", identity.name.as_str()),
         ("user.email", identity.email.as_str()),
     ] {
-        git::run(&toplevel, &["config", "--local", key, value])?;
+        git.run(&toplevel, &["config", "--local", key, value])?;
     }
-    // Only the recorded commit and its ancestors are transferred, through the pack protocol
-    // (never hardlinks or alternates). No tags are followed and FETCH_HEAD is not written,
-    // so no ref or log names a later commit.
-    git::run(
-        &toplevel,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            source,
-            head,
-        ],
-    )?;
-
-    // The stand-in for the original remotes holds the same history and nothing else; it is
-    // filled from the clone by push, which again transfers only what the ref reaches.
     let origin = toplevel.join(".git").join(ORIGIN_DIR);
-    let origin_str = path_str(&origin)?;
-    git::run(
-        &toplevel,
-        &[
-            "init",
-            "--quiet",
-            "--bare",
-            &initial_branch,
-            &object_format,
-            origin_str,
-        ],
-    )?;
-    if let Some(branch) = branch {
-        git::run(
-            &toplevel,
-            &[
-                "push",
-                "--quiet",
-                origin_str,
-                &format!("{head}:refs/heads/{branch}"),
-            ],
-        )?;
-    }
-    git::run(&toplevel, &["remote", "add", "origin", origin_str])?;
-    git::run(
-        &toplevel,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "origin",
-        ],
-    )?;
-
-    let clone_git = Execution::ClonePreparation;
+    setup.populate(&origin, &initial_branch, &object_format, head, branch)?;
     match branch {
         Some(branch) => {
             clone_git.run(
                 &toplevel,
                 &["checkout", "--quiet", "-f", "-B", branch, head],
             )?;
-            git::run(
+            git.run(
                 &toplevel,
                 &[
                     "branch",
@@ -257,13 +165,15 @@ pub fn prepare(
     }
 
     if !snapshot.diff.is_empty() {
-        git::apply_to_clone(&toplevel, &snapshot.diff).map_err(PrepareError::Apply)?;
+        setup.apply(&snapshot.diff)?;
     }
     let mut untracked: Vec<_> = snapshot.untracked.iter().collect();
     untracked.sort_by_key(|entry| entry.kind == UntrackedKind::Symlink);
     #[cfg(windows)]
     let mut links = Vec::new();
     for entry in untracked {
+        #[cfg(windows)]
+        setup.check_deadline()?;
         #[cfg(windows)]
         if entry.kind == UntrackedKind::Symlink {
             links.push((entry.path.as_str(), entry.content.as_slice()));
@@ -272,17 +182,18 @@ pub fn prepare(
         restore_untracked(&toplevel, entry)?;
     }
     #[cfg(windows)]
-    sandbox::pinned::restore_local_links(&std::path::absolute(&toplevel)?, &links).map_err(
-        |(path, error)| PrepareError::Untracked {
-            path: path.to_owned(),
-            reason: error.to_string(),
-        },
-    )?;
+    sandbox::pinned::restore_local_links_checked(&std::path::absolute(&toplevel)?, &links, || {
+        setup.check_deadline()
+    })
+    .map_err(|(path, error)| PrepareError::Untracked {
+        path: path.to_owned(),
+        reason: error.to_string(),
+    })?;
 
-    let start_tree = clone_git.worktree_tree(&toplevel)?;
-    git::run(&toplevel, &["update-ref", START_REF, &start_tree])?;
-    let origin_refs = refs(Execution::Host, &origin)?;
-    let project_dir = toplevel.join(&snapshot.repo_prefix);
+    let start_tree = setup.start_tree()?;
+    git.run(&toplevel, &["update-ref", START_REF, &start_tree])?;
+    let origin_refs = refs(git, &origin)?;
+    let project_dir = setup.project(&snapshot.repo_prefix)?;
     Ok(Workspace {
         toplevel,
         project_dir,
@@ -434,6 +345,7 @@ fn symlink(target: &[u8], path: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(OsStr::from_bytes(target), path)
 }
 
+#[cfg(not(windows))]
 fn path_str(path: &Path) -> Result<&str, PrepareError> {
     path.to_str().ok_or_else(|| {
         PrepareError::Io(std::io::Error::other(format!(

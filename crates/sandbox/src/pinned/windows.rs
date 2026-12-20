@@ -178,7 +178,17 @@ pub fn restore_local_links<'a>(
     root: &Path,
     links: &[(&'a str, &[u8])],
 ) -> Result<(), (&'a str, io::Error)> {
+    restore_local_links_checked(root, links, || Ok(()))
+}
+
+/// Recheck the preparation deadline in both passes before working on a link.
+pub fn restore_local_links_checked<'a>(
+    root: &Path,
+    links: &[(&'a str, &[u8])],
+    check: impl Fn() -> io::Result<()>,
+) -> Result<(), (&'a str, io::Error)> {
     let parent = |path: &str| -> io::Result<File> {
+        check()?;
         let mut dir = relative::open_root(root)?;
         let mut parts = Path::new(path).components();
         if !matches!(parts.next_back(), Some(Component::Normal(_))) {

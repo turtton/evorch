@@ -86,12 +86,10 @@ pub(super) async fn check(
     }
     // Live project files may have changed since the captured start. Use the same
     // reconstruction as replay, not the source checkout's current configuration.
-    let workspace = match workspace::prepare(
-        &context.thread.source_toplevel,
-        &context.thread.snapshot,
-        &dir.join("preflight-workspace"),
-        &context.identity,
-    ) {
+    let workspace = match context
+        .prepare_workspace(dir.join("preflight-workspace"))
+        .await
+    {
         Ok(workspace) => workspace,
         Err(error) => {
             report.checks.push(Check {

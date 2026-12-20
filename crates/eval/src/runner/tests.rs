@@ -451,7 +451,10 @@ async fn preflight_accepts_explicit_simulator_with_conversation_only_worker() {
     deps.env = Arc::new(routing::MapEnv::from_iter([("KEY", "fixture-secret")]));
     let database = storage::Database::open_read_only(&fixture.recorded.config.db_path).unwrap();
     let thread = OriginalThread::load(&database, "thread-1").unwrap();
+    let out = fixture.user.path().join("out");
+    crate::output::create_dir(&out).unwrap();
     let context = Context {
+        guard: Arc::new(crate::cleanup::RunnerGuard::acquire(&out).unwrap()),
         identity: CommitIdentity::from_host(&thread.source_toplevel),
         thread,
         user_config_dir: Some(fixture.user.path().into()),

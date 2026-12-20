@@ -152,6 +152,7 @@ pub struct Evaluation {
 }
 
 struct Context {
+    guard: Arc<crate::cleanup::RunnerGuard>,
     thread: OriginalThread,
     user_config_dir: Option<PathBuf>,
     budget: config::EvalBudgetConfig,
@@ -163,6 +164,26 @@ struct Context {
     trust: ProjectTrust,
     credentials: Arc<dyn CredentialStore>,
     deps: RunnerDeps,
+}
+
+impl Context {
+    async fn prepare_workspace(
+        &self,
+        target: PathBuf,
+    ) -> Result<Workspace, workspace::PrepareError> {
+        let source = self.thread.source_toplevel.clone();
+        let snapshot = self.thread.snapshot.clone();
+        let identity = self.identity.clone();
+        let guard = Arc::clone(&self.guard);
+        tokio::task::spawn_blocking(move || {
+            // A dropped replay must not release the cleanup lock while Git
+            // or a filesystem copy still owns this generation's workspace.
+            let _guard = guard;
+            workspace::prepare(&source, &snapshot, &target, &identity)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
 }
 
 /// Replay the thread `repeat` times under the user's configuration and then,
@@ -190,6 +211,13 @@ pub async fn run_with_cleanup(
     mut on_run: impl FnMut(&RunReport),
     mut on_cleanup: impl FnMut(&Path, &crate::cleanup::Report),
 ) -> Result<Evaluation, EvalError> {
+    // Do not spend a provider request on an arm we cannot measure.
+    #[cfg(windows)]
+    if deps.isolation == Isolation::Production {
+        return Err(EvalError::Usage(
+            "the isolated Windows replay measurement worker is unavailable".into(),
+        ));
+    }
     let user_config_dir = args
         .user_config_dir
         .clone()
@@ -235,7 +263,14 @@ pub async fn run_with_cleanup(
     let (baseline_overlay, candidate_overlay) = pins::compose(common.as_ref(), candidate.as_ref());
     // Everything below that can refuse the comparison runs before any
     // preflight or replay, so a refused evaluation makes no provider request.
-    let probe = pins::Probe::prepare(&thread).map_err(EvalError::Usage)?;
+    let (thread, probe, identity) = tokio::task::spawn_blocking(move || {
+        let identity = CommitIdentity::from_host(&thread.source_toplevel);
+        let probe = pins::Probe::with_identity(&thread, &identity);
+        (thread, probe, identity)
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    let probe = probe.map_err(EvalError::Usage)?;
     let project = Some(probe.project_dir.as_path());
     let baseline_config = load_config(
         user_config_dir.as_deref(),
@@ -345,14 +380,15 @@ pub async fn run_with_cleanup(
     };
     // Do all fallible setup that does not use workspaces before creating the lock.
     output::create_dir(&dir)?;
-    let guard = crate::cleanup::RunnerGuard::acquire(&dir)?;
+    let guard = Arc::new(crate::cleanup::RunnerGuard::acquire(&dir)?);
     let keep_workspace = args.keep_workspace;
     let result = async {
         let manifest_path = dir.join(output::MANIFEST_FILE);
         output::write_json(&manifest_path, &manifest)?;
         let context = Context {
             trust: mirrored_trust(user_config_dir.as_deref(), &thread.project_root),
-            identity: CommitIdentity::from_host(&thread.source_toplevel),
+            guard: Arc::clone(&guard),
+            identity,
             thread,
             user_config_dir,
             budget: base.eval.budget.clone(),
@@ -660,12 +696,7 @@ async fn replay_once(
     index: u32,
 ) -> Result<Outcome, EvalError> {
     std::fs::create_dir_all(run_dir)?;
-    let prepared = workspace::prepare(
-        &context.thread.source_toplevel,
-        &context.thread.snapshot,
-        &run_dir.join("workspace"),
-        &context.identity,
-    );
+    let prepared = context.prepare_workspace(run_dir.join("workspace")).await;
     let workspace = match prepared {
         Ok(workspace) => workspace,
         Err(error) => {

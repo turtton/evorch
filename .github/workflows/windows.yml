@@ -158,17 +158,17 @@ jobs:
               throw "Missing runtime coverage for $case"
             }
           }
-      - name: Check offline inspection, leases, maintenance and frozen benchmark replays
+      - name: Check offline commands, frozen benchmarks and replay workspaces
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $timer = [Diagnostics.Stopwatch]::StartNew()
           $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
           # Match the preceding debug build so the integration tests can reuse
-          # its Cargo features and dependencies. Keep all four suites unfiltered.
-          $packages = @('-p', 'workbench-host', '-p', 'runtime', '-p', 'evorch-offline')
+          # its Cargo features and dependencies. Keep all suites unfiltered.
+          $packages = @('-p', 'workbench-host', '-p', 'runtime', '-p', 'evorch-offline', '-p', 'eval')
           if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { $packages += @('-p', 'gui') }
-          cargo test --locked --no-fail-fast @packages --test inspect_e2e --test lane_inspect_e2e --test maintenance_e2e --test benchmark_e2e -- --include-ignored | Tee-Object -Variable offline
+          cargo test --locked --no-fail-fast @packages --test inspect_e2e --test lane_inspect_e2e --test maintenance_e2e --test benchmark_e2e --test windows_replay --test windows_artifacts -- --include-ignored | Tee-Object -Variable offline
           if ($LASTEXITCODE) { throw 'Offline CLI tests failed' }
           foreach ($case in 'inspecting_a_live_wal_reads_its_data_and_leaves_the_database_file_unchanged',
                              'run_adds_the_lane_section_with_the_marker_the_runtime_serialized',
@@ -179,10 +179,14 @@ jobs:
                              'record_never_opens_the_settings_database_or_rewrites_credentials',
                              'final_usage_over_budget_poison_is_durable_and_skips_verification',
                              'incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_verifier',
-                             'failed_nonselected_delegate_poison_survives_parent_recovery_and_selected_success') {
+                             'failed_nonselected_delegate_poison_survives_parent_recovery_and_selected_success',
+                             'native_replays_exclude_future_objects_and_preserve_the_source',
+                             'native_preparation_rejects_redirects_and_aliases_before_checkout',
+                             'native_preparation_validates_patched_tree_before_materialization',
+                             'artifacts_are_atomic_and_confined_to_the_selected_directory') {
             if (-not ($offline -match "$case .* ok")) { throw "Missing offline test $case" }
           }
-          Write-Host "Offline CLI checks including build took $($timer.ElapsedMilliseconds) ms"
+          Write-Host "Offline and replay checks including build took $($timer.ElapsedMilliseconds) ms"
   guest:
     runs-on: ubuntu-latest
     timeout-minutes: 12
