@@ -28,6 +28,8 @@
 //! let _ = sandbox::ledger::Admission::register_pty_group;
 //! ```
 mod command;
+mod pipe;
+pub use pipe::PipeChild;
 mod pty;
 #[cfg(target_os = "linux")]
 pub use linux::pty::{OwnedPtyChild, OwnedPtyMaster};

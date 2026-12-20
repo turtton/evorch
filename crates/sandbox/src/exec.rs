@@ -3,6 +3,8 @@
 use std::{env, ffi::OsString, path::PathBuf, process::Command, sync::Arc};
 
 use crate::error::SandboxError;
+mod process;
+pub use process::{ProcessLaunch, ProcessSpec};
 
 /// 隔離前のコマンド指定。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +189,12 @@ fn shell_invocation(
 /// コマンドを実行環境へ包む境界。
 pub trait Sandbox: Send + Sync {
     fn wrap(&self, spec: CommandSpec) -> Result<WrappedCommand, SandboxError>;
+
+    /// Preserve the existing wrapped command path unless this backend
+    /// provides its own isolation for a specific subprocess operation.
+    fn prepare_process(&self, spec: ProcessSpec) -> Result<ProcessLaunch, SandboxError> {
+        spec.wrap(self)
+    }
 
     /// The default backend uses the existing wrapped command path.
     fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {

@@ -5,36 +5,11 @@ use crate::ToolError;
 use crate::tools::shell_escalation::PinnedEnv;
 use sandbox::exec::ShellLaunch;
 use sandbox::ledger::ChildKind;
-use sandbox::owned::{OwnedChild, OwnedGroup, OwnedPtyChild};
+use sandbox::owned::{OwnedChild, OwnedGroup, OwnedPtyChild, PipeChild};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-
-// A distinct launch contract, shared pipe, input and completion semantics.
-enum PipeChild {
-    Command(OwnedChild),
-    #[cfg(windows)]
-    Isolated(sandbox::windows::Child),
-}
-
-impl PipeChild {
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        match self {
-            Self::Command(child) => child.wait().await,
-            #[cfg(windows)]
-            Self::Isolated(child) => child.wait().await,
-        }
-    }
-
-    async fn kill_and_wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        match self {
-            Self::Command(child) => child.kill_and_wait().await,
-            #[cfg(windows)]
-            Self::Isolated(child) => child.kill_and_wait().await,
-        }
-    }
-}
 
 #[cfg(windows)]
 enum IsolatedLaunch {
@@ -143,21 +118,10 @@ pub(super) async fn run_pipe(
             }
         }
     };
-    let (group, mut stdin, stdout, stderr) = match &mut child {
-        PipeChild::Command(child) => (
-            child.group().clone(),
-            child.take_stdin(),
-            child.take_stdout(),
-            child.take_stderr(),
-        ),
-        #[cfg(windows)]
-        PipeChild::Isolated(child) => (
-            child.group().clone(),
-            child.take_stdin(),
-            child.take_stdout(),
-            child.take_stderr(),
-        ),
-    };
+    let group = child.group().clone();
+    let mut stdin = child.take_stdin();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
     job.register_process(Some(JobGroup::Owned(group)));
     let result = async {
         let mut stdout = stdout.ok_or_else(|| io_failed("missing stdout"))?;

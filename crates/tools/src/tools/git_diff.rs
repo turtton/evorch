@@ -3,11 +3,9 @@
 //! `git diff` をサブプロセスとして実行し、インデックスと作業ツリーの差分を
 //! 返す。v0.1 では差分の算出を git 本体に委ねる。
 
-use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 
-use sandbox::owned::OwnedChild;
-use sandbox::{ChildKind, CommandSpec, Sandbox, SpawnLedger};
+use sandbox::{Sandbox, SpawnLedger, exec::ProcessSpec};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::error::ToolError;
@@ -98,37 +96,19 @@ impl Tool for GitDiff {
             .and_then(serde_json::Value::as_str)
             .filter(|path| !path.trim().is_empty());
 
-        let mut command_args = vec!["diff".to_string()];
-        if let Some(path) = path {
-            command_args.extend(["--".to_string(), path.to_string()]);
-        }
-        let wrapped = self
+        let launch = self
             .sandbox
-            .wrap(CommandSpec {
-                program: "git".to_string(),
-                args: command_args,
-                cwd: Some(cwd.into()),
-                extra_env: vec![
-                    ("GIT_PAGER".to_string(), "cat".to_string()),
-                    ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
-                ],
+            .prepare_process(ProcessSpec::GitDiff {
+                cwd: cwd.into(),
+                path: path.map(str::to_owned),
             })
             .map_err(|error| ToolError::SandboxUnavailable {
                 detail: error.to_string(),
             })?;
 
-        // The launch policy keeps git (and any external diff tool or textconv
-        // filter it runs) off evorch's terminal and descriptors. Cancelling the
-        // call kills the whole process group.
-        let mut command = wrapped.to_owned_command();
-        command
-            // git diff は標準入力を読まない。フック等が読んでも即時 EOF にする。
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
+        let program = launch.program().to_owned();
         let spawn_failed = |error: std::io::Error| ToolError::SpawnFailed {
-            command: wrapped.program.clone(),
+            command: program.clone(),
             detail: error.to_string(),
         };
         let ledger = self
@@ -136,14 +116,7 @@ impl Tool for GitDiff {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut child = OwnedChild::spawn_blocking(
-            ledger,
-            ChildKind::Other,
-            Some("git-diff".to_owned()),
-            command,
-        )
-        .await
-        .map_err(spawn_failed)?;
+        let mut child = launch.spawn(ledger).await.map_err(spawn_failed)?;
         let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
         // Once git exits, waiting kills helpers that still hold its output, so
         // the reads end and no reaped group id is signalled later.
