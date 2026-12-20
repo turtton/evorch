@@ -113,6 +113,11 @@ fn reversible_measurement_matches_git_for_both_object_formats() {
             &[],
         );
         run(&["update-ref", "refs/evorch/eval-start", &start]);
+        run(&["update-index", "--index-version=4"]);
+        assert_eq!(
+            &fs::read(root.join(".git/index")).unwrap()[4..8],
+            &4u32.to_be_bytes()
+        );
         let baseline = Baseline::capture(&root, &start).unwrap();
         let measure = || -> io::Result<Measurement> {
             baseline.decode(&super::run(&root, baseline.clone())?)

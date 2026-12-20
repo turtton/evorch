@@ -334,7 +334,7 @@ for diagnosis and use a new output directory.
   runs in a separate AppContainer. It never starts Git, hooks or external
   diff programs. Set `cwd` inside the selected project. The optional
   `path` is a literal file or subtree relative to that directory. A
-  checkout needs its own `.git` directory and a regular v2 or v3 SHA-1
+  checkout needs its own `.git` directory and a regular v2, v3 or v4 SHA-1
   or SHA-256 index. Linked worktrees, sparse indexes, submodules, external objects,
   attribute filters and merge conflicts are unsupported. An unchanged,
   tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,

@@ -3,8 +3,8 @@
 use gix_hash::{Kind, ObjectId};
 use std::{collections::HashMap, io};
 
-pub(super) struct Entry<'a> {
-    pub path: &'a str,
+pub(super) struct Entry {
+    pub path: String,
     pub mode: u32,
     pub id: ObjectId,
 }
@@ -18,7 +18,7 @@ fn checksum(kind: Kind, data: &[u8]) -> io::Result<ObjectId> {
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "isolated Git needs a self-contained, non-sparse v2 or v3 index",
+        "isolated Git needs a self-contained, non-sparse v2, v3 or v4 index",
     )
 }
 
@@ -30,6 +30,22 @@ fn take<'a>(data: &mut &'a [u8], len: usize) -> io::Result<&'a [u8]> {
 
 fn word(data: &mut &[u8]) -> io::Result<u32> {
     Ok(u32::from_be_bytes(take(data, 4)?.try_into().unwrap()))
+}
+
+// Version four uses Git's OFS_DELTA integer encoding for the number
+// of bytes to remove from the previous name. Bound the accumulator by
+// the previous length before every shift, even on malformed inputs.
+fn retained<'a>(data: &mut &[u8], previous: &'a str) -> io::Result<&'a [u8]> {
+    let mut remove = 0;
+    loop {
+        let byte = take(data, 1)?[0];
+        remove = (remove << 7) | usize::from(byte & 0x7f);
+        let keep = previous.len().checked_sub(remove).ok_or_else(unsupported)?;
+        if byte & 0x80 == 0 {
+            return Ok(&previous.as_bytes()[..keep]);
+        }
+        remove += 1;
+    }
 }
 
 // Intern each component under its own parent. A directory has exactly
@@ -87,11 +103,11 @@ impl<'a> Names<'a> {
 }
 
 #[cfg(test)]
-fn entries(input: &[u8]) -> io::Result<Vec<Entry<'_>>> {
+fn entries(input: &[u8]) -> io::Result<Vec<Entry>> {
     parse(input, Kind::Sha1)
 }
 
-pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry<'_>>> {
+pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
     let id_end = 40 + kind.len_in_bytes();
     let header_size = id_end + 2;
     let mut data = input
@@ -106,16 +122,15 @@ pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry<'_>>> {
         return Err(unsupported());
     }
     let version = word(&mut data)?;
-    if !matches!(version, 2 | 3) {
+    if !(2..=4).contains(&version) {
         return Err(unsupported());
     }
     let count = word(&mut data)? as usize;
     if count > 32_768 {
         return Err(unsupported());
     }
-    let mut entries = Vec::with_capacity(count);
-    let mut names = Names::default();
-    let mut previous = "";
+    let mut entries: Vec<Entry> = Vec::with_capacity(count);
+    let mut remaining = 64usize << 20;
     for _ in 0..count {
         // Stat data, object id and flags. Reject gitlinks, sparse
         // directories and symlinks rather than inspecting another tree.
@@ -130,27 +145,41 @@ pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry<'_>>> {
             return Err(unsupported());
         }
         let id = ObjectId::try_from(&header[40..id_end]).map_err(|_| unsupported())?;
-        let len = data
+        let previous = entries.last().map_or("", |entry| entry.path.as_str());
+        let prefix = if version == 4 {
+            retained(&mut data, previous)?
+        } else {
+            &[]
+        };
+        let suffix_len = data
             .iter()
             .position(|byte| *byte == 0)
             .ok_or_else(unsupported)?;
-        if len.min(0xfff) != usize::from(flags & 0xfff) {
+        let len = prefix.len() + suffix_len;
+        remaining = remaining.checked_sub(len).ok_or_else(unsupported)?;
+        if len > 64 * (255 * 3 + 1) || len.min(0xfff) != usize::from(flags & 0xfff) {
             return Err(unsupported());
         }
-        let path = std::str::from_utf8(take(&mut data, len)?).map_err(|_| unsupported())?;
-        if path <= previous || len > 64 * (255 * 3 + 1) || path.split('/').count() > 64 {
+        // The shared byte prefix can end inside a UTF-8 character.
+        let path = String::from_utf8([prefix, take(&mut data, suffix_len)?].concat())
+            .map_err(|_| unsupported())?;
+        if path.as_str() <= previous || path.split('/').count() > 64 {
             return Err(unsupported());
         }
-        names.insert(path)?;
-        previous = path;
         entries.push(Entry { path, mode, id });
-        // The NUL terminator is part of the 1–8 bytes of padding.
-        if take(&mut data, 8 - ((header_size + len) % 8))?
-            .iter()
-            .any(|byte| *byte != 0)
-        {
+        // Version four omits alignment padding but still has the NUL.
+        let padding = if version == 4 {
+            1
+        } else {
+            8 - ((header_size + len) % 8)
+        };
+        if take(&mut data, padding)?.iter().any(|byte| *byte != 0) {
             return Err(unsupported());
         }
+    }
+    let mut names = Names::default();
+    for entry in &entries {
+        names.insert(&entry.path)?;
     }
     while !data.is_empty() {
         // Cache tree, resolve undo and index read optimizations only.
@@ -231,6 +260,43 @@ mod tests {
         for ext in [b"link", b"sdir", b"FSMN", b"UNTR", b"abcd"] {
             assert!(check(&fixture("a", 0o100755, &[&ext[..], &[0; 4]].concat())).is_err());
         }
+    }
+
+    #[test]
+    fn v4_checks_prefix_lengths_and_reconstructs_unicode_before_validation() {
+        let mut data = b"DIRC\0\0\0\x04\0\0\0\x02".to_vec();
+        let mut header = [0; 62];
+        header[24..28].copy_from_slice(&0o100644u32.to_be_bytes());
+        header[61] = 3;
+        data.extend(header);
+        data.extend(b"\0\xe4\xb8\x80\0");
+        data.extend(header);
+        let offset = data.len();
+        let pair = |suffix: &[u8]| {
+            let mut signed = data[..offset].to_vec();
+            signed.extend(suffix);
+            signed.extend(checksum(Kind::Sha1, &signed).unwrap().as_bytes());
+            entries(&signed)
+        };
+        let valid = pair(b"\x01\x81\0").unwrap();
+        assert_eq!(valid[0].path, "一");
+        assert_eq!(valid[1].path, "丁");
+        for bad in [
+            &b"\x04abc\0"[..],
+            b"\x01\x80\0",
+            b"\x01a\0",
+            b"\xff",
+            b"\x01\x81",
+            b"\x00a\0",
+        ] {
+            assert!(pair(bad).is_err(), "{bad:?}");
+        }
+        let previous = "x".repeat(135);
+        assert_eq!(
+            retained(&mut &b"\x80\x01"[..], &previous).unwrap(),
+            b"xxxxxx"
+        );
+        assert!(retained(&mut &b"\x80\x80\x80\x80"[..], &previous).is_err());
     }
 
     #[test]

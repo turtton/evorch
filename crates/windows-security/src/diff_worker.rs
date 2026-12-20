@@ -63,15 +63,13 @@ impl Directories {
 
 fn original<'a>(
     store: &gix_odb::Handle,
-    entry: &index::Entry<'_>,
+    id: ObjectId,
     buffer: &'a mut Vec<u8>,
 ) -> io::Result<&'a [u8]> {
-    let object = store.find(&entry.id, buffer).map_err(|_| unsupported())?;
+    let object = store.find(&id, buffer).map_err(|_| unsupported())?;
     if object.kind != Blob
         || object.data.len() > MAX_FILE
-        || gix_object::compute_hash(entry.id.kind(), Blob, object.data)
-            .map_err(|_| unsupported())?
-            != entry.id
+        || gix_object::compute_hash(id.kind(), Blob, object.data).map_err(|_| unsupported())? != id
     {
         return Err(unsupported());
     }
@@ -119,13 +117,13 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
         {
             continue;
         }
-        let original = original(&store, &entry, &mut buf)?;
-        let mut new = directories.worktree(root, entry.path)?;
+        let original = original(&store, entry.id, &mut buf)?;
+        let mut new = directories.worktree(root, &entry.path)?;
         remaining = remaining
             .checked_sub(original.len() + new.as_ref().map_or(0, Vec::len))
             .ok_or(io::ErrorKind::FileTooLarge)?;
         if let Some(data) = &mut new {
-            attributes::clean(data, original, attributes.digest(entry.path))?;
+            attributes::clean(data, original, attributes.digest(&entry.path))?;
         }
         patch.append(&store, &settings, &entry, original, new)?;
     }

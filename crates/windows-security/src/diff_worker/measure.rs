@@ -52,7 +52,7 @@ fn compare(
         .collect::<std::collections::BTreeSet<_>>()
     {
         let before = if let Some(&(mode, id)) = base.get(path) {
-            let data = original(store, &index::Entry { path, mode, id }, &mut buf)?;
+            let data = original(store, id, &mut buf)?;
             budget.consume(data.len())?;
             Some(Version { id, mode, data })
         } else {
@@ -75,7 +75,7 @@ fn compare(
                 {
                     base.data
                 } else {
-                    let blob = original(store, entry, &mut staged)?;
+                    let blob = original(store, entry.id, &mut staged)?;
                     budget.consume(blob.len())?;
                     blob
                 }

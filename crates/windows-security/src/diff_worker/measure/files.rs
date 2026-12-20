@@ -16,11 +16,11 @@ struct Selection<'a> {
 
 pub(super) fn collect(
     root: &Path,
-    entries: &[index::Entry<'_>],
+    entries: &[index::Entry],
     ignore_case: bool,
 ) -> io::Result<BTreeMap<String, u32>> {
     let mut selection = Selection {
-        tracked: entries.iter().map(|e| (e.path, e.mode)).collect(),
+        tracked: entries.iter().map(|e| (e.path.as_str(), e.mode)).collect(),
         spelling: index::Names::default(),
         rules: Search::default(),
         case: if ignore_case {
@@ -37,7 +37,7 @@ pub(super) fn collect(
         for part in e.path.split('/') {
             crate::relative::check_long_name(part)?;
         }
-        selection.spelling.insert(e.path)?;
+        selection.spelling.insert(&e.path)?;
     }
     selection.add_rules(&root.join(".git/info/exclude"), None)?;
     selection.visit(root, root, "", false, 0)?;

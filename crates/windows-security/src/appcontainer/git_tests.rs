@@ -484,6 +484,12 @@ fn isolated_index_diff_supports_sha256_for_loose_and_packed_objects() {
     assert_eq!(f.worker("", None, true), expected);
     f.git(&["repack", "-ad"]);
     assert_eq!(f.worker("", None, true), expected);
+    f.git(&["update-index", "--index-version=4"]);
+    assert_eq!(
+        &fs::read(path(".git/index")).unwrap()[4..8],
+        &4u32.to_be_bytes()
+    );
+    assert_eq!(f.worker("", None, true), expected);
     assert_eq!(
         f.worker("sub folder", Some("例.txt"), true),
         f.git(&["diff", "--", "sub folder/例.txt"])

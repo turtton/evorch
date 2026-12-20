@@ -63,7 +63,7 @@ impl Patch {
         &mut self,
         store: &gix_odb::Handle,
         settings: &Settings,
-        entry: &Entry<'_>,
+        entry: &Entry,
         old: &[u8],
         new: Option<Vec<u8>>,
     ) -> io::Result<()> {

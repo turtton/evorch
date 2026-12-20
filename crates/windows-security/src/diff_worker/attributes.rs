@@ -26,7 +26,7 @@ impl Attributes {
     pub(super) fn load(
         root: &Path,
         dirs: &mut Directories,
-        entries: &[Entry<'_>],
+        entries: &[Entry],
         store: &gix_odb::Handle,
         settings: &Settings,
     ) -> io::Result<Self> {
@@ -41,7 +41,7 @@ impl Attributes {
             return Err(unsupported());
         }
         let mut buffer = Vec::new();
-        let original = super::original(store, entry, &mut buffer)?;
+        let original = super::original(store, entry.id, &mut buffer)?;
         // A normal Git for Windows checkout may expand the rule file
         // itself to CRLF. Only the verified index copy supplies rules.
         let mut rules = Self::parse(original, settings)?;
