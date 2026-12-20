@@ -3,9 +3,9 @@
 /// サンドボックス構成または起動時のエラー。
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
-    /// bubblewrap を安全に利用できない。
+    /// No usable OS sandbox: the platform backend is missing, failed its probe, or does not exist on this platform.
     #[error("サンドボックスを利用できません: {detail}")]
-    BwrapUnavailable { detail: String },
+    Unavailable { detail: String },
     /// コマンド仕様が不正である。
     #[error("サンドボックス仕様が不正です: {detail}")]
     InvalidSpec { detail: String },
@@ -42,7 +42,7 @@ mod tests {
     // Given: bubblewrap の検出失敗 / When: エラーを表示 / Then: 利用不可の理由が日本語で示される
     #[test]
     fn sandbox_error_displays_unavailable_detail() {
-        let error = SandboxError::BwrapUnavailable {
+        let error = SandboxError::Unavailable {
             detail: "実行ファイルがありません".to_owned(),
         };
 

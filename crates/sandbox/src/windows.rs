@@ -69,13 +69,27 @@ impl Purpose {
 }
 
 fn unavailable(detail: impl Into<String>) -> SandboxError {
-    SandboxError::BwrapUnavailable {
+    SandboxError::Unavailable {
         detail: detail.into(),
     }
 }
 
+pub(crate) fn detect(
+    config: crate::SandboxConfig,
+    ledger: Option<&SpawnLedger>,
+) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    let _admission =
+        SpawnLedger::admit_optional(ledger).map_err(|error| unavailable(error.to_string()))?;
+    if config.allow_network {
+        return Err(unavailable(
+            "Isolated Windows commands cannot enable networking",
+        ));
+    }
+    Ok(Arc::new(WindowsSandbox::new(config.boundary(), ledger)))
+}
+
 impl WindowsSandbox {
-    pub(crate) fn new(boundary: &SandboxBoundary, ledger: Option<&SpawnLedger>) -> Self {
+    fn new(boundary: &SandboxBoundary, ledger: Option<&SpawnLedger>) -> Self {
         // Keep non-command tools available if the project is on an unsupported
         // volume. Never authorize a later directory that appeared at this path.
         Self {

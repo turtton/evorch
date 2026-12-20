@@ -173,7 +173,7 @@ fn shell_invocation(
     script: String,
     interactive: bool,
 ) -> Result<(String, Vec<String>), SandboxError> {
-    let failure = || SandboxError::BwrapUnavailable {
+    let failure = || SandboxError::Unavailable {
         detail: "cannot verify the installed Windows PowerShell executable".into(),
     };
     let path = windows_security::system_powershell().map_err(|_| failure())?;
@@ -214,7 +214,7 @@ pub trait Sandbox: Send + Sync {
     /// Return the same filesystem sandbox with access to the host network.
     /// Unsupported implementations fail closed instead of removing isolation.
     fn with_network_access(&self) -> Result<Arc<dyn Sandbox>, SandboxError> {
-        Err(SandboxError::BwrapUnavailable {
+        Err(SandboxError::Unavailable {
             detail: "network-only shell access is unavailable for this sandbox".into(),
         })
     }

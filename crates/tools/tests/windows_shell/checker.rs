@@ -1,6 +1,6 @@
 //! The same checker protocol as Unix, with a private read-only loader cwd.
 use config::CommentCheckerConfig;
-use sandbox::{BwrapConfig, ChildKind, SpawnLedger, platform_owned};
+use sandbox::{ChildKind, PlannedSandbox, SandboxConfig, SpawnLedger};
 use std::{fs, io, sync::Arc, time::Duration};
 use tokio::time::timeout;
 use tools::post_edit::{
@@ -25,7 +25,11 @@ async fn checker_receives_only_stdin_and_all_exits_stay_owned() {
     )
     .unwrap();
     let ledger = SpawnLedger::new();
-    let policy = platform_owned(BwrapConfig::new(project.clone()), &ledger).unwrap();
+    let policy = Arc::new(PlannedSandbox::new(
+        SandboxConfig::new(project.clone()),
+        ledger.clone(),
+    ));
+    policy.initialize().unwrap();
     let config = |prompt: &str, timeout_ms| CommentCheckerConfig {
         enabled: true,
         binary: exe.to_str().unwrap().to_owned(),

@@ -100,7 +100,7 @@ impl MinimalSandbox {
         cancel: &AtomicBool,
         ledger: Option<&SpawnLedger>,
     ) -> Result<Self, SandboxError> {
-        let unavailable = |detail: String| SandboxError::BwrapUnavailable { detail };
+        let unavailable = |detail: String| SandboxError::Unavailable { detail };
         let executable = executable
             .canonicalize()
             .map_err(|error| unavailable(format!("{}: {error}", executable.display())))?;
@@ -111,7 +111,7 @@ impl MinimalSandbox {
             .map(trusted_loader)
             .transpose()
             .map_err(unavailable)?;
-        let bwrap = locate_bwrap().ok_or_else(|| SandboxError::BwrapUnavailable {
+        let bwrap = locate_bwrap().ok_or_else(|| SandboxError::Unavailable {
             detail: "bwrap 実行ファイルが見つかりません".to_owned(),
         })?;
         probe_owned(&bwrap, ledger)?;

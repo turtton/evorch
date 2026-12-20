@@ -39,7 +39,7 @@ impl Sandbox for RecordingSandbox {
     fn wrap(&self, spec: CommandSpec) -> Result<WrappedCommand, SandboxError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.reject {
-            Err(SandboxError::BwrapUnavailable {
+            Err(SandboxError::Unavailable {
                 detail: "trusted binary not visible in sandbox".into(),
             })
         } else {

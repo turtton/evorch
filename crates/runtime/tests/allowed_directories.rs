@@ -12,7 +12,7 @@ use event_bus::{AgentRunPhase, EventBus};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::scratch::ThreadScratch;
 use runtime::{AgentRuntime, RunConfig};
-use sandbox::{BwrapConfig, BwrapSandbox, DirectSandbox, PathAccess};
+use sandbox::{BwrapSandbox, DirectSandbox, PathAccess, SandboxConfig};
 use serde_json::json;
 use support::{ScriptedModel, git, init_git_repo, recording_factory, text_response, tool_response};
 use tokio::sync::Notify;
@@ -277,7 +277,7 @@ fn child(name: &str) -> bool {
 
 async fn running_worker_scenario() {
     let dirs = Dirs::new();
-    if let Err(error) = BwrapSandbox::detect(BwrapConfig::new(dirs.repo.clone())) {
+    if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())) {
         assert!(
             std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
             "EVORCH_REQUIRE_BWRAP: {error}"

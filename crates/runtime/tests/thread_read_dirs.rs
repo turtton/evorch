@@ -13,7 +13,7 @@ use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::scratch::ThreadScratch;
 use runtime::{AgentRuntime, RunConfig, RunId, SandboxFactory, WorkspaceMounts};
-use sandbox::{BwrapConfig, BwrapSandbox, DirectSandbox};
+use sandbox::{BwrapSandbox, DirectSandbox, SandboxConfig};
 use serde_json::json;
 use support::{ScriptedModel, init_git_repo, recording_factory, text_response, tool_response};
 use tools::ToolExecutor;
@@ -781,7 +781,7 @@ fn child(name: &str) -> bool {
     if std::env::var_os("EVORCH_BWRAP_CHILD").is_some() {
         return true;
     }
-    if let Err(error) = BwrapSandbox::detect(BwrapConfig::new(std::env::current_dir().unwrap())) {
+    if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(std::env::current_dir().unwrap())) {
         assert!(
             std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
             "EVORCH_REQUIRE_BWRAP: {error}"
@@ -813,7 +813,7 @@ fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in
             use sandbox::attachments::AttachmentRoot;
             use std::io::Write;
             let dirs = Dirs::new();
-            BwrapSandbox::detect(BwrapConfig::new(dirs.repo.clone())).unwrap();
+            BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())).unwrap();
             // Where `ThreadScratch::at` keeps attachments; the assertion below checks the runtime agrees.
             let root =
                 AttachmentRoot::at(dirs.scratch.parent().with_file_name("scratch.attachments"));
@@ -1032,7 +1032,7 @@ fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in
 
 async fn bwrap_scenario() {
     let dirs = Dirs::new();
-    if let Err(error) = BwrapSandbox::detect(BwrapConfig::new(dirs.repo.clone())) {
+    if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())) {
         assert!(
             std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
             "EVORCH_REQUIRE_BWRAP: {error}"
@@ -1187,7 +1187,7 @@ async fn a_running_threads_file_reads_reject_symlink_and_inode_replacements() {
 fn a_running_threads_shell_rejects_symlink_and_inode_replacements() {
     if child("a_running_threads_shell_rejects_symlink_and_inode_replacements") {
         let repo = tempfile::tempdir().unwrap();
-        if let Err(error) = BwrapSandbox::detect(BwrapConfig::new(repo.path().to_owned())) {
+        if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(repo.path().to_owned())) {
             assert!(
                 std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
                 "EVORCH_REQUIRE_BWRAP: {error}"

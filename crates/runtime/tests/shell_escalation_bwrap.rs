@@ -2,7 +2,7 @@ mod support;
 
 use event_bus::EventBus;
 use runtime::AgentRuntime;
-use sandbox::{BwrapConfig, BwrapSandbox};
+use sandbox::{BwrapSandbox, SandboxConfig};
 use serde_json::json;
 use std::{process::Command, sync::Arc};
 use tools::{ToolExecutionContext, ToolExecutor};
@@ -33,7 +33,7 @@ async fn scenario(approved: bool) {
     let workspace =
         tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
             .expect("workspace");
-    let sandbox = match BwrapSandbox::detect(BwrapConfig::new(workspace.path().into())) {
+    let sandbox = match BwrapSandbox::detect(SandboxConfig::new(workspace.path().into())) {
         Ok(sandbox) => sandbox,
         Err(error) => {
             eprintln!("SKIP: bwrap unavailable: {error}");

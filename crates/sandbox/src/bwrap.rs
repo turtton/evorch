@@ -1,9 +1,7 @@
 //! bubblewrap による Linux コマンド隔離を提供します。
 
 mod home;
-mod startup;
 use home::prepare_home_aliases;
-pub use startup::PlannedBwrap;
 
 #[cfg(all(test, unix))]
 mod home_tests;
@@ -14,123 +12,47 @@ use std::{
 };
 
 use crate::{
-    boundary::{BoundaryMount, SandboxBoundary},
+    boundary::BoundaryMount,
+    config::SandboxConfig,
     error::SandboxError,
     exec::{CommandSpec, Sandbox, WrappedCommand, merge_environment},
 };
 
 const OUTPUT_DIR_ENV: &str = "EVORCH_OUTPUT_DIR";
 
-/// bubblewrap のマウントとネットワーク構成。
-#[derive(Debug, Clone)]
-pub struct BwrapConfig {
-    boundary: SandboxBoundary,
-    allow_network: bool,
-    isolate_processes: bool,
-}
-
-impl BwrapConfig {
-    pub fn new(workspace_root: PathBuf) -> Self {
-        Self::from_boundary(SandboxBoundary::new(workspace_root))
-    }
-
-    /// Mount exactly `boundary`; file tools check paths against the same value.
-    pub const fn from_boundary(boundary: SandboxBoundary) -> Self {
-        Self {
-            boundary,
-            allow_network: false,
-            isolate_processes: false,
-        }
-    }
-
-    pub const fn boundary(&self) -> &SandboxBoundary {
-        &self.boundary
-    }
-
-    /// Workspace used for relative file paths as well as sandbox commands.
-    pub fn workspace_root(&self) -> &Path {
-        self.boundary.workspace_root()
-    }
-
-    /// Automatic sharing mounts only registry / git caches and tool binaries,
-    /// not credentials/config. Explicit allowed directories are an exception.
-    pub fn cargo_cache(mut self, path: impl Into<PathBuf>) -> Self {
-        self.boundary = self.boundary.cargo_cache(path);
-        self
-    }
-
-    /// See [`SandboxBoundary::without_tool_caches`].
-    pub fn without_tool_caches(mut self) -> Self {
-        self.boundary = self.boundary.without_tool_caches();
-        self
-    }
-
-    pub const fn allow_network(mut self, allow: bool) -> Self {
-        self.allow_network = allow;
-        self
-    }
-
-    /// Hide host processes and terminate sandbox descendants when its PID
-    /// namespace exits. Required when host-side files must remain inaccessible
-    /// through `/proc/<pid>/root` or `/proc/<pid>/cwd`.
-    pub const fn isolate_processes(mut self) -> Self {
-        self.isolate_processes = true;
-        self
-    }
-
-    pub fn ro_bind(mut self, path: impl Into<PathBuf>) -> Self {
-        self.boundary = self.boundary.read_only(path);
-        self
-    }
-
-    pub fn rw_bind(mut self, path: impl Into<PathBuf>) -> Self {
-        self.boundary = self.boundary.read_write(path);
-        self
-    }
-
-    /// Use `path` as this sandbox's `TMPDIR`, visible at the same path and at `/tmp`.
-    /// Without one, each sandbox gets a private directory removed when it drops.
-    pub fn scratch_dir(mut self, path: impl Into<PathBuf>) -> Self {
-        self.boundary = self.boundary.with_scratch(path);
-        self
-    }
-}
-
 /// 機能確認済み bubblewrap 実行方式。
 #[derive(Debug, Clone)]
 pub struct BwrapSandbox {
     program: PathBuf,
-    config: BwrapConfig,
+    config: SandboxConfig,
     scratch: PathBuf,
     _owned_scratch: Option<Arc<crate::scratch::Scratch>>,
 }
 
 impl BwrapSandbox {
-    pub fn detect(config: BwrapConfig) -> Result<Self, SandboxError> {
-        let program = locate_bwrap().ok_or_else(|| SandboxError::BwrapUnavailable {
-            detail: "bwrap 実行ファイルが見つかりません".to_owned(),
-        })?;
-        Self::detect_with_program(&program, config)
+    pub fn detect(config: SandboxConfig) -> Result<Self, SandboxError> {
+        Self::detect_with_program(&automatic_program()?, config)
     }
 
-    pub fn detect_with_program(program: &Path, config: BwrapConfig) -> Result<Self, SandboxError> {
+    pub fn detect_with_program(
+        program: &Path,
+        config: SandboxConfig,
+    ) -> Result<Self, SandboxError> {
         probe(program)?;
         Self::from_probed_program(program, config)
     }
 
     pub fn detect_owned(
-        config: BwrapConfig,
+        config: SandboxConfig,
         ledger: &crate::SpawnLedger,
     ) -> Result<Self, SandboxError> {
-        let program = locate_bwrap().ok_or_else(|| SandboxError::BwrapUnavailable {
-            detail: "bwrap 実行ファイルが見つかりません".into(),
-        })?;
+        let program = automatic_program()?;
         probe_owned(&program, Some(ledger))?;
         Self::from_probed_program(&program, config)
     }
 
-    fn from_probed_program(program: &Path, config: BwrapConfig) -> Result<Self, SandboxError> {
-        let unavailable = |error: std::io::Error| SandboxError::BwrapUnavailable {
+    fn from_probed_program(program: &Path, config: SandboxConfig) -> Result<Self, SandboxError> {
+        let unavailable = |error: std::io::Error| SandboxError::Unavailable {
             detail: format!("/var/tmp の作業領域を作成できません: {error}"),
         };
         let (scratch, owned) = match &config.boundary.scratch {
@@ -200,7 +122,7 @@ impl Sandbox for BwrapSandbox {
     fn wrap(&self, spec: CommandSpec) -> Result<WrappedCommand, SandboxError> {
         // An ownership transition may have emptied a shared directory since detection.
         crate::scratch::ensure_layout(&self.scratch).map_err(|error| {
-            SandboxError::BwrapUnavailable {
+            SandboxError::Unavailable {
                 detail: format!("/var/tmp の作業領域を作成できません: {error}"),
             }
         })?;
@@ -274,8 +196,8 @@ pub(crate) fn probe(program: &Path) -> Result<(), SandboxError> {
 /// the ledger's spawn fence is closed the probe does not start.
 #[cfg(windows)]
 pub(crate) fn probe_owned(_: &Path, _: Option<&crate::SpawnLedger>) -> Result<(), SandboxError> {
-    Err(SandboxError::BwrapUnavailable {
-        detail: "Bubblewrap requires Linux. Windows tool execution is disabled.".into(),
+    Err(SandboxError::Unavailable {
+        detail: "Bubblewrap requires Linux.".into(),
     })
 }
 
@@ -284,7 +206,7 @@ pub(crate) fn probe_owned(
     program: &Path,
     ledger: Option<&crate::SpawnLedger>,
 ) -> Result<(), SandboxError> {
-    let unavailable = |detail: String| SandboxError::BwrapUnavailable { detail };
+    let unavailable = |detail: String| SandboxError::Unavailable { detail };
     let mut command = crate::owned::OwnedCommand::new(program);
     command
         .args([
@@ -316,8 +238,28 @@ pub(crate) fn probe_owned(
     }
 }
 
+/// The bubblewrap that [`BwrapSandbox::detect`] and [`BwrapSandbox::detect_owned`] find on their
+/// own. See [`locate_bwrap`] for the platform rule.
+fn automatic_program() -> Result<PathBuf, SandboxError> {
+    if !cfg!(target_os = "linux") {
+        return Err(SandboxError::Unavailable {
+            detail: format!(
+                "bubblewrap is Linux-only; no bwrap is looked up or run on {} (ADR 0052)",
+                std::env::consts::OS
+            ),
+        });
+    }
+    locate_bwrap().ok_or_else(|| SandboxError::Unavailable {
+        detail: "bwrap 実行ファイルが見つかりません".to_owned(),
+    })
+}
+
 /// The first executable `bwrap` on `PATH`, else the pinned Nix store path.
 /// Nothing is spawned: a lookup helper would be an unregistered child.
+///
+/// Linux only (ADR 0052): elsewhere this finds nothing, so a `bwrap` on `PATH` is never run,
+/// whichever caller asks. A test that needs a bwrap there passes it explicitly with
+/// [`BwrapSandbox::detect_with_program`].
 #[cfg(windows)]
 pub(crate) fn locate_bwrap() -> Option<PathBuf> {
     None
@@ -325,6 +267,9 @@ pub(crate) fn locate_bwrap() -> Option<PathBuf> {
 
 #[cfg(unix)]
 pub(crate) fn locate_bwrap() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let on_path = std::env::var_os("PATH")
         .and_then(|path| locate_bwrap_on_path(&path, &std::env::current_dir().ok()?));
     if on_path.is_some() {
@@ -351,7 +296,7 @@ fn locate_bwrap_on_path(path: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::boundary::{DEFAULT_RO_BINDS, LivePaths, PathAccess};
+    use crate::boundary::{DEFAULT_RO_BINDS, LivePaths, PathAccess, SandboxBoundary};
 
     #[test]
     fn relative_and_empty_path_entries_are_frozen_to_absolute_executables() {
@@ -375,7 +320,7 @@ mod tests {
         assert!(locate_bwrap_on_path(std::ffi::OsStr::new("bin"), &cwd).is_none());
     }
 
-    pub(super) fn sandbox(config: BwrapConfig) -> BwrapSandbox {
+    pub(super) fn sandbox(config: SandboxConfig) -> BwrapSandbox {
         let owned = Arc::new(crate::scratch::Scratch::in_temporary_base().unwrap());
         BwrapSandbox {
             program: PathBuf::from("bwrap"),
@@ -404,7 +349,7 @@ mod tests {
     // Given: 既定構成 / When: 引数を構築 / Then: 読取 bind・作業領域・一時 HOME・ネットワーク拒否が含まれる
     #[test]
     fn default_argv_contains_isolation() {
-        let sandbox = sandbox(BwrapConfig::new(PathBuf::from("/workspace")));
+        let sandbox = sandbox(SandboxConfig::new(PathBuf::from("/workspace")));
         let scratch = sandbox.scratch.to_string_lossy().into_owned();
         let argv = sandbox.build_argv(&spec(None));
         assert!(
@@ -432,7 +377,7 @@ mod tests {
     // Given: ネットワーク許可構成 / When: 引数を構築 / Then: ネットワーク分離を指定しない
     #[test]
     fn allow_network_omits_unshare() {
-        let argv = sandbox(BwrapConfig::new(PathBuf::from("/workspace")).allow_network(true))
+        let argv = sandbox(SandboxConfig::new(PathBuf::from("/workspace")).allow_network(true))
             .build_argv(&spec(None));
         assert!(!argv.contains(&"--unshare-net".to_owned()));
     }
@@ -443,7 +388,7 @@ mod tests {
         let toolchains = rustup.path().join("toolchains");
         std::fs::create_dir(&toolchains).unwrap();
         std::fs::write(rustup.path().join("settings.toml"), "private settings").unwrap();
-        let mut config = BwrapConfig::new(PathBuf::from("/workspace"));
+        let mut config = SandboxConfig::new(PathBuf::from("/workspace"));
         config.boundary.rustup_home = Some(rustup.path().to_path_buf());
         let default = sandbox(config.clone());
         let mut command = spec(None);
@@ -504,7 +449,7 @@ mod tests {
     #[test]
     fn network_only_variant_preserves_every_other_boundary() {
         let sandbox = sandbox(
-            BwrapConfig::new(PathBuf::from("/workspace"))
+            SandboxConfig::new(PathBuf::from("/workspace"))
                 .ro_bind("/opt/readonly")
                 .rw_bind("/opt/writable"),
         );
@@ -532,7 +477,7 @@ mod tests {
     // Given: 個別作業ディレクトリ / When: 引数を構築 / Then: 指定ディレクトリへ移動する
     #[test]
     fn spec_cwd_overrides_workspace() {
-        let argv = sandbox(BwrapConfig::new(PathBuf::from("/workspace")))
+        let argv = sandbox(SandboxConfig::new(PathBuf::from("/workspace")))
             .build_argv(&spec(Some(PathBuf::from("/workspace/sub"))));
         assert!(
             argv.windows(2)
@@ -543,7 +488,7 @@ mod tests {
     // Given: 追加の読み取り bind / When: 引数を構築 / Then: 追加パスが含まれる
     #[test]
     fn extra_ro_bind_is_included() {
-        let argv = sandbox(BwrapConfig::new(PathBuf::from("/workspace")).ro_bind("/opt/data"))
+        let argv = sandbox(SandboxConfig::new(PathBuf::from("/workspace")).ro_bind("/opt/data"))
             .build_argv(&spec(None));
         assert!(
             argv.windows(3)
@@ -555,7 +500,7 @@ mod tests {
     #[test]
     fn rw_bind_appends_bind_flag() {
         let argv =
-            sandbox(BwrapConfig::new(PathBuf::from("/workspace")).rw_bind("/repo/.git/objects"))
+            sandbox(SandboxConfig::new(PathBuf::from("/workspace")).rw_bind("/repo/.git/objects"))
                 .build_argv(&spec(None));
         assert!(
             argv.windows(3)
@@ -567,7 +512,7 @@ mod tests {
     #[test]
     fn rw_binds_ordered_after_ro_binds() {
         let argv = sandbox(
-            BwrapConfig::new(PathBuf::from("/workspace"))
+            SandboxConfig::new(PathBuf::from("/workspace"))
                 .ro_bind("/repo/.git")
                 .rw_bind("/repo/.git/objects"),
         )
@@ -588,9 +533,64 @@ mod tests {
     fn missing_program_fails_closed() {
         let result = BwrapSandbox::detect_with_program(
             Path::new("/nonexistent/bwrap"),
-            BwrapConfig::new(PathBuf::from("/workspace")),
+            SandboxConfig::new(PathBuf::from("/workspace")),
         );
-        assert!(matches!(result, Err(SandboxError::BwrapUnavailable { .. })));
+        assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
+    }
+
+    // Given: a recording bwrap first on PATH / When: bwrap is detected automatically, with and
+    // without a ledger / Then: it ran only on Linux; elsewhere detection fails before any lookup
+    // (ADR 0052). Passing the same program explicitly still runs it on every platform.
+    #[test]
+    fn automatic_detection_runs_a_bwrap_on_path_only_on_linux() {
+        let fake = crate::fake_bwrap::FakeBwrap::run_isolated(
+            "bwrap::tests::automatic_detection_runs_a_bwrap_on_path_only_on_linux",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let ledger = crate::SpawnLedger::new();
+                let results = [
+                    BwrapSandbox::detect(SandboxConfig::new(dir.path().into())).map(drop),
+                    BwrapSandbox::detect_owned(SandboxConfig::new(dir.path().into()), &ledger)
+                        .map(drop),
+                ];
+                for result in results {
+                    if cfg!(target_os = "linux") {
+                        result.expect("the fake bwrap passes the probe");
+                    } else {
+                        assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
+                    }
+                }
+            },
+        );
+        let Some(fake) = fake else { return };
+        assert_eq!(fake.ran(), cfg!(target_os = "linux"));
+        let dir = tempfile::tempdir().unwrap();
+        BwrapSandbox::detect_with_program(&fake.program(), SandboxConfig::new(dir.path().into()))
+            .expect("an explicit program is still probed");
+        assert!(fake.ran(), "the explicit program was run");
+    }
+
+    // Given: 機能確認を通過する疑似 bwrap / When: 構築してコマンドを包む / Then: プログラムは検出結果を使う
+    #[test]
+    fn wrap_uses_detected_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("テンポラリディレクトリを作成できるはずです");
+        let script = dir.path().join("fake-bwrap");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("疑似 bwrap を作成できるはずです");
+        // fs::write はハンドルを閉じてから返るため、後続の実行で ETXTBSY にならない。
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("疑似 bwrap に実行権限を設定できるはずです");
+        let sandbox = BwrapSandbox::detect_with_program(
+            &script,
+            SandboxConfig::new(PathBuf::from("/workspace")),
+        )
+        .expect("サンドボックスを構築できるはずです");
+        let wrapped = sandbox.wrap(spec(None)).expect("コマンドを包めるはずです");
+        assert_eq!(
+            wrapped.program,
+            script.display().to_string(),
+            "ラップ結果のプログラムは検出された bwrap を使うはずです"
+        );
     }
 
     // Given: a boundary with every region kind / When: building bwrap argv from it /
@@ -607,7 +607,7 @@ mod tests {
             .read_write("/opt/writable")
             .with_scratch(scratch.path());
         boundary.rustup_home = None;
-        let config = BwrapConfig::from_boundary(boundary);
+        let config = SandboxConfig::from_boundary(boundary);
         let regions = config.boundary().regions();
         let sandbox = BwrapSandbox {
             program: PathBuf::from("bwrap"),
@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn read_only_sibling_does_not_mount_the_shared_parent() {
         let config =
-            BwrapConfig::new(PathBuf::from("/srv/repos/project")).ro_bind("/srv/repos/other");
+            SandboxConfig::new(PathBuf::from("/srv/repos/project")).ro_bind("/srv/repos/other");
         let regions = config.boundary().regions();
         let argv = sandbox(config).build_argv(&spec(None));
 
@@ -683,7 +683,7 @@ mod tests {
         let path = scratch.path().join("thread");
         let cache = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(cache.path().join("registry/src")).unwrap();
-        let mut config = BwrapConfig::new(PathBuf::from("/workspace"))
+        let mut config = SandboxConfig::new(PathBuf::from("/workspace"))
             .cargo_cache(cache.path())
             .scratch_dir(&path);
         config.boundary.rustup_home = None;
@@ -736,7 +736,7 @@ mod tests {
     // Given: bubblewrap 方式 / When: コマンドを包む / Then: HOME は隔離先へ固定される
     #[test]
     fn wrapped_environment_overrides_home() {
-        let wrapped = sandbox(BwrapConfig::new(PathBuf::from("/workspace")))
+        let wrapped = sandbox(SandboxConfig::new(PathBuf::from("/workspace")))
             .wrap(spec(None))
             .expect("コマンドを包めるはずです");
         assert!(
@@ -751,7 +751,7 @@ mod tests {
     fn explicit_output_dir_is_kept() {
         let mut command = spec(None);
         command.extra_env = vec![("EVORCH_OUTPUT_DIR".into(), "/workspace/out".into())];
-        let wrapped = sandbox(BwrapConfig::new(PathBuf::from("/workspace")))
+        let wrapped = sandbox(SandboxConfig::new(PathBuf::from("/workspace")))
             .wrap(command)
             .expect("コマンドを包めるはずです");
         let outputs: Vec<_> = wrapped
@@ -774,7 +774,7 @@ mod tests {
             .map(|key| (key.to_owned(), "/host".to_owned()))
             .chain([("CARGO_NET_OFFLINE".to_owned(), "true".to_owned())])
             .collect();
-        let sandbox = sandbox(BwrapConfig::new(PathBuf::from("/workspace")));
+        let sandbox = sandbox(SandboxConfig::new(PathBuf::from("/workspace")));
         let scratch = sandbox.scratch.to_string_lossy().into_owned();
 
         let wrapped = sandbox.wrap(command).expect("コマンドを包めるはずです");
@@ -802,11 +802,11 @@ mod tests {
     #[test]
     fn allowed_directories_follow_the_live_list_between_commands() {
         let allowed = LivePaths::new(vec![PathBuf::from("/srv/first")]);
-        let read_only = sandbox(BwrapConfig::from_boundary(
+        let read_only = sandbox(SandboxConfig::from_boundary(
             SandboxBoundary::new(PathBuf::from("/workspace"))
                 .with_allowed(allowed.clone(), PathAccess::ReadOnly),
         ));
-        let writable = sandbox(BwrapConfig::from_boundary(
+        let writable = sandbox(SandboxConfig::from_boundary(
             SandboxBoundary::new(PathBuf::from("/workspace"))
                 .with_allowed(allowed.clone(), PathAccess::ReadWrite),
         ));
@@ -872,7 +872,7 @@ mod tests {
             program: PathBuf::from("bwrap"),
             scratch: scratch.path().to_path_buf(),
             _owned_scratch: None,
-            config: BwrapConfig::from_boundary(boundary),
+            config: SandboxConfig::from_boundary(boundary),
         };
         let argv = sandbox.build_argv(&spec(None));
         let mounts = argv

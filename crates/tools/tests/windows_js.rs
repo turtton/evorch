@@ -214,7 +214,8 @@ mod isolated {
         std::fs::write(project.join("input.txt"), "isolated-result\r\n").unwrap();
         let ledger = SpawnLedger::new();
         let policy =
-            sandbox::platform_owned(sandbox::BwrapConfig::new(project.clone()), &ledger).unwrap();
+            sandbox::platform::detect_owned(sandbox::SandboxConfig::new(project.clone()), &ledger)
+                .unwrap();
         let shell = Shell::new(policy)
             .with_spawn_ledger(ledger.clone())
             .with_default_cwd(project);

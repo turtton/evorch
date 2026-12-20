@@ -1,16 +1,14 @@
 //! ツール実行のための本番用コンポジションルートを提供します。
 //!
 //! ADR 0021 の方針に基づき、このモジュールは fail-closed として振る舞います。
-//! bwrap の検出に失敗した場合はその場で呼び出し元へエラーを伝播し、
-//! サンドボックスなしでの実行へのフォールバックは一切行いません。
-//! Windows accepts scripts through a restricted session. Generic command wrapping stays disabled.
+//! プラットフォームの backend（ADR 0052、[`crate::platform`]）の検出に失敗した場合はその場で
+//! 呼び出し元へエラーを伝播し、サンドボックスなしでの実行へのフォールバックは一切行いません。
+//! 通常の構築は常に platform の backend、明示的に審査された例外だけが非隔離です。
 
 use std::{path::PathBuf, sync::Arc};
 
-#[cfg(unix)]
-use crate::BwrapSandbox;
 use crate::{
-    bwrap::BwrapConfig,
+    config::SandboxConfig,
     error::SandboxError,
     exec::{CommandSpec, Sandbox, WrappedCommand},
 };
@@ -19,42 +17,8 @@ use crate::{
 ///
 /// 検出に失敗した場合はフォールバックせず、エラーをそのまま返します
 /// (fail-closed)。
-pub fn production_sandbox(config: BwrapConfig) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    platform(config, None)
-}
-
-/// Shared production entry point when the Core owns a spawn ledger.
-pub fn platform_owned(
-    config: BwrapConfig,
-    ledger: &crate::SpawnLedger,
-) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    platform(config, Some(ledger))
-}
-
-#[cfg(unix)]
-fn platform(
-    config: BwrapConfig,
-    ledger: Option<&crate::SpawnLedger>,
-) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    compose_with(|| match ledger {
-        Some(ledger) => BwrapSandbox::detect_owned(config, ledger),
-        None => BwrapSandbox::detect(config),
-    })
-}
-
-#[cfg(windows)]
-fn platform(
-    config: BwrapConfig,
-    ledger: Option<&crate::SpawnLedger>,
-) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    let _admission =
-        crate::SpawnLedger::admit_optional(ledger).map_err(|e| SandboxError::BwrapUnavailable {
-            detail: e.to_string(),
-        })?;
-    Ok(Arc::new(crate::windows::WindowsSandbox::new(
-        config.boundary(),
-        ledger,
-    )))
+pub fn production_sandbox(config: SandboxConfig) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    crate::platform::detect(config)
 }
 
 /// ADR 0021 の承認済みエスカレーション例外として非隔離経路を構築します。
@@ -96,25 +60,12 @@ impl Sandbox for ReviewedHostSandbox {
     }
 }
 
-/// bwrap 検出を注入できる、テスト用の非公開シームです。
-#[cfg(unix)]
-fn compose_with(
-    detect: impl FnOnce() -> Result<BwrapSandbox, SandboxError>,
-) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    Ok(Arc::new(detect()?))
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
-        path::{Path, PathBuf},
-    };
+    use std::path::PathBuf;
 
     use super::*;
     use crate::exec::CommandSpec;
-    use tempfile::tempdir;
 
     // Given: an explicit opt-out / When: wrapping / Then: command, cwd and extra env are preserved.
     #[test]
@@ -156,64 +107,6 @@ mod tests {
                 ("KEEP".to_owned(), "yes".to_owned()),
                 ("TMPDIR".to_owned(), "/var/tmp/evo-1-x/t-a".to_owned()),
             ]
-        );
-    }
-
-    // Given: 失敗する検出シーム / When: サンドボックスを構築する / Then: エラーがそのまま伝播する
-    #[test]
-    fn stubbed_failure_propagates_fail_closed() {
-        let result = compose_with(|| {
-            Err(SandboxError::BwrapUnavailable {
-                detail: "bwrap の検出に失敗".to_owned(),
-            })
-        });
-
-        assert!(matches!(result, Err(SandboxError::BwrapUnavailable { .. })));
-    }
-
-    // Given: 存在しない bwrap パス / When: 実検出でサンドボックスを構築する / Then: エラーがそのまま伝播する
-    #[test]
-    fn missing_program_propagates_fail_closed() {
-        let result = compose_with(|| {
-            BwrapSandbox::detect_with_program(
-                Path::new("/nonexistent/bwrap"),
-                BwrapConfig::new(PathBuf::from("/workspace")),
-            )
-        });
-
-        assert!(matches!(result, Err(SandboxError::BwrapUnavailable { .. })));
-    }
-
-    // Given: 機能確認を通過する疑似 bwrap / When: 構築してコマンドを包む / Then: プログラムは検出結果を使う
-    #[test]
-    fn wrap_uses_detected_program() {
-        let dir = tempdir().expect("テンポラリディレクトリを作成できるはずです");
-        let script = dir.path().join("fake-bwrap");
-        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("疑似 bwrap を作成できるはずです");
-        // fs::write はハンドルを閉じてから返るため、後続の実行で ETXTBSY にならない。
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
-            .expect("疑似 bwrap に実行権限を設定できるはずです");
-
-        let sandbox = compose_with(|| {
-            BwrapSandbox::detect_with_program(
-                &script,
-                BwrapConfig::new(PathBuf::from("/workspace")),
-            )
-        })
-        .expect("サンドボックスを構築できるはずです");
-        let wrapped = sandbox
-            .wrap(CommandSpec {
-                program: "sh".to_owned(),
-                args: vec!["-c".to_owned(), "true".to_owned()],
-                cwd: None,
-                extra_env: Vec::new(),
-            })
-            .expect("コマンドを包めるはずです");
-
-        assert_eq!(
-            wrapped.program,
-            script.display().to_string(),
-            "ラップ結果のプログラムは検出された bwrap を使うはずです"
         );
     }
 }

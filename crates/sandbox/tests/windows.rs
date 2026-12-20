@@ -1,6 +1,6 @@
 #![cfg(windows)]
 use sandbox::{
-    BwrapConfig, BwrapSandbox, CredentialStore, FileCredentialStore, ScratchRoot, Secret,
+    BwrapSandbox, CredentialStore, FileCredentialStore, SandboxConfig, ScratchRoot, Secret,
     attachments::{AttachmentRoot, OFlags},
     owned::{OwnedCommand, OwnedSession},
 };
@@ -9,10 +9,12 @@ use std::{io::Write, process::Stdio};
 #[test]
 fn unsupported_isolation_never_launches_a_named_program() {
     let root = tempfile::tempdir().unwrap();
-    let config = BwrapConfig::new(root.path().to_owned());
+    let config = SandboxConfig::new(root.path().to_owned());
     let ledger = sandbox::SpawnLedger::new();
+    assert!(sandbox::production_sandbox(config.clone().allow_network(true)).is_err());
+    assert!(sandbox::platform::detect_owned(config.clone().allow_network(true), &ledger).is_err());
     let unowned = sandbox::production_sandbox(config.clone()).unwrap();
-    let owned = sandbox::platform_owned(config.clone(), &ledger).unwrap();
+    let owned = sandbox::platform::detect_owned(config.clone(), &ledger).unwrap();
     for platform in [owned, unowned] {
         assert!(platform.with_network_access().is_err());
         let command = sandbox::CommandSpec {
@@ -24,7 +26,67 @@ fn unsupported_isolation_never_launches_a_named_program() {
         assert!(platform.wrap(command).is_err());
     }
     assert_eq!(ledger.child_stats().registered, 0);
+    ledger.close_fence();
+    assert!(sandbox::platform::detect_owned(config.clone(), &ledger).is_err());
     assert!(BwrapSandbox::detect_with_program(std::path::Path::new("cmd.exe"), config).is_err());
+}
+
+#[tokio::test]
+async fn planned_shell_keeps_the_ready_gate_and_its_original_ledger() {
+    use sandbox::{
+        PlannedSandbox, Sandbox, SpawnLedger,
+        exec::{ProcessSpec, ShellLaunch, ShellSpec},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let config = SandboxConfig::new(root.path().to_owned());
+    let ledger = SpawnLedger::new();
+    let sandbox = PlannedSandbox::new(config.clone(), ledger.clone());
+    let spec = || ShellSpec {
+        script: "exit 0".into(),
+        interactive: false,
+        cwd: None,
+        extra_env: vec![],
+    };
+    let checker = || ProcessSpec::CommentChecker {
+        program: "unused.exe".into(),
+        prompt: String::new(),
+        cwd: root.path().to_owned(),
+        forbidden: vec![].into(),
+    };
+    assert!(sandbox.prepare_shell(spec()).is_err());
+    assert!(sandbox.prepare_process(checker()).is_err());
+    assert_eq!(ledger.child_stats().registered, 0);
+    sandbox.initialize().unwrap();
+    sandbox.initialize().unwrap();
+    assert!(sandbox.prepare_process(checker()).is_ok());
+    assert!(sandbox.with_network_access().is_err());
+    assert_eq!(ledger.child_stats().registered, 0);
+    let (_sender, cancel) = tokio::sync::watch::channel(false);
+    let unowned = sandbox::platform::detect(config).unwrap();
+    let ShellLaunch::Isolated(plan) = unowned.prepare_shell(spec()).unwrap() else {
+        panic!("must remain isolated")
+    };
+    assert!(plan.spawn(None, cancel.clone(), None, true).await.is_err());
+    let ShellLaunch::Isolated(plan) = sandbox.prepare_shell(spec()).unwrap() else {
+        panic!("must remain isolated")
+    };
+    assert!(
+        plan.spawn(Some(&SpawnLedger::new()), cancel.clone(), None, true)
+            .await
+            .is_err()
+    );
+    let ShellLaunch::Isolated(plan) = sandbox.prepare_shell(spec()).unwrap() else {
+        panic!("must remain isolated")
+    };
+    let mut child = plan.spawn(None, cancel, None, true).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    ledger.close_fence();
+    ledger.join_workers().await.unwrap();
+    let stats = ledger.child_stats();
+    assert_eq!(
+        (stats.registered, stats.reaped, stats.unconfirmed),
+        (1, 1, 0)
+    );
 }
 
 #[test]

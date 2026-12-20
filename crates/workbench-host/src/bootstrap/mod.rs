@@ -207,7 +207,7 @@ pub struct BootstrappedHost {
     pub recovery_diagnostics: Option<Arc<dyn core_startup::CoreStartupDiagnostics>>,
     clean_exit_owned: bool,
     deferred: Option<DeferredStartup>,
-    planned_sandbox: Option<Arc<sandbox::bwrap::PlannedBwrap>>,
+    planned_sandbox: Option<Arc<sandbox::PlannedSandbox>>,
     area_tasks: AreaTasks,
     discord: Option<Arc<crate::discord::DiscordHost>>,
     /// The one temporary file grace this core start built from its config.
@@ -660,16 +660,16 @@ impl BootstrappedHost {
                 cli: None,
             });
         let evaluations = evaluations.with_spawn_ledger(spawn_ledger.clone());
-        let planned_bwrap = || -> Result<Arc<sandbox::bwrap::PlannedBwrap>, BootstrapError> {
+        let planned_sandbox_for = || -> Result<Arc<sandbox::PlannedSandbox>, BootstrapError> {
             let boundary =
                 runtime::network::sandbox_boundary_for_startup(options.project_root.clone())?;
-            Ok(Arc::new(sandbox::bwrap::PlannedBwrap::new(
-                sandbox::BwrapConfig::from_boundary(boundary),
+            Ok(Arc::new(sandbox::PlannedSandbox::new(
+                sandbox::SandboxConfig::from_boundary(boundary),
                 spawn_ledger.clone(),
             )))
         };
         let planned_sandbox = if planned && !config.providers.is_empty() {
-            Some(planned_bwrap()?)
+            Some(planned_sandbox_for()?)
         } else {
             None
         };
@@ -681,7 +681,7 @@ impl BootstrappedHost {
         // build sandbox), no run could build one either, so the core starts without tools as it
         // did before #1750 instead of refusing to start.
         let unprobed_sandbox = if config.providers.is_empty() && seams.is_none() {
-            match planned_bwrap() {
+            match planned_sandbox_for() {
                 Ok(sandbox) => Some(sandbox),
                 Err(error) => {
                     tracing::warn!(%error, "a core without providers starts without tools");

@@ -40,7 +40,7 @@ impl runtime::SandboxFactory for FailsForPlanners {
         mounts: &runtime::WorkspaceMounts,
     ) -> Result<Arc<dyn sandbox::Sandbox>, sandbox::SandboxError> {
         if mounts.scratch_only_writes {
-            return Err(sandbox::SandboxError::BwrapUnavailable {
+            return Err(sandbox::SandboxError::Unavailable {
                 detail: "no sandbox for a confined run in this test".into(),
             });
         }

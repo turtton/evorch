@@ -40,7 +40,8 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     std::fs::write(project.join("marker.txt"), "stable-input\r\n").unwrap();
     let ledger = sandbox::SpawnLedger::new();
     let policy =
-        sandbox::platform_owned(sandbox::BwrapConfig::new(project.clone()), &ledger).unwrap();
+        sandbox::platform::detect_owned(sandbox::SandboxConfig::new(project.clone()), &ledger)
+            .unwrap();
     let shell = Shell::new(policy)
         .with_default_cwd(project.clone())
         .with_spawn_ledger(ledger.clone());

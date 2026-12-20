@@ -3,7 +3,7 @@
 #[path = "windows_shell/checker.rs"]
 mod checker;
 
-use sandbox::{BwrapConfig, SpawnLedger, composition, platform_owned};
+use sandbox::{SandboxConfig, SpawnLedger, composition, platform};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tools::{
@@ -45,7 +45,7 @@ async fn isolated_pipes_and_approved_host_scripts_have_distinct_authority() {
     let project = root.path().join("試行 with spaces");
     std::fs::create_dir(&project).unwrap();
     let ledger = SpawnLedger::new();
-    let policy = platform_owned(BwrapConfig::new(project.clone()), &ledger).unwrap();
+    let policy = platform::detect_owned(SandboxConfig::new(project.clone()), &ledger).unwrap();
     let shell = Shell::new(policy)
         .with_spawn_ledger(ledger.clone())
         .with_default_cwd(project.clone());

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    BwrapConfig, Sandbox,
+    Sandbox, SandboxConfig,
     exec::{ShellLaunch, ShellSpec},
 };
 
@@ -32,7 +32,8 @@ fn plan(sandbox: &dyn Sandbox) -> IsolatedProcess {
 async fn cancellation_ownership_deadline_and_fence_precede_creation() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = SpawnLedger::new();
-    let sandbox = crate::platform_owned(BwrapConfig::new(dir.path().to_owned()), &ledger).unwrap();
+    let sandbox =
+        crate::platform::detect_owned(SandboxConfig::new(dir.path().to_owned()), &ledger).unwrap();
     let (stop, cancel) = watch::channel(false);
     let spawn = |owner: SpawnLedger, deadline| {
         let shell = plan(sandbox.as_ref());
@@ -78,7 +79,8 @@ async fn abandoned_pipes_are_reaped_before_join_and_a_replacement_root_is_denied
     let project = dir.path().join("project");
     std::fs::create_dir(&project).unwrap();
     let ledger = SpawnLedger::new();
-    let sandbox = crate::platform_owned(BwrapConfig::new(project.clone()), &ledger).unwrap();
+    let sandbox =
+        crate::platform::detect_owned(SandboxConfig::new(project.clone()), &ledger).unwrap();
     let (_stop, cancel) = watch::channel(false);
     let child = plan(sandbox.as_ref())
         .spawn(Some(&ledger), cancel.clone(), None, false)
@@ -111,7 +113,8 @@ async fn terminal_and_abandoned_starts_join_only_their_own_threads() {
     use tokio::io::AsyncReadExt;
     let dir = tempfile::tempdir().unwrap();
     let ledger = SpawnLedger::new();
-    let sandbox = crate::platform_owned(BwrapConfig::new(dir.path().to_owned()), &ledger).unwrap();
+    let sandbox =
+        crate::platform::detect_owned(SandboxConfig::new(dir.path().to_owned()), &ledger).unwrap();
     let (_stop, cancel) = watch::channel(false);
     let (finished, long_lived) = oneshot::channel::<()>();
     ledger.admit().unwrap().spawn_worker("resident", async {
@@ -171,7 +174,8 @@ async fn abandoned_terminal_and_backpressured_input_do_not_prevent_retirement() 
     use std::io::{Read, Write};
     let dir = tempfile::tempdir().unwrap();
     let ledger = SpawnLedger::new();
-    let sandbox = crate::platform_owned(BwrapConfig::new(dir.path().to_owned()), &ledger).unwrap();
+    let sandbox =
+        crate::platform::detect_owned(SandboxConfig::new(dir.path().to_owned()), &ledger).unwrap();
     let (_stop, cancel) = watch::channel(false);
     let mut request = plan(sandbox.as_ref());
     request.interactive = true;
