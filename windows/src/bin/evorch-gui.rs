@@ -72,6 +72,18 @@ mod desktop {
             }
         }
     }
+    impl Window {
+        fn clear_selection(&mut self) {
+            self.file.clear();
+            self.proposal = None;
+        }
+        fn new_thread(&mut self) {
+            self.thread.clear();
+            self.prompt.clear();
+            self.clear_selection();
+            self.answer.clear();
+        }
+    }
     impl eframe::App for Window {
         fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
             if let Some(rx) = &self.pending {
@@ -109,7 +121,12 @@ mod desktop {
                         .desired_width(f32::INFINITY),
                 );
                 ui.label("Project directory");
-                ui.add(egui::TextEdit::singleline(&mut self.project).desired_width(f32::INFINITY));
+                if ui
+                    .add(egui::TextEdit::singleline(&mut self.project).desired_width(f32::INFINITY))
+                    .changed()
+                {
+                    self.new_thread();
+                }
                 egui::ComboBox::new("role", "Role")
                     .selected_text(self.role)
                     .show_ui(ui, |ui| {
@@ -127,27 +144,34 @@ mod desktop {
                     });
                 ui.horizontal(|ui| {
                     ui.label("Thread");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.thread)
-                            .hint_text("Empty starts a new thread")
-                            .desired_width(320.0),
-                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.thread)
+                                .hint_text("Empty starts a new thread")
+                                .desired_width(320.0),
+                        )
+                        .changed()
+                    {
+                        self.clear_selection();
+                    }
                     if ui.button("New thread").clicked() {
-                        self.thread.clear();
-                        self.prompt.clear();
-                        self.proposal = None;
-                        self.answer.clear();
+                        self.new_thread();
                     }
                 });
                 ui.label(
                     "History is saved locally. Keep the same project, model and role to continue.",
                 );
                 ui.label("Optional project file   ·   Sent to the model and saved in history");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.file)
-                        .hint_text("Relative path, e.g. src/main.rs")
-                        .desired_width(f32::INFINITY),
-                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.file)
+                            .hint_text("Relative path, e.g. src/main.rs")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    self.proposal = None;
+                }
                 ui.label("Prompt   ·   Use Worker to propose an edit for review.");
                 ui.add(
                     egui::TextEdit::multiline(&mut self.prompt)

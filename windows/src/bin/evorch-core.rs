@@ -146,9 +146,11 @@ fn execute(request: &StartInvocation, id: &ThreadId) -> Result<String> {
     if request.role == InvocationRole::Orchestrator
         && profile(request.role).0.capabilities().can_delegate
     {
+        // Each delegate is a new one-shot invocation. The stored assistant
+        // replies and synthesized prompts belong only to the Orchestrator.
         let (plan, analysis) = thread::scope(|s| -> Result<_> {
-            let plan = s.spawn(|| provider.complete(InvocationRole::Planner, &prior, &prompt));
-            let analysis = provider.complete(InvocationRole::Explorer, &prior, &prompt)?;
+            let plan = s.spawn(|| provider.complete(InvocationRole::Planner, &[], &prompt));
+            let analysis = provider.complete(InvocationRole::Explorer, &[], &prompt)?;
             Ok((plan.join().map_err(|_| "Planner failed")??, analysis))
         })?;
         prompt.push_str(&format!("\n\nPlanner proposal:\n{plan}\n\nExplorer findings:\n{analysis}\n\nSynthesize the final response to the original request."));

@@ -19,7 +19,7 @@ ollama list
 
 Enter the exact installed model name in Local model. Select a role, enter the prompt
 and press Run. Orchestrator requests a plan and an exploration
-in parallel before synthesizing a final answer. Other roles make a single request.
+in parallel before synthesizing a final answer. These delegates receive only the current prompt. Other roles make a single request.
 Use a model with sufficient context for the role instructions and your prompt.
 
 For the CLI, set the model in the current PowerShell session.

@@ -41,10 +41,6 @@ fn messages(peer: &TcpStream) -> serde_json::Value {
     data["messages"].clone()
 }
 
-fn request(peer: &TcpStream) -> String {
-    messages(peer)[1]["content"].as_str().unwrap().to_string()
-}
-
 fn reply(mut peer: TcpStream, text: &str) {
     let body = serde_json::json!({"choices":[{"message":{"content":text}}]}).to_string();
     write!(
@@ -57,32 +53,77 @@ fn reply(mut peer: TcpStream, text: &str) {
 }
 
 #[test]
-fn orchestrator_waits_for_both_delegates() {
+fn orchestrator_preserves_its_prefix_and_starts_fresh_delegates() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let peer = std::thread::spawn(move || {
         let accept = || server.accept().unwrap().0;
-        let a = accept();
-        assert_eq!(request(&a), "日本語 and spaces");
-        let b = accept();
-        assert_eq!(request(&b), "日本語 and spaces");
-        reply(a, "first result");
-        reply(b, "second result");
-        let c = accept();
-        let synthesis = request(&c);
-        assert!(synthesis.contains("first result") && synthesis.contains("second result"));
-        reply(c, "完了");
+        let mut previous = Vec::new();
+        for prompt in ["日本語 and spaces", "follow-up"] {
+            // Both requests must arrive before either delegate receives a reply.
+            let delegates = ["# Explorer", "# Planner"];
+            let mut incoming = [accept(), accept()].map(|stream| (messages(&stream), stream));
+            incoming.sort_by_key(|(wire, _)| wire[0]["content"].as_str().unwrap().to_owned());
+            for ((wire, stream), name) in incoming.into_iter().zip(delegates) {
+                assert!(wire[0]["content"].as_str().unwrap().starts_with(name));
+                assert_eq!(wire.as_array().unwrap().len(), 2);
+                assert_eq!(wire[1]["content"], prompt);
+                reply(stream, name);
+            }
+            let core = accept();
+            let wire = messages(&core);
+            let messages = wire.as_array().unwrap();
+            assert!(
+                messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("# オーケストレータ")
+            );
+            let synthesis = messages.last().unwrap()["content"].as_str().unwrap();
+            assert!(
+                synthesis.starts_with(prompt)
+                    && synthesis.contains("Planner proposal:\n# Planner")
+                    && synthesis.contains("Explorer findings:\n# Explorer")
+            );
+            // Derive cache reuse from complete messages observed on the wire.
+            let reused = previous
+                .iter()
+                .zip(messages)
+                .take_while(|(a, b)| a == b)
+                .count();
+            assert_eq!(reused, previous.len());
+            if !previous.is_empty() {
+                assert_eq!(messages.len(), 4);
+                assert_eq!(
+                    messages[2],
+                    serde_json::json!({"role":"assistant","content":"完了"})
+                );
+            } else {
+                assert_eq!(messages.len(), 2);
+            }
+            previous = messages.clone();
+            reply(core, "完了");
+        }
     });
     let tmp = tempfile::tempdir().unwrap();
-    let output = cli()
-        .env("LOCALAPPDATA", tmp.path())
-        .arg("orchestrator")
-        .env("EVORCH_PORT", port.to_string())
+    let invoke = || {
+        let mut cmd = cli();
+        cmd.arg("orchestrator")
+            .env("LOCALAPPDATA", tmp.path())
+            .env("EVORCH_PORT", port.to_string());
+        cmd
+    };
+    let first = invoke().output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let stderr = String::from_utf8(first.stderr).unwrap();
+    let id = stderr.trim().strip_prefix("Thread ").unwrap();
+    let second = invoke()
+        .args(["--thread", id, "--prompt", "follow-up"])
         .output()
         .unwrap();
-    assert!(output.status.success(), "{:?}", output);
+    assert!(second.status.success(), "{second:?}");
     peer.join().unwrap();
-    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "完了");
+    assert_eq!(String::from_utf8(second.stdout).unwrap().trim(), "完了");
 }
 
 #[test]
