@@ -1,12 +1,14 @@
 //! Native qualification before enabling isolated agent commands.
 mod process;
 mod profile;
+mod shell;
 mod snapshot;
 mod stage;
 mod token;
 
 use process::Suspended;
 use profile::Profile;
+use shell::Shell;
 use stage::Stage;
 use std::{
     fs,
@@ -86,10 +88,14 @@ fn ps_path(path: &Path) -> String {
 }
 
 fn try_start(stage: &Stage, script: &str) -> io::Result<(Suspended, io::PipeReader)> {
+    launch(stage, &Shell::installed()?, script)
+}
+
+fn launch(stage: &Stage, shell: &Shell, script: &str) -> io::Result<(Suspended, io::PipeReader)> {
     let (input, eof) = io::pipe()?;
     drop(eof);
     let (read, output) = io::pipe()?;
-    let child = Suspended::create(stage, script.as_ref(), &input, &output, &output)?;
+    let child = Suspended::create(stage, shell, script.as_ref(), &input, &output, &output)?;
     Ok((child, read))
 }
 fn start(stage: &Stage, script: &str) -> (Suspended, io::PipeReader) {
@@ -98,13 +104,20 @@ fn start(stage: &Stage, script: &str) -> (Suspended, io::PipeReader) {
 }
 
 fn session(stage: &Stage, script: &str) -> (u32, String) {
-    let (child, read) = start(stage, script);
+    run(start(stage, script))
+}
+
+fn run((child, mut read): (Suspended, io::PipeReader)) -> (u32, String) {
+    let drain = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        (&mut read).take(8192).read_to_end(&mut output).unwrap();
+        io::copy(&mut read, &mut io::sink()).unwrap();
+        String::from_utf8_lossy(&output).replace(char::from(0), "")
+    });
     child.resume().unwrap();
     let code = child.wait(Duration::from_secs(30));
     child.retire().unwrap();
-    let mut output = Vec::new();
-    read.take(8192).read_to_end(&mut output).unwrap();
-    let text = String::from_utf8_lossy(&output).into_owned();
+    let text = drain.join().unwrap();
     (
         code.unwrap_or_else(|e| panic!("PowerShell: {e}: {text}")),
         text,
@@ -131,7 +144,7 @@ fn helper(test: &str, dir: &Path, profile: &Profile) -> Command {
 }
 
 #[test]
-fn windows_powershell_reads_only_the_staged_fixture_and_writes_scratch() {
+fn powershell_seven_reads_only_the_staged_fixture_and_writes_scratch() {
     let temp = tempfile::tempdir().unwrap();
     let profile = Profile::new().unwrap();
     let status = helper("appcontainer::qualify_io", temp.path(), &profile)
@@ -175,6 +188,8 @@ fn qualify_io() {
         r#"
         $ErrorActionPreference='Stop'
         [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+        if ($PSVersionTable.PSVersion.Major -ne 7) {{ exit 14 }}
+        [Console]::WriteLine('PowerShell 7')
         $inputPath=[IO.Path]::Combine([Environment]::CurrentDirectory,'input.txt')
         $text=[IO.File]::ReadAllText($inputPath)
         [Console]::WriteLine($text)
@@ -209,7 +224,7 @@ fn qualify_io() {
     let (code, text) = session(&stage, &script);
     assert_eq!(code, 0, "{text}");
     assert!(
-        text.contains("確認済み") && text.contains("private"),
+        text.contains("PowerShell 7") && text.contains("確認済み") && text.contains("private"),
         "{text}"
     );
     assert_eq!(
@@ -366,7 +381,7 @@ fn retiring_the_job_also_reaps_descendants() {
     let stage = fixture_with(&root.path().join("job"), profile.id);
     let script = r#"
         $ErrorActionPreference='Stop'
-        $cmd=[Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME,'powershell.exe'),'-NoLogo -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30')
+        $cmd=[Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME,'pwsh.exe'),'-NoLogo -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30')
         $cmd.UseShellExecute=$false
         $descendant=[Diagnostics.Process]::Start($cmd)
         [IO.File]::WriteAllText([IO.Path]::Combine($env:TEMP,'pid'),$descendant.Id.ToString())

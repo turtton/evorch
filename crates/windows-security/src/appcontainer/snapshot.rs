@@ -108,8 +108,28 @@ impl Project {
         source: &Path,
         expected: Object,
         cwd: &Path,
+        limits: Limits,
+        check: Check<'_>,
+    ) -> io::Result<Self> {
+        Self::for_package(
+            parent,
+            source,
+            expected,
+            cwd,
+            limits,
+            check,
+            super::token::Package::new()?,
+        )
+    }
+
+    pub(super) fn for_package(
+        parent: &Path,
+        source: &Path,
+        expected: Object,
+        cwd: &Path,
         mut limits: Limits,
         check: Check<'_>,
+        package: super::token::Package,
     ) -> io::Result<Self> {
         check()?;
         let ceiling = Limits::default();
@@ -141,7 +161,7 @@ impl Project {
             parents,
         };
         let prepared = (|| {
-            let mut stage = Stage::create(&area.path)?;
+            let mut stage = Stage::with_package(&area.path, package)?;
             let mut buffer = vec![0u8; 64 * 1024];
             let grant = super::stage::read_grant(&stage.package)?;
             let tree = relative::StagedObjects::with_acl(&grant, |objects| {

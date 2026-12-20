@@ -13,14 +13,16 @@ use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFileMapping},
     Win32::{
         Foundation::{HANDLE, STATUS_NOT_SAME_OBJECT, WAIT_OBJECT_0},
-        Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
+        Storage::FileSystem::{
+            FILE_EXECUTE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+        },
         System::Threading::*,
     },
 };
 
-fn pin(path: &Path) -> File {
+fn pin(path: &Path, rights: u32) -> File {
     File::options()
-        .read(true)
+        .access_mode(rights)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
@@ -50,7 +52,7 @@ fn only_the_predecessors_exact_file_matches() {
     let replacement = root.path().join("replacement.exe");
     fs::copy(&current, &child).unwrap();
     fs::copy(windows_security::system_powershell().unwrap(), &replacement).unwrap();
-    let copy = pin(&child);
+    let copy = pin(&child, FILE_GENERIC_READ);
     assert!(fs::rename(&replacement, &child).is_err());
     let rights = PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE;
     // SAFETY: duplicate our own pseudo-handle. Class 44 refused the
@@ -58,9 +60,17 @@ fn only_the_predecessors_exact_file_matches() {
     let parent = transfer::duplicate(unsafe { GetCurrentProcess() }, rights).unwrap();
     let granted = windows_security::startup::granted_access(&parent).unwrap();
     assert_eq!(granted & !PROCESS_QUERY_LIMITED_INFORMATION, rights);
+    let limited_rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    // SAFETY: the pseudo-handle stays in the local process.
+    let limited = transfer::duplicate(unsafe { GetCurrentProcess() }, limited_rights).unwrap();
+    assert_eq!(
+        windows_security::startup::granted_access(&limited).unwrap(),
+        limited_rights
+    );
     let request = format!(
-        "{},{}",
+        "{},{},{}",
         transfer::number(&parent).unwrap(),
+        transfer::number(&limited).unwrap(),
         std::process::id()
     );
     let args = [
@@ -71,7 +81,7 @@ fn only_the_predecessors_exact_file_matches() {
         "--skip".into(),
         request.into(),
     ];
-    let process = transfer::launch(&child, &args, &[&parent]).unwrap();
+    let process = transfer::launch(&child, &args, &[&parent, &limited]).unwrap();
     // SAFETY: the fixture owns the child process handle through the wait.
     let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 15_000) };
     if waited != WAIT_OBJECT_0 {
@@ -96,10 +106,20 @@ fn only_the_predecessors_exact_file_matches() {
     drop(copy);
     fs::rename(&replacement, &child).unwrap();
     let observed = fs::read_to_string(root.path().join("status")).unwrap();
-    assert_eq!(
-        observed,
-        format!("0 {0:x} {0:x}", STATUS_NOT_SAME_OBJECT),
-        "NTSTATUS for actual parent, identical child and different PE"
+    let parent_match = format!("0 {0:x} {0:x}", STATUS_NOT_SAME_OBJECT);
+    let self_match = format!("{0:x} 0 {0:x}", STATUS_NOT_SAME_OBJECT);
+    let groups = observed.lines().collect::<Vec<_>>();
+    assert_eq!(groups.len(), 6, "{observed}");
+    assert!(
+        groups.as_chunks::<3>().0.iter().any(|rows| {
+            let Some((mask, local)) = rows[0].split_once(" local=") else {
+                return false;
+            };
+            local == self_match
+                && (rows[1] == format!("{mask} limited_parent={parent_match}")
+                    || rows[2] == format!("{mask} query_parent={parent_match}"))
+        }),
+        "NTSTATUS for actual parent, identical child and different PE:\n{observed}"
     );
 }
 
@@ -107,7 +127,9 @@ fn only_the_predecessors_exact_file_matches() {
 #[ignore = "invoked only by the parent fixture"]
 fn inspect_parent() {
     let args = std::env::args().next_back().unwrap();
-    let (raw, pid) = args.split_once(',').unwrap();
+    let (raw, rest) = args.split_once(',').unwrap();
+    let (limited, pid) = rest.split_once(',').unwrap();
+    let limited = limited.parse::<usize>().unwrap() as HANDLE;
     let parent = raw.parse::<usize>().unwrap() as HANDLE;
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
@@ -115,6 +137,7 @@ fn inspect_parent() {
     // validates the handle and writes the path into the supplied buffer.
     unsafe {
         assert_eq!(GetProcessId(parent), pid.parse::<u32>().unwrap());
+        assert_eq!(GetProcessId(limited), GetProcessId(parent));
         assert_ne!(
             QueryFullProcessImageNameW(parent, 0, path.as_mut_ptr(), &mut len),
             0
@@ -122,18 +145,35 @@ fn inspect_parent() {
     }
     let name = PathBuf::from(OsString::from_wide(&path[..len as usize]));
     let current = std::env::current_exe().unwrap();
-    let files = [
-        pin(&name),
-        pin(&current),
-        pin(&current.with_file_name("replacement.exe")),
-    ];
-    let ids = files
-        .each_ref()
-        .map(|f| windows_security::identity(f).unwrap());
-    assert_ne!(ids[0], ids[1]);
-    assert_ne!(ids[0], ids[2]);
-    assert_ne!(ids[1], ids[2]);
-    let [actual, copy, other] = files.each_ref().map(|f| query(parent, f));
     let mut out = File::create_new(current.with_file_name("status")).unwrap();
-    write!(out, "{actual:x} {copy:x} {other:x}").unwrap();
+    // SAFETY: local control for the very same files and comparison API.
+    let local = unsafe { GetCurrentProcess() };
+    for mask in [FILE_GENERIC_READ, FILE_GENERIC_READ | FILE_EXECUTE] {
+        let files = [
+            pin(&name, mask),
+            pin(&current, mask),
+            pin(&current.with_file_name("replacement.exe"), mask),
+        ];
+        let ids = files
+            .each_ref()
+            .map(|f| windows_security::identity(f).unwrap());
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_ne!(ids[1], ids[2]);
+        let grants = files
+            .each_ref()
+            .map(|f| windows_security::startup::granted_access(f).unwrap());
+        for (name, process) in [
+            ("local", local),
+            ("limited_parent", limited),
+            ("query_parent", parent),
+        ] {
+            let [actual, copy, other] = files.each_ref().map(|f| query(process, f));
+            writeln!(
+                out,
+                "files={grants:x?} {name}={actual:x} {copy:x} {other:x}"
+            )
+            .unwrap();
+        }
+    }
 }

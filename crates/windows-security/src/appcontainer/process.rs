@@ -2,9 +2,9 @@
 //! Validate both before the first instruction. No alternate launch path.
 use super::stage::Stage;
 use crate::{
+    executable::system_directory,
     job,
     startup::{Attributes, command_line},
-    system_powershell,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -31,17 +31,17 @@ fn at(step: &'static str) -> impl FnOnce(io::Error) -> io::Error {
     move |e| io::Error::new(e.kind(), format!("{step}: {e}"))
 }
 
-fn environment(shell: &Path, temp: &Path) -> io::Result<Vec<u16>> {
-    let system32 = shell
-        .ancestors()
-        .nth(3)
-        .ok_or(io::ErrorKind::InvalidInput)?;
+fn environment(temp: &Path) -> io::Result<Vec<u16>> {
+    let system32 = system_directory()?;
     let windows = system32.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut block = Vec::new();
     for (key, value) in [
         ("APPDATA", temp),
         ("LOCALAPPDATA", temp),
-        ("PATH", system32),
+        ("DOTNET_EnableDiagnostics", Path::new("0")),
+        ("PATH", system32.as_path()),
+        ("POWERSHELL_TELEMETRY_OPTOUT", Path::new("1")),
+        ("POWERSHELL_UPDATECHECK", Path::new("Off")),
         ("SystemRoot", windows),
         ("TEMP", temp),
         ("TMP", temp),
@@ -93,12 +93,13 @@ pub(super) struct Suspended {
 impl Suspended {
     pub fn create(
         stage: &Stage,
+        shell: &super::shell::Shell,
         script: &OsStr,
         stdin: &impl AsRawHandle,
         stdout: &impl AsRawHandle,
         stderr: &impl AsRawHandle,
     ) -> io::Result<Self> {
-        let shell = system_powershell().map_err(at("locate and validate PowerShell"))?;
+        let shell = shell.path();
         let mut line = command_line(
             shell.as_os_str(),
             [
@@ -110,7 +111,7 @@ impl Suspended {
             ],
         )
         .map_err(at("quote PowerShell arguments"))?;
-        let mut env = environment(&shell, &stage.scratch).map_err(at("build environment"))?;
+        let mut env = environment(&stage.scratch).map_err(at("build environment"))?;
         let executable: Vec<_> = shell.as_os_str().encode_wide().chain([0]).collect();
         let cwd: Vec<_> = stage.cwd.as_os_str().encode_wide().chain([0]).collect();
         let input = inheritable(stdin).map_err(at("duplicate stdin"))?;
@@ -292,7 +293,7 @@ impl Drop for Suspended {
 #[test]
 fn profile_variables_are_built_only_from_scratch() {
     let scratch = Path::new(r"C:\private\作業 temp");
-    let env = environment(&system_powershell().unwrap(), scratch).unwrap();
+    let env = environment(scratch).unwrap();
     assert!(env.ends_with(&[0, 0]));
     let block = String::from_utf16(&env).unwrap();
     let vars: Vec<_> = block
@@ -301,9 +302,15 @@ fn profile_variables_are_built_only_from_scratch() {
         .collect();
     let mut aliases = Vec::new();
     for (name, value) in vars {
-        if !matches!(name, "PATH" | "SystemRoot" | "windir") {
-            assert_eq!(value, scratch.to_str().unwrap());
-            aliases.push(name);
+        match name {
+            "PATH" | "SystemRoot" | "windir" => (),
+            "POWERSHELL_TELEMETRY_OPTOUT" => assert_eq!(value, "1"),
+            "POWERSHELL_UPDATECHECK" => assert_eq!(value, "Off"),
+            "DOTNET_EnableDiagnostics" => assert_eq!(value, "0"),
+            _ => {
+                assert_eq!(value, scratch.to_str().unwrap());
+                aliases.push(name);
+            }
         }
     }
     assert_eq!(

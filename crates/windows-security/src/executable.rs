@@ -9,6 +9,12 @@ use windows_sys::Win32::{
 /// Select Windows PowerShell from the OS system directory. Neither the
 /// project nor the inherited PATH may select a shell or a profile.
 pub fn system_powershell() -> io::Result<std::path::PathBuf> {
+    let path = system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    validate_executable(&path)?;
+    Ok(path)
+}
+
+pub(crate) fn system_directory() -> io::Result<std::path::PathBuf> {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = [0u16; 1024];
     // SAFETY: writable for the supplied number of UTF-16 units.
@@ -16,10 +22,7 @@ pub fn system_powershell() -> io::Result<std::path::PathBuf> {
     if n == 0 || n >= buffer.len() {
         return Err(io::Error::last_os_error());
     }
-    let base = OsString::from_wide(&buffer[..n]);
-    let path = Path::new(&base).join(r"WindowsPowerShell\v1.0\powershell.exe");
-    validate_executable(&path)?;
-    Ok(path)
+    Ok(OsString::from_wide(&buffer[..n]).into())
 }
 
 pub fn validate_executable(path: &Path) -> io::Result<()> {
