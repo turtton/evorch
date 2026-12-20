@@ -89,7 +89,7 @@ fn partial_launch_never_releases_a_suspended_producer() {
     let (input, _hold) = io::pipe().unwrap();
     let (rx, tx) = io::pipe().unwrap();
     let (_read, err) = io::pipe().unwrap();
-    let script = r#"echo unapproved>"%EVORCH_TEST_SCRATCH%\marker""#;
+    let script = r#"echo unapproved>"%EVORCH_SCRATCH%\marker""#;
     let producer = Suspended::create(
         &stage,
         Program::Script(&shell, script.as_ref()),

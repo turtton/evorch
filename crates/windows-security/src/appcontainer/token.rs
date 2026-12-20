@@ -10,6 +10,7 @@ use windows_sys::Win32::{
 
 pub(super) struct Package(PSID);
 impl Package {
+    #[cfg(test)]
     pub(super) fn new() -> io::Result<Self> {
         Self::derive(uuid::Uuid::new_v4())
     }

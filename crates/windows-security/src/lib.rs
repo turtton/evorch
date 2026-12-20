@@ -1,8 +1,7 @@
 //! Windows object ownership checks shared by the launcher, Core and private data stores.
 //! New private directories have a protected DACL. Files and directories inside inherit it.
 #![cfg(windows)]
-#[cfg(test)]
-mod appcontainer;
+pub mod appcontainer;
 pub mod job;
 mod private_file;
 pub mod startup;

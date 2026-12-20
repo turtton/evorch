@@ -38,7 +38,7 @@ fn environment(temp: &Path) -> io::Result<Vec<u16>> {
     for (key, value) in [
         ("APPDATA", temp),
         ("ComSpec", &system32.join("cmd.exe")),
-        ("EVORCH_TEST_SCRATCH", temp),
+        ("EVORCH_SCRATCH", temp),
         ("LOCALAPPDATA", temp),
         ("PATH", system32.as_path()),
         ("SystemRoot", windows),
@@ -95,12 +95,14 @@ pub(super) struct Suspended {
 pub(super) enum Children {
     Restricted,
     /// Observe Windows defaults without ever opting out of a restriction.
+    #[cfg(test)]
     Observe,
 }
 
 pub(super) enum Program<'a> {
     Script(&'a super::shell::Shell, &'a OsStr),
-    Fixture(&'a super::fixture::Installed),
+    #[cfg(test)]
+    Fixture(&'a super::tests::fixture::Installed),
 }
 
 impl Suspended {
@@ -138,6 +140,7 @@ impl Suspended {
                     .command_line(script)
                     .map_err(at("build cmd command line"))?,
             ),
+            #[cfg(test)]
             Program::Fixture(fixture) => (fixture.path(), fixture.line()?),
         };
         let mut env = environment(&stage.scratch).map_err(at("build environment"))?;
@@ -216,7 +219,10 @@ impl Suspended {
                 null(),
                 null(),
                 1,
-                CREATE_NO_WINDOW
+                // Use only the explicit stdio handles. CREATE_NO_WINDOW can
+                // initialize a hidden console, which conflicts with the
+                // restriction on creating any additional process.
+                DETACHED_PROCESS
                     | CREATE_SUSPENDED
                     | EXTENDED_STARTUPINFO_PRESENT
                     | CREATE_UNICODE_ENVIRONMENT,
@@ -285,6 +291,7 @@ impl Suspended {
                     "unexpected child policy {bits:#x}"
                 )));
             }
+            #[cfg(test)]
             if self.policy == Children::Observe {
                 let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
                 if QueryInformationJobObject(
@@ -421,7 +428,7 @@ fn profile_variables_are_built_only_from_scratch() {
         aliases,
         [
             "APPDATA",
-            "EVORCH_TEST_SCRATCH",
+            "EVORCH_SCRATCH",
             "LOCALAPPDATA",
             "TEMP",
             "TMP",

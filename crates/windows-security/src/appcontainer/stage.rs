@@ -4,13 +4,14 @@ use super::token::Package;
 use crate::{denied, identity, open_private, relative, with_directory_security};
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
 pub(super) struct Stage {
+    #[cfg(test)]
     pub workspace: PathBuf,
     pub cwd: PathBuf,
     pub scratch: PathBuf,
@@ -24,6 +25,7 @@ pub(super) fn read_grant(package: &Package) -> io::Result<String> {
 }
 
 impl Stage {
+    #[cfg(test)]
     pub fn create(parent: &Path) -> io::Result<Self> {
         Self::with_package(parent, Package::new()?)
     }
@@ -51,6 +53,7 @@ impl Stage {
         pins.push(temp);
         Ok(Self {
             cwd: workspace.clone(),
+            #[cfg(test)]
             workspace,
             scratch,
             package,
@@ -60,7 +63,9 @@ impl Stage {
     }
     // This qualification copies a single known file. Never grant a child
     // a handle to the source or import its security descriptor.
+    #[cfg(test)]
     pub fn stage_file(&self, source: &File, name: &Path, max: usize) -> io::Result<()> {
+        use std::io::{Read, Write};
         let file = relative::open_file(source, name)?;
         let before = file.metadata()?;
         if before.len() > max as u64 {

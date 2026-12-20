@@ -103,6 +103,7 @@ fn excludes(pins: &[File], forbidden: Object) -> io::Result<()> {
 impl Project {
     /// The caller supplies the identity captured by the workspace policy.
     /// The destination must be separate, private and on fixed NTFS storage.
+    #[cfg(test)]
     pub fn prepare(
         parent: &Path,
         source: &Path,

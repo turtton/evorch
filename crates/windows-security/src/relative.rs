@@ -368,12 +368,9 @@ pub(crate) fn check_name(name: &str) -> io::Result<()> {
 }
 
 mod enumerate;
-#[cfg(test)]
 pub(crate) use enumerate::enumerate_checked;
 pub use enumerate::enumerate_from_start;
-#[cfg(test)]
 mod snapshot;
-#[cfg(test)]
 pub(crate) use snapshot::{StagedObjects, open_source, require_unnamed_stream};
 
 mod transaction;

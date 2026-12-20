@@ -9,7 +9,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_EXECUTE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
 };
 
-const NAME: &str = "appcontainer::fixture::child";
+const NAME: &str = "appcontainer::tests::fixture::child";
 
 const ARGS: [&str; 5] = [
     "--ignored",
@@ -19,7 +19,7 @@ const ARGS: [&str; 5] = [
     "--test-threads=1",
 ];
 
-pub(super) struct Installed {
+pub(in crate::appcontainer) struct Installed {
     path: PathBuf,
     _pins: Vec<File>,
 }
@@ -202,7 +202,7 @@ fn child() {
     let inputs = fs::read_to_string(exe.with_file_name("params")).expect("read params");
     let mut args = inputs.lines();
     let mode = args.next().unwrap();
-    let temp = PathBuf::from(env::var_os("EVORCH_TEST_SCRATCH").expect("synthetic scratch"));
+    let temp = PathBuf::from(env::var_os("EVORCH_SCRATCH").expect("synthetic scratch"));
     if mode == "pipeline" {
         let mut bytes = Vec::new();
         io::stdin().take(128).read_to_end(&mut bytes).unwrap();
@@ -298,7 +298,7 @@ fn child() {
                 .args([
                     "--ignored",
                     "--exact",
-                    "appcontainer::fixture::sleeping_child",
+                    "appcontainer::tests::fixture::sleeping_child",
                     "--nocapture",
                 ])
                 .spawn();
@@ -339,7 +339,7 @@ fn child() {
 #[test]
 #[ignore = "only launched by the isolated descendant fixture"]
 fn sleeping_child() {
-    let temp = PathBuf::from(env::var_os("EVORCH_TEST_SCRATCH").expect("synthetic scratch"));
+    let temp = PathBuf::from(env::var_os("EVORCH_SCRATCH").expect("synthetic scratch"));
     assert_eq!(
         env::current_exe().unwrap().file_name().unwrap(),
         "fixture.exe"

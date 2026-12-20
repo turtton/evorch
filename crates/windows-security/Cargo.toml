@@ -7,11 +7,13 @@ license.workspace = true
 publish = false
 
 [target.'cfg(windows)'.dependencies]
+uuid.workspace = true
 windows-sys = {version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Wdk_Storage_FileSystem", "Wdk_Foundation", "Win32_System_IO",
-    "Win32_Security_Authorization",
+    "Win32_Security_Authorization", "Win32_Security_Isolation",
+    "Win32_System_Pipes",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
@@ -22,12 +24,7 @@ windows-sys = {version = "0.61.2", features = [
 ]}
 
 [target.'cfg(windows)'.dev-dependencies]
-uuid.workspace = true
-windows-sys = { version = "0.61.2", features = [
-    "Win32_Security_Isolation", "Win32_Networking_WinSock",
-    "Win32_System_Pipes",
-    "Win32_System_SystemServices",
-] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

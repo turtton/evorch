@@ -1,4 +1,4 @@
-//! Per-invocation Windows AppContainer registration for native qualification.
+//! Per-invocation Windows AppContainer registration.
 //! Only the caller that created this exact profile can delete it. In particular,
 //! a test driver survives the helper it deliberately terminates.
 use super::token::Package;

@@ -76,7 +76,9 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
     let f = Fixture::new();
     fs::write(f.project.join("日本語/out.txt"), vec![b'x'; 131072]).unwrap();
     fs::write(f.project.join("日本語/err.txt"), vec![b'e'; 131072]).unwrap();
+    let before = std::time::Instant::now();
     let mut session = f.prepare(&mut || Ok(())).unwrap();
+    let staged = before.elapsed();
     let script =
         "set /p answer=&&set answer&&type data.txt&&type out.txt&&type err.txt 1>&2&&echo done";
     let Pipes {
@@ -85,6 +87,7 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
         error,
         group,
     } = session.start(script.as_ref()).unwrap();
+    let started = before.elapsed();
     let drain = |reader: io::PipeReader| {
         thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -99,7 +102,14 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
     let write = input.write_all(b"ready\r\n");
     drop(input);
     let code = session.wait(Duration::from_secs(30));
+    let exited = before.elapsed();
     session.retire().unwrap().cleanup.unwrap();
+    eprintln!(
+        "LPAC stage {staged:?}, start {:?}, run {:?}, retire {:?}",
+        started - staged,
+        exited - started,
+        before.elapsed() - exited
+    );
     assert!(group.leader().is_none());
     let out = stdout.join().unwrap();
     let err = stderr.join().unwrap();

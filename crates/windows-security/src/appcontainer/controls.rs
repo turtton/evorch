@@ -43,7 +43,7 @@ fn shell_keeps_synthetic_home() {
     with_stage(|stage| {
         command(
             stage,
-            r#"if /i not "%USERPROFILE%"=="%EVORCH_TEST_SCRATCH%" exit /b 25"#,
+            r#"if /i not "%USERPROFILE%"=="%EVORCH_SCRATCH%" exit /b 25"#,
             0,
         );
     });
@@ -125,7 +125,7 @@ fn temp_aliases_are_private_to_the_existing_package_and_removed_with_it() {
 
 fn redirect(name: &str) {
     with_stage(|stage| {
-        let script = format!(r#"echo marker!>"%EVORCH_TEST_SCRATCH%\{name}""#);
+        let script = format!(r#"echo marker!>"%EVORCH_SCRATCH%\{name}""#);
         let output = command(stage, &script, 0);
         let bytes = fs::read(stage.scratch.join(name))
             .unwrap_or_else(|e| panic!("redirect did not reach scratch: {e}, {output}"));
@@ -236,4 +236,68 @@ fn primary_has_independent_full_duplex_pipes() {
         );
         assert_eq!(err, vec![b'e'; 131072]);
     });
+}
+
+// Exercise the interpreter itself. A direct helper without a shell is a
+// separate positive control for the package token and Win32 file APIs.
+fn interpreter_cannot_read(stage: &Stage, file: &Path) {
+    let path = file.to_str().unwrap();
+    assert!(!path.contains(['%', '"', '\r', '\n']));
+    let cmd = format!(r#"type "{path}" && echo unexpected-success"#);
+    let (code, output) = session(stage, &cmd);
+    assert_eq!(code, 1, "{output}");
+    assert!(!output.contains("private-marker") && !output.contains("unexpected-success"));
+}
+
+#[test]
+fn interpreter_cannot_open_host_or_sibling_data_or_change_the_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("host.txt");
+    write_new(&host, b"private-marker");
+    with_stage(|other| {
+        let sibling = other.scratch.join("sibling.txt");
+        write_new(&sibling, b"private-marker");
+        with_stage(|stage| {
+            let marker = command(stage, "type input.txt", 0);
+            assert_eq!(marker, "確認済み");
+            for path in [&host, &sibling] {
+                interpreter_cannot_read(stage, path);
+                let cmd = format!(r#"echo changed>>"{}""#, path.display());
+                command(stage, &cmd, 1);
+                assert_eq!(fs::read(path).unwrap(), b"private-marker");
+            }
+            command(stage, "echo changed>>input.txt", 1);
+            assert_eq!(
+                fs::read_to_string(stage.workspace.join("input.txt")).unwrap(),
+                marker
+            );
+        });
+    });
+}
+
+#[test]
+fn interpreter_has_no_loopback_file_access() {
+    // This uses only the disposable runner's own loopback interface and a
+    // sentinel in this test's temporary directory. Never connect to a peer.
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("loopback.txt");
+    write_new(&host, b"private-marker");
+    let local = host
+        .to_str()
+        .unwrap()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(host.to_str().unwrap());
+    assert_eq!(&local[1..3], r":\");
+    let remote = format!(r"\\localhost\{}$\{}", &local[..1], &local[3..]);
+    let remote = Path::new(&remote);
+    if let Err(e) = fs::read(remote) {
+        eprintln!("Host has no local share for this volume ({e}). Loopback SMB not verified.");
+        return;
+    }
+    assert_eq!(fs::read(remote).unwrap(), b"private-marker");
+    with_stage(|stage| interpreter_cannot_read(stage, remote));
+    assert_eq!(fs::read(remote).unwrap(), b"private-marker");
 }
