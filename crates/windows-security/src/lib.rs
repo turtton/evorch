@@ -8,7 +8,9 @@ mod private_file;
 pub mod startup;
 pub use private_file::{create_file, publish};
 mod executable;
-pub use executable::{system_powershell, validate_executable, validate_library};
+pub use executable::{
+    system_powershell, validate_executable, validate_installation, validate_library,
+};
 
 use std::{
     ffi::{OsString, c_void},

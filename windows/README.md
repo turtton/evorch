@@ -32,8 +32,20 @@ To restart the running Core without closing the workbench, use the
 **Restart** tab or run `evorch.exe core restart request --target current`
 and confirm. The CLI waits for the successor and the workbench reconnects.
 Use `evorch.exe core restart status` to check progress after disconnecting.
-Only the current executable is offered on Windows. Keep it and the matching
-helpers in place until shutdown.
+Planned restarts require single-link executables on a fixed local NTFS drive.
+
+To switch installations of the same build, keep all five matching executables
+together in each directory. Add a fixed target to the user
+`config.toml` and run `evorch.exe core restart request --target alternate`.
+
+```toml
+[core.restart.targets.alternate]
+path = 'C:\Apps\evorch-next\evorch-core.exe'
+```
+
+The running Core reloads this list on request. The target must be an exact
+copy in a trusted directory. Hard links, junctions and changes of build
+are refused. Keep both installations in place until the transfer completes.
 
 Use `evorch.exe core graphs list` and `evorch.exe core quarantine list`
 against a running Core. These commands never launch a Core. Use `show ID`
@@ -108,8 +120,8 @@ cargo build --locked --release -p evorch-renderer --lib
 * Opening HTML in the system default app requires NTFS zone streams.
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
-* Claude Agent SDK isolation, automatic update and restart into a different
-  installation are unavailable.
+* Claude Agent SDK isolation, automatic update, command-based restart targets and
+  restart into a different build are unavailable.
 * Replaying untracked symbolic links requires Developer Mode or the
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling

@@ -250,11 +250,10 @@ impl RestartCoordinator {
         // CString backing, pointer arrays, ticket and FD rollback data are owned
         // by PreparedExec. No preparation is repeated after worker stop.
         tracing::debug!(target: "restart_drain", phase = "fd_prepare_begin");
-        let mut prepared = environment
-            .instance
-            .prepare_exec_handoff(
+        let mut prepared = checked
+            .prepare_exec(
+                &environment.instance,
                 &environment.mask,
-                checked.canonical_entrypoint(),
                 &environment.args,
                 HandoffRecord {
                     restart_id: tx.metadata.restart_id.clone(),

@@ -7,6 +7,10 @@ $project = New-Item -ItemType Directory -Path "$root/テスト project"
 foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline', 'evorch-js-worker') {
     Copy-Item "$BuildDir/$name.exe" $bin
 }
+$nextBin = New-Item -ItemType Directory -Path "$root/次の Core"
+Copy-Item "$bin/*.exe" $nextBin
+$currentCore = "$bin\evorch-core.exe"
+$nextCore = "$nextBin\evorch-core.exe"
 $env:LOCALAPPDATA = "$root/data"
 $env:RUST_BACKTRACE = '1'
 # The regular GUI logs a session-open event only after a successful handshake.
@@ -24,12 +28,14 @@ function Wait-WorkbenchSession([Diagnostics.Process]$Process, [decimal]$Previous
             throw "Missing workbench connection evidence after epoch $PreviousEpoch"
         }
         if (!(Test-Path -LiteralPath $log)) { continue }
-        $planned = $PreviousEpoch -eq 0
+        $previousSeen = $PreviousEpoch -eq 0
+        $planned = $previousSeen
         foreach ($line in Get-Content -LiteralPath $log) {
-            if ($line -match 'planned_restart=true\b') { $planned = $true }
-            if ($planned -and $line -match 'session-open.*\bcore_epoch=([0-9]+)\b') {
+            if ($previousSeen -and $line -match 'planned_restart=true\b') { $planned = $true }
+            if ($line -match 'session-open.*\bcore_epoch=([0-9]+)\b') {
                 $epoch = [decimal]$Matches[1]
-                if ($epoch -gt 0 -and ($PreviousEpoch -eq 0 -or $epoch -eq ($PreviousEpoch + 1))) {
+                if ($epoch -eq $PreviousEpoch) { $previousSeen = $true }
+                if ($planned -and $epoch -gt 0 -and ($PreviousEpoch -eq 0 -or $epoch -eq ($PreviousEpoch + 1))) {
                     $opened = $epoch
                     break
                 }
@@ -123,33 +129,46 @@ try {
         } until ($gui.MainWindowHandle -ne 0 -and $gui.MainWindowTitle -eq $title)
         $initialEpoch = Wait-WorkbenchSession $gui
         Write-Host "Workbench window is visible, responding and connected"
-        $previous = $cores[0]
-        $null = $previous.Handle
-        & "$bin/evorch.exe" core restart request --target current --yes --user-config "$root/config"
-        if ($LASTEXITCODE -or !$previous.WaitForExit(10000) -or $previous.ExitCode -ne 0) {
-            Get-ChildItem -Path "$env:LOCALAPPDATA/evorch/logs/core-*.log" -ErrorAction SilentlyContinue |
-                ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 80 } |
-                Select-String 'restart_diagnostic|planned exit|planned boot' |
-                ForEach-Object { Write-Host $_.Line }
-            if ($VerifyDatabase) {
-                @'
+        $previousEpoch = $initialEpoch
+        foreach ($target in 'current', 'alternate') {
+            if ($target -eq 'alternate') {
+                # Change the local catalog while Core and the original GUI run.
+                $quoted = ConvertTo-Json -InputObject $nextCore -Compress
+                Add-Content -LiteralPath "$root/config/config.toml" -Encoding utf8NoBOM -Value "`n[core.restart.targets.alternate]`npath = $quoted"
+            }
+            $previous = $cores[0]
+            $null = $previous.Handle
+            & "$bin/evorch.exe" core restart request --target $target --yes --user-config "$root/config"
+            if ($LASTEXITCODE -or !$previous.WaitForExit(10000) -or $previous.ExitCode -ne 0) {
+                Get-ChildItem -Path "$env:LOCALAPPDATA/evorch/logs/core-*.log" -ErrorAction SilentlyContinue |
+                    ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 80 } |
+                    Select-String 'restart_diagnostic|planned exit|planned boot' |
+                    ForEach-Object { Write-Host $_.Line }
+                if ($VerifyDatabase) {
+                    @'
 import pathlib, sqlite3, sys
 with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True) as db:
     print("Restart diagnostic", db.execute(
-        "SELECT phase, revision, failure_reason, ready_at_ms FROM restart_transactions WHERE purpose = 'planned_exec'"
+            "SELECT phase, revision, failure_reason, ready_at_ms FROM restart_transactions WHERE purpose = 'planned_exec'"
     ).fetchall())
 '@ | python -I - "$root/config/evorch-events.db"
+                }
+                throw "Restart and CLI reconnection failed for $target"
             }
-            throw 'Current-image restart and CLI reconnection failed'
+            $cores = @(Get-Process evorch-core | Where-Object { $_.Path -in $currentCore, $nextCore })
+            $expected = if ($target -eq 'current') { $currentCore } else { $nextCore }
+            if ($cores.Count -eq 1 -and $cores[0].Path -ne $expected) {
+                throw "Successor used an unexpected installation for $target"
+            }
+            if ($cores.Count -ne 1 -or $cores[0].Id -eq $previous.Id) {
+                throw 'Expected exactly one successor Core'
+            }
+            $successorEpoch = Wait-WorkbenchSession $gui $previousEpoch
+            $previousEpoch = $successorEpoch
+            & "$bin/evorch.exe" core restart status --user-config "$root/config"
+            if ($LASTEXITCODE) { throw 'Successor rejected restart status query' }
+            Write-Host "Workbench reconnected across Core handoff $($previous.Id) -> $($cores[0].Id)"
         }
-        $cores = @(Get-Process evorch-core | Where-Object Path -EQ "$bin\evorch-core.exe")
-        if ($cores.Count -ne 1 -or $cores[0].Id -eq $previous.Id) {
-            throw 'Expected exactly one successor Core'
-        }
-        $successorEpoch = Wait-WorkbenchSession $gui $initialEpoch
-        & "$bin/evorch.exe" core restart status --user-config "$root/config"
-        if ($LASTEXITCODE) { throw 'Successor rejected restart status query' }
-        Write-Host "Workbench reconnected across Core handoff $($previous.Id) -> $($cores[0].Id)"
         # WM_CLOSE prompts the user. Test a lost client without selecting a
         # shutdown action, then verify that the same Core survives the loss.
     } finally {
@@ -212,25 +231,27 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as connection:
     restarts = connection.execute("""
         SELECT phase, old_epoch, successor_epoch, adopted_epoch, old_build, successor_build,
                adopted_build, target_identity, ready_at_ms
-        FROM restart_transactions WHERE purpose = 'planned_exec'
+        FROM restart_transactions WHERE purpose = 'planned_exec' ORDER BY rowid
     """).fetchall()
 assert len(rows) == 2, rows
 first, second = rows
 assert first[0] in ("adopted", "completed") and second[0] == "sealed", rows
 assert first[1] != first[2] and first[2] == second[1], rows
 assert first[3] == first[4] == second[3] == sys.argv[2], rows
-assert len(restarts) == 1, restarts
-restart, = restarts
-assert restart[0] in ("adopted", "completed") and restart[8] is not None, restart
-assert restart[1] == int(sys.argv[3]) and restart[2] == int(sys.argv[4]), restart
-assert restart[1] + 1 == restart[2] == restart[3] == first[1], restart
-assert restart[4] == restart[5] == restart[6] == sys.argv[2] and restart[7] == "current", restart
-print("Planned restart adopted the expected build and epoch and reached Ready")
+assert len(restarts) == 2, restarts
+epoch = int(sys.argv[3])
+for restart, target in zip(restarts, ("current", "alternate")):
+    assert restart[0] in ("adopted", "completed") and restart[8] is not None, restart
+    assert restart[1] == epoch and epoch + 1 == restart[2] == restart[3], restart
+    assert restart[4] == restart[5] == restart[6] == sys.argv[2] and restart[7] == target, restart
+    epoch = restart[3]
+assert epoch == int(sys.argv[4]) == first[1], (restarts, rows)
+print("Both planned restarts adopted the expected build and epoch and reached Ready")
 print("Cold boot adopted the first seal under a fresh epoch")
 '@ | python -I - "$root/config/evorch-events.db" $identity $initialEpoch $successorEpoch
         if ($LASTEXITCODE) { throw 'Clean stop storage verification failed' }
     }
 } finally {
     Pop-Location
-    Get-Process evorch-core -ErrorAction SilentlyContinue | Where-Object Path -EQ "$bin\evorch-core.exe" | Stop-Process -Force
+    Get-Process evorch-core -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $currentCore, $nextCore } | Stop-Process -Force
 }

@@ -77,12 +77,15 @@ impl LocalTargets {
     fn reload_sync(&self) -> Result<(config::RestartConfig, Revision), AdminFailure> {
         let settings =
             config::Config::load_restart_settings(&self.directory).map_err(|_| invalid())?;
-        // Until a Windows resolver can validate alternate installations,
-        // the same immutable catalog drives listing and every later check.
+        // The same filtered catalog drives listing and every later check.
+        // Command resolvers and updates require their own execution policy.
         #[cfg(windows)]
-        let settings = config::RestartConfig {
-            targets: Default::default(),
-            ..settings
+        let settings = {
+            let mut settings = settings;
+            settings
+                .targets
+                .retain(|_, entry| matches!(entry, RestartTargetConfig::Fixed { .. }));
+            settings
         };
         let mut catalog = self.catalog.lock().unwrap();
         if catalog.settings.as_ref() != Some(&settings) {

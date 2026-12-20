@@ -1,6 +1,7 @@
 //! Probe only a verified, pinned copy of the currently mapped executable.
 //! A job closes the whole probe tree on cancellation, timeout or dropped future.
 use super::ProbeLimits;
+use core_instance::handoff::PinnedImage;
 use std::{future::Future, io, os::windows::io::BorrowedHandle, path::Path, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 use windows_security::job;
@@ -9,14 +10,13 @@ pub(super) async fn probe(
     path: &Path,
     limits: ProbeLimits,
     cancel: impl Future<Output = ()>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, PinnedImage)> {
     let image = path.to_owned();
     let request = async {
-        let _pins =
-            tokio::task::spawn_blocking(move || core_instance::handoff::pin_running_image(&image))
-                .await
-                .map_err(io::Error::other)??;
-        let mut command = Command::new(path);
+        let pins = tokio::task::spawn_blocking(move || PinnedImage::compatible(&image))
+            .await
+            .map_err(io::Error::other)??;
+        let mut command = Command::new(pins.path());
         command
             .arg("--describe-handoff")
             .kill_on_drop(true)
@@ -47,7 +47,7 @@ pub(super) async fn probe(
         if !child.wait().await?.success() {
             return Err(io::Error::other("handoff probe failed"));
         }
-        Ok(output)
+        Ok((output, pins))
     };
     tokio::select! {
         biased;

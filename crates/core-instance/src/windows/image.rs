@@ -33,7 +33,10 @@ pub fn running_build_identity() -> io::Result<String> {
 }
 
 fn verify_and_hash(path: &Path) -> io::Result<String> {
-    let mut file = open_mapped(path)?;
+    hash_image(&open_mapped(path)?)
+}
+
+pub(crate) fn hash_image(mut file: &File) -> io::Result<String> {
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
     Ok(format!("sha256:{:x}", hash.finalize()))

@@ -13,7 +13,7 @@ mod windows {
     use core_instance::{
         ConfigIdentity, Instance, InstanceError, LaunchGuard, MaintenanceGuard,
         handoff::{
-            BlockedShutdownSignals, HandoffRecord,
+            BlockedShutdownSignals, HandoffRecord, PinnedImage,
             boot::BootDeadline,
             entry::{BootMode, EntryOptions},
             receipt::RestartBootReceipt,
@@ -40,6 +40,12 @@ mod windows {
                 assert!(result.is_err());
                 fs::write(root.join("rejected"), "no commit").unwrap();
                 return;
+            }
+            if entry.args[1] == "alternate" {
+                assert_eq!(
+                    std::env::current_exe().unwrap().canonicalize().unwrap(),
+                    root.join("新しい Core/next.exe").canonicalize().unwrap()
+                );
             }
             let entry = result.unwrap();
             let path = root.join("config");
@@ -69,7 +75,7 @@ mod windows {
         if entry.args.iter().any(|arg| arg == "--list") {
             return;
         }
-        for scenario in ["cancel", "orphan", "commit"] {
+        for scenario in ["cancel", "orphan", "commit", "alternate"] {
             observe(scenario);
         }
     }
@@ -96,9 +102,32 @@ mod windows {
             successor_build: running_build_identity().unwrap(),
             boot_deadline: BootDeadline::start().unwrap(),
         };
-        let mut ready = instance
-            .prepare_exec_handoff(&signal, &path, &args, record)
-            .unwrap();
+        let mut ready = if scenario == "alternate" {
+            let dir = root.join("新しい Core");
+            windows_security::create_private(&dir).unwrap();
+            let target = dir.join("next.exe");
+            let copy = dir.join("copy.exe");
+            let bad = dir.join("different.exe");
+            fs::copy(&path, &target).unwrap();
+            fs::copy(&path, &copy).unwrap();
+            let mut altered = fs::read(&path).unwrap();
+            altered[0] ^= 1;
+            fs::write(&bad, altered).unwrap();
+            assert!(PinnedImage::compatible(&bad).is_err());
+            assert!(core_instance::handoff::pin_running_image(&target).is_err());
+            let pins = PinnedImage::compatible(&target).unwrap();
+            assert!(pins.revalidate(&copy).is_err(), "same bytes in another PE");
+            assert!(pins.revalidate(&path).is_err(), "cannot substitute current");
+            assert!(fs::rename(&copy, &target).is_err(), "probe pins the binary");
+            assert!(fs::rename(&dir, root.join("moved")).is_err());
+            instance
+                .prepare_pinned_handoff(&signal, &pins, &args, record)
+                .unwrap()
+        } else {
+            instance
+                .prepare_exec_handoff(&signal, &path, &args, record)
+                .unwrap()
+        };
         fs::write(root.join("prepared"), "waiting").unwrap();
         wait(&root.join("proceed"));
         match scenario.as_str() {
@@ -110,7 +139,7 @@ mod windows {
             // A predecessor that exits successfully without signalling
             // release must not silently authorize its waiting child.
             "orphan" => std::process::exit(0),
-            "commit" => {
+            "commit" | "alternate" => {
                 // SAFETY: this fixture has no writers, other producers or threads.
                 let error = unsafe { ready.raw_exec_under_latch() };
                 panic!("transfer unexpectedly returned: {error}");
@@ -135,6 +164,15 @@ mod windows {
         let guard = LaunchGuard::acquire(&config).unwrap();
         assert!(!guard.lifetime_available().unwrap());
         assert!(!root.join("active").exists());
+        if scenario == "alternate" {
+            assert!(
+                fs::rename(
+                    root.join("新しい Core/copy.exe"),
+                    root.join("新しい Core/next.exe")
+                )
+                .is_err()
+            );
+        }
         fs::write(root.join("proceed"), "go").unwrap();
         // SAFETY: the launcher owns this process handle until wait returns.
         assert_eq!(
@@ -143,7 +181,7 @@ mod windows {
         );
         assert!(child.wait().unwrap().success());
         match scenario {
-            "commit" => {
+            "commit" | "alternate" => {
                 assert!(!guard.lifetime_available().unwrap());
                 wait(&root.join("active"));
                 assert!(!guard.lifetime_available().unwrap());
@@ -153,7 +191,7 @@ mod windows {
             _ => (),
         }
         until(|| guard.lifetime_available().unwrap());
-        assert!(!root.join("active").exists() || scenario == "commit");
+        assert!(!root.join("active").exists() || matches!(scenario, "commit" | "alternate"));
         eprintln!("Windows Core handoff {scenario} passed");
     }
     fn wait(path: &Path) {

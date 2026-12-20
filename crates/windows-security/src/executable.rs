@@ -26,12 +26,22 @@ pub(crate) fn system_directory() -> io::Result<std::path::PathBuf> {
 }
 
 pub fn validate_executable(path: &Path) -> io::Result<()> {
-    validate(path, "exe")
+    validate(path, "exe", false)
 }
 pub fn validate_library(path: &Path) -> io::Result<()> {
-    validate(path, "dll")
+    validate(path, "dll", false)
 }
-fn validate(path: &Path, extension: &str) -> io::Result<()> {
+/// An alternate Core also needs a trusted loader directory. Check who
+/// can add a DLL or an executable next to the selected image.
+pub fn validate_installation(path: &Path) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(denied)?;
+    relative::check_name(name)?;
+    validate(path, "exe", true)
+}
+fn validate(path: &Path, extension: &str, installation: bool) -> io::Result<()> {
     if !path.is_absolute()
         || !path
             .extension()
@@ -111,6 +121,13 @@ fn validate(path: &Path, extension: &str) -> io::Result<()> {
                         | FILE_WRITE_EA;
                 } else {
                     dangerous |= FILE_DELETE_CHILD;
+                    if installation && index == 1 {
+                        dangerous |= GENERIC_WRITE
+                            | FILE_ADD_FILE
+                            | FILE_ADD_SUBDIRECTORY
+                            | FILE_WRITE_ATTRIBUTES
+                            | FILE_WRITE_EA;
+                    }
                 }
                 for i in 0..(*dacl).AceCount {
                     let mut ace = null_mut();
@@ -137,4 +154,33 @@ fn validate(path: &Path, extension: &str) -> io::Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+fn an_alternate_image_requires_a_trusted_loader_directory() {
+    let root = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+    let bin = root.path().join("bin");
+    let name: Vec<_> = bin.as_os_str().encode_wide().chain([0]).collect();
+    // This disposable directory grants creation only on the immediate
+    // parent. Nothing is inherited by the (inert) test file.
+    with_directory_security("(A;;0x2;;;BU)", |attrs| {
+        // SAFETY: the descriptor and terminated name live through creation.
+        if unsafe { CreateDirectoryW(name.as_ptr(), attrs) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let path = bin.join("test.exe");
+    std::fs::write(&path, b"fixture").unwrap();
+    validate_executable(&path).unwrap();
+    assert_eq!(
+        validate_installation(&path).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let private = bin.join("protected");
+    create_private(&private).unwrap();
+    let trusted = private.join("test.exe");
+    std::fs::write(&trusted, b"fixture").unwrap();
+    validate_installation(&trusted).unwrap();
 }

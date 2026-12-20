@@ -14,6 +14,8 @@ pub(super) struct Ticket {
     pub version: u32,
     pub record: HandoffRecord,
     pub lifetime: (u64, u64),
+    pub predecessor_image: (u64, u64),
+    pub successor_image: (u64, u64),
     pub parent_pid: u32,
     pub parent_started: u64,
     pub parent: i32,

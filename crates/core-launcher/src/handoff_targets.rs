@@ -27,7 +27,7 @@ pub struct RestartTarget {
     id: String,
     timeout: Duration,
     path: PathBuf,
-    current: bool,
+    recheck_current: bool,
     target: HandoffTarget,
 }
 pub struct CaptureCheckedTarget {
@@ -100,10 +100,10 @@ impl RestartTarget {
             ));
         }
         #[cfg(windows)]
-        if id != "current" || output.is_some() {
+        if output.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Windows requires the running Core image",
+                "Windows requires a fixed Core installation",
             ));
         }
         let path = match (id, configured_path) {
@@ -117,7 +117,11 @@ impl RestartTarget {
                     "invalid local target selection",
                 ));
             }
-            (_, Some(path)) => path.to_owned(),
+            (_, Some(path)) => {
+                #[cfg(windows)]
+                current.revalidate()?;
+                path.to_owned()
+            }
         };
         let target = HandoffTarget::probe_within(&path, output, limits, cancel).await?;
         target.description().require(
@@ -128,14 +132,15 @@ impl RestartTarget {
             requirements.protocol,
             requirements.platform,
         )?;
-        if id == "current" {
+        let recheck_current = cfg!(windows) || id == "current";
+        if recheck_current {
             current.revalidate()?;
         }
         Ok(Self {
             id: id.to_owned(),
             timeout,
             path,
-            current: id == "current",
+            recheck_current,
             target,
         })
     }
@@ -158,7 +163,7 @@ impl RestartTarget {
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<CaptureCheckedTarget> {
-        if self.current {
+        if self.recheck_current {
             current.revalidate()?;
         }
         self.target.reprobe_cancellable(limits, cancel).await?;
@@ -185,7 +190,7 @@ impl CaptureCheckedTarget {
         if let Some(check) = &self.selection_check {
             check()?;
         }
-        if self.target.current {
+        if self.target.recheck_current {
             current.revalidate()?;
         }
         self.target.target.revalidate()?;

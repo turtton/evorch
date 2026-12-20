@@ -2,19 +2,19 @@
 //! configuration, production request entry, or capability advertisement.
 use crate::CoreBinary;
 pub use crate::diagnostics;
-use core_instance::running_build_identity;
 #[cfg(target_os = "linux")]
+use core_instance::handoff::{elf_identity as image_identity, preflight_exec};
 use core_instance::{
     Instance,
-    handoff::{
-        BlockedShutdownSignals, HandoffRecord, elf_identity as image_identity, preflight_exec,
-    },
+    handoff::{BlockedShutdownSignals, HandoffRecord, PreparedExec},
+    running_build_identity,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 #[cfg(target_os = "linux")]
-use std::{convert::Infallible, ffi::OsString, fs::File, io::Read, os::unix::fs::MetadataExt};
+use std::{convert::Infallible, fs::File, io::Read, os::unix::fs::MetadataExt};
 use std::{
     future::Future,
     io,
@@ -162,8 +162,13 @@ impl HandoffDescription {
                 "invalid self-description",
             ));
         }
-        let elf = CoreBinary::explicit(&self.elf_path)?;
-        if image_identity(&elf.0)? != self.build_identity {
+        #[cfg(target_os = "linux")]
+        let actual = image_identity(&CoreBinary::explicit(&self.elf_path)?.0)?;
+        // Windows probes pin the exact PE before launch. The reply must
+        // describe that same object and the build independently verified there.
+        #[cfg(windows)]
+        let actual = running_build_identity()?;
+        if actual != self.build_identity {
             return Err(changed());
         }
         Ok(())
@@ -203,8 +208,8 @@ fn image_identity(path: &Path) -> io::Result<String> {
     running_build_identity()
 }
 
-// Only the verified running image can be selected on Windows. Rechecking the
-// mapped object is stronger than comparing two names or two equal digests.
+// CurrentImage always identifies the actual mapped executable. A configured
+// copy of that build is handled separately by PinnedImage.
 #[cfg(windows)]
 #[derive(Debug, PartialEq, Eq)]
 struct Fingerprint(String);
@@ -312,8 +317,12 @@ pub struct HandoffTarget {
     requested: PathBuf,
     output_root: Option<PathBuf>,
     binary: CoreBinary,
+    #[cfg(target_os = "linux")]
     entry: Fingerprint,
+    #[cfg(target_os = "linux")]
     elf: Fingerprint,
+    #[cfg(windows)]
+    image: core_instance::handoff::PinnedImage,
     description: HandoffDescription,
 }
 impl HandoffTarget {
@@ -336,21 +345,32 @@ impl HandoffTarget {
         let limits = limits.validate()?;
         #[cfg(target_os = "linux")]
         preflight_exec()?;
+        #[cfg(windows)]
+        let (output, image) = supervisor::probe(path, limits, cancel).await?;
         let binary = CoreBinary::explicit(path)?;
         check_containment(&binary, output_root)?;
+        #[cfg(target_os = "linux")]
         let entry = Fingerprint::read(&binary)?;
+        #[cfg(target_os = "linux")]
         let output = supervisor::probe(&binary.0, limits, cancel).await?;
         let description: HandoffDescription = serde_json::from_slice(&output)?;
         description.validate()?;
         let elf = CoreBinary::explicit(&description.elf_path)?;
         check_containment(&elf, output_root)?;
+        #[cfg(target_os = "linux")]
         let elf = Fingerprint::read(&elf)?;
+        #[cfg(windows)]
+        image.revalidate(&description.elf_path)?;
         let target = Self {
             requested: path.to_owned(),
             output_root: output_root.map(Path::to_owned),
             binary,
+            #[cfg(target_os = "linux")]
             entry,
+            #[cfg(target_os = "linux")]
             elf,
+            #[cfg(windows)]
+            image,
             description,
         };
         target.revalidate()?;
@@ -376,8 +396,13 @@ impl HandoffTarget {
         self.revalidate()?;
         let next = Self::probe_within(&self.requested, self.output_root.as_deref(), limits, cancel)
             .await?;
-        if next.description != self.description || next.entry != self.entry || next.elf != self.elf
-        {
+        if next.description != self.description {
+            return Err(changed());
+        }
+        #[cfg(windows)]
+        next.image.revalidate(self.image.path())?;
+        #[cfg(target_os = "linux")]
+        if next.entry != self.entry || next.elf != self.elf {
             return Err(changed());
         }
         Ok(())
@@ -387,14 +412,38 @@ impl HandoffTarget {
         let elf = CoreBinary::explicit(&self.description.elf_path)?;
         check_containment(&binary, self.output_root.as_deref())?;
         check_containment(&elf, self.output_root.as_deref())?;
-        if binary.0 != self.binary.0
-            || Fingerprint::read(&binary)? != self.entry
-            || Fingerprint::read(&elf)? != self.elf
+        if binary.0 != self.binary.0 {
+            return Err(changed());
+        }
+        #[cfg(windows)]
         {
+            self.image.revalidate(&binary.0)?;
+            self.image.revalidate(&elf.0)?;
+        }
+        #[cfg(target_os = "linux")]
+        if Fingerprint::read(&binary)? != self.entry || Fingerprint::read(&elf)? != self.elf {
             return Err(changed());
         }
         Ok(())
     }
+    /// Retain the exact validated target across the platform's final
+    /// preparation. No new target selection is allowed under the exit fence.
+    pub fn prepare_exec<'a>(
+        &self,
+        instance: &'a Instance,
+        signals: &'a BlockedShutdownSignals,
+        args: &[OsString],
+        record: HandoffRecord,
+    ) -> io::Result<PreparedExec<'a>> {
+        if record.successor_build != self.description.build_identity {
+            return Err(changed());
+        }
+        #[cfg(target_os = "linux")]
+        return instance.prepare_exec_handoff(signals, self.canonical_entrypoint(), args, record);
+        #[cfg(windows)]
+        instance.prepare_pinned_handoff(signals, &self.image, args, record)
+    }
+
     /// # Safety
     /// All Instance::exec_handoff final-fence requirements apply. An error is
     /// FailedClosed; retain Instance, never acquire again or retry automatically.

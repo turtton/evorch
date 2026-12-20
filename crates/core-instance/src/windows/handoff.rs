@@ -15,8 +15,7 @@ use windows_sys::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::SYNCHRONIZE,
     System::Threading::{
-        EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent, TerminateProcess,
+        EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess, SetEvent, TerminateProcess,
         WaitForSingleObject,
     },
 };
@@ -25,6 +24,9 @@ mod console;
 #[cfg(test)]
 #[path = "mapping_tests.rs"]
 mod mapping_tests;
+#[path = "selection.rs"]
+mod selection;
+pub use selection::PinnedImage;
 #[path = "ticket.rs"]
 mod ticket;
 #[path = "transfer.rs"]
@@ -71,7 +73,7 @@ impl HandoffEntry {
         {
             return Err(unsafe_path());
         }
-        verify_parent(&parent, &ticket)?;
+        let _images = verify_parent(&parent, &ticket)?;
         // SAFETY: the parent must still be alive to receive this ACK.
         // The release event is only signalled by its irrevocable exit path.
         unsafe {
@@ -148,6 +150,16 @@ impl Instance {
         args: &[OsString],
         record: HandoffRecord,
     ) -> io::Result<PreparedExec<'a>> {
+        self.prepare_pinned_handoff(signals, &PinnedImage::current(path)?, args, record)
+    }
+
+    pub fn prepare_pinned_handoff<'a>(
+        &'a self,
+        signals: &'a BlockedShutdownSignals,
+        image: &PinnedImage,
+        args: &[OsString],
+        record: HandoffRecord,
+    ) -> io::Result<PreparedExec<'a>> {
         record.validate()?;
         if record.config_identity != self.identity
             || record.successor_build != running_build_identity()?
@@ -160,7 +172,9 @@ impl Instance {
         {
             return Err(unsafe_path());
         }
-        let pins = pin_running_image(path)?;
+        let path = image.path();
+        image.revalidate(path)?;
+        let (predecessor_image, successor_image) = image.ids();
         crate::windows::validate_lock(&self._lifetime, &self.config.lifetime_path())?;
         let release = event()?;
         let accepted = event()?;
@@ -170,16 +184,15 @@ impl Instance {
             // SAFETY: the pseudo handle denotes the current process. The child
             // cannot terminate, modify or duplicate handles from the parent.
             let current = unsafe { GetCurrentProcess() };
-            let parent = duplicate(
-                current,
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            )?;
+            let parent = duplicate(current, image.parent_rights())?;
             let wait = duplicate(release.as_raw_handle(), SYNCHRONIZE)?;
             let ack = duplicate(accepted.as_raw_handle(), EVENT_MODIFY_STATE)?;
             let ticket = Ticket {
                 version: HANDOFF_FORMAT_VERSION,
                 record,
                 lifetime: windows_security::identity(&self._lifetime)?,
+                predecessor_image,
+                successor_image,
                 parent_pid: std::process::id(),
                 parent_started: process_start(current)?,
                 parent: number(&parent)?,
@@ -201,7 +214,7 @@ impl Instance {
             signals,
             release,
             process,
-            _pins: pins,
+            _pins: image.clone(),
             deadline,
         };
         let handles = [prepared.process.as_raw_handle(), accepted.as_raw_handle()];
@@ -219,7 +232,7 @@ pub struct PreparedExec<'a> {
     signals: &'a BlockedShutdownSignals,
     release: OwnedHandle,
     process: OwnedHandle,
-    _pins: Vec<File>,
+    _pins: PinnedImage,
     deadline: boot::BootDeadline,
 }
 impl PreparedExec<'_> {

@@ -92,7 +92,7 @@ pub(crate) fn process_start(process: HANDLE) -> io::Result<u64> {
     Ok(u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime))
 }
 
-pub(super) fn verify_parent(parent: &OwnedHandle, ticket: &Ticket) -> io::Result<()> {
+pub(super) fn verify_parent(parent: &OwnedHandle, ticket: &Ticket) -> io::Result<PinnedImage> {
     let mut current = PROCESS_BASIC_INFORMATION::default();
     let mut path = vec![0u16; 32768];
     let mut chars = path.len() as u32;
@@ -116,10 +116,7 @@ pub(super) fn verify_parent(parent: &OwnedHandle, ticket: &Ticket) -> io::Result
         }
     }
     let parent_path = OsString::from_wide(&path[..chars as usize]);
-    // Require that the predecessor's entrypoint names this process's mapped
-    // image too. The predecessor pins that name and its ancestors until exit.
-    let _pins = pin_running_image(Path::new(&parent_path))?;
-    Ok(())
+    selection::verify_parent_images(parent, Path::new(&parent_path), ticket)
 }
 
 pub(super) fn launch(
