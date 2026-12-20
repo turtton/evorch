@@ -62,7 +62,7 @@ jobs:
       - run: cargo test --locked -p test-socket-dir --lib
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
-      - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::"
+      - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::" "boundary::"
       - run: cargo test --locked -p storage --test live_read --test admin_audit --test owned_graphs_admin
       - name: Verify and stage static FFmpeg for the isolated video checks
         shell: pwsh

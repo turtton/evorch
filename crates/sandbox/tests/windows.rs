@@ -243,7 +243,8 @@ fn upload_names_and_regions_are_checked_twice() {
             .check_regions(&[BoundaryRegion {
                 path: base.path().to_owned(),
                 access: PathAccess::ReadOnly,
-                identity: None
+                identity: None,
+                fixed_root: false,
             }])
             .is_err()
     );

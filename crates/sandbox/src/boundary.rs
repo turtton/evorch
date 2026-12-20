@@ -7,12 +7,15 @@
 //! declaration reaches running sandboxes from their next command.
 
 mod mounts;
+mod snapshot;
+mod system;
 pub(crate) use mounts::{BoundaryMount, MountPlan};
+pub(crate) use snapshot::resolve_root;
+pub use snapshot::{BoundarySnapshot, SnapshotRegion};
+pub(crate) use system::{SYSTEM_ROOTS_ARE_FIXED, platform_system_regions};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-
-pub(crate) const DEFAULT_RO_BINDS: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/nix"];
 
 /// Automatic cache sharing excludes credentials/config; explicit allowed directories may expose them.
 const CARGO_CACHES: [&str; 6] = [
@@ -45,7 +48,7 @@ impl RegionIdentity {
     #[cfg(windows)]
     pub(crate) fn matches_file(&self, file: &std::fs::File) -> std::io::Result<bool> {
         if self.private {
-            windows_security::verify_private(file)?;
+            windows_security::relative::verify_private_directory(file)?;
         }
         Ok(file.metadata()?.is_dir()
             && (self.device, self.inode) == windows_security::identity(file)?)
@@ -71,6 +74,9 @@ pub struct BoundaryRegion {
     pub access: PathAccess,
     /// Set for a thread-only directory: opening the region verifies it.
     pub identity: Option<RegionIdentity>,
+    /// `path` is already the real path chosen for this region: it is never
+    /// resolved again, and covers nothing once it no longer resolves to itself.
+    pub fixed_root: bool,
 }
 
 /// A list of directories that the host may replace while runs use it.
@@ -235,6 +241,8 @@ impl ThreadReadDirectory {
 pub struct SandboxBoundary {
     pub(crate) workspace_root: PathBuf,
     pub(crate) system: Vec<PathBuf>,
+    /// See [`SYSTEM_ROOTS_ARE_FIXED`].
+    pub(crate) system_fixed: bool,
     pub(crate) allowed: Option<AllowedRegions>,
     pub(crate) read_only: Vec<PathBuf>,
     pub(crate) thread_read_only: Vec<ThreadReadDirectory>,
@@ -248,11 +256,12 @@ pub struct SandboxBoundary {
 }
 
 impl SandboxBoundary {
-    /// The project root plus the default read-only system paths and build caches.
+    /// The project root plus this platform's read-only system regions and build caches.
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
             workspace_root,
-            system: DEFAULT_RO_BINDS.into_iter().map(PathBuf::from).collect(),
+            system: platform_system_regions(),
+            system_fixed: SYSTEM_ROOTS_ARE_FIXED,
             allowed: None,
             read_only: Vec::new(),
             thread_read_only: Vec::new(),
@@ -375,29 +384,17 @@ impl SandboxBoundary {
                 path: mount.host,
                 access: mount.access,
                 identity: mount.identity,
+                fixed_root: mount.fixed_root,
             })
             .collect()
     }
 
     /// The access this boundary grants at the canonical `path`; `None` outside it.
+    /// Like bwrap, the last mounted region covering it decides; a region whose
+    /// path does not resolve covers nothing. See [`SandboxBoundary::snapshot`].
     pub fn access(&self, path: &Path) -> Option<PathAccess> {
-        region_access(&self.regions(), path)
+        self.snapshot().access(path)
     }
-}
-
-/// The access `regions` grant at the canonical `path`. Like bwrap, the last mounted
-/// region covering it decides; a region whose path does not resolve covers nothing.
-pub fn region_access(regions: &[BoundaryRegion], path: &Path) -> Option<PathAccess> {
-    regions
-        .iter()
-        .rev()
-        .find(|region| {
-            region
-                .path
-                .canonicalize()
-                .is_ok_and(|root| path.starts_with(root))
-        })
-        .map(|region| region.access)
 }
 
 fn canonical_home(home: Option<&Path>) -> Option<PathBuf> {
@@ -450,31 +447,30 @@ mod tests {
             regions
                 .iter()
                 .filter(|region| region.access == access)
-                .map(|region| region.path.to_string_lossy().into_owned())
+                .map(|region| region.path.as_path())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             listed(PathAccess::ReadWrite),
-            ["/var/tmp/scratch/t-1", "/srv/rw", "/project"]
+            ["/var/tmp/scratch/t-1", "/srv/rw", "/project"].map(Path::new)
         );
         let read_only = listed(PathAccess::ReadOnly);
+        let system = platform_system_regions();
+        assert_eq!(system.is_empty(), cfg!(windows));
+        for path in &system {
+            assert!(read_only.contains(&path.as_path()), "{}", path.display());
+        }
         for path in [
-            "/usr",
-            "/bin",
-            "/lib",
-            "/lib64",
-            "/etc",
-            "/nix",
             "/var/tmp/out",
             "/home/u/.cargo/registry/src",
             "/home/u/.cargo/git/checkouts",
             "/home/u/.cargo/bin",
             "/home/u/.rustup/toolchains",
         ] {
-            assert!(read_only.iter().any(|listed| listed == path), "{path}");
+            assert!(read_only.contains(&Path::new(path)), "{path}");
         }
         assert!(!read_only.iter().any(|path| path.starts_with("/tmp/home")));
-        assert!(!read_only.iter().any(|path| path == "/home/u/.cargo"));
+        assert!(!read_only.contains(&Path::new("/home/u/.cargo")));
         assert_eq!(regions.last().unwrap().path, Path::new("/project"));
     }
 
@@ -498,7 +494,11 @@ mod tests {
         let regions = boundary.regions();
         let allowed_at = index(&regions, "/var");
         assert_eq!(regions[allowed_at].access, PathAccess::ReadWrite);
-        assert!(index(&regions, "/nix") < allowed_at);
+        if let Some(last_system) = platform_system_regions().last() {
+            assert!(index(&regions, last_system.to_str().unwrap()) < allowed_at);
+        } else {
+            assert_eq!(allowed_at, 0);
+        }
         for later in ["/var/tmp/scratch/t-1", "/var/tmp/out", "/var/project"] {
             assert!(allowed_at < index(&regions, later), "{later}");
         }

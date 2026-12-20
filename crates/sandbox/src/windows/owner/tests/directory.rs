@@ -96,3 +96,25 @@ fn a_stale_or_nested_private_directory_never_becomes_an_ordinary_grant() {
         assert!(!permitted(&policy, Path::new(name)));
     }
 }
+
+#[test]
+fn external_selection_requires_all_mandatory_roots_but_skips_missing_optional_ones() {
+    let project = tempfile::tempdir().unwrap();
+    let extra = tempfile::tempdir().unwrap();
+    let root = extra.path().canonicalize().unwrap();
+    let missing = project.path().join("missing");
+    let policy = SandboxBoundary::new(project.path().into()).read_only(&root);
+    let pin = |policy| {
+        let workspace = Workspace::capture(&policy).unwrap();
+        let Directory::External(request) = Directory::shell(&workspace, Some(&root)).unwrap()
+        else {
+            panic!("expected external directory")
+        };
+        request.pin(&workspace)
+    };
+    assert!(pin(policy.clone().read_only(&missing)).is_ok());
+    let required = policy.read_write(&missing);
+    assert!(pin(required.clone()).is_err());
+    fs::create_dir(&missing).unwrap();
+    assert!(pin(required).is_ok());
+}

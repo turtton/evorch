@@ -84,6 +84,23 @@ pub fn enumeration_cursor(directory: &File) -> io::Result<File> {
     )
 }
 
+/// A traversal handle may lack READ_CONTROL. Reopen just the pinned
+/// directory, never any ancestor or the current object at its old path.
+pub fn verify_private_directory(directory: &File) -> io::Result<()> {
+    let acl = open_relative(
+        directory,
+        &mut [],
+        READ_CONTROL,
+        FILE_DIRECTORY_FILE,
+        FILE_OPEN,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )?;
+    if identity(directory)? != identity(&acl)? {
+        return Err(denied());
+    }
+    super::verify_private(&acl)
+}
+
 fn open_relative(
     directory: &File,
     units: &mut [u16],

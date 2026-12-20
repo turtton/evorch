@@ -16,6 +16,9 @@ pub(crate) struct BoundaryMount {
     pub cache: bool,
     /// Pinned run-start identity of a thread-only directory.
     pub identity: Option<RegionIdentity>,
+    /// `host` is the real path found when the plan was made (or the source that
+    /// was missing then): it is used verbatim and never resolved again.
+    pub fixed_root: bool,
 }
 
 impl BoundaryMount {
@@ -29,6 +32,7 @@ impl BoundaryMount {
             home_alias: false,
             cache: false,
             identity: None,
+            fixed_root: false,
         }
     }
 
@@ -138,11 +142,14 @@ impl SandboxBoundary {
                         paths.iter().any(|p| p.starts_with(&cache.sandbox))
                     }));
             let access = source_cover.map_or(ReadOnly, |m| m.access);
+            // The access was chosen for this very `host`; resolving it again
+            // could follow a link put there since to a place it was not chosen for.
             let mount = BoundaryMount {
                 host: host.clone(),
                 sandbox: cache.sandbox.clone(),
                 access,
                 cache: true,
+                fixed_root: !mirrors.is_empty(),
                 home_alias: source_cover.is_some() && cache.sandbox.starts_with(SANDBOX_HOME),
                 ..BoundaryMount::direct(&cache.host, ReadOnly, false)
             };
@@ -174,7 +181,10 @@ impl SandboxBoundary {
         let mut mounts: Vec<_> = self
             .system
             .iter()
-            .map(|p| BoundaryMount::direct(p, ReadOnly, true))
+            .map(|p| BoundaryMount {
+                fixed_root: self.system_fixed,
+                ..BoundaryMount::direct(p, ReadOnly, true)
+            })
             .collect();
         if let Some(scratch) = scratch {
             mounts.push(BoundaryMount {

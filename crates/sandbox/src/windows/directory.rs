@@ -1,7 +1,7 @@
 //! Select a single read-only source using the common mount precedence.
 //! Never import an external grant's siblings or expose the host path to a job.
 use super::{Object, Workspace, unavailable};
-use crate::{BoundaryRegion, LivePaths, SandboxError, upload::normalized_root};
+use crate::{LivePaths, SandboxError, SnapshotRegion, upload::normalized_root};
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -115,19 +115,24 @@ impl Request {
             drop(g.paths.hold(&g.expected)?);
             view.allowed.as_mut().ok_or_else(denied)?.paths = LivePaths::new(g.expected.to_vec());
         }
-        let region = view
-            .regions()
-            .into_iter()
-            .rev()
-            .find(|r| below(&self.path, &r.path).is_some())
-            .ok_or_else(denied)?;
-        let relative = below(&self.path, &region.path).ok_or_else(denied)?;
+        // Walk the original, lexically admitted path without following links.
+        // Keep it pinned while resolving the frozen set of declarations.
         let pins = relative::pin_directory(&self.path)?;
+        let snapshot = view.snapshot();
+        snapshot.require_complete().map_err(io::Error::other)?;
+        let region = snapshot
+            .regions()
+            .iter()
+            .rev()
+            .find(|r| below(&self.path, &r.root).is_some())
+            .cloned()
+            .ok_or_else(denied)?;
+        let relative = below(&self.path, &region.root).ok_or_else(denied)?;
         let selected = pins.last().ok_or_else(denied)?;
         let grant = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&region.path)?;
+            .open(&region.root)?;
         let root = self.path.canonicalize()?;
         let id = identity(selected)?;
         if identity(&relative::open_directory(&grant, relative)?)? != id
@@ -153,7 +158,7 @@ pub(super) struct External {
     pub root: PathBuf,
     pub id: Object,
     grant: File,
-    region: BoundaryRegion,
+    region: SnapshotRegion,
     generation: Option<Generation>,
     pins: Vec<File>,
 }
@@ -170,7 +175,7 @@ impl External {
         drop(self.hold()?);
         if identity(&relative::open_root(&self.root)?)? != self.id
             || identity(self.pins.last().ok_or_else(denied)?)? != self.id
-            || identity(&relative::open_root(&self.region.path)?)? != identity(&self.grant)?
+            || identity(&relative::open_root(&self.region.root)?)? != identity(&self.grant)?
         {
             return Err(denied());
         }
@@ -188,7 +193,7 @@ impl External {
         // broader declaration must never substitute for the missing pin.
         for dir in &workspace.boundary.thread_read_only {
             if overlap(&self.root, &normalized_root(dir.path())?)?
-                && (self.region.path != dir.path() || self.region.identity != Some(dir.identity()))
+                && (self.region.root != dir.path() || self.region.identity != Some(dir.identity()))
             {
                 return Err(denied());
             }

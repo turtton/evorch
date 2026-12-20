@@ -296,7 +296,7 @@ fn locate_bwrap_on_path(path: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::boundary::{DEFAULT_RO_BINDS, LivePaths, PathAccess, SandboxBoundary};
+    use crate::boundary::{LivePaths, PathAccess, SandboxBoundary, platform_system_regions};
 
     #[test]
     fn relative_and_empty_path_entries_are_frozen_to_absolute_executables() {
@@ -366,7 +366,8 @@ mod tests {
         );
         assert!(!argv.iter().any(|arg| arg == "--tmpfs"));
         assert!(argv.contains(&"--unshare-net".to_owned()));
-        for path in DEFAULT_RO_BINDS {
+        for path in platform_system_regions() {
+            let path = path.to_str().unwrap();
             assert!(
                 argv.windows(3)
                     .any(|args| args == ["--ro-bind-try", path, path])

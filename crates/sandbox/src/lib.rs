@@ -37,8 +37,8 @@ pub mod windows;
 pub use approval::{ApprovalGate, ApprovalOutcome};
 
 pub use boundary::{
-    AllowedRegions, BoundaryRegion, LivePaths, PathAccess, RegionIdentity, SandboxBoundary,
-    ThreadReadDirectory, region_access,
+    AllowedRegions, BoundaryRegion, BoundarySnapshot, LivePaths, PathAccess, RegionIdentity,
+    SandboxBoundary, SnapshotRegion, ThreadReadDirectory,
 };
 pub use bwrap::BwrapSandbox;
 pub use composition::production_sandbox;
