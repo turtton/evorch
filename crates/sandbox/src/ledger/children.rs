@@ -194,7 +194,7 @@ pub(super) fn register(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn record_unconfirmed_launch(inner: &Inner, registered: bool) {
     let mut table = locked(&inner.children);
     let id = ChildId(table.next);

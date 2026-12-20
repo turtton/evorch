@@ -240,7 +240,7 @@ fn classify_winsock_availability_in_a_capability_free_lpac() {
     // Drain the local positive control before observing the isolated calls.
     listener.accept().unwrap();
     let text = fixture::direct(&stage, "network", &args);
-    if text.contains("provider unavailable") {
+    if text.contains("WSAStartup WSASYSCALLFAILURE 10107") {
         eprintln!("WSAStartup returned 10107. No isolated connect result on this host.");
         assert!(!text.contains("access-denied"));
     } else {

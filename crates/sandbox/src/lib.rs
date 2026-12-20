@@ -26,6 +26,8 @@ mod process;
 pub mod scratch;
 pub mod session;
 pub mod upload;
+#[cfg(windows)]
+pub mod windows;
 
 pub use approval::{ApprovalGate, ApprovalOutcome};
 

@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use sandbox::{CommandSpec, Sandbox, WrappedCommand};
+use sandbox::{
+    Sandbox, WrappedCommand,
+    exec::{ShellLaunch, ShellSpec},
+};
 use serde::Deserialize;
 
 use crate::error::ToolError;
@@ -153,7 +156,7 @@ impl Shell {
 
     /// 子プロセスへ追加で渡す環境変数を指定して shell ツールを生成する。
     ///
-    /// `extra_env` は [`CommandSpec::extra_env`] 経由で sandbox の
+    /// `extra_env` は [`sandbox::CommandSpec::extra_env`] 経由で sandbox の
     /// 環境統合に渡される。隔離時は最小環境へ追加し、審査済みホスト実行では
     /// 継承したプロセス環境を上書きする。
     pub fn with_env(sandbox: Arc<dyn Sandbox>, extra_env: Vec<(String, String)>) -> Self {
@@ -480,7 +483,7 @@ impl Shell {
             }
             if command.contains('\0') {
                 return Err(ToolError::InvalidArgs {
-                    detail: "the PowerShell command contains a NUL character".into(),
+                    detail: "the shell command contains a NUL character".into(),
                 });
             }
             let mode = if args.interactive {
@@ -488,9 +491,13 @@ impl Shell {
             } else {
                 "-NonInteractive"
             };
-            format!(
-                "# Windows PowerShell -NoProfile {mode}\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{command}"
-            )
+            if matches!(args.sandbox_access, SandboxAccess::Isolated) {
+                command
+            } else {
+                format!(
+                    "# Windows PowerShell -NoProfile {mode}\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{command}"
+                )
+            }
         };
         let root = self
             .default_cwd
@@ -623,13 +630,8 @@ impl Shell {
                 inherit_env: false,
                 env: Vec::new(),
             };
-            (wrapped, Some(launch.env))
+            (ShellLaunch::Command(wrapped), Some(launch.env))
         } else {
-            #[cfg(unix)]
-            let (program, shell_args) = ("sh".to_string(), vec!["-c".to_string(), command]);
-            #[cfg(windows)]
-            let (program, shell_args) =
-                crate::windows::shell_invocation(command, args.interactive)?;
             #[cfg_attr(
                 dylint_lib = "evorch_lints",
                 allow(
@@ -638,9 +640,9 @@ impl Shell {
                 )
             )]
             let wrapped = sandbox
-                .wrap(CommandSpec {
-                    program,
-                    args: shell_args,
+                .prepare_shell(ShellSpec {
+                    script: command,
+                    interactive: args.interactive,
                     cwd,
                     extra_env: self
                         .extra_env
@@ -666,7 +668,7 @@ impl Shell {
         wrapped.preflight().map_err(|error| {
             // error-boundary: presentation — ToolError detail is the final shell launch failure text
             ToolError::SpawnFailed {
-                command: wrapped.program.clone(),
+                command: wrapped.program().to_owned(),
                 detail: error.to_string(),
             }
         })?;

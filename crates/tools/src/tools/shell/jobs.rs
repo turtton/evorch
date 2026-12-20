@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use event_bus::{Event, EventBus, ToolEvent};
-use sandbox::{Sandbox, WrappedCommand};
+use sandbox::{Sandbox, exec::ShellLaunch};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -97,7 +97,7 @@ pub(super) enum ReturnOn {
 }
 
 pub(super) struct JobLaunch {
-    pub wrapped: WrappedCommand,
+    pub wrapped: ShellLaunch,
     pub interactive: bool,
     pub timeout_ms: Option<u64>,
     pub yield_ms: Option<u64>,
@@ -312,7 +312,7 @@ impl JobRegistry {
                 if jobs.len() >= MAX_RETAINED {
                     let removable = jobs
                         .iter()
-                        .filter(|(_, job)| !job.unobserved() && job.teardown_confirmed())
+                        .filter(|(_, job)| job.can_forget())
                         .map(|(id, _)| id.clone())
                         .min();
                     if let Some(id) = removable {
@@ -367,27 +367,26 @@ impl JobRegistry {
             let worker = Arc::clone(&job);
             // The registry owns cancellation; the task owns the process and reaping.
             admission.spawn_worker("shell-supervisor", async move {
-                let completion = if interactive {
-                    run_pty(&wrapped, &worker, input_rx, cancel_rx, timeout, cpu).await
-                } else {
-                    run_pipe(
-                        &wrapped,
-                        pinned_env.as_ref(),
-                        &worker,
-                        input_rx,
-                        cancel_rx,
-                        timeout,
-                        cpu,
-                    )
-                    .await
+                let completion = match wrapped {
+                    ShellLaunch::Command(command) if interactive => {
+                        run_pty(&command, &worker, input_rx, cancel_rx, timeout, cpu).await
+                    }
+                    wrapped => {
+                        run_pipe(
+                            wrapped,
+                            pinned_env.as_ref(),
+                            &worker,
+                            input_rx,
+                            cancel_rx,
+                            timeout,
+                            cpu,
+                        )
+                        .await
+                    }
                 };
                 match completion {
                     Ok(completion) => {
-                        worker
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .teardown = Teardown::Confirmed;
+                        worker.confirm_teardown();
                         worker.complete(completion);
                     }
                     Err(error) => {
@@ -493,7 +492,7 @@ impl JobRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // An unknown teardown must remain visible to the run's final snapshot.
         // Successful synchronous calls retain their existing immediate removal.
-        if job.teardown_confirmed() {
+        if job.can_forget() {
             jobs.remove(&job.id);
             handles.remove(&job.handle);
         }
@@ -1087,8 +1086,21 @@ impl Job {
         super::spawn_failed(program, error)
     }
 
-    fn teardown_confirmed(&self) -> bool {
-        self.teardown.load(std::sync::atomic::Ordering::Acquire)
+    fn confirm_teardown(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .teardown = Teardown::Confirmed;
+    }
+
+    // A failed preflight can be discarded after observation. Only an actual
+    // teardown proof can mint the receipt on the opaque job identity.
+    fn can_forget(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.observed && state.completion.is_some() && state.teardown != Teardown::Unconfirmed
     }
     fn cancel_now(&self) {
         self.cancel.send_replace(true);

@@ -3,6 +3,10 @@ use super::OwnedCommand;
 #[derive(Clone, Debug)]
 pub struct OwnedGroup(pub(super) crate::process::ProcessGroup);
 impl OwnedGroup {
+    #[cfg(windows)]
+    pub(crate) fn from_isolated(group: windows_security::job::ProcessGroup) -> Self {
+        Self(group)
+    }
     pub fn id(&self) -> Option<u32> {
         self.0.leader().map(|pid| pid.as_raw_nonzero().get() as u32)
     }

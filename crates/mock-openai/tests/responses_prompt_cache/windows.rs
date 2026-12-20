@@ -1,0 +1,137 @@
+//! Exercise the real tool specifications and Windows interpreter between
+//! provider requests, including a denied action and the following turn.
+use super::*;
+use tools::{
+    Tool,
+    tools::{RunJs, Shell, run_js::description},
+};
+
+fn request(messages: Vec<Message>, shell: &Shell) -> ChatRequest {
+    let mut request = chat_request(messages);
+    let js = RunJs::new();
+    let callable = [(shell.name().to_owned(), shell.schema())];
+    let mut shell_description = shell.description().to_owned();
+    shell_description.push_str(description::SHELL_HINT);
+    request.tools = [
+        (shell as &dyn Tool, shell_description),
+        (
+            &js as &dyn Tool,
+            description::render(&callable, &Default::default()),
+        ),
+    ]
+    .into_iter()
+    .map(|(tool, description)| providers::ToolSpec {
+        description_overridden: false,
+        codex_nullable_closed_v1: false,
+        name: tool.name().into(),
+        description,
+        input_schema: tool.schema(),
+    })
+    .collect();
+    request
+}
+
+#[tokio::test]
+async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
+    let root = tempfile::tempdir().unwrap();
+    tools::set_shell_job_handle_dir(root.path().join("handles")).unwrap();
+    let project = root.path().join("work");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("marker.txt"), "stable-input").unwrap();
+    let ledger = sandbox::SpawnLedger::new();
+    let policy =
+        sandbox::platform_owned(sandbox::BwrapConfig::new(project.clone()), &ledger).unwrap();
+    let shell = Shell::new(policy)
+        .with_default_cwd(project.clone())
+        .with_spawn_ledger(ledger.clone());
+    let server = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
+        ScriptedResponse::tool_call(
+            "resp-1",
+            "m",
+            0,
+            "call-1",
+            "shell",
+            [r#"{"command":"echo other>>marker.txt"}"#],
+        ),
+        ScriptedResponse::tool_call(
+            "resp-2",
+            "m",
+            0,
+            "call-2",
+            "shell",
+            [r#"{"command":"type marker.txt"}"#],
+        ),
+        ScriptedResponse::text_stream("resp-3", "m", ["Done."]),
+    ]);
+    let client = OpenAiClient::new(OpenAiConfig {
+        base_url: server.base_url(),
+        ..Default::default()
+    })
+    .unwrap();
+    let auth = ProviderAuth::new("fixture");
+    let mut messages = vec![Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "Read marker.txt through the isolated shell.".into(),
+        }],
+    }];
+    let mut previous = 0;
+    for step in 0..3 {
+        let response = client
+            .send(&auth, &request(messages.clone(), &shell))
+            .await
+            .unwrap();
+        assert_eq!(response.usage.cache_read_tokens, previous);
+        assert!(response.usage.input_tokens > previous);
+        previous = response.usage.input_tokens;
+        if step == 2 {
+            assert_eq!(response.finish_reason, FinishReason::Stop);
+            break;
+        }
+        let [ContentBlock::ToolUse { id, name, input }] = response.message.content.as_slice()
+        else {
+            panic!("expected a shell tool call")
+        };
+        assert_eq!(name, "shell");
+        let result = shell.execute(input.clone()).await.unwrap();
+        assert_eq!(result.is_error, step == 0, "{}", result.content);
+        if step == 1 {
+            assert!(result.content.contains("stable-input"));
+        }
+        let tool_result = ContentBlock::ToolResult {
+            tool_call_id: id.clone(),
+            content: vec![providers::ToolResultContent::Text {
+                text: result.content,
+            }],
+            is_error: result.is_error,
+        };
+        messages.push(response.message);
+        messages.push(Message {
+            role: Role::User,
+            content: vec![tool_result],
+        });
+    }
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::Codex, &pair[0].body, &pair[1].body).unwrap();
+    }
+    let tools = &requests[0].body["tools"];
+    assert!(
+        tools[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("cmd.exe")
+    );
+    assert!(tools[1]["description"].as_str().unwrap().contains("dir /b"));
+    assert!(
+        requests[2].body["input"]
+            .to_string()
+            .contains("stable-input")
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("marker.txt")).unwrap(),
+        "stable-input"
+    );
+    assert_eq!(ledger.child_stats().reaped, 2);
+}

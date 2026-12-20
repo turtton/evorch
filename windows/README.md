@@ -108,9 +108,23 @@ cargo build --locked --release -p evorch-renderer --lib
 
 ## Current limitations
 
-* Agent shell commands default to isolated mode. Isolated and network-only
-  agent commands fail closed. This also applies to shell requests from
-  JavaScript. Job Objects only manage process lifetime.
+* The default isolated shell accepts one line of Windows `cmd.exe`
+  builtins, including `dir`, `type` and `set`. This also applies to
+  `tools.shell` in JavaScript. For example, run `type README.md` from the
+  project root. A command can redirect temporary output to
+  `"%EVORCH_SCRATCH%\result.txt"`. This directory is private to one job.
+  Use the file tools to edit project files.
+* Isolation requires a local fixed NTFS volume and a registered, zero-capability
+  Less Privileged AppContainer with a fresh identity for each job. The launcher
+  verifies the token, child restriction and Job membership before resuming
+  the interpreter. Job Objects manage process lifetime. Isolation refuses
+  external commands, child processes, shell pipelines, interactive terminals
+  and network-only requests. The interpreter reads a snapshot of the selected
+  workspace. Additional allowed directories and host caches are not mounted.
+  The snapshot is bounded to 32,768 entries, 512 MiB and 64 levels. Reparse
+  points, hard-linked files, named data streams and changing inputs fail
+  validation. Instances with a protected directory inside the project or
+  with extra tool environment overrides cannot start isolated commands.
 * Explicit host shell requests use Windows PowerShell without a profile.
   They require a justification and follow the same escalation settings as
   Linux, including separate decisions for stdin. The default is automatic

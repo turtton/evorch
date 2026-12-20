@@ -173,7 +173,7 @@ fn check_overlap(parent: &Path, regions: &[BoundaryRegion]) -> io::Result<()> {
 
 // Also account for a bind not yet present (such as the reserved directory
 // itself before the first upload). Resolve aliases in its existing ancestors.
-fn normalized_root(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn normalized_root(path: &Path) -> io::Result<PathBuf> {
     let mut missing = Vec::new();
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {

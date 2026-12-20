@@ -250,7 +250,11 @@ pub fn launch_cleanup_unconfirmed(error: &io::Error) -> bool {
                 source.is::<process_guard::LaunchCleanupUnconfirmed>()
                     || source.is::<crate::cpu_budget::linux::ManagerCleanupUnconfirmed>()
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(windows)]
+            {
+                source.is::<crate::windows::Unconfirmed>()
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
             {
                 false
             }

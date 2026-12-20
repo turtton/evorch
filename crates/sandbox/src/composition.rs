@@ -3,7 +3,7 @@
 //! ADR 0021 の方針に基づき、このモジュールは fail-closed として振る舞います。
 //! bwrap の検出に失敗した場合はその場で呼び出し元へエラーを伝播し、
 //! サンドボックスなしでの実行へのフォールバックは一切行いません。
-//! Unix uses bubblewrap. Windows currently refuses every sandboxed command at wrap time.
+//! Windows accepts scripts through a restricted session. Generic command wrapping stays disabled.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -44,26 +44,17 @@ fn platform(
 
 #[cfg(windows)]
 fn platform(
-    _: BwrapConfig,
+    config: BwrapConfig,
     ledger: Option<&crate::SpawnLedger>,
 ) -> Result<Arc<dyn Sandbox>, SandboxError> {
     let _admission =
         crate::SpawnLedger::admit_optional(ledger).map_err(|e| SandboxError::BwrapUnavailable {
             detail: e.to_string(),
         })?;
-    // Keep non-command features available without granting any execution right.
-    // A Job Object bounds child lifetime only. Filesystem and network isolation
-    // must be established before this implementation can return a command.
-    struct DisabledCommands;
-    impl Sandbox for DisabledCommands {
-        fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, SandboxError> {
-            Err(SandboxError::BwrapUnavailable {
-                detail: "Windows shell isolation is unavailable. Sandboxed commands are disabled."
-                    .into(),
-            })
-        }
-    }
-    Ok(Arc::new(DisabledCommands))
+    Ok(Arc::new(crate::windows::WindowsSandbox::new(
+        config.boundary(),
+        ledger,
+    )))
 }
 
 /// ADR 0021 の承認済みエスカレーション例外として非隔離経路を構築します。

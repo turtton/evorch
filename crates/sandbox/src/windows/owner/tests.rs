@@ -1,0 +1,145 @@
+use super::*;
+use crate::{
+    BwrapConfig, Sandbox,
+    exec::{ShellLaunch, ShellSpec},
+};
+
+#[tokio::test]
+async fn an_unconfirmed_launch_before_registration_remains_sticky() {
+    let ledger = SpawnLedger::new();
+    let Err(error) = confirm_retirement(&ledger, None, Err(io::ErrorKind::TimedOut.into())) else {
+        panic!("unexpected proof")
+    };
+    assert!(crate::owned::launch_cleanup_unconfirmed(&error));
+    assert_eq!(ledger.child_stats().unconfirmed, 1);
+    assert!(ledger.reap_all_children().await.is_err());
+}
+
+fn plan(sandbox: &dyn Sandbox) -> IsolatedShell {
+    let spec = ShellSpec {
+        script: "set /p value=".into(),
+        interactive: false,
+        cwd: None,
+        extra_env: vec![],
+    };
+    let ShellLaunch::Isolated(shell) = sandbox.prepare_shell(spec).unwrap() else {
+        panic!("expected restricted plan")
+    };
+    shell
+}
+
+#[tokio::test]
+async fn cancellation_ownership_deadline_and_fence_precede_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = SpawnLedger::new();
+    let sandbox = crate::platform_owned(BwrapConfig::new(dir.path().to_owned()), &ledger).unwrap();
+    let (stop, cancel) = watch::channel(false);
+    let spawn = |owner: SpawnLedger, deadline| {
+        let shell = plan(sandbox.as_ref());
+        let cancel = cancel.clone();
+        async move { shell.spawn(Some(&owner), cancel, deadline, false).await }
+    };
+    assert!(spawn(SpawnLedger::new(), None).await.is_err());
+    assert!(spawn(ledger.clone(), Some(Instant::now())).await.is_err());
+    stop.send_replace(true);
+    assert!(spawn(ledger.clone(), None).await.is_err());
+    stop.send_replace(false);
+    ledger.close_fence();
+    assert!(spawn(ledger.clone(), None).await.is_err());
+    ledger.join_workers().await.unwrap();
+    assert_eq!(ledger.child_stats().registered, 0);
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
+}
+
+#[tokio::test]
+async fn abandoned_pipes_are_reaped_before_join_and_a_replacement_root_is_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let ledger = SpawnLedger::new();
+    let sandbox = crate::platform_owned(BwrapConfig::new(project.clone()), &ledger).unwrap();
+    let (_stop, cancel) = watch::channel(false);
+    let child = plan(sandbox.as_ref())
+        .spawn(Some(&ledger), cancel.clone(), None, false)
+        .await
+        .unwrap();
+    let group = child.group().clone();
+    drop(child);
+    tokio::time::timeout(Duration::from_secs(20), ledger.reap_all_children())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.id(), None);
+    std::fs::rename(&project, dir.path().join("old")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    assert!(
+        plan(sandbox.as_ref())
+            .spawn(Some(&ledger), cancel, None, false)
+            .await
+            .is_err()
+    );
+    ledger.close_fence();
+    ledger.join_workers().await.unwrap();
+    assert_eq!(ledger.child_stats().registered, 1);
+    assert_eq!(ledger.child_stats().reaped, 1);
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
+}
+
+#[tokio::test]
+async fn terminal_and_abandoned_starts_join_only_their_own_threads() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = SpawnLedger::new();
+    let sandbox = crate::platform_owned(BwrapConfig::new(dir.path().to_owned()), &ledger).unwrap();
+    let (_stop, cancel) = watch::channel(false);
+    let (finished, long_lived) = oneshot::channel::<()>();
+    ledger.admit().unwrap().spawn_worker("resident", async {
+        let _ = long_lived.await;
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for _ in 0..3 {
+            let mut script = plan(sandbox.as_ref());
+            script.script = "echo ready".into();
+            let mut child = script
+                .spawn(Some(&ledger), cancel.clone(), None, true)
+                .await
+                .unwrap();
+            let mut out = String::new();
+            child
+                .take_stdout()
+                .unwrap()
+                .read_to_string(&mut out)
+                .await
+                .unwrap();
+            assert!(child.wait().await.unwrap().success());
+            assert!(child.retirement_confirmed());
+            assert_eq!(out.trim(), "ready");
+            assert!(
+                plan(sandbox.as_ref())
+                    .spawn(Some(&ledger), cancel.clone(), Some(Instant::now()), false)
+                    .await
+                    .is_err()
+            );
+            let child = plan(sandbox.as_ref())
+                .spawn(Some(&ledger), cancel.clone(), None, false)
+                .await
+                .unwrap();
+            drop(child);
+            let mut activity = ledger.watch_workers();
+            while ledger
+                .workers()
+                .iter()
+                .any(|worker| worker.name.starts_with("windows-isolation"))
+            {
+                activity.changed().await.unwrap();
+            }
+            assert_eq!(ledger.workers().len(), 1);
+        }
+    })
+    .await
+    .unwrap();
+    finished.send(()).unwrap();
+    ledger.close_fence();
+    ledger.join_workers().await.unwrap();
+    assert_eq!(ledger.child_stats().reaped, 6);
+}

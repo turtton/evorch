@@ -27,24 +27,3 @@ pub(crate) fn temporary(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
 }
 
 pub(crate) use windows_security::publish;
-
-/// Use the OS directory, never a project file or an executable found through
-/// PATH. The caller has already applied the shell access gate. The resulting
-/// command still goes through Sandbox::wrap and the shared owned-job path.
-pub(crate) fn shell_invocation(
-    script: String,
-    interactive: bool,
-) -> Result<(String, Vec<String>), crate::ToolError> {
-    let failure = || crate::ToolError::SpawnFailed {
-        command: "Windows PowerShell".into(),
-        detail: "cannot verify the installed Windows PowerShell executable".into(),
-    };
-    let path = windows_security::system_powershell().map_err(|_| failure())?;
-    let program = path.to_str().ok_or_else(failure)?.to_owned();
-    let mut args = vec!["-NoLogo".into(), "-NoProfile".into()];
-    if !interactive {
-        args.push("-NonInteractive".into());
-    }
-    args.extend(["-Command".into(), script]);
-    Ok((program, args))
-}

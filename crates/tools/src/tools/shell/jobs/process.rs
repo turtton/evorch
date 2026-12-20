@@ -3,16 +3,41 @@ use super::super::io_failed;
 use super::{Completion, Input, Job, JobGroup};
 use crate::ToolError;
 use crate::tools::shell_escalation::PinnedEnv;
-use sandbox::WrappedCommand;
 use sandbox::ledger::ChildKind;
 use sandbox::owned::{OwnedChild, OwnedGroup, OwnedPtyChild};
+use sandbox::{WrappedCommand, exec::ShellLaunch};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+// A distinct launch contract, shared pipe, input and completion semantics.
+enum PipeChild {
+    Command(OwnedChild),
+    #[cfg(windows)]
+    Isolated(sandbox::windows::Child),
+}
+
+impl PipeChild {
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Command(child) => child.wait().await,
+            #[cfg(windows)]
+            Self::Isolated(child) => child.wait().await,
+        }
+    }
+
+    async fn kill_and_wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Command(child) => child.kill_and_wait().await,
+            #[cfg(windows)]
+            Self::Isolated(child) => child.kill_and_wait().await,
+        }
+    }
+}
+
 pub(super) async fn run_pipe(
-    wrapped: &WrappedCommand,
+    wrapped: ShellLaunch,
     pinned_env: Option<&PinnedEnv>,
     job: &Arc<Job>,
     mut input: mpsc::Receiver<Input>,
@@ -28,39 +53,96 @@ pub(super) async fn run_pipe(
             error: None,
         });
     }
-    let mut command = wrapped.to_owned_command();
-    if let Some(env) = pinned_env {
-        env.apply(&mut command);
-    }
-    command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .stdin(if job.synchronous {
-            std::process::Stdio::null()
-        } else {
-            std::process::Stdio::piped()
-        });
-    // Dropping this future mid-launch leaves the child to its owner's Drop,
-    // which kills and reaps its group.
-    let mut child = OwnedChild::spawn_blocking_with_cpu(
-        job.ledger.clone(),
-        ChildKind::ShellJob,
-        Some("shell-pipe".to_owned()),
-        command,
-        cpu,
-    )
-    .await
-    .map_err(|error| job.launch_failed(&wrapped.program, error))?;
-    job.register_process(Some(JobGroup::Owned(child.group().clone())));
+    let (mut child, remaining) = match wrapped {
+        ShellLaunch::Command(wrapped) => {
+            let mut command = wrapped.to_owned_command();
+            if let Some(env) = pinned_env {
+                env.apply(&mut command);
+            }
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .stdin(if job.synchronous {
+                    std::process::Stdio::null()
+                } else {
+                    std::process::Stdio::piped()
+                });
+            // Dropping this future mid-launch leaves the child to its owner's Drop,
+            // which kills and reaps its group.
+            let child = OwnedChild::spawn_blocking_with_cpu(
+                job.ledger.clone(),
+                ChildKind::ShellJob,
+                Some("shell-pipe".to_owned()),
+                command,
+                cpu,
+            )
+            .await
+            .map_err(|error| job.launch_failed(&wrapped.program, error))?;
+
+            (PipeChild::Command(child), timeout)
+        }
+        #[cfg(windows)]
+        ShellLaunch::Isolated(plan) => {
+            if pinned_env.is_some() {
+                return Err(io_failed(
+                    "isolated shells cannot inherit an approved host environment",
+                ));
+            }
+            // Preparation (including the snapshot) counts against this
+            // launch's single timeout. Its worker waits through retirement.
+            let end = timeout.map(|value| std::time::Instant::now() + value);
+            let launched = plan
+                .spawn(job.ledger.as_ref(), cancel.clone(), end, job.synchronous)
+                .await;
+            let child = match launched {
+                Ok(child) => child,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::Interrupted && *cancel.borrow() =>
+                {
+                    return Ok(Completion {
+                        status: "cancelled",
+                        exit_code: None,
+                        error: None,
+                    });
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::TimedOut
+                        && end.is_some_and(|at| at <= std::time::Instant::now()) =>
+                {
+                    return Ok(Completion {
+                        status: "timed_out",
+                        exit_code: None,
+                        error: Some("timeout preparing the isolated command".into()),
+                    });
+                }
+                Err(error) => return Err(job.launch_failed("cmd.exe (isolated)", error)),
+            };
+            (
+                PipeChild::Isolated(child),
+                end.map(|at| at.saturating_duration_since(std::time::Instant::now())),
+            )
+        }
+    };
+    let (group, mut stdin, stdout, stderr) = match &mut child {
+        PipeChild::Command(child) => (
+            child.group().clone(),
+            child.take_stdin(),
+            child.take_stdout(),
+            child.take_stderr(),
+        ),
+        #[cfg(windows)]
+        PipeChild::Isolated(child) => (
+            child.group().clone(),
+            child.take_stdin(),
+            child.take_stdout(),
+            child.take_stderr(),
+        ),
+    };
+    job.register_process(Some(JobGroup::Owned(group)));
     let result = async {
-        let mut stdout = child
-            .take_stdout()
-            .ok_or_else(|| io_failed("missing stdout"))?;
-        let mut stderr = child
-            .take_stderr()
-            .ok_or_else(|| io_failed("missing stderr"))?;
-        let mut stdin = child.take_stdin();
-        let timer = deadline(timeout);
+        let mut stdout = stdout.ok_or_else(|| io_failed("missing stdout"))?;
+        let mut stderr = stderr.ok_or_else(|| io_failed("missing stderr"))?;
+        let timer = deadline(remaining);
         tokio::pin!(timer);
         let mut out = [0u8; 8192];
         let mut err = [0u8; 8192];
@@ -104,7 +186,16 @@ pub(super) async fn run_pipe(
             error: None,
         })
     }.await;
-    child.kill_and_wait().await.map_err(io_failed)?;
+    let reaped = child.kill_and_wait().await;
+    #[cfg(windows)]
+    if let PipeChild::Isolated(child) = &child
+        && child.retirement_confirmed()
+    {
+        // Report any file cleanup error without stranding the run's drain.
+        job.confirm_teardown();
+        job.mark_exited();
+    }
+    reaped.map_err(io_failed)?;
     job.mark_exited();
     result
 }

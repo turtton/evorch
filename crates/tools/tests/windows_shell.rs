@@ -36,7 +36,7 @@ impl ShellEscalationGate for Review {
 }
 
 #[tokio::test]
-async fn only_explicit_approved_host_scripts_run_and_they_use_the_reviewed_text() {
+async fn isolated_pipes_and_approved_host_scripts_have_distinct_authority() {
     let root = tempfile::tempdir().unwrap();
     tools::set_shell_job_handle_dir(root.path().join("handles")).unwrap();
     let project = root.path().join("試行 with spaces");
@@ -181,6 +181,7 @@ Write-Output"#;
         std::fs::read_to_string(project.join("input")).unwrap(),
         "approved line"
     );
+    isolated_pipes(&shell, &ledger, &project, &review).await;
     let commands = review.0.lock().unwrap();
     let last = commands.len() - 1;
     assert!(commands[last - 2].starts_with("# Windows PowerShell -NoProfile (interactive ConPTY)"));
@@ -191,4 +192,164 @@ Write-Output"#;
     let stats = ledger.child_stats();
     assert_eq!(stats.registered, stats.reaped);
     assert_eq!(stats.unconfirmed, 0);
+}
+
+async fn isolated_pipes(
+    shell: &Shell,
+    ledger: &SpawnLedger,
+    project: &std::path::Path,
+    review: &Review,
+) {
+    use std::fs;
+    let approvals = review.0.lock().unwrap().len();
+    let calls = ledger.child_stats().registered;
+    let subdir = project.join("日本語");
+    fs::create_dir(&subdir).unwrap();
+    fs::write(subdir.join("source.txt"), "隔離した読み取り").unwrap();
+    let outside = project.parent().unwrap().join("private.txt");
+    fs::write(&outside, "outside-secret").unwrap();
+    let result = shell.execute(json!({
+        "command":r#"type source.txt && echo scratch>"%EVORCH_SCRATCH%\test.txt" && type "%EVORCH_SCRATCH%\test.txt""#,
+        "cwd":"日本語"
+    })).await.unwrap();
+    assert!(
+        !result.is_error
+            && result.content.contains("隔離した読み取り")
+            && result.content.contains("scratch"),
+        "{}",
+        result.content
+    );
+    assert!(!subdir.join("test.txt").exists());
+    for command in [
+        format!(r#"type "{}""#, outside.display()),
+        r#"echo altered>>"日本語\source.txt""#.to_owned(),
+        r#""%ComSpec%" /D /C echo unexpected-success"#.to_owned(),
+    ] {
+        let denied = shell.execute(json!({"command":command})).await.unwrap();
+        assert!(
+            denied.is_error
+                && !denied.content.contains("outside-secret")
+                && !denied.content.contains("unexpected-success"),
+            "{}",
+            denied.content
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(subdir.join("source.txt")).unwrap(),
+        "隔離した読み取り"
+    );
+    let rejected = shell
+        .execute(json!({"command":"echo refused", "cwd":project.parent().unwrap()}))
+        .await;
+    assert!(rejected.is_err());
+
+    let start = shell
+        .execute(json!({"command":"set /p value=&&set value","yield_ms":0}))
+        .await
+        .unwrap();
+    let id = &start.detail.as_ref().unwrap()["shell_job"]["job_id"];
+    let sent = shell
+        .execute(json!({"action":"stdin","job_id":id, "input":"hello-stdin\r\n","yield_ms":0}))
+        .await
+        .unwrap();
+    assert!(!sent.is_error, "{}", sent.content);
+    let done = shell
+        .execute(json!({"action":"poll","job_id":id, "cursor":0,"yield_ms":20000}))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.detail.as_ref().unwrap()["shell_job"]["status"],
+        "completed",
+        "{}",
+        done.content
+    );
+    assert!(
+        done.content.contains("value=hello-stdin"),
+        "{}",
+        done.content
+    );
+
+    let timed = shell
+        .execute(json!({"command":"set /p input=", "yield_ms":10000,"timeout_ms":500}))
+        .await
+        .unwrap();
+    assert_eq!(
+        timed.detail.as_ref().unwrap()["shell_job"]["status"],
+        "timed_out",
+        "{}",
+        timed.content
+    );
+    let pending = shell
+        .execute(json!({"command":"set /p input=", "yield_ms":0}))
+        .await
+        .unwrap();
+    let id = &pending.detail.as_ref().unwrap()["shell_job"]["job_id"];
+    let stopped = shell
+        .execute(json!({"action":"stop","job_id":id, "yield_ms":10000}))
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped.detail.as_ref().unwrap()["shell_job"]["status"],
+        "cancelled",
+        "{}",
+        stopped.content
+    );
+    // A refused snapshot is a terminal pre-launch failure. More refusals
+    // than the registry capacity must not permanently disable the tool.
+    let alias = project.join("linked-input");
+    fs::hard_link(&outside, &alias).unwrap();
+    for _ in 0..35 {
+        let result = shell.execute(json!({"command":"echo unavailable"})).await;
+        assert!(
+            matches!(result, Err(tools::ToolError::SpawnFailed { .. })),
+            "{result:?}"
+        );
+    }
+    fs::remove_file(alias).unwrap();
+    cleanup_failure_retains_a_drainable_receipt(shell).await;
+    shell.drain_shell_jobs("").await.unwrap();
+    assert_eq!(review.0.lock().unwrap().len(), approvals);
+    assert!(ledger.child_stats().registered >= calls + 5);
+}
+
+async fn cleanup_failure_retains_a_drainable_receipt(shell: &Shell) {
+    let start = shell
+        .execute(json!({
+            "command": "echo stage=%EVORCH_SCRATCH%&&set /p wait=",
+            "yield_ms":0, "timeout_ms":30000,
+        }))
+        .await
+        .unwrap();
+    let id = &start.detail.as_ref().unwrap()["shell_job"]["job_id"];
+    let ready = shell
+        .execute(json!({
+            "action":"poll","job_id":id, "return_on":"output", "cursor":0,"max_wait_ms":15000,
+        }))
+        .await
+        .unwrap();
+    let stage = ready
+        .content
+        .lines()
+        .find_map(|line| line.strip_prefix("stage="))
+        .unwrap_or_else(|| panic!("{}", ready.content));
+    let path = std::path::Path::new(stage);
+    assert!(path.ends_with("scratch"));
+    // Hold a directory handle without delete sharing until cleanup has
+    // reported failure. This touches only this job's test directory.
+    let pin = windows_security::relative::open_root(path).unwrap();
+    shell
+        .execute(json!({"action":"stdin","job_id":id,"input":"done\r\n","yield_ms":0}))
+        .await
+        .unwrap();
+    let result = shell
+        .execute(json!({"action":"poll","job_id":id,"cursor":0,"max_wait_ms":15000}))
+        .await
+        .unwrap();
+    assert!(
+        result.is_error && result.content.contains("Windows sandbox cleanup failed"),
+        "{}",
+        result.content
+    );
+    drop(pin);
+    shell.drain_shell_jobs("").await.unwrap();
 }

@@ -210,7 +210,12 @@ impl SpawnLedger {
         self.inner.fenced.load(Ordering::Acquire)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn record_unconfirmed_unmanaged_cleanup(&self) {
         children::record_unconfirmed_launch(&self.inner, false);
     }

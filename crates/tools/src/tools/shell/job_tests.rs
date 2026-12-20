@@ -1115,13 +1115,13 @@ async fn a_line_of_64_kib_or_more_is_replaced_in_the_live_output() {
 async fn a_pinned_environment_cannot_start_an_interactive_job() {
     let registry = jobs::JobRegistry::default();
     let launch = jobs::JobLaunch {
-        wrapped: WrappedCommand {
+        wrapped: sandbox::exec::ShellLaunch::Command(WrappedCommand {
             program: "/bin/sh".into(),
             args: vec![],
             cwd: None,
             inherit_env: false,
             env: vec![],
-        },
+        }),
         interactive: true,
         timeout_ms: None,
         yield_ms: Some(1000),

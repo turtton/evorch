@@ -267,15 +267,15 @@ fn child() {
         "temp" => super::controls::check_temp(&temp, Path::new(args.next().unwrap())),
         "network" => {
             use windows_sys::Win32::Networking::WinSock::{
-                WSACleanup, WSADATA, WSAEPROVIDERFAILEDINIT, WSAStartup,
+                WSACleanup, WSADATA, WSASYSCALLFAILURE, WSAStartup,
             };
             let mut data = WSADATA::default();
             // SAFETY: writable WSADATA, requesting the same version Rust uses.
             let status = unsafe { WSAStartup(0x0202, &mut data) };
-            if status == WSAEPROVIDERFAILEDINIT {
+            if status == WSASYSCALLFAILURE {
                 // std::net asserts successful WSAStartup. Explicitly distinguish
-                // lack of a provider from evidence of a denied connection.
-                println!("provider unavailable");
+                // initialization failure from a denied connection.
+                println!("WSAStartup WSASYSCALLFAILURE {status}");
             } else {
                 assert_eq!(status, 0, "WSAStartup");
                 for endpoint in args {

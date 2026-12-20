@@ -130,9 +130,78 @@ impl WrappedCommand {
     }
 }
 
+/// Shell text stays distinct from an arbitrary program and argv. An
+/// isolation backend can accept scripts without granting raw command access.
+pub struct ShellSpec {
+    pub script: String,
+    pub interactive: bool,
+    pub cwd: Option<PathBuf>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+/// A prepared command is consumed exactly once by its job supervisor.
+pub enum ShellLaunch {
+    Command(WrappedCommand),
+    #[cfg(windows)]
+    Isolated(crate::windows::IsolatedShell),
+}
+
+impl ShellLaunch {
+    pub fn preflight(&self) -> Result<(), SandboxError> {
+        match self {
+            Self::Command(command) => command.preflight(),
+            #[cfg(windows)]
+            Self::Isolated(_) => Ok(()), // Checked against the pinned snapshot on the owner thread.
+        }
+    }
+
+    pub fn program(&self) -> &str {
+        match self {
+            Self::Command(command) => &command.program,
+            #[cfg(windows)]
+            Self::Isolated(_) => "cmd.exe (isolated)",
+        }
+    }
+}
+/// Use the OS directory, never a project file or an executable found through
+/// PATH. The caller has already applied the shell access gate. The resulting
+/// command still goes through Sandbox::wrap and the shared owned-job path.
+#[cfg(windows)]
+fn shell_invocation(
+    script: String,
+    interactive: bool,
+) -> Result<(String, Vec<String>), SandboxError> {
+    let failure = || SandboxError::BwrapUnavailable {
+        detail: "cannot verify the installed Windows PowerShell executable".into(),
+    };
+    let path = windows_security::system_powershell().map_err(|_| failure())?;
+    let program = path.to_str().ok_or_else(failure)?.to_owned();
+    let mut args = vec!["-NoLogo".into(), "-NoProfile".into()];
+    if !interactive {
+        args.push("-NonInteractive".into());
+    }
+    args.extend(["-Command".into(), script]);
+    Ok((program, args))
+}
+
 /// コマンドを実行環境へ包む境界。
 pub trait Sandbox: Send + Sync {
     fn wrap(&self, spec: CommandSpec) -> Result<WrappedCommand, SandboxError>;
+
+    /// The default backend uses the existing wrapped command path.
+    fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
+        #[cfg(unix)]
+        let (program, args) = ("sh".to_owned(), vec!["-c".to_owned(), spec.script]);
+        #[cfg(windows)]
+        let (program, args) = shell_invocation(spec.script, spec.interactive)?;
+        self.wrap(CommandSpec {
+            program,
+            args,
+            cwd: spec.cwd,
+            extra_env: spec.extra_env,
+        })
+        .map(ShellLaunch::Command)
+    }
 
     /// Return the same filesystem sandbox with access to the host network.
     /// Unsupported implementations fail closed instead of removing isolation.

@@ -41,6 +41,13 @@ impl crate::Sandbox for PlannedBwrap {
     fn wrap(&self, spec: crate::CommandSpec) -> Result<crate::WrappedCommand, SandboxError> {
         self.active()?.wrap(spec)
     }
+    fn prepare_shell(
+        &self,
+        spec: crate::exec::ShellSpec,
+    ) -> Result<crate::exec::ShellLaunch, SandboxError> {
+        self.active()?.prepare_shell(spec)
+    }
+
     fn with_network_access(&self) -> Result<Arc<dyn crate::Sandbox>, SandboxError> {
         self.active()?.with_network_access()
     }

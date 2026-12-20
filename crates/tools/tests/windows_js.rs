@@ -139,3 +139,91 @@ async fn verified_worker_runs_without_host_capabilities_and_reaps_on_drop() {
     assert_eq!(stats.reaped, 5);
     assert_eq!(stats.unconfirmed, 0);
 }
+
+// The real interpreter issues a tool call, the test host routes it to the
+// production shell, and the ordinary result normalizer returns it to JS.
+mod isolated {
+    use super::*;
+    use tools::{
+        Tool, ToolExecutionContext,
+        tools::{
+            RunJs, Shell,
+            run_js::{ChildCall, ChildOutcome, RunJsHost, normalize::normalize},
+        },
+    };
+
+    struct Host(Shell);
+    impl std::fmt::Debug for Host {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("isolated shell")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RunJsHost for Host {
+        fn settings(&self) -> config::RunJsConfig {
+            config::RunJsConfig::default()
+        }
+        fn tool_names(&self) -> Vec<String> {
+            vec!["shell".into()]
+        }
+        fn shares_wave(&self, _: &str) -> bool {
+            false
+        }
+        async fn call(&self, call: ChildCall) -> ChildOutcome {
+            assert_eq!(call.name, "shell");
+            assert_eq!(call.args, json!({"command":"type input.txt"}));
+            let result = self.0.execute(call.args.clone()).await.unwrap();
+            ChildOutcome {
+                result: Ok(normalize("shell", &call.args, &result).into_value()),
+                is_error: result.is_error,
+                paths: vec![],
+                written: vec![],
+                failure: None,
+                warning: None,
+            }
+        }
+        async fn drain_children(&self, _: &str) -> Result<(), String> {
+            self.0.drain_shell_jobs("").await.map_err(|e| e.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn packaged_worker_can_read_a_project_through_the_isolated_shell() {
+        if std::env::var_os("EVORCH_TEST_JS_REQUIRED").is_none() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        tools::set_shell_job_handle_dir(root.path().join("handles")).unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("input.txt"), "isolated-result").unwrap();
+        let ledger = SpawnLedger::new();
+        let policy =
+            sandbox::platform_owned(sandbox::BwrapConfig::new(project.clone()), &ledger).unwrap();
+        let shell = Shell::new(policy)
+            .with_spawn_ledger(ledger.clone())
+            .with_default_cwd(project);
+        let js = RunJs::new();
+        js.set_spawn_ledger(ledger.clone());
+        let ctx = ToolExecutionContext {
+            run_id: "test".into(),
+            call_id: Some("parent".into()),
+            run_js_host: Some(Arc::new(Host(shell))),
+            ..Default::default()
+        };
+        let result = js.execute_with_context(&ctx,json!({
+            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); return v.text.trim().toUpperCase();",
+            "timeout_ms":30000,
+        })).await.unwrap();
+        assert!(
+            !result.is_error && result.content.contains("ISOLATED-RESULT"),
+            "{}",
+            result.content
+        );
+        let stats = ledger.child_stats();
+        assert_eq!(stats.registered, 2);
+        assert_eq!(stats.reaped, 2);
+        assert_eq!(stats.unconfirmed, 0);
+    }
+}

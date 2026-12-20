@@ -1,0 +1,153 @@
+//! Only the fixed interpreter accepts shell scripts. The generic command,
+//! network and PTY interfaces cannot carry the isolation contract.
+use crate::{
+    CommandSpec, Sandbox, SandboxBoundary, SandboxError, SpawnLedger, WrappedCommand,
+    exec::{ShellLaunch, ShellSpec},
+};
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+use windows_security::{identity, overlap, relative};
+
+mod owner;
+pub use owner::Child;
+pub(crate) use owner::Unconfirmed;
+
+type Object = (u64, u64);
+
+pub(crate) struct WindowsSandbox {
+    workspace: Result<Arc<Workspace>, String>,
+    ledger: Option<SpawnLedger>,
+}
+
+#[derive(Debug)]
+struct Workspace {
+    configured: PathBuf,
+    root: PathBuf,
+    id: Object,
+    protected: Vec<PathBuf>,
+}
+
+/// A single-use request. There is deliberately no conversion to a raw
+/// command, mutable environment, or unregistered token.
+#[derive(Debug)]
+pub struct IsolatedShell {
+    workspace: Arc<Workspace>,
+    ledger: Option<SpawnLedger>,
+    cwd: PathBuf,
+    script: String,
+}
+
+fn unavailable(detail: impl Into<String>) -> SandboxError {
+    SandboxError::BwrapUnavailable {
+        detail: detail.into(),
+    }
+}
+
+impl WindowsSandbox {
+    pub(crate) fn new(boundary: &SandboxBoundary, ledger: Option<&SpawnLedger>) -> Self {
+        // Keep non-command tools available if the project is on an unsupported
+        // volume. Never authorize a later directory that appeared at this path.
+        Self {
+            workspace: Workspace::capture(boundary)
+                .map(Arc::new)
+                .map_err(|e| format!("Cannot bind the Windows sandbox to this workspace: {e}")),
+            ledger: ledger.cloned(),
+        }
+    }
+}
+
+impl Workspace {
+    fn capture(boundary: &SandboxBoundary) -> io::Result<Self> {
+        let configured = boundary.workspace_root().to_owned();
+        let file = relative::open_root(&configured)?;
+        let id = identity(&file)?;
+        let root = configured.canonicalize()?;
+        if identity(&relative::open_root(&root)?)? != id || !relative::local_ntfs(&root, &file)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // The workspace is always the last mount and always readable. The
+        // snapshot walks only its own pinned subtree, without resolving links,
+        // importing caches, extra bindings or thread directories.
+        let protected = boundary
+            .thread_read_only
+            .iter()
+            .map(|dir| dir.path().to_owned())
+            .chain(boundary.scratch.iter().cloned())
+            .collect();
+        Ok(Self {
+            configured,
+            root,
+            id,
+            protected,
+        })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if identity(&relative::open_root(&self.configured)?)? != self.id {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        for excluded in &self.protected {
+            if overlap(&self.root, &crate::upload::normalized_root(excluded)?)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the workspace overlaps a protected directory",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn relative_cwd(&self, cwd: Option<&Path>) -> Result<PathBuf, SandboxError> {
+        let cwd = cwd.unwrap_or(&self.root);
+        let relative = cwd
+            .strip_prefix(&self.configured)
+            .or_else(|_| cwd.strip_prefix(&self.root))
+            .map_err(|_| {
+                unavailable("Windows isolation requires cwd inside the selected workspace")
+            })?;
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(unavailable(
+                "cwd must name an exact directory below the workspace",
+            ));
+        }
+        Ok(relative.to_owned())
+    }
+}
+
+impl Sandbox for WindowsSandbox {
+    fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, SandboxError> {
+        Err(unavailable(
+            "This command requires an isolated executable backend on Windows",
+        ))
+    }
+
+    fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
+        if spec.interactive || !spec.extra_env.is_empty() {
+            return Err(unavailable(
+                "Isolated Windows commands require ordinary pipes and a private environment",
+            ));
+        }
+        if spec.script.is_empty() || spec.script.contains(['\0', '\r', '\n']) {
+            return Err(SandboxError::InvalidSpec {
+                detail: "Windows isolation accepts one line of cmd.exe syntax".into(),
+            });
+        }
+        let workspace = self
+            .workspace
+            .as_ref()
+            .map_err(|e| unavailable(e.to_owned()))?;
+        let cwd = workspace.relative_cwd(spec.cwd.as_deref())?;
+        Ok(ShellLaunch::Isolated(IsolatedShell {
+            workspace: workspace.clone(),
+            ledger: self.ledger.clone(),
+            cwd,
+            script: spec.script,
+        }))
+    }
+}

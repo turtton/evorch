@@ -827,3 +827,33 @@ fn every_model_started_command_has_a_lifetime_because_waiting_is_not_budgeted() 
     // Only a direct synchronous call (run_js child, verifier) has no default.
     assert_eq!(launch_timeout_ms(None, true, false), None);
 }
+
+#[tokio::test]
+async fn only_observed_terminal_jobs_with_a_known_outcome_can_be_evicted() {
+    for teardown in [
+        Teardown::Unconfirmed,
+        Teardown::NotStarted,
+        Teardown::Confirmed,
+    ] {
+        let (registry, job, _input) = fixture();
+        let identity = registry.snapshots("owner").pop().unwrap().identity;
+        job.state.lock().unwrap().teardown = teardown;
+        assert!(!job.can_forget());
+        job.complete(Completion {
+            status: "failed",
+            exit_code: None,
+            error: Some("failure".into()),
+        });
+        assert!(!job.can_forget());
+        job.state.lock().unwrap().observed = true;
+        assert_eq!(job.can_forget(), teardown != Teardown::Unconfirmed);
+        assert_eq!(
+            identity.teardown_confirmed(),
+            teardown == Teardown::Confirmed
+        );
+        assert_eq!(
+            registry.drain("owner").await.is_ok(),
+            teardown != Teardown::Unconfirmed
+        );
+    }
+}
