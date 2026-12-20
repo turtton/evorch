@@ -5,25 +5,8 @@ use base64::Engine as _;
 use super::inspect::{Pages, open_last_capture};
 use super::*;
 use crate::artifacts::ArtifactPages;
+use crate::escalation_review::support::private_dir;
 use crate::scratch::ThreadScratch;
-
-#[cfg(windows)]
-fn private_dir(path: &Path) {
-    if let Some(parent) = path.parent().filter(|p| !p.exists()) {
-        private_dir(parent);
-    }
-    windows_security::ensure_private(path).unwrap();
-}
-
-#[cfg(unix)]
-fn private_dir(path: &Path) {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .unwrap();
-}
 
 fn read(path: &Path) -> Step {
     calls(vec![("read", json!({"path": path}))])

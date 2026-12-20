@@ -384,12 +384,12 @@ async fn ac11_dispatch_pins_original_and_variant_across_symlink_retarget() {
     let live = workspace.path().join("live");
     std::fs::create_dir(&a).unwrap();
     std::fs::create_dir(&b).unwrap();
-    std::os::unix::fs::symlink(&a, &live).unwrap();
+    test_support::files::symlink_dir(&a, &live).unwrap();
     *model.output_path.lock().unwrap() = "live/hero.png".into();
     Mock::given(method("POST")).and(path("/v1/images/edits"))
         .respond_with(move |_: &wiremock::Request| {
-            std::fs::remove_file(&live).unwrap();
-            std::os::unix::fs::symlink(&b, &live).unwrap();
+            test_support::files::unlink_dir(&live).unwrap();
+            test_support::files::symlink_dir(&b, &live).unwrap();
             ResponseTemplate::new(200).set_body_json(json!({"data":[{"b64_json":base64::engine::general_purpose::STANDARD.encode(png())}]}))
         }).expect(1).mount(&server).await;
     let run = runtime.delegate_background(

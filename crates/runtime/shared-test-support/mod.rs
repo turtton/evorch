@@ -436,6 +436,24 @@ pub fn gated_factory() -> (
     )
 }
 
+#[cfg(windows)]
+pub fn private_dir(path: &Path) {
+    if let Some(parent) = path.parent().filter(|p| !p.exists()) {
+        private_dir(parent);
+    }
+    windows_security::ensure_private(path).unwrap();
+}
+
+#[cfg(unix)]
+pub fn private_dir(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
 pub fn init_git_repo() -> (TempDir, PathBuf) {
     let temp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let repo = temp.path().join("repo");

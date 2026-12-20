@@ -95,7 +95,7 @@ async fn runs_use_their_project_list_with_the_access_of_their_role() {
     let seed = dirs.allowed.join("seed.txt");
     let link_temp = tempfile::tempdir().unwrap();
     let link = link_temp.path().join("project-link");
-    std::os::unix::fs::symlink(&dirs.repo, &link).unwrap();
+    test_support::files::symlink_dir(&dirs.repo, &link).unwrap();
     let model = Arc::new(ScriptedModel::new([
         Ok(tool_response("worker-read", "read", json!({"path": seed}))),
         Ok(text_response("done", FinishReason::Stop)),
