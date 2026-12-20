@@ -711,3 +711,108 @@ fn benchmark_agents_require_a_private_workspace_and_a_live_owner() {
     assert!(agent.prepare_shell(spec()).is_err());
     assert_eq!(ledger.child_stats().registered, 0);
 }
+
+#[tokio::test]
+async fn replay_measurement_rejects_an_unbound_owner_and_an_expired_launch() {
+    use sandbox::{DirectSandbox, Sandbox, SpawnLedger, exec::ProcessSpec, platform};
+    use windows_security::measurement::{Baseline, ORIGIN_DIR};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("replay");
+    windows_security::create_private(&root).unwrap();
+    let git = root.join(".git");
+    std::fs::create_dir_all(git.join(ORIGIN_DIR)).unwrap();
+    std::fs::write(git.join("config"), "").unwrap();
+    std::fs::write(git.join(ORIGIN_DIR).join("config"), "").unwrap();
+    let baseline = Baseline::capture(&root, &"a".repeat(40)).unwrap();
+    let spec = || ProcessSpec::EvalMeasurement(baseline.clone());
+    let config = SandboxConfig::new(root).isolate_processes();
+    let ledger = SpawnLedger::new();
+    let platform = platform::detect_owned(config.clone(), &ledger).unwrap();
+    assert!(
+        DirectSandbox::new_unchecked()
+            .prepare_process(spec())
+            .is_err()
+    );
+    assert!(
+        platform::detect(config)
+            .unwrap()
+            .prepare_process(spec())
+            .is_err()
+    );
+    assert!(
+        platform
+            .with_network_access()
+            .unwrap()
+            .prepare_process(spec())
+            .is_err()
+    );
+    let launch = || platform.prepare_process(spec()).unwrap();
+    assert!(launch().spawn(Some(ledger.clone())).await.is_err());
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let expired = tokio::time::Instant::now();
+    assert!(
+        launch()
+            .spawn_until(Some(SpawnLedger::new()), &cancel, expired)
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(launch().spawn_until(Some(ledger.clone()),&cancel,expired).await,
+        Err(error) if error.kind()==std::io::ErrorKind::TimedOut)
+    );
+    ledger.close_fence();
+    ledger.join_workers().await.unwrap();
+    assert_eq!(ledger.child_stats(), Default::default());
+}
+
+#[tokio::test]
+async fn limited_pipe_capture_discards_partial_output_and_retires_the_job() {
+    use sandbox::{
+        SpawnLedger,
+        exec::{ShellLaunch, ShellSpec},
+        owned::PipeChild,
+        platform,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = SpawnLedger::new();
+    let sandbox =
+        platform::detect_owned(SandboxConfig::new(dir.path().to_owned()), &ledger).unwrap();
+    for cancel_now in [false, true] {
+        let ShellLaunch::Isolated(command) = sandbox
+            .prepare_shell(ShellSpec {
+                script: "echo partial&&set /p wait=".into(),
+                interactive: false,
+                cwd: None,
+                extra_env: vec![],
+            })
+            .unwrap()
+        else {
+            panic!("expected isolation")
+        };
+        let (stop, cancel) = tokio::sync::watch::channel(false);
+        let mut child = PipeChild::Isolated(
+            command
+                .spawn(Some(&ledger), cancel.clone(), None, false)
+                .await
+                .unwrap(),
+        );
+        if cancel_now {
+            stop.send(true).unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let error = child.output_until(&cancel, deadline, 2).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            if cancel_now {
+                std::io::ErrorKind::Interrupted
+            } else {
+                std::io::ErrorKind::FileTooLarge
+            }
+        );
+        assert_eq!(child.group().id(), None);
+    }
+    ledger.close_fence();
+    ledger.join_workers().await.unwrap();
+    assert_eq!(ledger.child_stats().reaped, 2);
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
+}

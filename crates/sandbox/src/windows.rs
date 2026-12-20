@@ -47,6 +47,7 @@ pub struct IsolatedProcess {
 #[derive(Debug)]
 pub(crate) enum Purpose {
     GitDiff,
+    EvalMeasurement,
     Video(String),
     LanguageServer,
     Shell(Option<crate::ShellCpuPlacement>),
@@ -57,7 +58,7 @@ pub(crate) enum Purpose {
 impl Purpose {
     fn kind(&self) -> crate::ChildKind {
         match self {
-            Self::GitDiff => crate::ChildKind::Other,
+            Self::GitDiff | Self::EvalMeasurement => crate::ChildKind::Other,
             Self::Shell(_) | Self::Verifier => crate::ChildKind::ShellJob,
             Self::Checker | Self::LanguageServer | Self::Video(_) => {
                 crate::ChildKind::SandboxSession
@@ -67,6 +68,7 @@ impl Purpose {
     pub(crate) fn label(&self) -> &str {
         match self {
             Self::GitDiff => "git-diff",
+            Self::EvalMeasurement => "eval-measurement",
             Self::Shell(_) => "isolated-shell",
             Self::Verifier => "benchmark-verifier",
             Self::Checker => "comment-checker",
@@ -75,7 +77,10 @@ impl Purpose {
         }
     }
     pub(crate) fn closed_stdin(&self) -> bool {
-        matches!(self, Self::Video(_) | Self::GitDiff | Self::Verifier)
+        matches!(
+            self,
+            Self::Video(_) | Self::GitDiff | Self::EvalMeasurement | Self::Verifier
+        )
     }
 }
 
@@ -213,6 +218,19 @@ impl Sandbox for WindowsSandbox {
                     prompt,
                 ),
             ),
+            ProcessSpec::EvalMeasurement(baseline) => {
+                if self.ledger.is_none()
+                    || workspace.configured.as_os_str() != workspace.root.as_os_str()
+                {
+                    return Err(unavailable(
+                        "Replay measurement requires a canonical workspace and process owner",
+                    ));
+                }
+                (
+                    Purpose::EvalMeasurement,
+                    windows_security::appcontainer::Invocation::measure_replay(baseline),
+                )
+            }
             ProcessSpec::GitDiff { cwd, path } => {
                 use windows_security::appcontainer::Invocation;
                 let relative = if cwd.is_absolute() {

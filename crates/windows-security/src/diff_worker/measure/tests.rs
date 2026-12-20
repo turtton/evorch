@@ -105,6 +105,7 @@ fn reversible_measurement_matches_git_for_both_object_formats() {
             &["clone", "--quiet", "--no-local", "recorded", "independent"],
             &[],
         );
+        run(&["update-ref", "refs/evorch/eval-start", &start]);
         let baseline = Baseline::capture(&root, &start).unwrap();
         let measure = || -> io::Result<Measurement> {
             baseline.decode(&super::run(&root, baseline.clone())?)
@@ -137,7 +138,9 @@ fn reversible_measurement_matches_git_for_both_object_formats() {
         put("tree/a.c", b"after\r\n");
         run(&["update-index", "--chmod=+x", "tree/a/exe"]);
         // Local metadata may move. Neither HEAD nor this ref is a baseline.
-        run(&["update-ref", "refs/evorch/eval-start", &head]);
+        let substituted = run(&["write-tree"]);
+        assert_ne!(substituted, start);
+        run(&["update-ref", "refs/evorch/eval-start", &substituted]);
         git(&origin, &["update-ref", "refs/heads/added", &head], &[]);
         let result = measure().unwrap();
         assert_eq!(

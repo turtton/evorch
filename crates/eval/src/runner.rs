@@ -17,7 +17,9 @@ use runtime::{
     RuntimeComposition, compose_runtime, production_executor_with_config,
 };
 use sandbox::credential::CredentialStore;
-use sandbox::{BwrapSandbox, DirectSandbox, Sandbox, SandboxConfig};
+#[cfg(not(windows))]
+use sandbox::{BwrapSandbox, SandboxConfig};
+use sandbox::{DirectSandbox, Sandbox};
 use tools::ToolExecutor;
 
 use crate::changes::{self, Changes};
@@ -739,7 +741,7 @@ async fn replay_once(
     // `drive_in` has dropped its runtime, bridge and storage, so the database has no
     // writer from here on, whatever the workspace work below takes.
     output::mark_database_closed(run_dir);
-    let finished = finish_in(context.deps.isolation, &workspace);
+    let finished = context.finish_workspace(&workspace).await;
     let verification = match &context.verify {
         Some(command) if !driver::is_cancelled(context.deps.cancel.as_ref()) => {
             Some(verify_in(context, &workspace.project_dir, command).await)
@@ -821,6 +823,42 @@ fn shell_environment() -> Vec<(String, String)> {
     vec![("CARGO_NET_OFFLINE".into(), "true".into())]
 }
 
+impl Context {
+    async fn finish_workspace(&self, workspace: &Workspace) -> Result<WorkspaceResult, String> {
+        #[cfg(not(windows))]
+        {
+            let workspace = workspace.clone();
+            let guard = self.guard.clone();
+            let isolation = self.deps.isolation;
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                finish_in(isolation, &workspace)
+            })
+            .await
+            .map_err(because("workspace measurement task"))?
+        }
+        #[cfg(windows)]
+        {
+            let ledger = sandbox::SpawnLedger::new();
+            let (_keep, cancel) = tokio::sync::watch::channel(false);
+            let result = workspace
+                .measure(&ledger, self.deps.cancel.as_ref().unwrap_or(&cancel))
+                .await;
+            ledger.close_fence();
+            ledger
+                .reap_all_children()
+                .await
+                .map_err(because("measurement process"))?;
+            ledger
+                .join_workers()
+                .await
+                .map_err(because("measurement owner"))?;
+            result.map_err(because("workspace measurement"))
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn finish_in(isolation: Isolation, workspace: &Workspace) -> Result<WorkspaceResult, String> {
     match isolation {
         Isolation::Production => {

@@ -99,8 +99,13 @@ jobs:
             Copy-Item -LiteralPath target/debug/evorch-git-worker.exe -Destination $env:EVORCH_TEST_GIT_WORKER
             $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
             cargo test --locked -p windows-security --features diff-worker -- --show-output | Tee-Object -Variable isolated
-            if ($LASTEXITCODE -or !($isolated -match 'verifier_runs_the_bound_program_with_data_only_input_and_reaps_timeouts .* ok')) {
-              throw 'Windows isolation tests failed or the verifier was missing'
+            if ($LASTEXITCODE) { throw 'Windows isolation tests failed' }
+            foreach ($case in @(
+              'verifier_runs_the_bound_program_with_data_only_input_and_reaps_timeouts',
+              'isolated_replay_reports_the_whole_clone_and_ignores_replaced_start_ref',
+              'reversible_measurement_matches_git_for_both_object_formats'
+            )) {
+              if (!($isolated -match "$case .* ok")) { throw "Missing isolation test $case" }
             }
           } finally {
             Remove-Item -LiteralPath $dir -Recurse -Force

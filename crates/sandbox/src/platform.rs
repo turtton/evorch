@@ -5,8 +5,8 @@
 //! has no backend and fails closed: detection returns [`SandboxError::Unavailable`] without
 //! starting anything, and there is no fallback to running unsandboxed.
 //!
-//! Benchmark tools additionally require private processes. Evaluation measurement
-//! still needs the Linux PID namespace until its typed backend is available.
+//! Benchmark tools additionally require private processes. Evaluation uses
+//! an isolated PID namespace on Linux and the pinned Git worker on Windows.
 
 use std::sync::Arc;
 

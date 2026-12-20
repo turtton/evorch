@@ -11,6 +11,7 @@ use std::{
 };
 use windows_security::{appcontainer::SnapshotLimits, installation::Directory, relative};
 
+pub(super) mod measure;
 mod source;
 mod tree;
 
@@ -80,7 +81,7 @@ pub(super) struct Preparation<'a> {
     git: Git,
     pub(super) toplevel: PathBuf,
     pub(super) object_format: &'static str,
-    _checkout: Directory,
+    checkout: Directory,
     scratch: Scratch,
 }
 
@@ -157,7 +158,7 @@ impl<'a> Preparation<'a> {
             toplevel,
             object_format: source.format,
             snapshot,
-            _checkout: checkout,
+            checkout,
             scratch,
         })
     }
@@ -223,7 +224,7 @@ impl<'a> Preparation<'a> {
         }
         let project = self.toplevel.join(prefix.trim_end_matches('/'));
         let pin = Directory::pin(&project)?;
-        if !self._checkout.contains_directory(&pin)? || pin.path() != project {
+        if !self.checkout.contains_directory(&pin)? || pin.path() != project {
             return Err(invalid("the recorded project does not match the checkout").into());
         }
         Ok(project)

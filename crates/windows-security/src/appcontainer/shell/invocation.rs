@@ -66,7 +66,7 @@ impl Stage {
 enum Kind {
     Verifier(Arc<Verifier>),
     Script(OsString),
-    GitDiff(Option<String>),
+    Git(git::Operation),
     Search(Search, Vec<OsString>),
     WorkspaceExecutable {
         image: PathBuf,
@@ -217,7 +217,17 @@ impl Invocation {
 
     pub fn git_diff(path: Option<String>) -> Self {
         Self {
-            first: Command(Kind::GitDiff(path)),
+            first: Command(Kind::Git(git::Operation::Diff(path))),
+            tail: Vec::new(),
+            edit_data: false,
+        }
+    }
+
+    /// One whole-clone measurement. This is never a shell command,
+    /// a path-filtered Git query or a writable project view.
+    pub fn measure_replay(baseline: crate::measurement::Baseline) -> Self {
+        Self {
+            first: Command(Kind::Git(git::Operation::Measure(baseline))),
             tail: Vec::new(),
             edit_data: false,
         }
@@ -257,6 +267,9 @@ impl Invocation {
             Kind::WorkspaceExecutable { image, .. } => Some(image.as_path()),
             Kind::Verifier(plan) if cwd.as_os_str().is_empty() => Some(plan.image.as_path()),
             Kind::Verifier(_) => return Err(invalid()),
+            Kind::Git(git::Operation::Measure(_)) if !cwd.as_os_str().is_empty() => {
+                return Err(invalid());
+            }
             _ => None,
         };
         let expected = match &self.first.0 {
@@ -269,11 +282,11 @@ impl Invocation {
             image,
             edit_data: self.edit_data,
             nested: expected.is_some()
-                || matches!(self.first.0, Kind::GitDiff(_))
+                || matches!(self.first.0, Kind::Git(_))
                 || self.uses_search(),
             scope: match &self.first.0 {
                 Kind::Search(..) if !cwd.as_os_str().is_empty() => Scope::Search(cwd),
-                Kind::GitDiff(Some(path)) => {
+                Kind::Git(git::Operation::Diff(Some(path))) => {
                     let target = git::resolve(cwd.to_owned(), std::path::Path::new(path))?;
                     if target.as_os_str().is_empty() {
                         Scope::Full
@@ -490,8 +503,8 @@ impl Command {
             ),
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
             Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
-            Kind::GitDiff(path) => {
-                let args = git::prepare(stage, path.as_deref())?;
+            Kind::Git(operation) => {
+                let args = operation.prepare(stage)?;
                 let image = Image::git(stage, workspace, check)?;
                 stage.cwd = image.path().parent().ok_or_else(crate::denied)?.to_owned();
                 (image, Bound::Git(args))

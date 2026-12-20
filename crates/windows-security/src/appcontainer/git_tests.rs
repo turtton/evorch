@@ -11,6 +11,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_format("sha1")
+    }
+    fn with_format(format: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("Japanese 日本語");
         let private = temp.path().join("stage");
@@ -21,7 +24,7 @@ impl Fixture {
             workspace,
             private,
         };
-        fixture.git(&["init", "--template="]);
+        fixture.git(&["init", "--template=", &format!("--object-format={format}")]);
         fixture.git(&["config", "core.autocrlf", "true"]);
         fixture.git(&["config", "core.filemode", "false"]);
         fixture
@@ -63,21 +66,29 @@ impl Fixture {
     }
 
     fn session(&self, cwd: &str, path: Option<&str>) -> io::Result<Session> {
+        self.prepare(cwd, Invocation::git_diff(path.map(str::to_owned)))
+    }
+
+    fn prepare(&self, cwd: &str, invocation: Invocation) -> io::Result<Session> {
         let id = crate::identity(&crate::relative::open_root(&self.workspace)?)?;
         Session::prepare(
             &self.private,
             &self.workspace,
             id,
             Path::new(cwd),
-            Invocation::git_diff(path.map(str::to_owned)),
+            invocation,
             None,
             &mut || Ok(()),
         )
     }
 
     fn worker(&self, cwd: &str, path: Option<&str>, success: bool) -> Vec<u8> {
+        self.execute(cwd, Invocation::git_diff(path.map(str::to_owned)), success)
+    }
+
+    fn execute(&self, cwd: &str, invocation: Invocation, success: bool) -> Vec<u8> {
         let start = Instant::now();
-        let mut session = self.session(cwd, path).unwrap();
+        let mut session = self.prepare(cwd, invocation).unwrap();
         let prepared = start.elapsed();
         let Pipes {
             input,
@@ -89,7 +100,9 @@ impl Fixture {
         let drain = |pipe: io::PipeReader| {
             std::thread::spawn(move || {
                 let mut bytes = Vec::new();
-                pipe.take((16 << 20) + 1).read_to_end(&mut bytes).unwrap();
+                pipe.take(crate::measurement::MAX_OUTPUT as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .unwrap();
                 bytes
             })
         };
@@ -387,4 +400,66 @@ fn filtered_diff_keeps_the_nearest_repository_and_verified_deletions() {
     assert_eq!(f.worker("sub folder", Some("elsewhere"), true), nested);
     assert!(f.session("sub folder", Some("../src/edited")).is_err());
     assert_eq!(fs::read_dir(&f.private).unwrap().count(), 0);
+}
+
+#[test]
+fn isolated_replay_reports_the_whole_clone_and_ignores_replaced_start_ref() {
+    if !requested() {
+        return;
+    }
+    use crate::measurement::Baseline;
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::with_format(format);
+        let path = |name: &str| f.workspace.join(name);
+        let git = |args: &[&str]| String::from_utf8(f.git(args)).unwrap().trim().to_owned();
+        git(&["config", "core.autocrlf", "false"]);
+        fs::write(path("root.txt"), "first\n").unwrap();
+        fs::write(path("sub folder/file.bin"), b"\0data").unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "-qm", "base"]);
+        let start = git(&["write-tree"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&[
+            "clone",
+            "--bare",
+            "--no-hardlinks",
+            "--template=",
+            ".",
+            ".git/evorch-origin.git",
+        ]);
+        git(&["repack", "-ad"]);
+        git(&["update-ref", "refs/evorch/eval-start", &start]);
+        let baseline = Baseline::capture(&f.workspace, &start).unwrap();
+        let invocation = || Invocation::measure_replay(baseline.clone());
+        assert!(f.prepare("sub folder", invocation()).is_err());
+        let measure = |ok| f.execute("", invocation(), ok);
+        let before = baseline.decode(&measure(true)).unwrap();
+        assert_eq!(before.final_tree, start);
+        assert!(before.diff.is_empty());
+        fs::write(path("root.txt"), "after\n").unwrap();
+        fs::write(path("sub folder/file.bin"), b"\0after").unwrap();
+        fs::write(path("追加"), "added\n").unwrap();
+        git(&["add", "root.txt"]);
+        let substituted = git(&["write-tree"]);
+        assert_ne!(substituted, start);
+        git(&["update-ref", "refs/evorch/eval-start", &substituted]);
+        git(&[
+            "--git-dir=.git/evorch-origin.git",
+            "update-ref",
+            "refs/heads/new",
+            &head,
+        ]);
+        let index = fs::read(path(".git/index")).unwrap();
+        let measured = baseline.decode(&measure(true)).unwrap();
+        assert_eq!(measured.origin_refs.get("refs/heads/new"), Some(&head));
+        let patch = String::from_utf8(measured.diff).unwrap();
+        for expected in ["-first\n+after\n", "GIT binary patch", "+added"] {
+            assert!(patch.contains(expected), "{patch}");
+        }
+        assert_eq!(fs::read(path(".git/index")).unwrap(), index);
+        git(&["add", "--all"]);
+        assert_eq!(git(&["write-tree"]), measured.final_tree);
+        fs::write(path(".git/config"), "[core]\n\tignorecase = false\n").unwrap();
+        measure(false);
+    }
 }

@@ -7,11 +7,14 @@
 //! in a network-isolated sandbox so repository-defined Git helpers cannot
 //! use the host's environment or filesystem access.
 
+#[cfg(not(windows))]
 use sandbox::owned::{OwnedCommand, OwnedSession};
 #[cfg(windows)]
 pub(crate) mod windows;
+#[cfg(not(windows))]
 use sandbox::{CommandSpec, Sandbox};
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::Stdio;
 #[cfg(windows)]
 pub(crate) use windows::user_config;
@@ -55,6 +58,7 @@ fn clean_command(dir: &Path, program: &str) -> OwnedCommand {
 }
 
 /// Runs to completion under a guard-owned group, collecting both streams.
+#[cfg(not(windows))]
 fn output(command: &mut OwnedCommand) -> std::io::Result<std::process::Output> {
     OwnedSession::spawn(command)?.output(None)
 }
@@ -104,10 +108,12 @@ pub(crate) enum Execution<'a> {
     ClonePreparation,
     #[cfg(windows)]
     Prepared(&'a windows::Git),
+    #[cfg(not(windows))]
     Sandboxed(&'a dyn Sandbox),
 }
 
 impl Execution<'_> {
+    #[cfg(not(windows))]
     fn run_command(
         self,
         dir: &Path,
@@ -116,14 +122,6 @@ impl Execution<'_> {
         description: &[&str],
     ) -> Result<Vec<u8>, GitError> {
         let mut command = match self {
-            #[cfg(windows)]
-            Self::Prepared(_) => {
-                return Err(GitError {
-                    command: description.join(" "),
-                    detail: "a prepared repository cannot run shell scripts".into(),
-                });
-            }
-            #[cfg(not(windows))]
             Self::Host | Self::ClonePreparation => {
                 let mut command = if matches!(self, Self::ClonePreparation) {
                     clone_preparation_command(dir, program)
@@ -159,11 +157,15 @@ impl Execution<'_> {
 
     pub(crate) fn run(self, dir: &Path, arguments: &[&str]) -> Result<Vec<u8>, GitError> {
         #[cfg(windows)]
-        if let Self::Prepared(git) = self {
-            return git.run(dir, arguments);
+        {
+            let Self::Prepared(git) = self;
+            git.run(dir, arguments)
         }
-        let args = [OPTIONS.as_slice(), arguments].concat();
-        self.run_command(dir, "git", &args, arguments)
+        #[cfg(not(windows))]
+        {
+            let args = [OPTIONS.as_slice(), arguments].concat();
+            self.run_command(dir, "git", &args, arguments)
+        }
     }
 
     pub(crate) fn text(self, dir: &Path, arguments: &[&str]) -> Result<String, GitError> {
@@ -178,6 +180,7 @@ impl Execution<'_> {
     /// Build the tree using a scratch index, including the original index's
     /// tracked files even if they are now ignored. Copy and remove the scratch
     /// index in the same boundary as Git: after replay, `.git` is untrusted.
+    #[cfg(not(windows))]
     pub(crate) fn worktree_tree(self, dir: &Path) -> Result<String, GitError> {
         const SCRIPT: &str = r#"
 set -e

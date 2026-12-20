@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(windows))]
 use sandbox::Sandbox;
 use serde::{Deserialize, Serialize};
 use storage::thread_start::{ThreadStartSnapshot, UntrackedEntry, UntrackedKind};
@@ -20,7 +21,10 @@ use storage::thread_start::{ThreadStartSnapshot, UntrackedEntry, UntrackedKind};
 use crate::git::{self, Execution, GitError};
 
 /// Bare repository standing in for the original remotes, relative to the clone's git directory.
+#[cfg(not(windows))]
 const ORIGIN_DIR: &str = "evorch-origin.git";
+#[cfg(windows)]
+use windows_security::measurement::ORIGIN_DIR;
 const START_REF: &str = "refs/evorch/eval-start";
 /// Initial branch name of a repository that has no recorded branch to hold.
 const FALLBACK_BRANCH: &str = "main";
@@ -76,6 +80,8 @@ pub struct Workspace {
     pub origin: PathBuf,
     pub start_tree: String,
     origin_refs: BTreeMap<String, String>,
+    #[cfg(windows)]
+    binding: windows::measure::Binding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +201,8 @@ pub fn prepare(
     let origin_refs = refs(git, &origin)?;
     let project_dir = setup.project(&snapshot.repo_prefix)?;
     Ok(Workspace {
+        #[cfg(windows)]
+        binding: setup.bind(&start_tree)?,
         toplevel,
         project_dir,
         origin,
@@ -208,6 +216,7 @@ impl Workspace {
     ///
     /// # Errors
     /// Fails when the clone can no longer be read, for example after its git directory was removed.
+    #[cfg(not(windows))]
     pub fn finish(&self, sandbox: &dyn Sandbox) -> Result<WorkspaceResult, GitError> {
         let git = Execution::Sandboxed(sandbox);
         let final_tree = git.worktree_tree(&self.toplevel)?;
@@ -225,7 +234,15 @@ impl Workspace {
                 &final_tree,
             ],
         )?;
-        let after = refs(git, &self.origin)?;
+        Ok(self.measured(final_tree, diff, refs(git, &self.origin)?))
+    }
+
+    fn measured(
+        &self,
+        final_tree: String,
+        diff: Vec<u8>,
+        after: BTreeMap<String, String>,
+    ) -> WorkspaceResult {
         let mut names: Vec<_> = self.origin_refs.keys().chain(after.keys()).collect();
         names.sort();
         names.dedup();
@@ -241,11 +258,11 @@ impl Workspace {
                 })
             })
             .collect();
-        Ok(WorkspaceResult {
+        WorkspaceResult {
             final_tree,
             diff,
             pushed_refs,
-        })
+        }
     }
 }
 

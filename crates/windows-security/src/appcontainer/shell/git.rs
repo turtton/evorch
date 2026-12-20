@@ -3,7 +3,31 @@ mod repository;
 use super::{super::stage, *};
 use crate::denied;
 pub use repository::NotRepository;
-pub(super) use repository::{prepare, resolve};
+pub(super) use repository::resolve;
+
+pub(super) enum Operation {
+    Diff(Option<String>),
+    Measure(crate::measurement::Baseline),
+}
+impl Operation {
+    pub(super) fn prepare(self, stage: &stage::Stage) -> io::Result<Vec<OsString>> {
+        match self {
+            Self::Diff(path) => repository::prepare(stage, path.as_deref()),
+            Self::Measure(baseline) => {
+                let root = stage.workspace.join("source");
+                if root != stage.cwd {
+                    return Err(denied());
+                }
+                Ok(vec![
+                    "--measure-replay".into(),
+                    root.into_os_string(),
+                    baseline.start_tree.into(),
+                    baseline.configuration.into(),
+                ])
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 fn worker() -> io::Result<(PathBuf, Option<&'static str>)> {

@@ -118,6 +118,13 @@ impl IsolatedProcess {
         synchronous: bool,
         supervised: bool,
     ) -> io::Result<Child> {
+        if matches!(self.purpose, super::Purpose::EvalMeasurement)
+            && (!synchronous || deadline.is_none() || job_ledger.is_none())
+        {
+            return Err(io::Error::other(
+                "Replay measurement requires closed stdin, a deadline and an owner",
+            ));
+        }
         if matches!(self.purpose, super::Purpose::Verifier)
             && (!supervised || !synchronous || deadline.is_none() || job_ledger.is_none())
         {
@@ -282,7 +289,12 @@ impl Launch {
                     _ => None,
                 };
                 self.check()?;
-                let _project = shell.workspace.pin()?;
+                let project = shell.workspace.pin()?;
+                if matches!(shell.purpose, super::Purpose::EvalMeasurement) {
+                    windows_security::relative::verify_private_directory(
+                        project.last().ok_or(io::ErrorKind::PermissionDenied)?,
+                    )?;
+                }
                 if let Some(permit) = &self.permit {
                     if permit.validate(std::path::Path::new("")).is_ok() {
                         shell.command.allow_project_edits();

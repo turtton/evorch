@@ -51,6 +51,8 @@ pub enum ProcessSpec {
         command: VideoCommand,
         label: String,
     },
+    #[cfg(windows)]
+    EvalMeasurement(windows_security::measurement::Baseline),
     GitDiff {
         cwd: PathBuf,
         path: Option<String>,
@@ -110,6 +112,10 @@ impl ProcessSpec {
                     label: "comment-checker".to_owned(),
                 }))
             }
+            #[cfg(windows)]
+            Self::EvalMeasurement(_) => Err(SandboxError::Unavailable {
+                detail: "Replay measurement requires the isolated Git worker".into(),
+            }),
             Self::GitDiff { cwd, path } => {
                 let mut args = vec!["diff".to_owned()];
                 if let Some(path) = path {
