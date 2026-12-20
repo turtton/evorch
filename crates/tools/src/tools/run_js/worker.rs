@@ -5,7 +5,7 @@
 //! `LD_LIBRARY_PATH` from the environment). Failing to build that sandbox fails the call;
 //! there is no fallback to running the worker unsandboxed.
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,11 +55,11 @@ enum Mode {
         args: Vec<String>,
     },
     /// A caller-supplied preparation step, to test how starting a worker is cancelled.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Preparing(Arc<PrepareFn>),
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type PrepareFn = dyn Fn(&AtomicBool) -> Result<Prepared, String> + Send + Sync;
 
 /// What it takes to start the worker, once it is known where it is and what it may see.
@@ -70,7 +70,7 @@ struct Prepared {
 }
 
 /// A sandbox and the command to run through it (what a test preparation yields).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) struct Sandboxed {
     pub sandbox: Arc<dyn Sandbox>,
     pub spec: CommandSpec,
@@ -151,7 +151,7 @@ impl Drop for Preparation {
 }
 
 impl WorkerLauncher {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn preparing(
         prepare: impl Fn(&AtomicBool) -> Result<Sandboxed, String> + Send + Sync + 'static,
     ) -> Self {
@@ -194,7 +194,7 @@ impl WorkerLauncher {
     }
 
     /// How long a cancelled start may take to confirm it stopped what it started.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn with_cancel_confirmation(mut self, limit: Duration) -> Self {
         self.cancel_confirmation = limit;
         self
@@ -281,7 +281,7 @@ impl std::fmt::Debug for WorkerLauncher {
                 &match self.mode {
                     Mode::Production => "production",
                     Mode::Injected { .. } => "injected",
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     Mode::Preparing(_) => "preparing",
                 },
             )
@@ -425,7 +425,7 @@ fn spawn(
 ) -> Result<Spawned, String> {
     let cancelled = || "the start of the JS worker was cancelled".to_owned();
     let prepared = match mode {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         Mode::Preparing(prepare) => prepare(cancel)?,
         Mode::Injected {
             sandbox,
@@ -527,7 +527,7 @@ fn locate_worker() -> Result<PathBuf, String> {
 
 /// The worker file with symlinks and relative parts resolved, so the sandbox mounts
 /// and runs one and the same path.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn resolve_worker(path: &Path) -> Option<PathBuf> {
     path.canonicalize()
         .ok()
@@ -537,7 +537,7 @@ fn resolve_worker(path: &Path) -> Option<PathBuf> {
 /// The worker executable for a process running as `current`: `current` itself when it is
 /// the worker, otherwise the `evorch-js-worker` next to it. Other executables (the core, the
 /// offline tool, the GUI, a test harness) never contain the worker.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn worker_beside(current: &Path) -> Result<PathBuf, String> {
     let name = format!("{WORKER_FILE}{}", std::env::consts::EXE_SUFFIX);
     if current
@@ -559,12 +559,12 @@ fn worker_beside(current: &Path) -> Result<PathBuf, String> {
     })
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn existing_file(path: &Path) -> Option<PathBuf> {
     path.is_file().then(|| path.to_path_buf())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

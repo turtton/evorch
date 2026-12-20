@@ -346,6 +346,7 @@ async fn thirty_minute_poll_returns_early_when_job_finishes() {
     assert_eq!(job(&end)["exit_code"], 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn drop_and_drain_reap_pipe_and_pty_before_reporting_completion() {
     for interactive in [false, true] {

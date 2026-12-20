@@ -306,14 +306,18 @@ mod document_tests {
     #[test]
     fn only_a_regular_file_is_opened_and_a_fifo_does_not_block() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("pipe");
-        crate::test_fifo::make(&fifo);
-
-        for path in [fifo.as_path(), dir.path()] {
+        let rejected = |path: &std::path::Path| {
             assert!(matches!(
                 open_document_file(&FileScope::Unrestricted, path),
                 Err(LspError::Path)
             ));
+        };
+        rejected(dir.path());
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("pipe");
+            crate::test_fifo::make(&fifo);
+            rejected(&fifo);
         }
     }
 }

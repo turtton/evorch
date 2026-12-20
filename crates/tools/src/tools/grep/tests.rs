@@ -6,6 +6,9 @@
 //! repetition is involved. Hooks that cross into the blocking thread are handed
 //! to the tool explicitly.
 
+#[cfg(windows)]
+use crate::test_symlink as symlink;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -318,6 +321,7 @@ async fn a_bounded_call_without_an_approval_is_denied() {
 }
 
 // Given: a FIFO named as the target and one inside a searched directory / When: grep runs / Then: neither is read, and nothing blocks.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_is_neither_read_nor_waited_for() {
     let fixture = fixture();

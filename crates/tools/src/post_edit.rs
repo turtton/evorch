@@ -628,7 +628,7 @@ pub(crate) fn apply_unavailable(
         serde_json::json!({"outcome": "unavailable", "reason": reason, "detail": detail});
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[tokio::test]
 async fn physical_window_checker_artifact() {
     use std::os::unix::fs::PermissionsExt;
@@ -1118,11 +1118,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn executable(path: &Path) {
         std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn path_search_finds_first_executable_and_skips_invalid_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -1145,6 +1147,7 @@ mod tests {
         assert_eq!(resolve_in_path("checker", None, &[]), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn relative_and_empty_path_entries_and_explicit_relative_paths_are_rejected() {
         let cwd = std::env::current_dir().unwrap();
@@ -1168,6 +1171,7 @@ mod tests {
         target_vendor = "apple",
         ignore = "APFS refuses file names that are not UTF-8"
     )]
+    #[cfg(unix)]
     fn path_search_supports_spaces_symlinks_and_non_utf8_path_entries() {
         use std::os::unix::ffi::OsStringExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1185,6 +1189,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn project_candidates_and_symlinks_in_either_direction_are_forbidden() {
         let dir = tempfile::tempdir().unwrap();
