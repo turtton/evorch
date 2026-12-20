@@ -279,7 +279,16 @@ fn child() {
             }
         }
         "temp" => super::controls::check_temp(&temp, Path::new(args.next().unwrap())),
-        "network" => {
+        "network" | "offline-control" | "internet-client" => {
+            let approved = mode == "internet-client";
+            if mode != "network" {
+                // Both controls remain subject to the ordinary file rules.
+                let private = args.next().unwrap();
+                denied(fs::read(private));
+                denied(File::options().write(true).open("input.txt"));
+                assert_eq!(fs::read_to_string("input.txt").unwrap(), "確認済み");
+                println!("filesystem-restricted");
+            }
             use windows_sys::Win32::Networking::WinSock::{
                 WSACleanup, WSADATA, WSASYSCALLFAILURE, WSAStartup,
             };
@@ -294,8 +303,17 @@ fn child() {
                 assert_eq!(status, 0, "WSAStartup");
                 for endpoint in args {
                     let address: SocketAddr = endpoint.parse().unwrap();
-                    let err =
-                        TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap_err();
+                    let result = TcpStream::connect_timeout(&address, Duration::from_secs(5));
+                    if approved && !address.ip().is_loopback() {
+                        match result {
+                            Ok(_) => println!("internet-connected"),
+                            Err(error) => {
+                                println!("internet-unavailable {:?}", error.raw_os_error())
+                            }
+                        }
+                        continue;
+                    }
+                    let err = result.unwrap_err();
                     assert_eq!(err.raw_os_error(), Some(10013), "{address}: {err}");
                     println!("access-denied");
                 }

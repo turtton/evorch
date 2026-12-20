@@ -21,6 +21,11 @@ impl Image {
         Self::system("cmd.exe")
     }
 
+    #[cfg(test)]
+    pub(super) fn qualification_curl() -> io::Result<Self> {
+        Self::system("curl.exe")
+    }
+
     fn system(name: &'static str) -> io::Result<Self> {
         let path = system_directory()?.join(name);
         let mut pins = relative::pin_parents(&path)?;

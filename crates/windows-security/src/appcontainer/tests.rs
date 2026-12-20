@@ -3,6 +3,8 @@ use super::*;
 mod controls;
 #[path = "fixture.rs"]
 pub(super) mod fixture;
+#[path = "network_tests.rs"]
+mod network;
 #[path = "pipeline.rs"]
 mod pipeline;
 #[path = "terminal_tests.rs"]
@@ -29,8 +31,12 @@ fn fixture(parent: &Path) -> Stage {
 }
 
 fn fixture_with(parent: &Path, id: uuid::Uuid) -> Stage {
+    fixture_for_package(parent, Package::derive(id).unwrap())
+}
+
+fn fixture_for_package(parent: &Path, package: Package) -> Stage {
     crate::create_private(parent).unwrap();
-    let stage = Stage::with_package(parent, Package::derive(id).unwrap()).unwrap();
+    let stage = Stage::with_package(parent, package).unwrap();
     let path = parent.join("input.txt");
     fs::write(&path, "確認済み").unwrap();
     let source = crate::open_private(parent).unwrap();

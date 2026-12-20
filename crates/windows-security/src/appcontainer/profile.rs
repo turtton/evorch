@@ -4,7 +4,7 @@
 use super::token::Package;
 use std::{
     io,
-    ptr::{null, null_mut},
+    ptr::null_mut,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -25,16 +25,21 @@ impl Profile {
     }
 
     pub fn create(id: Uuid) -> io::Result<Self> {
+        Self::register(id, &Package::derive(id)?)
+    }
+
+    pub(super) fn register(id: Uuid, package: &Package) -> io::Result<Self> {
         let name = Package::name(id);
+        let caps = package.capabilities();
         let mut sid = null_mut();
-        // SAFETY: terminated strings, no capabilities and a writable return slot.
+        // SAFETY: terminated strings, live package grants and a writable return slot.
         let hr = unsafe {
             CreateAppContainerProfile(
                 name.as_ptr(),
                 name.as_ptr(),
                 name.as_ptr(),
-                null(),
-                0,
+                caps.Capabilities,
+                caps.CapabilityCount,
                 &mut sid,
             )
         };
@@ -54,14 +59,10 @@ impl Profile {
                 "CreateAppContainerProfile returned no SID",
             ));
         }
-        let package = Package::derive(id);
-        let matches = package.as_ref().is_ok_and(|package| {
-            // SAFETY: the derived and registered allocations are both live.
-            unsafe { EqualSid(sid, package.capabilities().AppContainerSid) != 0 }
-        });
+        // SAFETY: the registered and derived allocations are both live.
+        let matches = unsafe { EqualSid(sid, caps.AppContainerSid) != 0 };
         // SAFETY: the profile API returned a separate SID allocated by Windows.
         unsafe { FreeSid(sid) };
-        package?;
         if !matches {
             return Err(io::Error::other(
                 "registered AppContainer differs from derived SID",
