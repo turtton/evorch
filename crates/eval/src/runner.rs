@@ -218,8 +218,9 @@ pub async fn run_with_cleanup(
     mut on_run: impl FnMut(&RunReport),
     mut on_cleanup: impl FnMut(&Path, &crate::cleanup::Report),
 ) -> Result<Evaluation, EvalError> {
-    // Do not spend a provider request on an arm we cannot measure.
-    #[cfg(windows)]
+    // Keep release builds gated until the installed desktop test qualifies
+    // capture, provider preflight, both arms, verification and retirement.
+    #[cfg(all(windows, not(debug_assertions)))]
     if deps.isolation == Isolation::Production {
         return Err(EvalError::Usage(
             "the isolated Windows replay measurement worker is unavailable".into(),
@@ -407,7 +408,7 @@ pub async fn run_with_cleanup(
             deps,
         });
         let mut runs = Vec::new();
-        let preflight = preflight::check(&context, &configurations, &dir).await;
+        let preflight = preflight::check(&context, &configurations, &dir).await?;
         let preflight_path = dir.join(preflight::REPORT_FILE);
         output::write_json(&preflight_path, &preflight)?;
         if let Some(reason) = preflight.failure() {
@@ -765,7 +766,11 @@ async fn replay_once(
             result.pushed_refs,
         ),
         Err(error) => (
-            Status::Failed,
+            if driver::is_cancelled(context.deps.cancel.as_ref()) {
+                Status::Incomplete
+            } else {
+                Status::Failed
+            },
             format!(
                 "{}; the final workspace could not be read: {error}",
                 replay.reason
@@ -894,7 +899,7 @@ async fn verify_in(
         let ledger = ledger.clone();
         let project = project.to_owned();
         tokio::task::spawn_blocking(move || match context.deps.isolation {
-            Isolation::Production => context.isolated_tools(&project, &ledger),
+            Isolation::Production => Context::isolated_tools(&project, &ledger),
             Isolation::DirectUnchecked => {
                 Ok(Arc::new(DirectSandbox::new_unchecked()) as Arc<dyn Sandbox>)
             }

@@ -32,6 +32,12 @@ use windows_security::{
 // Each in-flight launch has one bounded disk snapshot, a profile and one
 // blocking owner. Bound this across runs too, including abandoned requests.
 static SLOTS: Semaphore = Semaphore::const_new(4);
+
+fn reserve_slot() -> io::Result<tokio::sync::SemaphorePermit<'static>> {
+    SLOTS
+        .try_acquire()
+        .map_err(|_| io::Error::other("Windows isolation is at capacity"))
+}
 enum Streams {
     Pipes(Pipes),
     Terminal(ProcessGroup, OwnedPtyMaster),
@@ -77,6 +83,59 @@ struct Launch {
 }
 
 impl IsolatedProcess {
+    fn pin_project(&self) -> io::Result<Vec<std::fs::File>> {
+        let project = self.workspace.pin()?;
+        if self.purpose.is_replay() {
+            windows_security::relative::verify_private_directory(
+                project.last().ok_or(io::ErrorKind::PermissionDenied)?,
+            )?;
+        }
+        Ok(project)
+    }
+
+    /// Check the snapshot, images and arguments on a blocking worker. No
+    /// subprocess is created, and the eventual run stages its own fresh inputs.
+    pub(crate) fn check_replay_verifier(
+        self,
+        cancel: &watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        if !matches!(self.purpose, super::Purpose::EvalVerification)
+            || !matches!(&self.cwd,Directory::Project(p) if p.as_os_str().is_empty())
+            || self.interactive
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let ledger = self
+            .ledger
+            .as_ref()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let _slot = reserve_slot()?;
+        let mut check = || {
+            if *cancel.borrow() || cancel.has_changed().is_err() || ledger.is_fenced() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        };
+        check()?;
+        let _pins = self.pin_project()?;
+        let staging = ScratchRoot::ephemeral()?;
+        let session = Session::prepare(
+            staging.parent(),
+            &self.workspace.root,
+            self.workspace.id,
+            std::path::Path::new(""),
+            self.command,
+            None,
+            &mut check,
+        )?;
+        session.retire()?.cleanup?;
+        check()
+    }
+
     /// Supply only the run's host-selected placement. Typed tools are exempt.
     #[must_use]
     pub fn with_shell_cpu(mut self, placement: Option<crate::ShellCpuPlacement>) -> Self {
@@ -192,11 +251,7 @@ impl Request {
             Self::Isolated(..) => (
                 "windows-isolation",
                 "windows-isolation-join",
-                Some(
-                    SLOTS
-                        .try_acquire()
-                        .map_err(|_| io::Error::other("Windows isolation is at capacity"))?,
-                ),
+                Some(reserve_slot()?),
             ),
             Self::Issue(_) => ("issue-submission", "issue-submission-join", None),
             Self::Resolver(_) => ("restart-resolver", "restart-resolver-join", None),
@@ -288,12 +343,7 @@ impl Launch {
                     _ => None,
                 };
                 self.check()?;
-                let project = shell.workspace.pin()?;
-                if shell.purpose.is_replay() {
-                    windows_security::relative::verify_private_directory(
-                        project.last().ok_or(io::ErrorKind::PermissionDenied)?,
-                    )?;
-                }
+                let project = shell.pin_project()?;
                 if let Some(permit) = &self.permit {
                     if permit.validate(std::path::Path::new("")).is_ok() {
                         shell.command.allow_project_edits();

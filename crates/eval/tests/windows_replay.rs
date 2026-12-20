@@ -444,4 +444,41 @@ async fn native_verification_preserves_tails_and_retires_before_reuse() {
             .is_err()
     );
     assert!(ledger.children().is_empty());
+    let registered = ledger.child_stats().registered;
+    let prepare = |script: &str| {
+        sandbox
+            .prepare_process(ProcessSpec::EvalVerification {
+                script: script.into(),
+                cwd: project.clone(),
+                extra_env: offline(),
+            })
+            .unwrap()
+    };
+    let ready = prepare(r".\verify.exe --hold-shell");
+    let missing = prepare(r".\absent.exe");
+    let cancelled = launch();
+    let expired = launch();
+    tokio::task::spawn_blocking(move || {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        ready.check_replay_verifier(&stop, end).unwrap();
+        assert!(missing.check_replay_verifier(&stop, end).is_err());
+        let (_keep, interrupt) = tokio::sync::watch::channel(true);
+        assert_eq!(
+            cancelled
+                .check_replay_verifier(&interrupt, end)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            expired
+                .check_replay_verifier(&stop, std::time::Instant::now())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(ledger.child_stats().registered, registered);
 }

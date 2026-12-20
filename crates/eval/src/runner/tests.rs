@@ -486,7 +486,8 @@ async fn preflight_accepts_explicit_simulator_with_conversation_only_worker() {
         &[(BASELINE, None)],
         &fixture.user.path().join("out"),
     )
-    .await;
+    .await
+    .unwrap();
     assert!(evidence.failure().is_none(), "{:?}", evidence.failure());
     let evidence = serde_json::to_value(evidence).unwrap();
     assert_eq!(evidence["checks"][1]["label"], "user_simulator");

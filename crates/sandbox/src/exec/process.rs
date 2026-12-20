@@ -191,6 +191,20 @@ impl ProcessLaunch {
         Self(Backend::Isolated(Box::new(plan)))
     }
 
+    /// Stage a replay verification on the blocking pool without executing
+    /// user code. The plan is consumed, so this cannot authorize a later run.
+    #[cfg(windows)]
+    pub fn check_replay_verifier(
+        self,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        match self.0 {
+            Backend::Isolated(plan) => plan.check_replay_verifier(cancel, deadline),
+            Backend::Command { .. } => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+
     pub fn program(&self) -> &str {
         match &self.0 {
             #[cfg(windows)]

@@ -66,7 +66,6 @@ impl Context {
     }
 
     pub(super) fn isolated_tools(
-        &self,
         project: &Path,
         ledger: &SpawnLedger,
     ) -> Result<Arc<dyn Sandbox>, String> {
@@ -85,7 +84,7 @@ impl Context {
     ) -> Result<(Arc<ToolExecutor>, Option<WorkspaceSeam>), String> {
         match self.deps.isolation {
             Isolation::Production => {
-                let sandbox = self.isolated_tools(project, ledger)?;
+                let sandbox = Self::isolated_tools(project, ledger)?;
                 let executor = runtime::production_executor_with_prepared_sandbox_and_ledger(
                     bus,
                     project.to_owned(),
