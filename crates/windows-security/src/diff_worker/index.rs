@@ -1,0 +1,233 @@
+//! Parse only regular stage-zero entries. No repository bytes are
+//! interpreted on Core's side of the process boundary.
+use gix_hash::{Kind, ObjectId};
+use std::{collections::HashMap, io};
+
+pub(super) struct Entry<'a> {
+    pub path: &'a str,
+    pub mode: u32,
+    pub id: ObjectId,
+}
+
+fn checksum(data: &[u8]) -> io::Result<ObjectId> {
+    let mut hash = gix_hash::hasher(Kind::Sha1);
+    hash.update(data);
+    hash.try_finalize().map_err(|_| unsupported())
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "isolated Git needs a self-contained, non-sparse v2 or v3 index",
+    )
+}
+
+fn take<'a>(data: &mut &'a [u8], len: usize) -> io::Result<&'a [u8]> {
+    let (head, tail) = data.split_at_checked(len).ok_or_else(unsupported)?;
+    *data = tail;
+    Ok(head)
+}
+
+fn word(data: &mut &[u8]) -> io::Result<u32> {
+    Ok(u32::from_be_bytes(take(data, 4)?.try_into().unwrap()))
+}
+
+// Intern each component under its own parent. A directory has exactly
+// one spelling and can never also be an ordinary file, including paths
+// that no longer exist in the worktree or are outside the requested filter.
+#[derive(Default)]
+struct Names<'a>(HashMap<(usize, String), Component<'a>>);
+struct Component<'a> {
+    id: usize,
+    spelling: &'a str,
+    directory: bool,
+}
+impl<'a> Names<'a> {
+    fn insert(&mut self, path: &'a str) -> io::Result<()> {
+        let mut parent = 0;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            crate::relative::check_name(part)?;
+            let folded = part.to_uppercase();
+            if matches!(folded.as_str(), ".GIT" | ".GITATTRIBUTES") {
+                return Err(unsupported());
+            }
+            let id = self.0.len() + 1;
+            let directory = parts.peek().is_some();
+            let component = self.0.entry((parent, folded)).or_insert(Component {
+                id,
+                spelling: part,
+                directory,
+            });
+            if component.id > 65_536
+                || component.spelling != part
+                || component.directory != directory
+            {
+                return Err(unsupported());
+            }
+            parent = component.id;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn entries(input: &[u8]) -> io::Result<Vec<Entry<'_>>> {
+    // SHA-1 index trailer. A different repository format is unsupported.
+    let mut data = input
+        .get(..input.len().checked_sub(20).ok_or_else(unsupported)?)
+        .ok_or_else(unsupported)?;
+    if checksum(data)?.as_bytes() != &input[data.len()..] || take(&mut data, 4)? != b"DIRC" {
+        return Err(unsupported());
+    }
+    let version = word(&mut data)?;
+    if !matches!(version, 2 | 3) {
+        return Err(unsupported());
+    }
+    let count = word(&mut data)? as usize;
+    if count > 32_768 {
+        return Err(unsupported());
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut names = Names::default();
+    let mut previous = "";
+    for _ in 0..count {
+        // Stat data, object id and flags. Reject gitlinks, sparse
+        // directories and symlinks rather than inspecting another tree.
+        let header = take(&mut data, 62)?;
+        let mode = u32::from_be_bytes(header[24..28].try_into().unwrap());
+        if !matches!(mode, 0o100644 | 0o100755) {
+            return Err(unsupported());
+        }
+        let flags = u16::from_be_bytes([header[60], header[61]]);
+        // No assume-valid, extended (including intent and skip), or merge stages.
+        if flags & 0xf000 != 0 {
+            return Err(unsupported());
+        }
+        let id = ObjectId::try_from(&header[40..60]).map_err(|_| unsupported())?;
+        let len = data
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or_else(unsupported)?;
+        if len.min(0xfff) != usize::from(flags & 0xfff) {
+            return Err(unsupported());
+        }
+        let path = std::str::from_utf8(take(&mut data, len)?).map_err(|_| unsupported())?;
+        if path <= previous || len > 64 * (255 * 3 + 1) || path.split('/').count() > 64 {
+            return Err(unsupported());
+        }
+        names.insert(path)?;
+        previous = path;
+        entries.push(Entry { path, mode, id });
+        // The NUL terminator is part of the 1–8 bytes of padding.
+        if take(&mut data, 8 - ((62 + len) % 8))?
+            .iter()
+            .any(|byte| *byte != 0)
+        {
+            return Err(unsupported());
+        }
+    }
+    while !data.is_empty() {
+        // Cache tree, resolve undo and index read optimizations only.
+        // In particular no split index, sparse index or fsmonitor state.
+        if !matches!(take(&mut data, 4)?, b"TREE" | b"REUC" | b"EOIE" | b"IEOT") {
+            return Err(unsupported());
+        }
+        let size = word(&mut data)?;
+        take(&mut data, size as usize)?;
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str, mode: u32, extension: &[u8]) -> Vec<u8> {
+        let mut data = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+        let start = data.len();
+        let mut header = [0; 62];
+        header[24..28].copy_from_slice(&mode.to_be_bytes());
+        header[60..].copy_from_slice(&(name.len() as u16).to_be_bytes());
+        data.extend(header);
+        data.extend(name.as_bytes());
+        data.resize(data.len() + 8 - (data.len() - start) % 8, 0);
+        data.extend(extension);
+        data.extend(checksum(&data).unwrap().as_bytes());
+        data
+    }
+
+    #[test]
+    fn refuses_unsupported_or_truncated_index_metadata() {
+        let check = |data: &[u8]| entries(data).map(drop);
+        let mut valid = fixture("子/例.txt", 0o100644, b"TREE\0\0\0\x01a");
+        check(&valid).unwrap();
+        assert!(check(&valid[..valid.len() - 1]).is_err());
+        let trailer = valid.len() - 20;
+        valid[trailer] ^= 1;
+        assert!(check(&valid).is_err());
+        let sign = |data: &mut Vec<u8>| {
+            data.truncate(trailer);
+            data.extend(checksum(data).unwrap().as_bytes());
+        };
+        valid[7] = 3;
+        sign(&mut valid);
+        check(&valid).unwrap();
+        for bit in [0x10, 0x20, 0x40, 0x80] {
+            valid[72] |= bit;
+            sign(&mut valid);
+            assert!(check(&valid).is_err());
+            valid[72] &= !bit;
+        }
+        for version in [0, 1, 4, 5] {
+            valid[7] = version;
+            sign(&mut valid);
+            assert!(check(&valid).is_err());
+        }
+        for name in [
+            "",
+            "../outside",
+            "C:/outside",
+            "file:stream",
+            ".GIT/config",
+            "a\\b",
+            "a./b",
+            "sub/AUX.txt",
+            "COM1",
+            "dir/.gitattributes",
+        ] {
+            assert!(check(&fixture(name, 0o100644, b"")).is_err(), "{name}");
+        }
+        for mode in [0o160000, 0o120000, 0o040000] {
+            assert!(check(&fixture("a", mode, b"")).is_err());
+        }
+        for ext in [b"link", b"sdir", b"FSMN", b"UNTR", b"abcd"] {
+            assert!(check(&fixture("a", 0o100755, &[&ext[..], &[0; 4]].concat())).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_duplicates_case_aliases_and_unsorted_entries() {
+        let pair = |first, second| {
+            let mut data = fixture(first, 0o100644, b"");
+            data.truncate(data.len() - 20);
+            let other = fixture(second, 0o100644, b"");
+            data.extend(&other[12..other.len() - 20]);
+            data[11] = 2;
+            data.extend(checksum(&data).unwrap().as_bytes());
+            data
+        };
+        assert_eq!(entries(&pair("a", "b")).unwrap().len(), 2);
+        assert_eq!(entries(&pair("dir/a", "dir/b")).unwrap().len(), 2);
+        for (a, b) in [
+            ("a", "a"),
+            ("b", "a"),
+            ("A", "a"),
+            ("a", "a/b"),
+            ("Dir/a", "dir/b"),
+            ("a/b", "a/b/c"),
+            ("x/A/b", "x/a/c"),
+        ] {
+            assert!(entries(&pair(a, b)).is_err());
+        }
+    }
+}

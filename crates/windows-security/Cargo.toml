@@ -6,7 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+diff-worker = ["dep:gix-odb", "dep:gix-object", "dep:gix-hash", "dep:gix-quote", "dep:similar"]
+
+[[bin]]
+name = "evorch-git-worker"
+path = "src/diff_main.rs"
+required-features = ["diff-worker"]
+test = false
+bench = false
+
 [target.'cfg(windows)'.dependencies]
+gix-odb = { version = "0.87", features = ["sha1"], optional = true }
+gix-object = { version = "0.66", optional = true }
+gix-hash = { version = "0.28", features = ["sha1"], optional = true }
+gix-quote = { version = "0.10", optional = true }
+similar = { workspace = true, optional = true }
 uuid.workspace = true
 libc = "0.2"
 windows-sys = {version = "0.61.2", features = [

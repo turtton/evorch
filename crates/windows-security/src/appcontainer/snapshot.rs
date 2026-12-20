@@ -115,7 +115,7 @@ impl Project {
             let grant = super::stage::read_grant(&stage.package)?;
             let tree = relative::StagedObjects::with_acl(&grant, |objects| {
                 // A separate read-only subtree keeps imported project
-                // files out of the Git loader and synthetic metadata.
+                // files out of the worker's loader directory.
                 let nested;
                 let (destination, depth, selection) = match layout {
                     Layout::Workspace(_) => (&stage.snapshot, 0, None),

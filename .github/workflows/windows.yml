@@ -68,10 +68,24 @@ jobs:
         shell: pwsh
         run: .\windows\qualify-video.ps1
       - run: cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache
-      # Show isolated fixture controls (including Winsock startup) without
-      # passing libtest flags to the CLI-style Core handoff test executable.
-      - run: cargo test --locked -p windows-security -- --show-output
+      - name: Test Windows isolation and compare the staged worker against Git for Windows
         if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cargo build --locked -p windows-security --features diff-worker --bin evorch-git-worker
+          if ($LASTEXITCODE) { throw 'Git worker build failed' }
+          # Keep the test image in a fresh per-user installation, outside the
+          # checkout. Cargo output can contain hard links and cannot be launched.
+          $dir = Join-Path $env:LOCALAPPDATA "evorch-git-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          try {
+            $env:EVORCH_TEST_GIT_WORKER = Join-Path $dir 'evorch-git-worker.exe'
+            Copy-Item -LiteralPath target/debug/evorch-git-worker.exe -Destination $env:EVORCH_TEST_GIT_WORKER
+            cargo test --locked -p windows-security --features diff-worker -- --show-output
+            if ($LASTEXITCODE) { throw 'Windows isolation tests failed' }
+          } finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+          }
       # Resolve the two test suites together so Cargo shares their dev
       # dependencies. Keep the packaged desktop on its own critical path.
       - name: Test shared workbench screens, data channels and host services

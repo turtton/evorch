@@ -47,10 +47,20 @@ fn unnamed() -> io::Result<OwnedHandle> {
 /// process creation attribute list before any child thread exists.
 pub(crate) fn kill_on_close() -> io::Result<OwnedHandle> {
     let job = unnamed()?;
+    configure_private_job(&job, None)?;
+    Ok(job)
+}
+
+/// Only configure freshly created private Jobs before process creation.
+pub(crate) fn configure_private_job(job: &OwnedHandle, memory: Option<usize>) -> io::Result<()> {
     // SAFETY: the Job and the initialized limits buffer are live throughout the call.
     unsafe {
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(bytes) = memory {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.JobMemoryLimit = bytes;
+        }
         if SetInformationJobObject(
             job.as_raw_handle(),
             JobObjectExtendedLimitInformation,
@@ -60,7 +70,7 @@ pub(crate) fn kill_on_close() -> io::Result<OwnedHandle> {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(job)
+        Ok(())
     }
 }
 

@@ -1,96 +1,51 @@
+//! Git for Windows is the host-side oracle on a synthetic repository.
+//! The LPAC uses the Rust worker and never starts Git or reads host config.
 use super::*;
-use std::ffi::OsString;
+use std::{fs::File, os::windows::fs::OpenOptionsExt, path::PathBuf};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
-fn measure(stage: &mut Stage) -> io::Result<bool> {
-    let start = Instant::now();
-    let image = Shell::git(stage, &mut || Ok(()))?;
-    // Never let the loader search a workspace for imported libraries.
-    stage.cwd = image.path().parent().unwrap().to_path_buf();
-    assert_eq!(stage.cwd, stage.workspace.join("git bin"));
-    let elapsed = start.elapsed();
-    let mut args = [
-        "--no-pager",
-        "diff",
-        "--no-index",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--",
-    ]
-    .map(OsString::from)
-    .to_vec();
-    args.extend(["old.txt", "new.txt"].map(|name| stage.workspace.join(name).into_os_string()));
-    let (input, writer) = io::pipe()?;
-    drop(writer);
-    let (reader, output) = io::pipe()?;
-    let child = Suspended::create(
-        stage,
-        Program::Executable(&image, &args),
-        &input,
-        &output,
-        &output,
-    )?;
-    drop((input, output));
-    child.verify(stage).unwrap();
-    let drain = std::thread::spawn(move || {
-        let mut buf = vec![];
-        reader.take(8192).read_to_end(&mut buf).unwrap();
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    child.resume().unwrap();
-    let code = child.wait(Duration::from_secs(15));
-    child.retire().unwrap();
-    let patch = drain.join().unwrap();
-    let code = code?;
-    let ok = code == 1 && patch.contains("-previous") && patch.contains("+updated");
-    eprintln!(
-        "LPAC Git staged, prepare={elapsed:?}, total={:?}, code={code:#x}, patch={ok}",
-        start.elapsed()
-    );
-    if !ok {
-        let reason = patch.lines().next().unwrap_or_default();
-        eprintln!("LPAC Git first diagnostic: {reason:?}");
-    }
-    Ok(ok)
+struct Fixture {
+    temp: tempfile::TempDir,
+    workspace: PathBuf,
+    private: PathBuf,
 }
 
-#[test]
-fn qualify_git_for_windows_without_an_ambient_loader_path() {
-    if std::env::var_os("GITHUB_ACTIONS").is_none() {
-        return;
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("Japanese 日本語");
+        let private = temp.path().join("stage");
+        crate::create_private(&private).unwrap();
+        fs::create_dir_all(workspace.join("sub folder")).unwrap();
+        let fixture = Self {
+            temp,
+            workspace,
+            private,
+        };
+        fixture.git(&["init", "--template="]);
+        fixture.git(&["config", "core.autocrlf", "true"]);
+        fixture.git(&["config", "core.filemode", "false"]);
+        fixture
     }
-    let root = tempfile::tempdir().unwrap();
-    {
-        let profile = Profile::new().unwrap();
-        let mut stage = fixture_with(&root.path().join(profile.id.to_string()), profile.id);
-        write_new(&stage.workspace.join("old.txt"), b"previous\n");
-        write_new(&stage.workspace.join("new.txt"), b"updated\n");
-        write_new(
-            &stage.workspace.join("zlib1.dll"),
-            b"invalid workspace library",
-        );
-        assert!(measure(&mut stage).unwrap());
-        drop(stage);
-        profile.close().unwrap();
-    }
-    root.close().unwrap();
-}
 
-// This control goes through the real repository view, Job and cleanup.
-// Use a new, known fixture before adding hostile local Git configuration.
-#[test]
-fn isolated_index_diff_matches_git_for_windows() {
-    if std::env::var_os("GITHUB_ACTIONS").is_none() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let workspace = dir.path().join("Japanese 日本語");
-    let private = dir.path().join("stage");
-    crate::create_private(&private).unwrap();
-    let sub = workspace.join("sub folder");
-    fs::create_dir_all(&sub).unwrap();
-    let (_file, bin) = shell::git::machine().unwrap();
-    let exe = bin.original().join("git.exe");
-    let reference = |args: &[&str]| {
+    fn git(&self, args: &[&str]) -> Vec<u8> {
+        let base = crate::installation::program_files().unwrap().join("Git");
+        let bin = if base.join("ucrt64").try_exists().unwrap() {
+            base.join(r"ucrt64\bin")
+        } else {
+            base.join(r"mingw64\bin")
+        };
+        let dir = crate::installation::Directory::pin(&bin).unwrap();
+        let exe = bin.join("git.exe");
+        // Machine Git may be hard linked. Only the oracle can use it.
+        let _pin = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&exe)
+            .unwrap();
+        dir.require_member(&exe).unwrap();
+        crate::validate_installation(&exe).unwrap();
         let mut command = Command::new(&exe);
         for (key, _) in std::env::vars_os() {
             if key
@@ -104,64 +59,246 @@ fn isolated_index_diff_matches_git_for_windows() {
         let result = command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", dir.path().join("empty"))
-            .current_dir(&workspace)
+            .env("GIT_CONFIG_GLOBAL", self.temp.path().join("empty"))
+            .current_dir(&self.workspace)
             .args([
                 "--no-pager",
                 "-c",
-                "core.autocrlf=true",
+                "user.email=evorch@example.invalid",
                 "-c",
-                "core.filemode=false",
+                "user.name=Fixture",
             ])
             .args(args)
             .output()
             .unwrap();
-        assert!(result.status.success(), "{:?}", result.status);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         result.stdout
-    };
-    reference(&["init", "--template="]);
-    let path = sub.join("変更.txt");
-    let sibling = workspace.join("sibling");
-    fs::write(&path, "first\r\nbefore\r\n").unwrap();
-    fs::write(&sibling, "before\r\n").unwrap();
-    reference(&["add", "."]);
-    fs::write(&path, "first\r\nafter\r\n").unwrap();
-    fs::write(&sibling, "elsewhere\r\n").unwrap();
-    let expected = reference(&["diff", "--", "sub folder/変更.txt"]);
-    assert!(String::from_utf8_lossy(&expected).contains("+after"));
-    assert!(!String::from_utf8_lossy(&expected).contains("elsewhere"));
+    }
+
+    fn session(&self, cwd: &str, path: Option<&str>) -> io::Result<Session> {
+        let id = crate::identity(&crate::relative::open_root(&self.workspace)?)?;
+        Session::prepare(
+            &self.private,
+            &self.workspace,
+            id,
+            Path::new(cwd),
+            Invocation::git_diff(path.map(str::to_owned)),
+            None,
+            &mut || Ok(()),
+        )
+    }
+
+    fn worker(&self, cwd: &str, path: Option<&str>, success: bool) -> Vec<u8> {
+        let start = Instant::now();
+        let mut session = self.session(cwd, path).unwrap();
+        let prepared = start.elapsed();
+        let Pipes {
+            input,
+            output,
+            error,
+            ..
+        } = session.start().unwrap();
+        drop(input);
+        let drain = |pipe: io::PipeReader| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                pipe.take((16 << 20) + 1).read_to_end(&mut bytes).unwrap();
+                bytes
+            })
+        };
+        let stdout = drain(output);
+        let stderr = drain(error);
+        session.resume().unwrap();
+        let status = session.wait(Duration::from_secs(15)).unwrap();
+        session.retire().unwrap().cleanup.unwrap();
+        let stdout = stdout.join().unwrap();
+        let stderr = stderr.join().unwrap();
+        eprintln!(
+            "LPAC Git worker: prepare={prepared:?}, total={:?}, code={status:#x}, bytes={}",
+            start.elapsed(),
+            stdout.len()
+        );
+        assert_eq!(fs::read_dir(&self.private).unwrap().count(), 0);
+        assert_eq!(status == 0, success, "{}", String::from_utf8_lossy(&stderr));
+        if !success {
+            assert!(
+                stdout.is_empty(),
+                "a rejected repository emitted a partial patch"
+            );
+            assert!(!stderr.is_empty());
+        }
+        stdout
+    }
+}
+
+fn requested() -> bool {
+    std::env::var_os("EVORCH_TEST_GIT_WORKER").is_some()
+        || std::env::var_os("GITHUB_ACTIONS").is_some()
+}
+
+#[test]
+fn isolated_index_diff_matches_git_for_windows() {
+    if !requested() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let path = |relative: &str| fixture.workspace.join(relative);
+    type Edit<'a> = (&'a str, &'a [u8], Option<&'a [u8]>);
+    let edits: &[Edit<'_>] = &[
+        (
+            "sub folder/変更.txt",
+            b"first\r\nbefore\r\n",
+            Some(b"first\r\nafter\r\n"),
+        ),
+        ("sub folder/space text", b"before\r\n", Some(b"after\r\n")),
+        (
+            "repeated",
+            b"A\r\nB\r\nB\r\nB\r\nC\r\n",
+            Some(b"A\r\nB\r\nB\r\nC\r\n"),
+        ),
+        ("sibling", b"before\r\n", Some(b"elsewhere\r\n")),
+        ("deleted file", b"old", None),
+        ("empty", b"", None),
+        ("binary", b"bin\0abc\r\n", Some(b"bin\0def\r\n")),
+        ("binary deletion", b"bin\0abc\r\n", None),
+        ("missing newline", b"first\r\nold", Some(b"first\r\nend")),
+        ("last line", b"first\r\n", Some(b"end")),
+    ];
+    for (name, before, _) in edits {
+        fs::write(path(name), before).unwrap();
+    }
+    fixture.git(&["add", "."]);
+    fixture.git(&["commit", "-q", "-m", "fixture"]);
+    fs::write(path("staged"), b"only in index").unwrap();
+    fixture.git(&["add", "staged"]);
+    fs::write(path("untracked"), b"not in patch").unwrap();
+    for (name, _, after) in edits {
+        match after {
+            None => fs::remove_file(path(name)).unwrap(),
+            Some(bytes) => fs::write(path(name), bytes).unwrap(),
+        }
+    }
+    let file = fixture.git(&["diff", "--", "sub folder/変更.txt"]);
+    assert!(String::from_utf8_lossy(&file).contains("+after"));
+    assert!(!String::from_utf8_lossy(&file).contains("elsewhere"));
+    let directory = fixture.git(&["diff", "--", "sub folder"]);
+    let all = fixture.git(&["diff"]);
+    assert!(String::from_utf8_lossy(&all).contains("Binary files"));
+    assert_eq!(fixture.worker("", None, true), all);
+    assert_eq!(fixture.worker("sub folder", Some("."), true), directory);
+    assert!(fixture.worker("", Some("staged"), true).is_empty());
+    fixture.git(&["repack", "-a", "-d"]);
+    assert!(
+        fs::read_dir(path(".git/objects/pack"))
+            .unwrap()
+            .any(|item| item
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "pack"))
+    );
+    assert_eq!(fixture.worker("", None, true), all);
+    for (key, value) in [
+        ("core.quotepath", "false"),
+        ("core.autocrlf", "false"),
+        ("core.autocrlf", "input"),
+    ] {
+        fixture.git(&["config", key, value]);
+        assert_eq!(fixture.worker("", None, true), fixture.git(&["diff"]));
+    }
+    // The isolated copy must never search project DLLs or execute helpers.
+    fs::write(path("libz-1.dll"), b"invalid loader candidate").unwrap();
     fs::write(
-        workspace.join(".git/config"),
+        path(".git/config"),
         "[diff]\nexternal = unavailable.exe\n[core]\nfsmonitor = unavailable.exe\n",
     )
     .unwrap();
-    fs::write(workspace.join("libz-1.dll"), b"invalid loader candidate").unwrap();
-    let id = crate::identity(&crate::relative::open_root(&workspace).unwrap()).unwrap();
-    let mut session = Session::prepare(
-        &private,
-        &workspace,
-        id,
-        Path::new("sub folder"),
-        Invocation::git_diff(Some("変更.txt".into())),
-        None,
-        &mut || Ok(()),
-    )
-    .unwrap();
-    let Pipes {
-        input,
-        mut output,
-        mut error,
-        ..
-    } = session.start().unwrap();
-    drop(input);
-    session.resume().unwrap();
-    let status = session.wait(Duration::from_secs(15)).unwrap();
-    let mut stdout = Vec::new();
-    output.read_to_end(&mut stdout).unwrap();
-    let mut stderr = String::new();
-    error.read_to_string(&mut stderr).unwrap();
+    assert_eq!(fixture.worker("sub folder", Some("変更.txt"), true), file);
+    for path in [
+        ".git",
+        ".GiT/config",
+        "../outside",
+        ":(top)foo",
+        "C:/windows",
+    ] {
+        assert!(fixture.session("", Some(path)).is_err());
+    }
+    assert_eq!(fs::read_dir(&fixture.private).unwrap().count(), 0);
+}
+
+#[test]
+fn isolated_git_rejects_incomplete_inputs_and_retires_cancelled_workers() {
+    if !requested() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let path = |relative: &str| fixture.workspace.join(relative);
+    fs::write(path("a"), "original\r\n").unwrap();
+    fs::write(path("z"), "last\r\n").unwrap();
+    fixture.git(&["add", "."]);
+    let blob = String::from_utf8(fixture.git(&["rev-parse", ":z"])).unwrap();
+    fs::write(path("a"), "change\r\n").unwrap();
+    let mut session = fixture.session("", None).unwrap();
+    let pipes = session.start().unwrap();
+    assert!(
+        session
+            .resume_with(|| Err::<(), _>(io::ErrorKind::Interrupted.into()))
+            .is_err()
+    );
+    drop(pipes);
     session.retire().unwrap().cleanup.unwrap();
-    assert_eq!(status, 0, "{stderr}");
-    assert_eq!(stdout, expected);
-    assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&fixture.private).unwrap().count(), 0);
+    assert!(!fixture.worker("", None, true).is_empty());
+    for name in [
+        ".git/objects/info/alternates",
+        ".gitattributes",
+        ".git/objects/pack/a.promisor",
+    ] {
+        let name = path(name);
+        fs::create_dir_all(name.parent().unwrap()).unwrap();
+        fs::write(&name, b"unavailable").unwrap();
+        fixture.worker("", None, false);
+        fs::remove_file(name).unwrap();
+    }
+    let index = path(".git/index");
+    let mut bytes = fs::read(&index).unwrap();
+    let original = bytes.clone();
+    bytes[12] ^= 1;
+    fs::write(&index, bytes).unwrap();
+    fixture.worker("", None, false);
+    fs::write(index, original).unwrap();
+    fs::File::create(path("z"))
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    fixture.worker("", None, false);
+    fs::write(path("z"), "different").unwrap();
+    let blob = blob.trim();
+    let object = path(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    fs::rename(object, path("missing")).unwrap();
+    fixture.worker("", None, false);
+}
+
+#[test]
+fn rejects_linked_worker_images_and_locks_the_identity_during_copy() {
+    use crate::installation;
+    let root = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+    let exe = root.path().join("worker.exe");
+    let alias = root.path().join("alias.exe");
+    fs::write(&exe, b"fixture").unwrap();
+    fs::hard_link(&exe, &alias).unwrap();
+    assert!(installation::pin_executable(&exe).is_err());
+    fs::remove_file(&alias).unwrap();
+    let (pinned, _parents) = installation::pin_executable(&exe).unwrap();
+    let expected = crate::identity(&pinned).unwrap();
+    assert!(fs::write(&exe, b"changed").is_err());
+    assert_eq!(
+        crate::identity(&File::open(&exe).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&exe).unwrap(), b"fixture");
 }

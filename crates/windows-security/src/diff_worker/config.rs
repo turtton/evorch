@@ -4,20 +4,16 @@ use std::io;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Settings {
-    pub autocrlf: &'static str,
-    pub eol: &'static str,
-    pub quote_path: &'static str,
-    pub ignore_case: &'static str,
+    pub autocrlf: bool,
+    pub quote_path: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         // Git for Windows installer defaults for a local NTFS worktree.
         Self {
-            autocrlf: "true",
-            eol: "native",
-            quote_path: "true",
-            ignore_case: "true",
+            autocrlf: true,
+            quote_path: true,
         }
     }
 }
@@ -29,10 +25,10 @@ fn unsupported() -> io::Error {
     )
 }
 
-fn boolean(value: &str) -> io::Result<&'static str> {
+fn boolean(value: &str) -> io::Result<bool> {
     match value {
-        "true" | "on" | "yes" | "1" => Ok("true"),
-        "false" | "off" | "no" | "0" | "" => Ok("false"),
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" | "" => Ok(false),
         _ => Err(unsupported()),
     }
 }
@@ -78,20 +74,16 @@ impl Settings {
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(value);
             match key.trim() {
-                "autocrlf" if value == "input" => settings.autocrlf = "input",
+                "autocrlf" if value == "input" => settings.autocrlf = true,
                 "autocrlf" => settings.autocrlf = boolean(value)?,
-                "eol" => {
-                    settings.eol = match value {
-                        "lf" => "lf",
-                        "crlf" => "crlf",
-                        "native" => "native",
-                        _ => return Err(unsupported()),
-                    }
+                // core.eol affects checkout, not the conversion to the index.
+                "eol" if !matches!(value, "lf" | "crlf" | "native") => return Err(unsupported()),
+                "ignorecase" => {
+                    boolean(value)?;
                 }
                 "quotepath" => settings.quote_path = boolean(value)?,
-                "ignorecase" => settings.ignore_case = boolean(value)?,
                 "repositoryformatversion" if value != "0" => return Err(unsupported()),
-                "bare" | "filemode" | "sparsecheckout" if boolean(value)? != "false" => {
+                "bare" | "filemode" | "sparsecheckout" if boolean(value)? => {
                     return Err(unsupported());
                 }
                 "worktree" | "attributesfile" => return Err(unsupported()),
@@ -114,17 +106,14 @@ mod tests {
         assert_eq!(
             settings,
             Settings {
-                autocrlf: "false",
-                eol: "lf",
-                quote_path: "false",
-                ignore_case: "true"
+                autocrlf: false,
+                quote_path: false,
             }
         );
-        assert_eq!(
+        assert!(
             Settings::parse(b"[core]\nautocrlf = input")
                 .unwrap()
-                .autocrlf,
-            "input"
+                .autocrlf
         );
     }
 

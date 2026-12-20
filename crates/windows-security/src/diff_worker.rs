@@ -1,0 +1,124 @@
+//! Read only explicitly staged worktree files, index and local objects.
+//! No Git startup, global configuration, external drivers or hooks.
+mod config;
+mod index;
+mod patch;
+mod repository;
+
+use gix_hash::{Kind::Sha1, ObjectId};
+use gix_object::{FindExt, Kind::Blob};
+use repository::{read, unsupported};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+const MAX_FILE: usize = 16 << 20;
+
+fn blob_id(data: &[u8]) -> io::Result<ObjectId> {
+    gix_object::compute_hash(Sha1, Blob, data).map_err(|_| unsupported())
+}
+
+// Only names enumerated in this immutable snapshot may be opened. Reject
+// short names and case aliases, even when the filesystem resolves them.
+#[derive(Default)]
+struct Directories(HashMap<PathBuf, HashSet<OsString>>);
+
+impl Directories {
+    fn worktree(&mut self, root: &Path, path: &str) -> io::Result<Option<Vec<u8>>> {
+        let mut current = root.to_owned();
+        for part in path.split('/') {
+            let names = match self.0.entry(current.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if current.join(".gitattributes").try_exists()? {
+                        return Err(unsupported());
+                    }
+                    e.insert(
+                        fs::read_dir(&current)?
+                            .map(|item| item.map(|f| f.file_name()))
+                            .collect::<io::Result<_>>()?,
+                    )
+                }
+            };
+            current.push(part);
+            if !names.contains(std::ffi::OsStr::new(part)) {
+                return if current.try_exists()? {
+                    Err(unsupported())
+                } else {
+                    Ok(None)
+                };
+            }
+        }
+        read(&current, MAX_FILE as u64).map(Some)
+    }
+}
+
+fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
+    let git = root.join(".git");
+    let settings = repository::validate(&git)?;
+    let index = git.join("index");
+    if !index.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let data = read(&index, 64 << 20)?;
+    let entries = index::entries(&data)?;
+    let store = gix_odb::at_opts(
+        git.join("objects"),
+        Sha1,
+        None,
+        gix_odb::store::init::Options {
+            alloc_limit_bytes: Some(MAX_FILE * 2),
+            current_dir: Some(root.to_owned()),
+            use_multi_pack_index: false,
+            ..Default::default()
+        },
+    )?;
+    let mut directories = Directories::default();
+    let mut buf = Vec::new();
+    let mut patch = patch::Patch::default();
+    let mut remaining = 512usize << 20;
+    for entry in entries {
+        if let Some(path) = filter
+            && path != "."
+            && path != entry.path
+            && !entry
+                .path
+                .strip_prefix(path)
+                .is_some_and(|s| s.starts_with('/'))
+        {
+            continue;
+        }
+        let original = store.find(&entry.id, &mut buf).map_err(|_| unsupported())?;
+        if original.kind != Blob
+            || original.data.len() > MAX_FILE
+            || blob_id(original.data)? != entry.id
+        {
+            return Err(unsupported());
+        }
+        let new = directories.worktree(root, entry.path)?;
+        remaining = remaining
+            .checked_sub(original.data.len() + new.as_ref().map_or(0, Vec::len))
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        patch.append(&store, &settings, &entry, original.data, new)?;
+    }
+    Ok(patch.0)
+}
+
+/// Entry point for the separately packaged, resource-limited worker.
+pub fn run() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let root = PathBuf::from(args.next().ok_or_else(unsupported)?);
+    let filter = args
+        .next()
+        .map(|s| s.into_string().map_err(|_| unsupported()))
+        .transpose()?;
+    if !root.is_absolute() || args.next().is_some() {
+        return Err(unsupported());
+    }
+    let output = patch(&root, filter.as_deref())?;
+    io::stdout().lock().write_all(&output)
+}

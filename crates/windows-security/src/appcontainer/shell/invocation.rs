@@ -41,7 +41,7 @@ pub(in crate::appcontainer) struct Stage {
 enum Bound {
     Script(OsString),
     Executable(Vec<OsString>),
-    Git(git::Parameters),
+    Git(Vec<OsString>),
 }
 
 impl Stage {
@@ -396,10 +396,10 @@ impl Command {
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
             Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
             Kind::GitDiff(path) => {
-                let params = git::prepare(stage, path.as_deref(), check)?;
-                let image = Image::git(stage, check)?;
+                let args = git::prepare(stage, path.as_deref())?;
+                let image = Image::git(stage, workspace, check)?;
                 stage.cwd = image.path().parent().ok_or_else(crate::denied)?.to_owned();
-                (image, Bound::Git(params))
+                (image, Bound::Git(args))
             }
         };
         Ok(Stage {

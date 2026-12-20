@@ -2,6 +2,8 @@
 //! New private directories have a protected DACL. Files and directories inside inherit it.
 #![cfg(windows)]
 pub mod appcontainer;
+#[cfg(feature = "diff-worker")]
+pub mod diff_worker;
 pub mod installation;
 pub mod job;
 mod private_file;
