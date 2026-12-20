@@ -1,0 +1,595 @@
+# ADR 0052: Add a Seatbelt (sandbox-exec) tool sandbox backend for macOS
+
+## Status
+
+Accepted (2026-12-20). Nothing is implemented yet. It follows up
+[ADR 0021](0021-bwrap-linux-sandbox.md), which left macOS and Windows implementations for later, and
+[ADR 0009](0009-platform-linux-first-gui-only.md), which planned macOS (Seatbelt) for after Linux.
+The owner has decided the guarantee level (macOS is an explicitly weaker level than Linux), loopback,
+escaped descendants, Homebrew prefixes and the validation gate; see [Owner decisions](#owner-decisions).
+
+## Context
+
+A configured core cannot run tools on macOS. `ExecutionComponents::production_owned`
+(`crates/workbench-host/src/bootstrap/components.rs`) always calls `BwrapSandbox::detect_owned`, the
+planned bootstrap builds a `PlannedBwrap` (`crates/workbench-host/src/bootstrap/mod.rs`), and per-run
+sandboxes come from `OwnedBwrapFactory` and `BwrapFactory` (`crates/runtime/src/network.rs`). All of
+them fail closed when bubblewrap is missing, as ADR 0021 requires. PR #1951 made the unconfigured
+core, the CLI and the GUI start on macOS and gated the bwrap tests to Linux. It did not add a backend.
+
+### The sandbox abstraction today
+
+- `Sandbox` (`crates/sandbox/src/exec.rs`) turns a `CommandSpec` into a `WrappedCommand` (program,
+  arguments, environment, `inherit_env`). `with_network_access()` returns the same filesystem sandbox
+  with the network, and fails closed by default. Tool children start through the typed owners in
+  `sandbox::owned` with the wrapped command.
+- `SandboxBoundary` (`crates/sandbox/src/boundary.rs`) is the one description of what a run may see.
+  The bwrap mount plan (`boundary/mounts.rs`) and the direct file-tool path check are both derived from
+  it ([ADR 0033](0033-file-tool-path-boundary.md)). It holds the project root, the system paths (today
+  always the Linux `DEFAULT_RO_BINDS`: `/usr`, `/bin`, `/lib`, `/lib64`, `/etc`, `/nix`), read-only and
+  read-write regions, the project allowed directories ([ADR 0032](0032-project-allowed-directories.md)),
+  the thread read-only directories with their pinned device and inode
+  ([ADR 0051](0051-thread-read-only-directories.md)), the scratch, the Cargo and rustup caches, the host
+  HOME for mirrors, and `scratch_only_writes` for the Planner.
+- The mount plan is ordered, and a later mount wins where two overlap: system paths, the scratch at
+  `/tmp`, early cache projections, allowed directories, cache overlays, HOME mirrors, the scratch at its
+  host path, read-only regions, thread read-only directories, late cache projections, read-write
+  regions, and the project root last.
+- Unisolated paths are explicit: the reviewed escalation (`composition::unsandboxed`, and the pinned
+  host launch built in `tools/src/tools/shell.rs`) and `DirectSandbox::new_unchecked()`, a public but
+  explicitly named opt-out used by tests and by evaluation's `DirectUnchecked` mode.
+
+### Every production constructor of a bwrap sandbox
+
+| Constructor | Use | Plan on macOS |
+|---|---|---|
+| `ExecutionComponents::production_owned`, `PlannedBwrap` (bootstrap), `OwnedBwrapFactory`, `BwrapFactory`, `network::build_sandbox` | The shell, git diff and the other tool children of agent runs | Seatbelt (this ADR) |
+| `composition::production_sandbox` (`ToolExecutor::with_production_sandbox`) | Executor built from a configuration, tests | Seatbelt, through the same platform function |
+| `MinimalSandbox` (`run_js`, [ADR 0039](0039-js-code-mode-tool.md)) | One prebuilt worker with nothing from the host | Its own Seatbelt design, later step; unavailable until then |
+| `InferenceSandbox` ([ADR 0048](0048-claude-subscription-agent-sdk.md)) | The Claude Agent SDK child behind the egress relay | Stays unavailable; separate design |
+| `eval/src/runner.rs` measurement, `runtime/src/runtime/benchmark.rs`, `evorch-offline` benchmark verifier | Evaluation and benchmarks, all with `isolate_processes` | Stay Linux-only: they rely on the PID namespace, which Seatbelt cannot give (gap 2) |
+
+### What bwrap guarantees for the ordinary shell, and the tests
+
+This table covers isolated shell and git execution. `/dev` and `/proc` are mounted in addition to the
+boundary, and the PID namespace is opt-in.
+
+| Guarantee | How bwrap provides it | Tests |
+|---|---|---|
+| Fail-closed detection | `probe` runs `bwrap --ro-bind / / --unshare-net --die-with-parent true`; any failure is `BwrapUnavailable`, no fallback | `bwrap.rs` unit `missing_program_fails_closed`, `composition.rs` `*_propagates_fail_closed`, `session.rs` `fails_closed_when_wrapping_is_denied`, `owned.rs` `spawn_sandboxed_starts_nothing_when_wrapping_is_denied_or_the_fence_is_closed`, `startup.rs` `before_initialization_even_execution_attempts_cannot_probe` |
+| Only the boundary is visible | A new mount namespace with the boundary's mounts (plus the directory skeleton bwrap creates for mount points) | unit `bwrap_mounts_exactly_the_boundary_regions`, `tests/bwrap.rs` `credentials_are_isolated` |
+| Writes only where the boundary allows, in mount order | `--bind` and `--ro-bind`, later mounts win; separate mounts also make `link` and `rename` across regions fail with `EXDEV` | `writes_are_scoped_to_workspace`, `rw_binds_ordered_after_ro_binds`, `two_layer.rs` `approved_bwrap_write_is_confined_to_workspace`, `home_mirrors.rs` `scratch_only_writes_confines_every_write_to_the_scratch` |
+| Private HOME and `/tmp` | The scratch at its host path and at `/tmp`; HOME is `/tmp/home`; caches and HOME mirrors of allowed directories are aliased into it, an explicit mirror winning over a cache alias of the same subtree | `scratch_survives_calls_and_relative_cwd_is_workspace_based`, `configured_scratch_is_shared_at_its_host_path_and_tmp`, `nested_evorch_outputs_go_to_the_writable_scratch`, `home_mirrors.rs` (all four) |
+| Automatic caches readable, not writable, without credentials | Only `registry/index`, `registry/cache`, `registry/src`, `git/db`, `git/checkouts` and `bin` of `CARGO_HOME`, and `toolchains` and `settings.toml` of `RUSTUP_HOME`. An explicitly allowed directory may still expose more | `cargo_cache_is_readable_without_credentials_and_cannot_be_modified`, `cargo_builds_cached_dependency_offline_inside_sandbox` |
+| Allowed and thread read directories follow access and the current declaration | `LivePaths` read once per wrap; thread directories re-checked against their pinned identity | `allowed_directories_follow_access_and_the_current_declaration`, `runtime/tests/allowed_directories.rs`, `runtime/tests/thread_read_dirs.rs` (the bwrap cases) |
+| Network denied by default, all or nothing | `--unshare-net`: a new network namespace whose only interface is a private `lo`, which bwrap brings up with 127.0.0.1 (see [Loopback on Linux](#loopback-on-linux)) | `network_is_denied`, `allow_network_omits_unshare`, `network_only_variant_preserves_every_other_boundary` |
+| Environment is an allowlist | `inherit_env: false`; `PATH`, `TERM`, `LANG`, `LC_ALL` and the caller's explicit `extra_env`; HOME, TMPDIR, `CARGO_HOME` and `RUSTUP_HOME` forced; `EVORCH_OUTPUT_DIR` defaulted to the scratch | `credentials_are_isolated`, `host_environment.rs` |
+| Approval and isolation are separate layers | An approved call still runs inside the sandbox; only a reviewed escalation runs on the host | `two_layer.rs`, `runtime/tests/shell_escalation_bwrap.rs` |
+| Host processes hidden (opt-in; with `scratch_only_writes` and in evaluation) | `--unshare-pid`: no `/proc/<pid>/root` or `/cwd` path leads around the mounts, and descendants die with the namespace | `private_process_namespace_hides_host_root_and_cwd` |
+| Children die with the core | `--die-with-parent`; the Linux process guard kills every owned group when the core dies | `owner_death.rs` (Linux) |
+| Only standard streams are inherited | The Linux guard's launch policy | `launch_policy.rs` `bwrap_commands_do_not_inherit_descriptors` (Linux module) |
+| Browser upload staging is not visible | Not in the boundary | `runtime/tests/browser_upload_bwrap.rs` (Linux, not ignored) |
+
+### Loopback on Linux
+
+Checked in the code and in the bubblewrap 0.11.2 source (the version evorch pins as its fallback):
+
+| Mode | Linux behaviour |
+|---|---|
+| Isolated shell (default) | `--unshare-net`. bwrap's `loopback_setup` (`network.c`, called from `bubblewrap.c` whenever the network is unshared) gives the new namespace's `lo` the address 127.0.0.1/8 and sets it up. A command can start a server on loopback and connect to it, but it cannot reach anything listening on the host's loopback: `network_is_denied` connects to a host listener on 127.0.0.1 and expects failure. |
+| Network escalation (`with_network_access()`) | No `--unshare-net`: the host network namespace, so the host loopback and every service on it are reachable. It is a reviewed escalation. |
+| `run_js` (`MinimalSandbox`) | `--unshare-net`, so also a private, working loopback. The comment in `tests/minimal_sandbox.rs` says that `lo` "is down"; that disagrees with the bwrap source, and the test only checks the interface names. |
+| Claude Agent SDK child (`InferenceSandbox`) | `--unshare-net`, private loopback; the only way out is the relay's Unix socket. |
+| Evaluation and benchmarks | The isolated shell configuration with `isolate_processes`; private loopback. |
+
+So Linux allows loopback in every mode, but in the isolated modes it is a private loopback that cannot
+reach host services. Seatbelt has no private loopback; see the loopback section of the decision.
+
+On macOS the typed owners use the non-Linux adapter (`crates/sandbox/src/process.rs`): a new session
+and process group, and nothing else. It does not close inherited descriptors and nothing kills the
+children when the core is killed. Both must be fixed before any sandboxed tool runs there.
+
+## Options considered
+
+### A. Seatbelt through `/usr/bin/sandbox-exec` with a generated SBPL profile (recommended)
+
+Seatbelt is the macOS kernel sandbox. `sandbox-exec` applies a profile written in SBPL to itself and
+executes the command; the profile is inherited by every descendant and cannot be removed. The man page
+has called it deprecated since macOS 10.12, but it is still shipped and SIP-protected, and current
+tools use it: the Codex CLI and Claude Code's sandbox runtime for commands, Nix for Darwin builds and
+Bazel for local sandboxing. Chromium and the App Sandbox use the same kernel policy through
+`sandbox_init` APIs.
+
+Checked on this machine (macOS 26.7.3) with a `(deny default)` profile that allows reads of system paths
+and reads and writes of a workspace and a scratch. These are observations that guide the design; each
+one becomes a test, and none is treated as proof by itself:
+
+- reading a 0600 file outside the profile, and writing outside it, fail with `EPERM`;
+- a symlink in the workspace to an outside file cannot be read through: rules apply to the resolved
+  path;
+- `ln` into the workspace is refused when the source is outside the profile, when it is in a read-only
+  region, and when it is in a read-only directory nested in the workspace; renaming that nested
+  directory out is refused; an explicit `(deny file-write* ...)` after a broader allow wins;
+- a TCP connection to a listener on the host's `127.0.0.1` fails with `EPERM`;
+- `security find-generic-password` cannot reach the keychain;
+- `ps -ax` lists no other process, and `kill -0` on the parent fails;
+- a grandchild inherits the profile;
+- `sandbox-exec` inside a sandboxed process fails with `sandbox_apply: Operation not permitted`
+  (exit 71);
+- launching through `sandbox-exec` costs about 25 ms more than a direct exec (50 runs of
+  `/usr/bin/true`: 2.07 s against 0.86 s, with Defender active).
+
+What it can and cannot match:
+
+| Area | Seatbelt |
+|---|---|
+| Filesystem | Path rules evaluated at each access, not a namespace. Paths outside are refused, not absent. |
+| Overlap | The last matching rule wins for each operation. An `allow file-read*` does not take away an earlier write grant; a read-only region needs an explicit `deny file-write*`. |
+| Remapping | None. A path can only be allowed or denied where it is. |
+| Network | `network-outbound`, `network-inbound` and `network-bind`, with filters for remote IP, local IP and Unix socket paths. Loopback can be denied but not made private. |
+| Processes | `process-info*` and `signal` can be limited to `(target same-sandbox)`. No PID namespace. |
+| Per-user services | `mach-lookup` and Apple Events are separate operations and are denied by `(deny default)`. |
+
+### B. App Sandbox
+
+Entitlement-based, needs a signed app bundle and a per-app container, and grants paths outside the
+container only through user-chosen security-scoped bookmarks. It applies to the app as a whole, not to
+one command with one run's boundary, and is not meant for compilers, Nix and arbitrary developer tools.
+Rejected.
+
+### C. Endpoint Security
+
+A client can authorize `exec`, `open` and similar events and sees every `fork` and `exit`. It needs a
+system extension, an Apple-granted entitlement, notarization, root and user approval, and adds latency
+to the whole system. Rejected as the backend; kept as a possible later answer to process tracking.
+
+### D. A Linux VM or container (Virtualization.framework, Apple `container`, Lima, OrbStack, Docker Desktop)
+
+Reusing bwrap in a Linux guest matches every guarantee. But the agent then builds and tests Linux
+binaries, not the macOS program the user develops; the workspace crosses a virtiofs share; the guest
+needs its own Nix store, caches and memory; and evorch would depend on a VM manager it does not control.
+It is a valid way to run evorch on a Mac today in another shape: the whole core in a Linux VM with the
+GUI as a client ([ADR 0045](0045-single-core-and-client-protocol.md)), or federated
+([ADR 0050](0050-core-federation-for-cluster-lanes.md)). Rejected as the macOS tool sandbox; it is the
+recommended setup for users who need the full Linux guarantees.
+
+### E. Others
+
+- **`sandbox_init_with_parameters` called directly** instead of `sandbox-exec`: the same policy and
+  SBPL, a private API, one exec fewer. Kept as a fallback if `sandbox-exec` is removed while the kernel
+  policy stays.
+- **`pf` or a Network Extension content filter**: global or needing a system extension. Rejected;
+  per-host allowlists use the proxy approach of ADR 0048.
+- **No sandbox on macOS, approval only**: contradicts ADR 0021. Rejected.
+
+## Decision
+
+### Guarantee level
+
+macOS is offered as an explicitly weaker guarantee level than Linux. The Seatbelt backend keeps the
+fail-closed rule, the two layers, the environment allowlist and the filesystem boundary, but it cannot
+give the namespaces bwrap gives, and the gaps listed below are part of the product, not defects to be
+hidden. User-facing wording must say so wherever the sandbox is named:
+
+- **Configuration documentation** (`docs/config/evorch-core.md`): a section on the tool sandbox per
+  platform says that Linux uses bubblewrap and macOS uses Seatbelt, that the macOS sandbox is weaker,
+  and lists the gaps. Until step 8 it says that a configured core has no tool sandbox on macOS.
+- **The GUI**: on macOS the sandbox is labelled "macOS sandbox (Seatbelt), weaker than the Linux
+  sandbox" where the sandbox or the escalation modes are shown, with a link to that section.
+- **The core**: its status and its startup log name the backend and the level (for example
+  `sandbox: seatbelt (reduced guarantees)`), so the CLI and support reports show it.
+- No configuration key makes macOS claim the Linux level.
+
+Add `SeatbeltSandbox`, a macOS implementation of `Sandbox` for the ordinary shell and git children,
+launched through `/usr/bin/sandbox-exec` with a profile compiled from the same mount plan that bwrap
+uses. Linux keeps bwrap unchanged. Every other constructor in the table above stays unavailable on
+macOS until its own design lands. The production path on macOS stays disabled until the process,
+descriptor and PTY requirements below are met (implementation step 8).
+
+### Composition
+
+- One platform function returns `Arc<dyn Sandbox>`: bwrap on Linux, Seatbelt on macOS, unavailable
+  elsewhere. It has an owned form that takes the spawn ledger and a standalone form for the callers
+  that have none today (`BwrapFactory`, `network::build_sandbox`, `composition::production_sandbox`).
+- `PlannedBwrap` becomes a backend-neutral planned sandbox that keeps its invariants: no probe before
+  the durable Ready gate, and no probe after the ledger fence is closed.
+- The configuration type (today `BwrapConfig`) becomes backend-neutral. `SandboxError` gets a
+  backend-neutral unavailable variant so that macOS messages do not name bwrap.
+- `SandboxBoundary::new` selects the platform's system regions, so that the file-tool check and the
+  shell use the same regions (ADR 0033). Operation-specific exceptions (device nodes, metadata reads of
+  ancestors) are listed in the compiler and do not widen the file-tool check.
+
+### Fail-closed detection
+
+- Only `/usr/bin/sandbox-exec` is used, never a `PATH` lookup.
+- Detection runs a probe through the typed owners: the profile compiled for a fixed minimal boundary,
+  running `/usr/bin/true`. Compilation errors, application errors and target failures are reported
+  separately. When application fails with `EPERM`, the message names nesting inside another sandbox
+  (Claude Code, Codex, a Nix Darwin build) as a likely cause and shows the actual error. Every failure
+  leaves tools disabled.
+
+### Boundary snapshot and compilation
+
+- Each wrap first builds an immutable snapshot of the boundary, the same one the mount plan reads
+  today: `LivePaths` is read once, declarations are used as the host canonicalized them, and thread
+  read-only directories pass the existing `ThreadReadDirectory::is_current` check (device and inode,
+  and for a private attachment directory also owner and mode `0700`). A changed or missing thread root
+  is left out; it is never resolved again into a different grant. Missing optional regions and missing
+  automatic caches are skipped as in bwrap (the cache check is separate from `optional`, as in
+  `argv_for_mounts`); a missing required root is an error.
+- The file-tool check and the compiler both use the snapshot's validated canonical roots and do not
+  resolve them again (today `region_access` canonicalizes each root on its own; that changes to read
+  the snapshot). Tests cover a permission change, a replaced root and a symlink substitution of a
+  thread directory, both between two wraps and after a snapshot was taken.
+- Tests cover empty and partly populated automatic caches: the launch succeeds and no rule is emitted
+  for a missing cache.
+- The macOS system regions are resolved once at startup to their real paths (`/tmp` is
+  `/private/tmp`, `/var` is `/private/var`, and TMPDIR lives under `/private/var/folders`).
+- A pure compiler turns the snapshot into SBPL text and parameters. It takes the host-path mounts of
+  the mount plan in their order and emits, for each, `allow file-read*` and either
+  `allow file-write*` (read-write) or `deny file-write*` (read-only). Because the last matching rule
+  wins for each operation, this gives the same effective access as "a later mount wins", including the
+  project root last and thread directories after allowed directories.
+- Paths reach the profile only as `-D NAME=value` parameters referenced with `(param "NAME")`, never
+  spliced into SBPL source. The profile is passed with `-p`, so there is no profile file to replace.
+- Regions are deduplicated deterministically. The total size of the profile, parameters, the user's
+  command and the environment is checked against `ARG_MAX` before launch; a boundary that does not fit
+  is an error that names the cause, and nothing is truncated.
+
+### The profile
+
+`(deny default)`, then:
+
+1. **Execution.** `process-fork`, `process-exec`, the reads needed to map executables and libraries,
+   a reviewed set of `sysctl-read` names, and writes to `/dev/null`, `/dev/zero` and similar nodes. The
+   minimum is established by running representative workloads (shell, git, Cargo build and test, a Nix
+   devShell tool, the Xcode or Command Line Tools compilers), and each exception is listed with its
+   reason.
+2. **Processes.** `process-info*` and `signal` only for `(target same-sandbox)`.
+3. **System reads.** Narrow subtrees, for example `/usr/bin`, `/usr/lib`, `/usr/libexec`, `/usr/share`,
+   `/bin`, `/sbin`, `/System/Library`, the Cryptex paths, `/private/etc`, the dyld and timezone
+   databases, the selected developer directory, `/nix/store`, and the Homebrew prefix (below). Not
+   `/System/Volumes/Data` or other volume paths under `/System/Volumes`. Each exclusion has a test.
+   - **Homebrew** (owner decision): the Homebrew prefix is readable and executable by default, and
+     never writable, so tools installed with Homebrew work without configuration. The prefix is
+     `/opt/homebrew` on Apple Silicon and `/usr/local` on Intel. Inside it, `var/` is excluded: it holds
+     the data of Homebrew services (PostgreSQL, MySQL, Redis databases, logs), which no tool needs to
+     run. `brew install` inside the sandbox fails because nothing there is writable.
+   - What this exposes: every installed formula and cask, and `etc/` under the prefix, which can hold
+     service configuration with passwords. On Intel, `/usr/local` also holds whatever other installers
+     put there, and all of it becomes readable.
+   - Opt-out: one setting (for example `sandbox.macos.homebrew = false` in the user configuration)
+     removes the prefix from the system regions; a user can then declare the parts they need as allowed
+     directories (ADR 0032). The setting only narrows the boundary.
+   - These regions are part of the platform system regions, so file tools see the same boundary.
+     Enforcing them needs one addition to the boundary: an excluded region, a third kind next to
+     read-only and read-write, which removes access below a path. The prefix is a read-only system
+     region and `<prefix>/var` an excluded region placed right after it; Seatbelt gets
+     `deny file-read* file-write*` for the exclusion, and the file-tool check (`region_access`) refuses
+     paths below it. Both follow the mount order, so a region the user declares later (an allowed
+     directory, or a project root inside the prefix) still wins, as any later mount does on Linux. The
+     owner decision covers what evorch grants by default; an explicit declaration is the user's own
+     grant, and the GUI's allowed-directory dialog warns when a declaration overlaps the prefix.
+     Tests cover an allowed directory and a project root that overlap the prefix and `var/`, and the
+     opt-out, for both the shell and the file tools.
+4. **Metadata of ancestors.** `file-read-metadata` on the ancestors of each allowed region, as literal
+   paths, so that `getcwd`, `realpath` and module resolution work without listing or reading those
+   directories. No global metadata read.
+5. **Boundary regions**, compiled as above.
+6. **Mach services and Apple Events.** An allowlist of exact service names, per variant, needed by
+   ordinary command-line tools (for example user and group lookup through `opendirectoryd`, and
+   logging), each with a reason and a test. The keychain (`com.apple.SecurityServer`), Launch Services,
+   the pasteboard and Apple Events stay denied. The exact list is a gate for enabling production
+   (step 8), not an example. Mach port rights are separate from file descriptors, so descriptor closing
+   does not limit them. Before executing the target, the launcher resets the task's exception ports and
+   registered ports to null, so the target keeps only the bootstrap port, and every service reached
+   through it goes through the `mach-lookup` rule. A test installs an exception port and a registered
+   port in the launcher's parent and checks that the target cannot use them. Access that remains through
+   an allowed service is listed in the documentation.
+7. **Network.** Nothing in the isolated sandbox, Unix sockets and loopback included (owner decision;
+   see below).
+8. **Terminal.** A PTY job receives its terminal as standard streams that are already open, and may
+   open `/dev/tty` (its controlling terminal) with the ioctls a shell needs. It gets no rule for other
+   `/dev/ttys*` devices. If testing shows that operations on the inherited terminal need a path rule,
+   the PTY is allocated before the profile is compiled and its device is passed as a parameter; the
+   current order in `shell.rs` (wrap, then `OwnedPtyChild::spawn_in`) is changed for that.
+
+### Loopback (owner decision)
+
+Linux allows loopback in every mode, but in the isolated sandbox it is private (see
+[Loopback on Linux](#loopback-on-linux)). Seatbelt can only allow or deny loopback traffic by address
+and port; it cannot give a sandbox a loopback of its own. Allowing loopback in the isolated sandbox
+would therefore reach every service on the host's loopback, including evorch's own Web adapter on
+127.0.0.1 (port 7878 by default) when the Web adapter is enabled, which has no authentication
+(ADR 0045 §5), and the agent Chromium's DevTools port, allocated on loopback while agent Chromium
+runs. An unreviewed command could then drive the core and the browser, which is an escalation
+without review.
+
+- **Decision (A):** the isolated sandbox denies all loopback. Host services stay unreachable,
+  as on Linux; tests that start a local server and connect to it need the network escalation, which on
+  Linux they do not. Until step 9 the network escalation is refused on macOS, so between steps 8 and 9
+  such tests cannot run in the sandbox at all.
+- Rejected: (B) allowing loopback while denying the evorch Web port and the DevTools port known
+  when the command is wrapped (other host loopback services stay reachable, and a port opened later is
+  not covered), and (C) allowing all loopback.
+- The network variant matches Linux: the host loopback is reachable after a reviewed escalation.
+
+### The network variant
+
+`with_network_access()` changes only the network section:
+
+- Internet sockets: outbound and inbound TCP and UDP, and binding, loopback included, as on Linux.
+- DNS: outbound connection to the one Unix socket `/private/var/run/mDNSResponder`, and no other Unix
+  socket. Certificate evaluation: the `trustd` Mach service. These are the only additions outside the
+  network section.
+- Every other Unix socket stays denied, whether or not its path is inside the boundary. On Linux the
+  mount namespace hides host Unix sockets that are not in the boundary; on macOS this rule does that
+  job, so the core's control socket, the Nix daemon and other host services stay unreachable even with
+  network access.
+- Tests check both variants against local TCP, UDP and Unix-socket listeners, with a Unix socket both
+  inside and outside the boundary, and check that name resolution and a TLS handshake work in the
+  network variant and fail in the isolated one. A direct connection to `/private/var/run/mDNSResponder`
+  is also tested in both variants, because a resolution can succeed through a cache or another path.
+
+### HOME, TMPDIR and caches without remapping
+
+- HOME is `<scratch>/home` and TMPDIR is the scratch, at their real paths. `EVORCH_OUTPUT_DIR`
+  defaults to the scratch and keeps an explicit override, as in `bwrap.rs`.
+  `/tmp` and `/private/tmp` are not writable; a program that writes to a fixed `/tmp` path fails instead
+  of landing in the scratch. `CARGO_HOME` and `RUSTUP_HOME` point into the private HOME, the PATH
+  fallbacks follow the same rules as in `bwrap.rs`, and a devShell's Nix profile links are checked by
+  the workload tests.
+- HOME mirrors of allowed directories and the automatic cache aliases become symbolic links under the
+  private HOME that point at the host paths. A link grants nothing, because the target's own rule
+  decides.
+- Links are changed only while no tracked sandboxed command of that scratch is running:
+  - The host opens each parent from the scratch root one component at a time with
+    `O_NOFOLLOW | O_DIRECTORY`. `symlinkat` and `unlinkat` act on the last component without following
+    it. An existing entry that is not the expected link is an error, and nothing is changed through it.
+  - Every profile denies writes to each link path and to its ancestors below HOME as literal paths (the
+    entries themselves, not what is inside them), so a command cannot move, delete or replace a link
+    or its parents, nor leave one replaced for the next change, and can still create files next to them.
+  - When a declaration changes while commands run, the change of links waits for the next wrap with no
+    running command. Until then a newly allowed directory is reachable at its host path (its rule
+    applies at once), only its HOME alias is missing; a link left for a withdrawn directory grants
+    nothing, because the target's rule is gone.
+  - An escaped descendant (gap 2) is not tracked, so it may still run during a change, and its older
+    profile may not protect the parents of a new link. The design does not rely on its absence. A link
+    grants nothing by construction, every host operation goes through descriptors opened without
+    following links, and such a process can only move directories within the writable regions of its
+    own run. So the worst case is a link created, or an entry the host checked as its own link and that
+    was replaced just before removal, in a writable region the process could already change itself.
+    Nothing outside those regions is touched, and no access is granted.
+  - Tests build the interference with barriers: a parent renamed, replaced by a symlink or pre-created
+    as a file before a change, a declaration change while a command runs, and an untracked process
+    renaming a parent during a change.
+- Layouts that need an overlay, where a subtree of one alias has a different source (an explicit mirror
+  inside a cache alias, overlapping mirrors), cannot be expressed with one link. They are rejected
+  before launch with an error naming the conflict, and listed as a compatibility gap.
+  `explicit_mirrors_win_over_custom_cache_aliases` keeps asserting the Linux behaviour and checks the
+  rejection on macOS.
+- Model-visible text that names `/tmp`, `/tmp/home` or Linux path behaviour (the scratch note and the
+  Planner's dedicated scratch note in `runtime/src/scratch.rs`) takes the wording from the backend. It
+  is fixed per platform and per run start, so the prompt-cache contract is unchanged.
+
+### Descriptors and process lifetime
+
+- **Descriptors.** The macOS launch path closes every descriptor except the standard streams (and the
+  launcher's own control descriptor, which the target never receives) before exec, for pipe sessions,
+  PTY jobs and the probe.
+- **Launcher.** A small launcher, part of the reviewed launch path, stands between the owner and
+  `sandbox-exec`. Ownership does not move: the launcher is the owner's child and the leader of the new
+  session and group that the adapter creates, the target runs in that same group, and the owner keeps
+  killing the group before it reaps the launcher, as `ProcessGroup` does now. The launcher reaps the
+  target. States:
+  1. started, holding one end of a socket pair whose other end the core keeps. It is the control
+     channel in both directions; end-of-file on it means the core is gone, so no pid is watched and none
+     can be reused;
+  2. reports its pid to the owner and waits; the owner registers the group in the ledger and then
+     acknowledges. Without the acknowledgement (registration failed, fence closed, core gone) the
+     launcher exits and nothing is executed;
+  3. forks the target, which executes `sandbox-exec`;
+  4. running: on end-of-file from the core it kills its group;
+  5. target exited: the launcher reaps it, sends the status to the owner over the control channel and
+     keeps running, so the group id stays reserved and supervised; on end-of-file from the core, or a
+     failed send, it kills the group. The launcher ignores `SIGPIPE`, so a core that died during the
+     send is handled as owner loss and not as a launcher crash;
+  6. the owner kills what is left of the group and reaps the launcher, as `ProcessGroup` does now. The
+     status received in step 5 is the run's result; the launcher's own exit status is not used.
+  A lost launcher after step 2 is treated like a lost guard on Linux (unconfirmed stop). Tests cover
+  each transition with pipe and PTY launches, including core death during step 2 and between steps 5
+  and 6.
+- **Escaped descendants.** A descendant that changes its process group (job control in a shell, or
+  `setsid`) leaves the group the owner kills, and keeps the sandbox's permissions after the run ends.
+  Confirming that the group stopped does not prove it is gone. ADR 0033 restores a scratch at the same
+  path after an ownership change, so such a process would see what the next owner writes there. On
+  macOS a scratch therefore gets a new path for each ownership generation, and the profiles of later
+  commands name only the new path. The host copies the contents into new files there (fresh inodes, no
+  hard link to the old ones) and deletes the old tree, because a moved file would keep its inode, and
+  an escaped process could still hold a descriptor to it or a hard link in the workspace. The copy costs
+  time and space on large scratches. This departs from ADR 0033's same-path
+  restore on macOS and is an owner decision (see [Owner decisions](#owner-decisions), item 2). A test starts an escaped descendant and checks
+  that it cannot read what is written after an owner death and reclaim, neither through a descriptor
+  it kept open nor through a hard link it made in the workspace.
+- `isolate_processes` is not offered on macOS. The roles and modes that need it (the Planner's
+  `scratch_only_writes`, evaluation and benchmarks) stay unavailable on macOS (owner decision) until
+  the owner accepts the `same-sandbox` rules as enough for them or process tracking exists.
+
+## Gaps against bwrap
+
+Each of these must appear in the user documentation for macOS.
+
+1. **No private loopback.** On Linux the isolated sandbox has a private, working loopback. Seatbelt
+   can only allow or deny loopback, and allowing it reaches every service on the host's loopback. The
+   isolated sandbox denies it (owner decision), so tests that start local servers need the
+   network escalation.
+2. **No PID namespace.** The `same-sandbox` rules hide and protect host processes, and there is no
+   `/proc`. But descendants that leave their process group survive the group kill, and nothing kills
+   every descendant when the sandbox ends.
+3. **No remapping.** HOME and TMPDIR are real scratch paths; a fixed `/tmp` path is refused; overlay
+   layouts of mirrors and caches are rejected.
+4. **Path rules, not bound directories.** A running command follows a replacement of a host path, where
+   bwrap keeps the directory it bound at start. ADR 0051 already excludes a shell that is running when
+   access changes; this widens that documented limit.
+5. **Ancestor names are visible** to `stat` (not listed or read).
+6. **A new surface: Mach and XPC services.** Closed by `(deny default)` and a reviewed allowlist.
+7. **Inode aliases.** A hard link that the host already created inside a region gives that region's
+   access to the file, on both backends. From a read-only or outside source into a writable region,
+   creating a link or renaming is refused on both (`EXDEV` on Linux; Seatbelt refused it in the checks
+   above). Between two writable regions on the same filesystem (the workspace and the scratch, say),
+   bwrap still refuses with `EXDEV` but Seatbelt allows it (checked: `ln` and `mv` from the scratch into
+   the workspace succeed). Within one ownership generation both names are writable anyway, but files
+   can move between regions that bwrap keeps apart. Across generations this is why a scratch is
+   restored into fresh inodes (see escaped descendants). Tests cover existing links, writes through them, and
+   both directions of each case.
+8. **No nesting.** Inside another Seatbelt sandbox a configured core fails closed. bwrap fails the same
+   way in containers without user namespaces.
+9. **Deprecated, undocumented interface.** Each supported macOS release needs the probe and the
+   contract suite to pass first.
+10. **No CPU budget** (`cpu_budget` uses systemd and cgroups).
+11. **Fewer backends.** `run_js`, the Claude Agent SDK child, evaluation and benchmarks are unavailable
+    on macOS until their own steps.
+
+## Nix and devenv
+
+- `/nix/store` is readable; the rest of `/nix` is not (on Linux all of `/nix` is read-only). The Nix
+  daemon socket is unreachable in both variants, so building or fetching through Nix fails inside the
+  sandbox.
+- A devenv or `nix develop` shell works through the forwarded `PATH` into `/nix/store`; the workload
+  tests check this instead of assuming it.
+- A Nix check derivation on Darwin with the Nix sandbox enabled cannot run the real Seatbelt tests (no
+  nesting). They run outside such a sandbox.
+
+## Tests
+
+The test policy applies: completion is awaited through events (process exit, readiness pipes, kqueue),
+not sleeps, fixed timeouts or wall-clock checks; hangs are left to nextest; temporary fixtures live in
+the test's own `$TMPDIR`; adjacent tests are reviewed and replaced tests are reported with the
+contract they kept.
+
+- **Shared behavioural assertions, platform assertions kept apart.** The real-process tests are moved
+  onto a platform harness that builds the sandbox through the platform function. Assertions that are
+  the same on both backends (an outside read fails, a workspace write lands, a host listener is
+  unreachable, credentials do not appear) become shared. Assertions that are deliberately Linux-specific
+  stay Linux-only: a private `/tmp` write in `writes_are_scoped_to_workspace`, the two aliases of the
+  configured scratch, `/proc` in `private_process_namespace_hides_host_root_and_cwd`, `/tmp/run-artifact`
+  in `production_sandbox.rs`. The macOS expectations come from a contract table written in the tests,
+  not from asking the backend under test. No test is duplicated per platform.
+- **The suite to migrate:** `tests/bwrap.rs` and `home_mirrors.rs`, `session.rs`
+  `echoes_when_cat_runs_inside_bwrap`, `composition_root.rs`, `tools/tests/exec_suite/two_layer.rs` and
+  `production_sandbox.rs`, `runtime/tests/shell_escalation_bwrap.rs`, `browser_upload_bwrap.rs`, the
+  bwrap cases of `allowed_directories.rs` and `thread_read_dirs.rs`, and the relevant `owned.rs`,
+  `owned_pty.rs` and descriptor tests of `launch_policy.rs`.
+- **No silent passes.** Fixtures that check `bwrap --version` or return early when detection fails are
+  replaced with the harness. In the validation job, an unavailable backend fails the test instead of
+  skipping it.
+- **Loopback.** The shared suite asserts the loopback contract of each mode from the table: a host
+  listener on 127.0.0.1 is unreachable in the isolated sandbox on both backends; a server started inside
+  the isolated sandbox is reachable from inside on Linux and refused on macOS; the network variant reaches a host listener on both.
+- **Homebrew.** A tool under the Homebrew prefix runs; writing under the prefix fails; `var/` under the
+  prefix cannot be read; with the opt-out set, the prefix cannot be read.
+- **Validation job** (owner decision): a hosted macOS CI runner runs the real-process suite
+  (`--run-ignored only` for the Seatbelt cases) on every pull request that touches the sandbox, the
+  tools or the runtime launch paths, and on the release branch. A new macOS release is supported only
+  after this job passes on it.
+- **The compiler.** The snapshot (filesystem I/O) and the compiler (pure) are tested separately. The
+  compiler's tests check effective access for each operation against fixtures written independently of
+  the compiler: overlaps in both directions (a read-write region inside a read-only one and the
+  reverse), thread directories over allowed directories, the project root last, `scratch_only_writes`,
+  parameter quoting, deduplication and the size limit. On macOS the same fixtures run as real compiled
+  profiles and check create, modify, delete, rename, link and metadata changes.
+- **macOS-specific negative tests, each with a positive control** (the same operation succeeds outside
+  the sandbox or on an allowed target, so a failure cannot come from a missing tool or item): the
+  keychain item created by the test cannot be read; Apple Events and Launch Services requests fail;
+  a host Unix-socket listener cannot be reached in either variant; the excluded system paths and
+  Data-volume aliases cannot be read; a host process cannot be signalled or inspected; nested detection
+  fails closed. TCP loopback is covered once by the shared suite.
+- **Inheritance.** A real sandboxed grandchild, started after a readiness signal, tries a forbidden
+  read, a forbidden write and a forbidden connection, next to the same operations on allowed targets as
+  positive controls. This is shared by both backends.
+- **Process lifetime.** Real Seatbelt cases for the launcher: normal exit and status forwarding,
+  cancellation, owner `SIGKILL`, a launcher failure before ready, a registration failure, and an
+  unrelated process surviving. Races are built with barriers and readiness pipes. Any time-dependent
+  test is repeated before merge and the count and result are written in the PR.
+- **Descriptors.** A deliberately inheritable file and a connected socket do not reach the target.
+- **Terminal.** A real interactive session runs, resizes, and cannot open another terminal.
+
+## Implementation plan
+
+Each step is one PR and leaves Linux behaviour unchanged. The production path on macOS stays
+unavailable until step 8.
+
+1. **Neutral composition.** Platform function (owned and standalone), neutral configuration and error,
+   neutral planned sandbox with the Ready and fence invariants, and the constructor table above encoded
+   as code. macOS still returns unavailable.
+2. **Platform system regions** in `SandboxBoundary::new`, shared with file tools, and the validated
+   per-wrap snapshot.
+3. **Pure SBPL compiler** with precedence, quoting, size limits and its tests on every platform.
+4. **Darwin probe and non-PTY launch** behind the disabled production path, with the filesystem
+   contract tests on macOS.
+5. **Descriptor policy and the launcher** with its state machine, ledger integration and the lifetime
+   tests.
+6. **PTY** confinement and the terminal tests.
+7. **HOME, TMPDIR and caches**: link projections, the overlay rejection, platform-aware model text,
+   PATH and workload tests.
+4a. **macOS CI job** (owner decision): the hosted macOS runner job, added together with step 4 so that
+   every later step runs on it.
+8. **Enable production on macOS**: the shared suite's isolated assertions, browser upload staging, the
+   exact Mach allowlist, the Homebrew regions and their opt-out, and the user-facing wording of the
+   weaker level (documentation, GUI label, core status). `with_network_access()` still fails
+   closed on macOS, so a network escalation is refused.
+9. **Network variant**: the network-variant assertions of the shared suite (for example the second
+   half of `credentials_are_isolated`, split from the isolated half), and the Unix-socket, DNS and IPC
+   tests, after the filesystem boundary is proven.
+10. **`run_js`** with its own threat model: executable identity, library visibility, environment,
+    cancellation, no workspace, fresh temporary storage, no network, and a policy for child processes.
+    `MinimalSandbox` also has PID, IPC and UTS namespaces and drops capabilities; for each of these that
+    Seatbelt cannot give, the owner decides whether it is acceptable, and a negative test covers what is
+    enforced instead. The `minimal_sandbox.rs` scenarios run on macOS.
+11. **Later:** the Claude Agent SDK child, as a separate design under ADR 0048 once the bridge is
+    packaged for Darwin. It needs more than a relay socket rule: the runtime closure, isolated
+    transcript and authentication storage, and the ADR 0048 proof that direct connections fail.
+
+## Related Linux-only gaps
+
+Only where they affect this design:
+
+- **Claude Agent SDK bridge** (packaged for x86_64-linux only): keeps the inference sandbox unavailable
+  on macOS (step 11). Runs with other providers can use tools after step 8.
+- **Management, planned restart, clean stop, updates, the owned-repo probe and `/proc` liveness** need
+  the Linux process guard and `/proc`. The Seatbelt backend does not use `/proc`; its liveness comes from
+  the launcher's core pipe. Until a planned restart exists on macOS, a restart stops running tool
+  children instead of handing them over.
+- The GUI's CJK font through fontconfig does not affect the sandbox.
+
+## Owner decisions
+
+Decided by the owner:
+
+1. **Guarantee level.** macOS is an explicitly weaker level than Linux, stated in the documentation, the
+   GUI and the core status (see [Guarantee level](#guarantee-level)).
+2. **Escaped descendants.** Gap 2 is accepted for the ordinary shell. The Planner, evaluation and
+   benchmarks are unavailable on macOS, and a scratch gets a new path for each ownership generation
+   (departing from ADR 0033's same-path restore on macOS). Process tracking is not required for the
+   first release.
+3. **Homebrew.** The Homebrew prefix is readable and executable by default, never writable, with
+   `var/` excluded and an opt-out setting (see the system reads of the profile). This describes what
+   evorch grants on its own. A path the user declares explicitly (a writable allowed directory, or a
+   project root inside the prefix) keeps the access the user gave it, as on Linux; evorch never adds
+   write access or `var/` by itself.
+4. **Validation gate.** A hosted macOS CI runner runs the real-process suite; a macOS release is
+   supported only after it passes there.
+
+5. **Loopback.** The isolated sandbox denies all loopback (A); local test servers need the network
+   escalation, which reaches the host loopback as on Linux. See [Loopback](#loopback-owner-decision).
+
+## Consequences
+
+- A configured core and agent runs work on macOS after step 8, with the guarantees and gaps above, and
+  fail closed whenever Seatbelt cannot be applied.
+- The mount plan stays the single source: a region added to the boundary changes the bwrap mounts, the
+  Seatbelt rules and the file-tool check together.
+- The contract suite becomes backend-neutral, which a later Windows backend can reuse.
+- Each macOS release needs the hosted macOS CI job to pass before it is supported, and CI gains a
+  macOS runner and its cost.
+- Users see that macOS has a weaker sandbox than Linux.
