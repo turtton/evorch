@@ -1,5 +1,5 @@
 //! Never let a configurable helper search a project for dependencies.
-//! Copy only the pinned executable into an otherwise empty loader directory.
+//! Copy only pinned executables and approved libraries into the loader directory.
 use super::{super::stage, *};
 use crate::{denied, identity, installation};
 use std::io::{Read, Write};
@@ -33,6 +33,32 @@ pub(in crate::appcontainer) fn program_files() -> io::Result<PathBuf> {
 }
 
 impl Image {
+    /// Select the static, machine-installed tools as one pair. Stage only
+    /// the requested image. The media path never enters the private tree.
+    pub(super) fn media(
+        stage: &stage::Stage,
+        tool: super::MediaTool,
+        workspace: (u64, u64),
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let base = program_files()?.join(r"ffmpeg\bin");
+        let (name, sibling) = match tool {
+            super::MediaTool::Probe => ("ffprobe.exe", "ffmpeg.exe"),
+            super::MediaTool::Decode => ("ffmpeg.exe", "ffprobe.exe"),
+        };
+        let (file, parents) = installation::pin_executable(&base.join(name))?;
+        for dir in &parents {
+            check()?;
+            if identity(dir)? == workspace {
+                return Err(denied());
+            }
+        }
+        let (other, _dirs) = installation::pin_executable(&base.join(sibling))?;
+        let mut image = Self::install(stage, None, vec![(name, file)], 256 << 20, check)?;
+        image._pins.push(other);
+        Ok(image)
+    }
+
     pub(super) fn checker(
         stage: &stage::Stage,
         source: &Path,

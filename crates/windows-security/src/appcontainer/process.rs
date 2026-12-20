@@ -91,6 +91,22 @@ impl Suspended {
         )
     }
 
+    pub(super) fn with_media(
+        stage: &Stage,
+        program: Program<'_>,
+        input: &std::fs::File,
+        output: &impl AsRawHandle,
+        error: &impl AsRawHandle,
+    ) -> io::Result<Self> {
+        Self::start_isolated(
+            stage,
+            program,
+            Streams::media(input, output, error)?,
+            job::kill_on_close()?,
+            Children::Restricted,
+        )
+    }
+
     pub(super) fn in_job(
         stage: &Stage,
         program: Program<'_>,

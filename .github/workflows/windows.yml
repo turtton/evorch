@@ -9,6 +9,8 @@ on:
       - crates/core-launcher/harness/**
       - crates/evorch-core/tests/support/windows*.rs
       - crates/**/tests/**windows*
+      - crates/**/tests/windows*/**
+      - crates/tools/tests/support/comment_checker.rs
       - crates/mock-openai/tests/responses_prompt_cache.rs
       - crates/evorch/tests/restart_admin.rs
       - crates/evorch/tests/restart_admin/**
@@ -58,6 +60,9 @@ jobs:
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests
       - run: cargo test --locked -p storage --test live_read --test admin_audit --test owned_graphs_admin
+      - name: Verify and stage static FFmpeg for the isolated video checks
+        shell: pwsh
+        run: .\windows\qualify-video.ps1
       - run: cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache
       # Show isolated fixture controls (including Winsock startup) without
       # passing libtest flags to the CLI-style Core handoff test executable.

@@ -4,7 +4,7 @@ use std::{env, ffi::OsString, path::PathBuf, process::Command, sync::Arc};
 
 use crate::error::SandboxError;
 mod process;
-pub use process::{ProcessLaunch, ProcessSpec};
+pub use process::{ProcessLaunch, ProcessSpec, VideoCommand, VideoProgram};
 
 /// 隔離前のコマンド指定。
 #[derive(Debug, Clone, PartialEq, Eq)]

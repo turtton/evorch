@@ -2,7 +2,7 @@
 //! The generic network and command interfaces cannot carry this contract.
 use crate::{
     CommandSpec, Sandbox, SandboxBoundary, SandboxError, SpawnLedger, WrappedCommand,
-    exec::{ProcessLaunch, ProcessSpec, ShellLaunch, ShellSpec},
+    exec::{ProcessLaunch, ProcessSpec, ShellLaunch, ShellSpec, VideoProgram},
 };
 use std::{
     io,
@@ -42,29 +42,29 @@ pub struct IsolatedProcess {
     interactive: bool,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug)]
 pub(crate) enum Purpose {
+    Video(String),
     Shell,
     Checker,
 }
 
 impl Purpose {
-    fn kind(self) -> crate::ChildKind {
+    fn kind(&self) -> crate::ChildKind {
         match self {
             Self::Shell => crate::ChildKind::ShellJob,
-            Self::Checker => crate::ChildKind::SandboxSession,
+            Self::Checker | Self::Video(_) => crate::ChildKind::SandboxSession,
         }
     }
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(&self) -> &str {
         match self {
             Self::Shell => "isolated-shell",
             Self::Checker => "comment-checker",
+            Self::Video(label) => label,
         }
     }
-    pub(crate) fn closed_stdin(self) -> bool {
-        match self {
-            Self::Shell | Self::Checker => false,
-        }
+    pub(crate) fn closed_stdin(&self) -> bool {
+        matches!(self, Self::Video(_))
     }
 }
 
@@ -175,6 +175,15 @@ impl Sandbox for WindowsSandbox {
             .as_ref()
             .map_err(|e| unavailable(e.to_owned()))?;
         let (purpose, command) = match spec {
+            ProcessSpec::Video { command, label } => {
+                use windows_security::appcontainer::{Invocation, MediaTool};
+                let (program, args, input) = command.parts();
+                let tool = match program {
+                    VideoProgram::Ffprobe => MediaTool::Probe,
+                    VideoProgram::Ffmpeg => MediaTool::Decode,
+                };
+                (Purpose::Video(label), Invocation::video(tool, args, input))
+            }
             ProcessSpec::CommentChecker {
                 program,
                 prompt,

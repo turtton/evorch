@@ -61,7 +61,23 @@ async fn cancellation_ownership_deadline_and_fence_precede_creation() {
         .spawn_until(Some(ledger.clone()), &cancel, now + Duration::from_secs(60))
         .await;
     assert!(matches!(stopped, Err(e) if e.kind()==io::ErrorKind::Interrupted));
+    let video = || {
+        sandbox
+            .prepare_process(crate::exec::ProcessSpec::Video {
+                command: crate::exec::VideoCommand::Protocols(crate::exec::VideoProgram::Ffprobe),
+                label: "video cancel control".to_owned(),
+            })
+            .unwrap()
+    };
+    let stopped = video()
+        .spawn_until(Some(ledger.clone()), &cancel, now + Duration::from_secs(60))
+        .await;
+    assert!(matches!(stopped, Err(e) if e.kind()==io::ErrorKind::Interrupted));
     stop.send_replace(false);
+    let expired = video()
+        .spawn_until(Some(ledger.clone()), &cancel, now)
+        .await;
+    assert!(matches!(expired, Err(e) if e.kind()==io::ErrorKind::TimedOut));
     let expired = checker()
         .spawn_until(Some(ledger.clone()), &cancel, now)
         .await;

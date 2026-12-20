@@ -74,11 +74,6 @@ pub(super) fn probe_args(kind: VideoKind) -> Vec<String> {
     args
 }
 
-/// Arguments that list the protocols this ffprobe was built with.
-pub(super) fn protocols_args() -> Vec<String> {
-    ["-hide_banner", "-protocols"].map(str::to_owned).into()
-}
-
 /// Whether the `-protocols` listing holds the `fd` protocol.
 pub(super) fn lists_fd_protocol(listing: &[u8]) -> bool {
     String::from_utf8_lossy(listing)

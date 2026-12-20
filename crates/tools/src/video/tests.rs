@@ -7,7 +7,7 @@ use std::future::Future;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
-use sandbox::{DirectSandbox, SandboxError, WrappedCommand};
+use sandbox::{CommandSpec, DirectSandbox, SandboxError, WrappedCommand};
 use tokio::sync::Notify;
 
 use super::*;

@@ -92,7 +92,12 @@ impl Session {
         };
         let stage = &project.stage;
         let first = |input: &io::PipeReader, output: &io::PipeWriter, error: &io::PipeWriter| {
-            Suspended::create(stage, command.first.program(), input, output, error)
+            match &command.first.input {
+                Some(file) => {
+                    Suspended::with_media(stage, command.first.program(), file, output, error)
+                }
+                None => Suspended::create(stage, command.first.program(), input, output, error),
+            }
         };
         if let Some(last) = &command.last {
             self.job.start_pipeline(
@@ -134,10 +139,10 @@ impl Session {
         else {
             return Err(denied());
         };
-        if command.last.is_some() {
+        if command.last.is_some() || command.first.input.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Windows pipelines require ordinary pipes",
+                "Windows pipelines and file input require ordinary pipes",
             ));
         }
         let stage = &project.stage;

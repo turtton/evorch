@@ -4,7 +4,12 @@ use super::{
     super::{process::Program, snapshot::Layout},
     Image, git,
 };
-use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
+use std::{ffi::OsString, fs::File, io, path::PathBuf, sync::Arc};
+
+pub enum MediaTool {
+    Probe,
+    Decode,
+}
 
 /// An immutable Windows command. Native utility names are resolved from
 /// the system directory by the blocking launch owner.
@@ -30,6 +35,7 @@ pub(in crate::appcontainer) struct Pinned {
 pub(in crate::appcontainer) struct Stage {
     command: Bound,
     image: Image,
+    pub input: Option<File>,
 }
 
 enum Bound {
@@ -51,6 +57,11 @@ impl Stage {
 enum Kind {
     Script(OsString),
     GitDiff(Option<String>),
+    Video {
+        tool: MediaTool,
+        args: Vec<OsString>,
+        input: Option<File>,
+    },
     Checker {
         image: PathBuf,
         forbidden: Arc<[PathBuf]>,
@@ -140,6 +151,20 @@ impl Invocation {
         }
     }
 
+    /// The caller constructs the fixed FFmpeg argument list. Protocol
+    /// queries have closed stdin. Probes and decoders use the authorized
+    /// seekable file, with no workspace files mounted.
+    pub fn video(tool: MediaTool, args: Vec<String>, input: Option<File>) -> Self {
+        Self {
+            first: Command(Kind::Video {
+                tool,
+                args: args.into_iter().map(Into::into).collect(),
+                input,
+            }),
+            last: None,
+        }
+    }
+
     pub fn git_diff(path: Option<String>) -> Self {
         Self {
             first: Command(Kind::GitDiff(path)),
@@ -152,7 +177,7 @@ impl Invocation {
         cwd: &'a std::path::Path,
     ) -> Option<Layout<'a>> {
         match &self.first.0 {
-            Kind::Checker { .. } => None,
+            Kind::Checker { .. } | Kind::Video { .. } => None,
             Kind::GitDiff(_) => Some(Layout::Repository(cwd)),
             _ => Some(Layout::Workspace(cwd)),
         }
@@ -249,7 +274,19 @@ impl Command {
         workspace: (u64, u64),
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Stage> {
+        let mut input = None;
         let (image, command) = match self.0 {
+            Kind::Video {
+                tool,
+                args,
+                input: file,
+            } => {
+                input = file;
+                (
+                    Image::media(stage, tool, workspace, check)?,
+                    Bound::Executable(args),
+                )
+            }
             Kind::Checker {
                 image,
                 forbidden,
@@ -267,7 +304,11 @@ impl Command {
                 (image, Bound::Git(params))
             }
         };
-        Ok(Stage { image, command })
+        Ok(Stage {
+            image,
+            command,
+            input,
+        })
     }
 }
 

@@ -106,6 +106,14 @@ scratch storage and no project mount or network access. Project-controlled
 binaries and hard links are refused. Dependencies outside Windows system
 libraries are unavailable to the checker.
 
+For video reads, install a matching pair of static x64 FFmpeg executables
+(6.1 or later with the `fd` protocol) in `%ProgramFiles%\ffmpeg\bin`.
+Both `ffmpeg.exe` and `ffprobe.exe` must be present. The Windows build
+verifies the pair and copies each tool into a fresh read-only directory
+when needed (256 MiB per executable). The only media input is a read-only
+copy of the already opened file handle. The tool can seek within that file.
+It receives neither the host project directory nor network access.
+
 Live evaluation inspection works on local drive paths when the database
 and its existing SQLite `-wal` and `-shm` files are present. The reader pins
 the files and their parent directories against replacement until it closes.
@@ -164,7 +172,9 @@ cargo build --locked --release -p evorch-renderer --lib
 ## Current limitations
 
 * The default isolated shell accepts one line of Windows `cmd.exe`
-  builtins, including `dir`, `type` and `set`. This also applies to
+  builtins, including `type` and `set`. The commands `dir` and `dir /b`
+  list files and directories by name without querying the volume root.
+  This also applies to
   `tools.shell` in JavaScript. For example, run `type README.md` from the
   project root. A command can redirect temporary output to
   `"%EVORCH_SCRATCH%\result.txt"`. This directory is private to one job.

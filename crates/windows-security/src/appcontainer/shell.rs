@@ -5,8 +5,8 @@ mod helper;
 pub(super) use helper::program_files;
 mod invocation;
 use crate::{executable::system_directory, relative, validate_executable};
-pub use invocation::Invocation;
 pub(in crate::appcontainer) use invocation::Pinned;
+pub use invocation::{Invocation, MediaTool};
 use std::{
     ffi::{OsStr, OsString},
     fs::File,

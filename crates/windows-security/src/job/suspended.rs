@@ -31,6 +31,10 @@ pub(crate) fn at(step: &'static str) -> impl FnOnce(io::Error) -> io::Error {
 }
 
 fn inheritable(handle: &impl AsRawHandle) -> io::Result<OwnedHandle> {
+    duplicate(handle, 0, DUPLICATE_SAME_ACCESS)
+}
+
+fn duplicate(handle: &impl AsRawHandle, access: u32, options: u32) -> io::Result<OwnedHandle> {
     let mut copied = null_mut();
     // SAFETY: duplicate only this borrowed stdio endpoint. The original
     // remains non-inheritable. The caller closes the duplicate after spawn.
@@ -41,9 +45,9 @@ fn inheritable(handle: &impl AsRawHandle) -> io::Result<OwnedHandle> {
             handle.as_raw_handle(),
             own,
             &mut copied,
-            0,
+            access,
             1,
-            DUPLICATE_SAME_ACCESS,
+            options,
         ) == 0
         {
             return Err(io::Error::last_os_error());
@@ -82,6 +86,24 @@ pub(crate) enum Streams<'a> {
 }
 
 impl Streams<'static> {
+    /// Keep the original file object (including its seek position) but
+    /// never pass write or delete rights, even for a read/write source.
+    pub(crate) fn media(
+        file: &std::fs::File,
+        stdout: &impl AsRawHandle,
+        stderr: &impl AsRawHandle,
+    ) -> io::Result<Self> {
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+        Ok(Self::Redirected([
+            duplicate(file, FILE_GENERIC_READ, 0).map_err(at("duplicate media input"))?,
+            inheritable(stdout).map_err(at("duplicate stdout"))?,
+            inheritable(stderr).map_err(at("duplicate stderr"))?,
+        ]))
+    }
+
     pub(crate) fn redirected(
         stdin: &impl AsRawHandle,
         stdout: &impl AsRawHandle,
@@ -332,4 +354,32 @@ impl Drop for Suspended {
             }
         }
     }
+}
+
+#[test]
+fn media_stdin_keeps_the_file_cursor_but_drops_write_access() {
+    use std::{
+        fs::File,
+        io::{Read, Seek, Write},
+    };
+    let mut original = tempfile::tempfile().unwrap();
+    original.write_all(b"seekable").unwrap();
+    original.rewind().unwrap();
+    let (_output, stdout) = io::pipe().unwrap();
+    let (_error, stderr) = io::pipe().unwrap();
+    let Streams::Redirected([stdin, _, _]) = Streams::media(&original, &stdout, &stderr).unwrap()
+    else {
+        unreachable!()
+    };
+    let mut inherited = File::from(stdin);
+    assert_eq!(
+        inherited.write(b"alter").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let mut text = String::new();
+    inherited.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "seekable");
+    assert_eq!(original.stream_position().unwrap(), 8);
+    inherited.rewind().unwrap();
+    assert_eq!(original.stream_position().unwrap(), 0);
 }

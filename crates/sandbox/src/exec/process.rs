@@ -6,9 +6,50 @@ use crate::{
     ChildKind, SpawnLedger,
     owned::{OwnedChild, PipeChild},
 };
-use std::{io, path::PathBuf, process::Stdio};
+use std::{fs::File, io, path::PathBuf, process::Stdio};
+
+#[derive(Clone, Copy)]
+pub enum VideoProgram {
+    Ffprobe,
+    Ffmpeg,
+}
+
+impl VideoProgram {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ffprobe => "ffprobe",
+            Self::Ffmpeg => "ffmpeg",
+        }
+    }
+}
+
+/// A format probe or a decoder receives the file already opened by the
+/// read tool. No operation may resolve a media filename during launch.
+pub enum VideoCommand {
+    Protocols(VideoProgram),
+    Probe { args: Vec<String>, input: File },
+    Decode { args: Vec<String>, input: File },
+}
+
+impl VideoCommand {
+    pub(crate) fn parts(self) -> (VideoProgram, Vec<String>, Option<File>) {
+        match self {
+            Self::Protocols(program) => (
+                program,
+                vec!["-hide_banner".to_owned(), "-protocols".to_owned()],
+                None,
+            ),
+            Self::Probe { args, input } => (VideoProgram::Ffprobe, args, Some(input)),
+            Self::Decode { args, input } => (VideoProgram::Ffmpeg, args, Some(input)),
+        }
+    }
+}
 
 pub enum ProcessSpec {
+    Video {
+        command: VideoCommand,
+        label: String,
+    },
     GitDiff {
         cwd: PathBuf,
         path: Option<String>,
@@ -28,6 +69,21 @@ impl ProcessSpec {
         sandbox: &(impl Sandbox + ?Sized),
     ) -> Result<ProcessLaunch, SandboxError> {
         match self {
+            Self::Video { command, label } => {
+                let (program, args, input) = command.parts();
+                let command = sandbox.wrap(CommandSpec {
+                    program: program.name().to_owned(),
+                    args,
+                    cwd: None,
+                    extra_env: Vec::new(),
+                })?;
+                Ok(ProcessLaunch(Backend::Command {
+                    command,
+                    stdin: input.map_or_else(Stdio::null, Stdio::from),
+                    kind: ChildKind::SandboxSession,
+                    label,
+                }))
+            }
             Self::CommentChecker {
                 program,
                 cwd,
@@ -44,7 +100,7 @@ impl ProcessSpec {
                     command,
                     stdin: Stdio::piped(),
                     kind: ChildKind::SandboxSession,
-                    label: "comment-checker",
+                    label: "comment-checker".to_owned(),
                 }))
             }
             Self::GitDiff { cwd, path } => {
@@ -65,7 +121,7 @@ impl ProcessSpec {
                     command,
                     stdin: Stdio::null(),
                     kind: ChildKind::Other,
-                    label: "git-diff",
+                    label: "git-diff".to_owned(),
                 }))
             }
         }
@@ -82,7 +138,7 @@ enum Backend {
         command: WrappedCommand,
         stdin: Stdio,
         kind: ChildKind,
-        label: &'static str,
+        label: String,
     },
 }
 
@@ -152,7 +208,7 @@ impl ProcessLaunch {
                     .stdin(stdin)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
-                OwnedChild::spawn_blocking(ledger, kind, Some(label.to_owned()), command)
+                OwnedChild::spawn_blocking(ledger, kind, Some(label), command)
                     .await
                     .map(PipeChild::Command)
             }
