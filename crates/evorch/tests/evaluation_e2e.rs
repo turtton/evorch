@@ -7,18 +7,13 @@
 //! A command line the CLI refuses is refused before it looks for a core, so
 //! these runs start no core and reach no provider.
 
-use std::process::{Command, Output};
+#[path = "support/dir_link.rs"]
+mod dir_link;
+#[path = "support/refusal.rs"]
+mod refusal;
 
-fn eval(args: &[&str], home: &std::path::Path) -> Output {
-    Command::new(std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"))
-        .arg("eval")
-        .args(args)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_CACHE_HOME", home.join("cache"))
-        .env("XDG_RUNTIME_DIR", home.join("run"))
-        .output()
-        .unwrap()
+fn eval(args: &[&str], home: &std::path::Path) -> std::process::Output {
+    refusal::run("eval", args, home)
 }
 
 #[test]
@@ -80,25 +75,26 @@ fn an_output_that_leaves_the_evaluation_directory_is_refused_before_a_core_start
     let outside = home.path().join("elsewhere");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+    dir_link::create(&outside, &root.join("escape"));
 
     let dotdot = format!("{}/../elsewhere", root.display());
     let outside_absolute = outside.join("run-a").display().to_string();
-    let mut refused = vec![
+    let refused = [
         "../run-a".to_owned(),
         "sub/run-a".to_owned(),
         dotdot,
         outside_absolute,
+        root.join("escape").display().to_string(),
+        root.join("escape").join("run-a").display().to_string(),
+        "escape".to_owned(),
     ];
-    #[cfg(unix)]
-    {
-        refused.push(root.join("escape").display().to_string());
-        refused.push(root.join("escape").join("run-a").display().to_string());
-        refused.push("escape".to_owned());
-    }
     for output in &refused {
         assert_output_refused(output, home.path(), &config);
     }
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(&config).unwrap().count(),
+        1,
+        "only the evaluation root, no locks or database"
+    );
 }

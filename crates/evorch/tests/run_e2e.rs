@@ -6,18 +6,11 @@
 //! A command line the CLI refuses is refused before it looks for a core, so
 //! these runs start no core and reach no provider.
 
-use std::process::{Command, Output};
+#[path = "support/refusal.rs"]
+mod refusal;
 
-fn run(args: &[&str], home: &std::path::Path) -> Output {
-    Command::new(std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"))
-        .arg("run")
-        .args(args)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_CACHE_HOME", home.join("cache"))
-        .env("XDG_RUNTIME_DIR", home.join("run"))
-        .output()
-        .unwrap()
+fn run(args: &[&str], home: &std::path::Path) -> std::process::Output {
+    refusal::run("run", args, home)
 }
 
 const BASE: [&str; 6] = ["--project", ".", "--role", "worker", "--prompt", "hello"];

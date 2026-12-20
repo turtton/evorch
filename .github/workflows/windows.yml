@@ -7,6 +7,10 @@ on:
       - crates/**/Cargo.toml
       - crates/**/build.rs
       - crates/**/tests/**windows*
+      - crates/evorch/tests/*_e2e.rs
+      - crates/evorch/tests/support/**
+      - crates/workbench-client/tests/**
+      - '!crates/workbench-client/tests/unix_socket.rs'
       - crates/windows-security/**
       - crates/renderer-ipc/tests/inherited_channels.rs
       - crates/storage/tests/live_read.rs
@@ -41,7 +45,7 @@ jobs:
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty
-      - run: cargo check --locked -p workbench-client --tests
+      - run: cargo test --locked -p workbench-client -p evorch
       - run: cargo test --locked -p storage --test live_read
       - run: cargo test --locked -p tools --test windows_shell
   guest:

@@ -178,6 +178,8 @@ async fn check_goodbye(restarting: bool) {
         host.host.clone(),
         "goodbye-core".into(),
     ));
+    host.admin.publish_for_test();
+    backend.advertise_management();
     let (shutdown, rx) = tokio::sync::watch::channel(false);
     let serving = tokio::spawn({
         let backend = backend.clone();

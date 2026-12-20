@@ -1018,10 +1018,11 @@ mod tests {
 
     #[test]
     fn a_full_command_line_is_parsed() {
+        let project = std::env::current_dir().unwrap().join("テスト project");
         let args = parse(&[
             "run",
             "--project",
-            "/work",
+            project.to_str().unwrap(),
             "--role",
             "Reviewer",
             "--prompt",
@@ -1033,7 +1034,8 @@ mod tests {
             "cfg",
         ])
         .unwrap();
-        assert_eq!(args.project_root, PathBuf::from("/work"));
+        assert_eq!(args.project_root, project);
+        assert_eq!(args.prompt, "look");
         assert_eq!(args.role, InvocationRole::Reviewer);
         assert_eq!(args.thread.unwrap().as_str(), "thread-1");
         assert!(args.no_wait);
@@ -1042,16 +1044,18 @@ mod tests {
 
     #[test]
     fn every_role_is_accepted() {
-        for role in [
-            "orchestrator",
-            "explorer",
-            "worker",
-            "reviewer",
-            "web_researcher",
-            "planner",
-            "advisor",
+        for (role, expected) in [
+            ("orchestrator", InvocationRole::Orchestrator),
+            ("explorer", InvocationRole::Explorer),
+            ("worker", InvocationRole::Worker),
+            ("reviewer", InvocationRole::Reviewer),
+            ("web_researcher", InvocationRole::WebResearcher),
+            ("planner", InvocationRole::Planner),
+            ("advisor", InvocationRole::Advisor),
         ] {
-            parse(&["run", "--project", "/p", "--role", role, "--prompt", "x"]).unwrap();
+            let args = parse(&["run", "--project", "p", "--role", role, "--prompt", "x"]).unwrap();
+            assert_eq!(args.project_root, std::path::absolute("p").unwrap());
+            assert_eq!(args.role, expected);
         }
         assert_eq!(
             parse(&[
