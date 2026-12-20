@@ -6,6 +6,7 @@ pub mod appcontainer;
 pub mod diff_worker;
 pub mod installation;
 pub mod job;
+pub mod measurement;
 mod private_file;
 pub mod startup;
 pub mod terminal;

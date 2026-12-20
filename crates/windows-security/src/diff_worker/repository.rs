@@ -18,7 +18,7 @@ pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(super) fn validate(git: &Path) -> io::Result<Settings> {
+pub(super) fn layout(git: &Path) -> io::Result<()> {
     for entry in [
         "commondir",
         "gitdir",
@@ -46,6 +46,11 @@ pub(super) fn validate(git: &Path) -> io::Result<Settings> {
             }
         }
     }
+    Ok(())
+}
+
+pub(super) fn validate(git: &Path) -> io::Result<Settings> {
+    layout(git)?;
     let config = git.join("config");
     if config.try_exists()? {
         Settings::parse(&read(&config, 1024 * 1024)?)

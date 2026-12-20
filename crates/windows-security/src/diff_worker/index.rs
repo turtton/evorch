@@ -9,8 +9,8 @@ pub(super) struct Entry<'a> {
     pub id: ObjectId,
 }
 
-fn checksum(data: &[u8]) -> io::Result<ObjectId> {
-    let mut hash = gix_hash::hasher(Kind::Sha1);
+fn checksum(kind: Kind, data: &[u8]) -> io::Result<ObjectId> {
+    let mut hash = gix_hash::hasher(kind);
     hash.update(data);
     hash.try_finalize().map_err(|_| unsupported())
 }
@@ -36,14 +36,29 @@ fn word(data: &mut &[u8]) -> io::Result<u32> {
 // one spelling and can never also be an ordinary file, including paths
 // that no longer exist in the worktree or are outside the requested filter.
 #[derive(Default)]
-struct Names<'a>(HashMap<(usize, String), Component<'a>>);
+pub(super) struct Names<'a>(HashMap<(usize, String), Component<'a>>);
 struct Component<'a> {
     id: usize,
     spelling: &'a str,
     directory: bool,
 }
 impl<'a> Names<'a> {
-    fn insert(&mut self, path: &'a str) -> io::Result<()> {
+    /// Compare only existing prefixes. The worktree can turn a file
+    /// into a directory or remove it, but can't alias its spelling.
+    pub(super) fn check_spelling(&self, path: &str) -> io::Result<()> {
+        let mut parent = 0;
+        for part in path.split('/') {
+            let Some(component) = self.0.get(&(parent, part.to_uppercase())) else {
+                break;
+            };
+            if component.spelling != part {
+                return Err(unsupported());
+            }
+            parent = component.id;
+        }
+        Ok(())
+    }
+    pub(super) fn insert(&mut self, path: &'a str) -> io::Result<()> {
         let mut parent = 0;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -72,11 +87,21 @@ impl<'a> Names<'a> {
 }
 
 pub(super) fn entries(input: &[u8]) -> io::Result<Vec<Entry<'_>>> {
-    // SHA-1 index trailer. A different repository format is unsupported.
+    parse(input, Kind::Sha1)
+}
+
+pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry<'_>>> {
+    let id_end = 40 + kind.len_in_bytes();
+    let header_size = id_end + 2;
     let mut data = input
-        .get(..input.len().checked_sub(20).ok_or_else(unsupported)?)
+        .get(
+            ..input
+                .len()
+                .checked_sub(kind.len_in_bytes())
+                .ok_or_else(unsupported)?,
+        )
         .ok_or_else(unsupported)?;
-    if checksum(data)?.as_bytes() != &input[data.len()..] || take(&mut data, 4)? != b"DIRC" {
+    if checksum(kind, data)?.as_bytes() != &input[data.len()..] || take(&mut data, 4)? != b"DIRC" {
         return Err(unsupported());
     }
     let version = word(&mut data)?;
@@ -93,17 +118,17 @@ pub(super) fn entries(input: &[u8]) -> io::Result<Vec<Entry<'_>>> {
     for _ in 0..count {
         // Stat data, object id and flags. Reject gitlinks, sparse
         // directories and symlinks rather than inspecting another tree.
-        let header = take(&mut data, 62)?;
+        let header = take(&mut data, header_size)?;
         let mode = u32::from_be_bytes(header[24..28].try_into().unwrap());
         if !matches!(mode, 0o100644 | 0o100755) {
             return Err(unsupported());
         }
-        let flags = u16::from_be_bytes([header[60], header[61]]);
+        let flags = u16::from_be_bytes([header[id_end], header[id_end + 1]]);
         // No assume-valid, extended (including intent and skip), or merge stages.
         if flags & 0xf000 != 0 {
             return Err(unsupported());
         }
-        let id = ObjectId::try_from(&header[40..60]).map_err(|_| unsupported())?;
+        let id = ObjectId::try_from(&header[40..id_end]).map_err(|_| unsupported())?;
         let len = data
             .iter()
             .position(|byte| *byte == 0)
@@ -119,7 +144,7 @@ pub(super) fn entries(input: &[u8]) -> io::Result<Vec<Entry<'_>>> {
         previous = path;
         entries.push(Entry { path, mode, id });
         // The NUL terminator is part of the 1–8 bytes of padding.
-        if take(&mut data, 8 - ((62 + len) % 8))?
+        if take(&mut data, 8 - ((header_size + len) % 8))?
             .iter()
             .any(|byte| *byte != 0)
         {
@@ -152,7 +177,7 @@ mod tests {
         data.extend(name.as_bytes());
         data.resize(data.len() + 8 - (data.len() - start) % 8, 0);
         data.extend(extension);
-        data.extend(checksum(&data).unwrap().as_bytes());
+        data.extend(checksum(Kind::Sha1, &data).unwrap().as_bytes());
         data
     }
 
@@ -167,7 +192,7 @@ mod tests {
         assert!(check(&valid).is_err());
         let sign = |data: &mut Vec<u8>| {
             data.truncate(trailer);
-            data.extend(checksum(data).unwrap().as_bytes());
+            data.extend(checksum(Kind::Sha1, data).unwrap().as_bytes());
         };
         valid[7] = 3;
         sign(&mut valid);
@@ -215,7 +240,7 @@ mod tests {
             let other = fixture(second, 0o100644, b"");
             data.extend(&other[12..other.len() - 20]);
             data[11] = 2;
-            data.extend(checksum(&data).unwrap().as_bytes());
+            data.extend(checksum(Kind::Sha1, &data).unwrap().as_bytes());
             data
         };
         assert_eq!(entries(&pair("a", "b")).unwrap().len(), 2);

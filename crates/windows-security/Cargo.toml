@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [features]
-diff-worker = ["dep:gix-odb", "dep:gix-object", "dep:gix-hash", "dep:gix-quote", "dep:similar"]
+diff-worker = ["dep:gix-odb", "dep:gix-object", "dep:gix-hash", "dep:gix-quote", "dep:similar", "dep:flate2", "dep:gix-ignore"]
 
 [[bin]]
 name = "evorch-git-worker"
@@ -17,10 +17,12 @@ test = false
 bench = false
 
 [target.'cfg(windows)'.dependencies]
-gix-odb = { version = "0.87", features = ["sha1"], optional = true }
+gix-odb = { version = "0.87", features = ["sha1", "sha256"], optional = true }
 gix-object = { version = "0.66", optional = true }
-gix-hash = { version = "0.28", features = ["sha1"], optional = true }
+gix-hash = { version = "0.28", features = ["sha1", "sha256"], optional = true }
 gix-quote = { version = "0.10", optional = true }
+flate2 = { workspace = true, optional = true }
+gix-ignore = { version = "0.24.1", optional = true }
 similar = { workspace = true, optional = true }
 uuid.workspace = true
 sha2.workspace = true

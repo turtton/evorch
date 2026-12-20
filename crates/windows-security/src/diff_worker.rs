@@ -3,6 +3,7 @@
 mod attributes;
 mod config;
 mod index;
+mod measure;
 mod patch;
 mod repository;
 
@@ -66,10 +67,29 @@ fn original<'a>(
     buffer: &'a mut Vec<u8>,
 ) -> io::Result<&'a [u8]> {
     let object = store.find(&entry.id, buffer).map_err(|_| unsupported())?;
-    if object.kind != Blob || object.data.len() > MAX_FILE || blob_id(object.data)? != entry.id {
+    if object.kind != Blob
+        || object.data.len() > MAX_FILE
+        || gix_object::compute_hash(entry.id.kind(), Blob, object.data)
+            .map_err(|_| unsupported())?
+            != entry.id
+    {
         return Err(unsupported());
     }
     Ok(object.data)
+}
+
+fn objects(git: &Path, hash: gix_hash::Kind) -> io::Result<gix_odb::Handle> {
+    gix_odb::at_opts(
+        git.join("objects"),
+        hash,
+        None,
+        gix_odb::store::init::Options {
+            alloc_limit_bytes: Some(MAX_FILE * 2),
+            current_dir: Some(git.to_owned()),
+            use_multi_pack_index: false,
+            ..Default::default()
+        },
+    )
 }
 
 fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
@@ -81,17 +101,7 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
     }
     let data = read(&index, 64 << 20)?;
     let entries = index::entries(&data)?;
-    let store = gix_odb::at_opts(
-        git.join("objects"),
-        Sha1,
-        None,
-        gix_odb::store::init::Options {
-            alloc_limit_bytes: Some(MAX_FILE * 2),
-            current_dir: Some(root.to_owned()),
-            use_multi_pack_index: false,
-            ..Default::default()
-        },
-    )?;
+    let store = objects(&git, Sha1)?;
     let mut directories = Directories::default();
     let attributes =
         attributes::Attributes::load(root, &mut directories, &entries, &store, &settings)?;
@@ -129,7 +139,23 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
 /// Entry point for the separately packaged, resource-limited worker.
 pub fn run() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let root = PathBuf::from(args.next().ok_or_else(unsupported)?);
+    let first = args.next().ok_or_else(unsupported)?;
+    if first == "--measure-replay" {
+        let root = PathBuf::from(args.next().ok_or_else(unsupported)?);
+        let mut next = || {
+            args.next()
+                .and_then(|s| s.into_string().ok())
+                .ok_or_else(unsupported)
+        };
+        let baseline = crate::measurement::Baseline::new(next()?, next()?)?;
+        if !root.is_absolute() || args.next().is_some() {
+            return Err(unsupported());
+        }
+        return io::stdout()
+            .lock()
+            .write_all(&measure::run(&root, baseline)?);
+    }
+    let root = PathBuf::from(first);
     let filter = args
         .next()
         .map(|s| s.into_string().map_err(|_| unsupported()))

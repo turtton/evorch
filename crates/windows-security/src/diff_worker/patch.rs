@@ -1,7 +1,9 @@
 //! Format an index-to-worktree patch. Keep output private until every
 //! selected file and object has been checked.
+mod replay;
 use super::{config::Settings, index::Entry, repository::unsupported};
 use gix_hash::{ObjectId, Prefix};
+pub(super) use replay::Version;
 use similar::TextDiff;
 use std::io::{self, Write};
 
@@ -128,9 +130,15 @@ impl Patch {
         if binary(old) || binary(new) {
             return writeln!(self, "Binary files {a} and {b} differ");
         }
+        self.text_hunks(&a, b, old, new)
+    }
+
+    fn text_hunks(&mut self, a: &str, b: &str, old: &[u8], new: &[u8]) -> io::Result<()> {
         let tab = |label: &str| if label.contains(' ') { "\t" } else { "" };
-        writeln!(self, "--- {a}{}\n+++ {b}{}", tab(&a), tab(b))?;
-        let diff = TextDiff::from_lines(text(old)?, text(new)?);
+        writeln!(self, "--- {a}{}\n+++ {b}{}", tab(a), tab(b))?;
+        let diff = TextDiff::configure()
+            .timeout(std::time::Duration::from_secs(2))
+            .diff_lines(text(old)?, text(new)?);
         let mut before = 0;
         let mut declaration = None;
         for hunk in diff.unified_diff().context_radius(3).iter_hunks() {

@@ -1,0 +1,118 @@
+//! Select the equivalent of git add --all for a regular Windows worktree.
+//! The current index supplies tracking and executable bits, never file data.
+use super::*;
+use gix_ignore::{Search, glob::pattern::Case};
+
+struct Selection<'a> {
+    tracked: HashMap<&'a str, u32>,
+    spelling: index::Names<'a>,
+    rules: Search,
+    case: Case,
+    entries: Budget,
+    rule_bytes: Budget,
+    path_bytes: Budget,
+    files: BTreeMap<String, u32>,
+}
+
+pub(super) fn collect(
+    root: &Path,
+    entries: &[index::Entry<'_>],
+    ignore_case: bool,
+) -> io::Result<BTreeMap<String, u32>> {
+    let mut selection = Selection {
+        tracked: entries.iter().map(|e| (e.path, e.mode)).collect(),
+        spelling: index::Names::default(),
+        rules: Search::default(),
+        case: if ignore_case {
+            Case::Fold
+        } else {
+            Case::Sensitive
+        },
+        entries: Budget(MAX_ENTRIES),
+        rule_bytes: Budget(1 << 20),
+        path_bytes: Budget(32 << 20),
+        files: BTreeMap::new(),
+    };
+    for e in entries {
+        for part in e.path.split('/') {
+            crate::relative::check_long_name(part)?;
+        }
+        selection.spelling.insert(e.path)?;
+    }
+    selection.add_rules(&root.join(".git/info/exclude"), None)?;
+    selection.visit(root, root, "", false, 0)?;
+    Ok(selection.files)
+}
+
+impl Selection<'_> {
+    fn add_rules(&mut self, file: &Path, root: Option<&Path>) -> io::Result<()> {
+        if !file.try_exists()? {
+            return Ok(());
+        }
+        let data = read(file, 256 << 10)?;
+        self.rule_bytes.consume(data.len())?;
+        if data.contains(&0) || data.split(|b| *b == b'\n').any(|line| line.len() > 4096) {
+            return Err(unsupported());
+        }
+        // Parse only the bytes already read from the immutable copy. Git
+        // wildmatch classes, negation and escaped spaces differ from globs.
+        self.rules
+            .add_patterns_buffer(&data, file, root, Default::default())
+    }
+
+    fn ignored(&self, path: &str, directory: bool) -> bool {
+        self.rules
+            .pattern_matching_relative_path(path.into(), Some(directory), self.case)
+            .is_some_and(|m| !m.pattern.is_negative())
+    }
+
+    fn visit(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        prefix: &str,
+        excluded: bool,
+        depth: usize,
+    ) -> io::Result<()> {
+        let parent_rules = self.rules.patterns.len();
+        if !excluded {
+            self.add_rules(&dir.join(".gitignore"), Some(root))?;
+        }
+        let mut names = HashSet::new();
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let leaf = item.file_name().into_string().map_err(|_| unsupported())?;
+            if depth == 0 && leaf == ".git" {
+                continue;
+            }
+            self.entries.consume(1)?;
+            crate::relative::check_long_name(&leaf)?;
+            let path = format!("{prefix}{leaf}");
+            self.path_bytes.consume(path.len())?;
+            if depth >= MAX_DEPTH
+                || leaf.eq_ignore_ascii_case(".git")
+                || (leaf.eq_ignore_ascii_case(".gitattributes") && path != ".gitattributes")
+                || (leaf.eq_ignore_ascii_case(".gitignore") && leaf != ".gitignore")
+                || !names.insert(leaf.to_uppercase())
+            {
+                return Err(unsupported());
+            }
+            self.spelling.check_spelling(&path)?;
+            let kind = item.file_type()?;
+            let ignored = excluded || self.ignored(&path, kind.is_dir());
+            if kind.is_dir() {
+                // An excluded parent can still contain tracked files.
+                self.visit(root, &item.path(), &format!("{path}/"), ignored, depth + 1)?;
+            } else if kind.is_file() {
+                let mode = self.tracked.get(path.as_str()).copied();
+                if !ignored || mode.is_some() {
+                    self.files.insert(path, mode.unwrap_or(0o100644));
+                }
+            } else {
+                return Err(unsupported());
+            }
+        }
+        self.rules.patterns.truncate(parent_rules);
+        Ok(())
+    }
+}

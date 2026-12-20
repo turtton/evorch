@@ -1,0 +1,108 @@
+//! Measure a completed replay without executing Git or following its config.
+//! The stage is a read-only copy of the whole clone. The start tree and
+//! configuration fingerprint come from the host, not from a ref in this copy.
+mod files;
+mod refs;
+mod tree;
+use super::*;
+use crate::measurement::{Baseline, Measurement, ORIGIN_DIR};
+use gix_hash::Kind;
+use patch::Version;
+use std::collections::BTreeMap;
+
+const MAX_ENTRIES: usize = 32_768;
+const MAX_DEPTH: usize = 64;
+
+struct Budget(usize);
+impl Budget {
+    fn consume(&mut self, n: usize) -> io::Result<()> {
+        self.0 = self.0.checked_sub(n).ok_or(io::ErrorKind::FileTooLarge)?;
+        Ok(())
+    }
+}
+
+fn compare(
+    root: &Path,
+    store: &gix_odb::Handle,
+    start: ObjectId,
+    budget: &mut Budget,
+) -> io::Result<(ObjectId, Vec<u8>)> {
+    let hash = start.kind();
+    let data = read(&root.join(".git/index"), 64 << 20)?;
+    let index = index::parse(&data, hash)?;
+    // The clone is checked out with core.autocrlf=false. Tracked eol
+    // attributes still apply. Never evaluate helpers or external filters.
+    let settings = config::Settings {
+        autocrlf: false,
+        ignore_case: true,
+        ..Default::default()
+    };
+    let rules =
+        attributes::Attributes::load(root, &mut Directories::default(), &index, store, &settings)?;
+    let files = files::collect(root, &index, settings.ignore_case)?;
+    let base = tree::flatten(store, start, budget)?;
+    let mut patch = patch::Patch::default();
+    let mut result = tree::Builder::default();
+    let mut buf = Vec::new();
+    for path in base
+        .keys()
+        .chain(files.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let before = if let Some(&(mode, id)) = base.get(path) {
+            let data = original(store, &index::Entry { path, mode, id }, &mut buf)?;
+            budget.consume(data.len())?;
+            Some(Version { id, mode, data })
+        } else {
+            None
+        };
+        let mut bytes;
+        let after = if let Some(&mode) = files.get(path) {
+            bytes = read(&root.join(path), MAX_FILE as u64)?;
+            budget.consume(bytes.len())?;
+            patch::clean(&mut bytes, &[], &settings, rules.force_text(path))?;
+            let id = gix_object::compute_hash(hash, Blob, &bytes).map_err(|_| unsupported())?;
+            result.add(path, mode, id)?;
+            Some(Version {
+                id,
+                mode,
+                data: &bytes,
+            })
+        } else {
+            None
+        };
+        patch.change(hash, path, before, after)?;
+    }
+    Ok((result.finish(hash)?, patch.0))
+}
+
+pub(super) fn run(root: &Path, baseline: Baseline) -> io::Result<Vec<u8>> {
+    let git = root.join(".git");
+    let origin = git.join(ORIGIN_DIR);
+    for dir in [&git, &origin] {
+        repository::layout(dir)?;
+        if !dir.join("refs").is_dir()
+            || !dir.join("objects").is_dir()
+            || !dir.join("HEAD").is_file()
+        {
+            return Err(unsupported());
+        }
+    }
+    if Baseline::capture(root, &baseline.start_tree)?.configuration != baseline.configuration {
+        return Err(unsupported());
+    }
+    let start = ObjectId::from_hex(baseline.start_tree.as_bytes()).map_err(|_| unsupported())?;
+    let mut budget = Budget(512 << 20);
+    let store = objects(&git, start.kind())?;
+    let (tree, diff) = compare(root, &store, start, &mut budget)?;
+    let origin_refs = refs::collect(&origin, start.kind(), &mut budget)?;
+    Measurement {
+        final_tree: tree.to_string(),
+        diff,
+        origin_refs,
+    }
+    .encode()
+}
+
+#[cfg(test)]
+mod tests;
