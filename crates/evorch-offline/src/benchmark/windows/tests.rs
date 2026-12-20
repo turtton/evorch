@@ -437,7 +437,9 @@ async fn native_verification_waits_for_exit_rejects_tampering_and_keeps_large_lo
     use std::sync::Arc;
 
     let temp = Fixture::new();
-    tools::set_shell_job_handle_dir(temp.root.join("handles")).unwrap();
+    // The benchmark session and verifier run concurrently in this test
+    // binary. Its durable shell handle allocator has one process-wide root.
+    test_support::isolated_state_dir();
     let record = temp.root.join("record");
     let (mut spec, _guards) = temp.prepare(&record).unwrap();
     let workspace = record.join("workspace");
