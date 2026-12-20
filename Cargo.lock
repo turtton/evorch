@@ -6970,6 +6970,7 @@ name = "storage"
 version = "0.1.0"
 dependencies = [
  "event-bus",
+ "mock-openai",
  "providers",
  "reminder-schedule",
  "rusqlite",
@@ -6985,6 +6986,7 @@ dependencies = [
  "tracing-subscriber",
  "windows-security",
  "windows-sys 0.61.2",
+ "workspace-state",
  "zstd",
 ]
 

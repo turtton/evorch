@@ -16,6 +16,9 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "packaged/agent.rs"]
+mod agent;
+
 struct Desktop<'a> {
     bin: &'a Path,
     root: &'a Path,
@@ -30,16 +33,37 @@ impl Desktop<'_> {
         let mut command = Command::new(exe);
         command
             .kill_on_drop(true)
+            .env_clear()
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
             .current_dir(self.root.join("project"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
         #[cfg(windows)]
-        command.env("LOCALAPPDATA", self.root.join("data"));
+        {
+            let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+            command
+                .env("SystemRoot", &windows)
+                .env("windir", &windows)
+                .env("PATH", windows.join("System32"))
+                .env("ComSpec", windows.join(r"System32\cmd.exe"))
+                .env("LOCALAPPDATA", self.root.join("data"))
+                .env("APPDATA", self.root.join("data"));
+            for key in ["TEMP", "TMP"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
         #[cfg(unix)]
-        command
-            .env("XDG_CONFIG_HOME", self.root.join("data"))
-            .env("XDG_STATE_HOME", self.root.join("data"))
-            .env("XDG_CACHE_HOME", self.root.join("cache"));
+        {
+            command
+                .env("PATH", "/usr/bin:/bin")
+                .env("XDG_CONFIG_HOME", self.root.join("data"))
+                .env("XDG_STATE_HOME", self.root.join("data"));
+            if let Some(bundle) = std::env::var_os("EVORCH_PROCESS_GUARD_BUNDLE") {
+                command.env("EVORCH_PROCESS_GUARD_BUNDLE", bundle);
+            }
+        }
         command
     }
 
@@ -69,9 +93,8 @@ impl Desktop<'_> {
         text
     }
 
-    async fn exercise(&self, discard: bool) -> Option<String> {
-        let mut core = self
-            .command("evorch-core")
+    async fn start(&self, mut command: Command) -> tokio::process::Child {
+        let mut core = command
             .arg("--config-dir")
             .arg(self.config)
             .spawn()
@@ -86,6 +109,11 @@ impl Desktop<'_> {
             serde_json::from_str::<serde_json::Value>(&line).expect("Core readiness JSON")["status"],
             "ready"
         );
+        core
+    }
+
+    async fn exercise(&self, discard: bool) -> Option<String> {
+        let core = self.start(self.command("evorch-core")).await;
         let list = self.cli(&["quarantine", "list"], true).await;
         assert!(list.contains("1 quarantined graph(s)"), "{list}");
         let id = list
@@ -129,6 +157,11 @@ impl Desktop<'_> {
         };
         let after = self.cli(&["quarantine", "show", id], true).await;
         assert!(after.contains("discard complete"), "{after}");
+        self.stop(core).await;
+        op
+    }
+
+    async fn stop(&self, mut core: tokio::process::Child) {
         let stop = self.cli(&["stop", "--yes"], true).await;
         assert!(
             stop.lines().any(|line| line.starts_with("Seal confirmed ")),
@@ -139,13 +172,10 @@ impl Desktop<'_> {
             .expect("Core shutdown")
             .unwrap();
         assert!(status.success(), "{status}");
-        op
     }
 }
 
-#[tokio::test]
-#[ignore = "requires a packaged CLI and Core in EVORCH_TEST_DESKTOP"]
-async fn packaged_core_discards_once_and_preserves_the_cli_receipt_across_cold_boot() {
+fn install() -> (PathBuf, tempfile::TempDir, PathBuf) {
     let bin = PathBuf::from(std::env::var_os("EVORCH_TEST_DESKTOP").expect("packaged install"));
     assert!(bin.is_absolute());
     let dir = tempfile::tempdir().unwrap();
@@ -163,6 +193,13 @@ async fn packaged_core_discards_once_and_preserves_the_cli_receipt_across_cold_b
     for name in ["project", "data", "cache"] {
         std::fs::create_dir(dir.path().join(name)).unwrap();
     }
+    (bin, dir, config)
+}
+
+#[tokio::test]
+#[ignore = "requires a packaged CLI and Core in EVORCH_TEST_DESKTOP"]
+async fn packaged_core_discards_once_and_preserves_the_cli_receipt_across_cold_boot() {
+    let (bin, dir, config) = install();
     let mut fixture = Fixture::at(dir, config.join("evorch-events.db"));
     fixture.seed_quarantine(false, false);
     let before = fixture.graph();

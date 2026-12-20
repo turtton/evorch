@@ -181,7 +181,9 @@ cargo build --locked --release --target wasm32-wasip1 -p evorch-js-worker
 ```
 
 The optional `-TestRecovery` check runs the packaged CLI and Core against
-an isolated database. It verifies that a discard requires confirmation,
+a local mock provider and isolated databases. It checks that an agent can
+read a project file through the isolated shell and that its next request
+reuses the previous input. It also verifies that a discard requires confirmation,
 that blocked operations stay blocked and that a second cold start preserves
 one discard and its audit record.
 

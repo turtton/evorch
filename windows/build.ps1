@@ -58,9 +58,13 @@ if ($TestWorker -or $TestRecovery) {
             $env:EVORCH_TEST_DESKTOP = $install.FullName
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $recovery = $test[0].executable
+            $suite = & $recovery --ignored --list
+            if ($LASTEXITCODE -or !($suite -match 'packaged_agent_reads_the_project_and_reuses_the_prompt_prefix: test')) {
+                throw 'The packaged agent integration test is missing'
+            }
             & $recovery --include-ignored --nocapture
-            if ($LASTEXITCODE) { throw 'Windows recovery tests failed' }
-            Write-Host "Packaged recovery and storage scenarios passed in $($timer.ElapsedMilliseconds) ms"
+            if ($LASTEXITCODE) { throw 'Windows desktop and recovery tests failed' }
+            Write-Host "Packaged agent, recovery and storage scenarios passed in $($timer.ElapsedMilliseconds) ms"
         }
     } finally {
         $env:EVORCH_TEST_DESKTOP = $previousDesktop
