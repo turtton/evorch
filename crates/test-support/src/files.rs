@@ -10,6 +10,12 @@ pub use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
 #[cfg(windows)]
 pub use std::os::windows::fs::{symlink_dir, symlink_file};
 
+/// Create the fixture through its long path. TEMP on Windows can contain
+/// 8.3 aliases, which identity-sensitive production code deliberately refuses.
+pub fn long_tempdir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+}
+
 /// Hold the original file open without permitting a rename over it.
 #[cfg(windows)]
 pub fn prevent_replace(path: &Path) -> std::fs::File {
