@@ -75,19 +75,28 @@ mod tests {
         }
     }
 
-    // Given: a platform without a backend / When: detecting, with or without a ledger / Then: it
-    // fails closed and starts nothing.
+    // Given: a platform without a backend and a recording bwrap first on PATH / When: detecting,
+    // with or without a ledger / Then: it fails closed and no bwrap ran, not even a probe whose
+    // result was then discarded.
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn platforms_without_a_backend_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = crate::SpawnLedger::new();
-        for result in [
-            detect(SandboxConfig::new(dir.path().into())),
-            detect_owned(SandboxConfig::new(dir.path().into()), &ledger),
-        ] {
-            assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
+        let fake = crate::fake_bwrap::FakeBwrap::run_isolated(
+            "platform::tests::platforms_without_a_backend_fail_closed",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let ledger = crate::SpawnLedger::new();
+                for result in [
+                    detect(SandboxConfig::new(dir.path().into())),
+                    detect_owned(SandboxConfig::new(dir.path().into()), &ledger),
+                ] {
+                    assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
+                }
+                assert_eq!(ledger.child_stats().registered, 0);
+            },
+        );
+        if let Some(fake) = fake {
+            assert!(!fake.ran(), "a bwrap ran on a platform without a backend");
         }
-        assert_eq!(ledger.child_stats().registered, 0);
     }
 }
