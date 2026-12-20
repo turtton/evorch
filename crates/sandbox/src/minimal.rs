@@ -199,6 +199,7 @@ impl Sandbox for MinimalSandbox {
             .chain(spec.extra_env.iter().cloned())
             .collect();
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: self.bwrap.to_string_lossy().into_owned(),
             args: self.build_argv(&spec),
             cwd: None,
@@ -219,6 +220,7 @@ fn list_libraries(
     ledger: Option<&SpawnLedger>,
 ) -> Result<Vec<PathBuf>, String> {
     let wrapped = WrappedCommand {
+        fds: Default::default(),
         program: bwrap.to_string_lossy().into_owned(),
         args: discovery_argv(loader, executable),
         cwd: None,
@@ -631,6 +633,7 @@ mod tests {
 
     fn sh(script: &str) -> WrappedCommand {
         WrappedCommand {
+            fds: Default::default(),
             program: "sh".into(),
             args: vec!["-c".into(), script.into()],
             cwd: None,

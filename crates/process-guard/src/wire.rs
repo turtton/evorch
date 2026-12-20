@@ -1,6 +1,6 @@
 //! ABI 1. Fixed 16-byte header; bounded, incrementally decoded frames.
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
@@ -8,6 +8,10 @@ pub const ABI: u16 = 1;
 pub const FRAME_LIMIT: usize = 64 * 1024;
 pub const LAUNCH_LIMIT: usize = 16 * 1024 * 1024;
 pub const QUEUE_LIMIT: usize = 256 * 1024;
+/// Descriptors one launch may hand to its target, at 3, 4, ... in order.
+pub const FD_LIMIT: usize = 64;
+/// Room for one `SCM_RIGHTS` message of [`FD_LIMIT`] descriptors, 8-byte aligned.
+type Control = [u64; 64];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +41,9 @@ pub enum Kind {
     Signal,
     Ack,
     FinalStatus,
+    /// The descriptors the target inherits, attached as `SCM_RIGHTS`; the
+    /// payload is their count. Sent at most once, between the chunks and End.
+    LaunchFds,
 }
 impl TryFrom<u16> for Kind {
     type Error = io::Error;
@@ -56,6 +63,7 @@ impl TryFrom<u16> for Kind {
             12 => Self::Signal,
             13 => Self::Ack,
             14 => Self::FinalStatus,
+            15 => Self::LaunchFds,
             _ => return Err(invalid("unknown guard message")),
         })
     }
@@ -79,6 +87,8 @@ pub fn frame(kind: Kind, payload: &[u8]) -> io::Result<Vec<u8>> {
 #[derive(Default, Debug)]
 pub struct Decoder {
     bytes: Vec<u8>,
+    /// Descriptors received with the bytes, close-on-exec, in arrival order.
+    fds: Vec<OwnedFd>,
 }
 impl Decoder {
     pub fn push(&mut self, b: &[u8]) -> io::Result<()> {
@@ -111,11 +121,52 @@ impl Decoder {
         self.bytes.drain(..len + 16);
         Ok(Some((kind, p)))
     }
+    /// Reads available bytes, keeping any `SCM_RIGHTS` descriptors that came
+    /// with them. A truncated or oversized set of descriptors is an error.
     pub fn read(&mut self, s: &mut UnixStream) -> io::Result<usize> {
-        let mut b = [0; 8192];
-        let n = s.read(&mut b)?;
+        let mut b = [0u8; 8192];
+        let mut control: Control = [0; 64];
+        let mut iov = libc::iovec {
+            iov_base: b.as_mut_ptr().cast(),
+            iov_len: b.len(),
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of::<Control>() as _;
+        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut received = Vec::new();
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let data = libc::CMSG_DATA(cmsg).cast::<i32>();
+                    let len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    for i in 0..len / std::mem::size_of::<i32>() {
+                        received.push(OwnedFd::from_raw_fd(data.add(i).read_unaligned()));
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(invalid("guard descriptors truncated"));
+        }
+        if self.fds.len() + received.len() > FD_LIMIT {
+            return Err(invalid("too many guard descriptors"));
+        }
+        self.fds.extend(received);
+        let n = n as usize;
         self.push(&b[..n])?;
         Ok(n)
+    }
+    /// The descriptors received so far, in order.
+    pub fn take_fds(&mut self) -> Vec<OwnedFd> {
+        std::mem::take(&mut self.fds)
     }
 }
 pub fn poll(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<()> {
@@ -154,8 +205,69 @@ pub fn fd(n: i32, events: i16) -> libc::pollfd {
     }
 }
 pub fn send(s: &mut UnixStream, kind: Kind, p: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-    let bytes = frame(kind, p)?;
-    let mut at = 0;
+    write_from(s, &frame(kind, p)?, 0, deadline)
+}
+/// Sends one [`Kind::LaunchFds`] frame with `fds` attached to its first byte.
+pub fn send_fds(
+    s: &mut UnixStream,
+    fds: &[BorrowedFd<'_>],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    if fds.is_empty() || fds.len() > FD_LIMIT {
+        return Err(invalid("guard descriptor count"));
+    }
+    let bytes = frame(Kind::LaunchFds, &(fds.len() as u32).to_le_bytes())?;
+    let size = std::mem::size_of_val(fds);
+    loop {
+        if let Some(d) = deadline
+            && Instant::now() >= d
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "guard handshake deadline",
+            ));
+        }
+        let mut control: Control = [0; 64];
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(size as u32) } as _;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size as u32) as _;
+            let data = libc::CMSG_DATA(cmsg).cast::<i32>();
+            for (i, fd) in fds.iter().enumerate() {
+                data.add(i).write_unaligned(fd.as_raw_fd());
+            }
+        }
+        let n = unsafe { libc::sendmsg(s.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+        if n > 0 {
+            return write_from(s, &bytes, n as usize, deadline);
+        }
+        if n == 0 {
+            return Err(invalid("guard write zero"));
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::WouldBlock => poll(&mut [fd(s.as_raw_fd(), libc::POLLOUT)], deadline)?,
+            io::ErrorKind::Interrupted => {}
+            _ => return Err(e),
+        }
+    }
+}
+fn write_from(
+    s: &mut UnixStream,
+    bytes: &[u8],
+    mut at: usize,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     while at < bytes.len() {
         if let Some(d) = deadline
             && Instant::now() >= d

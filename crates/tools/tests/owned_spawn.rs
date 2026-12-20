@@ -16,6 +16,7 @@ struct StopsItself;
 impl Sandbox for StopsItself {
     fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, SandboxError> {
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: "sh".into(),
             args: vec!["-c".into(), "kill -STOP $$".into()],
             cwd: None,

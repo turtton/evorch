@@ -23,7 +23,28 @@ pub struct WrappedCommand {
     /// Inherited values are never copied into this command or its Debug output.
     pub inherit_env: bool,
     pub env: Vec<(String, String)>,
+    /// Descriptors `program` inherits as 3, 4, ... in order. Only the typed
+    /// owners pass them ([`WrappedCommand::to_owned_command`]); a plain
+    /// `Command` built from this description runs without them.
+    pub fds: InheritedFds,
 }
+
+/// Descriptors a wrapped command's program inherits, equal when they are the same handles.
+#[derive(Debug, Clone, Default)]
+pub struct InheritedFds(pub Vec<std::sync::Arc<std::os::fd::OwnedFd>>);
+
+impl PartialEq for InheritedFds {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+    }
+}
+
+impl Eq for InheritedFds {}
 
 impl WrappedCommand {
     /// Apply the environment policy to a fresh std command (or Tokio's `as_std_mut`).
@@ -37,7 +58,8 @@ impl WrappedCommand {
 
     /// Typed non-PTY description for the guarded owner API: program, arguments,
     /// environment and working directory. The owner starts it in its own session
-    /// with only its standard streams; there is no raw `Command` form.
+    /// with its standard streams and [`WrappedCommand::fds`] only; there is no raw
+    /// `Command` form.
     pub fn to_owned_command(&self) -> crate::owned::OwnedCommand {
         let mut command = crate::owned::OwnedCommand::new(&self.program);
         command.args(&self.args);
@@ -48,6 +70,7 @@ impl WrappedCommand {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
+        command.inherit_fds(self.fds.0.iter().cloned());
         command
     }
 
@@ -146,6 +169,7 @@ pub struct DirectSandbox {
 impl Sandbox for DirectSandbox {
     fn wrap(&self, spec: CommandSpec) -> Result<WrappedCommand, SandboxError> {
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: spec.program,
             args: spec.args,
             cwd: spec.cwd,
@@ -253,6 +277,7 @@ mod preflight_tests {
     fn missing_executable_and_invalid_cwd_report_actionable_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
         let mut command = WrappedCommand {
+            fds: Default::default(),
             program: "missing-evorch-executable".into(),
             args: vec![],
             cwd: Some(dir.path().into()),
@@ -279,6 +304,7 @@ mod preflight_tests {
         let file = dir.path().join("command");
         std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
         let command = WrappedCommand {
+            fds: Default::default(),
             program: "command".into(),
             args: vec![],
             cwd: Some(dir.path().into()),

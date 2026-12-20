@@ -135,11 +135,7 @@ fn deep_child_of_ro_cache_prepares_only_private_parents_and_preserves_priority()
     );
     sandbox.config.boundary.cargo_home = Some(home.path().join(".cargo"));
     let command = sandbox.wrap(super::tests::spec(None)).unwrap();
-    let mounts: Vec<_> = command
-        .args
-        .windows(3)
-        .filter(|a| super::tests::is_mount(&a[0]))
-        .collect();
+    let mounts = super::tests::mounts(&command.args, &command.fds);
     let parent = mounts
         .iter()
         .position(|a| a[0] == "--ro-bind" && a[2] == "/tmp/home/.cargo/registry/src")

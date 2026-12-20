@@ -49,7 +49,7 @@ pub use credential::{
     open_keychain_only_gated,
 };
 pub use error::{CredentialError, SandboxError};
-pub use exec::{CommandSpec, DirectSandbox, Sandbox, WrappedCommand};
+pub use exec::{CommandSpec, DirectSandbox, InheritedFds, Sandbox, WrappedCommand};
 #[cfg(feature = "keychain")]
 pub use keychain::KeyringCredentialStore;
 pub use ledger::{Admission, ChildId, ChildKind, SpawnError, SpawnLedger};

@@ -1116,6 +1116,7 @@ async fn a_pinned_environment_cannot_start_an_interactive_job() {
     let registry = jobs::JobRegistry::default();
     let launch = jobs::JobLaunch {
         wrapped: WrappedCommand {
+            fds: Default::default(),
             program: "/bin/sh".into(),
             args: vec![],
             cwd: None,

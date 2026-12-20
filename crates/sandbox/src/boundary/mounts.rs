@@ -45,6 +45,14 @@ impl BoundaryMount {
         }
     }
 
+    /// The bubblewrap flag that binds this mount from a descriptor.
+    pub fn fd_flag(&self) -> &'static str {
+        match self.access {
+            PathAccess::ReadOnly => "--ro-bind-fd",
+            PathAccess::ReadWrite => "--bind-fd",
+        }
+    }
+
     pub fn flag(&self) -> &'static str {
         match (self.access, self.optional) {
             (PathAccess::ReadOnly, true) => "--ro-bind-try",
@@ -154,7 +162,10 @@ impl SandboxBoundary {
                 ..BoundaryMount::direct(&cache.host, ReadOnly, false)
             };
             if source_cover.is_some() {
-                projections.push(BoundaryMount::alias(&host, &cache.sandbox, access, true));
+                projections.push(BoundaryMount {
+                    fixed_root: mount.fixed_root,
+                    ..BoundaryMount::alias(&host, &cache.sandbox, access, true)
+                });
                 early.push(mount);
             } else if ancestor {
                 early.push(mount);
@@ -276,12 +287,11 @@ fn project(
     optional: bool,
 ) -> Option<BoundaryMount> {
     if mirror.host.starts_with(path) {
-        Some(BoundaryMount::alias(
-            &mirror.host,
-            &mirror.sandbox,
-            access,
-            optional,
-        ))
+        // The alias binds the mirror's own source, so it keeps that source's fixing.
+        Some(BoundaryMount {
+            fixed_root: mirror.fixed_root,
+            ..BoundaryMount::alias(&mirror.host, &mirror.sandbox, access, optional)
+        })
     } else {
         path.strip_prefix(&mirror.host).ok().map(|relative| {
             BoundaryMount::alias(path, &mirror.sandbox.join(relative), access, optional)

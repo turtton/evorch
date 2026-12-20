@@ -51,6 +51,7 @@ impl Sandbox for ReviewedHostSandbox {
             env.push(("TMPDIR".into(), tmpdir.to_string_lossy().into_owned()));
         }
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: spec.program,
             args: spec.args,
             cwd: spec.cwd,

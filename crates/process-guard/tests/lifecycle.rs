@@ -1540,3 +1540,70 @@ ssize_t recv(int fd,void *buf,size_t len,int flags) {
     );
     assert_eq!(helper.wait().unwrap().code(), Some(125));
 }
+
+// Given: two descriptors handed to a launch, in order / When: the target runs, in both pipe and
+// PTY launches / Then: it reads them at 3 and 4, holds nothing at 5, and the core's copies are not
+// inherited by any other launch.
+#[test]
+fn inherited_descriptors_reach_the_target_at_three_and_four_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        std::sync::Arc::new(std::os::fd::OwnedFd::from(
+            std::fs::File::open(path).unwrap(),
+        ))
+    };
+    let rt = runtime();
+    let script = "cat <&3; cat <&4; if [ -e /proc/self/fd/5 ]; then echo leak; fi; echo end";
+    let mut spec = LaunchSpec::new(shell()).unwrap();
+    spec.argv
+        .extend([b"-c".to_vec(), script.as_bytes().to_vec()]);
+    spec.fds = vec![open("first", "a"), open("second", "b")];
+    let (mut output, child_output) = UnixStream::pair().unwrap();
+    let mut child = rt
+        .spawn(
+            &spec,
+            [
+                Stdio::null(),
+                Stdio::from(child_output.into_owned_fd()),
+                Stdio::null(),
+            ],
+        )
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "abend\n");
+
+    let (pty_child, master) = rt
+        .spawn_pty(&spec, process_guard::PtySize::default())
+        .unwrap();
+    let mut reader = master.try_clone_reader().unwrap();
+    let mut pty_text = String::new();
+    reader.read_to_string(&mut pty_text).unwrap();
+    let mut pty_child = pty_child;
+    assert!(pty_child.wait().unwrap().success());
+    assert_eq!(pty_text.replace('\r', ""), "abend\n");
+
+    let mut plain = LaunchSpec::new(shell()).unwrap();
+    plain.argv.extend([
+        b"-c".to_vec(),
+        b"if [ -e /proc/self/fd/3 ]; then echo leak; fi; echo end".to_vec(),
+    ]);
+    let (mut output, child_output) = UnixStream::pair().unwrap();
+    let mut child = rt
+        .spawn(
+            &plain,
+            [
+                Stdio::null(),
+                Stdio::from(child_output.into_owned_fd()),
+                Stdio::null(),
+            ],
+        )
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "end\n");
+}

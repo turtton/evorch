@@ -15,7 +15,7 @@ use crate::{
     boundary::BoundaryMount,
     config::SandboxConfig,
     error::SandboxError,
-    exec::{CommandSpec, Sandbox, WrappedCommand, merge_environment},
+    exec::{CommandSpec, InheritedFds, Sandbox, WrappedCommand, merge_environment},
 };
 
 const OUTPUT_DIR_ENV: &str = "EVORCH_OUTPUT_DIR";
@@ -74,21 +74,48 @@ impl BwrapSandbox {
     }
 
     /// Inspect arguments; `wrap` additionally prepares and validates HOME aliases.
+    /// A pinned source appears as `--bind-fd`/`--ro-bind-fd` with the slot its
+    /// descriptor would take; the descriptors themselves are not kept.
     pub fn build_argv(&self, spec: &CommandSpec) -> Vec<String> {
         let plan = self
             .config
             .boundary
             .mount_plan(Some(&self.scratch), self.config.isolate_processes);
-        self.argv_for_mounts(spec, &plan.mounts)
+        self.argv_for_mounts(spec, &plan.mounts).0
     }
 
-    fn argv_for_mounts(&self, spec: &CommandSpec, mounts: &[BoundaryMount]) -> Vec<String> {
+    /// The arguments, and the descriptors they name as 3, 4, ... in order.
+    ///
+    /// A source the plan already resolved (a fixed root) is not given to
+    /// bubblewrap by pathname, which it would resolve again: it is opened here
+    /// without following any link and passed as a descriptor, so a source
+    /// replaced by a link since cannot redirect the bind. One that no longer
+    /// opens that way is left out.
+    fn argv_for_mounts(
+        &self,
+        spec: &CommandSpec,
+        mounts: &[BoundaryMount],
+    ) -> (Vec<String>, InheritedFds) {
         let mut args = vec!["--die-with-parent".to_owned()];
+        let mut fds = Vec::new();
         if self.config.isolate_processes {
             args.push("--unshare-pid".to_owned());
         }
         let boundary = &self.config.boundary;
         for mount in mounts.iter().filter(|m| !m.cache || m.host.exists()) {
+            if mount.fixed_root {
+                let Ok(fd) = pin_source(&mount.host) else {
+                    continue;
+                };
+                let slot = 3 + fds.len();
+                fds.push(Arc::new(fd));
+                args.extend([
+                    mount.fd_flag().to_owned(),
+                    slot.to_string(),
+                    mount.sandbox.to_string_lossy().into_owned(),
+                ]);
+                continue;
+            }
             args.extend([
                 mount.flag().to_owned(),
                 mount.host.to_string_lossy().into_owned(),
@@ -108,8 +135,52 @@ impl BwrapSandbox {
         args.extend(["--chdir".to_owned(), cwd.to_string_lossy().into_owned()]);
         args.push(spec.program.clone());
         args.extend(spec.args.iter().cloned());
-        args
+        (args, InheritedFds(fds))
     }
+}
+
+/// Opens `path` from `/` one component at a time without following a link,
+/// so the descriptor names the source the plan chose or nothing. A final
+/// component that is a link is refused as well.
+fn pin_source(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    use std::path::Component;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (directory, leaf) = (
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let (directory, leaf) = (
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    );
+    let refused = || std::io::Error::other("bind source is not a plain absolute path");
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(refused());
+    }
+    let names = components
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            _ => Err(refused()),
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut current = rustix::fs::open("/", directory, Mode::empty())?;
+    for (index, name) in names.iter().enumerate() {
+        let flags = if index + 1 == names.len() {
+            leaf
+        } else {
+            directory
+        };
+        current = rustix::fs::openat(&current, *name, flags, Mode::empty())?;
+    }
+    if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&current)?.st_mode)
+        == rustix::fs::FileType::Symlink
+    {
+        return Err(std::io::Error::other("bind source is a link"));
+    }
+    Ok(current)
 }
 
 impl Sandbox for BwrapSandbox {
@@ -131,7 +202,7 @@ impl Sandbox for BwrapSandbox {
             .boundary
             .mount_plan(Some(&self.scratch), self.config.isolate_processes);
         prepare_home_aliases(&plan, &self.scratch)?;
-        let args = self.argv_for_mounts(&spec, &plan.mounts);
+        let (args, fds) = self.argv_for_mounts(&spec, &plan.mounts);
         let mut env = merge_environment(spec.extra_env);
         env.retain(|(key, _)| {
             !matches!(
@@ -178,6 +249,7 @@ impl Sandbox for BwrapSandbox {
             env.push(("PATH".to_owned(), fallback));
         }
         Ok(WrappedCommand {
+            fds,
             program: self.program.to_string_lossy().into_owned(),
             args,
             cwd: None,
@@ -318,8 +390,63 @@ mod tests {
     pub(super) fn is_mount(flag: &str) -> bool {
         matches!(
             flag,
-            "--bind" | "--bind-try" | "--ro-bind" | "--ro-bind-try"
+            "--bind" | "--bind-try" | "--ro-bind" | "--ro-bind-try" | "--bind-fd" | "--ro-bind-fd"
         )
+    }
+
+    /// The path a pinned source descriptor names now.
+    pub(super) fn fd_path(fd: &std::os::fd::OwnedFd) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap()
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(
+                rustix::fs::getpath(fd).unwrap().into_bytes(),
+            ))
+        }
+    }
+
+    /// Every mount of `args` as (flag, source, destination). A descriptor mount
+    /// is shown with its pathname flag and the path its descriptor names.
+    pub(super) fn mounts(args: &[String], fds: &InheritedFds) -> Vec<[String; 3]> {
+        let mut found = Vec::new();
+        let mut index = 0;
+        while index + 2 < args.len() {
+            let window = &args[index..index + 3];
+            if !is_mount(&window[0]) {
+                index += 1;
+                continue;
+            }
+            let mount = match window[0].strip_suffix("-fd") {
+                Some(flag) => {
+                    let slot: usize = window[1].parse().unwrap();
+                    let source = fd_path(&fds.0[slot - 3]);
+                    [
+                        flag.to_owned(),
+                        source.to_string_lossy().into_owned(),
+                        window[2].clone(),
+                    ]
+                }
+                None => [window[0].clone(), window[1].clone(), window[2].clone()],
+            };
+            found.push(mount);
+            index += 3;
+        }
+        found
+    }
+
+    /// The mounts `sandbox` would pass for `spec`, with pinned sources resolved.
+    pub(super) fn planned_mounts(sandbox: &BwrapSandbox, spec: &CommandSpec) -> Vec<[String; 3]> {
+        let plan = sandbox
+            .config
+            .boundary
+            .mount_plan(Some(&sandbox.scratch), sandbox.config.isolate_processes);
+        let (args, fds) = sandbox.argv_for_mounts(spec, &plan.mounts);
+        mounts(&args, &fds)
     }
 
     pub(super) fn spec(cwd: Option<PathBuf>) -> CommandSpec {
@@ -351,11 +478,14 @@ mod tests {
         );
         assert!(!argv.iter().any(|arg| arg == "--tmpfs"));
         assert!(argv.contains(&"--unshare-net".to_owned()));
+        let mounted = planned_mounts(&sandbox, &spec(None));
         for path in platform_system_regions() {
             let path = path.to_str().unwrap();
             assert!(
-                argv.windows(3)
-                    .any(|args| args == ["--ro-bind-try", path, path])
+                mounted
+                    .iter()
+                    .any(|m| m[0].starts_with("--ro-bind") && m[1] == path && m[2] == path),
+                "{path}"
             );
         }
     }
@@ -602,10 +732,9 @@ mod tests {
             config,
         };
         let argv = sandbox.build_argv(&spec(None));
-        let mounts = argv
-            .windows(3)
-            .filter(|args| is_mount(&args[0]))
-            .map(|args| (args[0].clone(), args[1].clone(), args[2].clone()))
+        let mounts = planned_mounts(&sandbox, &spec(None))
+            .into_iter()
+            .map(|[flag, source, destination]| (flag, source, destination))
             .collect::<Vec<_>>();
         for region in &regions {
             let host = region.path.to_string_lossy();
@@ -861,10 +990,7 @@ mod tests {
             config: SandboxConfig::from_boundary(boundary),
         };
         let argv = sandbox.build_argv(&spec(None));
-        let mounts = argv
-            .windows(3)
-            .filter(|args| is_mount(&args[0]))
-            .collect::<Vec<_>>();
+        let mounts = planned_mounts(&sandbox, &spec(None));
         let host_paths = mounts
             .iter()
             .filter(|args| args[2] != "/tmp")
@@ -887,6 +1013,60 @@ mod tests {
         ] {
             assert!(position("/var") < position(later), "{later}");
         }
+    }
+
+    // Given: a Cargo cache inside a writable allowed HOME subtree, so the plan classifies its
+    // source writable / When: the source is swapped for a link to a directory outside, after the
+    // descriptors were opened, and then the same plan is opened again / Then: the bind is made from
+    // a descriptor of the original source, never by pathname, and after the swap the source is left
+    // out instead of following the link.
+    #[test]
+    fn a_writable_cache_source_is_pinned_and_a_swap_cannot_redirect_it() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let shared = home.join("shared");
+        let outside = root.join("outside");
+        let cargo = shared.join("cargo");
+        let source = cargo.join("registry/src");
+        for dir in [&source, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut boundary = SandboxBoundary::new(root.join("project"))
+            .cargo_cache(&cargo)
+            .with_allowed(LivePaths::new(vec![shared.clone()]), PathAccess::ReadWrite);
+        boundary.host_home = Some(home.clone());
+        boundary.rustup_home = None;
+        let sandbox = sandbox(SandboxConfig::from_boundary(boundary));
+        let plan = sandbox
+            .config
+            .boundary
+            .mount_plan(Some(&sandbox.scratch), false);
+        let destination = "/tmp/home/.cargo/registry/src";
+
+        let (args, fds) = sandbox.argv_for_mounts(&spec(None), &plan.mounts);
+        let at = args
+            .windows(3)
+            .position(|a| a[0] == "--bind-fd" && a[2] == destination)
+            .expect("the writable cache is bound from a descriptor");
+        let pinned = &fds.0[args[at + 1].parse::<usize>().unwrap() - 3];
+        assert!(!args.iter().any(|arg| Path::new(arg) == source));
+
+        let moved = root.join("moved");
+        std::fs::rename(&source, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+
+        let stat = rustix::fs::fstat(pinned).unwrap();
+        let original = std::fs::metadata(&moved).unwrap();
+        assert_eq!(
+            (stat.st_dev as u64, stat.st_ino as u64),
+            (original.dev(), original.ino())
+        );
+        let (args, fds) = sandbox.argv_for_mounts(&spec(None), &plan.mounts);
+        assert!(!args.windows(3).any(|a| a[2] == destination), "{args:?}");
+        assert!(fds.0.iter().all(|fd| fd_path(fd) != outside));
+        assert!(!args.iter().any(|arg| Path::new(arg).starts_with(&outside)));
     }
 
     #[test]

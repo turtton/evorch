@@ -17,6 +17,9 @@ use std::{
 };
 
 pub fn validate(spec: &LaunchSpec) -> io::Result<()> {
+    if spec.fds.len() > wire::FD_LIMIT {
+        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+    }
     if spec.argv.is_empty()
         || spec.argv[0].is_empty()
         || spec.cwd.contains(&0)
@@ -54,6 +57,9 @@ pub fn validate(spec: &LaunchSpec) -> io::Result<()> {
     Ok(())
 }
 struct Prepared {
+    /// The descriptors the target inherits, moved above the slots `3..3 + n`
+    /// they are given in, so that placing one never closes another.
+    inherited: Vec<OwnedFd>,
     _args: Vec<CString>,
     _env: Vec<CString>,
     args: Vec<*const libc::c_char>,
@@ -62,8 +68,13 @@ struct Prepared {
     cwd: CString,
 }
 impl Prepared {
-    fn new(spec: LaunchSpec) -> io::Result<Self> {
+    fn new(spec: LaunchSpec, inherited: Vec<OwnedFd>) -> io::Result<Self> {
         validate(&spec)?;
+        let floor = inherited_floor(inherited.len());
+        let inherited = inherited
+            .into_iter()
+            .map(|fd| above(fd, floor))
+            .collect::<io::Result<Vec<_>>>()?;
         let args: Vec<CString> = spec
             .argv
             .iter()
@@ -106,6 +117,7 @@ impl Prepared {
         let mut ep = env.iter().map(|v| v.as_ptr()).collect::<Vec<_>>();
         ep.push(std::ptr::null());
         Ok(Self {
+            inherited,
             _args: args,
             _env: env,
             args: ap,
@@ -149,6 +161,13 @@ impl Prepared {
             if libc::chdir(self.cwd.as_ptr()) < 0 {
                 child_error(error);
             }
+            // dup2 clears close-on-exec on the copy only; the sources above the
+            // slots keep it and close at exec.
+            for (slot, fd) in self.inherited.iter().enumerate() {
+                if libc::dup2(fd.as_raw_fd(), 3 + slot as i32) < 0 {
+                    child_error(error);
+                }
+            }
             let mut denied = false;
             for path in &self.paths {
                 libc::execve(path.as_ptr(), self.args.as_ptr(), self.env.as_ptr());
@@ -162,6 +181,21 @@ impl Prepared {
             child_error(error)
         }
     }
+}
+/// The lowest descriptor number free of the slots `3..3 + count` the target inherits.
+fn inherited_floor(count: usize) -> i32 {
+    3 + count as i32
+}
+/// `fd` moved to a close-on-exec descriptor numbered at least `floor`.
+fn above(fd: OwnedFd, floor: i32) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() >= floor {
+        return Ok(fd);
+    }
+    let high = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
+    if high < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(high) })
 }
 unsafe fn child_error(fd: i32) -> ! {
     unsafe {
@@ -319,25 +353,39 @@ pub fn entry() -> io::Result<()> {
     )?;
     let mut decoder = Decoder::default();
     let mut spec = Vec::new();
+    let mut declared = None;
     loop {
         let (k, p) = wire::receive(&mut stream, &mut decoder, death.as_raw_fd(), Some(deadline))?;
         match k {
-            Kind::LaunchChunk => {
+            Kind::LaunchChunk if declared.is_none() => {
                 if spec.len() + p.len() > wire::LAUNCH_LIMIT {
                     return Err(invalid("LaunchSpec too large"));
                 }
                 spec.extend(p);
             }
+            Kind::LaunchFds if declared.is_none() => {
+                let count = wire::integer(&p)?;
+                if count <= 0 || count as usize > wire::FD_LIMIT {
+                    return Err(invalid("guard descriptor count"));
+                }
+                declared = Some(count as usize);
+            }
             Kind::LaunchEnd if p.is_empty() => break,
             _ => return Err(invalid("LaunchSpec expected")),
         }
+    }
+    // The descriptors came with the LaunchFds bytes, which precede End.
+    let inherited = decoder.take_fds();
+    if inherited.len() != declared.unwrap_or(0) {
+        return Err(invalid("guard descriptor count mismatch"));
     }
     let request: LaunchRequest =
         serde_json::from_slice(&spec).map_err(|_| invalid("LaunchRequest invalid"))?;
     if request.mode != mode {
         return Err(invalid("launch backend mismatch"));
     }
-    let prepared = match Prepared::new(request.spec).and_then(|prepared| {
+    let floor = inherited_floor(inherited.len());
+    let prepared = match Prepared::new(request.spec, inherited).and_then(|prepared| {
         if mode == LaunchMode::Pty {
             crate::pty::prepare_helper()?;
         }
@@ -366,7 +414,8 @@ pub fn entry() -> io::Result<()> {
     let error_read = unsafe { OwnedFd::from_raw_fd(pipes[0]) };
     let error_write = unsafe { OwnedFd::from_raw_fd(pipes[1]) };
     let error_read = crate::non_stdio(error_read)?;
-    let error_write = crate::non_stdio(error_write)?;
+    // Above the inherited slots: the target reports exec failure through it after placing them.
+    let error_write = above(error_write, floor)?;
     let guard = unsafe { libc::getpid() };
     let root = unsafe { libc::fork() };
     if root < 0 {
