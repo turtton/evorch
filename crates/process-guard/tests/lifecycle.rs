@@ -1472,6 +1472,11 @@ ssize_t recv(int fd,void *buf,size_t len,int flags) {
     if(!real) real=dlsym(RTLD_NEXT,"recv");
     ssize_t n=real(fd,buf,len,flags); consumed(fd,n); return n;
 }
+ssize_t recvmsg(int fd,struct msghdr *msg,int flags) {
+    static ssize_t (*real)(int,struct msghdr*,int);
+    if(!real) real=dlsym(RTLD_NEXT,"recvmsg");
+    ssize_t n=real(fd,msg,flags); consumed(fd,n); return n;
+}
 "#,
     )
     .unwrap();
