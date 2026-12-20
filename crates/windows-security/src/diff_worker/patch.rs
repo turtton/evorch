@@ -28,7 +28,7 @@ impl Write for Patch {
 }
 
 fn abbreviate(store: &gix_odb::Handle, id: ObjectId) -> io::Result<String> {
-    for length in 7..40 {
+    for length in 7..id.kind().len_in_hex() {
         let prefix = Prefix::new(&id, length).map_err(|_| unsupported())?;
         match store
             .lookup_prefix(prefix, None)
@@ -122,7 +122,7 @@ impl Patch {
                 ("/dev/null", &[][..])
             }
             Some(data) => {
-                let next = abbreviate(store, super::blob_id(data)?)?;
+                let next = abbreviate(store, super::blob_id(entry.id.kind(), data)?)?;
                 writeln!(self, "index {previous}..{next} {:o}", entry.mode)?;
                 (b.as_str(), data)
             }

@@ -1,9 +1,11 @@
 //! Import only the built-in representations that affect worktree content
 //! and pathname quoting. Never pass repository-provided strings to Git.
+use gix_hash::Kind;
 use std::io;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Settings {
+    pub format: Kind,
     pub autocrlf: bool,
     pub quote_path: bool,
     pub ignore_case: bool,
@@ -13,6 +15,7 @@ impl Default for Settings {
     fn default() -> Self {
         // Git for Windows installer defaults for a local NTFS worktree.
         Self {
+            format: Kind::Sha1,
             autocrlf: true,
             quote_path: true,
             ignore_case: false,
@@ -41,10 +44,18 @@ impl Settings {
     /// filters could give the same staged bytes a different meaning.
     pub(super) fn parse(input: &[u8]) -> io::Result<Self> {
         let mut settings = Self::default();
-        let mut core = false;
+        enum Section {
+            Core,
+            Extensions,
+            Other,
+        }
+        let mut current = Section::Other;
+        let mut has_extensions = false;
+        let mut version = None;
+        let mut format = None;
         let text = std::str::from_utf8(input).map_err(|_| unsupported())?;
         for raw in text.trim_start_matches('\u{feff}').lines() {
-            let line = raw.trim().to_ascii_lowercase();
+            let line = raw.trim();
             if line.starts_with(['#', ';']) || line.is_empty() {
                 continue;
             }
@@ -56,33 +67,61 @@ impl Settings {
                 if !tail.trim().is_empty() && !tail.trim().starts_with(['#', ';']) {
                     return Err(unsupported());
                 }
+                let header = header.to_ascii_lowercase();
                 let section = header.trim().split([' ', '\t', '.']).next().unwrap();
-                match section {
-                    "extensions" | "filter" | "include" | "includeif" | "" => {
+                current = match section {
+                    "core" if header.trim() == "core" => Section::Core,
+                    "extensions" if header.trim() == "extensions" => {
+                        has_extensions = true;
+                        Section::Extensions
+                    }
+                    "core" | "extensions" | "filter" | "include" | "includeif" | "" => {
                         return Err(unsupported());
                     }
-                    "core" if header.trim() != "core" => return Err(unsupported()),
-                    _ => core = section == "core",
-                }
+                    _ => Section::Other,
+                };
                 continue;
             }
-            if !core {
+            if matches!(current, Section::Other) {
                 continue;
             }
-            let (key, value) = line.split_once('=').unwrap_or((&line, "true"));
+            let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+            let key = key.trim().to_ascii_lowercase();
             let value = value.split(['#', ';']).next().unwrap().trim();
             let value = value
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(value);
-            match key.trim() {
+            if matches!(current, Section::Extensions) {
+                if key != "objectformat" || format.is_some() {
+                    return Err(unsupported());
+                }
+                format = Some(match value {
+                    "sha1" => Kind::Sha1,
+                    "sha256" => Kind::Sha256,
+                    _ => return Err(unsupported()),
+                });
+                continue;
+            }
+            // Section and key names are case insensitive. Git requires
+            // lowercase object format names, unlike these core options.
+            let value = value.to_ascii_lowercase();
+            let value = value.as_str();
+            match key.as_str() {
                 "autocrlf" if value == "input" => settings.autocrlf = true,
                 "autocrlf" => settings.autocrlf = boolean(value)?,
                 // core.eol affects checkout, not the conversion to the index.
                 "eol" if !matches!(value, "lf" | "crlf" | "native") => return Err(unsupported()),
                 "ignorecase" => settings.ignore_case = boolean(value)?,
                 "quotepath" => settings.quote_path = boolean(value)?,
-                "repositoryformatversion" if value != "0" => return Err(unsupported()),
+                "repositoryformatversion" if version.is_some() => return Err(unsupported()),
+                "repositoryformatversion" => {
+                    version = Some(match value {
+                        "0" => 0,
+                        "1" => 1,
+                        _ => return Err(unsupported()),
+                    });
+                }
                 "bare" | "filemode" | "sparsecheckout" if boolean(value)? => {
                     return Err(unsupported());
                 }
@@ -90,6 +129,14 @@ impl Settings {
                 _ => (),
             }
         }
+        // Require explicit, consistent metadata. Do not guess the object
+        // format from an untrusted index, retry another format on failure,
+        // or ignore an extension whose semantics the worker doesn't know.
+        settings.format = match (version, has_extensions, format) {
+            (None | Some(0), false, None) => Kind::Sha1,
+            (Some(1), true, Some(kind)) => kind,
+            _ => return Err(unsupported()),
+        };
         Ok(settings)
     }
 }
@@ -106,6 +153,7 @@ mod tests {
         assert_eq!(
             settings,
             Settings {
+                format: Kind::Sha1,
                 autocrlf: false,
                 quote_path: false,
                 ignore_case: true,
@@ -116,6 +164,28 @@ mod tests {
                 .unwrap()
                 .autocrlf
         );
+    }
+
+    #[test]
+    fn repository_format_and_object_format_have_to_agree() {
+        let version = "[core]\nrepositoryformatversion=1\n[extensions]\n";
+        let valid = format!("{version}objectFormat = sha256\n");
+        assert_eq!(
+            Settings::parse(valid.as_bytes()).unwrap().format,
+            Kind::Sha256
+        );
+        for invalid in [
+            format!("{version}objectFormat=other"),
+            format!("{version}objectFormat=SHA256"),
+            format!("{version}objectFormat=\"SHA1\""),
+            format!("{valid}objectformat=sha1"),
+            format!("{valid}worktreeConfig=true"),
+            format!("{valid}[core]\nrepositoryformatversion=0"),
+            "[extensions]\nobjectformat=sha256".into(),
+            "[core]\nrepositoryformatversion=0\n[extensions]\nobjectformat=sha256".into(),
+        ] {
+            assert!(Settings::parse(invalid.as_bytes()).is_err(), "{invalid}");
+        }
     }
 
     #[test]

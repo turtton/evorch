@@ -86,7 +86,8 @@ impl<'a> Names<'a> {
     }
 }
 
-pub(super) fn entries(input: &[u8]) -> io::Result<Vec<Entry<'_>>> {
+#[cfg(test)]
+fn entries(input: &[u8]) -> io::Result<Vec<Entry<'_>>> {
     parse(input, Kind::Sha1)
 }
 

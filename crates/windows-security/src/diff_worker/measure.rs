@@ -33,6 +33,7 @@ fn compare(
     // The clone is checked out with core.autocrlf=false. Tracked eol
     // attributes still apply. Never evaluate helpers or external filters.
     let settings = config::Settings {
+        format: hash,
         autocrlf: false,
         ignore_case: true,
         ..Default::default()
@@ -61,7 +62,7 @@ fn compare(
             bytes = read(&root.join(path), MAX_FILE as u64)?;
             budget.consume(bytes.len())?;
             patch::clean(&mut bytes, &[], &settings, rules.force_text(path))?;
-            let id = gix_object::compute_hash(hash, Blob, &bytes).map_err(|_| unsupported())?;
+            let id = blob_id(hash, &bytes)?;
             result.add(path, mode, id)?;
             Some(Version {
                 id,

@@ -335,7 +335,7 @@ for diagnosis and use a new output directory.
   diff programs. Set `cwd` inside the selected project. The optional
   `path` is a literal file or subtree relative to that directory. A
   checkout needs its own `.git` directory and a regular v2 or v3 SHA-1
-  index. Linked worktrees, sparse indexes, submodules, external objects,
+  or SHA-256 index. Linked worktrees, sparse indexes, submodules, external objects,
   attribute filters and merge conflicts are unsupported. An unchanged,
   tracked root `.gitattributes` can set `text eol=lf` on anchored literal
   paths, directory trees such as `/docs/**` and immediate children such as

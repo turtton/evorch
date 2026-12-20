@@ -463,3 +463,33 @@ fn isolated_replay_reports_the_whole_clone_and_ignores_replaced_start_ref() {
         measure(false);
     }
 }
+
+#[test]
+fn isolated_index_diff_supports_sha256_for_loose_and_packed_objects() {
+    if !requested() {
+        return;
+    }
+    let f = Fixture::with_format("sha256");
+    let path = |file: &str| f.workspace.join(file);
+    fs::write(path("sub folder/例.txt"), b"original\r\n").unwrap();
+    fs::write(path("bin"), b"bin\0old").unwrap();
+    fs::write(path("deleted"), b"deleted").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "fixture"]);
+    fs::write(path("sub folder/例.txt"), b"after\r\n").unwrap();
+    fs::write(path("bin"), b"bin\0new").unwrap();
+    fs::remove_file(path("deleted")).unwrap();
+    let expected = f.git(&["diff"]);
+    assert!(String::from_utf8_lossy(&expected).contains("+after"));
+    assert_eq!(f.worker("", None, true), expected);
+    f.git(&["repack", "-ad"]);
+    assert_eq!(f.worker("", None, true), expected);
+    assert_eq!(
+        f.worker("sub folder", Some("例.txt"), true),
+        f.git(&["diff", "--", "sub folder/例.txt"])
+    );
+    // The configured type, index checksum and object database must all
+    // agree before any part of the output leaves the worker.
+    fs::write(path(".git/config"), "[core]\nrepositoryformatversion=0\n").unwrap();
+    f.worker("", None, false);
+}

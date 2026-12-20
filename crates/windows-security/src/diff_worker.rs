@@ -7,7 +7,7 @@ mod measure;
 mod patch;
 mod repository;
 
-use gix_hash::{Kind::Sha1, ObjectId};
+use gix_hash::{Kind, ObjectId};
 use gix_object::{FindExt, Kind::Blob};
 use repository::{read, unsupported};
 use std::{
@@ -20,8 +20,8 @@ use std::{
 
 const MAX_FILE: usize = 16 << 20;
 
-fn blob_id(data: &[u8]) -> io::Result<ObjectId> {
-    gix_object::compute_hash(Sha1, Blob, data).map_err(|_| unsupported())
+fn blob_id(kind: Kind, data: &[u8]) -> io::Result<ObjectId> {
+    gix_object::compute_hash(kind, Blob, data).map_err(|_| unsupported())
 }
 
 // Only names enumerated in this immutable snapshot may be opened. Reject
@@ -100,8 +100,8 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     let data = read(&index, 64 << 20)?;
-    let entries = index::entries(&data)?;
-    let store = objects(&git, Sha1)?;
+    let entries = index::parse(&data, settings.format)?;
+    let store = objects(&git, settings.format)?;
     let mut directories = Directories::default();
     let attributes =
         attributes::Attributes::load(root, &mut directories, &entries, &store, &settings)?;
