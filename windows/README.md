@@ -86,3 +86,11 @@ cargo build --locked --release --manifest-path windows/Cargo.toml
 
 The executables are under windows/target/release unless CARGO_TARGET_DIR is set.
 The integration tests use a loopback model fixture and require no credentials.
+
+## GitHub Actions
+
+The Windows preview workflow runs independently of the Linux checks. Pull requests
+test and upload debug executables with debug symbols disabled. To build optimized
+executables, select **Windows preview** in Actions and choose **Run workflow**.
+The manual run tests and uploads the release build. Download the artifact within
+seven days and keep the three executables in the same directory.

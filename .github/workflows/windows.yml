@@ -6,29 +6,60 @@ on:
       - windows/**
       - crates/agents/**
       - crates/apply-patch/**
+      - crates/event-bus/**
+      - crates/reminder-schedule/**
+      - crates/secret-guard/**
       - crates/storage/**
       - crates/config/assets/presets/**
       - crates/evorch/src/cli/run_args.rs
       - crates/workbench-client/**
       - crates/workbench-protocol/**
       - .github/workflows/windows.yml
+      - rust-toolchain.toml
+      - .cargo/config.toml
 permissions:
   contents: read
+concurrency:
+  group: windows-preview-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      # PRs package the executables built for the integration tests. Manual
+      # runs test and package optimized binaries using the same release profile.
+      PROFILE: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'debug' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-preview-${{ env.PROFILE }}
+          workspaces: |
+            . -> target
+            windows -> target
       - run: cargo check --locked -p workbench-client --tests
-      - run: cargo test --locked --manifest-path windows/Cargo.toml
-      - run: cargo build --locked --release --manifest-path windows/Cargo.toml
+      - name: Test and package the native executables
+        shell: pwsh
+        run: |
+          $flags = @('--locked', '--manifest-path', 'windows/Cargo.toml')
+          if ($env:PROFILE -eq 'release') { $flags += '--release' }
+          cargo test @flags
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($name in 'evorch', 'evorch-core', 'evorch-gui') {
+            if (!(Test-Path "windows/target/$env:PROFILE/$name.exe" -PathType Leaf)) {
+              throw "Missing $name.exe"
+            }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: evorch-windows-x64
+          name: evorch-windows-x64-${{ env.PROFILE }}
           if-no-files-found: error
+          retention-days: 7
           path: |
-            windows/target/release/evorch*.exe
+            windows/target/${{ env.PROFILE }}/evorch*.exe
             windows/README.md
             LICENSE-*
             NOTICE
