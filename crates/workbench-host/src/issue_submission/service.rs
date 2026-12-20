@@ -138,8 +138,8 @@ fn live(actor: &VerifiedLocal) -> bool {
 }
 
 fn scope(actor: &VerifiedLocal, project: &ProjectId) -> ledger::IssueScope {
-    // The verified Unix UID is the security principal. ProjectId narrows the
-    // lookup, but is not a security principal within a single UID.
+    // The verified local identity (UID or Windows SID) is the principal.
+    // ProjectId narrows the lookup within that identity.
     ledger::IssueScope {
         principal_method: actor.0.principal().method().into(),
         principal_subject: actor.0.principal().subject().into(),
@@ -151,6 +151,7 @@ impl IssueSubmission {
     pub(crate) fn new(handles: &AreaHandles) -> Result<Self, WorkbenchError> {
         let owned: Arc<dyn Runner> = Arc::new(gh::OwnedRunner {
             ledger: handles.spawn_ledger.clone(),
+            #[cfg(not(windows))]
             cwd: handles.config_dir.clone(),
         });
         #[cfg(test)]

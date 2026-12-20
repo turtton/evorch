@@ -4,9 +4,9 @@ mod session;
 pub(crate) mod suspended;
 pub(crate) use session::JobSession;
 pub use session::{Pipes, Retired};
-mod resolver;
+mod host;
 pub use group::{Pid, ProcessGroup, has_exited, wait_for_exit};
-pub use resolver::Resolver;
+pub use host::{Host, IssueCommand};
 use std::{
     io,
     os::windows::{

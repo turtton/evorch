@@ -1,8 +1,6 @@
 //! Pin inbox applications independently of PATH, ComSpec and the project.
 pub(super) mod git;
 mod helper;
-#[cfg(test)]
-pub(super) use helper::program_files;
 mod invocation;
 use crate::{executable::system_directory, relative, validate_executable};
 pub(in crate::appcontainer) use invocation::Pinned;

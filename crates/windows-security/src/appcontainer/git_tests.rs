@@ -88,7 +88,9 @@ fn isolated_index_diff_matches_git_for_windows() {
     crate::create_private(&private).unwrap();
     let sub = workspace.join("sub folder");
     fs::create_dir_all(&sub).unwrap();
-    let exe = shell::program_files().unwrap().join(r"Git\cmd\git.exe");
+    let exe = crate::installation::program_files()
+        .unwrap()
+        .join(r"Git\cmd\git.exe");
     let (_file, _parents) = crate::installation::pin_executable(&exe).unwrap();
     let reference = |args: &[&str]| {
         let mut command = Command::new(&exe);

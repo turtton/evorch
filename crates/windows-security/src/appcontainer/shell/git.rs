@@ -49,7 +49,7 @@ impl Image {
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         check()?;
-        let base = super::helper::program_files()?.join("Git");
+        let base = installation::program_files()?.join("Git");
         // Git for Windows 2.56 ships the UCRT toolchain. Only select the
         // older layout if there is no UCRT installation in this tree.
         let path = if base.join("ucrt64").try_exists()? {

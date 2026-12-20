@@ -136,6 +136,15 @@ in **Agent Roles**. From the same directory, try the CLI with an existing projec
 .\evorch.exe run --project C:\work\example --role worker --prompt 'Summarize this project'
 ```
 
+## Issue reports
+
+Install the official GitHub CLI 2.57 or later for all users at
+`%ProgramFiles%\GitHub CLI\gh.exe` and sign in to github.com using
+`gh auth login`. The workbench checks this installation and the active
+account. The project directory and PATH cannot select a different executable.
+The reviewed report body is passed on standard input. If the result is
+unknown, check the destination before submitting again.
+
 ## Build from the repository
 
 Install PowerShell 7, x64 MSVC Rust (see the workspace rust-version), Visual Studio 2022

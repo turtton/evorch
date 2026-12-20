@@ -237,3 +237,24 @@ async fn abandoned_terminal_and_backpressured_input_do_not_prevent_retirement() 
     assert_eq!(ledger.child_stats().reaped, 1);
     assert_eq!(ledger.child_stats().unconfirmed, 0);
 }
+
+#[tokio::test]
+async fn an_issue_cannot_start_after_cancellation_deadline_or_fence() {
+    // All three conditions veto before even looking up the actual CLI.
+    let ledger = SpawnLedger::new();
+    let (stop, cancel) = watch::channel(true);
+    let now = tokio::time::Instant::now();
+    let later = now + Duration::from_secs(10);
+    let request = || IssueCommand::new(&["--version".into()], false).unwrap();
+    let cancelled = issue_cli(ledger.clone(), request(), cancel.clone(), later).await;
+    assert!(matches!(cancelled, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+    stop.send_replace(false);
+    let expired = issue_cli(ledger.clone(), request(), cancel.clone(), now).await;
+    assert!(matches!(expired, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+    ledger.close_fence();
+    let fenced = issue_cli(ledger.clone(), request(), cancel, later).await;
+    assert!(matches!(fenced, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+    ledger.join_workers().await.unwrap();
+    assert_eq!(ledger.child_stats().registered, 0);
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
+}

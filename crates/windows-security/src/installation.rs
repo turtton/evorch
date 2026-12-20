@@ -17,6 +17,33 @@ use windows_sys::Win32::{
     System::WindowsProgramming::DRIVE_FIXED,
 };
 
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+use windows_sys::Win32::{
+    Globalization::lstrlenW,
+    System::Com::CoTaskMemFree,
+    UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
+};
+
+// Do not trust environment overrides, PATH shims or the worktree.
+pub(crate) fn program_files() -> io::Result<PathBuf> {
+    let mut name = null_mut();
+    // SAFETY: the OS returns an allocated, terminated string on success.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut name) };
+    if hr < 0 || name.is_null() {
+        // SAFETY: SHGetKnownFolderPath requires freeing even a partial result.
+        unsafe { CoTaskMemFree(name.cast()) };
+        return Err(io::Error::other(format!("Program Files: {hr:#x}")));
+    }
+    // SAFETY: copy the terminated string before releasing its allocation.
+    let dir = unsafe {
+        let units = std::slice::from_raw_parts(name, lstrlenW(name) as usize);
+        let dir = OsString::from_wide(units);
+        CoTaskMemFree(name.cast());
+        dir
+    };
+    Ok(PathBuf::from(dir))
+}
+
 /// No filesystem access. Refuse UNC, device names, drive-relative paths,
 /// traversal, alternate streams and path components Win32 would normalize.
 pub fn local_name(path: &Path) -> io::Result<()> {

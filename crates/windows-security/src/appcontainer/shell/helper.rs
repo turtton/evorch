@@ -5,33 +5,6 @@ use crate::{denied, identity, installation};
 use std::io::{Read, Write};
 use windows_sys::Win32::Storage::FileSystem::{FILE_EXECUTE, FILE_GENERIC_READ};
 
-use std::{os::windows::ffi::OsStringExt, ptr::null_mut};
-use windows_sys::Win32::{
-    Globalization::lstrlenW,
-    System::Com::CoTaskMemFree,
-    UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
-};
-
-// Do not trust environment overrides, PATH shims or the worktree.
-pub(in crate::appcontainer) fn program_files() -> io::Result<PathBuf> {
-    let mut name = null_mut();
-    // SAFETY: the OS returns an allocated, terminated string on success.
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut name) };
-    if hr < 0 || name.is_null() {
-        // SAFETY: SHGetKnownFolderPath requires freeing even a partial result.
-        unsafe { CoTaskMemFree(name.cast()) };
-        return Err(io::Error::other(format!("Program Files: {hr:#x}")));
-    }
-    // SAFETY: copy the terminated string before releasing its allocation.
-    let dir = unsafe {
-        let units = std::slice::from_raw_parts(name, lstrlenW(name) as usize);
-        let dir = OsString::from_wide(units);
-        CoTaskMemFree(name.cast());
-        dir
-    };
-    Ok(PathBuf::from(dir))
-}
-
 pub(super) enum Standalone {
     Checker,
     LanguageServer,
@@ -46,7 +19,7 @@ impl Image {
         workspace: (u64, u64),
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
-        let base = program_files()?.join(r"ffmpeg\bin");
+        let base = installation::program_files()?.join(r"ffmpeg\bin");
         let (name, sibling) = match tool {
             super::MediaTool::Probe => ("ffprobe.exe", "ffmpeg.exe"),
             super::MediaTool::Decode => ("ffmpeg.exe", "ffprobe.exe"),

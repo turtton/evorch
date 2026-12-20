@@ -69,7 +69,7 @@ pub(crate) enum Authority<'a> {
         capabilities: &'a SECURITY_CAPABILITIES,
         restrict_children: bool,
     },
-    ConfiguredResolver,
+    TrustedHost,
 }
 
 pub(crate) struct Launch<'a> {
@@ -140,7 +140,7 @@ impl Suspended {
             Authority::Isolated {
                 restrict_children, ..
             } => (if restrict_children { 5 } else { 4 }, restrict_children),
-            Authority::ConfiguredResolver => (2, false),
+            Authority::TrustedHost => (2, false),
         };
         let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
         let restricted = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;

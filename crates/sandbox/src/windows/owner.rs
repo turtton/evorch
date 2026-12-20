@@ -3,7 +3,7 @@
 use super::IsolatedProcess;
 use crate::{
     ScratchRoot, SpawnLedger,
-    ledger::{ChildEntry, ChildKind},
+    ledger::{Admission, ChildEntry, ChildKind, SpawnError},
     owned::{OwnedGroup, OwnedPtyMaster},
 };
 use std::{
@@ -23,7 +23,7 @@ use tokio::{
 };
 use windows_security::{
     appcontainer::Session,
-    job::{Pipes, ProcessGroup, Resolver, Retired},
+    job::{Host, IssueCommand, Pipes, ProcessGroup, Retired},
 };
 
 // Each in-flight launch has one bounded disk snapshot, a profile and one
@@ -52,6 +52,15 @@ pub(crate) struct Unconfirmed(#[source] io::Error);
 
 fn unconfirmed(error: io::Error) -> io::Error {
     io::Error::other(Unconfirmed(error))
+}
+
+// Both the worker and the suspended child need admission. A closed
+// fence at either point proves that the target was never resumed.
+fn admit_before_resume(ledger: &SpawnLedger) -> io::Result<Admission<'_>> {
+    ledger.admit().map_err(|error| match error {
+        SpawnError::Fenced => io::Error::new(io::ErrorKind::Interrupted, error),
+        SpawnError::Io(error) => error,
+    })
 }
 
 struct Launch {
@@ -99,8 +108,23 @@ pub async fn restart_resolver(
         .await
 }
 
+/// Only the issue submission service may pass its closed account or issue
+/// argv here. A possible execution must never be reported as not started.
+pub async fn issue_cli(
+    ledger: SpawnLedger,
+    command: IssueCommand,
+    cancel: watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> io::Result<Child> {
+    let closed = !command.piped();
+    Request::Issue(command)
+        .spawn(ledger, cancel, Some(deadline.into_std()), closed)
+        .await
+}
+
 enum Request {
     Isolated(IsolatedProcess),
+    Issue(IssueCommand),
     Resolver(Vec<String>),
 }
 
@@ -112,6 +136,7 @@ impl Request {
         deadline: Option<Instant>,
         synchronous: bool,
     ) -> io::Result<Child> {
+        let issue = matches!(self, Self::Issue(_));
         let (name, join, slot) = match self {
             Self::Isolated(_) => (
                 "windows-isolation",
@@ -122,6 +147,7 @@ impl Request {
                         .map_err(|_| io::Error::other("Windows isolation is at capacity"))?,
                 ),
             ),
+            Self::Issue(_) => ("issue-submission", "issue-submission-join", None),
             Self::Resolver(_) => ("restart-resolver", "restart-resolver-join", None),
         };
         let (ready, pending) = oneshot::channel();
@@ -140,7 +166,7 @@ impl Request {
         // not spend one more blocking thread waiting while the command runs.
         let (finish, finished) = oneshot::channel();
         {
-            let admission = ledger.admit()?;
+            let admission = admit_before_resume(&ledger)?;
             let id = admission.spawn_registered_worker_thread(name, move || {
                 let outcome = launch.run(self);
                 let _ = finish.send((launch, outcome));
@@ -167,7 +193,17 @@ impl Request {
         let streams = pending
             .await
             .map_err(|_| unconfirmed(io::Error::other("Windows process owner was lost")))??;
-        Child::attach(streams, receipt, synchronous, stop).await
+        // At this point ResumeThread succeeded. Even a missing pipe
+        // cannot prove that an issue was not sent.
+        Child::attach(streams, receipt, synchronous, stop)
+            .await
+            .map_err(|error| {
+                if issue && !crate::owned::launch_cleanup_unconfirmed(&error) {
+                    io::Error::other(error)
+                } else {
+                    error
+                }
+            })
     }
 }
 
@@ -212,7 +248,12 @@ impl Launch {
                     staging: ManuallyDrop::new(staging),
                 }))
             }
-            Request::Resolver(argv) => Running::Resolver(Resolver::prepare(&argv)?),
+            Request::Resolver(argv) => {
+                Running::Host(ChildKind::RestartResolver, Host::restart(&argv)?)
+            }
+            Request::Issue(command) => {
+                Running::Host(ChildKind::IssueSubmission, Host::issue(command)?)
+            }
         };
         let mut entry = None;
         let result = self.start(&mut session, &mut entry).and_then(|()| {
@@ -242,7 +283,7 @@ impl Launch {
         if let Running::Isolated(active) = session {
             active.workspace.check()?;
         }
-        let admission = self.ledger.admit()?;
+        let admission = admit_before_resume(&self.ledger)?;
         self.check()?;
         let (kind, label, streams) = match session {
             Running::Isolated(active) => (
@@ -255,11 +296,7 @@ impl Launch {
                     Streams::Pipes(active.session.start()?)
                 },
             ),
-            Running::Resolver(host) => (
-                ChildKind::RestartResolver,
-                "restart-resolver",
-                Streams::Pipes(host.start()?),
-            ),
+            Running::Host(kind, host) => (*kind, kind.as_str(), Streams::Pipes(host.start()?)),
         };
         *entry = admission.register_pty_group(kind, Some(label), streams.group());
         self.check()?;
@@ -274,7 +311,10 @@ impl Launch {
         }
         match session {
             Running::Isolated(active) => active.session.resume()?,
-            Running::Resolver(host) => host.resume()?,
+            Running::Host(ChildKind::IssueSubmission, host) => {
+                host.resume().map_err(io::Error::other)?
+            }
+            Running::Host(_, host) => host.resume()?,
         }
         drop(cancelled);
         drop(admission);
@@ -297,14 +337,14 @@ struct Isolation {
 }
 enum Running {
     Isolated(Box<Isolation>),
-    Resolver(Resolver),
+    Host(ChildKind, Host),
 }
 
 impl Running {
     fn wait(&self, timeout: Duration) -> io::Result<u32> {
         match self {
             Self::Isolated(active) => active.session.wait(timeout),
-            Self::Resolver(host) => host.wait(timeout),
+            Self::Host(_, host) => host.wait(timeout),
         }
     }
     fn retire(self) -> io::Result<Retired> {
@@ -314,7 +354,7 @@ impl Running {
                 drop(ManuallyDrop::into_inner(active.staging));
                 Ok(retired)
             }
-            Self::Resolver(host) => host.retire(),
+            Self::Host(_, host) => host.retire(),
         }
     }
 }
