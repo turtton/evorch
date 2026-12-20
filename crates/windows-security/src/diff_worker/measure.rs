@@ -38,13 +38,14 @@ fn compare(
         ignore_case: true,
         ..Default::default()
     };
-    let rules =
+    let mut rules =
         attributes::Attributes::load(root, &mut Directories::default(), &index, store, &settings)?;
     let files = files::collect(root, &index, settings.ignore_case)?;
     let base = tree::flatten(store, start, budget)?;
     let mut patch = patch::Patch::default();
     let mut result = tree::Builder::default();
     let mut buf = Vec::new();
+    let mut staged = Vec::new();
     for path in base
         .keys()
         .chain(files.keys())
@@ -61,7 +62,27 @@ fn compare(
         let after = if let Some(&mode) = files.get(path) {
             bytes = read(&root.join(path), MAX_FILE as u64)?;
             budget.consume(bytes.len())?;
-            patch::clean(&mut bytes, &[], &settings, rules.force_text(path))?;
+            let digest = rules.digest(path);
+            // Under text=auto Git preserves CRLF already in the current
+            // index, which can differ from both the base and the worktree.
+            let indexed = if digest.is_auto_text()
+                && bytes.contains(&b'\r')
+                && let Ok(i) = index.binary_search_by(|e| e.path.cmp(path))
+            {
+                let entry = &index[i];
+                if let Some(base) = &before
+                    && entry.id == base.id
+                {
+                    base.data
+                } else {
+                    let blob = original(store, entry, &mut staged)?;
+                    budget.consume(blob.len())?;
+                    blob
+                }
+            } else {
+                &[][..]
+            };
+            attributes::clean(&mut bytes, indexed, digest)?;
             let id = blob_id(hash, &bytes)?;
             result.add(path, mode, id)?;
             Some(Version {

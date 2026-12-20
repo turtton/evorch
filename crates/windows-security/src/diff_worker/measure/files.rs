@@ -1,5 +1,5 @@
 //! Select the equivalent of git add --all for a regular Windows worktree.
-//! The current index supplies tracking and executable bits, never file data.
+//! This traversal uses the index for tracking and executable bits.
 use super::*;
 use gix_ignore::{Search, glob::pattern::Case};
 

@@ -46,29 +46,6 @@ fn binary(data: &[u8]) -> bool {
     data[..data.len().min(8000)].contains(&0)
 }
 
-pub(super) fn clean(
-    data: &mut Vec<u8>,
-    old: &[u8],
-    settings: &Settings,
-    force: bool,
-) -> io::Result<()> {
-    if !force && (!settings.autocrlf || binary(data) || old.windows(2).any(|p| p == b"\r\n")) {
-        return Ok(());
-    }
-    if data.contains(&b'\r') {
-        // Avoid guessing encodings or invoking content filters.
-        if data
-            .iter()
-            .enumerate()
-            .any(|(i, b)| *b == b'\r' && data.get(i + 1) != Some(&b'\n'))
-        {
-            return Err(unsupported());
-        }
-        data.retain(|b| *b != b'\r');
-    }
-    Ok(())
-}
-
 fn text(data: &[u8]) -> io::Result<&str> {
     if data.iter().filter(|b| **b == b'\n').count() > MAX_LINES
         || data
@@ -88,17 +65,10 @@ impl Patch {
         settings: &Settings,
         entry: &Entry<'_>,
         old: &[u8],
-        mut new: Option<Vec<u8>>,
-        force: bool,
+        new: Option<Vec<u8>>,
     ) -> io::Result<()> {
-        if let Some(data) = &mut new {
-            if !force && data == old {
-                return Ok(());
-            }
-            clean(data, old, settings, force)?;
-            if data == old {
-                return Ok(());
-            }
+        if new.as_deref() == Some(old) {
+            return Ok(());
         }
         let label = |prefix| {
             let path = format!("{prefix}/{}", entry.path);

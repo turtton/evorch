@@ -493,3 +493,44 @@ fn isolated_index_diff_supports_sha256_for_loose_and_packed_objects() {
     fs::write(path(".git/config"), "[core]\nrepositoryformatversion=0\n").unwrap();
     f.worker("", None, false);
 }
+
+#[test]
+fn isolated_diff_matches_git_for_auto_text_and_overlapping_root_rules() {
+    if !requested() {
+        return;
+    }
+    let f = Fixture::new();
+    let put = |name: &str, data: &[u8]| fs::write(f.workspace.join(name), data).unwrap();
+    f.git(&["config", "core.autocrlf", "false"]);
+    put("preserve", b"before\r\n");
+    f.git(&["add", "preserve"]);
+    put(".gitattributes", b"* text=auto\n*.rs text eol=lf\n*.bat eol=crlf\n*.raw -text\n/src/** text\n/src/*.bin -text\n");
+    fs::create_dir(f.workspace.join("src")).unwrap();
+    let names = [
+        "sub folder/例.rs",
+        "sub folder/make.bat",
+        "example.raw",
+        "auto",
+        "src/file",
+        "src/data.bin",
+        "control",
+    ];
+    for name in names {
+        put(name, b"before\r\n");
+    }
+    f.git(&["add", "."]);
+    for name in names {
+        put(name, b"replacement\r\n");
+    }
+    put("control", b"\x01\x02new\r\n");
+    put("preserve", b"keep this\r\n");
+    for autocrlf in ["false", "true"] {
+        f.git(&["config", "core.autocrlf", autocrlf]);
+        let expected = f.git(&["diff"]);
+        let text = String::from_utf8_lossy(&expected);
+        assert!(text.contains("+keep this\r\n"));
+        assert!(text.contains("+replacement\n"));
+        assert!(text.contains("+replacement\r\n"));
+        assert_eq!(f.worker("", None, true), expected);
+    }
+}

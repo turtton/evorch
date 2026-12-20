@@ -337,9 +337,10 @@ for diagnosis and use a new output directory.
   checkout needs its own `.git` directory and a regular v2 or v3 SHA-1
   or SHA-256 index. Linked worktrees, sparse indexes, submodules, external objects,
   attribute filters and merge conflicts are unsupported. An unchanged,
-  tracked root `.gitattributes` can set `text eol=lf` on anchored literal
-  paths, directory trees such as `/docs/**` and immediate children such as
-  `/docs/*.md`. Other attribute rules are refused. The worker assumes
+  tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
+  `eol=lf`, `eol=crlf` and explicit `!text` and `!eol` resets. For example,
+  use `* text=auto` with `*.bat text eol=crlf` and `/fixtures/** -text`.
+  Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
   Git for Windows line endings unless the repository sets `core.autocrlf`.
   Each object or working file and the entire patch must fit in 16 MiB.
 * The default isolated shell accepts one line of Windows `cmd.exe`

@@ -85,7 +85,14 @@ fn reversible_measurement_matches_git_for_both_object_formats() {
         put("tree/a/exe", b"mode only\n");
         put("tree/a.c", b"sort before directory\n");
         put("ignored/tracked", b"before");
-        put(".gitattributes", b"/sub/*.txt text eol=lf\n");
+        // These blobs already have CRLF when automatic conversion is
+        // enabled. A renormalizing clean would produce the wrong tree.
+        put("preserve.txt", b"before\r\n");
+        run(&["add", "preserve.txt"]);
+        put(
+            ".gitattributes",
+            b"* text=auto\n/sub/*.txt text eol=lf\n*.raw -text\n",
+        );
         run(&["add", "--all"]);
         put(
             ".gitignore",
@@ -136,6 +143,9 @@ fn reversible_measurement_matches_git_for_both_object_formats() {
         );
         put("excluded", b"ignore");
         put("tree/a.c", b"after\r\n");
+        put("preserve.txt", b"changed\r\n");
+        put("sub/keep.raw", b"raw\r\n");
+        put("binary.txt", b"\0raw\r\n");
         run(&["update-index", "--chmod=+x", "tree/a/exe"]);
         // Local metadata may move. Neither HEAD nor this ref is a baseline.
         let substituted = run(&["write-tree"]);

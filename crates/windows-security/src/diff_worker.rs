@@ -103,7 +103,7 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
     let entries = index::parse(&data, settings.format)?;
     let store = objects(&git, settings.format)?;
     let mut directories = Directories::default();
-    let attributes =
+    let mut attributes =
         attributes::Attributes::load(root, &mut directories, &entries, &store, &settings)?;
     let mut buf = Vec::new();
     let mut patch = patch::Patch::default();
@@ -120,18 +120,14 @@ fn patch(root: &Path, filter: Option<&str>) -> io::Result<Vec<u8>> {
             continue;
         }
         let original = original(&store, &entry, &mut buf)?;
-        let new = directories.worktree(root, entry.path)?;
+        let mut new = directories.worktree(root, entry.path)?;
         remaining = remaining
             .checked_sub(original.len() + new.as_ref().map_or(0, Vec::len))
             .ok_or(io::ErrorKind::FileTooLarge)?;
-        patch.append(
-            &store,
-            &settings,
-            &entry,
-            original,
-            new,
-            attributes.force_text(entry.path),
-        )?;
+        if let Some(data) = &mut new {
+            attributes::clean(data, original, attributes.digest(entry.path))?;
+        }
+        patch.append(&store, &settings, &entry, original, new)?;
     }
     Ok(patch.0)
 }
