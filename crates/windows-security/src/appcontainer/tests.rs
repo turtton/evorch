@@ -3,6 +3,8 @@ use super::*;
 mod controls;
 #[path = "fixture.rs"]
 pub(super) mod fixture;
+#[path = "git_tests.rs"]
+mod git;
 #[path = "network_tests.rs"]
 mod network;
 #[path = "pipeline.rs"]

@@ -26,7 +26,7 @@ windows-sys = {version = "0.61.2", features = [
 ]}
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_UI_Shell", "Win32_System_Com"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
