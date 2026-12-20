@@ -10,7 +10,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::OpenOptionsExt,
-        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -212,20 +212,8 @@ impl LaunchGuard {
         if fd != 0 {
             return Err(unsafe_path());
         }
-        let file = File::from(io::stdin().as_handle().try_clone_to_owned()?);
-        // SAFETY: the caller owns stdin. Redirect both the CRT descriptor
-        // and the Win32 standard handle before accepting the duplicate.
-        unsafe {
-            let null = libc::open(c"NUL".as_ptr(), libc::O_RDWR | libc::O_NOINHERIT);
-            if null < 0 {
-                return Err(io::Error::other("cannot open NUL"));
-            }
-            let redirected = libc::dup2(null, 0);
-            libc::close(null);
-            if redirected != 0 {
-                return Err(io::Error::other("cannot detach launch handle"));
-            }
-        }
+        // SAFETY: the entry point transferred exclusive ownership of stdin.
+        let file = unsafe { windows_security::startup::take_stdin()? };
         Self::adopt_file(config, file)
     }
 

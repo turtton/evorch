@@ -14,7 +14,6 @@ use core_launcher::{
 };
 use std::{
     io,
-    process::{Child, ExitStatus},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -53,53 +52,7 @@ pub enum SpawnError {
     Io(io::Error),
 }
 
-/// The new window's process, shared so that it can be polled and ended from either side.
-#[derive(Clone)]
-pub struct GuiChild(Arc<Mutex<Child>>);
-
-impl GuiChild {
-    pub fn new(child: Child) -> Self {
-        Self(Arc::new(Mutex::new(child)))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Child> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub fn id(&self) -> u32 {
-        self.lock().id()
-    }
-
-    /// `Some` once it has exited. A status that cannot be read counts as exited.
-    pub fn try_wait(&self) -> Option<Option<ExitStatus>> {
-        match self.lock().try_wait() {
-            Ok(None) => None,
-            Ok(Some(status)) => Some(Some(status)),
-            Err(_) => Some(None),
-        }
-    }
-
-    pub fn alive(&self) -> bool {
-        self.try_wait().is_none()
-    }
-
-    /// Signal a window that has not been reaped. Reaping is `try_wait` under this same lock, so a
-    /// window another holder already collected is not signalled by its number.
-    pub fn signal(&self, signal: rustix::process::Signal) {
-        let mut child = self.lock();
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
-        if let Some(pid) = i32::try_from(child.id())
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process(pid, signal);
-        }
-    }
-}
+pub use core_launcher::successor::SharedChild as GuiChild;
 
 impl Slot {
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -299,12 +252,12 @@ mod observed {
         }
 
         pub(super) fn gui(&self, gui: &GuiChild) {
-            let Some(fd) = pidfd(gui.id()) else {
+            let Some(fd) = pidfd(gui.pid()) else {
                 return;
             };
             let mut entries = self.lock();
             if entries.ended {
-                gui.signal(Signal::KILL);
+                gui.kill_now();
             }
             entries.guis.push((gui.clone(), fd));
         }
@@ -358,8 +311,8 @@ mod observed {
             for fd in &cores {
                 let _ = pidfd_send_signal(fd, signal);
             }
-            for (gui, _) in &guis {
-                gui.signal(signal);
+            for (_, fd) in &guis {
+                let _ = pidfd_send_signal(fd, signal);
             }
             let fds = cores.iter().chain(guis.iter().map(|(_, fd)| fd));
             for fd in fds {

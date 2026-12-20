@@ -249,6 +249,12 @@ pub fn rename(dir: &File, from: &Path, to: &Path) -> io::Result<()> {
 }
 pub fn rename_with(dir: &File, from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     let source = child(dir, from, DELETE, FILE_NON_DIRECTORY_FILE, FILE_OPEN)?;
+    rename_open(dir, &source, to, replace)
+}
+
+/// Rename the very file opened with DELETE permission. In particular, a
+/// publisher can keep its temporary file exclusive until the rename.
+pub(crate) fn rename_open(dir: &File, source: &File, to: &Path, replace: bool) -> io::Result<()> {
     let name = component(to)?;
     let bytes = name.len() * 2;
     let len = size_of::<FILE_RENAME_INFORMATION>() + bytes;

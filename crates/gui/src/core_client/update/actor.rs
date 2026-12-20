@@ -7,7 +7,6 @@
 use super::{
     Counts, Prepared, Targets, UpdateAction, View, current_name,
     flow::{End, Flow, Real, Timing},
-    preset::{self, NixFlake},
     record,
 };
 use crate::core_client::{Shared, connection};
@@ -29,15 +28,6 @@ use workbench_protocol::{
     },
     queries::{Query, QueryReply},
 };
-use workbench_protocol::{
-    errors::ErrorCode,
-    ids::OperationId,
-    namespaces::settings::{
-        SaveDocument, SettingsCommand, SettingsOperationView, SettingsProblem, SettingsQuery,
-        SettingsReply, SettingsResult,
-    },
-    operation::OperationState,
-};
 
 const CHANGED: &str = "The core changed. Build again.";
 const WORK_CHANGED: &str = "What is running changed. Review it and confirm again.";
@@ -47,6 +37,7 @@ const WORK_CHANGED: &str = "What is running changed. Review it and confirm again
 pub struct Session {
     pub serial: u64,
     build: Option<JoinHandle<()>>,
+    #[cfg(unix)]
     save: Option<JoinHandle<()>>,
 }
 
@@ -57,6 +48,7 @@ impl Session {
         if let Some(build) = self.build.take() {
             build.abort();
         }
+        #[cfg(unix)]
         if let Some(save) = self.save.take() {
             save.abort();
         }
@@ -147,7 +139,8 @@ pub struct Context<'a> {
 pub async fn handle(action: UpdateAction, mut c: Context<'_>) {
     match action {
         UpdateAction::Targets => read_targets(&c).await,
-        UpdateAction::AddTarget { serial, input } => add_target(&mut c, serial, input),
+        #[cfg(unix)]
+        UpdateAction::AddTarget { serial, input } => save::add_target(&mut c, serial, input),
         UpdateAction::Build { target, serial } => build(&mut c, target, serial),
         UpdateAction::Discard => discard(&c),
         UpdateAction::Confirm { serial } => confirm(&c, serial).await,
@@ -188,151 +181,15 @@ fn install_targets(update: &mut super::UpdateState, found: Targets) {
     {
         update.selected = found.ids.first().cloned();
     }
+    #[cfg(unix)]
     if !found.ids.is_empty() {
         update.add_form = None;
     }
     update.targets = Some(found);
 }
 
-const SAVE_STALE: &str = "Settings changed elsewhere. Nothing was saved. Try again.";
-const SAVE_DENIED: &str = "The core did not allow this save. Nothing was saved.";
-const SAVE_FAILED: &str = "The target could not be saved. Nothing was saved.";
-const SAVE_TOO_LARGE: &str = "The config file is too large to change here. Nothing was saved. Add the target to the file by hand.";
-const SAVE_UNREADABLE: &str = "The config file cannot be read. Nothing was saved.";
-const SAVE_UNKNOWN: &str =
-    "The save is not confirmed. Open this tab again to see whether the target was added.";
-
-/// A save the core still has under way is asked about this often, and this many times. It is
-/// a bound on the wait, not what decides the outcome: a save that ends is read as it ends.
-const SAVE_ASKS: u32 = 40;
-#[cfg(not(test))]
-const SAVE_ASK_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
-#[cfg(test)]
-const SAVE_ASK_EVERY: std::time::Duration = std::time::Duration::from_millis(1);
-
-fn failure_text(code: ErrorCode) -> String {
-    match code {
-        ErrorCode::StaleRevision => SAVE_STALE,
-        ErrorCode::PermissionDenied => SAVE_DENIED,
-        _ => SAVE_FAILED,
-    }
-    .to_owned()
-}
-
-/// How a settings operation ended, `None` while it is still under way.
-fn save_outcome(view: &SettingsOperationView) -> Option<Result<(), String>> {
-    match view.operation.state {
-        OperationState::Pending => None,
-        OperationState::Ready => Some(Ok(())),
-        OperationState::Failed { code } => Some(Err(failure_text(code))),
-        _ => Some(Err(SAVE_FAILED.to_owned())),
-    }
-}
-
-/// Add the preset's target to the config file through the core's own document save: the
-/// text is the file as the core last read it with the table added, and the save quotes the
-/// revision of that file, so a change made elsewhere in between is refused, not overwritten.
-async fn save_target(client: &WorkbenchClient, input: &NixFlake) -> Result<(), String> {
-    let snapshot = match client
-        .query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
-        .await
-    {
-        Ok(QueryReply::Settings(SettingsReply::Settings(snapshot))) => snapshot,
-        Ok(_) => return Err(SAVE_FAILED.to_owned()),
-        Err(error) => return Err(save_error(&error)),
-    };
-    // The core leaves the text of such a file out and still names the file's revision: the
-    // table added to that empty text would replace the whole file.
-    match snapshot.problem {
-        Some(SettingsProblem::DocumentTooLarge) => return Err(SAVE_TOO_LARGE.to_owned()),
-        Some(SettingsProblem::Unreadable) => return Err(SAVE_UNREADABLE.to_owned()),
-        Some(SettingsProblem::InvalidConfig) | None => {}
-    }
-    let text =
-        preset::add_new_target(&snapshot.document, input).map_err(|error| error.to_string())?;
-    let operation_id = OperationId::new(format!("gui-update-target-{}", uuid::Uuid::new_v4()))
-        .expect("a uuid is an operation id");
-    let command = Command::Settings(SettingsCommand::SaveDocument(SaveDocument {
-        operation_id: operation_id.clone(),
-        expected_revision: snapshot.revision.clone(),
-        text,
-    }));
-    let reply = client
-        .command(command)
-        .await
-        .map_err(|error| save_error(&error))?;
-    let Some(CommandResult::Settings(SettingsResult::Operation(view))) = reply.result.map(|r| *r)
-    else {
-        return Err(SAVE_FAILED.to_owned());
-    };
-    if let Some(outcome) = save_outcome(&view) {
-        return outcome;
-    }
-    for _ in 0..SAVE_ASKS {
-        tokio::time::sleep(SAVE_ASK_EVERY).await;
-        let asked = client
-            .query(Query::Settings(SettingsQuery::GetSettingsOperation {
-                operation_id: operation_id.clone(),
-            }))
-            .await;
-        if let Ok(QueryReply::Settings(SettingsReply::Operation(view))) = asked
-            && let Some(outcome) = save_outcome(&view)
-        {
-            return outcome;
-        }
-    }
-    Err(SAVE_UNKNOWN.to_owned())
-}
-
-/// What a failed request says of the save. A transport that ended says nothing of whether the
-/// core applied the save.
-fn save_error(error: &ClientError) -> String {
-    match error {
-        ClientError::Server(error) => failure_text(error.code),
-        ClientError::Transport(_) => SAVE_UNKNOWN.to_owned(),
-        _ => SAVE_FAILED.to_owned(),
-    }
-}
-
-fn add_target(c: &mut Context<'_>, serial: u64, input: NixFlake) {
-    if serial != c.session.serial {
-        return;
-    }
-    let (shared, ctx, client) = (c.shared.clone(), c.ctx.clone(), c.client.clone());
-    let session = c.session.serial;
-    let task = tokio::spawn(async move {
-        let outcome = save_target(&client, &input).await;
-        let found = if outcome.is_ok() {
-            read_targets_from(&client).await.ok()
-        } else {
-            None
-        };
-        connection::update(&shared, &ctx, |s| {
-            if s.update.serial != session {
-                return;
-            }
-            s.update.add_saving = false;
-            match (outcome, found) {
-                (Ok(()), Some(found)) => {
-                    s.update.add_form = None;
-                    install_targets(&mut s.update, found);
-                }
-                (Ok(()), None) => {
-                    s.update.add_form = None;
-                    s.update.targets_asked = None;
-                }
-                (Err(message), _) => {
-                    if let Some(form) = &mut s.update.add_form {
-                        form.failed(message);
-                    }
-                }
-            }
-        });
-    });
-    if let Some(old) = c.session.save.replace(task) {
-        old.abort();
-    }
-}
+#[cfg(unix)]
+mod save;
 
 fn build(c: &mut Context<'_>, target: String, serial: u64) {
     if serial != c.session.serial {
@@ -464,7 +321,7 @@ async fn confirm(c: &Context<'_>, serial: u64) {
     });
     let Some(prepared) = taken else { return };
     match (targets, counts) {
-        (Ok(t), Ok(counts)) if t.epoch == prepared.epoch => {
+        (Ok(t), Ok(counts)) if t.epoch == prepared.epoch && t.ids.contains(&prepared.target) => {
             connection::update(c.shared, c.ctx, |s| {
                 if let View::Confirming { counts: slot, .. } = &mut s.update.view {
                     *slot = Some(counts);
@@ -491,12 +348,41 @@ async fn start(c: Context<'_>, projection: u64, serial: u64, confirmed: Counts) 
         }
     });
     let Some(prepared) = taken else { return };
+    // Keep both images pinned from the last check before the stop
+    // through all attempts to start the successor and its window.
+    let candidate = prepared.clone();
+    let launcher = c.launcher.clone();
+    let check = tokio::task::spawn_blocking(move || {
+        let pair = update_paths::pin_prepared(&candidate.root, &candidate.gui, &candidate.core)?;
+        Ok::<_, std::io::Error>((pair, LaunchGuard::acquire(launcher.config())))
+    })
+    .await;
+    let (pins, guard) = match check {
+        Ok(Ok((pair, Ok(guard)))) => (pair, Arc::new(guard)),
+        Ok(Ok((_, Err(error)))) => {
+            tracing::info!(%error, "the launch guard could not be reserved for an update");
+            return withdraw(
+                &c,
+                prepared,
+                "Another window or client is holding the core start. Try again later.",
+            );
+        }
+        Ok(Err(error)) => {
+            return stale(
+                &c,
+                &prepared,
+                &format!("The new build changed: {error}. Build again."),
+            );
+        }
+        Err(_) => return withdraw(&c, prepared, "The new build could not be checked."),
+    };
+    // Check the generation, the selection and the work again after the I/O.
     let (targets, counts) = (
         read_targets_from(c.client).await,
         read_counts(c.client).await,
     );
     match (targets, counts) {
-        (Ok(t), Ok(now)) if t.epoch == prepared.epoch => {
+        (Ok(t), Ok(now)) if t.epoch == prepared.epoch && t.ids.contains(&prepared.target) => {
             if now != confirmed {
                 return withdraw(&c, prepared, WORK_CHANGED);
             }
@@ -506,52 +392,34 @@ async fn start(c: Context<'_>, projection: u64, serial: u64, confirmed: Counts) 
             return withdraw(&c, prepared, &server_text(&error));
         }
     }
-    let allowed = {
-        let s = c
-            .shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.projection == projection && !s.syncing() && !s.clean_stop.stop_started()
-    };
-    if !allowed {
-        return withdraw(&c, prepared, "A stop was already sent on this connection.");
-    }
-    for entry in [&prepared.gui, &prepared.core] {
-        if let Err(error) = update_paths::recheck(&prepared.root, entry) {
-            return stale(
-                &c,
-                &prepared,
-                &format!("The new build changed: {error}. Build again."),
-            );
-        }
-    }
-    let guard = match LaunchGuard::acquire(c.launcher.config()) {
-        Ok(guard) => Arc::new(guard),
-        Err(error) => {
-            tracing::info!(%error, "the launch guard could not be reserved for an update");
-            return withdraw(
-                &c,
-                prepared,
-                "Another window or client is holding the core start. Try again later.",
-            );
-        }
-    };
-    let slot = c
-        .shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .update
-        .slot
-        .clone();
-    if slot.hold_guard(guard.clone()).is_err() {
-        return;
-    }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut reserved = None;
     connection::update(c.shared, c.ctx, |s| {
+        if s.update.serial != serial
+            || s.projection != projection
+            || !matches!(
+                &s.update.view,
+                View::Confirming { prepared: shown, counts: Some(counts) }
+                    if shown == &prepared && *counts == confirmed
+            )
+        {
+            return;
+        }
+        if !connection::stands_in(c.client, s) || s.syncing() || s.clean_stop.stop_started() {
+            s.update.view = View::Prepared(prepared.clone());
+            s.update.error = Some("The connection changed or a stop was already sent.".into());
+            return;
+        }
+        let slot = s.update.slot.clone();
+        if slot.hold_guard(guard.clone()).is_err() {
+            return;
+        }
+        reserved = Some(slot);
         s.update.choices = Some(tx);
         s.update.error = None;
         s.update.view = View::Flow(Box::default());
     });
+    let Some(slot) = reserved else { return };
     let run = Flow::new(
         Arc::new(Real(c.launcher.clone())),
         c.shared.clone(),
@@ -564,7 +432,10 @@ async fn start(c: Context<'_>, projection: u64, serial: u64, confirmed: Counts) 
         rx,
         Timing::default(),
     );
-    let handle = tokio::spawn(run.run());
+    let handle = tokio::spawn(async move {
+        let _pins = pins;
+        run.run().await
+    });
     slot.set_task(handle.abort_handle());
     *c.flow = Some(handle);
 }

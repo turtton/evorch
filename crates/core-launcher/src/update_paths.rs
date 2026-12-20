@@ -50,12 +50,34 @@ pub struct Output {
     _leases: [Lease; 2],
 }
 
-struct Lease {
+/// Holds a previously verified image and its installation directories.
+#[must_use]
+pub struct Lease {
     #[cfg(windows)]
     _image: std::fs::File,
     #[cfg(windows)]
     _parents: Vec<std::fs::File>,
 }
+
+/// Verify the installed GUI offered by an earlier update. Keep this
+/// lease until the new process has been created.
+pub fn pin_gui(path: &Path) -> io::Result<Lease> {
+    #[cfg(unix)]
+    {
+        CoreBinary::explicit(path)?;
+        Ok(Lease {})
+    }
+    #[cfg(windows)]
+    {
+        let (image, parents) = pin_executable(path)?;
+        Ok(Lease {
+            _image: image,
+            _parents: parents,
+        })
+    }
+}
+
+pub mod record;
 
 struct Root {
     path: PathBuf,
@@ -155,6 +177,14 @@ pub fn inspect_output(root: &Path, gui_suffix: &Path, core_suffix: &Path) -> io:
     let root = Root::open(root)?;
     let (gui, gui_lease) = root.entry(gui_suffix)?;
     let (core, core_lease) = root.entry(core_suffix)?;
+    // The Windows workbench resolves CoreBinary::sibling on startup.
+    // Authorize only the installation it can actually reopen.
+    #[cfg(windows)]
+    if gui.path == core.path || gui.path.with_file_name("evorch-core.exe") != core.path {
+        return Err(refused(
+            "the GUI requires evorch-core.exe in the same directory",
+        ));
+    }
     Ok(Output {
         root: root.path,
         gui,

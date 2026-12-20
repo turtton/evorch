@@ -1,10 +1,11 @@
 //! The Update tab of the Core dialog.
 //!
 //! The states and their wording are those of the approved mock (U1 to U15).
+#[cfg(unix)]
+use super::preset_form::{self, FormEvent, PresetForm};
 use super::{
     Choice, Counts, FlowView, Line, Prepared, StepState, Tone, UpdateAction, UpdateState, View,
     install,
-    preset_form::{self, FormEvent, PresetForm},
 };
 use crate::core_client::connection::Action;
 use crate::theme::{
@@ -175,8 +176,8 @@ fn count_text(counts: &Counts) -> String {
 
 /// Why Build is not available, or `None`.
 fn disabled_reason(env: &Env, state: &UpdateState) -> Option<&'static str> {
-    if !cfg!(target_os = "linux") {
-        Some("Update is available on Linux only.")
+    if !cfg!(any(target_os = "linux", windows)) {
+        Some("Update requires Linux or Windows.")
     } else if !env.connected {
         Some("Connect to the core to use Update.")
     } else if env.syncing {
@@ -193,15 +194,18 @@ fn disabled_reason(env: &Env, state: &UpdateState) -> Option<&'static str> {
 fn note(ui: &mut egui::Ui) {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        ui.label(muted(format!(
-            "{} One-time switch. To keep it, update your profile or system config.",
-            icons::INFO
-        )));
+        let hint = if cfg!(windows) {
+            "To use this build next time, open the new installation or update your shortcut."
+        } else {
+            "One-time switch. To keep it, update your profile or system config."
+        };
+        ui.label(muted(format!("{} {hint}", icons::INFO)));
     });
 }
 
 /// What the tab offers while there is no update target: the preset form for a Nix build, and
 /// for any other installation what Update needs.
+#[cfg(unix)]
 fn no_target(
     ui: &mut egui::Ui,
     state: &mut UpdateState,
@@ -216,6 +220,7 @@ fn no_target(
     }
 }
 
+#[cfg(unix)]
 fn show_add_form(
     ui: &mut egui::Ui,
     state: &mut UpdateState,
@@ -236,6 +241,7 @@ fn show_add_form(
     true
 }
 
+#[cfg(unix)]
 fn add_target(
     ui: &mut egui::Ui,
     state: &mut UpdateState,
@@ -268,7 +274,18 @@ fn idle(
     }
     let reason = disabled_reason(env, state);
     if reason.is_none() && state.targets.as_ref().is_some_and(|t| t.ids.is_empty()) {
+        #[cfg(unix)]
         no_target(ui, state, tx, installation);
+        #[cfg(windows)]
+        {
+            let _ = installation;
+            crate::theme::widgets::empty_state(
+                ui,
+                "No update target",
+                "Add a trusted update command and both executable paths to [core.restart.targets] in your user config.toml.",
+                None,
+            );
+        }
         note(ui);
         return;
     }
@@ -327,6 +344,7 @@ fn idle(
         ui.label(muted(reason));
     }
     if reason.is_none() && state.targets.as_ref().is_some_and(|t| !t.ids.is_empty()) {
+        #[cfg(unix)]
         add_target(ui, state, tx, installation);
     }
     note(ui);
@@ -561,7 +579,7 @@ pub(super) fn show_with_installation(
     installation: install::Installation,
     stopping: impl FnOnce(&mut egui::Ui),
 ) {
-    let usable = env.connected && env.available && cfg!(target_os = "linux");
+    let usable = env.connected && env.available && cfg!(any(target_os = "linux", windows));
     if usable && state.targets_asked != Some(state.serial) {
         state.targets_asked = Some(state.serial);
         send(tx, UpdateAction::Targets);

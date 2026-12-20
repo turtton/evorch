@@ -5,7 +5,7 @@
 //! the `wght` axis (see [`super::text`]) instead of separate font files.
 //! egui's default font set (Hack/Ubuntu) has no Japanese glyphs, so CJK
 //! strings would render as tofu. A system CJK sans font is resolved via
-//! fontconfig and inserted right after the primary text font of each family,
+//! the Windows fonts directory or fontconfig and inserted right after the primary text font of each family,
 //! so Latin glyphs keep Inter/Hack metrics while Japanese thread names,
 //! project names, goal text, and error messages still render natively.
 
@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use egui::{FontData, FontDefinitions, FontFamily};
 
-pub const FONT_QUERY: &str = "sans:lang=ja";
+pub const FONT_QUERY: &str = "sans:lang=ja:charset=3042";
 pub const CJK_FONT_NAME: &str = "system-cjk-sans";
 pub const INTER_FONT_NAME: &str = "inter";
 pub const ICON_FONT_NAME: &str = "phosphor";
@@ -45,7 +45,7 @@ pub fn install(ctx: &egui::Context) {
             tracing::info!("installed system CJK font");
         } else {
             tracing::warn!(
-                "no system font matched fontconfig query {FONT_QUERY:?}; CJK text may show as tofu. Install Noto Sans CJK or Takao."
+                "no usable system Japanese font found. Install a Japanese language font or Noto Sans CJK."
             );
         }
         definitions(cjk)
@@ -57,7 +57,7 @@ pub fn install(ctx: &egui::Context) {
     });
 }
 
-fn definitions(cjk: Option<Vec<u8>>) -> FontDefinitions {
+fn definitions(cjk: Option<FontData>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         INTER_FONT_NAME.to_owned(),
@@ -71,11 +71,10 @@ fn definitions(cjk: Option<Vec<u8>>) -> FontDefinitions {
         ICON_FILL_FONT_NAME.to_owned(),
         Arc::new(egui_phosphor::Variant::Fill.font_data()),
     );
-    if let Some(bytes) = cjk {
-        fonts.font_data.insert(
-            CJK_FONT_NAME.to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
+    if let Some(data) = cjk {
+        fonts
+            .font_data
+            .insert(CJK_FONT_NAME.to_owned(), Arc::new(data));
     }
     let has_cjk = fonts.font_data.contains_key(CJK_FONT_NAME);
 
@@ -103,25 +102,52 @@ fn definitions(cjk: Option<Vec<u8>>) -> FontDefinitions {
     fonts
 }
 
+/// Validate the selected face with the same font reader egui uses.
+/// Fontconfig can return a web font or a Latin fallback for a missing
+/// language. Installing unsupported bytes makes egui panic at first paint.
+fn japanese_face(bytes: Vec<u8>, index: u32) -> Option<FontData> {
+    use skrifa::MetadataProvider;
+    let face = skrifa::FontRef::from_index(&bytes, index).ok()?;
+    let map = face.charmap();
+    map.map('あ')?;
+    map.map('日')?;
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
+}
+
 #[cfg(windows)]
-fn resolve_cjk_font() -> Option<Vec<u8>> {
+fn resolve_cjk_font() -> Option<FontData> {
     let dir = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
-    ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]
-        .iter()
-        .find_map(|name| std::fs::read(dir.join(name)).ok())
+    [
+        "YuGothR.ttc",
+        "meiryo.ttc",
+        "msgothic.ttc",
+        "NotoSansCJK-Regular.ttc",
+        "NotoSansJP-Regular.ttf",
+    ]
+    .iter()
+    .find_map(|name| japanese_face(std::fs::read(dir.join(name)).ok()?, 0))
 }
 
 #[cfg(not(windows))]
-fn resolve_cjk_font() -> Option<Vec<u8>> {
+fn resolve_cjk_font() -> Option<FontData> {
     let output = std::process::Command::new("fc-match")
-        .args(["--format=%{file}", FONT_QUERY])
+        .args(["--sort", "--format=%{index}\t%{file}\n", FONT_QUERY])
         .output()
         .ok()?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if path.is_empty() || !output.status.success() {
+    if !output.status.success() {
         return None;
     }
-    std::fs::read(&path).ok()
+    // Keep startup I/O bounded even on systems with no CJK coverage.
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .lines()
+        .take(4)
+        .find_map(|line| {
+            let (index, path) = line.split_once('\t')?;
+            japanese_face(std::fs::read(path).ok()?, index.parse().ok()?)
+        })
 }
 
 #[cfg(test)]
@@ -138,9 +164,16 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_or_unrelated_faces_are_never_installed_as_japanese() {
+        assert!(japanese_face(b"wOF2".to_vec(), 0).is_none());
+        assert!(japanese_face(INTER.to_vec(), 0).is_none());
+        assert!(japanese_face(INTER.to_vec(), 42).is_none());
+    }
+
+    #[test]
     fn text_fonts_lead_and_cjk_falls_back() {
         // Given: a CJK font is available.
-        let fonts = definitions(Some(INTER.to_vec()));
+        let fonts = definitions(Some(FontData::from_static(INTER)));
         // Then: Inter/Hack keep Latin metrics, icons and CJK follow as fallbacks.
         let proportional = &fonts.families[&FontFamily::Proportional];
         assert_eq!(

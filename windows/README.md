@@ -69,6 +69,29 @@ bytes plus an optional LF or CRLF. Core appends the suffix and verifies
 the executable under that directory before running it. Use a trusted,
 single-link .exe in a directory protected against writes by other users.
 
+To move both the GUI and Core to a new build, add a target with **both**
+executable paths relative to the directory printed by a trusted selector.
+The selected GUI must have its own `evorch-core.exe` in the same directory.
+For example, if your own selector prints `C:\Apps\evorch-2` and that
+directory contains the complete desktop bundle, use the following entry.
+
+```toml
+[core.restart.targets.desktop]
+argv = ['C:\Apps\selectors\choose.exe', 'desktop']
+gui_suffix = 'evorch-gui.exe'
+core_suffix = 'evorch-core.exe'
+resolve_timeout_secs = 20
+```
+
+In the workbench **Update** tab select `desktop` and choose **Build**.
+The command runs with your account's permissions. Review the new build,
+any database migration and the running work before confirming. The window
+waits for a confirmed clean stop, starts the selected Core, and closes only
+after its replacement draws a frame and connects to that Core. A failed
+window can be retried without restarting the new Core. The switch leaves
+your shortcuts unchanged. Point them at the new installation to keep using
+it. On Windows use local executable selectors and omit Nix `{out_link}`.
+
 Use `evorch.exe core graphs list` and `evorch.exe core quarantine list`
 against a running Core. These commands never launch a Core. Use `show ID`
 to inspect an entry before confirming a graph release, resume or quarantine
@@ -156,7 +179,7 @@ cargo build --locked --release -p evorch-renderer --lib
 * Opening HTML in the system default app requires NTFS zone streams.
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
-* Claude Agent SDK isolation and automatic update are unavailable.
+* Claude Agent SDK isolation is unavailable.
 * Replaying untracked symbolic links requires Developer Mode or the
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling

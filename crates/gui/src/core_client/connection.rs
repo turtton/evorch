@@ -106,7 +106,7 @@ pub enum Action {
         request: workbench_protocol::namespaces::execution::shell::ReadShellOutput,
     },
     /// The Update tab (see `update`): what needs this connection.
-    #[cfg(unix)]
+    #[cfg(not(target_arch = "wasm32"))]
     Update(super::update::UpdateAction),
     /// What the person asked of a message a browser tab sent (see `web_shell::outbox`).
     Web(WebAction),
@@ -619,22 +619,17 @@ pub async fn serve(
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut successor: Option<(core_launcher::ConnectedCore, Opened)> = None;
     // The update this window started, kept across the session loop: it outlives a connection.
-    #[cfg(unix)]
     let mut update_flow: Option<super::update::actor::FlowHandle> = None;
-    #[cfg(unix)]
     let mut update_session = super::update::actor::Session::default();
     loop {
         let mut prebuilt = None;
         // A window started by an update only connects, until it has reported.
-        #[cfg(unix)]
         let handoff_pending = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .update
             .handoff
             .is_some();
-        #[cfg(windows)]
-        let handoff_pending = false;
         let may_start = std::mem::take(&mut start) && !handoff_pending;
         let connected = match successor.take() {
             Some((core, opened)) => {
@@ -682,12 +677,11 @@ pub async fn serve(
             }
         };
         let connected_at = web_time::Instant::now();
-        let (client, endpoint, _peer_pid) = match connected {
+        let (client, endpoint, peer_pid) = match connected {
             Ok(Some(connected)) => (connected.client, connected.endpoint, connected.peer_pid),
             result => {
                 auto.connect_only();
                 if let Err(e) = result {
-                    #[cfg(unix)]
                     if e.is_incompatible() {
                         update(&shared, &ctx, |s| {
                             if let Some(handoff) = &mut s.update.handoff {
@@ -729,14 +723,11 @@ pub async fn serve(
         let mut orderly = false;
         let mut stop = super::clean_stop::Requests::default();
         update(&shared, &ctx, |s| s.clean_stop.reset());
-        #[cfg(unix)]
-        {
-            update_session.serial = shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .update
-                .new_connection();
-        }
+        update_session.serial = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update
+            .new_connection();
         // The core's own notice that ended the subscription, for the log and
         // for the loss it is when it is not a goodbye.
         let mut ended_by: Option<String> = None;
@@ -865,7 +856,6 @@ pub async fn serve(
                             data.stop(&shared, &ctx).await;
                             discard_unused(&client, &shared).await;
                             release_own(&client, &shared).await;
-                            #[cfg(unix)]
                             update_session.ended(&shared, &ctx, launcher.config().config_dir());
                             return;
                         }
@@ -885,10 +875,9 @@ pub async fn serve(
                         send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
                     }
                     session_at = Some(web_time::Instant::now());
-                    #[cfg(unix)]
                     update(&shared, &ctx, |s| {
                         if let Some(handoff) = &mut s.update.handoff {
-                            handoff.session_usable(_peer_pid);
+                            handoff.session_usable(peer_pid, client.watch_connection());
                         }
                     });
                     auto.allow_start();
@@ -1050,12 +1039,11 @@ pub async fn serve(
                         let Some(action) = action else { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return };
                         if matches!(action, Action::Reconnect) {
                             // No reconnecting while an update holds the core start.
-                            #[cfg(unix)]
                             if shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).update.running() { continue; }
                             reconnect_requested = true;
                             break 'session;
                         }
-                        if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; #[cfg(unix)] update_session.ended(&shared, &ctx, launcher.config().config_dir()); return; }
+                        if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; update_session.ended(&shared, &ctx, launcher.config().config_dir()); return; }
                         let action = match dispatch_live_action(&client, &stream, &shared, &ctx, &mut uncertain, action).await {
                             Dispatched::Done => continue,
                             Dispatched::StopTargetChanged => {
@@ -1075,7 +1063,6 @@ pub async fn serve(
                         match action {
                             Action::CleanStop { projection, observation } => {
                                 let followup = observation.is_some();
-                                #[cfg(unix)]
                                 if followup
                                     && let Some((watch, epoch)) = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).update.primary.clone()
                                 {
@@ -1092,7 +1079,6 @@ pub async fn serve(
                                     Err(error) => s.clean_stop.refuse(error, followup),
                                 });
                             }
-                            #[cfg(unix)]
                             Action::Update(action) => {
                                 super::update::actor::handle(
                                     action,
@@ -1158,15 +1144,11 @@ pub async fn serve(
             }
         }
         resyncs.reset();
-        #[cfg(unix)]
         update_session.ended(&shared, &ctx, launcher.config().config_dir());
         // An update this window started goes on whatever happened to this connection: it holds
         // the core start, and what it does next is its own (see `update::flow`).
-        #[cfg_attr(windows, allow(unused_mut))]
         let mut intentional_stop = false;
-        #[cfg_attr(windows, allow(unused_mut))]
         let mut connect_now = false;
-        #[cfg(unix)]
         match update_wait(update_flow.take(), &mut actions, &shared, &ctx).await {
             UpdateOutcome::Normal => {}
             UpdateOutcome::Paused => intentional_stop = true,
@@ -1549,7 +1531,7 @@ fn stands(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
 
 /// [`stands`] on a state that is already locked.
 #[cfg(not(target_arch = "wasm32"))]
-fn stands_in(client: &WorkbenchClient, state: &Shared) -> bool {
+pub(super) fn stands_in(client: &WorkbenchClient, state: &Shared) -> bool {
     matches!(
         client.connection_state(),
         workbench_client::ConnectionState::Connected
@@ -2328,7 +2310,7 @@ async fn pause_for_reconnect(
 }
 
 /// What the update this window started means for the connection that just ended.
-#[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 enum UpdateOutcome {
     /// No update, or one that stopped nothing: the ordinary rules apply.
     Normal,
@@ -2343,7 +2325,7 @@ enum UpdateOutcome {
 /// Wait for the update to end, if there is one. The connection is gone, but the update is not:
 /// it holds the launch guard and decides what happens next, and nothing here may connect or
 /// start a core in the meantime.
-#[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 async fn update_wait(
     flow: Option<super::update::actor::FlowHandle>,
     actions: &mut mpsc::Receiver<Action>,

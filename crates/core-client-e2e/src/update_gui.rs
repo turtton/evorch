@@ -3,13 +3,24 @@
 //! (`--config-dir D --update-handoff-fd N --expect-core-pid P`), connects through the same
 //! actor and reports through the same handoff, and then stays until it is ended. A window is
 //! "drawn" as soon as it exists, since there is no first frame to wait for.
+#[cfg(windows)]
+mod windows_update_gui;
+
+#[cfg(windows)]
+fn main() {
+    windows_update_gui::run();
+}
+
+#[cfg(not(windows))]
 use gui::core_client::{
     Shared,
     connection::serve,
     update::handoff::{Expect, drive},
 };
+#[cfg(not(windows))]
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(windows))]
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut config_dir, mut fd, mut core, mut binary) = (None, None, None, None);

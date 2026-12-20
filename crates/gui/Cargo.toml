@@ -23,6 +23,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # reminder schedule is built on.
 chrono-tz = { version = "=0.10.4", default-features = false }
 egui = { workspace = true }
+# Validate the system fallback using the same font reader as epaint.
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
 egui_extras = { version = "0.38", default-features = false }
 egui_plot = "0.39"
 egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }

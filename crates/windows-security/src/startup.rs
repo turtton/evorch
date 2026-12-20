@@ -37,6 +37,68 @@ pub fn granted_access(handle: &impl AsRawHandle) -> io::Result<u32> {
     Ok(info.GrantedAccess)
 }
 
+/// A background desktop application needs no new console window.
+pub fn hide_console(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Take an inherited standard handle as a non-inheritable file and
+/// replace the CRT descriptor and process stdin with NUL.
+///
+/// # Safety
+/// Only at process entry with exclusive access to standard input. No
+/// other thread may hold or use the inherited standard handle.
+pub unsafe fn take_stdin() -> io::Result<std::fs::File> {
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType},
+        System::Console::{GetStdHandle, STD_INPUT_HANDLE},
+    };
+    // SAFETY: process entry, before borrowing stdin. GUI applications
+    // without a console need not have any standard handles.
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if input.is_null() || input == INVALID_HANDLE_VALUE {
+        return Err(io::Error::other("missing inherited standard input"));
+    }
+    let file = std::fs::File::from(io::stdin().as_handle().try_clone_to_owned()?);
+    // SAFETY: exclusive ownership per caller. The CRT updates the Win32
+    // standard handle too. Check it before any other child can start.
+    unsafe {
+        if SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let null = libc::open(c"NUL".as_ptr(), libc::O_RDWR | libc::O_NOINHERIT);
+        if null < 0 {
+            return Err(io::Error::other("cannot open NUL"));
+        }
+        let redirected = libc::dup2(null, 0);
+        libc::close(null);
+        if redirected != 0 || GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_CHAR {
+            return Err(io::Error::other("cannot detach inherited standard input"));
+        }
+    }
+    Ok(file)
+}
+
+/// Only an output pipe can carry a one-way GUI acknowledgement.
+pub fn require_pipe_writer(file: &std::fs::File) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_DATA, FILE_TYPE_PIPE, FILE_WRITE_DATA, GetFileType,
+    };
+    // SAFETY: the borrowed file owns the handle throughout this query.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_PIPE
+        || granted_access(file)? & (FILE_READ_DATA | FILE_WRITE_DATA) != FILE_WRITE_DATA
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a write-only report pipe",
+        ));
+    }
+    Ok(())
+}
+
 pub struct Attributes(Vec<usize>);
 impl Attributes {
     pub fn new(count: u32) -> io::Result<Self> {
@@ -128,4 +190,18 @@ fn quote(line: &mut Vec<u16>, arg: &OsStr) {
     }
     line.extend(std::iter::repeat_n(92, slashes * 2));
     line.push(34);
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use std::{fs::File, os::windows::io::OwnedHandle};
+
+    #[test]
+    fn only_the_write_end_of_a_pipe_can_acknowledge_an_update() {
+        let (read, write) = io::pipe().unwrap();
+        require_pipe_writer(&File::from(OwnedHandle::from(write))).unwrap();
+        assert!(require_pipe_writer(&File::from(OwnedHandle::from(read))).is_err());
+        assert!(require_pipe_writer(&tempfile::tempfile().unwrap()).is_err());
+    }
 }

@@ -138,7 +138,7 @@ impl Launcher {
         let child = guard.spawn(command)?;
         Ok(Successor {
             pid: child.id(),
-            child: CoreChild(Arc::new(Mutex::new(Reap(Some(child))))),
+            child: SharedChild::new(child),
             exit: None,
         })
     }
@@ -183,7 +183,7 @@ impl Successor {
     /// The child exists and has not exited. A child whose status cannot be
     /// read is treated as gone.
     pub fn try_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child.alive()
     }
 
     fn exited(
@@ -258,7 +258,7 @@ impl Successor {
     /// Windows terminates the owned child by handle. Both require
     /// observing its exit within the two bounded waits.
     pub async fn reap_within(&mut self, term_grace: Duration, kill_wait: Duration) -> Reaped {
-        reap(&mut self.child.clone(), term_grace, kill_wait).await
+        self.child.reap_within(term_grace, kill_wait).await
     }
 
     /// A handle to the process that outlives this value, for a holder that has to end it from
@@ -288,13 +288,27 @@ fn has_exited(child: &mut Child) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
-/// The process of a [`Successor`], shared so that a holder other than the task waiting on it can
-/// end it and see that it ended without waiting (a window being closed). Every call is short
-/// and synchronous. The process is reaped in the background once the last holder is gone.
-#[derive(Clone)]
-pub struct CoreChild(Arc<Mutex<Reap>>);
+/// The process of a [`Successor`].
+pub type CoreChild = SharedChild;
 
-impl CoreChild {
+/// A Core or GUI process shared between the update task and the window
+/// close handler. The last holder hands a live child to a background reaper.
+#[derive(Clone)]
+pub struct SharedChild(Arc<Mutex<Reap>>);
+
+impl SharedChild {
+    pub fn new(child: Child) -> Self {
+        Self(Arc::new(Mutex::new(Reap(Some(child)))))
+    }
+
+    pub fn alive(&self) -> bool {
+        matches!(self.try_wait(), Ok(None))
+    }
+
+    pub async fn reap_within(&self, term_grace: Duration, kill_wait: Duration) -> Reaped {
+        reap(&mut self.clone(), term_grace, kill_wait).await
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut Child) -> T) -> T {
         let mut reap = self
             .0
@@ -312,7 +326,7 @@ impl CoreChild {
         self.with(has_exited)
     }
 
-    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         self.with(|child| child.try_wait())
     }
 
@@ -353,9 +367,9 @@ impl CoreChild {
     }
 }
 
-impl Process for CoreChild {
+impl Process for SharedChild {
     fn has_exited(&mut self) -> bool {
-        CoreChild::has_exited(self)
+        SharedChild::has_exited(self)
     }
     fn signal(&mut self, signal: Stop) {
         self.signal_now(signal);
@@ -414,7 +428,36 @@ pub struct EnvPolicy {
     wrapper_bin: Option<PathBuf>,
 }
 
+/// Adopt the inherited Windows report writer at process entry.
+///
+/// # Safety
+/// Only the main thread may call this, once and before any use of stdin.
+#[cfg(windows)]
+pub unsafe fn take_gui_report() -> io::Result<std::fs::File> {
+    // SAFETY: the caller has exclusive ownership at process entry.
+    let file = unsafe { windows_security::startup::take_stdin()? };
+    windows_security::startup::require_pipe_writer(&file)?;
+    Ok(file)
+}
+
 impl EnvPolicy {
+    /// Common command for opening a verified GUI from an update or a
+    /// later notice. A takeover adds its private report pipe afterwards.
+    pub fn gui_command(&self, gui: &Path, config_dir: &Path) -> Command {
+        use std::process::Stdio;
+        let mut command = Command::new(gui);
+        command
+            .arg("--config-dir")
+            .arg(config_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        self.apply(&mut command);
+        #[cfg(windows)]
+        windows_security::startup::hide_console(&mut command);
+        command
+    }
+
     pub fn current() -> Self {
         let exe = std::env::current_exe().ok();
         Self {
@@ -486,7 +529,7 @@ mod tests {
             .arg("3600")
             .spawn()
             .unwrap();
-        let first = CoreChild(Arc::new(Mutex::new(Reap(Some(child)))));
+        let first = SharedChild::new(child);
         let second = first.clone();
         assert!(first.signal_now(Stop::Force), "a live child is signalled");
         first.with(|child| child.wait()).unwrap();

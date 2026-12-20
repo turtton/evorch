@@ -132,6 +132,19 @@ The embedded runtime options (--demo, --legacy-embedded, --settings, --layout,
 }
 
 fn run(arguments: Arguments) -> Result<(), GuiError> {
+    let handoff = arguments
+        .handoff
+        .map(|(fd, pid)| {
+            use gui::core_client::update::handoff::Expect;
+            #[cfg(unix)]
+            let pipe = Expect::from_fd(fd, pid);
+            #[cfg(windows)]
+            // SAFETY: before logging, worker threads and any other use of stdin.
+            let pipe = unsafe { Expect::from_stdin(fd, pid) };
+            pipe
+        })
+        .transpose()
+        .map_err(|e| GuiError::Startup(format!("update handoff: {e}")))?;
     gui::logging::init();
     let directory = arguments
         .config_dir
@@ -140,7 +153,7 @@ fn run(arguments: Arguments) -> Result<(), GuiError> {
         .ok_or_else(|| GuiError::Startup("user config directory is unavailable".into()))?;
     // No fallback: a core that cannot be reached or started ends here (or is shown in
     // the window); there is no runtime in this process to use instead.
-    gui::core_client::run_after_update(directory, arguments.window_title, arguments.handoff)
+    gui::core_client::run_after_update(directory, arguments.window_title, handoff)
         .map_err(GuiError::Startup)
 }
 

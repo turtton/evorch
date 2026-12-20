@@ -13,6 +13,8 @@ $currentCore = "$bin\evorch-core.exe"
 $nextCore = "$nextBin\evorch-core.exe"
 $installations = [ordered]@{current = $currentCore; alternate = $nextCore}
 if ($TestHandoff) {
+    $driver = "$bin/e2e-update-gui.exe"
+    Copy-Item "$BuildDir/e2e-update-gui.exe" $driver
     $upgradeBin = New-Item -ItemType Directory -Path "$root/別のビルド"
     Copy-Item "$bin/*.exe" $upgradeBin
     $upgradeCore = "$upgradeBin\evorch-core.exe"
@@ -323,6 +325,13 @@ print("All planned restarts adopted the expected build and epoch and reached Rea
 print("Cold boot adopted the first seal under a fresh epoch")
 '@ | python -I - "$root/config/evorch-events.db" $identity $initialEpoch $successorEpoch $lastIdentity
         if ($LASTEXITCODE) { throw 'Clean stop storage verification failed' }
+    }
+    if ($TestHandoff) {
+        foreach ($retry in $false, $true) {
+            & "$PSScriptRoot/update-smoke.ps1" -ConfigDir "$root/update-$retry" `
+                -Driver $driver -Bin $bin.FullName -Upgrade $upgradeBin.FullName -Resolver $resolver `
+                -InitialBuild $identity -NextBuild $lastIdentity -Retry:$retry -VerifyDatabase:$VerifyDatabase
+        }
     }
 } finally {
     Pop-Location

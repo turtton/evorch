@@ -61,7 +61,7 @@ mod transcript;
 #[cfg(feature = "test-support")]
 pub use transcript::read_image::image_path as read_image_path;
 pub mod transcript_shell_output;
-#[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod update;
 pub mod web_shell;
 use features::{FeatureFrame, FeatureView, Navigation, Selection};
@@ -121,7 +121,7 @@ enum TranscriptCut {
 pub struct Shared {
     clean_stop: clean_stop::Panel,
     /// The Update tab and the update it runs (see `update`).
-    #[cfg(unix)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub update: update::UpdateState,
     pub cache: cache::Cache,
     /// The last displayable cut, owned separately while a replacement transcript loads.
@@ -333,6 +333,10 @@ impl Shared {
     /// A control-session transition, not a render-time observation. Call once so
     /// a collapsed/minimized feature cannot retain core-derived bodies or textures.
     fn disconnect(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(handoff) = &mut self.update.handoff {
+            handoff.disconnected();
+        }
         self.refusal_notice = None;
         self.stop_notice = None;
         for action in std::mem::take(&mut self.held_queries) {
@@ -585,23 +589,13 @@ pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
     run_after_update(config_dir, title, None)
 }
 
-/// [`run`] for a window that an update started: `handoff` is the descriptor to report on and
-/// the pid of the core it expects (see `update::handoff`).
+/// Open a desktop window with an optional, already claimed update report pipe.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_after_update(
     config_dir: PathBuf,
     title: String,
-    handoff: Option<(i32, u32)>,
+    handoff: Option<update::handoff::Expect>,
 ) -> Result<(), String> {
-    #[cfg(windows)]
-    if handoff.is_some() {
-        return Err("Update handoff requires Unix".into());
-    }
-    #[cfg(unix)]
-    let handoff = handoff
-        .map(|(fd, pid)| update::handoff::Expect::from_fd(fd, pid))
-        .transpose()
-        .map_err(|e| format!("update handoff: {e}"))?;
     let identity = core_instance::ConfigIdentity::new(&config_dir)
         .map_err(|e| format!("configuration directory {}: {e}", config_dir.display()))?;
     // The launcher starts only the evorch-core installed beside this executable. Without
@@ -644,7 +638,7 @@ pub fn run_after_update(
                     std::sync::Arc::new(move || ctx.request_repaint()),
                 );
             }
-            #[cfg(unix)]
+            #[cfg(not(target_arch = "wasm32"))]
             {
                 let reporting = handoff.is_some();
                 shared
@@ -1154,7 +1148,7 @@ impl Drop for CoreClientApp {
     fn drop(&mut self) {
         // First: nothing more is started for an update, and a core it started that has not
         // answered is ended, whatever the actor and the update task are doing.
-        #[cfg(unix)]
+        #[cfg(not(target_arch = "wasm32"))]
         {
             let slot = self
                 .screen
@@ -1906,7 +1900,7 @@ impl CoreClientScreen {
             self.conversation
                 .flush_web_composer(ui.ctx(), &mut shared.drafts);
         }
-        #[cfg(unix)]
+        #[cfg(not(target_arch = "wasm32"))]
         if shared
             .update
             .handoff
@@ -1938,7 +1932,7 @@ impl CoreClientScreen {
         }
         let selection_at_start = (self.project.clone(), self.selected.clone());
         // Over the window even while no core is connected: it is about builds, not the core.
-        #[cfg(unix)]
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(notice) = &mut shared.update.notice {
             notice.show_banner(ui);
         }
@@ -2338,9 +2332,9 @@ impl CoreClientScreen {
             if !minimized {
                 let available = pass.is_available(features::FeatureId::Restart);
                 let restart_busy = pass.restart_in_flight();
-                #[cfg(unix)]
+                #[cfg(not(target_arch = "wasm32"))]
                 let update_busy = s.update.busy();
-                #[cfg(not(unix))]
+                #[cfg(target_arch = "wasm32")]
                 let update_busy = false;
                 s.clean_stop.show_modal(
                     ui.ctx(),
@@ -2353,7 +2347,7 @@ impl CoreClientScreen {
                     available,
                     s.projection,
                     &self.actions,
-                    #[cfg(unix)]
+                    #[cfg(not(target_arch = "wasm32"))]
                     &mut s.update,
                     |ui, max_height| {
                         pass.render_modal_section(features::FeatureId::Restart, ui, max_height)

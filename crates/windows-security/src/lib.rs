@@ -6,7 +6,7 @@ pub mod installation;
 pub mod job;
 mod private_file;
 pub mod startup;
-pub use private_file::{create_file, publish};
+pub use private_file::{create_file, publish, replace_private_if};
 mod executable;
 pub use executable::{
     system_powershell, validate_executable, validate_installation, validate_library,

@@ -483,7 +483,7 @@ async fn a_report_is_not_a_success_when_a_new_process_is_already_gone() {
     let window = GuiChild::new(silent);
     flow.gui = Some(window.clone());
     flow.successor.as_ref().unwrap().handle().kill_now();
-    while flow.successor_alive() {
+    while !flow.successor_exited() {
         tokio::task::yield_now().await;
     }
     assert!(matches!(

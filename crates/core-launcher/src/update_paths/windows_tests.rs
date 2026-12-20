@@ -7,14 +7,18 @@ fn installation() -> (tempfile::TempDir, PathBuf) {
     windows_security::create_private(&root).unwrap();
     let bin = root.join("bin");
     windows_security::create_private(&bin).unwrap();
-    for file in ["gui.exe", "core.exe"] {
+    for file in ["gui.exe", "evorch-core.exe"] {
         fs::write(bin.join(file), "image").unwrap();
     }
     (dir, root)
 }
 
 fn pair(root: &Path) -> io::Result<Output> {
-    inspect_output(root, Path::new("bin/gui.exe"), Path::new(r"bin\core.exe"))
+    inspect_output(
+        root,
+        Path::new("bin/gui.exe"),
+        Path::new(r"bin\evorch-core.exe"),
+    )
 }
 
 #[test]
@@ -65,4 +69,17 @@ fn entries_refuse_ambiguous_components_aliases_and_untrusted_loader_directories(
         .unwrap();
     assert!(status.success());
     assert!(pair(&root).is_err());
+}
+
+#[test]
+fn the_next_gui_must_reopen_the_core_that_was_checked() {
+    let (_dir, root) = installation();
+    let gui = Path::new("bin/gui.exe");
+    let standard = Path::new("bin/evorch-core.exe");
+    for bad in ["evorch-core.exe", "bin/other.exe"] {
+        fs::write(root.join(bad), "image").unwrap();
+        assert!(inspect_output(&root, gui, Path::new(bad)).is_err());
+    }
+    assert!(inspect_output(&root, standard, standard).is_err());
+    assert!(inspect_output(&root, gui, standard).is_ok());
 }

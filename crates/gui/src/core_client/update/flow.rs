@@ -26,7 +26,7 @@ use std::{
     pin::Pin,
     process::ExitStatus,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     sync::mpsc::UnboundedReceiver,
@@ -217,7 +217,7 @@ impl Flow {
             choices,
             timing,
             env: EnvPolicy::current(),
-            old_exe: std::fs::canonicalize("/proc/self/exe").unwrap_or_default(),
+            old_exe: super::install::own_exe().unwrap_or_default(),
             view: FlowView::new(),
             successor: None,
             core_ready: false,
@@ -360,10 +360,6 @@ impl Flow {
         }
     }
 
-    fn recheck(&self, entry: &update_paths::Entry) -> Result<(), String> {
-        update_paths::recheck(&self.prepared.root, entry).map_err(|error| error.to_string())
-    }
-
     async fn start_core(&mut self, current: bool) -> Next {
         // The new build is only ever started once the core's own Seal was confirmed; a failed start of
         // the current build is no evidence of one.
@@ -372,34 +368,24 @@ impl Flow {
         }
         self.set([StepState::Done, StepState::Running, StepState::Pending]);
         self.publish();
-        let binary = if current {
-            Ok(self.ops.current_binary())
-        } else {
-            self.recheck(&self.prepared.core).and_then(|()| {
-                CoreBinary::explicit(&self.prepared.core.path).map_err(|e| e.to_string())
-            })
-        };
-        let binary = match binary {
-            Ok(binary) => binary,
-            Err(error) => {
-                return Next::Stage(Stage::Held(self.core_failed(
-                    current,
-                    Line::new(
-                        Tone::Error,
-                        format!("The new core cannot be started: {error}."),
-                    ),
-                )));
-            }
-        };
-        // The first core of the update is the new build, started only after its Seal, so what the old
-        // core left behind is a clean stop and not a crash. A later start (a retry) finds what a core
-        // of this update left, and the current build may follow a death nobody confirmed: both count.
-        let (ops, env) = (self.ops.clone(), self.env.clone());
+        // Only the first start following a confirmed Seal gets the clean-stop
+        // exemption. Keep the path check, budget I/O and spawn off the actor.
+        let (ops, env, slot) = (self.ops.clone(), self.env.clone(), self.slot.clone());
+        let (root, entry) = (self.prepared.root.clone(), self.prepared.core.clone());
         let spent = self.clean_stop_spent;
-        match self
-            .slot
-            .spawn_core(|guard| ops.spawn_core(guard, &binary, &env, !current && !spent))
-        {
+        let spawned = tokio::task::spawn_blocking(move || {
+            let binary = if current {
+                ops.current_binary()
+            } else {
+                update_paths::recheck(&root, &entry).map_err(SpawnError::Io)?;
+                CoreBinary::explicit(&entry.path)
+                    .map_err(|error| SpawnError::Io(std::io::Error::other(error)))?
+            };
+            slot.spawn_core(|guard| ops.spawn_core(guard, &binary, &env, !current && !spent))
+        })
+        .await
+        .unwrap_or_else(|error| Err(SpawnError::Io(std::io::Error::other(error))));
+        match spawned {
             Ok(successor) => {
                 self.successor = Some(successor);
                 self.core_ready = false;
@@ -418,9 +404,13 @@ impl Flow {
                     self.core_failed(current, Line::new(Tone::Error, text)),
                 ))
             }
-            Err(SpawnError::Io(error)) => Next::Stage(Stage::Held(
-                self.core_failed(current, Line::new(Tone::Error, format!("{error}."))),
-            )),
+            Err(SpawnError::Io(error)) => Next::Stage(Stage::Held(self.core_failed(
+                current,
+                Line::new(
+                    Tone::Error,
+                    format!("The new core cannot be started: {error}."),
+                ),
+            ))),
         }
     }
 
@@ -492,7 +482,10 @@ impl Flow {
                 Next::Stage(Stage::Held(self.core_failed(current, line)))
             }
             Err(error) => {
-                self.slot.core_settled();
+                self.successor = Some(successor);
+                if !self.reap_unready().await {
+                    return Next::End(End::Closed);
+                }
                 let line = Line::new(
                     Tone::Error,
                     format!("{which} could not be checked: {error}."),
@@ -546,8 +539,17 @@ impl Flow {
         if successor.try_alive() {
             return None;
         }
+        let exited = successor.handle().has_exited();
         self.end_gui().await;
+        if !exited {
+            // An unreadable process status permits neither an acknowledgement
+            // nor replacement of a possibly live core.
+            return Some(Failure::WindowFailed(
+                "The new core's process status could not be checked.".into(),
+            ));
+        }
         self.successor = None;
+        self.core_ready = false;
         let line = Line::new(Tone::Error, "New core exited before the update finished.");
         Some(self.core_failed(false, line))
     }
@@ -558,31 +560,29 @@ impl Flow {
         if let Some(failure) = self.successor_gone().await {
             return Next::Stage(Stage::Held(failure));
         }
-        if let Err(error) = self.recheck(&self.prepared.gui) {
-            return Next::Stage(Stage::Held(Failure::WindowFailed(format!(
-                "The new window cannot be started: {error}."
-            ))));
-        }
         let Some(pid) = self.successor.as_ref().map(Successor::pid) else {
             return Next::Stage(Stage::StartCore { current: false });
         };
-        let (gui, env, dir) = (
-            self.prepared.gui.path.clone(),
-            self.env.clone(),
-            self.config_dir.clone(),
-        );
-        let mut report: Option<tokio::sync::oneshot::Receiver<Report>> = None;
-        let spawned = self.slot.spawn_gui(|| {
-            let (child, rx) = handoff::spawn_gui(&gui, &dir, pid, &env)?;
-            report = Some(rx);
-            Ok(child)
-        });
-        let child = match spawned {
-            Ok(child) => child,
+        let (root, gui) = (self.prepared.root.clone(), self.prepared.gui.clone());
+        let (env, dir, slot) = (self.env.clone(), self.config_dir.clone(), self.slot.clone());
+        let spawned = tokio::task::spawn_blocking(move || {
+            update_paths::recheck(&root, &gui).map_err(SpawnError::Io)?;
+            let mut report = None;
+            let child = slot.spawn_gui(|| {
+                let (child, rx) = handoff::spawn_gui(&gui.path, &dir, pid, &env)?;
+                report = Some(rx);
+                Ok(child)
+            })?;
+            Ok((child, report.expect("spawn registered the report receiver")))
+        })
+        .await
+        .unwrap_or_else(|error| Err(SpawnError::Io(std::io::Error::other(error))));
+        let (child, mut report) = match spawned {
+            Ok(pair) => pair,
             Err(SpawnError::Closed) => return Next::End(End::Closed),
             Err(error) => {
                 return Next::Stage(Stage::Held(Failure::WindowFailed(format!(
-                    "The new window could not be started: {}.",
+                    "The new window cannot be started: {}.",
                     spawn_text(&error)
                 ))));
             }
@@ -590,11 +590,6 @@ impl Flow {
         self.gui = Some(child.clone());
         // Said again so that whoever waits for the start of the window is woken.
         self.publish();
-        let Some(mut report) = report else {
-            return Next::Stage(Stage::Held(Failure::WindowFailed(
-                "The new window could not be started.".into(),
-            )));
-        };
         let deadline = sleep(self.timing.report);
         tokio::pin!(deadline);
         let mut tick = interval(self.timing.tick);
@@ -624,8 +619,7 @@ impl Flow {
             }
             Report::Ended => {
                 let message = self.window_exit_text(&child).await;
-                self.slot.gui_settled();
-                self.gui = None;
+                self.end_gui().await;
                 Next::Stage(Stage::Held(Failure::WindowFailed(message)))
             }
         }
@@ -634,8 +628,8 @@ impl Flow {
     async fn window_exit_text(&self, child: &GuiChild) -> String {
         let mut status = None;
         for _ in 0..40 {
-            if let Some(exited) = child.try_wait() {
-                status = exited;
+            if let Ok(Some(exited)) = child.try_wait() {
+                status = Some(exited);
                 break;
             }
             sleep(Duration::from_millis(50)).await;
@@ -657,30 +651,63 @@ impl Flow {
         if let Some(failure) = self.successor_gone().await {
             return Next::Stage(Stage::Held(failure));
         }
-        if child.try_wait().is_some() {
-            self.slot.gui_settled();
-            self.gui = None;
+        if !child.alive() {
+            self.end_gui().await;
             return Next::Stage(Stage::Held(Failure::WindowFailed(
                 "The new window closed before the update finished.".into(),
             )));
         }
-        let new_exe = std::fs::canonicalize(format!("/proc/{}/exe", child.id()))
-            .unwrap_or_else(|_| self.prepared.gui.path.clone());
-        match record::write_success(
-            &self.config_dir,
-            &self.old_exe,
-            &new_exe,
-            &self.prepared.gui.path,
-            self.prepared.link.as_deref(),
-        ) {
-            Ok(Some(old)) => {
-                if let Err(error) = record::remove_link(&self.config_dir, &old) {
-                    tracing::warn!(%error, "the previous update's out-link could not be removed");
+        let (dir, old, gui, link) = (
+            self.config_dir.clone(),
+            self.old_exe.clone(),
+            self.prepared.gui.path.clone(),
+            self.prepared.link.clone(),
+        );
+        let Some(core) = self.successor.as_ref().map(Successor::handle) else {
+            return Next::End(End::Closed);
+        };
+        let window = child.clone();
+        let slot = self.slot.clone();
+        let guard = self.guard.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            // A task cancelled during I/O must not publish across a later update.
+            let _guard = guard;
+            #[cfg(windows)]
+            let new_exe = gui.clone();
+            #[cfg(unix)]
+            let new_exe = std::fs::canonicalize(format!("/proc/{}/exe", window.pid()))
+                .unwrap_or_else(|_| gui.clone());
+            let live = || !slot.is_closed() && core.alive() && window.alive();
+            match record::write_success_if(&dir, &old, &new_exe, &gui, link.as_deref(), live) {
+                Ok(record::Commit::Cancelled) => false,
+                Ok(record::Commit::Published(previous)) => {
+                    if let Some(old) = previous
+                        && let Err(error) = record::remove_link(&dir, &old) {
+                        tracing::warn!(%error, "the previous update's out-link could not be removed");
+                    }
+                    true
+                }
+                Err(error) => {
+                    // Losing a notice does not invalidate a working takeover.
+                    tracing::warn!(%error, "the update record could not be written");
+                    live()
                 }
             }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "the update record could not be written"),
+        }).await;
+        if !matches!(saved, Ok(true)) {
+            if self.slot.is_closed() {
+                return Next::End(End::Closed);
+            }
+            if let Some(failure) = self.successor_gone().await {
+                return Next::Stage(Stage::Held(failure));
+            }
+            self.end_gui().await;
+            return Next::Stage(Stage::Held(Failure::WindowFailed(
+                "The new window could not be confirmed before the update finished.".into(),
+            )));
         }
+        // Publication above is the success boundary. Subsequent exits belong
+        // to the new build and cannot turn this into a retry of the old update.
         self.set([StepState::Done; 3]);
         self.view.lines = vec![Line::new(
             Tone::Ok,
@@ -694,30 +721,33 @@ impl Flow {
         Next::End(End::Done)
     }
 
-    /// Stop the new window: terminate, kill after the grace, and forget it.
+    /// Do not offer another launch while the previous window might still
+    /// be alive. Closing this window still cancels the update task.
     async fn end_gui(&mut self) {
         let Some(child) = self.gui.take() else {
             return;
         };
-        if child.alive() {
-            child.signal(rustix::process::Signal::TERM);
-            let deadline = Instant::now() + self.timing.gui_grace;
-            while child.alive() && Instant::now() < deadline {
-                sleep(Duration::from_millis(20)).await;
-            }
-            if child.alive() {
-                child.signal(rustix::process::Signal::KILL);
-                let deadline = Instant::now() + self.timing.gui_grace;
-                while child.alive() && Instant::now() < deadline {
-                    sleep(Duration::from_millis(20)).await;
-                }
+        let grace = self.timing.gui_grace;
+        if child.reap_within(grace, grace).await == Reaped::NotReaped {
+            self.view.lines = vec![Line::new(
+                Tone::Spin,
+                format!(
+                    "Waiting for the previous window (PID {}) to exit.",
+                    child.pid()
+                ),
+            )];
+            self.publish();
+            while !child.has_exited() && !self.slot.is_closed() {
+                sleep(self.timing.tick).await;
             }
         }
         self.slot.gui_settled();
     }
 
-    fn successor_alive(&mut self) -> bool {
-        self.successor.as_mut().is_some_and(Successor::try_alive)
+    fn successor_exited(&self) -> bool {
+        self.successor
+            .as_ref()
+            .is_none_or(|child| child.handle().has_exited())
     }
 
     fn show(&mut self, failure: &Failure) -> bool {
@@ -848,15 +878,13 @@ impl Flow {
             match event {
                 Event::Expired => return Next::End(self.end_update(true, &failure).await),
                 Event::Tick => {
-                    if self.core_ready && !self.successor_alive() {
-                        self.end_gui().await;
-                        let line =
-                            Line::new(Tone::Error, "New core exited before the update finished.");
-                        self.successor = None;
-                        let failure = self.core_failed(false, line);
+                    if self.core_ready
+                        && self.successor_exited()
+                        && let Some(failure) = self.successor_gone().await
+                    {
                         return Next::Stage(Stage::Held(failure));
                     }
-                    if !self.core_ready && !self.successor_alive() {
+                    if !self.core_ready && self.successor_exited() {
                         self.slot.core_settled();
                         self.successor = None;
                         let line = Line::new(Tone::Error, "New core exited before it answered.");
@@ -896,16 +924,8 @@ impl Flow {
             (Choice::Retry, Failure::CoreFailed { .. }) => {
                 Some(Next::Stage(Stage::StartCore { current: false }))
             }
-            (Choice::Retry, Failure::WindowFailed(_)) => {
-                if self.successor_alive() {
-                    Some(Next::Stage(Stage::StartGui))
-                } else {
-                    self.successor = None;
-                    let line =
-                        Line::new(Tone::Error, "New core exited before the update finished.");
-                    Some(Next::Stage(Stage::Held(self.core_failed(false, line))))
-                }
-            }
+            // StartGui checks both process liveness and the pinned entry again.
+            (Choice::Retry, Failure::WindowFailed(_)) => Some(Next::Stage(Stage::StartGui)),
             _ => None,
         }
     }
