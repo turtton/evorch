@@ -203,6 +203,20 @@ fn child() {
     let mut args = inputs.lines();
     let mode = args.next().unwrap();
     let temp = PathBuf::from(env::var_os("EVORCH_SCRATCH").expect("synthetic scratch"));
+    if mode == "terminal" {
+        use std::io::IsTerminal;
+        assert!(io::stdin().is_terminal());
+        assert!(io::stdout().is_terminal());
+        assert!(io::stderr().is_terminal());
+        assert_eq!(fs::read_to_string("input.txt").unwrap(), "確認済み");
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "端末ready");
+        io::stdout().write_all(&vec![b'x'; 131072]).unwrap();
+        println!("\nterminal-finished");
+        eprintln!("combined-error");
+        return;
+    }
     if mode == "pipeline" {
         let mut bytes = Vec::new();
         io::stdin().take(128).read_to_end(&mut bytes).unwrap();

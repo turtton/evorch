@@ -144,3 +144,55 @@ async fn terminal_and_abandoned_starts_join_only_their_own_threads() {
     ledger.join_workers().await.unwrap();
     assert_eq!(ledger.child_stats().reaped, 6);
 }
+
+#[tokio::test]
+async fn abandoned_terminal_and_backpressured_input_do_not_prevent_retirement() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = SpawnLedger::new();
+    let sandbox = crate::platform_owned(BwrapConfig::new(dir.path().to_owned()), &ledger).unwrap();
+    let (_stop, cancel) = watch::channel(false);
+    let mut request = plan(sandbox.as_ref());
+    request.interactive = true;
+    let mut child = request
+        .spawn(Some(&ledger), cancel, None, false)
+        .await
+        .unwrap();
+    let group = child.group().clone();
+    let master = child.take_terminal().unwrap();
+    let mut input = master.take_writer().unwrap();
+    let mut output = master.try_clone_reader().unwrap();
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut buf = [0; 8192];
+        while let Ok(size) = output.read(&mut buf) {
+            if size == 0 {
+                break;
+            }
+        }
+    });
+    let (tx, rx) = oneshot::channel();
+    let writer = tokio::task::spawn_blocking(move || {
+        let data = vec![b'x'; 512 * 1024];
+        input.write_all(b"partial").unwrap();
+        let _ = tx.send(());
+        let _ = input.write_all(&data);
+    });
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(child);
+    drop(master);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        ledger.reap_all_children().await.unwrap();
+        writer.await.unwrap();
+        reader.await.unwrap();
+        ledger.close_fence();
+        ledger.join_workers().await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(group.id(), None);
+    assert_eq!(ledger.child_stats().reaped, 1);
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
+}

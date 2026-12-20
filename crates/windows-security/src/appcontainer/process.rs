@@ -5,7 +5,7 @@ pub(super) use crate::job::suspended::Suspended;
 use crate::{
     executable::system_directory,
     job,
-    job::suspended::{Authority, Launch, at},
+    job::suspended::{Authority, Launch, Streams, at},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -92,6 +92,36 @@ impl Suspended {
         job: OwnedHandle,
         policy: Children,
     ) -> io::Result<Self> {
+        Self::start_isolated(
+            stage,
+            program,
+            Streams::redirected(stdin, stdout, stderr)?,
+            job,
+            policy,
+        )
+    }
+
+    pub(super) fn in_terminal(
+        stage: &Stage,
+        program: Program<'_>,
+        master: &crate::terminal::Master,
+    ) -> io::Result<Self> {
+        Self::start_isolated(
+            stage,
+            program,
+            Streams::Terminal(master),
+            job::kill_on_close()?,
+            Children::Restricted,
+        )
+    }
+
+    fn start_isolated(
+        stage: &Stage,
+        program: Program<'_>,
+        streams: Streams<'_>,
+        job: OwnedHandle,
+        policy: Children,
+    ) -> io::Result<Self> {
         let (shell, line) = match program {
             Program::Script(shell, script) => (
                 shell.path(),
@@ -121,9 +151,7 @@ impl Suspended {
                     restrict_children: policy == Children::Restricted,
                 },
             },
-            stdin,
-            stdout,
-            stderr,
+            streams,
             job,
         )
     }

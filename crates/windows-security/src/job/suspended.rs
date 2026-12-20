@@ -1,7 +1,7 @@
-//! A fixed program, a private kill-on-close Job and exactly three standard
-//! handles. Create suspended so the caller can verify the process and publish
+//! A fixed program, a private kill-on-close Job and explicit stdio or a
+//! pseudoconsole. Create suspended so the caller can verify the process and publish
 //! the stop capability before authorizing execution.
-use crate::startup::Attributes;
+use crate::{startup::Attributes, terminal::Master};
 use std::{
     io,
     os::windows::{
@@ -76,12 +76,29 @@ pub(crate) struct Launch<'a> {
     pub authority: Authority<'a>,
 }
 
-impl Suspended {
-    pub(crate) fn spawn(
-        launch: Launch<'_>,
+pub(crate) enum Streams<'a> {
+    Redirected([OwnedHandle; 3]),
+    Terminal(&'a Master),
+}
+
+impl Streams<'static> {
+    pub(crate) fn redirected(
         stdin: &impl AsRawHandle,
         stdout: &impl AsRawHandle,
         stderr: &impl AsRawHandle,
+    ) -> io::Result<Self> {
+        Ok(Self::Redirected([
+            inheritable(stdin).map_err(at("duplicate stdin"))?,
+            inheritable(stdout).map_err(at("duplicate stdout"))?,
+            inheritable(stderr).map_err(at("duplicate stderr"))?,
+        ]))
+    }
+}
+
+impl Suspended {
+    pub(crate) fn spawn(
+        launch: Launch<'_>,
+        streams: Streams<'_>,
         job: OwnedHandle,
     ) -> io::Result<Self> {
         let Launch {
@@ -96,14 +113,6 @@ impl Suspended {
         }
         let executable: Vec<_> = shell.as_os_str().encode_wide().chain([0]).collect();
         let cwd: Vec<_> = cwd.as_os_str().encode_wide().chain([0]).collect();
-        let input = inheritable(stdin).map_err(at("duplicate stdin"))?;
-        let output = inheritable(stdout).map_err(at("duplicate stdout"))?;
-        let error = inheritable(stderr).map_err(at("duplicate stderr"))?;
-        let handles = [
-            input.as_raw_handle(),
-            output.as_raw_handle(),
-            error.as_raw_handle(),
-        ];
         let jobs = [job.as_raw_handle()];
         let (count, restrict) = match authority {
             Authority::Isolated {
@@ -149,36 +158,54 @@ impl Suspended {
                         .map_err(at("require child-process restriction"))?;
                 }
             }
-            attrs
-                .update(
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                    handles.as_ptr().cast(),
-                    size_of_val(&handles),
-                )
-                .map_err(at("set inherited handle list"))?;
         }
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = handles[0];
-        startup.StartupInfo.hStdOutput = handles[1];
-        startup.StartupInfo.hStdError = handles[2];
+        let handles;
+        let (inherit, flags) = match &streams {
+            Streams::Redirected(ends) => {
+                handles = ends.each_ref().map(AsRawHandle::as_raw_handle);
+                // SAFETY: the array and the three duplicate endpoints
+                // outlive the attribute list's use by CreateProcessW.
+                unsafe {
+                    attrs
+                        .update(
+                            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                            handles.as_ptr().cast(),
+                            size_of_val(&handles),
+                        )
+                        .map_err(at("set inherited handle list"))?;
+                }
+                startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                startup.StartupInfo.hStdInput = handles[0];
+                startup.StartupInfo.hStdOutput = handles[1];
+                startup.StartupInfo.hStdError = handles[2];
+                // CREATE_NO_WINDOW may initialize a hidden console. A
+                // detached launch needs only its three explicit streams.
+                (1, DETACHED_PROCESS)
+            }
+            Streams::Terminal(master) => {
+                // SAFETY: this borrow outlives attrs, with no ordinary
+                // handle inheritance and no conflicting console flags.
+                unsafe {
+                    master.bind(&mut attrs, &mut startup)?;
+                }
+                (0, 0)
+            }
+        };
         startup.lpAttributeList = attrs.as_ptr();
         let mut info = PROCESS_INFORMATION::default();
         // SAFETY: NUL-terminated buffers and an explicit double-NUL Unicode
         // environment. The extended startup information is live and the
-        // only inheritable handles listed are the three child stdio ends.
+        // only possible inherited handles are the three redirected streams.
         unsafe {
             if CreateProcessW(
                 executable.as_ptr(),
                 line.as_mut_ptr(),
                 null(),
                 null(),
-                1,
-                // Use only the explicit stdio handles. CREATE_NO_WINDOW can
-                // initialize a hidden console, which conflicts with the
-                // restriction on creating any additional process.
-                DETACHED_PROCESS
+                inherit,
+                flags
                     | CREATE_SUSPENDED
                     | EXTENDED_STARTUPINFO_PRESENT
                     | CREATE_UNICODE_ENVIRONMENT,

@@ -168,8 +168,8 @@ cargo build --locked --release -p evorch-renderer --lib
   Less Privileged AppContainer with a fresh identity for each job. The launcher
   verifies the token, child restriction and Job membership before resuming
   each process. Job Objects manage process lifetime. Isolation refuses
-  other external commands, child creation, longer pipelines, interactive
-  terminals and network-only requests. The interpreter reads a snapshot of the selected
+  other external commands, child creation, longer pipelines and network-only
+  requests. The interpreter reads a snapshot of the selected
   workspace. Additional allowed directories and host caches are not mounted.
   The snapshot is bounded to 32,768 entries, 512 MiB and 64 levels. Reparse
   points, hard-linked files, named data streams and changing inputs fail
@@ -181,7 +181,11 @@ cargo build --locked --release -p evorch-renderer --lib
   review. User review prompts for permission, off refuses and yolo skips
   review. Host commands inherit the Core environment and have the user's
   file and network access. There is no fallback from isolated to host.
-  Interactive host jobs use ConPTY on Windows 10 version 1809 or later.
+* Interactive shell jobs use ConPTY on Windows 10 version 1809 or later.
+  Use `interactive: true` for a single isolated command or an approved host
+  command. Supply `yield_ms` to keep input available for subsequent calls.
+  Output and errors share the same terminal. Pipelines require ordinary
+  pipes and `tools.shell` in JavaScript remains noninteractive.
   Enter is sent as a carriage return and closing input sends Ctrl-Z and
   Enter. Programs that do not honor terminal EOF may need a stop request.
   The interactive local terminal runs with the signed-in user's permissions.

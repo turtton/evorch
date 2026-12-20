@@ -77,7 +77,15 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             "shell",
             [r#"{"command":"type marker.txt | findstr stable"}"#],
         ),
-        ScriptedResponse::text_stream("resp-5", "m", ["Done."]),
+        ScriptedResponse::tool_call(
+            "resp-5",
+            "m",
+            0,
+            "call-5",
+            "shell",
+            [r#"{"command":"echo stable-input", "interactive":true}"#],
+        ),
+        ScriptedResponse::text_stream("resp-6", "m", ["Done."]),
     ]);
     let client = OpenAiClient::new(OpenAiConfig {
         base_url: server.base_url(),
@@ -92,7 +100,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         }],
     }];
     let mut previous = 0;
-    for step in 0..5 {
+    for step in 0..6 {
         let response = client
             .send(&auth, &request(messages.clone(), &shell))
             .await
@@ -100,7 +108,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(response.usage.cache_read_tokens, previous);
         assert!(response.usage.input_tokens > previous);
         previous = response.usage.input_tokens;
-        if step == 4 {
+        if step == 5 {
             assert_eq!(response.finish_reason, FinishReason::Stop);
             break;
         }
@@ -128,7 +136,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         });
     }
     let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 6);
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::Codex, &pair[0].body, &pair[1].body).unwrap();
     }
@@ -144,6 +152,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     assert!(description("shell").contains("cmd.exe"));
     assert!(description("run_js").contains("dir /b | findstr"));
     assert!(description("shell").contains("type README.md | findstr"));
+    assert!(description("shell").contains("single command in ConPTY"));
     assert!(
         requests[2].body["input"]
             .to_string()
@@ -153,5 +162,5 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         std::fs::read_to_string(project.join("marker.txt")).unwrap(),
         "stable-input\r\n"
     );
-    assert_eq!(ledger.child_stats().reaped, 4);
+    assert_eq!(ledger.child_stats().reaped, 5);
 }

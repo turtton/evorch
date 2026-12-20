@@ -1,8 +1,8 @@
 //! Explicitly configured, trusted host action. Never an isolation fallback.
 //! There is no PATH lookup, command interpreter or inherited environment.
 use super::{
-    PipeSession, Pipes, Retired, kill_on_close,
-    suspended::{Authority, Launch, Suspended},
+    JobSession, Pipes, Retired, kill_on_close,
+    suspended::{Authority, Launch, Streams, Suspended},
 };
 use crate::{
     denied, executable::system_directory, installation::pin_executable, startup::command_line,
@@ -10,7 +10,7 @@ use crate::{
 use std::{ffi::OsStr, fs::File, io, os::windows::ffi::OsStrExt, path::PathBuf, time::Duration};
 
 pub struct Resolver {
-    job: PipeSession,
+    job: JobSession,
     executable: PathBuf,
     line: Option<Vec<u16>>,
     env: Vec<u16>,
@@ -39,7 +39,7 @@ impl Resolver {
         }
         env.push(0);
         Ok(Self {
-            job: PipeSession::default(),
+            job: JobSession::default(),
             executable,
             line: Some(line),
             env,
@@ -57,7 +57,13 @@ impl Resolver {
         };
         let stdin = File::open(r"\\.\NUL")?;
         self.job.start(
-            |_, output, error| Suspended::spawn(launch, &stdin, output, error, kill_on_close()?),
+            |_, output, error| {
+                Suspended::spawn(
+                    launch,
+                    Streams::redirected(&stdin, output, error)?,
+                    kill_on_close()?,
+                )
+            },
             Suspended::verify_job,
         )
     }

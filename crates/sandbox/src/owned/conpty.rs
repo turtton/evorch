@@ -4,159 +4,21 @@ use crate::process::ProcessGroup;
 use portable_pty::PtySize;
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
-    io::{self, Read, Write},
+    io,
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
     process::Command,
-    ptr::{null, null_mut},
-    sync::{Mutex, mpsc},
+    ptr::null,
 };
 use windows_security::startup::{Attributes, command_line};
-use windows_sys::Win32::{
-    Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
-    System::{Console::*, Pipes::CreatePipe, Threading::*},
-};
+pub(super) use windows_security::terminal::Master;
+use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidInput.into()
-}
-
-fn pipe() -> io::Result<(File, File)> {
-    let (mut read, mut write) = (null_mut(), null_mut());
-    // SAFETY: synchronous pipe ends are returned in distinct writable slots.
-    unsafe {
-        if CreatePipe(&mut read, &mut write, null(), 0) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((File::from_raw_handle(read), File::from_raw_handle(write)))
-    }
-}
-
-fn coord(size: PtySize) -> io::Result<COORD> {
-    if size.cols == 0 || size.rows == 0 {
-        return Err(invalid());
-    }
-    Ok(COORD {
-        X: size.cols.try_into().map_err(|_| invalid())?,
-        Y: size.rows.try_into().map_err(|_| invalid())?,
-    })
-}
-fn check(result: i32) -> io::Result<()> {
-    if result < 0 {
-        return Err(io::Error::other(format!("ConPTY error {result:#x}")));
-    }
-    Ok(())
-}
-
-pub(super) struct Master {
-    output: Mutex<Option<File>>,
-    input: Mutex<Option<File>>,
-    // EOF in a terminal is a keystroke. Closing the last pipe instead can
-    // tear down the entire console before a synchronous job has run.
-    _keep_input: File,
-    console: HPCON,
-    // Last field. Disconnect only after unused pipe ends have closed.
-    _close: mpsc::Sender<()>,
-}
-
-impl Master {
-    fn new(size: PtySize) -> io::Result<Self> {
-        let (input, write) = pipe()?;
-        let (read, output) = pipe()?;
-        let keep_input = write.try_clone()?;
-        let mut console = 0;
-        // SAFETY: synchronous pipes are alive until ConPTY duplicates them.
-        check(unsafe {
-            CreatePseudoConsole(
-                coord(size)?,
-                input.as_raw_handle(),
-                output.as_raw_handle(),
-                0,
-                &mut console,
-            )
-        })?;
-        drop(input);
-        drop(output);
-        let (close, rx) = mpsc::channel();
-        // Older Windows versions may block in ClosePseudoConsole while the
-        // final frame drains. Reserve the closer before launching any child.
-        if let Err(error) = std::thread::Builder::new()
-            .name("conpty-close".into())
-            .spawn(move || {
-                let _ = rx.recv();
-                // SAFETY: only this worker closes the console, after master drop.
-                unsafe {
-                    ClosePseudoConsole(console);
-                }
-            })
-        {
-            drop(read);
-            drop(write);
-            // SAFETY: no worker or client exists and both pipes are closed.
-            unsafe {
-                ClosePseudoConsole(console);
-            }
-            return Err(error);
-        }
-        Ok(Self {
-            output: Mutex::new(Some(read)),
-            input: Mutex::new(Some(write)),
-            _keep_input: keep_input,
-            console,
-            _close: close,
-        })
-    }
-    pub(super) fn try_clone_reader(&self) -> io::Result<Box<dyn Read + Send>> {
-        // Transfer the sole reader. An abandoned reader breaks the pipe
-        // instead of leaving ConPTY blocked behind an unread duplicate.
-        let read = self
-            .output
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .ok_or_else(invalid)?;
-        Ok(Box::new(read))
-    }
-    pub(super) fn take_writer(&self) -> io::Result<Box<dyn Write + Send>> {
-        let write = self
-            .input
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .ok_or_else(invalid)?;
-        Ok(Box::new(Input(write)))
-    }
-    pub(super) fn resize(&self, size: PtySize) -> io::Result<()> {
-        // SAFETY: the master holds the console live until this method returns.
-        check(unsafe { ResizePseudoConsole(self.console, coord(size)?) })
-    }
-}
-
-struct Input(File);
-impl Write for Input {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // Enter in the Windows terminal input stream is CR, including when
-        // the caller supplied a CRLF pair.
-        let mut data = Vec::with_capacity(buf.len());
-        for (i, &byte) in buf.iter().enumerate() {
-            if byte == b'\n' {
-                if i == 0 || buf[i - 1] != b'\r' {
-                    data.push(b'\r');
-                }
-            } else {
-                data.push(byte);
-            }
-        }
-        self.0.write_all(&data)?;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
 }
 
 pub(super) struct Child(OwnedHandle);
@@ -250,26 +112,14 @@ pub(super) fn spawn(
     let mut line = command_line(program, cmd.get_args())?;
     let env = environment(cmd, inherit.then(std::env::vars_os).into_iter().flatten())?;
     let cwd = cmd.get_current_dir().map(|p| wide(p.as_os_str()));
-    let master = Master::new(size)?;
+    let master = Master::new(size.cols, size.rows)?;
     let mut attrs = Attributes::new(1)?;
-    // SAFETY: the pseudoconsole stays open through CreateProcess, and its
-    // attribute takes the value itself, not a pointer to the handle.
-    unsafe {
-        attrs.update(
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            master.console as _,
-            size_of::<HPCON>(),
-        )?;
-    }
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    // As in portable-pty, invalidate all three explicit streams. Otherwise
-    // Windows can substitute the resident Core's redirected standard handles
-    // for the pseudoconsole even with bInheritHandles set to FALSE.
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
-    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    // SAFETY: attrs drops before master. No handle inheritance or new console.
+    unsafe {
+        master.bind(&mut attrs, &mut startup)?;
+    }
     startup.lpAttributeList = attrs.as_ptr();
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: all UTF-16 buffers are terminated and live. No ordinary

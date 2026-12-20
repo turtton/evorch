@@ -476,9 +476,9 @@ impl Shell {
         // of later stdin must see the same complete script, including args.
         #[cfg(windows)]
         let command = {
-            if args.interactive && !matches!(args.sandbox_access, SandboxAccess::Unsandboxed) {
+            if args.interactive && matches!(args.sandbox_access, SandboxAccess::Network) {
                 return Err(ToolError::InvalidArgs {
-                    detail: "Windows PTY isolation is unavailable".into(),
+                    detail: "Network-only terminal access is unavailable on Windows".into(),
                 });
             }
             if command.contains('\0') {

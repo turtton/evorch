@@ -2,7 +2,7 @@
 mod group;
 mod session;
 pub(crate) mod suspended;
-pub(crate) use session::PipeSession;
+pub(crate) use session::JobSession;
 pub use session::{Pipes, Retired};
 mod resolver;
 pub use group::{Pid, ProcessGroup, has_exited, wait_for_exit};

@@ -1,4 +1,4 @@
-//! Pipe and Job ownership across the suspended-to-running transition.
+//! Process and Job ownership across the suspended-to-running transition.
 use super::{ProcessGroup, suspended::Suspended};
 use crate::denied;
 use std::{
@@ -30,14 +30,14 @@ enum State {
 }
 
 #[derive(Default)]
-pub(crate) struct PipeSession {
+pub(crate) struct JobSession {
     process: Option<Suspended>,
     consumer: Option<Suspended>,
     control: Option<ProcessGroup>,
     state: State,
 }
 
-impl PipeSession {
+impl JobSession {
     pub(crate) fn start(
         &mut self,
         create: impl FnOnce(&io::PipeReader, &io::PipeWriter, &io::PipeWriter) -> io::Result<Suspended>,
@@ -92,15 +92,33 @@ impl PipeSession {
         let (output, stdout) = io::pipe()?;
         let (error, stderr) = io::pipe()?;
         launch(self, &stdin, &stdout, &stderr)?;
-        let child = self.process.as_ref().ok_or_else(denied)?;
-        let group = ProcessGroup::from_job(child.process.as_handle(), child.job.try_clone()?)?;
-        self.control = Some(group.clone());
+        let group = self.control()?;
         Ok(Pipes {
             input,
             output,
             error,
             group,
         })
+    }
+
+    pub(crate) fn start_terminal(
+        &mut self,
+        create: impl FnOnce() -> io::Result<Suspended>,
+        verify: impl FnOnce(&Suspended) -> io::Result<()>,
+    ) -> io::Result<ProcessGroup> {
+        if self.process.is_some() {
+            return Err(denied());
+        }
+        let child = self.process.insert(create()?);
+        verify(child)?;
+        self.control()
+    }
+
+    fn control(&mut self) -> io::Result<ProcessGroup> {
+        let child = self.process.as_ref().ok_or_else(denied)?;
+        let group = ProcessGroup::from_job(child.process.as_handle(), child.job.try_clone()?)?;
+        self.control = Some(group.clone());
+        Ok(group)
     }
 
     /// The caller holds spawn admission through registration and resume.
@@ -168,7 +186,7 @@ impl PipeSession {
     }
 }
 
-impl Drop for PipeSession {
+impl Drop for JobSession {
     fn drop(&mut self) {
         if let Err(e) = self.finish() {
             eprintln!("could not retire Windows Job: {e}");

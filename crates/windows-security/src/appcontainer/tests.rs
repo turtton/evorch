@@ -5,6 +5,8 @@ mod controls;
 pub(super) mod fixture;
 #[path = "pipeline.rs"]
 mod pipeline;
+#[path = "terminal_tests.rs"]
+mod terminal;
 
 use process::{Program, Suspended};
 use profile::Profile;

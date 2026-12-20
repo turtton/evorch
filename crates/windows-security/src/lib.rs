@@ -6,6 +6,7 @@ pub mod installation;
 pub mod job;
 mod private_file;
 pub mod startup;
+pub mod terminal;
 pub use private_file::{create_file, publish, replace_private_if};
 mod executable;
 pub use executable::{

@@ -150,7 +150,7 @@ async fn pty_supervision_preserves_status_cancel_timeout_and_abandonment() {
         let worker = job.clone();
         let mut task = tokio::spawn(async move {
             run_pty(
-                &wrapped,
+                ShellLaunch::Command(wrapped),
                 &worker,
                 input,
                 cancel,
@@ -315,9 +315,11 @@ async fn pty_writer_drop_never_writes_eot_on_the_async_worker() {
     }
     let worker = std::thread::current().id();
     let (sent, received) = tokio::sync::oneshot::channel();
-    drop(super::process::PtyInputWriter::new(Box::new(Notice(Some(
-        sent,
-    )))));
+    let (_sender, input) = mpsc::channel(1);
+    drop(
+        super::process::PtyInputWriter::new(input, false, || Ok(Box::new(Notice(Some(sent)))))
+            .unwrap(),
+    );
     assert_ne!(received.await.unwrap(), worker);
 }
 
@@ -348,4 +350,68 @@ fn terminal_end_is_the_confirmed_process_exit() {
         error: None,
     });
     assert_eq!(unconfirmed.output_since(0).3, None);
+}
+
+#[test]
+fn two_blocking_threads_leave_synchronous_eof_and_interactive_input_live() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for synchronous in [true, false] {
+            let (mut job, input, cancel) = job();
+            let ledger = sandbox::SpawnLedger::new();
+            let owned = Arc::get_mut(&mut job).unwrap();
+            owned.synchronous = synchronous;
+            owned.ledger = Some(ledger.clone());
+            let wrapped = DirectSandbox::new_unchecked()
+                .wrap(CommandSpec {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        if synchronous {
+                            // UnixMasterWriter sends newline, then the terminal EOF.
+                            r#"read value && test -z "$value" && ! read extra"#
+                        } else {
+                            r#"read value && test "$value" = ready"#
+                        }
+                        .into(),
+                    ],
+                    cwd: None,
+                    extra_env: vec![],
+                })
+                .unwrap();
+            let (sent, received) = oneshot::channel();
+            if !synchronous {
+                job.input
+                    .send(Input {
+                        bytes: b"ready\n".to_vec(),
+                        close: false,
+                        result: sent,
+                    })
+                    .await
+                    .unwrap();
+            }
+            // A failure bound only. Success always depends on the child
+            // confirming EOF or the exact value from its terminal.
+            let result = run_pty(
+                ShellLaunch::Command(wrapped),
+                &job,
+                input,
+                cancel,
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.status, "completed", "synchronous={synchronous}");
+            assert_eq!(result.exit_code, Some(0));
+            if !synchronous {
+                received.await.unwrap().unwrap();
+            }
+            assert_eq!(ledger.child_stats().reaped, 1);
+        }
+    });
 }

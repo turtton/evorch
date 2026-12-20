@@ -1,18 +1,18 @@
 //! Exercise the production two-process supervisor with fixed programs.
 //! Neither process is authorized to launch the other.
 use super::*;
-use crate::job::{PipeSession, Pipes};
+use crate::job::{JobSession, Pipes};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 
 struct Pair {
-    owner: PipeSession,
+    owner: JobSession,
     pipes: Pipes,
     producer: OwnedHandle,
     consumer: OwnedHandle,
 }
 impl Pair {
     fn new(stage: &Stage, a: Program<'_>, b: Program<'_>) -> Self {
-        let mut owner = PipeSession::default();
+        let mut owner = JobSession::default();
         let mut handles = None;
         let pipes = owner
             .start_pipeline(
@@ -119,7 +119,7 @@ fn partial_launch_never_releases_a_suspended_producer() {
     let stage = fixture_with(&root.path().join("job"), profile.id);
     let shell = Shell::installed().unwrap();
     let script = r#"echo unapproved>"%EVORCH_SCRATCH%\marker""#;
-    let mut owner = PipeSession::default();
+    let mut owner = JobSession::default();
     let mut retained = None;
     let failed = owner.start_pipeline(
         |input, output, error| {

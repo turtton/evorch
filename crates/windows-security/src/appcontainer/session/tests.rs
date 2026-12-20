@@ -380,3 +380,15 @@ fn intermediate_output_larger_than_the_pipe_buffer_is_drained_while_running() {
     );
     f.clean();
 }
+
+#[test]
+fn terminal_refuses_a_pipeline_before_spawning() {
+    let f = Fixture::new();
+    let mut session = f.prepare("type data.txt | sort", &mut || Ok(())).unwrap();
+    assert!(
+        matches!(session.start_terminal(80,24),Err(e) if e.kind()==io::ErrorKind::InvalidInput)
+    );
+    assert!(session.resume().is_err());
+    session.retire().unwrap().cleanup.unwrap();
+    f.clean();
+}

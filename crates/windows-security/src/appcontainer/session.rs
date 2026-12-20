@@ -10,8 +10,11 @@ use super::{
 use crate::denied;
 use std::{io, path::Path, time::Duration};
 
-use crate::job::PipeSession;
 pub use crate::job::{Pipes, Retired};
+use crate::{
+    job::{JobSession, ProcessGroup},
+    terminal::Master,
+};
 
 struct Resources {
     profile: Profile,
@@ -40,7 +43,7 @@ impl Resources {
 
 pub struct Session {
     resources: Option<Resources>,
-    job: PipeSession,
+    job: JobSession,
     scratch_owner: Option<super::ScratchOwner>,
 }
 
@@ -72,7 +75,7 @@ impl Session {
                 project,
                 command,
             }),
-            job: PipeSession::default(),
+            job: JobSession::default(),
             scratch_owner: None,
         })
     }
@@ -117,6 +120,33 @@ impl Session {
                 Ok(())
             })
         }
+    }
+
+    /// A terminal replaces all three streams. A pipeline needs a
+    /// separate intermediate pipe and is never reinterpreted by cmd.
+    pub fn start_terminal(&mut self, cols: u16, rows: u16) -> io::Result<(ProcessGroup, Master)> {
+        let Some(Resources {
+            project, command, ..
+        }) = self.resources.as_ref()
+        else {
+            return Err(denied());
+        };
+        if command.last.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows pipelines require ordinary pipes",
+            ));
+        }
+        let stage = &project.stage;
+        let master = Master::new(cols, rows)?;
+        let group = self.job.start_terminal(
+            || Suspended::in_terminal(stage, command.first.program(), &master),
+            |child| {
+                self.scratch_owner = child.verify(stage)?;
+                Ok(())
+            },
+        )?;
+        Ok((group, master))
     }
 
     /// The caller holds spawn admission through registration and resume.

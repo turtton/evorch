@@ -182,6 +182,7 @@ Write-Output"#;
         "approved line"
     );
     isolated_pipes(&shell, &ledger, &project, &review).await;
+    isolated_terminals(&shell, &ledger, &review).await;
     let commands = review.0.lock().unwrap();
     let last = commands.len() - 1;
     assert!(commands[last - 2].starts_with("# Windows PowerShell -NoProfile (interactive ConPTY)"));
@@ -394,4 +395,80 @@ async fn cleanup_failure_retains_a_drainable_receipt(shell: &Shell) {
     );
     drop(pin);
     shell.drain_shell_jobs("").await.unwrap();
+}
+
+async fn isolated_terminals(shell: &Shell, ledger: &SpawnLedger, review: &Review) {
+    let approvals = review.0.lock().unwrap().len();
+    let calls = ledger.child_stats().registered;
+    let start = shell
+        .execute(json!({
+            "command":"set /p value=&&set value&&echo combined-error 1>&2",
+            "cwd":"日本語", "interactive":true,"yield_ms":0, "timeout_ms":30000
+        }))
+        .await
+        .unwrap();
+    let id = &start.detail.as_ref().unwrap()["shell_job"]["job_id"];
+    let sent = shell
+        .execute(json!({"action":"stdin","job_id":id, "input":"ready-terminal\n","yield_ms":0}))
+        .await
+        .unwrap();
+    assert!(!sent.is_error, "{}", sent.content);
+    let done = shell
+        .execute(json!({"action":"poll","job_id":id,"cursor":0,"yield_ms":20000}))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.detail.as_ref().unwrap()["shell_job"]["status"],
+        "completed",
+        "{}",
+        done.content
+    );
+    assert!(
+        done.content.contains("value=ready-terminal") && done.content.contains("combined-error"),
+        "{}",
+        done.content
+    );
+    // The closing keystroke must not tear down the console first.
+    let sync = shell
+        .execute(json!({"command":"echo terminal-sync","interactive":true,"timeout_ms":15000}))
+        .await
+        .unwrap();
+    assert!(
+        !sync.is_error && sync.content.contains("terminal-sync"),
+        "{}",
+        sync.content
+    );
+    let timed=shell.execute(json!({"command":"set /p value=", "interactive":true,"yield_ms":10000, "timeout_ms":1000})).await.unwrap();
+    assert_eq!(
+        timed.detail.as_ref().unwrap()["shell_job"]["status"],
+        "timed_out",
+        "{}",
+        timed.content
+    );
+    let blocked = shell
+        .execute(json!({"command":"set /p value=", "interactive":true,"yield_ms":0}))
+        .await
+        .unwrap();
+    let id = &blocked.detail.as_ref().unwrap()["shell_job"]["job_id"];
+    let stopped = shell
+        .execute(json!({"action":"stop","job_id":id,"yield_ms":10000}))
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped.detail.as_ref().unwrap()["shell_job"]["status"],
+        "cancelled",
+        "{}",
+        stopped.content
+    );
+    let before = ledger.child_stats().registered;
+    assert!(before >= calls + 2);
+    assert!(
+        shell
+            .execute(json!({"command":"dir | sort","interactive":true}))
+            .await
+            .is_err()
+    );
+    assert_eq!(ledger.child_stats().registered, before);
+    shell.drain_shell_jobs("").await.unwrap();
+    assert_eq!(review.0.lock().unwrap().len(), approvals);
 }

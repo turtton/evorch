@@ -21,6 +21,11 @@ type Master = Box<dyn portable_pty::MasterPty + Send>;
 
 pub struct OwnedPtyMaster(Master);
 impl OwnedPtyMaster {
+    #[cfg(windows)]
+    pub(crate) fn from_terminal(master: Master) -> Self {
+        Self(master)
+    }
+
     pub fn try_clone_reader(&self) -> io::Result<Box<dyn io::Read + Send>> {
         self.0.try_clone_reader().map_err(io::Error::other)
     }
@@ -28,6 +33,9 @@ impl OwnedPtyMaster {
         self.0.take_writer().map_err(io::Error::other)
     }
     pub fn resize(&self, size: portable_pty::PtySize) -> io::Result<()> {
+        #[cfg(windows)]
+        return self.0.resize(size.cols, size.rows);
+        #[cfg(unix)]
         self.0.resize(size).map_err(io::Error::other)
     }
 }

@@ -367,22 +367,19 @@ impl JobRegistry {
             let worker = Arc::clone(&job);
             // The registry owns cancellation; the task owns the process and reaping.
             admission.spawn_worker("shell-supervisor", async move {
-                let completion = match wrapped {
-                    ShellLaunch::Command(command) if interactive => {
-                        run_pty(&command, &worker, input_rx, cancel_rx, timeout, cpu).await
-                    }
-                    wrapped => {
-                        run_pipe(
-                            wrapped,
-                            pinned_env.as_ref(),
-                            &worker,
-                            input_rx,
-                            cancel_rx,
-                            timeout,
-                            cpu,
-                        )
-                        .await
-                    }
+                let completion = if interactive {
+                    run_pty(wrapped, &worker, input_rx, cancel_rx, timeout, cpu).await
+                } else {
+                    run_pipe(
+                        wrapped,
+                        pinned_env.as_ref(),
+                        &worker,
+                        input_rx,
+                        cancel_rx,
+                        timeout,
+                        cpu,
+                    )
+                    .await
                 };
                 match completion {
                     Ok(completion) => {

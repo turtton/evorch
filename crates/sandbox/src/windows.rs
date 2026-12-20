@@ -1,5 +1,5 @@
 //! Prepare an isolated command before handing it to the blocking owner.
-//! The generic command, network and PTY interfaces cannot carry this contract.
+//! The generic network and command interfaces cannot carry this contract.
 use crate::{
     CommandSpec, Sandbox, SandboxBoundary, SandboxError, SpawnLedger, WrappedCommand,
     exec::{ShellLaunch, ShellSpec},
@@ -38,6 +38,7 @@ pub struct IsolatedShell {
     ledger: Option<SpawnLedger>,
     cwd: PathBuf,
     command: windows_security::appcontainer::Invocation,
+    interactive: bool,
 }
 
 fn unavailable(detail: impl Into<String>) -> SandboxError {
@@ -128,9 +129,9 @@ impl Sandbox for WindowsSandbox {
     }
 
     fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
-        if spec.interactive || !spec.extra_env.is_empty() {
+        if !spec.extra_env.is_empty() {
             return Err(unavailable(
-                "Isolated Windows commands require ordinary pipes and a private environment",
+                "Isolated Windows commands require a private environment",
             ));
         }
         let command =
@@ -149,6 +150,7 @@ impl Sandbox for WindowsSandbox {
             ledger: self.ledger.clone(),
             cwd,
             command,
+            interactive: spec.interactive,
         }))
     }
 }

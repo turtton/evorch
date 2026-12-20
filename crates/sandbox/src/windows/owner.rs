@@ -4,7 +4,7 @@ use super::IsolatedShell;
 use crate::{
     ScratchRoot, SpawnLedger,
     ledger::{ChildEntry, ChildKind},
-    owned::OwnedGroup,
+    owned::{OwnedGroup, OwnedPtyMaster},
 };
 use std::{
     io,
@@ -23,13 +23,27 @@ use tokio::{
 };
 use windows_security::{
     appcontainer::Session,
-    job::{Pipes, Resolver, Retired},
+    job::{Pipes, ProcessGroup, Resolver, Retired},
 };
 
 // Each in-flight launch has one bounded disk snapshot, a profile and one
 // blocking owner. Bound this across runs too, including abandoned requests.
 static SLOTS: Semaphore = Semaphore::const_new(4);
-type Ready = oneshot::Sender<io::Result<Pipes>>;
+enum Streams {
+    Pipes(Pipes),
+    Terminal(ProcessGroup, OwnedPtyMaster),
+}
+
+impl Streams {
+    fn group(&self) -> &ProcessGroup {
+        match self {
+            Self::Pipes(pipes) => &pipes.group,
+            Self::Terminal(group, _) => group,
+        }
+    }
+}
+
+type Ready = oneshot::Sender<io::Result<Streams>>;
 type Done = oneshot::Sender<io::Result<ExitStatus>>;
 
 #[derive(Debug, thiserror::Error)]
@@ -143,17 +157,17 @@ impl Request {
                     if let Some(ready) = launch.ready {
                         let _ = ready.send(Err(outcome
                             .err()
-                            .unwrap_or_else(|| io::Error::other("missing Windows job pipes"))));
+                            .unwrap_or_else(|| io::Error::other("missing Windows job streams"))));
                     } else {
                         let _ = launch.done.send(outcome);
                     }
                 }
             });
         }
-        let pipes = pending
+        let streams = pending
             .await
             .map_err(|_| unconfirmed(io::Error::other("Windows process owner was lost")))??;
-        Child::attach(pipes, receipt, synchronous, stop).await
+        Child::attach(streams, receipt, synchronous, stop).await
     }
 }
 
@@ -192,6 +206,7 @@ impl Launch {
                 )?;
                 Running::Isolated(Box::new(Isolation {
                     workspace: shell.workspace,
+                    interactive: shell.interactive,
                     session,
                     staging: ManuallyDrop::new(staging),
                 }))
@@ -228,19 +243,24 @@ impl Launch {
         }
         let admission = self.ledger.admit()?;
         self.check()?;
-        let (kind, label, pipes) = match session {
+        let (kind, label, streams) = match session {
             Running::Isolated(active) => (
                 ChildKind::ShellJob,
                 "isolated-shell",
-                active.session.start()?,
+                if active.interactive {
+                    let (group, master) = active.session.start_terminal(80, 24)?;
+                    Streams::Terminal(group, OwnedPtyMaster::from_terminal(master))
+                } else {
+                    Streams::Pipes(active.session.start()?)
+                },
             ),
             Running::Resolver(host) => (
                 ChildKind::RestartResolver,
                 "restart-resolver",
-                host.start()?,
+                Streams::Pipes(host.start()?),
             ),
         };
-        *entry = admission.register_pty_group(kind, Some(label), &pipes.group);
+        *entry = admission.register_pty_group(kind, Some(label), streams.group());
         self.check()?;
         // Linearize cancellation against resuming the verified Job. The
         // watch guard never covers filesystem work or a wait for the child.
@@ -260,12 +280,13 @@ impl Launch {
         self.ready
             .take()
             .expect("only one launch per session")
-            .send(Ok(pipes))
+            .send(Ok(streams))
             .map_err(|_| io::ErrorKind::Interrupted.into())
     }
 }
 
 struct Isolation {
+    interactive: bool,
     workspace: Arc<super::Workspace>,
     session: Session,
     // Keep the lease through uncertain retirement and unwinding. A collector
@@ -319,11 +340,12 @@ fn confirm_retirement(
     }
 }
 
-/// The asynchronous half holds only pipes and a stop capability. The owner
+/// The asynchronous half holds only I/O and a stop capability. The owner
 /// keeps every resource needed to reap the process even if a task disappears.
 pub struct Child {
     group: OwnedGroup,
     stop: Arc<AtomicBool>,
+    terminal: Option<OwnedPtyMaster>,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
@@ -333,25 +355,32 @@ pub struct Child {
 
 impl Child {
     async fn attach(
-        pipes: Pipes,
+        streams: Streams,
         done: oneshot::Receiver<io::Result<ExitStatus>>,
         synchronous: bool,
         stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let Pipes {
-            group,
-            input,
-            output,
-            error,
-        } = pipes;
         let mut child = Self {
-            group: OwnedGroup::from_isolated(group),
+            group: OwnedGroup::from_isolated(streams.group().clone()),
             stop,
             done,
             outcome: None,
+            terminal: None,
             stdin: None,
             stdout: None,
             stderr: None,
+        };
+        let Pipes {
+            input,
+            output,
+            error,
+            ..
+        } = match streams {
+            Streams::Terminal(_, master) => {
+                child.terminal = Some(master);
+                return Ok(child);
+            }
+            Streams::Pipes(pipes) => pipes,
         };
         let setup = (|| {
             if !synchronous {
@@ -368,7 +397,7 @@ impl Child {
         Ok(child)
     }
 
-    /// After pipe delivery the owner sends a result only after retirement.
+    /// After I/O delivery the owner sends a result only after retirement.
     /// A cleanup failure can accompany a proven retirement. A lost owner,
     /// missing join or failed Job proof always carries Unconfirmed.
     pub fn retirement_confirmed(&self) -> bool {
@@ -382,6 +411,10 @@ impl Child {
     pub fn group(&self) -> &OwnedGroup {
         &self.group
     }
+    pub fn take_terminal(&mut self) -> Option<OwnedPtyMaster> {
+        self.terminal.take()
+    }
+
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.stdin.take()
     }
