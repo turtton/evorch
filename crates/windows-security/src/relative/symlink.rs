@@ -1,36 +1,12 @@
 //! Replay relative links only when the snapshot target's Windows type can be
 //! established without following any link or leaving the selected root.
-use super::{FILE_OPEN, FILE_READ_DATA, child, component, denied, identity, pin_parents};
+use super::{FILE_OPEN, FILE_READ_DATA, check_name, child, denied, identity, pin_parents};
 use std::{
     fs::File,
     io,
     os::windows::fs::{symlink_dir, symlink_file},
     path::Path,
 };
-
-fn check_name(name: &str) -> io::Result<()> {
-    component(Path::new(name))?;
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap()
-        .trim_end()
-        .to_ascii_uppercase();
-    let number = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"));
-    if matches!(
-        stem.as_str(),
-        "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || number.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
-        || name
-            .chars()
-            .any(|c| c.is_control() || "<>\"|?*".contains(c))
-    {
-        return Err(denied());
-    }
-    Ok(())
-}
 
 // FILE_READ_DATA (FILE_LIST_DIRECTORY for directories) makes this open
 // participate in Windows sharing checks. Attribute-only opens would allow

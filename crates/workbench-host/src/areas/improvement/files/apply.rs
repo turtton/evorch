@@ -1,6 +1,9 @@
 //! Writes a confirmed edit into one file without replacing bytes it did not read.
 //!
-//! The file's directory is reached from `/`, one element at a time and never through a link
+//! Windows pins the directory chain and validates the original bytes inside
+//! a single NTFS transaction. Without TxF the edit is refused.
+//!
+//! On Unix the file's directory is reached from `/`, one element at a time and never through a link
 //! (`sandbox::pinned`), so a link below the allowed root, or one that replaced the root or
 //! anything above it, is not followed. Every check and the write go through the descriptor of
 //! that directory. Just before the names are exchanged, and again right after, the directory is
@@ -37,9 +40,10 @@ fn read_regular(dir: &OwnedFd, name: &str) -> io::Result<Option<Seen>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    let identity = windows_security::identity(&file)?;
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= MAX_BYTES).then_some(Seen { bytes }))
+    Ok((bytes.len() as u64 <= MAX_BYTES).then_some(Seen { bytes, identity }))
 }
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
@@ -52,7 +56,6 @@ use sandbox::pinned::TargetSelection;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, fsync, openat, unlinkat};
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use rustix::fs::{RenameFlags, renameat_with};
-#[cfg(any(unix, test))]
 use storage::file_proposals::apply_edits;
 use storage::file_proposals::{FileEditRange, content_hash};
 
@@ -71,15 +74,19 @@ pub(super) enum Written {
     /// Another edit was saved while the result was being switched in. It is kept in the
     /// file of this name, beside the original, because it could not be put back with
     /// certainty.
+    #[cfg(unix)]
     Kept(String),
     /// The directory moved away from where it was reviewed after the names were exchanged,
     /// and the exchange could not be shown to be undone. The directory may hold the result in
     /// place of the file; it is neither a success nor a refusal.
+    #[cfg(unix)]
     Unresolved(String),
 }
 
 struct Seen {
     bytes: Vec<u8>,
+    #[cfg(windows)]
+    identity: (u64, u64),
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -218,14 +225,6 @@ pub(super) fn write_exact(
     edits: &[FileEditRange],
     hooks: Hooks<'_>,
 ) -> io::Result<Written> {
-    // Windows has no atomic two-name exchange. Keep the same refusal as
-    // Unix filesystems without RENAME_EXCHANGE, preserving concurrent edits.
-    #[cfg(windows)]
-    {
-        let _ = (anchor, relative, token, base_hash, after_hash, edits, hooks);
-        Ok(Written::Unsupported)
-    }
-    #[cfg(unix)]
     write_with(
         anchor,
         relative,
@@ -234,12 +233,12 @@ pub(super) fn write_exact(
         after_hash,
         edits,
         hooks,
+        #[cfg(unix)]
         &exchange_names,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(unix)]
 fn write_with(
     anchor: &Path,
     relative: &Path,
@@ -248,7 +247,7 @@ fn write_with(
     after_hash: &str,
     edits: &[FileEditRange],
     hooks: Hooks<'_>,
-    exchange: Exchange<'_>,
+    #[cfg(unix)] exchange: Exchange<'_>,
 ) -> io::Result<Written> {
     let Some((dir, name)) = open_parent(anchor, relative)? else {
         return Ok(Written::Stale(
@@ -271,69 +270,101 @@ fn write_with(
         return Ok(Written::Stale("the edits do not give the previewed result"));
     }
 
-    let temp = format!(".{name}.evorch-{token}.tmp");
-    let created = openat(
-        &dir,
-        temp.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )?;
-    // Set once the names were exchanged: from then on the temporary name may hold a file that
-    // is not ours, and only `switch` decides whether it may be removed.
-    let exchanged = Cell::new(false);
-    let outcome = (|| -> io::Result<Written> {
-        fchmod(&created, Mode::from_raw_mode((first.mode & 0o7777) as _))?;
-        let mut file = std::fs::File::from(created);
-        file.write_all(after.as_bytes())?;
-        file.flush()?;
-        fsync(&file)?;
-        drop(file);
-        if let Some(hook) = hooks.before_check {
-            hook();
-        }
-        // Last look at the name: someone else may have written to it meanwhile.
-        match read_regular(&dir, &name)? {
-            Some(now)
-                if content_hash(&now.bytes) == base_hash
-                    && (now.device, now.inode) == (first.device, first.inode) => {}
-            _ => {
-                return Ok(Written::Stale(
-                    "the file changed while it was being written",
-                ));
-            }
-        }
-        if let Some(hook) = hooks.after_check {
-            hook();
-        }
-        if let Some(hook) = hooks.before_exchange {
-            hook();
-        }
-        switch(
-            &dir,
-            &temp,
-            &name,
-            &|| parent_is_in_place(&dir, anchor, relative).unwrap_or(false),
-            (base_hash, after_hash),
-            exchange,
-            &exchanged,
-            hooks.after_exchange,
-        )
-    })();
-    if !exchanged.get() {
-        // Nothing was exchanged: the temporary name holds only the result we built.
-        let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
-    }
-    if matches!(outcome, Ok(Written::Done))
-        && let Ok(directory) = openat(
-            &dir,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
+    #[cfg(windows)]
     {
-        let _ = fsync(&directory);
+        use windows_security::relative::{Update, replace_if_unchanged};
+        let _ = token;
+        for hook in [hooks.before_check, hooks.after_check, hooks.before_exchange]
+            .into_iter()
+            .flatten()
+        {
+            hook();
+        }
+        match replace_if_unchanged(
+            &anchor.join(relative),
+            &dir,
+            first.identity,
+            &first.bytes,
+            after.as_bytes(),
+        )? {
+            Update::Committed => {
+                if let Some(hook) = hooks.after_exchange {
+                    hook();
+                }
+                Ok(Written::Done)
+            }
+            Update::Changed => Ok(Written::Stale(
+                "the file changed while it was being written",
+            )),
+            Update::Unsupported => Ok(Written::Unsupported),
+        }
     }
-    outcome
+    #[cfg(unix)]
+    {
+        let temp = format!(".{name}.evorch-{token}.tmp");
+        let created = openat(
+            &dir,
+            temp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
+        // Set once the names were exchanged: from then on the temporary name may hold a file that
+        // is not ours, and only `switch` decides whether it may be removed.
+        let exchanged = Cell::new(false);
+        let outcome = (|| -> io::Result<Written> {
+            fchmod(&created, Mode::from_raw_mode((first.mode & 0o7777) as _))?;
+            let mut file = std::fs::File::from(created);
+            file.write_all(after.as_bytes())?;
+            file.flush()?;
+            fsync(&file)?;
+            drop(file);
+            if let Some(hook) = hooks.before_check {
+                hook();
+            }
+            // Last look at the name: someone else may have written to it meanwhile.
+            match read_regular(&dir, &name)? {
+                Some(now)
+                    if content_hash(&now.bytes) == base_hash
+                        && (now.device, now.inode) == (first.device, first.inode) => {}
+                _ => {
+                    return Ok(Written::Stale(
+                        "the file changed while it was being written",
+                    ));
+                }
+            }
+            if let Some(hook) = hooks.after_check {
+                hook();
+            }
+            if let Some(hook) = hooks.before_exchange {
+                hook();
+            }
+            switch(
+                &dir,
+                &temp,
+                &name,
+                &|| parent_is_in_place(&dir, anchor, relative).unwrap_or(false),
+                (base_hash, after_hash),
+                exchange,
+                &exchanged,
+                hooks.after_exchange,
+            )
+        })();
+        if !exchanged.get() {
+            // Nothing was exchanged: the temporary name holds only the result we built.
+            let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
+        }
+        if matches!(outcome, Ok(Written::Done))
+            && let Ok(directory) = openat(
+                &dir,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        {
+            let _ = fsync(&directory);
+        }
+        outcome
+    }
 }
 
 /// Exchanges the result with the file and inspects what was there. The directory is looked for
@@ -421,7 +452,7 @@ fn switch(
     Ok(Written::Kept(temp.to_owned()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use storage::file_proposals::FileEditRange;

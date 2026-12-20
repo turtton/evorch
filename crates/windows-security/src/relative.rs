@@ -297,6 +297,32 @@ pub fn create_directory(dir: &File, name: &Path) -> io::Result<File> {
     child(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE, FILE_CREATE)
 }
 
+fn check_name(name: &str) -> io::Result<()> {
+    component(Path::new(name))?;
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    let number = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    if matches!(
+        stem.as_str(),
+        "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || number.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>\"|?*".contains(c))
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+mod transaction;
+pub use transaction::{Update, replace_if_unchanged};
 mod symlink;
 pub use symlink::create_local_symlink;
 

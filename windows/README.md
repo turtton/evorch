@@ -81,7 +81,9 @@ cargo build --locked --release -p evorch-renderer --lib
   parent accessible. Unmarked roots, reparse points and ambiguous entries
   are retained. Scans inspect up to 65,536 base entries, with limits of
   8,192 entries per directory and 65,536 entries per managed tree.
-* Atomic exchange of improvement proposals still needs a Windows
-  implementation. Use a local project on a drive path.
+* Applying a confirmed file improvement requires a local fixed NTFS
+  drive with Transactional NTFS (TxF) available. Microsoft has deprecated
+  TxF. Unsupported volumes or conflicts with open editors can prevent
+  an apply. The app never retries with a nontransactional write.
 * The Windows artifact is unsigned. Native CEF display, provider sign-in
   and full interactive sessions require additional verification.
