@@ -247,12 +247,12 @@ impl ToolExecutor {
                 ResolvedRegions::single(&root, PathAccess::ReadWrite),
             )));
         }
-        let Some(regions) = self
+        let Some(snapshot) = self
             .file_boundary
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .map(|boundary| boundary.regions())
+            .as_ref()
+            .map(SandboxBoundary::snapshot)
         else {
             return Ok(FileScope::Unrestricted);
         };
@@ -261,9 +261,9 @@ impl ToolExecutor {
         // An unresolvable path never reaches a reviewer: the approval could not
         // be bound to a location that does not exist yet as one.
         let resolved = resolve_targets(targets).map_err(|path| deny(unresolvable_denial(&path)))?;
-        // Each region is resolved once for this call: every target below, and
-        // any location a tool judges later, is selected from the same roots.
-        let regions = ResolvedRegions::resolve(&regions);
+        // The snapshot resolved each region once for this call: every target
+        // below, and any location a tool judges later, is selected from its roots.
+        let regions = ResolvedRegions::from_snapshot(&snapshot);
         let mut outside = Vec::new();
         let mut violation = None;
         let mut bound = Vec::with_capacity(resolved.len());
@@ -383,18 +383,18 @@ impl ToolExecutor {
         {
             return Err("benchmark tool access must stay inside the recorded workspace".into());
         }
-        let Some(regions) = self
+        let Some(snapshot) = self
             .file_boundary
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(SandboxBoundary::regions)
+            .map(SandboxBoundary::snapshot)
         else {
             return Ok(FileScope::Unrestricted);
         };
         let targets = self.file_boundary_targets(name, args)?;
         let resolved = resolve_targets(targets).map_err(|path| unresolvable_denial(&path))?;
-        let regions = ResolvedRegions::resolve(&regions);
+        let regions = ResolvedRegions::from_snapshot(&snapshot);
         let mut bound = Vec::with_capacity(resolved.len());
         for (path, _, entry, location) in resolved {
             let selection = regions
@@ -421,19 +421,19 @@ impl ToolExecutor {
         request: &UploadRequest,
         reviewed: Option<&[PathBuf]>,
     ) -> Result<FileScope, String> {
-        let Some(regions) = self
+        let Some(snapshot) = self
             .file_boundary
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(SandboxBoundary::regions)
+            .map(SandboxBoundary::snapshot)
         else {
             return Err(
                 "browser_upload_file needs the run's sandbox boundary, and this run has none"
                     .into(),
             );
         };
-        let regions = ResolvedRegions::resolve(&regions);
+        let regions = ResolvedRegions::from_snapshot(&snapshot);
         let mut targets = Vec::with_capacity(request.paths.len());
         for (index, path) in request.paths.iter().map(Path::new).enumerate() {
             let location = if let Some(reviewed) = reviewed {
@@ -929,12 +929,18 @@ mod apply_patch_tests {
 
 #[cfg(all(test, unix))]
 mod allowed_identity_compatibility_tests {
-    use sandbox::{BoundaryRegion, region_access};
+    use sandbox::BoundaryRegion;
+
+    fn region_access(regions: &[BoundaryRegion], path: &std::path::Path) -> Option<PathAccess> {
+        ResolvedRegions::resolve(regions)
+            .select(path)
+            .and_then(|selection| selection.access())
+    }
 
     use super::*;
 
-    // Existing allowed directories remain live path grants in this PR. Unlike
-    // thread RO roots, region_access follows a replaced allowed root on every use.
+    // Allowed directories remain live path grants: unlike thread RO roots, each
+    // new resolution (one per call) follows a replaced allowed root.
     #[test]
     fn project_allowed_root_still_follows_a_replacement_symlink() {
         let temp = tempfile::tempdir().unwrap();
@@ -944,6 +950,7 @@ mod allowed_identity_compatibility_tests {
         std::fs::create_dir(&other).unwrap();
         let regions = vec![BoundaryRegion {
             identity: None,
+            fixed_root: false,
             path: allowed.clone(),
             access: PathAccess::ReadWrite,
         }];

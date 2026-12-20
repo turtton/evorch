@@ -34,6 +34,7 @@ fn region(path: &Path, access: PathAccess) -> BoundaryRegion {
         path: path.to_owned(),
         access,
         identity: None,
+        fixed_root: false,
     }
 }
 
