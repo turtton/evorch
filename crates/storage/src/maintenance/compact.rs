@@ -381,7 +381,9 @@ fn backup_database(conn: &Connection, path: &Path) -> Result<(), StorageError> {
     )?;
     let backup = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     integrity_check(&backup)?;
-    offline::sync_backup(path).map_err(|error| StorageError::Io(error.to_string()))?;
+    offline::open_backup_for_sync(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| StorageError::Io(error.to_string()))?;
     Ok(())
 }
 

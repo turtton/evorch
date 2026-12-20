@@ -555,7 +555,9 @@ pub fn strip_task_progress_cursor(
         if integrity != "ok" {
             return Err(invalid("backup integrity check failed; source unchanged"));
         }
-        sync_backup(&backup).map_err(|error| StorageError::Io(error.to_string()))?;
+        open_backup_for_sync(&backup)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| StorageError::Io(error.to_string()))?;
         summary.backup = Some(backup);
     }
     let through: i64 = conn.query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |row| {
@@ -652,9 +654,9 @@ pub(super) fn create_backup(path: &Path) -> std::io::Result<File> {
     }
 }
 
-pub(super) fn sync_backup(path: &Path) -> std::io::Result<()> {
+pub(super) fn open_backup_for_sync(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
-    let file = {
+    {
         // FlushFileBuffers requires write access. Recheck the backup before flushing.
         use windows_sys::Win32::Storage::FileSystem::*;
         windows_security::create_file(
@@ -662,11 +664,10 @@ pub(super) fn sync_backup(path: &Path) -> std::io::Result<()> {
             FILE_GENERIC_READ | FILE_GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             OPEN_EXISTING,
-        )?
-    };
+        )
+    }
     #[cfg(not(windows))]
-    let file = File::open(path)?;
-    file.sync_all()
+    File::open(path)
 }
 
 /// Free bytes for an unprivileged writer on the volume of `path`.
