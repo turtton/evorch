@@ -200,6 +200,45 @@ fn reversible_measurement_matches_git_for_both_object_formats() {
 }
 
 #[test]
+fn primary_checkout_ignores_secondary_worktree_pointers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("primary");
+    let other = temp.path().join("other");
+    fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| git(&root, args, &[]);
+    run(&["init", "--template=", "--initial-branch=main"]);
+    run(&["config", "core.filemode", "false"]);
+    run(&["config", "core.autocrlf", "false"]);
+    fs::write(root.join("data"), b"before\n").unwrap();
+    run(&["add", "data"]);
+    run(&["commit", "-qm", "base"]);
+    run(&["worktree", "add", "--detach", "../other"]);
+    fs::write(root.join("data"), b"primary\n").unwrap();
+    fs::write(other.join("data"), b"secondary\n").unwrap();
+    let expected = git_bytes(&root, &["diff"], &[]);
+    let status = crate::git_status::Options::parse("status -s").unwrap();
+    let expect_status = git_bytes(&root, &["status", "-s"], &[]);
+    assert!(!expected.is_empty());
+    let check = || {
+        assert_eq!(query(&root, Query::Diff(None)).unwrap(), expected);
+        assert_eq!(
+            query(&root, Query::Status(status, ".")).unwrap(),
+            expect_status
+        );
+        assert_eq!(query(&root, Query::ListFiles(".")).unwrap(), b"data\n");
+    };
+    check();
+    assert!(query(&other, Query::Diff(None)).is_err());
+    assert!(query(&other, Query::ListFiles(".")).is_err());
+    // The snapshot still describes the main checkout if the external
+    // worktree vanished. A redirect at its own root remains forbidden.
+    fs::rename(&other, temp.path().join("moved")).unwrap();
+    check();
+    fs::write(root.join(".git/commondir"), b"../outside\n").unwrap();
+    assert!(query(&root, Query::Diff(None)).is_err());
+}
+
+#[test]
 fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
     for format in ["sha1", "sha256"] {
         let tmp = tempfile::tempdir().unwrap();

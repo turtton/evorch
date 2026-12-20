@@ -335,7 +335,8 @@ for diagnosis and use a new output directory.
   diff programs. Set `cwd` inside the selected project. The optional
   `path` is a literal file or subtree relative to that directory. A
   checkout needs its own `.git` directory and a regular v2, v3 or v4 SHA-1
-  or SHA-256 index. Linked worktrees, sparse indexes, submodules, external objects,
+  or SHA-256 index. The primary checkout can own other worktrees. Secondary
+  checkouts with a `.git` file, sparse indexes, submodules, external objects,
   attribute filters and merge conflicts are unsupported. An unchanged,
   tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
   `eol=lf`, `eol=crlf` and explicit `!text` and `!eol` resets. For example,

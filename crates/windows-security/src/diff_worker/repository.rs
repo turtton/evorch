@@ -19,10 +19,15 @@ pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn layout(git: &Path) -> io::Result<()> {
+    // A primary checkout may own other worktrees. Its own index, HEAD
+    // and objects stay local. Never open the links recorded in worktrees/
+    // or resolve a .git file in a secondary checkout.
+    if !git.is_dir() {
+        return Err(unsupported());
+    }
     for entry in [
         "commondir",
         "gitdir",
-        "worktrees",
         "config.worktree",
         "index.lock",
         "info/sparse-checkout",

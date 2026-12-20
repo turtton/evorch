@@ -104,7 +104,9 @@ pub(super) fn run(root: &Path, baseline: Baseline) -> io::Result<Vec<u8>> {
     let origin = git.join(ORIGIN_DIR);
     for dir in [&git, &origin] {
         repository::layout(dir)?;
-        if !dir.join("refs").is_dir()
+        // Replay always uses a fresh, independent clone and origin.
+        if dir.join("worktrees").try_exists()?
+            || !dir.join("refs").is_dir()
             || !dir.join("objects").is_dir()
             || !dir.join("HEAD").is_file()
         {
