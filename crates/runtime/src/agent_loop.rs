@@ -872,7 +872,7 @@ pub(crate) async fn run_agent(
         let mut video_sandbox: Option<Arc<dyn sandbox::Sandbox>> = None;
         if let Some(root) = sandbox_root.clone() {
             let executor = if benchmark_mode {
-                let ledger = state.runtime().and_then(|runtime| runtime.spawn_ledger());
+                let ledger = state.runtime().as_ref().and_then(crate::AgentRuntime::spawn_ledger);
                 crate::runtime::benchmark_executor(Arc::clone(&state.shared.bus), root, ledger).await
             } else {
                 if state.task.config.purpose.setup_binding().is_none() {

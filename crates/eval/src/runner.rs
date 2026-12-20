@@ -193,6 +193,20 @@ impl Context {
     }
 }
 
+/// Resolve the commit identity once, on the same blocking worker that
+/// prepares the configuration probe. All replay arms reuse that identity.
+async fn prepare_probe(
+    thread: OriginalThread,
+) -> Result<(OriginalThread, pins::Probe, CommitIdentity), EvalError> {
+    tokio::task::spawn_blocking(move || {
+        let identity = CommitIdentity::from_host(&thread.source_toplevel);
+        let probe = pins::Probe::with_identity(&thread, &identity).map_err(EvalError::Usage)?;
+        Ok((thread, probe, identity))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Replay the thread `repeat` times under the user's configuration and then,
 /// with a candidate overlay, `repeat` times under the candidate, writing every
 /// result below the output directory. `on_run` sees each replay as it ends.
@@ -271,14 +285,7 @@ pub async fn run_with_cleanup(
     let (baseline_overlay, candidate_overlay) = pins::compose(common.as_ref(), candidate.as_ref());
     // Everything below that can refuse the comparison runs before any
     // preflight or replay, so a refused evaluation makes no provider request.
-    let (thread, probe, identity) = tokio::task::spawn_blocking(move || {
-        let identity = CommitIdentity::from_host(&thread.source_toplevel);
-        let probe = pins::Probe::with_identity(&thread, &identity);
-        (thread, probe, identity)
-    })
-    .await
-    .map_err(std::io::Error::other)?;
-    let probe = probe.map_err(EvalError::Usage)?;
+    let (thread, probe, identity) = prepare_probe(thread).await?;
     let project = Some(probe.project_dir.as_path());
     let baseline_config = load_config(
         user_config_dir.as_deref(),
