@@ -19,6 +19,7 @@ thiserror.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+dunce = "1"
 tokio = { workspace = true, features = ["net", "sync"] }
 windows-security = { path = "../windows-security" }
 windows-sys = { version = "0.61", features = [
@@ -36,6 +37,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+rusqlite.workspace = true
 tokio = { workspace = true, features = ["rt", "io-util", "time"] }
 
 # This test re-enters its own executable with the real handoff arguments.

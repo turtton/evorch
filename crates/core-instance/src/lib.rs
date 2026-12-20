@@ -163,13 +163,11 @@ impl ConfigIdentity {
 
     fn existing(config: &Path) -> io::Result<Self> {
         #[cfg(windows)]
-        let (config, directory) = windows::existing_config(config)?;
+        let (config, directory, identity) = windows::existing_config(config)?;
         #[cfg(unix)]
         let config = existing_config(config)?;
         #[cfg(unix)]
         let identity = format!("{:x}", Sha256::digest(config.as_os_str().as_bytes()));
-        #[cfg(windows)]
-        let identity = windows::identity(&config);
         Ok(Self {
             config,
             identity,
@@ -179,6 +177,22 @@ impl ConfigIdentity {
     }
     pub fn config_dir(&self) -> &Path {
         &self.config
+    }
+
+    /// Check a successor's options against the original directory before
+    /// opening storage. Callers must then use this identity's path spelling.
+    pub fn revalidate_directory(&self, path: &Path) -> io::Result<()> {
+        let actual = Self::existing(path)?;
+        if actual.config != self.config || actual.identity != self.identity {
+            return Err(unsafe_path());
+        }
+        #[cfg(windows)]
+        if windows_security::identity(&*actual._directory)?
+            != windows_security::identity(&*self._directory)?
+        {
+            return Err(unsafe_path());
+        }
+        Ok(())
     }
     pub fn identity(&self) -> &str {
         &self.identity

@@ -218,18 +218,21 @@ impl PlannedBoot {
     /// and deliberately omits ordinary startup maintenance.
     pub async fn open_storage(
         &mut self,
-        options: BootstrapOptions,
+        mut options: BootstrapOptions,
         inbox: &ShutdownInbox,
     ) -> PlannedStorage {
         if self.guard.watch_shutdown(inbox).is_err() {
             self.fail(BootFailure::BeforeAdopt, None);
         }
         self.observe_signals(inbox, None);
-        if std::fs::canonicalize(&options.config_dir).ok().as_deref()
-            != Some(self.config.config_dir())
+        if self
+            .config
+            .revalidate_directory(&options.config_dir)
+            .is_err()
         {
             self.fail(BootFailure::BeforeAdopt, None);
         }
+        options.config_dir = self.config.config_dir().to_owned();
         let stage = match PlannedStorage::open_with_lease_wait(
             options,
             Duration::from_secs(core_instance::handoff::boot::BOOT_TIMEOUT_SECS),

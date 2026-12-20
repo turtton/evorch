@@ -42,7 +42,11 @@ mod windows {
                 return;
             }
             let entry = result.unwrap();
-            let config = ConfigIdentity::new(&root.join("config")).unwrap();
+            let path = root.join("config");
+            let canonical = path.canonicalize().unwrap();
+            let config = ConfigIdentity::new(&canonical).unwrap();
+            config.revalidate_directory(&path).unwrap();
+            config.revalidate_directory(&canonical).unwrap();
             let (instance, proof) = Instance::adopt_handoff(&config, &root, entry).unwrap();
             assert_eq!(proof.config_identity(), config.identity());
             assert_eq!(proof.successor_epoch(), 42);

@@ -50,17 +50,30 @@ pub(super) fn create_config(path: &Path) -> io::Result<()> {
     ensure_private(path)
 }
 
-pub(super) fn existing_config(config: &Path) -> io::Result<(PathBuf, File)> {
+pub(super) fn existing_config(config: &Path) -> io::Result<(PathBuf, File, String)> {
     let directory = open_private(config)?;
-    let path = config.canonicalize()?;
-    if windows_security::identity(&directory)? != windows_security::identity(&open_private(&path)?)?
+    let canonical = config.canonicalize()?;
+    let pinned = windows_security::identity(&directory)?;
+    if pinned != windows_security::identity(&open_private(&canonical)?)? {
+        return Err(unsafe_path());
+    }
+    // Keep the canonical digest used by existing launchers, lock records and
+    // recovery. SQLite's Win32 VFS treats every leading double backslash as
+    // UNC, even a local verbatim drive path. Its shared UNC lock handle can
+    // leave FULL checkpoints busy after concurrent readers finish. Use a
+    // conventional drive name only if it round-trips to the same private dir.
+    let identity = identity(&canonical);
+    let path = dunce::simplified(&canonical);
+    if path != canonical
+        && (windows_security::identity(&open_private(path)?)? != pinned
+            || path.canonicalize()? != canonical)
     {
         return Err(unsafe_path());
     }
-    Ok((path, directory))
+    Ok((path.to_owned(), directory, identity))
 }
 
-pub(super) fn identity(config: &Path) -> String {
+fn identity(config: &Path) -> String {
     let bytes: Vec<_> = config
         .as_os_str()
         .encode_wide()
@@ -383,6 +396,9 @@ pub fn process_exists(pid: u32) -> bool {
             || status == STILL_ACTIVE as u32
     }
 }
+
+#[cfg(test)]
+mod wal;
 
 #[cfg(test)]
 mod tests {
