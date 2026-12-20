@@ -46,7 +46,7 @@ pub enum ConnectError {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("core transport: {0}")]
-    Transport(String),
+    Transport(#[source] TransportError),
 }
 
 /// Try once: the discovery record's socket first, then the standard one.

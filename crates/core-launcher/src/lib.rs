@@ -31,6 +31,49 @@ use workbench_protocol::{
     ids::CoreIdentity,
 };
 
+/// Keep the original handshake error available to callers and diagnostics.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaunchDetail {
+    Message(String),
+    Client(Box<ClientError>),
+}
+
+impl std::fmt::Display for LaunchDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(message) => f.write_str(message),
+            Self::Client(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LaunchDetail {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Message(_) => None,
+            Self::Client(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+impl From<String> for LaunchDetail {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for LaunchDetail {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
+impl From<ClientError> for LaunchDetail {
+    fn from(error: ClientError) -> Self {
+        Self::Client(Box::new(error))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
     #[error(transparent)]
@@ -46,11 +89,12 @@ pub enum LaunchError {
         "the running core cannot be used by this client ({detail}); the running core was NOT stopped. {advice}"
     )]
     Incompatible {
-        detail: String,
+        #[source]
+        detail: LaunchDetail,
         advice: &'static str,
     },
     #[error("core readiness/handshake rejected: {0}")]
-    Readiness(String),
+    Readiness(#[source] LaunchDetail),
     #[error("core exited before ready: {0}")]
     Exited(std::process::ExitStatus),
     #[error("core not ready before diagnostic deadline; no lock was stolen and no core was killed")]
@@ -284,8 +328,8 @@ impl Launcher {
             let Some((transport, peer_pid)) =
                 open_endpoint(&socket).await.map_err(|err| match err {
                     diagnostics::connect::ConnectError::Io(err) => LaunchError::Io(err),
-                    diagnostics::connect::ConnectError::Transport(msg) => {
-                        LaunchError::Readiness(msg)
+                    diagnostics::connect::ConnectError::Transport(error) => {
+                        LaunchError::Readiness(ClientError::Transport(error).into())
                     }
                 })?
             else {
@@ -307,7 +351,7 @@ impl Launcher {
                     ) =>
                 {
                     return Err(LaunchError::Incompatible {
-                        detail: format!("{:?}: {}", r.reason, r.message),
+                        detail: format!("{:?}: {}", r.reason, r.message).into(),
                         advice: match r.recommended_action {
                             RecommendedAction::UpgradeClient => {
                                 "Update this client to the core's version."
@@ -321,11 +365,11 @@ impl Launcher {
                 }
                 Err(e @ ClientError::UnsupportedCapability(_)) => {
                     return Err(LaunchError::Incompatible {
-                        detail: e.to_string(),
+                        detail: e.into(),
                         advice: "Use a client of the same build as the core.",
                     });
                 }
-                Err(e) => return Err(LaunchError::Readiness(e.to_string())),
+                Err(e) => return Err(LaunchError::Readiness(e.into())),
             };
             // Version, identity and required capabilities are checked by the wire
             // client. A saved epoch must also agree with the live hello.
@@ -545,7 +589,7 @@ async fn open_endpoint(
     let transport = match UnixTransport::connect(socket).await {
         Ok(t) => t,
         Err(TransportError::Disconnected) => return Ok(None),
-        Err(e) => return Err(diagnostics::connect::ConnectError::Transport(e.to_string())),
+        Err(e) => return Err(diagnostics::connect::ConnectError::Transport(e)),
     };
     #[cfg(unix)]
     let peer_pid = transport.peer_pid();
@@ -564,4 +608,23 @@ async fn open_endpoint(
         Err(e) => return Err(e.into()),
     };
     Ok(Some((transport, peer_pid)))
+}
+
+#[cfg(test)]
+mod launch_detail_tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn readiness_preserves_the_typed_client_cause() {
+        let cause = ClientError::Transport(TransportError::QueueFull);
+        let failure = LaunchError::Readiness(cause.clone().into());
+        assert_eq!(
+            failure
+                .source()
+                .and_then(Error::source)
+                .and_then(|error| error.downcast_ref::<ClientError>()),
+            Some(&cause)
+        );
+    }
 }

@@ -451,7 +451,7 @@ async fn connect_existing_only(launcher: &Launcher) -> Result<WorkbenchClient, L
             Probe::NoCore => {
                 return Err(LaunchError::Readiness(format!(
                     "no core of this configuration is running, and {NO_START_ENV}=1 forbids starting one"
-                )));
+                ).into()));
             }
             Probe::EpochMismatch { .. } => match waits.next() {
                 Some(wait) => tokio::time::sleep(*wait).await,
@@ -1163,7 +1163,7 @@ mod tests {
                 reason: String::new(),
             })),
             CliError::from_launch(LaunchError::Incompatible {
-                detail: String::new(),
+                detail: String::new().into(),
                 advice: "",
             }),
             CliError::Refused(String::new()),
