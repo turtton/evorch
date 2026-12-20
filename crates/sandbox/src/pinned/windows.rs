@@ -1,8 +1,6 @@
 //! NT handle-relative operations for the shared region walk.
 use super::*;
-use std::os::windows::io::AsRawHandle;
 use windows_security::relative;
-use windows_sys::Win32::Storage::FileSystem::*;
 
 fn child(name: &OsStr) -> io::Result<&Path> {
     let path = Path::new(name);
@@ -138,27 +136,9 @@ pub(crate) use windows_security::relative::enumerate_from_start;
 pub fn stat_fd_meta(fd: &File) -> io::Result<ChildMeta> {
     let (dev, ino) = windows_security::identity(fd)?;
     let metadata = fd.metadata()?;
-    let mut info = FILE_BASIC_INFO::default();
-    // SAFETY: a live handle and writable storage matching the selected class.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            fd.as_raw_handle(),
-            FileBasicInfo,
-            (&mut info as *mut FILE_BASIC_INFO).cast(),
-            size_of_val(&info) as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let timestamp = |ticks: i64| {
-        (
-            ticks.div_euclid(10_000_000) - 11_644_473_600,
-            ticks.rem_euclid(10_000_000) * 100,
-        )
-    };
-    let (ctime_sec, ctime_nsec) = timestamp(info.ChangeTime);
-    let (mtime_sec, mtime_nsec) = timestamp(info.LastWriteTime);
+    let times = windows_security::file_times(fd)?;
+    let (ctime_sec, ctime_nsec) = times.changed;
+    let (mtime_sec, mtime_nsec) = times.modified;
     Ok(ChildMeta {
         kind: if metadata.is_dir() {
             ChildKind::Directory

@@ -8,7 +8,6 @@ pub mod diagnostics;
 pub mod handoff;
 #[cfg(unix)]
 pub mod successor;
-#[cfg(unix)]
 pub mod update_paths;
 
 pub use budget::{BudgetError, CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, CrashBudget};

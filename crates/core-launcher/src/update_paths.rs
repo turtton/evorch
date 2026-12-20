@@ -5,12 +5,16 @@
 //! [`CoreBinary::explicit`], together with the file identity seen at that moment.
 //! [`recheck`] must run immediately before each start: a path whose identity moved is a
 //! different file.
+#[cfg(unix)]
 use crate::CoreBinary;
+#[cfg(unix)]
+use std::{fs, os::unix::fs::MetadataExt};
 use std::{
-    fs, io,
-    os::unix::fs::MetadataExt,
+    io,
     path::{Component, Path, PathBuf},
 };
+#[cfg(windows)]
+use windows_security::installation::{Directory, pin_executable};
 use workbench_protocol::namespaces::lifecycle::update::FileIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +28,7 @@ fn refused(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }
 
+#[cfg(unix)]
 pub fn identity(metadata: &fs::Metadata) -> FileIdentity {
     FileIdentity {
         dev: metadata.dev(),
@@ -34,54 +39,164 @@ pub fn identity(metadata: &fs::Metadata) -> FileIdentity {
     }
 }
 
-/// `relative` is a path of plain components. Symlinks may be followed, but the result has to
-/// stay below `root`; an executable outside it is not an entry of this output.
-pub fn inspect(root: &Path, relative: &Path) -> io::Result<Entry> {
-    let root = fs::canonicalize(root)?;
-    if !root.is_dir() {
-        return Err(refused("update output root is not a directory"));
-    }
-    let plain = relative.to_str().is_some_and(|text| {
-        !text.is_empty()
-            && !text.chars().any(char::is_control)
-            && relative
-                .components()
-                .all(|component| matches!(component, Component::Normal(_)))
-    });
-    if !plain {
-        return Err(refused(
-            "update entry must be a relative UTF-8 path of plain components",
-        ));
-    }
-    let binary = CoreBinary::explicit(&root.join(relative))?;
-    let path = binary.0;
-    if path == root || !path.starts_with(&root) {
-        return Err(refused("update entry escapes the output root"));
-    }
-    if path
-        .to_str()
-        .is_none_or(|text| text.chars().any(char::is_control))
-    {
-        return Err(refused("update entry path is not valid UTF-8 text"));
-    }
-    let identity = identity(&fs::metadata(&path)?);
-    Ok(Entry { path, identity })
+/// Both entries of a single resolved update. Keep this value alive
+/// through probing or launch. Windows denies writes and renames through
+/// open image and directory handles. Unix keeps its per-launch recheck.
+#[must_use]
+pub struct Output {
+    pub root: PathBuf,
+    pub gui: Entry,
+    pub core: Entry,
+    _leases: [Lease; 2],
 }
 
-/// The entry is the same file, at the same place, that [`inspect`] returned.
-pub fn recheck(root: &Path, entry: &Entry) -> io::Result<()> {
-    let root = fs::canonicalize(root)?;
-    let relative = entry
+struct Lease {
+    #[cfg(windows)]
+    _image: std::fs::File,
+    #[cfg(windows)]
+    _parents: Vec<std::fs::File>,
+}
+
+struct Root {
+    path: PathBuf,
+    #[cfg(windows)]
+    pin: Directory,
+}
+
+impl Root {
+    fn open(path: &Path) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(refused("update output root is not an absolute local path"));
+        }
+        #[cfg(unix)]
+        {
+            let path = fs::canonicalize(path)?;
+            if !path.is_dir() {
+                return Err(refused("update output root is not a directory"));
+            }
+            Ok(Self { path })
+        }
+        #[cfg(windows)]
+        {
+            let pin = Directory::pin(path)?;
+            Ok(Self {
+                path: pin.path().to_owned(),
+                pin,
+            })
+        }
+    }
+
+    fn entry(&self, relative: &Path) -> io::Result<(Entry, Lease)> {
+        let plain = relative.to_str().is_some_and(|text| {
+            !text.is_empty()
+                && !text.chars().any(char::is_control)
+                && (!cfg!(windows)
+                    || text
+                        .split(std::path::is_separator)
+                        .all(|part| !matches!(part, "" | "." | "..")))
+                && relative
+                    .components()
+                    .all(|component| matches!(component, Component::Normal(_)))
+        });
+        if !plain {
+            return Err(refused(
+                "update entry must be a relative UTF-8 path of plain components",
+            ));
+        }
+        #[cfg(unix)]
+        let (path, identity, lease) = {
+            let candidate = self.path.join(relative);
+            let path = CoreBinary::explicit(&candidate)?.0;
+            let identity = identity(&fs::metadata(&path)?);
+            (path, identity, Lease {})
+        };
+        #[cfg(windows)]
+        let (path, identity, lease) = {
+            // Normalize suffix separators before joining a verbatim drive path.
+            let suffix = relative
+                .to_str()
+                .ok_or_else(|| refused("invalid update suffix"))?
+                .replace('/', r"\");
+            let candidate = self.pin.original().join(suffix);
+            let (file, parents) = pin_executable(&candidate)?;
+            self.pin.require_member(&candidate)?;
+            let (dev, ino) = windows_security::identity(&file)?;
+            let (ctime_sec, ctime_nsec) = windows_security::file_times(&file)?.changed;
+            let identity = FileIdentity {
+                dev,
+                ino,
+                size: file.metadata()?.len(),
+                ctime_sec,
+                ctime_nsec,
+            };
+            (
+                candidate.canonicalize()?,
+                identity,
+                Lease {
+                    _image: file,
+                    _parents: parents,
+                },
+            )
+        };
+        if path == self.path || !path.starts_with(&self.path) {
+            return Err(refused("update entry escapes the output root"));
+        }
+        if path
+            .to_str()
+            .is_none_or(|text| text.chars().any(char::is_control))
+        {
+            return Err(refused("update entry path is not valid UTF-8 text"));
+        }
+        Ok((Entry { path, identity }, lease))
+    }
+}
+
+pub fn inspect_output(root: &Path, gui_suffix: &Path, core_suffix: &Path) -> io::Result<Output> {
+    let root = Root::open(root)?;
+    let (gui, gui_lease) = root.entry(gui_suffix)?;
+    let (core, core_lease) = root.entry(core_suffix)?;
+    Ok(Output {
+        root: root.path,
+        gui,
+        core,
+        _leases: [gui_lease, core_lease],
+    })
+}
+
+fn suffix<'a>(root: &Path, entry: &'a Entry) -> io::Result<&'a Path> {
+    entry
         .path
-        .strip_prefix(&root)
-        .map_err(|_| refused("update entry is outside the output root"))?;
-    if inspect(&root, relative)? != *entry {
+        .strip_prefix(root)
+        .map_err(|_| refused("update entry is outside the output root"))
+}
+
+/// Acquire both files again from a prepared response before authorizing
+/// a stop. Success applies only to this pair and this generation.
+pub fn pin_prepared(root: &Path, gui: &Entry, core: &Entry) -> io::Result<Output> {
+    let output = inspect_output(root, suffix(root, gui)?, suffix(root, core)?)?;
+    if output.root != root || output.gui != *gui || output.core != *core {
+        return Err(refused("update output changed"));
+    }
+    Ok(output)
+}
+
+pub fn inspect(root: &Path, relative: &Path) -> io::Result<Entry> {
+    Ok(Root::open(root)?.entry(relative)?.0)
+}
+
+/// The entry is the same file, at the same place, that Prepare returned.
+pub fn recheck(root: &Path, entry: &Entry) -> io::Result<()> {
+    let root = Root::open(root)?;
+    if root.entry(suffix(&root.path, entry)?)?.0 != *entry {
         return Err(refused("update entry changed"));
     }
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{

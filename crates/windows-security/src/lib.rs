@@ -235,6 +235,39 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
     ))
 }
 
+/// NTFS metadata change and content modification times, each expressed
+/// as Unix seconds and a nonnegative nanosecond fraction.
+pub struct FileTimes {
+    pub changed: (i64, i64),
+    pub modified: (i64, i64),
+}
+
+pub fn file_times(fd: &File) -> io::Result<FileTimes> {
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: a live handle and writable storage matching the selected class.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            fd.as_raw_handle(),
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let timestamp = |ticks: i64| {
+        (
+            ticks.div_euclid(10_000_000) - 11_644_473_600,
+            ticks.rem_euclid(10_000_000) * 100,
+        )
+    };
+    Ok(FileTimes {
+        changed: timestamp(info.ChangeTime),
+        modified: timestamp(info.LastWriteTime),
+    })
+}
+
 /// Open with FILE_FLAG_OPEN_REPARSE_POINT before calling. Never repair an untrusted ACL.
 pub fn verify_private(file: &File) -> io::Result<()> {
     identity(file)?;

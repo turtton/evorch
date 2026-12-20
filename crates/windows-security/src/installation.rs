@@ -105,6 +105,10 @@ impl Directory {
         &self.canonical
     }
 
+    pub fn original(&self) -> &Path {
+        &self.original
+    }
+
     /// The candidate and all its parents must be pinned independently
     /// before calling this. The original name must descend from this root.
     pub fn require_member(&self, candidate: &Path) -> io::Result<()> {
