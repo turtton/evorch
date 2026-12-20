@@ -370,7 +370,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let secret = dir.path().join("secret");
         std::fs::write(&secret, b"secret!").unwrap();
-        std::os::unix::fs::symlink(secret, path).unwrap();
+        test_support::files::symlink_file(secret, path).unwrap();
         assert_eq!(
             read_text(&store, &record, 0, 1024).unwrap_err().code,
             ErrorCode::StorageUnavailable

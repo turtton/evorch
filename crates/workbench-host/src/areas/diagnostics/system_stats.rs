@@ -853,8 +853,7 @@ mod tests {
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
         let link = dir.path().join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        ::test_support::files::symlink_dir(&real, &link).unwrap();
         for parent in [real.clone(), link.clone()] {
             let database = parent.join("evorch-events.db");
             let projection = projection(Default::default());
@@ -882,7 +881,7 @@ mod tests {
             drop(watching);
             tasks.shutdown().await.unwrap();
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let (a, b) = (statfs(&real).unwrap(), statfs(&link).unwrap());
             assert_eq!(a.blocks, b.blocks);

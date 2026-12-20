@@ -1788,8 +1788,8 @@ fn a_delayed_core_sidebar_mirror_cannot_ack_old_membership_or_roll_back_edits() 
 
 #[test]
 fn archive_removal_failure_is_retryable_and_restore_never_erases_active_attachments() {
-    use rustix::fs::OFlags;
-    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use sandbox::attachments::OFlags;
+    use std::io::Write;
     let mut f = fixture(vec![thread("root")]);
     let runtime = common::runtime();
     runtime.set_thread_scratch(Arc::new(runtime::scratch::ThreadScratch::at(
@@ -1822,18 +1822,20 @@ fn archive_removal_failure_is_retryable_and_restore_never_erases_active_attachme
             expected_revision: family.archive_revision,
         }))
     };
-    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let directory = files.path().to_owned();
+    drop(files);
+    let blocked = test_support::files::prevent_removal(&directory, "old.txt");
     assert!(matches!(
         rejected(archive(&f, true)),
         WorkspaceRejection::StorageFailed { .. }
     ));
     assert!(f.detail("root").archived);
-    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(blocked);
     applied(archive(&f, true));
-    assert!(!files.path().exists());
+    assert!(!directory.exists());
     applied(archive(&f, false));
     assert!(
-        !files.path().exists(),
+        !directory.exists(),
         "restore does not resurrect deleted bytes"
     );
     let fresh = root.files("root").unwrap();
@@ -1846,6 +1848,7 @@ fn archive_removal_failure_is_retryable_and_restore_never_erases_active_attachme
     // An idempotent or stale restore must not delete the newly sent file.
     applied(archive(&f, false));
     assert_eq!(std::fs::read(path).unwrap(), b"new");
+    drop(fresh);
     runtime.remove_thread_attachments("root").unwrap();
 }
 
@@ -2075,8 +2078,8 @@ fn a_family_saved_both_archived_and_pinned_loads_restored_and_pinned() {
 
 #[test]
 fn a_stale_pin_of_an_archived_family_is_refused_before_any_attachment_is_removed() {
-    use rustix::fs::OFlags;
-    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use sandbox::attachments::OFlags;
+    use std::io::Write;
     let mut f = fixture(vec![thread("root")]);
     let runtime = common::runtime();
     runtime.set_thread_scratch(Arc::new(runtime::scratch::ThreadScratch::at(
@@ -2113,7 +2116,9 @@ fn a_stale_pin_of_an_archived_family_is_refused_before_any_attachment_is_removed
     };
     // Given an archived family whose archive removal did not finish
     let archive = family();
-    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let directory = files.path().to_owned();
+    drop(files);
+    let blocked = test_support::files::prevent_removal(&directory, "old.txt");
     assert!(matches!(
         rejected(
             f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
@@ -2125,8 +2130,8 @@ fn a_stale_pin_of_an_archived_family_is_refused_before_any_attachment_is_removed
         ),
         WorkspaceRejection::StorageFailed { .. }
     ));
-    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(f.detail("root").archived && files.path().exists());
+    drop(blocked);
+    assert!(f.detail("root").archived && directory.exists());
 
     // When a pin decided on an older pin revision arrives
     let current = family().pin_revision;
@@ -2137,13 +2142,13 @@ fn a_stale_pin_of_an_archived_family_is_refused_before_any_attachment_is_removed
     ));
 
     // Then it is refused, and the attachments and the archive are as they were
-    assert!(files.path().exists(), "a refused request removes nothing");
+    assert!(directory.exists(), "a refused request removes nothing");
     assert!(f.detail("root").archived && !f.detail("root").pinned);
 
     // And the current request restores the family, pinned, and finishes the removal
     applied(pin(current));
     assert!(!f.detail("root").archived && f.detail("root").pinned);
-    assert!(!files.path().exists());
+    assert!(!directory.exists());
     runtime.remove_thread_attachments("root").unwrap();
 }
 

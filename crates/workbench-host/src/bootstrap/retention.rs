@@ -261,7 +261,6 @@ fn archive_grace_protected(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
-    use std::os::unix::ffi::OsStrExt;
 
     fn fixture() -> (
         tempfile::TempDir,
@@ -271,7 +270,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("threads");
-        std::fs::create_dir(&root).unwrap();
+        super::super::prepare_state_root(&root).unwrap();
         let plan = RetentionPlan {
             db_path: dir.path().join("events.db"),
             ownership_root: root.clone(),
@@ -284,7 +283,10 @@ mod tests {
             runtime::scratch::ThreadScratch::for_ownership_root_in(dir.path(), &root).unwrap();
         let thread = scratch.thread_dir("cold-thread");
         let canonical = root.canonicalize().unwrap();
-        let digest = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        );
         let prepared = sandbox::scratch::ScratchRoot::fixed_for_owner_in(
             dir.path(),
             &digest[..8],
@@ -351,7 +353,10 @@ mod tests {
     ) -> PathBuf {
         let dir = scratch.thread_dir(thread);
         let canonical = plan.ownership_root.canonicalize().unwrap();
-        let digest = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        );
         sandbox::scratch::ScratchRoot::fixed_for_owner_in(
             plan.ownership_root.parent().unwrap(),
             &digest[..8],

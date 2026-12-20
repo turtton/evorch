@@ -1049,7 +1049,8 @@ mod tests {
 
     #[test]
     fn commit_rechecks_finished_file_symlinks_modes_and_digest() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
         for replacement in ["symlink", "mode", "content"] {
             let (_temp, mut s) = service();
             let r = s
@@ -1071,8 +1072,23 @@ mod tests {
             match replacement {
                 "symlink" => {
                     std::fs::remove_file(&ready).unwrap();
-                    symlink("/etc/passwd", &ready).unwrap();
+                    let other = _temp.path().join("other");
+                    std::fs::write(&other, b"hello").unwrap();
+                    test_support::files::symlink_file(other, &ready).unwrap();
                 }
+                #[cfg(windows)]
+                "mode" => {
+                    // A file moved from the ordinary temp directory keeps its
+                    // inherited ACL, even though the content is identical.
+                    let other = _temp.path().join("inherited");
+                    std::fs::write(&other, b"hello").unwrap();
+                    assert!(
+                        windows_security::validate_private_file(&File::open(&other).unwrap())
+                            .is_err()
+                    );
+                    std::fs::rename(&other, &ready).unwrap();
+                }
+                #[cfg(unix)]
                 "mode" => std::fs::set_permissions(&ready, std::fs::Permissions::from_mode(0o644))
                     .unwrap(),
                 _ => std::fs::write(&ready, b"other").unwrap(),

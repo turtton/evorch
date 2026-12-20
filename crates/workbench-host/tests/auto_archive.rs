@@ -556,7 +556,7 @@ fn partial_attachment_cleanup_resumes_after_restart_with_archiving_disabled_and_
     let outside = w.dir.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("keep"), b"keep").unwrap();
-    std::os::unix::fs::symlink(&outside, files.join("outside-link")).unwrap();
+    test_support::files::symlink_dir(&outside, files.join("outside-link")).unwrap();
     let leases = w.leases();
     let authority = leases.authority().unwrap();
     let storage = ExclusiveFixtureStorage::open(w.config.clone(), w.dir.path(), &leases).unwrap();

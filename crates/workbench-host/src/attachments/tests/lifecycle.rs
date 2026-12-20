@@ -117,7 +117,6 @@ fn orphan_upload_process() {
 
 #[test]
 fn startup_recovery_failure_preserves_orphan_and_retry_reclaims_it() {
-    use std::os::unix::fs::PermissionsExt;
     let (_temp, s) = service();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -139,9 +138,10 @@ fn startup_recovery_failure_preserves_orphan_and_retry_reclaims_it() {
     let staging = directory.directory("staging").unwrap();
     let meta = directory.directory("meta").unwrap();
     assert_eq!(staging.names().unwrap().len(), 1);
-    std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked =
+        test_support::files::prevent_removal(staging.path(), &staging.names().unwrap()[0]);
     assert!(s.recover_dead_uploads().is_err());
-    std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(blocked);
     assert_eq!(staging.names().unwrap().len(), 1);
     s.recover_dead_uploads().unwrap();
     assert!(staging.names().unwrap().is_empty());

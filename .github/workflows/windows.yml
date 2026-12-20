@@ -57,6 +57,7 @@ jobs:
       - run: cargo test --locked -p core-launcher --test windows_successor --features core-instance/recovery-test-support
       - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p core-instance -p renderer-ipc -p workbench-client -p evorch
       - run: cargo test --locked -p config --test settings_suite -- "core::"
+      - run: cargo test --locked -p test-socket-dir --lib
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests
@@ -77,6 +78,15 @@ jobs:
           $flags = @('--locked')
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $flags += '--release' }
           cargo test @flags -p gui --lib -- core_client::connection::data:: core_client::update:: core_client::clean_stop:: theme::fonts::
+      - name: Test shared issue reporting and private ownership roots
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cargo test --locked -p workbench-host --lib -- issue_submission:: fresh_state_root_is_private_and_ready_without_owner_artifacts | Tee-Object -Variable lines
+          if ($LASTEXITCODE) { throw 'Workbench tests failed' }
+          if (-not ($lines -match 'a_closed_fence_reports_create_not_started_before_looking_up_gh .* ok')) {
+            throw 'The issue submission admission test did not run'
+          }
   guest:
     runs-on: ubuntu-latest
     timeout-minutes: 12

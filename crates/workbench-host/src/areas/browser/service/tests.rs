@@ -516,12 +516,12 @@ async fn private_operation_count_bytes_and_ttl_are_bounded_and_late_completion_s
 /// A frame connection the service can lease from. No helper runs in these
 /// tests, so the peers of its two channels are kept here and never speak.
 struct FramePeer {
-    _control: std::os::unix::net::UnixStream,
-    _frames: std::os::unix::net::UnixStream,
+    _control: renderer_ipc::Channel,
+    _frames: renderer_ipc::Channel,
 }
 fn install_frame_source(f: &Fixture) -> FramePeer {
-    let (control, peer_control) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (frames, peer_frames) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (control, peer_control) = renderer_ipc::Channel::pair().unwrap();
+    let (frames, peer_frames) = renderer_ipc::Channel::pair().unwrap();
     // The reader jobs are never started: nothing reads these frames.
     let (client, _jobs) = renderer_ipc::RendererClient::prepare(
         control,

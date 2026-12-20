@@ -439,8 +439,11 @@ async fn startup_flow_fixture() {
 )]
 fn setup_conversation_routes_without_writing_until_approved() {
     let dir = tempfile::tempdir().unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1032,8 +1035,11 @@ impl runtime::setup::SetupGuideSource for GateGuide {
 )]
 fn a_pending_guide_delays_only_the_first_model_request() {
     let dir = tempfile::tempdir().unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1439,7 +1445,7 @@ async fn verify_setup_reuse(
     reject(resume.clone());
     reject(follow_up("moved-follow-up", vec![]));
     let alias = moved.config_dir.with_file_name("old-setup-alias");
-    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    test_support::files::symlink_dir(&root, &alias).unwrap();
     for path in [&root, &alias] {
         let reply = send(
             &relocated,

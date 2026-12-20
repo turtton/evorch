@@ -1,2 +1,5 @@
 # Embedded skills have a byte-exact LF fence and form part of the prompt prefix.
 /crates/runtime/skills/builtin/** text eol=lf
+
+# The issue reporter compares the exact Markdown submitted to GitHub.
+/crates/issue-report/fixtures/*.md text eol=lf

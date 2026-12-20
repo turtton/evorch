@@ -191,7 +191,7 @@ async fn a_binding_is_shown_only_for_the_project_whose_canonical_root_it_names()
     }
     // A spelling that reaches the project's root through a link is the same root.
     let link = rig.dir.path().join("link");
-    std::os::unix::fs::symlink(rig.root(), &link).unwrap();
+    test_support::files::symlink_dir(rig.root(), &link).unwrap();
     write_rows(
         &rig,
         &[Row {

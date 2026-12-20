@@ -278,7 +278,7 @@ mod tests {
         let unrelated = root.join("not-a-generation");
         fs::create_dir(&unrelated).unwrap();
         fs::write(unrelated.join("sentinel"), "keep").unwrap();
-        std::os::unix::fs::symlink(&unrelated, root.join(uuid::Uuid::new_v4().to_string()))
+        test_support::files::symlink_dir(&unrelated, root.join(uuid::Uuid::new_v4().to_string()))
             .unwrap();
         drop(active);
         collect(&root).unwrap();
@@ -385,13 +385,13 @@ mod tests {
         fs::create_dir(&unrelated).unwrap();
         fs::write(unrelated.join("sentinel"), "keep").unwrap();
         let queued = root.join(format!("{RECLAIM}{}", uuid::Uuid::new_v4()));
-        std::os::unix::fs::symlink(&unrelated, &queued).unwrap();
+        test_support::files::symlink_dir(&unrelated, &queued).unwrap();
         for _ in 0..4 {
             assert!(Profile::create(&root).is_err());
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
             assert!(unrelated.join("sentinel").exists());
         }
-        fs::remove_file(queued).unwrap();
+        test_support::files::unlink_dir(queued).unwrap();
         drop(Profile::create(&root).unwrap());
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
@@ -411,14 +411,14 @@ mod tests {
         let unrelated = temp.path().join("unrelated");
         fs::create_dir(&unrelated).unwrap();
         fs::write(unrelated.join("sentinel"), "keep").unwrap();
-        std::os::unix::fs::symlink(&unrelated, &collision).unwrap();
+        test_support::files::symlink_dir(&unrelated, &collision).unwrap();
         assert!(profile.remove().is_err());
         assert_eq!(profile.path, original);
         for name in ["marker", "confirmed", "owner.lock"] {
             assert!(original.join(name).exists());
         }
         assert!(unrelated.join("sentinel").exists());
-        fs::remove_file(collision).unwrap();
+        test_support::files::unlink_dir(collision).unwrap();
         profile.remove().unwrap();
         assert!(!original.exists());
     }

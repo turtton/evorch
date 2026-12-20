@@ -50,6 +50,7 @@ async fn bootstrap_drains_services_without_creating_an_owner_registry() {
 
 #[tokio::test]
 async fn fresh_state_root_is_private_and_ready_without_owner_artifacts() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = test_socket_dir::SplitDir::new();
     let state = dir.sockets().join("fresh/nested/threads");
@@ -61,6 +62,9 @@ async fn fresh_state_root_is_private_and_ready_without_owner_artifacts() {
     })
     .await
     .unwrap();
+    #[cfg(windows)]
+    windows_security::open_private(&state).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
         0o700
