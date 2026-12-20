@@ -32,6 +32,11 @@ pub(in crate::appcontainer) fn program_files() -> io::Result<PathBuf> {
     Ok(PathBuf::from(dir))
 }
 
+pub(super) enum Standalone {
+    Checker,
+    LanguageServer,
+}
+
 impl Image {
     /// Select the static, machine-installed tools as one pair. Stage only
     /// the requested image. The media path never enters the private tree.
@@ -59,8 +64,9 @@ impl Image {
         Ok(image)
     }
 
-    pub(super) fn checker(
+    pub(super) fn standalone(
         stage: &stage::Stage,
+        tool: Standalone,
         source: &Path,
         workspace: (u64, u64),
         forbidden: &[PathBuf],
@@ -69,7 +75,7 @@ impl Image {
         check()?;
         let (file, parents) = installation::pin_executable(source)?;
         // Alias, short-name and case variants must not turn a project file
-        // into the configured checker. Compare the actual directory objects.
+        // into the configured helper. Compare the actual directory objects.
         let ancestor_ids = parents
             .iter()
             .map(identity)
@@ -83,7 +89,11 @@ impl Image {
                 return Err(denied());
             }
         }
-        Self::install(stage, None, vec![("checker.exe", file)], 64 << 20, check)
+        let (name, limit) = match tool {
+            Standalone::Checker => ("checker.exe", 64 << 20),
+            Standalone::LanguageServer => ("language-server.exe", 256 << 20),
+        };
+        Self::install(stage, None, vec![(name, file)], limit, check)
     }
 
     /// Only accept pinned sources selected by a typed operation. Keep the

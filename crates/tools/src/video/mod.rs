@@ -564,30 +564,22 @@ impl VideoStore {
         let (stop, cancelled) = tokio::sync::watch::channel(false);
         let launch = command.spawn_until(self.ledger.clone(), &cancelled, deadline);
         #[cfg(test)]
-        let launch = {
+        let launch = async {
             let gate = self
                 .hooks
                 .launch_gate
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            match gate {
-                // One poll starts the blocking launch; the gate then holds the task
-                // with the launch already under way.
-                Some((reached, proceed)) => {
-                    let mut launch = Box::pin(launch);
-                    let early =
-                        std::future::poll_fn(|cx| std::task::Poll::Ready(launch.as_mut().poll(cx)))
-                            .await;
-                    reached.notify_one();
-                    proceed.notified().await;
-                    match early {
-                        std::task::Poll::Ready(result) => return result,
-                        std::task::Poll::Pending => launch,
-                    }
-                }
-                None => Box::pin(launch),
+            // Hold the receipt after creation but before delivery. A poll
+            // alone may only queue the worker. Cancellation at that point
+            // can veto creation, leaving no child whose exit can be tested.
+            let result = launch.await;
+            if let Some((reached, proceed)) = gate {
+                reached.notify_one();
+                proceed.notified().await;
             }
+            result
         };
         // Even if cancellation races launch, wait for the blocking owner.
         // A dropped launch must never release the store's serial lock early.

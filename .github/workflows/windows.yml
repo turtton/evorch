@@ -11,6 +11,7 @@ on:
       - crates/**/tests/**windows*
       - crates/**/tests/windows*/**
       - crates/tools/tests/support/comment_checker.rs
+      - crates/tools/tests/support/lsp_server.rs
       - crates/mock-openai/tests/responses_prompt_cache.rs
       - crates/evorch/tests/restart_admin.rs
       - crates/evorch/tests/restart_admin/**

@@ -116,9 +116,29 @@ impl LspDiagnostics {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let deadline = tokio::time::Instant::now() + self.timeout;
         let mut client =
-            client::Connection::spawn(self.sandbox.clone(), self.command.clone(), ledger).await?;
-        let batch = tokio::time::timeout(self.timeout, async {
+            client::Connection::spawn(self.sandbox.clone(), self.command.clone(), ledger, deadline)
+                .await?;
+        let result = self
+            .diagnose(&mut client, args, ctx, uri, file, deadline)
+            .await;
+        if result.is_err() {
+            client.abort().await?;
+        }
+        result
+    }
+
+    async fn diagnose(
+        &self,
+        client: &mut client::Connection,
+        args: Args,
+        ctx: Option<&ToolExecutionContext>,
+        uri: reqwest::Url,
+        file: File,
+        deadline: tokio::time::Instant,
+    ) -> Result<ToolResult, LspError> {
+        let batch = tokio::time::timeout_at(deadline, async {
             let text = read_document(file).await?;
             client.open_document(&uri, &self.language, text).await
         })

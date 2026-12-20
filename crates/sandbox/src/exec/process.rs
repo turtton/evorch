@@ -46,6 +46,7 @@ impl VideoCommand {
 }
 
 pub enum ProcessSpec {
+    LanguageServer(CommandSpec),
     Video {
         command: VideoCommand,
         label: String,
@@ -69,6 +70,12 @@ impl ProcessSpec {
         sandbox: &(impl Sandbox + ?Sized),
     ) -> Result<ProcessLaunch, SandboxError> {
         match self {
+            Self::LanguageServer(spec) => Ok(ProcessLaunch(Backend::Command {
+                command: sandbox.wrap(spec)?,
+                stdin: Stdio::piped(),
+                kind: ChildKind::SandboxSession,
+                label: "language-server".into(),
+            })),
             Self::Video { command, label } => {
                 let (program, args, input) = command.parts();
                 let command = sandbox.wrap(CommandSpec {
@@ -161,7 +168,7 @@ impl ProcessLaunch {
     }
 
     /// Forward the supervisor's stop signal and absolute budget through
-    /// blocking Windows preparation. Keep the owner until launch settles.
+    /// guarded process preparation. Keep the owner until launch settles.
     pub async fn spawn_until(
         self,
         ledger: Option<SpawnLedger>,
@@ -176,7 +183,7 @@ impl ProcessLaunch {
         ledger: Option<SpawnLedger>,
         control: Option<(&tokio::sync::watch::Receiver<bool>, tokio::time::Instant)>,
     ) -> io::Result<PipeChild> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = control;
         match self.0 {
             #[cfg(windows)]
@@ -208,6 +215,19 @@ impl ProcessLaunch {
                     .stdin(stdin)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
+                #[cfg(target_os = "linux")]
+                if let Some((cancel, deadline)) = control {
+                    return OwnedChild::spawn_piped_until(
+                        ledger,
+                        kind,
+                        Some(label),
+                        command,
+                        cancel.clone(),
+                        deadline,
+                    )
+                    .await
+                    .map(PipeChild::Command);
+                }
                 OwnedChild::spawn_blocking(ledger, kind, Some(label), command)
                     .await
                     .map(PipeChild::Command)

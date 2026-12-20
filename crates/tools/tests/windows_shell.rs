@@ -2,6 +2,8 @@
 
 #[path = "windows_shell/checker.rs"]
 mod checker;
+#[path = "windows_shell/lsp.rs"]
+mod lsp;
 #[path = "windows_shell/video.rs"]
 mod video;
 

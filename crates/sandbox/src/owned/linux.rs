@@ -368,6 +368,7 @@ impl OwnedChild {
     pub(super) fn spawn_in_controlled(
         admission: &Admission<'_>,
         kind: ChildKind,
+        label: Option<&str>,
         command: &mut OwnedCommand,
         control: process_guard::LaunchControl<'_>,
     ) -> io::Result<Self> {
@@ -375,7 +376,7 @@ impl OwnedChild {
             record_unconfirmed_launch(admission, error);
         })?;
         let mut owner = Owner::from_guard(child);
-        owner.register(admission, kind, None);
+        owner.register(admission, kind, label);
         Self::from_owner(owner)
     }
     pub fn id(&self) -> Option<u32> {
@@ -484,6 +485,7 @@ mod launch_tests {
         let error = OwnedChild::spawn_in_controlled(
             &ledger.admit().unwrap(),
             ChildKind::RestartResolver,
+            None,
             &mut command,
             LaunchControl {
                 abort: &abort,
@@ -529,6 +531,7 @@ mod launch_tests {
         let error = OwnedChild::spawn_in_controlled(
             &ledger.admit().unwrap(),
             ChildKind::RestartResolver,
+            None,
             &mut command,
             LaunchControl {
                 abort: &abort,

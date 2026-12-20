@@ -45,6 +45,7 @@ pub struct IsolatedProcess {
 #[derive(Debug)]
 pub(crate) enum Purpose {
     Video(String),
+    LanguageServer,
     Shell,
     Checker,
 }
@@ -53,7 +54,9 @@ impl Purpose {
     fn kind(&self) -> crate::ChildKind {
         match self {
             Self::Shell => crate::ChildKind::ShellJob,
-            Self::Checker | Self::Video(_) => crate::ChildKind::SandboxSession,
+            Self::Checker | Self::LanguageServer | Self::Video(_) => {
+                crate::ChildKind::SandboxSession
+            }
         }
     }
     pub(crate) fn label(&self) -> &str {
@@ -61,6 +64,7 @@ impl Purpose {
             Self::Shell => "isolated-shell",
             Self::Checker => "comment-checker",
             Self::Video(label) => label,
+            Self::LanguageServer => "language-server",
         }
     }
     pub(crate) fn closed_stdin(&self) -> bool {
@@ -175,6 +179,19 @@ impl Sandbox for WindowsSandbox {
             .as_ref()
             .map_err(|e| unavailable(e.to_owned()))?;
         let (purpose, command) = match spec {
+            ProcessSpec::LanguageServer(command) => {
+                if command.cwd.is_some() || !command.extra_env.is_empty() {
+                    return Err(unavailable(
+                        "An isolated Windows language server requires a private environment and working directory",
+                    ));
+                }
+                let command = windows_security::appcontainer::Invocation::language_server(
+                    command.program.into(),
+                    command.args,
+                )
+                .map_err(|e| unavailable(e.to_string()))?;
+                (Purpose::LanguageServer, command)
+            }
             ProcessSpec::Video { command, label } => {
                 use windows_security::appcontainer::{Invocation, MediaTool};
                 let (program, args, input) = command.parts();

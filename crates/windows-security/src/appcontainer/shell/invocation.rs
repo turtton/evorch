@@ -15,7 +15,7 @@ pub enum MediaTool {
 /// the system directory by the blocking launch owner.
 pub struct Invocation {
     first: Command,
-    last: Option<Command>,
+    last: Option<Box<Command>>,
 }
 
 // Scripts and checker prompts can contain private data.
@@ -62,8 +62,9 @@ enum Kind {
         args: Vec<OsString>,
         input: Option<File>,
     },
-    Checker {
+    Standalone {
         image: PathBuf,
+        tool: super::helper::Standalone,
         forbidden: Arc<[PathBuf]>,
         args: Vec<OsString>,
     },
@@ -134,7 +135,7 @@ impl Invocation {
         }
         Ok(Self {
             first,
-            last: Some(last),
+            last: Some(Box::new(last)),
         })
     }
 
@@ -142,13 +143,48 @@ impl Invocation {
     /// and standard streams. Its arguments never pass through the shell.
     pub fn checker(image: PathBuf, forbidden: Arc<[PathBuf]>, prompt: String) -> Self {
         Self {
-            first: Command(Kind::Checker {
+            first: Command(Kind::Standalone {
                 image,
+                tool: super::helper::Standalone::Checker,
                 forbidden,
                 args: vec!["check".into(), "--prompt".into(), prompt.into()],
             }),
             last: None,
         }
+    }
+
+    /// Explicit application configuration only. A server receives its
+    /// document over stdio, with no host project or inherited environment.
+    pub fn language_server(image: PathBuf, args: Vec<String>) -> io::Result<Self> {
+        crate::installation::local_name(&image)?;
+        if !image
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            || args.len() > 256
+            || args
+                .iter()
+                .try_fold(0usize, |size, arg| {
+                    if arg.contains('\0') {
+                        return None;
+                    }
+                    size.checked_add(arg.len()).filter(|n| *n <= 30_000)
+                })
+                .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported language server executable or arguments",
+            ));
+        }
+        Ok(Self {
+            first: Command(Kind::Standalone {
+                image,
+                tool: super::helper::Standalone::LanguageServer,
+                forbidden: Arc::from([]),
+                args: args.into_iter().map(Into::into).collect(),
+            }),
+            last: None,
+        })
     }
 
     /// The caller constructs the fixed FFmpeg argument list. Protocol
@@ -177,7 +213,7 @@ impl Invocation {
         cwd: &'a std::path::Path,
     ) -> Option<Layout<'a>> {
         match &self.first.0 {
-            Kind::Checker { .. } | Kind::Video { .. } => None,
+            Kind::Standalone { .. } | Kind::Video { .. } => None,
             Kind::GitDiff(_) => Some(Layout::Repository(cwd)),
             _ => Some(Layout::Workspace(cwd)),
         }
@@ -287,12 +323,13 @@ impl Command {
                     Bound::Executable(args),
                 )
             }
-            Kind::Checker {
+            Kind::Standalone {
                 image,
+                tool,
                 forbidden,
                 args,
             } => (
-                Image::checker(stage, &image, workspace, &forbidden, check)?,
+                Image::standalone(stage, tool, &image, workspace, &forbidden, check)?,
                 Bound::Executable(args),
             ),
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),

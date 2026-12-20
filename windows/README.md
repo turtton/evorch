@@ -106,6 +106,15 @@ scratch storage and no project mount or network access. Project-controlled
 binaries and hard links are refused. Dependencies outside Windows system
 libraries are unavailable to the checker.
 
+For constructor-registered LSP diagnostics, use an absolute path to a
+standalone local `.exe` outside the project. Omit the working directory and
+environment overrides. The server starts in a read-only directory with
+private scratch space and no network access. It receives the approved
+document by `textDocument/didOpen` and its original file URI. The workspace
+and dependency directories are unavailable. The server must support
+single-document diagnostics without launching additional processes.
+Server registration is explicit on both platforms.
+
 For video reads, install a matching pair of static x64 FFmpeg executables
 (6.1 or later with the `fd` protocol) in `%ProgramFiles%\ffmpeg\bin`.
 Both `ffmpeg.exe` and `ffprobe.exe` must be present. The Windows build
