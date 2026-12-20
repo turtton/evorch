@@ -12,7 +12,7 @@ mod system;
 pub(crate) use mounts::{BoundaryMount, MountPlan};
 pub(crate) use snapshot::resolve_root;
 pub use snapshot::{BoundarySnapshot, SnapshotRegion};
-pub(crate) use system::platform_system_regions;
+pub(crate) use system::{SYSTEM_ROOTS_ARE_FIXED, platform_system_regions};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -66,6 +66,9 @@ pub struct BoundaryRegion {
     pub access: PathAccess,
     /// Set for a thread-only directory: opening the region verifies it.
     pub identity: Option<RegionIdentity>,
+    /// `path` is already the real path chosen for this region: it is never
+    /// resolved again, and covers nothing once it no longer resolves to itself.
+    pub fixed_root: bool,
 }
 
 /// A list of directories that the host may replace while runs use it.
@@ -200,6 +203,8 @@ impl ThreadReadDirectory {
 pub struct SandboxBoundary {
     pub(crate) workspace_root: PathBuf,
     pub(crate) system: Vec<PathBuf>,
+    /// See [`SYSTEM_ROOTS_ARE_FIXED`].
+    pub(crate) system_fixed: bool,
     pub(crate) allowed: Option<AllowedRegions>,
     pub(crate) read_only: Vec<PathBuf>,
     pub(crate) thread_read_only: Vec<ThreadReadDirectory>,
@@ -218,6 +223,7 @@ impl SandboxBoundary {
         Self {
             workspace_root,
             system: platform_system_regions(),
+            system_fixed: SYSTEM_ROOTS_ARE_FIXED,
             allowed: None,
             read_only: Vec::new(),
             thread_read_only: Vec::new(),
@@ -340,6 +346,7 @@ impl SandboxBoundary {
                 path: mount.host,
                 access: mount.access,
                 identity: mount.identity,
+                fixed_root: mount.fixed_root,
             })
             .collect()
     }

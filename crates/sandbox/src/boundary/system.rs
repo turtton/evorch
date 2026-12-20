@@ -8,32 +8,44 @@
 //! a path missing on this machine is left out. The Homebrew prefix joins them
 //! when the macOS backend is enabled (ADR 0052, step 8).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The Linux system binds, also used on platforms without a backend.
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_RO_BINDS: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/nix"];
 
-/// The macOS system subtrees before resolution. Not `/System/Volumes/Data` or
-/// any other volume path: the Cryptex links resolve below
-/// `/System/Volumes/Preboot/Cryptexes`, and only those two are granted.
+/// Whether the system regions are real paths resolved once per process. Such a
+/// root is used verbatim and never resolved again; it covers nothing once it no
+/// longer resolves to itself, so a link put in its place redirects nothing.
+pub(crate) const SYSTEM_ROOTS_ARE_FIXED: bool = cfg!(target_os = "macos");
+
+/// The macOS system subtrees and the real path each must resolve to. An entry
+/// that resolves anywhere else is left out. Not `/System/Volumes/Data` or any
+/// other volume path: only the two Cryptexes resolve below
+/// `/System/Volumes/Preboot/Cryptexes`.
 #[cfg(target_os = "macos")]
-const MACOS_SYSTEM: [&str; 13] = [
-    "/usr/bin",
-    "/usr/lib",
-    "/usr/libexec",
-    "/usr/share",
-    "/bin",
-    "/sbin",
-    "/System/Library",
-    "/System/Cryptexes/App",
-    "/System/Cryptexes/OS",
-    "/private/etc",
+const MACOS_SYSTEM: [(&str, &str); 13] = [
+    ("/usr/bin", "/usr/bin"),
+    ("/usr/lib", "/usr/lib"),
+    ("/usr/libexec", "/usr/libexec"),
+    ("/usr/share", "/usr/share"),
+    ("/bin", "/bin"),
+    ("/sbin", "/sbin"),
+    ("/System/Library", "/System/Library"),
+    (
+        "/System/Cryptexes/App",
+        "/System/Volumes/Preboot/Cryptexes/App",
+    ),
+    (
+        "/System/Cryptexes/OS",
+        "/System/Volumes/Preboot/Cryptexes/OS",
+    ),
+    ("/private/etc", "/private/etc"),
     // dyld caches outside the Cryptex on older releases.
-    "/private/var/db/dyld",
+    ("/private/var/db/dyld", "/private/var/db/dyld"),
     // The timezone database `/usr/share/zoneinfo` links into.
-    "/private/var/db/timezone",
-    "/nix/store",
+    ("/private/var/db/timezone", "/private/var/db/timezone"),
+    ("/nix/store", "/nix/store"),
 ];
 
 /// The system regions of this platform, in mount order.
@@ -43,11 +55,15 @@ pub(crate) fn platform_system_regions() -> Vec<PathBuf> {
         static RESOLVED: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
         RESOLVED
             .get_or_init(|| {
+                let real = |path: &Path| path.canonicalize().ok();
+                let mut regions = fixed_regions(&MACOS_SYSTEM, real);
                 let selected = developer_dir(
                     std::env::var_os("DEVELOPER_DIR"),
                     std::fs::read_link("/var/db/xcode_select_link").ok(),
+                    real,
                 );
-                resolve(MACOS_SYSTEM.iter().map(PathBuf::from).chain(selected))
+                regions.extend(selected.filter(|dir| !regions.contains(dir) && dir.is_dir()));
+                regions
             })
             .clone()
     }
@@ -57,16 +73,20 @@ pub(crate) fn platform_system_regions() -> Vec<PathBuf> {
     }
 }
 
-/// Real paths of `paths` that exist, in order, without duplicates.
+/// The expected real paths of `entries` whose path resolves exactly there, in order.
 #[cfg(target_os = "macos")]
-fn resolve(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut resolved: Vec<PathBuf> = Vec::new();
-    for path in paths.filter_map(|path| path.canonicalize().ok()) {
-        if !resolved.contains(&path) {
-            resolved.push(path);
+fn fixed_regions(
+    entries: &[(&str, &str)],
+    real: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut regions: Vec<PathBuf> = Vec::new();
+    for (path, expected) in entries {
+        let expected = PathBuf::from(expected);
+        if real(Path::new(path)).as_ref() == Some(&expected) && !regions.contains(&expected) {
+            regions.push(expected);
         }
     }
-    resolved
+    regions
 }
 
 #[cfg(target_os = "macos")]
@@ -80,6 +100,7 @@ const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 fn developer_dir(
     variable: Option<std::ffi::OsString>,
     selected: Option<PathBuf>,
+    real: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     variable
         .map(PathBuf::from)
@@ -87,11 +108,25 @@ fn developer_dir(
         .chain(selected)
         .chain([PathBuf::from(COMMAND_LINE_TOOLS)])
         .filter(|path| path.is_absolute())
-        .filter_map(|path| path.canonicalize().ok())
-        .find(|path| {
-            path.as_path() == std::path::Path::new(COMMAND_LINE_TOOLS)
-                || (path.ends_with("Contents/Developer") && path.is_dir())
-        })
+        .filter_map(|path| real(&path))
+        .find(|path| is_developer_dir(path))
+}
+
+/// Whether the real path `path` is the Command Line Tools or the
+/// `Contents/Developer` of an application bundle. A path below
+/// `/System/Volumes` (a Data-volume alias of an application) never is.
+#[cfg(target_os = "macos")]
+fn is_developer_dir(path: &Path) -> bool {
+    if path.starts_with("/System/Volumes") {
+        return false;
+    }
+    let in_bundle = path.ends_with("Contents/Developer")
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::extension)
+            .is_some_and(|extension| extension == "app");
+    path == Path::new(COMMAND_LINE_TOOLS) || in_bundle
 }
 
 #[cfg(test)]
@@ -204,7 +239,63 @@ mod tests {
             (os(&disguised), Some(home.clone()), tools.clone()),
             (None, None, tools.clone()),
         ] {
-            assert_eq!(developer_dir(variable, selected), expected);
+            let real = |path: &Path| path.canonicalize().ok();
+            assert_eq!(developer_dir(variable, selected, real), expected);
         }
+    }
+
+    // Given: developer directories that are Data-volume aliases of an application, or volume
+    // paths with the Contents/Developer suffix / When: checked / Then: none is accepted, while the
+    // same application at its own path and the Command Line Tools are.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn data_volume_aliases_are_not_developer_directories() {
+        for path in [
+            "/System/Volumes/Data/Applications/Xcode.app/Contents/Developer",
+            "/System/Volumes/Data/Library/Developer/CommandLineTools",
+            "/System/Volumes/Preboot/Xcode.app/Contents/Developer",
+            "/Users/someone/Contents/Developer",
+            "/Applications/Xcode/Contents/Developer",
+            "/",
+        ] {
+            assert!(!is_developer_dir(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/Applications/Xcode.app/Contents/Developer",
+            "/Applications/Xcode-beta.app/Contents/Developer",
+            COMMAND_LINE_TOOLS,
+        ] {
+            assert!(is_developer_dir(Path::new(path)), "{path}");
+        }
+        let aliased = |path: &Path| {
+            Some(Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap()))
+        };
+        let variable = Some("/Applications/Xcode.app/Contents/Developer".into());
+        assert_eq!(developer_dir(variable, None, aliased), None);
+    }
+
+    // Given: fixed system entries whose real path is elsewhere than expected (a Data-volume alias,
+    // HOME, or another Cryptex) / When: the regions are resolved / Then: only the entries that
+    // resolve to their expected destination are kept.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fixed_system_entries_must_resolve_to_their_expected_destination() {
+        let real = |path: &Path| {
+            Some(PathBuf::from(match path.to_str().unwrap() {
+                "/usr/bin" => "/usr/bin",
+                "/usr/lib" => "/System/Volumes/Data/usr/lib",
+                "/private/etc" => "/Users/someone",
+                "/System/Cryptexes/App" => "/System/Volumes/Preboot/Cryptexes/App",
+                "/System/Cryptexes/OS" => "/System/Volumes/Preboot/Cryptexes/App",
+                _ => return None,
+            }))
+        };
+        assert_eq!(
+            fixed_regions(&MACOS_SYSTEM, real),
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/System/Volumes/Preboot/Cryptexes/App"),
+            ]
+        );
     }
 }

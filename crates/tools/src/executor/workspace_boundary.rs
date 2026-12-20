@@ -950,6 +950,7 @@ mod allowed_identity_compatibility_tests {
         std::fs::create_dir(&other).unwrap();
         let regions = vec![BoundaryRegion {
             identity: None,
+            fixed_root: false,
             path: allowed.clone(),
             access: PathAccess::ReadWrite,
         }];

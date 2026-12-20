@@ -197,6 +197,7 @@ mod tests {
                     path: path.clone(),
                     access,
                     identity: None,
+                    fixed_root: false,
                 }];
                 assert!(UploadBatch::new_in(base.path(), &regions).is_err());
                 assert!(!parent.exists());

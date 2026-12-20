@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{PathAccess, RegionIdentity, SandboxBoundary};
+use super::{MountPlan, PathAccess, RegionIdentity, SandboxBoundary};
 use crate::SandboxError;
 
 /// One host region of a snapshot, in mount order.
@@ -68,20 +68,25 @@ impl SandboxBoundary {
     /// resolve are left out; a required root that does not resolve is recorded
     /// in [`BoundarySnapshot::missing_required`].
     pub fn snapshot(&self) -> BoundarySnapshot {
-        let mut snapshot = BoundarySnapshot::default();
-        for mount in self
-            .mount_plan(self.scratch(), false)
-            .mounts
-            .into_iter()
-            .filter(|mount| mount.host_region)
-        {
-            match resolve_root(&mount.host, mount.identity) {
+        BoundarySnapshot::from_plan(self.mount_plan(self.scratch(), false))
+    }
+}
+
+impl BoundarySnapshot {
+    /// Validates the host regions of `plan`, keeping the roots it already resolved.
+    pub(crate) fn from_plan(plan: MountPlan) -> Self {
+        let mut snapshot = Self::default();
+        for mount in plan.mounts.into_iter().filter(|mount| mount.host_region) {
+            match resolve_root(&mount.host, mount.identity, mount.fixed_root) {
                 Some(root) => snapshot.regions.push(SnapshotRegion {
                     root,
                     access: mount.access,
                     identity: mount.identity,
                 }),
-                None if mount.optional || mount.cache || mount.identity.is_some() => {}
+                None if mount.optional
+                    || mount.cache
+                    || mount.identity.is_some()
+                    || mount.fixed_root => {}
                 None => snapshot.missing.push(mount.host),
             }
         }
@@ -93,14 +98,25 @@ impl SandboxBoundary {
 ///
 /// A pinned root is not resolved: its captured path is kept, and it counts
 /// only while the directory there still has the pinned identity, checked
-/// without following a link put in its place.
-pub(crate) fn resolve_root(path: &Path, identity: Option<RegionIdentity>) -> Option<PathBuf> {
+/// without following a link put in its place. A fixed root is not resolved
+/// either: it counts only while it still resolves to itself, so a link put in
+/// its place or in place of an ancestor redirects nothing.
+pub(crate) fn resolve_root(
+    path: &Path,
+    identity: Option<RegionIdentity>,
+    fixed_root: bool,
+) -> Option<PathBuf> {
     match identity {
-        None => path.canonicalize().ok(),
         Some(identity) => std::fs::symlink_metadata(path)
             .ok()
             .filter(|metadata| identity.matches(metadata))
             .map(|_| path.to_owned()),
+        None if fixed_root => path
+            .canonicalize()
+            .ok()
+            .filter(|real| real == path)
+            .map(|_| path.to_owned()),
+        None => path.canonicalize().ok(),
     }
 }
 

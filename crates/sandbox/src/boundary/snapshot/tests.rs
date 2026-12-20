@@ -271,3 +271,111 @@ fn snapshot_regions_keep_the_mount_order() {
         .collect();
     assert_eq!(snapshot_roots, roots);
 }
+
+fn redirect(path: &Path, target: &Path, layout: &Layout) {
+    fs::rename(path, layout.root.join("moved")).unwrap();
+    symlink(target, path).unwrap();
+}
+
+// Given: a fixed system root accepted as a developer directory / When: it, or the bundle above
+// it, is swapped for a link to HOME before a later snapshot / Then: neither the snapshot nor a
+// fresh resolution of the regions (the upload path) makes HOME readable.
+#[test]
+fn a_fixed_system_root_redirected_later_covers_nothing() {
+    for swap_bundle in [false, true] {
+        let layout = Layout::new();
+        let home = layout.dir("home");
+        fs::write(home.join("secret"), "").unwrap();
+        let developer = layout.dir("Xcode.app/Contents/Developer");
+        let boundary = SandboxBoundary {
+            system: vec![developer.clone()],
+            system_fixed: true,
+            ..layout.boundary()
+        };
+        let before = boundary.snapshot();
+        assert_eq!(
+            before.access(&developer.join("usr")),
+            Some(PathAccess::ReadOnly)
+        );
+
+        if swap_bundle {
+            let fake = layout.dir("fake.app/Contents");
+            symlink(&home, fake.join("Developer")).unwrap();
+            redirect(
+                &layout.root.join("Xcode.app"),
+                &layout.root.join("fake.app"),
+                &layout,
+            );
+        } else {
+            redirect(&developer, &home, &layout);
+        }
+
+        let after = boundary.snapshot();
+        assert_eq!(
+            after.access(&home.join("secret")),
+            None,
+            "bundle {swap_bundle}"
+        );
+        assert!(
+            !after
+                .regions()
+                .iter()
+                .any(|region| region.root == developer)
+        );
+        let resolved = ResolvedRegions::resolve(&boundary.regions());
+        let selection = resolved.select(&home.join("secret")).unwrap();
+        assert_eq!(selection.access(), None, "bundle {swap_bundle}");
+    }
+}
+
+// Given: a Cargo cache inside a writable allowed HOME subtree, classified writable when the plan
+// was made, or missing then / When: its source becomes a link to a directory outside before the
+// snapshot validates the plan / Then: the snapshot keeps the classified root or its absence and
+// grants nothing outside.
+#[test]
+fn a_cache_source_redirected_after_classification_grants_nothing_outside() {
+    for present in [true, false] {
+        let layout = Layout::new();
+        let home = layout.dir("home");
+        let shared = layout.dir("home/shared");
+        let outside = layout.dir("outside");
+        let cargo = shared.join("cargo");
+        let source = cargo.join("registry/src");
+        if present {
+            fs::create_dir_all(&source).unwrap();
+        } else {
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+        }
+        let boundary = SandboxBoundary {
+            host_home: Some(home.clone()),
+            ..layout
+                .boundary()
+                .cargo_cache(&cargo)
+                .with_allowed(LivePaths::new(vec![shared.clone()]), PathAccess::ReadWrite)
+        };
+        let plan = boundary.mount_plan(boundary.scratch(), false);
+        let classified = plan
+            .mounts
+            .iter()
+            .find(|mount| mount.cache && mount.host == source)
+            .expect("the cache source is planned at its own path");
+        assert_eq!(classified.access, PathAccess::ReadWrite);
+
+        if present {
+            redirect(&source, &outside, &layout);
+        } else {
+            symlink(&outside, &source).unwrap();
+        }
+
+        let snapshot = BoundarySnapshot::from_plan(plan);
+        assert_eq!(
+            snapshot.access(&outside.join("x")),
+            None,
+            "present {present}"
+        );
+        assert_eq!(
+            snapshot.access(&shared.join("x")),
+            Some(PathAccess::ReadWrite)
+        );
+    }
+}

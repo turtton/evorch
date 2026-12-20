@@ -159,7 +159,7 @@ impl ResolvedRegions {
                 .iter()
                 .filter_map(|region| {
                     Some(ResolvedRegion {
-                        root: resolve_root(&region.path, region.identity)?,
+                        root: resolve_root(&region.path, region.identity, region.fixed_root)?,
                         access: region.access,
                         identity: region.identity,
                     })
