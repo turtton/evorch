@@ -114,6 +114,17 @@ async fn packaged_search_uses_only_the_verified_images() {
         "{}",
         initial.content
     );
+    // The explicit override should include ignored files in the scoped
+    // snapshot. They must not be discarded by the copy itself.
+    let all = shell
+        .execute(json!({"command":"rg --no-ignore --files", "cwd":"sub"}))
+        .await
+        .unwrap();
+    assert!(
+        !all.is_error && all.content.contains("omitted.txt"),
+        "{}",
+        all.content
+    );
     fs::hard_link(project.join("source"), project.join("alias")).unwrap();
     let scoped = search().await.unwrap();
     assert!(

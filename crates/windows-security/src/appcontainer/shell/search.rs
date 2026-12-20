@@ -37,7 +37,14 @@ impl Search {
     /// Move validated flags ahead of an explicit end-of-options marker.
     pub(super) fn arguments(self, words: &[OsString], filter: bool) -> io::Result<Vec<OsString>> {
         let flags: &[&str] = match self {
-            Self::Ripgrep => &["--no-config", "--no-ignore-parent", "--no-ignore-global"],
+            // A subtree snapshot deliberately omits the parent repository.
+            // Honor its own .gitignore even without a .git ancestor.
+            Self::Ripgrep => &[
+                "--no-config",
+                "--no-ignore-parent",
+                "--no-ignore-global",
+                "--no-require-git",
+            ],
             Self::Fd if filter => return Err(invalid()),
             Self::Fd => &["--no-ignore", "--no-ignore-parent"],
         };

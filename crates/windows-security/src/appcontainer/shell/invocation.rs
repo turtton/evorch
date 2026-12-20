@@ -624,6 +624,7 @@ mod tests {
                 "--no-config",
                 "--no-ignore-parent",
                 "--no-ignore-global",
+                "--no-require-git",
                 "--color=never",
                 "-j2",
                 "-i",
