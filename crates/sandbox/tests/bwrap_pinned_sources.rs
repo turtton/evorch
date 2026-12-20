@@ -51,9 +51,21 @@ fn a_cache_source_swapped_after_wrapping_still_binds_the_original() {
     }
     let boundary = SandboxBoundary::new(project)
         .with_allowed(LivePaths::new(vec![shared]), PathAccess::ReadWrite);
-    let sandbox = match BwrapSandbox::detect(SandboxConfig::from_boundary(boundary)) {
-        Ok(sandbox) => sandbox,
-        Err(error) => {
+    let spec = CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "echo pinned > /tmp/home/.cargo/registry/src/written".into(),
+        ],
+        cwd: None,
+        extra_env: Vec::new(),
+    };
+    // A bubblewrap that cannot bind descriptors refuses this wrap as unavailable.
+    let wrapped = match BwrapSandbox::detect(SandboxConfig::from_boundary(boundary))
+        .and_then(|sandbox| sandbox.wrap(spec))
+    {
+        Ok(wrapped) => wrapped,
+        Err(error @ sandbox::SandboxError::Unavailable { .. }) => {
             assert!(
                 std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
                 "EVORCH_REQUIRE_BWRAP: {error}"
@@ -61,18 +73,8 @@ fn a_cache_source_swapped_after_wrapping_still_binds_the_original() {
             eprintln!("SKIP: bwrap unavailable: {error}");
             return;
         }
+        Err(error) => panic!("{error}"),
     };
-    let wrapped = sandbox
-        .wrap(CommandSpec {
-            program: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                "echo pinned > /tmp/home/.cargo/registry/src/written".into(),
-            ],
-            cwd: None,
-            extra_env: Vec::new(),
-        })
-        .unwrap();
     assert!(!wrapped.fds.0.is_empty(), "{:?}", wrapped.args);
 
     let moved = root.join("moved");

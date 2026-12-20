@@ -87,8 +87,15 @@ pub fn frame(kind: Kind, payload: &[u8]) -> io::Result<Vec<u8>> {
 #[derive(Default, Debug)]
 pub struct Decoder {
     bytes: Vec<u8>,
-    /// Descriptors received with the bytes, close-on-exec, in arrival order.
-    fds: Vec<OwnedFd>,
+    /// Stream offset of `bytes[0]`.
+    offset: u64,
+    /// Descriptors not yet bound to a frame, each with the stream range of the
+    /// read that carried them. The sender attaches them to the first byte of a
+    /// [`Kind::LaunchFds`] frame, so that read holds the frame's first byte.
+    attached: Vec<(std::ops::Range<u64>, Vec<OwnedFd>)>,
+    /// The descriptors of the one [`Kind::LaunchFds`] frame decoded so far.
+    bound: Option<Vec<OwnedFd>>,
+    launch_fds_seen: bool,
 }
 impl Decoder {
     pub fn push(&mut self, b: &[u8]) -> io::Result<()> {
@@ -118,8 +125,38 @@ impl Decoder {
             return Ok(None);
         }
         let p = self.bytes[16..len + 16].to_vec();
+        let start = self.offset;
         self.bytes.drain(..len + 16);
+        self.offset += (len + 16) as u64;
+        if kind == Kind::LaunchFds {
+            self.bind(start, &p)?;
+        }
+        // A read wholly consumed without a LaunchFds frame starting in it carried
+        // descriptors for some other frame.
+        if self
+            .attached
+            .iter()
+            .any(|(range, _)| range.end <= self.offset)
+        {
+            return Err(invalid("guard descriptors outside LaunchFds"));
+        }
         Ok(Some((kind, p)))
+    }
+    fn bind(&mut self, start: u64, payload: &[u8]) -> io::Result<()> {
+        if std::mem::replace(&mut self.launch_fds_seen, true) {
+            return Err(invalid("duplicate guard LaunchFds"));
+        }
+        let at = self
+            .attached
+            .iter()
+            .position(|(range, _)| range.contains(&start))
+            .ok_or_else(|| invalid("guard LaunchFds without descriptors"))?;
+        let (_, fds) = self.attached.remove(at);
+        if usize::try_from(integer(payload)?).ok() != Some(fds.len()) {
+            return Err(invalid("guard descriptor count mismatch"));
+        }
+        self.bound = Some(fds);
+        Ok(())
     }
     /// Reads available bytes, keeping any `SCM_RIGHTS` descriptors that came
     /// with them. A truncated or oversized set of descriptors is an error.
@@ -156,17 +193,24 @@ impl Decoder {
         if msg.msg_flags & libc::MSG_CTRUNC != 0 {
             return Err(invalid("guard descriptors truncated"));
         }
-        if self.fds.len() + received.len() > FD_LIMIT {
+        if received.len() > FD_LIMIT {
             return Err(invalid("too many guard descriptors"));
         }
-        self.fds.extend(received);
         let n = n as usize;
+        if !received.is_empty() {
+            let start = self.offset + self.bytes.len() as u64;
+            self.attached.push((start..start + n as u64, received));
+        }
         self.push(&b[..n])?;
         Ok(n)
     }
-    /// The descriptors received so far, in order.
+    /// The descriptors of the LaunchFds frame, in order; none when there was none.
     pub fn take_fds(&mut self) -> Vec<OwnedFd> {
-        std::mem::take(&mut self.fds)
+        self.bound.take().unwrap_or_default()
+    }
+    /// Whether descriptors arrived that no decoded frame has claimed yet.
+    pub fn has_unbound_fds(&self) -> bool {
+        !self.attached.is_empty()
     }
 }
 pub fn poll(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<()> {
@@ -216,7 +260,17 @@ pub fn send_fds(
     if fds.is_empty() || fds.len() > FD_LIMIT {
         return Err(invalid("guard descriptor count"));
     }
-    let bytes = frame(Kind::LaunchFds, &(fds.len() as u32).to_le_bytes())?;
+    let count = (fds.len() as u32).to_le_bytes();
+    send_with_fds(s, Kind::LaunchFds, &count, fds, deadline)
+}
+fn send_with_fds(
+    s: &mut UnixStream,
+    kind: Kind,
+    payload: &[u8],
+    fds: &[BorrowedFd<'_>],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let bytes = frame(kind, payload)?;
     let size = std::mem::size_of_val(fds);
     loop {
         if let Some(d) = deadline
@@ -499,5 +553,99 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+    /// Every frame the receiver decodes until the sender's end closes, or the first error.
+    fn decode_all(receiver: &mut UnixStream, decoder: &mut Decoder) -> io::Result<Vec<Kind>> {
+        let mut kinds = Vec::new();
+        loop {
+            while let Some((kind, _)) = decoder.next_frame()? {
+                kinds.push(kind);
+            }
+            if decoder.read(receiver)? == 0 {
+                return Ok(kinds);
+            }
+        }
+    }
+
+    // Given: descriptors attached to a LaunchFds frame between the chunks and End / When: decoded
+    // / Then: the frame owns exactly those descriptors, in order, and none is left unbound.
+    #[test]
+    fn descriptors_belong_to_the_launch_fds_frame_that_carried_them() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+        let files = [tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap()];
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+        send(&mut sender, Kind::LaunchChunk, b"spec", None).unwrap();
+        send_fds(&mut sender, &[files[0].as_fd(), files[1].as_fd()], None).unwrap();
+        send(&mut sender, Kind::LaunchEnd, &[], None).unwrap();
+        drop(sender);
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            decode_all(&mut receiver, &mut decoder).unwrap(),
+            [Kind::LaunchChunk, Kind::LaunchFds, Kind::LaunchEnd]
+        );
+        assert!(!decoder.has_unbound_fds());
+        let fds = decoder.take_fds();
+        let inode = |fd: &OwnedFd| {
+            std::fs::File::from(fd.try_clone().unwrap())
+                .metadata()
+                .unwrap()
+                .ino()
+        };
+        assert_eq!(
+            fds.iter().map(inode).collect::<Vec<_>>(),
+            files
+                .iter()
+                .map(|f| f.metadata().unwrap().ino())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Given: a LaunchFds frame with no descriptors, with more than it declares, a second one, and
+    // descriptors on a chunk or after End / When: decoded / Then: each sequence is refused.
+    #[test]
+    fn descriptors_outside_one_matching_launch_fds_frame_are_refused() {
+        use std::os::fd::AsFd;
+        let (a, b) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+        let one = [a.as_fd()];
+        let two = [a.as_fd(), b.as_fd()];
+        type Sender<'a> = Box<dyn Fn(&mut UnixStream) + 'a>;
+        let cases: [(&str, Sender); 5] = [
+            (
+                "without descriptors",
+                Box::new(|s| send(s, Kind::LaunchFds, &1u32.to_le_bytes(), None).unwrap()),
+            ),
+            (
+                "count mismatch",
+                Box::new(|s| {
+                    send_with_fds(s, Kind::LaunchFds, &1u32.to_le_bytes(), &two, None).unwrap()
+                }),
+            ),
+            (
+                "duplicate",
+                Box::new(|s| {
+                    send_fds(s, &one, None).unwrap();
+                    send_fds(s, &one, None).unwrap();
+                }),
+            ),
+            (
+                "outside LaunchFds",
+                Box::new(|s| send_with_fds(s, Kind::LaunchChunk, b"spec", &one, None).unwrap()),
+            ),
+            (
+                "outside LaunchFds",
+                Box::new(|s| {
+                    send(s, Kind::LaunchEnd, &[], None).unwrap();
+                    send_with_fds(s, Kind::Commit, &[], &one, None).unwrap();
+                }),
+            ),
+        ];
+        for (expected, write) in cases {
+            let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+            write(&mut sender);
+            drop(sender);
+            let error = decode_all(&mut receiver, &mut Decoder::default()).unwrap_err();
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
+        }
     }
 }

@@ -374,7 +374,10 @@ pub fn entry() -> io::Result<()> {
             _ => return Err(invalid("LaunchSpec expected")),
         }
     }
-    // The descriptors came with the LaunchFds bytes, which precede End.
+    // The descriptors were bound to the LaunchFds frame; any others are late.
+    if decoder.has_unbound_fds() {
+        return Err(invalid("guard descriptors after LaunchEnd"));
+    }
     let inherited = decoder.take_fds();
     if inherited.len() != declared.unwrap_or(0) {
         return Err(invalid("guard descriptor count mismatch"));
@@ -433,6 +436,9 @@ pub fn entry() -> io::Result<()> {
     if root == 0 {
         unsafe { prepared.exec(guard, error_write.as_raw_fd(), mode) }
     }
+    // The target holds its own copies now. The helper keeps none, so the end of
+    // a pipe handed down closes when the target and the core close theirs.
+    drop(prepared);
     drop(error_write);
     for fd in 0..3 {
         unsafe {

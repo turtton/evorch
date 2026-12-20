@@ -1620,3 +1620,43 @@ fn inherited_descriptors_reach_the_target_at_three_and_four_only() {
     output.read_to_string(&mut text).unwrap();
     assert_eq!(text, "end\n");
 }
+
+// Given: the write end of a socket handed to a target that closes it and then waits on its input
+// / When: the core drops its own copy / Then: the read end reaches end-of-file while the target is
+// still running, because the guard helper keeps no copy after the fork.
+#[test]
+fn a_handed_down_descriptor_closes_when_the_target_and_the_core_close_theirs() {
+    let rt = runtime();
+    let (mut watched, handed) = UnixStream::pair().unwrap();
+    let mut spec = LaunchSpec::new(shell()).unwrap();
+    spec.argv
+        .extend([b"-c".to_vec(), b"exec 3>&-; read line; echo done".to_vec()]);
+    spec.fds = vec![std::sync::Arc::new(handed.into_owned_fd())];
+    let (mut release, child_input) = UnixStream::pair().unwrap();
+    let (mut output, child_output) = UnixStream::pair().unwrap();
+    let mut child = rt
+        .spawn(
+            &spec,
+            [
+                Stdio::from(child_input.into_owned_fd()),
+                Stdio::from(child_output.into_owned_fd()),
+                Stdio::null(),
+            ],
+        )
+        .unwrap();
+    drop(spec);
+
+    let mut rest = Vec::new();
+    watched.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the target waits for its input"
+    );
+
+    release.write_all(b"\n").unwrap();
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "done\n");
+    assert!(child.wait().unwrap().success());
+}
