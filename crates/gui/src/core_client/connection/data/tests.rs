@@ -1,8 +1,13 @@
 use super::*;
 use crate::core_client::{cache::Cache, features::Feature};
+#[cfg(windows)]
+use core_instance::PipeListener as Listener;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer as Peer;
+#[cfg(unix)]
+use tokio::net::{UnixListener as Listener, UnixStream as Peer};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     sync::mpsc,
 };
 use workbench_protocol::{
@@ -67,8 +72,11 @@ async fn notice(rx: &mut mpsc::UnboundedReceiver<DataNotice>, expected: DataNoti
         }
     }
 }
-async fn offer(listener: &UnixListener) -> UnixStream {
+async fn offer(listener: &mut Listener) -> Peer {
+    #[cfg(unix)]
     let (mut peer, _) = listener.accept().await.unwrap();
+    #[cfg(windows)]
+    let mut peer = listener.accept().await.unwrap();
     let mut hello = vec![0; encode_hello().len()];
     peer.read_exact(&mut hello).await.unwrap();
     assert_eq!(hello, encode_hello());
@@ -91,14 +99,20 @@ async fn bound(core: &mut workbench_client::fake::FakeServer) {
         ReplyResult::Success(ReplyPayload::Command(CommandReply::accepted())),
     );
 }
-async fn eof(peer: &mut UnixStream) {
+async fn eof(peer: &mut Peer) {
     let mut bytes = Vec::new();
     match peer.read_to_end(&mut bytes).await {
         Ok(_) => assert!(bytes.is_empty()),
-        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) && bytes.is_empty(),
+            "{e}"
+        ),
     }
 }
-async fn frame(peer: &mut UnixStream, sequence: u64, epoch: u64) {
+async fn frame(peer: &mut Peer, sequence: u64, epoch: u64) {
     let start = FrameStart {
         core_epoch: epoch,
         generation: 2,
@@ -132,16 +146,25 @@ async fn frame(peer: &mut UnixStream, sequence: u64, epoch: u64) {
     peer.read_exact(&mut ack).await.unwrap();
     assert_eq!(ack, AckMeta { id: sequence }.encode());
 }
-fn setup_listener() -> (tempfile::TempDir, UnixListener, PathBuf) {
+fn setup_listener() -> (tempfile::TempDir, Listener, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     let path = dir.path().join("core.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+    #[cfg(unix)]
+    let listener = Listener::bind(&path).unwrap();
+    #[cfg(windows)]
+    let path = core_instance::ConfigIdentity::new(&dir.path().join("config"))
+        .unwrap()
+        .default_socket()
+        .unwrap();
+    #[cfg(windows)]
+    let listener = core_instance::bind_private_socket(&path).unwrap();
     (dir, listener, path)
 }
 
 #[tokio::test]
 async fn disconnect_during_bind_closes_the_data_socket_and_empties_the_slot() {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     let (client, mut core) = crate::core_client::connection::tests::connect().await;
     let (shared, _) = shared();
     let ctx = egui::Context::default();
@@ -149,7 +172,7 @@ async fn disconnect_during_bind_closes_the_data_socket_and_empties_the_slot() {
     readers
         .handle(action(&shared, source()), &path, &client, &shared, &ctx)
         .await;
-    let mut peer = offer(&listener).await;
+    let mut peer = offer(&mut listener).await;
     let request = core.recv_request().await.unwrap();
     assert!(matches!(request.body, RequestBody::Command(_)));
     core.close();
@@ -173,7 +196,7 @@ async fn disconnect_during_bind_closes_the_data_socket_and_empties_the_slot() {
 
 #[tokio::test]
 async fn cancelling_a_pending_bind_joins_before_reselecting_an_endpoint_and_ignores_late_reply() {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     let (client, mut core) = crate::core_client::connection::tests::connect().await;
     let (shared, mut notices) = shared();
     let ctx = egui::Context::default();
@@ -182,7 +205,7 @@ async fn cancelling_a_pending_bind_joins_before_reselecting_an_endpoint_and_igno
     readers
         .handle(action(&shared, source()), &path, &client, &shared, &ctx)
         .await;
-    let mut peer = offer(&listener).await;
+    let mut peer = offer(&mut listener).await;
     let request = core.recv_request().await.unwrap();
     readers.stop(&shared, &ctx).await;
     eof(&mut peer).await; // observable server-side socket reclamation, no sleep
@@ -195,11 +218,11 @@ async fn cancelling_a_pending_bind_joins_before_reselecting_an_endpoint_and_igno
     // A request queued before reset cannot bind on the newly selected endpoint.
     readers.handle(old, &path, &client, &shared, &ctx).await;
     assert!(readers.jobs.is_empty());
-    let (_new_dir, new_listener, new_path) = setup_listener();
+    let (_new_dir, mut new_listener, new_path) = setup_listener();
     readers
         .handle(action(&shared, source()), &new_path, &client, &shared, &ctx)
         .await;
-    let mut new_peer = offer(&new_listener).await;
+    let mut new_peer = offer(&mut new_listener).await;
     bound(&mut core).await;
     frame(&mut new_peer, 1, 7).await;
     notice(&mut notices, DataNotice::Ready).await;
@@ -210,7 +233,7 @@ async fn cancelling_a_pending_bind_joins_before_reselecting_an_endpoint_and_igno
 
 #[tokio::test]
 async fn reset_discards_a_frame_that_finishes_late_and_never_signals_ready() {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     let (client, mut core) = crate::core_client::connection::tests::connect().await;
     let (shared, mut notices) = shared();
     let ctx = egui::Context::default();
@@ -218,7 +241,7 @@ async fn reset_discards_a_frame_that_finishes_late_and_never_signals_ready() {
     readers
         .handle(action(&shared, source()), &path, &client, &shared, &ctx)
         .await;
-    let mut peer = offer(&listener).await;
+    let mut peer = offer(&mut listener).await;
     bound(&mut core).await;
     notice(&mut notices, DataNotice::Started).await;
     shared
@@ -240,7 +263,7 @@ async fn reset_discards_a_frame_that_finishes_late_and_never_signals_ready() {
 
 #[tokio::test]
 async fn data_epoch_must_match_tab_and_latest_frames_do_not_accumulate() {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     let (client, mut core) = crate::core_client::connection::tests::connect().await;
     let (shared, mut notices) = shared();
     let ctx = egui::Context::default();
@@ -248,7 +271,7 @@ async fn data_epoch_must_match_tab_and_latest_frames_do_not_accumulate() {
     readers
         .handle(action(&shared, source()), &path, &client, &shared, &ctx)
         .await;
-    let mut peer = offer(&listener).await;
+    let mut peer = offer(&mut listener).await;
     bound(&mut core).await;
     for sequence in 1..=5 {
         frame(&mut peer, sequence, 7).await;
@@ -294,7 +317,7 @@ async fn data_epoch_must_match_tab_and_latest_frames_do_not_accumulate() {
 
 #[tokio::test]
 async fn blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body() {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     let (client, mut core) = crate::core_client::connection::tests::connect().await;
     let (shared, mut notices) = shared();
     let ctx = egui::Context::default();
@@ -315,7 +338,7 @@ async fn blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_readi
                 &ctx,
             )
             .await;
-        let mut peer = offer(&listener).await;
+        let mut peer = offer(&mut listener).await;
         bound(&mut core).await;
         peer.write_all(
             &BlobStart {
@@ -370,7 +393,7 @@ async fn blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_readi
 
 #[tokio::test]
 async fn projection_epoch_change_accepts_current_renderer_request_but_not_pre_reset_request() {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     // A projection resync advances hello's epoch, not the renderer service's epoch.
     let (client, mut core) = crate::core_client::connection::tests::connect_epoch(8).await;
     let (shared, mut notices) = shared();
@@ -393,7 +416,7 @@ async fn projection_epoch_change_accepts_current_renderer_request_but_not_pre_re
         1,
         "a current renderer tab must be bindable after resync"
     );
-    let mut peer = offer(&listener).await;
+    let mut peer = offer(&mut listener).await;
     bound(&mut core).await;
     frame(&mut peer, 1, 7).await;
     notice(&mut notices, DataNotice::Ready).await;
@@ -415,7 +438,7 @@ async fn projection_epoch_change_accepts_current_renderer_request_but_not_pre_re
 
 #[tokio::test]
 async fn first_frame_must_match_tab_epoch_even_when_it_matches_hello() {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     let (client, mut core) = crate::core_client::connection::tests::connect_epoch(8).await;
     let (shared, mut notices) = shared();
     let ctx = egui::Context::default();
@@ -424,7 +447,7 @@ async fn first_frame_must_match_tab_epoch_even_when_it_matches_hello() {
         .handle(action(&shared, source()), &path, &client, &shared, &ctx)
         .await;
     assert_eq!(readers.jobs.len(), 1);
-    let mut peer = offer(&listener).await;
+    let mut peer = offer(&mut listener).await;
     bound(&mut core).await;
     notice(&mut notices, DataNotice::Started).await;
     frame(&mut peer, 1, 8).await;
@@ -450,7 +473,7 @@ async fn first_frame_must_match_tab_epoch_even_when_it_matches_hello() {
 #[tokio::test]
 async fn repeated_reset_joins_old_tags_before_reserving_more_readers_and_never_misdelivers_cancel()
 {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     let (client, mut core) = crate::core_client::connection::tests::connect().await;
     let (shared, mut notices) = shared();
     let ctx = egui::Context::default();
@@ -465,7 +488,7 @@ async fn repeated_reset_joins_old_tags_before_reserving_more_readers_and_never_m
         if let Some(mut peer) = old_peer.take() {
             eof(&mut peer).await;
         }
-        let peer = offer(&listener).await;
+        let peer = offer(&mut listener).await;
         bound(&mut core).await;
         notice(&mut notices, DataNotice::Started).await;
         shared
@@ -487,7 +510,7 @@ async fn repeated_reset_joins_old_tags_before_reserving_more_readers_and_never_m
 #[tokio::test]
 async fn typed_cancel_joins_and_releases_a_bind_but_a_pre_reset_cancel_cannot_cancel_its_replacement()
  {
-    let (_dir, listener, path) = setup_listener();
+    let (_dir, mut listener, path) = setup_listener();
     let (client, mut core) = crate::core_client::connection::tests::connect().await;
     let (shared, mut notices) = shared();
     let ctx = egui::Context::default();
@@ -495,7 +518,7 @@ async fn typed_cancel_joins_and_releases_a_bind_but_a_pre_reset_cancel_cannot_ca
     readers
         .handle(action(&shared, source()), &path, &client, &shared, &ctx)
         .await;
-    let mut peer = offer(&listener).await;
+    let mut peer = offer(&mut listener).await;
     let pending_bind = core.recv_request().await.unwrap();
     let mut cancel = action(&shared, source());
     cancel.request = DataRequest::Cancel;
@@ -512,7 +535,7 @@ async fn typed_cancel_joins_and_releases_a_bind_but_a_pre_reset_cancel_cannot_ca
     readers
         .handle(action(&shared, source()), &path, &client, &shared, &ctx)
         .await;
-    let mut old_peer = offer(&listener).await;
+    let mut old_peer = offer(&mut listener).await;
     bound(&mut core).await;
     notice(&mut notices, DataNotice::Started).await;
     let mut stale_cancel = action(&shared, source());
@@ -527,7 +550,7 @@ async fn typed_cancel_joins_and_releases_a_bind_but_a_pre_reset_cancel_cannot_ca
         .handle(action(&shared, source()), &path, &client, &shared, &ctx)
         .await;
     eof(&mut old_peer).await;
-    let mut replacement = offer(&listener).await;
+    let mut replacement = offer(&mut listener).await;
     bound(&mut core).await;
     notice(&mut notices, DataNotice::Started).await;
     readers

@@ -53,6 +53,7 @@ workbench-client = { path = "../workbench-client" }
 # portal dialogs. The wasm32 build leaves all of it out (ADR 0045).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { workspace = true }
+egui_kittest = { workspace = true }
 renderer-ipc = { path = "../renderer-ipc" }
 mimalloc = { version = "0.1.52", default-features = false }
 tracing-subscriber = { workspace = true }
@@ -74,7 +75,6 @@ ashpd = { workspace = true }
 # eframe is built without `winit/default` (see the workspace manifest); naming winit here keeps its
 # default features (Wayland client-side decorations, dlopen-ed libwayland).
 winit = "0.30"
-egui_kittest = { workspace = true }
 
 # What the browser build adds: the sources of randomness and of the wall clock that a browser
 # provides, its connection and its screen.
@@ -126,9 +126,11 @@ web-sys = { version = "0.3", features = [
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 process-guard = { path = "../process-guard" }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 test-socket-dir = { path = "../test-socket-dir" }
 # Leaves a descriptor without O_CLOEXEC open to check child launches.
 rustix = "1"
+
+[dev-dependencies]
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
