@@ -5,6 +5,9 @@ mod discard;
 mod fixture;
 #[path = "quarantine_admin/inspection.rs"]
 mod inspection;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "quarantine_admin/packaged.rs"]
+mod packaged;
 
 #[test]
 fn denial_and_operation_budgets_are_separate() {

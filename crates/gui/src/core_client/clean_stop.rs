@@ -1093,7 +1093,10 @@ mod tests {
     // When: another tab is shown and the Update tab is opened again
     // Then: the targets are read again, so one saved meanwhile is offered
     #[test]
-    #[cfg_attr(not(target_os = "linux"), ignore = "updates are offered on Linux only")]
+    #[cfg_attr(
+        not(any(target_os = "linux", windows)),
+        ignore = "updates require a supported desktop host"
+    )]
     fn reopening_the_update_tab_reads_the_targets_again() {
         use crate::core_client::update::{UpdateAction, UpdateState};
         let (tx, mut actions) = tokio::sync::mpsc::channel(32);

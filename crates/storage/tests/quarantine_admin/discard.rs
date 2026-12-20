@@ -134,7 +134,7 @@ fn an_unfinished_claim_release_leaves_the_revocation_partial_until_it_completes(
     // A member intent moved on: the claim cannot be released without losing that fence.
     f.sql()
         .execute(
-            "UPDATE resume_intents SET revision=revision+1 WHERE run_id='run-a'",
+            "UPDATE resume_intents SET revision=revision+1 WHERE run_id='run-1'",
             [],
         )
         .unwrap();
@@ -147,7 +147,7 @@ fn an_unfinished_claim_release_leaves_the_revocation_partial_until_it_completes(
 
     f.sql()
         .execute(
-            "UPDATE resume_intents SET revision=revision-1 WHERE run_id='run-a'",
+            "UPDATE resume_intents SET revision=revision-1 WHERE run_id='run-1'",
             [],
         )
         .unwrap();
@@ -236,16 +236,16 @@ fn an_unknown_graph_is_not_found() {
 fn history_and_run_snapshots_are_untouched_by_a_discard() {
     let (f, _) = Fixture::cold_quarantine(false);
     let snapshots = [
-        f.db().run_context("run-a").unwrap(),
-        f.db().run_context("run-b").unwrap(),
+        f.db().run_context("run-1").unwrap(),
+        f.db().run_context("run-2").unwrap(),
     ];
     let intents = f.db().resume_intents().unwrap();
     discard(&f, f.request("op-1")).unwrap();
     assert_eq!(
         snapshots,
         [
-            f.db().run_context("run-a").unwrap(),
-            f.db().run_context("run-b").unwrap()
+            f.db().run_context("run-1").unwrap(),
+            f.db().run_context("run-2").unwrap()
         ]
     );
     assert_eq!(intents, f.db().resume_intents().unwrap());
@@ -265,7 +265,7 @@ fn recorded_progress_that_is_not_finished_keeps_the_discard_partial() {
             .unwrap();
         sql.execute(
             "INSERT INTO recovery_graph_thread_progress(disposal_key,manifest_id,restart_id,capture_id,thread_id,revision,operation_id,attempt_nonce,scratch) \
-             VALUES('k',?1,?2,?3,'run-a',1,'op-1','nonce-op-1',?4)",
+             VALUES('k',?1,?2,?3,'run-1',1,'op-1','nonce-op-1',?4)",
             rusqlite::params![MANIFEST, TX, CAPTURE, steps.1],
         )
         .unwrap();
@@ -292,7 +292,7 @@ fn no_disposal_record_is_not_evidence_that_nothing_remains() {
                     manifest_id: MANIFEST.into(),
                     restart_id: TX.into(),
                     capture_id: CAPTURE.into(),
-                    thread_id: "run-a".into(),
+                    thread_id: "run-1".into(),
                 },
                 expected_revision: 0,
                 control,
@@ -331,7 +331,7 @@ fn an_unknown_disposal_step_or_unreadable_membership_is_unknown_not_complete() {
     assert_eq!(f.graph().completion, QuarantineCompletion::Complete);
     f.sql()
         .execute(
-            "UPDATE restart_expected_members SET member_json='{' WHERE run_id='run-a'",
+            "UPDATE restart_expected_members SET member_json='{' WHERE run_id='run-1'",
             [],
         )
         .unwrap();

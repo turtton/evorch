@@ -18,8 +18,12 @@ pub struct Fixture {
 impl Fixture {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quarantine.db");
+        Self::at(dir, path)
+    }
+    pub fn at(dir: tempfile::TempDir, db_path: std::path::PathBuf) -> Self {
         let config = StorageConfig {
-            db_path: dir.path().join("quarantine.db"),
+            db_path,
             ..Default::default()
         };
         let storage = Some(Storage::open(config.clone()).unwrap());
@@ -48,7 +52,7 @@ impl Fixture {
         let mut members = Vec::new();
         let mut snapshots = Vec::new();
         let mut intents = Vec::new();
-        for id in ["run-a", "run-b"] {
+        for id in ["run-1", "run-2"] {
             let record = RunContextRecord {
                 run_id: id.into(),
                 role: "Worker".into(),
@@ -108,8 +112,8 @@ impl Fixture {
                 committed: false,
                 superseded: false,
                 edges: vec![RecoveryEdge {
-                    from: "run-a".into(),
-                    to: "run-b".into(),
+                    from: "run-1".into(),
+                    to: "run-2".into(),
                     kind: "wait".into(),
                 }],
                 members: members.clone(),
@@ -172,7 +176,7 @@ impl Fixture {
             [TX, MANIFEST],
         )
         .unwrap();
-        for run in ["run-a", "run-b"] {
+        for run in ["run-1", "run-2"] {
             let member = RestartExpectedMember {
                 run_id: run.into(),
                 incarnation: "old".into(),
@@ -201,18 +205,22 @@ impl Fixture {
     }
     fn quarantine(claimed: bool, threads: bool) -> (Self, RecoveryActivationRequest) {
         let f = Self::new();
-        let activation = f.seed(claimed);
-        f.transaction(threads);
-        let (revision, _) = f.db().restart_revision_phase(TX).unwrap().unwrap();
-        f.handle()
+        let activation = f.seed_quarantine(claimed, threads);
+        (f, activation)
+    }
+    pub fn seed_quarantine(&self, claimed: bool, threads: bool) -> RecoveryActivationRequest {
+        let activation = self.seed(claimed);
+        self.transaction(threads);
+        let (revision, _) = self.db().restart_revision_phase(TX).unwrap().unwrap();
+        self.handle()
             .quarantine_cold_restart(TX.into(), revision, None)
             .unwrap();
-        (f, activation)
+        activation
     }
     /// What a disposal records through the production progress write, per thread.
     pub fn record_cleanup(&self, scratch: GraphDisposalStep) {
         let control = self.db().recovery_graph_control(MANIFEST).unwrap().unwrap();
-        for thread in ["run-a", "run-b"] {
+        for thread in ["run-1", "run-2"] {
             self.handle()
                 .write_recovery_graph_progress(GraphThreadProgressWrite {
                     key: GraphDisposalProgressKey {

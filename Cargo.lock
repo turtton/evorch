@@ -6979,6 +6979,7 @@ dependencies = [
  "sha2 0.10.9",
  "storage",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "windows-security",

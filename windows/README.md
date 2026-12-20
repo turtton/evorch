@@ -119,9 +119,14 @@ Build Tools with Desktop development with C++ and a Windows SDK, and Git.
 rustup target add wasm32-wasip1
 # Set WASI_SDK to an extracted WASI SDK 24 directory.
 cargo build --locked --release --target wasm32-wasip1 -p evorch-js-worker
-.\windows\build.ps1 -TestWorker
+.\windows\build.ps1 -TestWorker -TestRecovery
 .\windows\smoke.ps1 target/debug
 ```
+
+The optional `-TestRecovery` check runs the packaged CLI and Core against
+an isolated database. It verifies that a discard requires confirmation,
+that blocked operations stay blocked and that a second cold start preserves
+one discard and its audit record.
 
 The packaged worker embeds QuickJS compiled to WebAssembly. A separate
 Windows interpreter runs the guest with only standard streams, clocks and

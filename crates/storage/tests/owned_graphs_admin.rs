@@ -42,7 +42,7 @@ fn owned_snapshot_is_consistent_and_incomplete_membership_fails_closed() {
     assert_eq!(fresh[0].cas.component.revision, 1);
     f.sql()
         .execute(
-            "DELETE FROM restart_expected_members WHERE run_id='run-b'",
+            "DELETE FROM restart_expected_members WHERE run_id='run-2'",
             [],
         )
         .unwrap();

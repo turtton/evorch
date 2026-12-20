@@ -19,6 +19,10 @@ on:
       - crates/windows-security/**
       - crates/renderer-ipc/tests/inherited_channels.rs
       - crates/storage/tests/live_read.rs
+      - crates/storage/tests/admin_audit.rs
+      - crates/storage/tests/owned_graphs_admin.rs
+      - crates/storage/tests/quarantine_admin.rs
+      - crates/storage/tests/quarantine_admin/**
       - crates/config/assets/**
       - crates/config/tests/settings_suite/core.rs
       - crates/runtime/skills/builtin/**
@@ -42,7 +46,7 @@ env:
 jobs:
   platform:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 55 || 25 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -53,12 +57,20 @@ jobs:
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests
-      - run: cargo test --locked -p storage --test live_read
+      - run: cargo test --locked -p storage --test live_read --test admin_audit --test owned_graphs_admin
       - run: cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache
       # Show isolated fixture controls (including Winsock startup) without
       # passing libtest flags to the CLI-style Core handoff test executable.
       - run: cargo test --locked -p windows-security -- --show-output
         if: ${{ !cancelled() }}
+      # Keep the GUI test build off the critical path for the desktop artifact.
+      # Its dev dependencies differ from those of the packaged workbench.
+      - name: Test shared workbench screens and named pipe data channels
+        shell: pwsh
+        run: |
+          $flags = @('--locked')
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $flags += '--release' }
+          cargo test @flags -p gui --lib -- core_client::connection::data:: core_client::update:: core_client::clean_stop:: theme::fonts::
   guest:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -97,19 +109,13 @@ jobs:
         with:
           name: windows-js-guest
           path: target/wasm32-wasip1/release
-      - name: Build desktop binaries and exercise the isolated JS worker
+      - name: Build desktop binaries and test the JS worker and recovery operations
         shell: pwsh
-        run: ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff
+        run: ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery
       - name: Exercise the native workbench, CLI and resident Core
         timeout-minutes: 4
         shell: pwsh
         run: ./windows/smoke.ps1 "target/$env:PROFILE" -VerifyDatabase -TestHandoff
-      - name: Test shared workbench screens and named pipe data channels
-        shell: pwsh
-        run: |
-          $flags = @('--locked')
-          if ($env:PROFILE -eq 'release') { $flags += '--release' }
-          cargo test @flags -p gui --lib -- core_client::connection::data:: core_client::update:: core_client::clean_stop:: theme::fonts::
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: evorch-windows-x64-${{ env.PROFILE }}

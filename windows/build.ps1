@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 # Build the interpreter first. Hash the actual executable after signing, if any.
-param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff)
+param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff, [switch]$TestRecovery)
 $ErrorActionPreference = 'Stop'
 $flags = @('--locked')
 $profileName = 'debug'
@@ -25,23 +25,46 @@ if ($TestHandoff) {
 }
 cargo build @flags @handoff -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
 if ($LASTEXITCODE) { throw 'Desktop build failed' }
-if ($TestWorker) {
+if ($TestWorker -or $TestRecovery) {
     # Use the same private installation layout as smoke.ps1. Hosted runners
     # may grant other users write access to the checkout drive.
-    $artifacts = cargo test @flags -p tools --test windows_js --no-run --message-format=json-render-diagnostics
-    if ($LASTEXITCODE) { throw 'Windows JS test build failed' }
-    $test = @($artifacts | ForEach-Object { $_ | ConvertFrom-Json } |
-        Where-Object { $_.target.name -eq 'windows_js' -and $_.executable })
-    if ($test.Count -ne 1) { throw 'Expected one Windows JS test binary' }
+    $targets = @()
+    if ($TestWorker) { $targets += @('-p', 'tools', '--test', 'windows_js') }
+    if ($TestRecovery) { $targets += @('-p', 'storage', '--test', 'quarantine_admin') }
+    $artifacts = cargo test @flags @targets --no-run --message-format=json-render-diagnostics
+    if ($LASTEXITCODE) { throw 'Native integration test build failed' }
+    $tests = @($artifacts | ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.executable -and $_.target.kind -contains 'test' })
     $install = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA "evorch-js-$([guid]::NewGuid())")
-    $harness = Join-Path $install.FullName 'windows_js.exe'
+    $previousDesktop = $env:EVORCH_TEST_DESKTOP
+    $previousWorker = $env:EVORCH_TEST_JS_REQUIRED
     try {
-        Copy-Item $test[0].executable $harness
         Copy-Item $worker $install.FullName
-        $env:EVORCH_TEST_JS_REQUIRED = "1"
-        & $harness --nocapture
-        if ($LASTEXITCODE) { throw 'Windows JS worker test failed' }
+        if ($TestWorker) {
+            $test = @($tests | Where-Object { $_.target.name -eq 'windows_js' })
+            if ($test.Count -ne 1) { throw 'Expected one Windows JS test binary' }
+            $harness = Join-Path $install.FullName 'windows_js.exe'
+            Copy-Item $test[0].executable $harness
+            $env:EVORCH_TEST_JS_REQUIRED = "1"
+            & $harness --nocapture
+            if ($LASTEXITCODE) { throw 'Windows JS worker test failed' }
+        }
+        if ($TestRecovery) {
+            $test = @($tests | Where-Object { $_.target.name -eq 'quarantine_admin' })
+            if ($test.Count -ne 1) { throw 'Expected one recovery test binary' }
+            foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline') {
+                Copy-Item "target/$profileName/$name.exe" $install.FullName
+            }
+            $env:EVORCH_TEST_DESKTOP = $install.FullName
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $recovery = $test[0].executable
+            & $recovery --include-ignored --nocapture
+            if ($LASTEXITCODE) { throw 'Windows recovery tests failed' }
+            Write-Host "Packaged recovery and storage scenarios passed in $($timer.ElapsedMilliseconds) ms"
+        }
     } finally {
+        $env:EVORCH_TEST_DESKTOP = $previousDesktop
+        $env:EVORCH_TEST_JS_REQUIRED = $previousWorker
         Remove-Item -LiteralPath $install.FullName -Recurse -Force
     }
 }
