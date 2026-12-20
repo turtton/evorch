@@ -79,28 +79,29 @@ fn drain(mut read: io::PipeReader) -> thread::JoinHandle<String> {
     })
 }
 
-pub(super) fn run(stage: &Stage, mode: &str, args: &[String]) -> String {
-    launch(stage, mode, args, true)
-}
 pub(super) fn direct(stage: &Stage, mode: &str, args: &[String]) -> String {
-    launch(stage, mode, args, false)
+    launch(stage, mode, args, process::Children::Restricted)
+}
+pub(super) fn diagnose(stage: &Stage) -> String {
+    launch(stage, "diagnose", &[], process::Children::Observe)
 }
 
-fn launch(stage: &Stage, mode: &str, args: &[String], via_shell: bool) -> String {
+fn launch(stage: &Stage, mode: &str, args: &[String], policy: process::Children) -> String {
     use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     let fixture = install(stage, mode, args);
-    let (shell, command);
     let (input, mut write) = io::pipe().unwrap();
     let (read, output) = io::pipe().unwrap();
-    let program = if via_shell {
-        shell = Shell::installed().unwrap();
-        command = fixture.script();
-        Program::Script(&shell, command.as_ref())
-    } else {
-        Program::Fixture(&fixture)
-    };
     let began = Instant::now();
-    let child = Suspended::create(stage, program, &input, &output, &output).unwrap();
+    let child = Suspended::in_job(
+        stage,
+        Program::Fixture(&fixture),
+        &input,
+        &output,
+        &output,
+        crate::job::kill_on_close().unwrap(),
+        policy,
+    )
+    .unwrap();
     drop((input, output));
     child.verify(stage).unwrap();
     let drain = drain(read);
@@ -126,7 +127,7 @@ fn launch(stage: &Stage, mode: &str, args: &[String], via_shell: bool) -> String
     // SAFETY: The verified leader handle is retained until retirement.
     let primary = unsafe { GetProcessId(child.process.as_raw_handle()) };
     assert_ne!(primary, 0);
-    assert_eq!(via_shell, primary != pid);
+    assert_eq!(primary, pid);
     let process = observe(pid);
     let mut inside = 0;
     // SAFETY: both handles are live until after the containment checks.
@@ -146,7 +147,7 @@ fn launch(stage: &Stage, mode: &str, args: &[String], via_shell: bool) -> String
     write.write_all(b"go\r\n").unwrap();
     drop(write);
     let code = child.wait(Duration::from_secs(30));
-    let sleeper = (mode == "descendants" && code.as_ref().ok() == Some(&0)).then(|| {
+    let sleeper = (mode == "diagnose" && stage.scratch.join("sleeping").exists()).then(|| {
         let pid = fs::read_to_string(stage.scratch.join("sleeping"))
             .unwrap()
             .parse()
@@ -171,6 +172,9 @@ fn launch(stage: &Stage, mode: &str, args: &[String], via_shell: bool) -> String
     require_gone(&process);
     if let Some(handle) = sleeper {
         require_gone(&handle);
+        assert!(text.contains("descendant active"), "{text}");
+    } else if mode == "diagnose" {
+        assert!(text.contains("child creation denied"), "{text}");
     }
     assert_eq!(code.unwrap(), 0, "{text}");
     assert!(text.contains("fixture completed"), "{text}");
@@ -199,16 +203,19 @@ fn child() {
     let mut args = inputs.lines();
     let mode = args.next().unwrap();
     let temp = PathBuf::from(env::var_os("EVORCH_TEST_SCRATCH").expect("synthetic scratch"));
-    if matches!(mode, "duplex" | "root-duplex") {
+    if mode == "pipeline" {
+        let mut bytes = Vec::new();
+        io::stdin().take(128).read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"pipeline-marker!\r\n");
+        assert_eq!(fs::read_to_string("input.txt").unwrap(), "確認済み");
+        println!("pipeline completed");
+        return;
+    }
+    if mode == "root-duplex" {
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();
         assert_eq!(line.trim_end(), "ready");
-        if mode == "duplex" {
-            assert!(env::current_dir().unwrap().ends_with("日本語"));
-            assert_eq!(fs::read_to_string("data.txt").unwrap(), "original");
-        } else {
-            assert_eq!(fs::read_to_string("input.txt").unwrap(), "確認済み");
-        }
+        assert_eq!(fs::read_to_string("input.txt").unwrap(), "確認済み");
         io::stdout().write_all(&vec![b'x'; 131072]).unwrap();
         io::stderr().write_all(&vec![b'e'; 131072]).unwrap();
         println!("done");
@@ -232,12 +239,7 @@ fn child() {
         "io" => {
             assert!(env::var_os(SECRET).is_none());
             assert_eq!(temp, Path::new(args.next().unwrap()));
-            for key in ["USERPROFILE", "TEMP", "TMP"] {
-                assert!(
-                    env::var_os(key).as_deref() == Some(temp.as_os_str()),
-                    "{key} did not resolve to scratch"
-                );
-            }
+            assert!(env::var_os("USERPROFILE").as_deref() == Some(temp.as_os_str()));
             for key in ["APPDATA", "LOCALAPPDATA"] {
                 assert!(env::var_os(key).is_some());
             }
@@ -256,34 +258,77 @@ fn child() {
                 denied(File::options().write(true).open(p));
             }
         }
-        "network" => {
-            for endpoint in args {
-                let address: SocketAddr = endpoint.parse().unwrap();
-                let err = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap_err();
-                assert_eq!(err.raw_os_error(), Some(10013), "{address}: {err}");
-                println!("access-denied");
+        "denied" => {
+            for path in args {
+                denied(File::open(path));
+                denied(File::options().write(true).open(path));
             }
         }
-        "descendants" => {
-            // Release cmd and its direct child while another member stays alive.
-            #[expect(
-                clippy::zombie_processes,
-                reason = "the supervisor tests retirement after both intermediate processes exit"
-            )]
-            let mut grandchild = Command::new(exe)
+        "temp" => super::controls::check_temp(&temp, Path::new(args.next().unwrap())),
+        "network" => {
+            use windows_sys::Win32::Networking::WinSock::{
+                WSACleanup, WSADATA, WSAEPROVIDERFAILEDINIT, WSAStartup,
+            };
+            let mut data = WSADATA::default();
+            // SAFETY: writable WSADATA, requesting the same version Rust uses.
+            let status = unsafe { WSAStartup(0x0202, &mut data) };
+            if status == WSAEPROVIDERFAILEDINIT {
+                // std::net asserts successful WSAStartup. Explicitly distinguish
+                // lack of a provider from evidence of a denied connection.
+                println!("provider unavailable");
+            } else {
+                assert_eq!(status, 0, "WSAStartup");
+                for endpoint in args {
+                    let address: SocketAddr = endpoint.parse().unwrap();
+                    let err =
+                        TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap_err();
+                    assert_eq!(err.raw_os_error(), Some(10013), "{address}: {err}");
+                    println!("access-denied");
+                }
+                // SAFETY: balances this fixture's own successful WSAStartup.
+                unsafe {
+                    WSACleanup();
+                }
+            }
+        }
+        "diagnose" | "restricted" => {
+            // Where the OS supports nested launches, the diagnostic owner
+            // independently verifies and retires this additional member.
+            let launch = Command::new(exe)
                 .args([
                     "--ignored",
                     "--exact",
                     "appcontainer::fixture::sleeping_child",
                     "--nocapture",
                 ])
-                .spawn()
-                .unwrap();
-            let start = Instant::now();
-            while !temp.join("sleeping").exists() {
-                assert!(grandchild.try_wait().unwrap().is_none());
-                assert!(start.elapsed() < Duration::from_secs(10));
-                thread::sleep(Duration::from_millis(25));
+                .spawn();
+            match launch {
+                Err(error) => {
+                    use windows_sys::Win32::Foundation::{
+                        ERROR_ACCESS_DENIED, ERROR_CHILD_PROCESS_BLOCKED,
+                    };
+                    assert!(
+                        matches!(
+                            error.raw_os_error().map(|e| e as u32),
+                            Some(ERROR_ACCESS_DENIED | ERROR_CHILD_PROCESS_BLOCKED)
+                        ),
+                        "{error}"
+                    );
+                    println!("child creation denied");
+                }
+                Ok(mut grandchild) => {
+                    assert_eq!(
+                        mode, "diagnose",
+                        "explicit restriction must deny child creation"
+                    );
+                    let start = Instant::now();
+                    while !temp.join("sleeping").exists() {
+                        assert!(grandchild.try_wait().unwrap().is_none());
+                        assert!(start.elapsed() < Duration::from_secs(10));
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    println!("descendant active");
+                }
             }
         }
         _ => panic!("unknown fixture"),

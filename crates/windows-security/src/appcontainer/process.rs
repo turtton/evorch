@@ -16,8 +16,12 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     System::{
-        JobObjects::*, Threading::*,
-        WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
+        JobObjects::*,
+        Threading::*,
+        WindowsProgramming::{
+            PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
+            PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
+        },
     },
 };
 
@@ -83,7 +87,15 @@ pub(super) struct Suspended {
     pub process: OwnedHandle,
     thread: OwnedHandle,
     pub job: OwnedHandle,
+    policy: Children,
     retired: std::cell::Cell<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Children {
+    Restricted,
+    /// Observe Windows defaults without ever opting out of a restriction.
+    Observe,
 }
 
 pub(super) enum Program<'a> {
@@ -98,6 +110,26 @@ impl Suspended {
         stdin: &impl AsRawHandle,
         stdout: &impl AsRawHandle,
         stderr: &impl AsRawHandle,
+    ) -> io::Result<Self> {
+        Self::in_job(
+            stage,
+            program,
+            stdin,
+            stdout,
+            stderr,
+            job::kill_on_close()?,
+            Children::Restricted,
+        )
+    }
+
+    pub(super) fn in_job(
+        stage: &Stage,
+        program: Program<'_>,
+        stdin: &impl AsRawHandle,
+        stdout: &impl AsRawHandle,
+        stderr: &impl AsRawHandle,
+        job: OwnedHandle,
+        policy: Children,
     ) -> io::Result<Self> {
         let (shell, mut line) = match program {
             Program::Script(shell, script) => (
@@ -119,11 +151,12 @@ impl Suspended {
             output.as_raw_handle(),
             error.as_raw_handle(),
         ];
-        let job = job::kill_on_close().map_err(at("create private Job"))?;
         let jobs = [job.as_raw_handle()];
         let capabilities = stage.package.capabilities();
-        let policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
-        let mut attrs = Attributes::new(4).map_err(at("initialize startup attributes"))?;
+        let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+        let restricted = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+        let mut attrs = Attributes::new(if policy == Children::Restricted { 5 } else { 4 })
+            .map_err(at("initialize startup attributes"))?;
         // SAFETY: each attribute has the corresponding Win32 layout. The
         // package, handles and payloads are retained through process creation.
         unsafe {
@@ -144,10 +177,19 @@ impl Suspended {
             attrs
                 .update(
                     PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-                    (&raw const policy).cast(),
-                    size_of_val(&policy),
+                    (&raw const lpac).cast(),
+                    size_of_val(&lpac),
                 )
                 .map_err(at("set LPAC policy"))?;
+            if policy == Children::Restricted {
+                attrs
+                    .update(
+                        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                        (&raw const restricted).cast(),
+                        size_of_val(&restricted),
+                    )
+                    .map_err(at("require child-process restriction"))?;
+            }
             attrs
                 .update(
                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
@@ -193,8 +235,29 @@ impl Suspended {
                 process: OwnedHandle::from_raw_handle(info.hProcess),
                 thread: OwnedHandle::from_raw_handle(info.hThread),
                 job,
+                policy,
                 retired: std::cell::Cell::new(false),
             })
+        }
+    }
+
+    pub(super) fn child_policy(&self) -> io::Result<u32> {
+        use windows_sys::Win32::System::SystemServices::PROCESS_MITIGATION_CHILD_PROCESS_POLICY;
+        let mut policy = PROCESS_MITIGATION_CHILD_PROCESS_POLICY::default();
+        // SAFETY: live process handle and documented output layout for this class.
+        unsafe {
+            if GetProcessMitigationPolicy(
+                self.process.as_raw_handle(),
+                ProcessChildProcessPolicy,
+                (&raw mut policy).cast(),
+                size_of_val(&policy),
+            ) == 0
+            {
+                return Err(at("read child-process restriction")(
+                    io::Error::last_os_error(),
+                ));
+            }
+            Ok(policy.Anonymous.Flags)
         }
     }
 
@@ -214,6 +277,31 @@ impl Suspended {
             }
             if member == 0 {
                 return Err(io::Error::other("child not in sandbox job"));
+            }
+            let bits = child.child_policy()?;
+            // NoChildProcessCreation, without audit-only or secure child exceptions.
+            if self.policy == Children::Restricted && bits != 1 {
+                return Err(io::Error::other(format!(
+                    "unexpected child policy {bits:#x}"
+                )));
+            }
+            if self.policy == Children::Observe {
+                let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                if QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw mut limits).cast(),
+                    size_of_val(&limits) as u32,
+                    null_mut(),
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let limits = limits.BasicLimitInformation;
+                eprintln!(
+                    "effective child policy={bits:#x}, Job flags={:#x}, process limit={}",
+                    limits.LimitFlags, limits.ActiveProcessLimit
+                );
             }
             stage
                 .package

@@ -74,10 +74,11 @@ fn session_cancellation_never_resumes_a_suspended_child() {
 #[test]
 fn registered_snapshot_provides_independent_full_duplex_pipes() {
     let f = Fixture::new();
+    fs::write(f.project.join("日本語/out.txt"), vec![b'x'; 131072]).unwrap();
+    fs::write(f.project.join("日本語/err.txt"), vec![b'e'; 131072]).unwrap();
     let mut session = f.prepare(&mut || Ok(())).unwrap();
-    let stage = &session.resources.as_ref().unwrap().project.stage;
-    let installed = crate::appcontainer::fixture::install(stage, "duplex", &[]);
-    let script = installed.script();
+    let script =
+        "set /p answer=&&set answer&&type data.txt&&type out.txt&&type err.txt 1>&2&&echo done";
     let Pipes {
         mut input,
         output,
@@ -98,7 +99,6 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
     let write = input.write_all(b"ready\r\n");
     drop(input);
     let code = session.wait(Duration::from_secs(30));
-    drop(installed);
     session.retire().unwrap().cleanup.unwrap();
     assert!(group.leader().is_none());
     let out = stdout.join().unwrap();
@@ -111,7 +111,10 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
     );
     write.unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains(&format!("{}done", "x".repeat(131072))));
+    assert_eq!(
+        text,
+        format!("answer=ready\r\noriginal{}done\r\n", "x".repeat(131072))
+    );
     assert_eq!(err, vec![b'e'; 131072]);
     f.clean();
 }

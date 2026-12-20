@@ -39,13 +39,88 @@ fn shell_cwd_reads_snapshot() {
 }
 
 #[test]
-fn shell_profile_aliases_point_to_scratch() {
+fn shell_keeps_synthetic_home() {
     with_stage(|stage| {
-        for name in ["TEMP", "TMP", "USERPROFILE"] {
-            let check = format!(r#"if /i not "%{name}%"=="%EVORCH_TEST_SCRATCH%" exit /b 25"#);
-            command(stage, &check, 0);
-        }
+        command(
+            stage,
+            r#"if /i not "%USERPROFILE%"=="%EVORCH_TEST_SCRATCH%" exit /b 25"#,
+            0,
+        );
     });
+}
+
+// Called in an isolated fixture. Windows can redirect TEMP and TMP to
+// package storage even with a completely synthetic environment block.
+pub(super) fn check_temp(scratch: &Path, package: &Path) {
+    for key in ["TEMP", "TMP"] {
+        let dir = std::path::PathBuf::from(std::env::var_os(key).unwrap());
+        let base = [scratch, package]
+            .into_iter()
+            .find(|base| dir.starts_with(base))
+            .unwrap_or_else(|| panic!("{key} outside the package and synthetic scratch"));
+        let tail = dir.strip_prefix(base).unwrap();
+        assert!(
+            tail.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        );
+        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{key} inaccessible: {e}"));
+        let path = dir.join(format!("marker-{key}"));
+        write_new(&path, b"private");
+        let relative = path.strip_prefix(base).unwrap().to_str().unwrap();
+        let which = if base == scratch {
+            "scratch"
+        } else {
+            "package"
+        };
+        write_new(
+            &scratch.join(key),
+            format!("{which}\n{relative}").as_bytes(),
+        );
+    }
+}
+
+#[test]
+fn temp_aliases_are_private_to_the_existing_package_and_removed_with_it() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::new().unwrap();
+    let local = std::env::var_os("LOCALAPPDATA").unwrap();
+    let package = Path::new(&local)
+        .join("Packages")
+        .join(format!("evorch.{}", profile.id.simple()));
+    let stage = fixture_with(&root.path().join("one"), profile.id);
+    fixture::direct(&stage, "temp", &[package.to_str().unwrap().to_owned()]);
+    let mut denied = Vec::new();
+    for key in ["TEMP", "TMP"] {
+        let marker = fs::read_to_string(stage.scratch.join(key)).unwrap();
+        let (which, relative) = marker.split_once('\n').unwrap();
+        let base = match which {
+            "scratch" => &stage.scratch,
+            "package" => &package,
+            _ => unreachable!(),
+        };
+        let dir = crate::relative::open_root(base).unwrap();
+        let mut file = crate::relative::open_file(&dir, Path::new(relative)).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"private");
+        let path = base.join(relative);
+        assert_eq!(
+            crate::identity(&file).unwrap(),
+            crate::identity(&fs::File::open(&path).unwrap()).unwrap()
+        );
+        denied.push(path.to_str().unwrap().to_owned());
+    }
+    with_stage(|other| {
+        fixture::direct(other, "denied", &denied);
+    });
+    drop(stage);
+    profile.close().unwrap();
+    for path in denied {
+        if Path::new(&path).starts_with(&package) {
+            assert!(!Path::new(&path).try_exists().unwrap());
+        }
+    }
+    root.close().unwrap();
 }
 
 fn redirect(name: &str) {
@@ -69,16 +144,47 @@ fn shell_unicode_redirect() {
 }
 
 #[test]
-fn shell_runs_system_interpreter() {
+fn observe_default_child_creation_without_overriding_host_policy() {
     with_stage(|stage| {
-        command(stage, r#""%ComSpec%" /D /Q /C exit /b 37"#, 37);
+        let output = fixture::diagnose(stage);
+        assert!(output.contains("child creation denied") || output.contains("descendant active"));
+    });
+    with_stage(|stage| {
+        let shell = Shell::installed().unwrap();
+        let (stdin, eof) = io::pipe().unwrap();
+        drop(eof);
+        let (read, output) = io::pipe().unwrap();
+        let script = r#""%ComSpec%" /D /Q /C exit /b 37"#;
+        let child = Suspended::in_job(
+            stage,
+            Program::Script(&shell, script.as_ref()),
+            &stdin,
+            &output,
+            &output,
+            crate::job::kill_on_close().unwrap(),
+            process::Children::Observe,
+        )
+        .unwrap();
+        drop(output);
+        child.verify(stage).unwrap();
+        let (code, text) = run((child, read));
+        assert!(matches!(code, 1 | 37), "cmd result {code}: {text}");
+        eprintln!("default cmd child exit code {code}");
     });
 }
 
 #[test]
-fn primary_can_launch_a_child_inside_its_job() {
+fn explicit_child_policy_blocks_real_process_creation() {
     with_stage(|stage| {
-        fixture::direct(stage, "descendants", &[]);
+        let output = fixture::direct(stage, "restricted", &[]);
+        assert!(output.contains("child creation denied"));
+        assert!(!stage.scratch.join("sleeping").exists());
+    });
+    with_stage(|stage| {
+        let fixture = fixture::install(stage, "io", &[]);
+        command(stage, &fixture.script(), 1);
+        assert!(!stage.scratch.join("fixture.pid").exists());
+        command(stage, r#""%ComSpec%" /D /Q /C exit /b 37"#, 1);
     });
 }
 
