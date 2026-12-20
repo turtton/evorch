@@ -1,4 +1,4 @@
-//! A shell may edit existing data copies. The host never grants a package
+//! A shell may edit private copies of existing project files. The host never grants a package
 //! access to the originals. Only the launch owner can commit a verified edit.
 use super::{Object, names};
 use crate::{denied, file_times, identity, relative};
@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIB
 const MAX_FILE: u64 = 4 << 20;
 const MAX_TOTAL: u64 = 64 << 20;
 const MAX_FILES: usize = 4096;
+const MAX_CHANGED: usize = 8;
 
 pub(in crate::appcontainer) struct Manifest {
     root: PathBuf,
@@ -33,11 +34,15 @@ struct Entry {
     digest: [u8; 32],
 }
 
-/// A single edit to an existing file. Names and identities come from the
+/// Edits to existing files. Names and identities come from the
 /// trusted importer. The caller cannot substitute another destination.
 pub struct PendingEdit {
     root: PathBuf,
     id: Object,
+    changes: Vec<Change>,
+}
+
+struct Change {
     original: Entry,
     replacement: Vec<u8>,
 }
@@ -60,14 +65,16 @@ fn check_parents(ancestors: &[File], root: Object) -> io::Result<()> {
     Ok(())
 }
 
-fn data_file(path: &Path) -> bool {
+fn editable(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     path.extension().is_some_and(|ext| {
-        ["txt", "md", "csv", "tsv"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
+        [
+            "txt", "md", "csv", "tsv", "rs", "c", "h", "cpp", "hpp", "go",
+        ]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
     }) && !path
         .iter()
         .any(|part| part.to_string_lossy().starts_with('.'))
@@ -77,6 +84,12 @@ fn data_file(path: &Path) -> bool {
             "SKILL.md",
             "CMakeLists.txt",
             "requirements.txt",
+            "constraints.txt",
+            "build.rs",
+            "go.mod",
+            "go.sum",
+            "Cargo.toml",
+            "Cargo.lock",
         ]
         .iter()
         .any(|protected| name.eq_ignore_ascii_case(protected))
@@ -90,7 +103,7 @@ fn pair((dir, file): (&File, &File)) -> io::Result<(Object, Object)> {
     Ok((identity(dir)?, identity(file)?))
 }
 
-fn read(file: File) -> io::Result<Vec<u8>> {
+fn read(file: &File) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
     let len = meta.len();
     if len > MAX_FILE || !meta.is_file() {
@@ -117,7 +130,7 @@ impl Manifest {
             && self.total + meta.len() <= MAX_TOTAL
             && !meta.permissions().readonly()
             && visible(meta)
-            && data_file(path)
+            && editable(path)
     }
 
     pub(super) fn record(
@@ -145,8 +158,8 @@ impl Manifest {
         self,
         snapshot: &File,
     ) -> io::Result<Option<PendingEdit>> {
-        let mut pending = None;
-        let mut remaining = MAX_TOTAL + MAX_FILE;
+        let mut changes = Vec::new();
+        let mut remaining = MAX_TOTAL + MAX_FILE * MAX_CHANGED as u64;
         for entry in self.files {
             let dir = relative::open_directory(snapshot, entry.path.parent().ok_or_else(denied)?)?;
             let file = relative::open_source(&dir, entry.name()?)?;
@@ -156,24 +169,36 @@ impl Manifest {
             remaining = remaining
                 .checked_sub(file.metadata()?.len())
                 .ok_or(io::ErrorKind::FileTooLarge)?;
-            let data = read(file)?;
+            let data = read(&file)?;
             if entry.matches(&data) {
                 continue;
             }
-            if pending.is_some() {
+            if changes.len() == MAX_CHANGED {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "an isolated command changed multiple project files, no edits applied",
+                    "an isolated command changed more than eight project files, no edits applied",
                 ));
             }
-            pending = Some(PendingEdit {
-                root: self.root.clone(),
-                id: self.id,
+            changes.push(Change {
                 original: entry,
                 replacement: data,
             });
         }
-        Ok(pending)
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        changes.sort_unstable_by_key(|item| item.original.source.1);
+        if changes
+            .windows(2)
+            .any(|pair| pair[0].original.source.1 == pair[1].original.source.1)
+        {
+            return Err(denied());
+        }
+        Ok(Some(PendingEdit {
+            root: self.root,
+            id: self.id,
+            changes,
+        }))
     }
 }
 
@@ -202,44 +227,84 @@ impl Entry {
 }
 
 impl PendingEdit {
-    pub fn relative_path(&self) -> &Path {
-        &self.original.path
+    pub fn relative_paths(&self) -> impl ExactSizeIterator<Item = &Path> {
+        self.changes.iter().map(|item| item.original.path.as_path())
     }
 
-    /// Call once on the blocking owner. The gate runs after exclusive
-    /// transaction validation, immediately before commit. On an uncertain
-    /// return, inspect the pinned destination once and never retry.
+    #[cfg(test)]
     pub fn commit(self, gate: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-        let path = self.root.join(self.relative_path());
-        let pins = relative::pin_parents(&path)?;
-        let parent = pins.last().ok_or_else(denied)?;
-        check_parents(&pins, self.id)?;
-        let entry = &self.original;
-        let name = entry.name()?;
-        if identity(&relative::open_root(&self.root)?)? != self.id
-            || identity(parent)? != entry.source.0
-            || !names(parent, super::Limits::default().entries, &mut || Ok(()))?
-                .iter()
-                .any(|item| item == name.as_os_str())
-        {
+        self.commit_with(|| Ok(()), gate)
+    }
+
+    /// One blocking owner holds the whole set through publication. Only
+    /// the final gate can authorize committing any of these changes.
+    pub fn commit_with(
+        self,
+        mut check: impl FnMut() -> io::Result<()>,
+        gate: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if identity(&relative::open_root(&self.root)?)? != self.id {
             return Err(changed());
         }
-        let file = relative::open_source(parent, name)?;
-        entry.validate(&file)?;
-        let expected = read(file)?;
-        if !entry.matches(&expected) {
-            return Err(changed());
+        let mut pins = Vec::with_capacity(self.changes.len());
+        let mut checked = std::collections::BTreeSet::new();
+        for change in &self.changes {
+            check()?;
+            let entry = &change.original;
+            let path = self.root.join(&entry.path);
+            let ancestors = relative::pin_parents(&path)?;
+            check_parents(&ancestors, self.id)?;
+            let parent = ancestors.last().ok_or_else(denied)?;
+            if identity(parent)? != entry.source.0 || !editable(&entry.path) {
+                return Err(changed());
+            }
+            // Require exact long names, once per distinct directory.
+            if checked.insert(entry.source.0) {
+                let listing = names(parent, super::Limits::default().entries, &mut check)?;
+                for sibling in self
+                    .changes
+                    .iter()
+                    .filter(|s| s.original.source.0 == entry.source.0)
+                {
+                    let name = sibling.original.name()?.as_os_str();
+                    if listing
+                        .binary_search_by(|item| item.as_os_str().cmp(name))
+                        .is_err()
+                    {
+                        return Err(changed());
+                    }
+                }
+            }
+            let file = relative::open_source(parent, entry.name()?)?;
+            entry.validate(&file)?;
+            let expected = read(&file)?;
+            if !entry.matches(&expected) {
+                return Err(changed());
+            }
+            pins.push((path, ancestors, expected));
         }
+        let updates = pins
+            .iter()
+            .zip(&self.changes)
+            .map(|((path, ancestors, expected), change)| {
+                Ok(relative::Replacement {
+                    path,
+                    parent: ancestors.last().ok_or_else(denied)?,
+                    id: change.original.source.1,
+                    expected,
+                    replacement: &change.replacement,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let mut committing = false;
         let result = relative::replace_guarded(
-            &path,
-            parent,
-            entry.source.1,
-            &expected,
-            &self.replacement,
-            |file| entry.validate(file),
+            &updates,
+            |index, file| self.changes[index].original.validate(file),
+            check,
             || {
-                check_parents(&pins, self.id)?;
+                for (_, ancestors, _) in &pins {
+                    check_parents(ancestors, self.id)?;
+                }
                 gate()?;
                 committing = true;
                 Ok(())
@@ -252,22 +317,93 @@ impl PendingEdit {
                 io::ErrorKind::Unsupported,
                 "project edits require Transactional NTFS, no edits applied",
             )),
-            Err(error) if committing => {
-                let current = relative::open_source(parent, name).and_then(|file| {
-                    if identity(&file)? != entry.source.1 {
-                        return Err(changed());
-                    }
-                    read(file)
-                });
-                match current {
-                    Ok(data) if data == self.replacement => Ok(()),
-                    Ok(data) if data == expected => Err(error),
-                    _ => Err(io::Error::other(format!(
-                        "project edit outcome unknown after commit failure ({error}), inspect the file before continuing"
-                    ))),
-                }
-            }
+            Err(error) if committing => reconcile(&updates, error, read),
             Err(error) => Err(error),
         }
+    }
+}
+
+// A failed commit can have taken effect. Inspect the pinned destinations
+// once without another write. Only an unambiguous whole-set result counts.
+fn reconcile(
+    updates: &[relative::Replacement<'_>],
+    error: io::Error,
+    mut contents: impl FnMut(&File) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    // Retain every read pin so all observed versions coexist through
+    // the decision, even when another writer races a later file.
+    let mut held = Vec::with_capacity(updates.len());
+    let mut original = true;
+    let mut replaced = true;
+    for update in updates {
+        let current = (|| {
+            let name = Path::new(update.path.file_name().ok_or_else(denied)?);
+            let file = relative::open_source(update.parent, name)?;
+            if identity(&file)? != update.id {
+                return Err(changed());
+            }
+            let data = contents(&file)?;
+            held.push(file);
+            Ok(data)
+        })();
+        original &= current.as_deref().is_ok_and(|data| data == update.expected);
+        replaced &= current
+            .as_deref()
+            .is_ok_and(|data| data == update.replacement);
+    }
+    if replaced {
+        Ok(())
+    } else if original {
+        Err(error)
+    } else {
+        Err(io::Error::other(format!(
+            "project edit outcome unknown after commit failure ({error}), inspect all affected files before continuing"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn reconciliation_holds_all_files_and_reports_mixed_or_unreadable_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = relative::open_root(dir.path()).unwrap();
+        let paths = [dir.path().join("one.rs"), dir.path().join("two.h")];
+        let updates = paths.each_ref().map(|path| {
+            fs::write(path, "after").unwrap();
+            relative::Replacement {
+                path,
+                parent: &parent,
+                id: identity(&File::open(path).unwrap()).unwrap(),
+                expected: b"before",
+                replacement: b"after",
+            }
+        });
+        let failure = || io::Error::other("commit failed");
+        let mut seen = 0;
+        reconcile(&updates, failure(), |file| {
+            seen += 1;
+            if seen == 2 {
+                assert!(fs::write(&paths[0], "concurrent").is_err());
+                assert!(fs::rename(&paths[0], dir.path().join("moved")).is_err());
+            }
+            read(file)
+        })
+        .unwrap();
+        assert_eq!(seen, 2);
+        fs::write(&paths[0], "before").unwrap();
+        let result = || {
+            reconcile(&updates, failure(), read)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(result().contains("outcome unknown"));
+        fs::write(&paths[1], "before").unwrap();
+        assert_eq!(result(), "commit failed");
+        fs::remove_file(&paths[1]).unwrap();
+        assert!(result().contains("outcome unknown"));
     }
 }

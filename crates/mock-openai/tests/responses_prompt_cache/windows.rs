@@ -38,6 +38,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     let project = root.path().join("work");
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("marker.txt"), "stable-input\r\n").unwrap();
+    std::fs::write(project.join("example.rs"), "// old\r\n").unwrap();
     let ledger = sandbox::SpawnLedger::new();
     let extra = root.path().join("資料");
     std::fs::create_dir(&extra).unwrap();
@@ -60,7 +61,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             0,
             "call-1",
             "shell",
-            [r#"{"command":"echo other>>marker.txt"}"#],
+            [r#"{"command":"echo denied>example.rs&&echo other>>marker.txt"}"#],
         ),
         ScriptedResponse::tool_call(
             "resp-2",
@@ -108,7 +109,9 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             0,
             "call-7",
             "shell",
-            [r#"{"command":"echo stable-input-new>>marker.txt&&type marker.txt"}"#],
+            [
+                r#"{"command":"echo // new>example.rs&&echo stable-input-new>>marker.txt&&type marker.txt"}"#,
+            ],
         ),
         ScriptedResponse::tool_call(
             "resp-8",
@@ -157,6 +160,11 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(name, "shell");
         let result = shell.execute(input.clone()).await.unwrap();
         assert_eq!(result.is_error, step == 0, "{}", result.content);
+        let expected = if step < 6 { "// old\r\n" } else { "// new\r\n" };
+        assert_eq!(
+            std::fs::read_to_string(project.join("example.rs")).unwrap(),
+            expected
+        );
         if step < 6 {
             assert_eq!(
                 std::fs::read(project.join("marker.txt")).unwrap(),
@@ -215,7 +223,8 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     assert!(description("shell").contains("cmd.exe"));
     for name in ["run_js", "shell"] {
         assert!(description(name).contains("thread attachment directory"));
-        assert!(description(name).contains("one existing"));
+        assert!(description(name).contains("up to eight existing"));
+        assert!(description(name).contains("build.rs"));
     }
     assert!(
         requests[6].body["input"]

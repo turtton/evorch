@@ -50,7 +50,7 @@ fn changed(f: &Fixture) -> crate::appcontainer::PendingEdit {
         .unwrap()
         .unwrap();
     f.clean();
-    assert_eq!(edit.relative_path(), Path::new("日本語/data.txt"));
+    assert!(edit.relative_paths().eq([Path::new("日本語/data.txt")]));
     edit
 }
 
@@ -115,16 +115,106 @@ fn recheck_original_identity_contents_and_streams_before_committing() {
 }
 
 #[test]
-fn multiple_changes_oversized_copies_and_cleanup_errors_never_publish() {
-    let f = Fixture::new();
-    let dir = f.project.join("日本語");
-    fs::write(dir.join("other.md"), "untouched").unwrap();
-    assert!(finish(start(&f, "echo x>data.txt&&echo y>other.md"), true).is_err());
-    f.clean();
-    assert_eq!(fs::read(dir.join("other.md")).unwrap(), b"untouched");
+fn source_edits_commit_atomically_and_keep_the_eighth_file_checked() {
+    for outcome in ["cancel", "conflict", "overflow", "commit"] {
+        let f = Fixture::new();
+        let dir = f.project.join("日本語");
+        fs::create_dir(dir.join("src")).unwrap();
+        let names = [
+            r"src\main.rs",
+            r"src\code.c",
+            r"src\code.h",
+            r"src\more.cpp",
+            "more.hpp",
+            "main.go",
+            "readme.MD",
+            "data.txt",
+            "ninth.tsv",
+        ];
+        for name in names {
+            fs::write(dir.join(name), "original").unwrap();
+        }
+        let count = if outcome == "overflow" { 9 } else { 8 };
+        let script = names[..count]
+            .iter()
+            .map(|name| format!("echo clean>{name}"))
+            .collect::<Vec<_>>()
+            .join("&&");
+        let since = std::time::Instant::now();
+        let pending = finish(start(&f, &script), true);
+        f.clean();
+        let mut raced = None;
+        let mut gates = 0;
+        if outcome == "overflow" {
+            assert!(matches!(pending, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+        } else {
+            let edit = pending.unwrap().unwrap();
+            assert_eq!(edit.relative_paths().len(), count);
+            if outcome == "conflict" {
+                let last = f.project.join(edit.relative_paths().last().unwrap());
+                fs::write(&last, "host").unwrap();
+                raced = Some(last);
+            }
+            let result = edit.commit(|| {
+                gates += 1;
+                assert!(raced.is_none());
+                // Every replacement has been staged and all file handles
+                // closed. Host readers still see only the original set.
+                for name in &names[..count] {
+                    assert_eq!(fs::read(dir.join(name))?, b"original");
+                    assert!(
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(dir.join(name))
+                            .is_err()
+                    );
+                }
+                if outcome == "cancel" {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            });
+            if matches!(&result, Err(e) if e.kind() == io::ErrorKind::Unsupported)
+                && std::env::var_os("GITHUB_ACTIONS").is_none()
+            {
+                return;
+            }
+            match outcome {
+                "commit" => result.unwrap(),
+                "cancel" => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted),
+                _ => assert!(result.is_err()),
+            }
+        }
+        assert_eq!(gates, usize::from(matches!(outcome, "commit" | "cancel")));
+        eprintln!(
+            "Isolated batch of {count} ({outcome}): {:?}",
+            since.elapsed()
+        );
+        for (index, name) in names.iter().enumerate() {
+            let path = dir.join(name);
+            let expected = if Some(&path) == raced.as_ref() {
+                "host"
+            } else if outcome == "commit" && index < count {
+                "clean\r\n"
+            } else {
+                "original"
+            };
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                expected,
+                "{outcome}: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn oversized_copies_and_cleanup_errors_never_publish() {
     for problem in ["size", "stream", "cleanup"] {
         let f = Fixture::new();
-        let mut session = start(&f, "echo update>data.txt");
+        let source = f.project.join("日本語/example.rs");
+        fs::write(&source, "old").unwrap();
+        let mut session = start(&f, "echo update>data.txt&&echo new>example.rs");
         let pipes = session.start().unwrap();
         session.resume().unwrap();
         assert_eq!(session.wait(Duration::from_secs(10)).unwrap(), 0);
@@ -154,6 +244,7 @@ fn multiple_changes_oversized_copies_and_cleanup_errors_never_publish() {
             fs::read(f.project.join("日本語/data.txt")).unwrap(),
             b"original"
         );
+        assert_eq!(fs::read(source).unwrap(), b"old");
         drop(pin);
     }
 }
@@ -166,6 +257,11 @@ fn grants_never_cover_hidden_directories_rules_or_programs() {
     for name in [
         r".git\config.txt",
         "AGENTS.md",
+        "Build.RS",
+        "cmakeLISTS.txt",
+        "requirements.txt",
+        "Cargo.toml",
+        "go.mod",
         "task.exe",
         "helper.dll",
         "launch.cmd",

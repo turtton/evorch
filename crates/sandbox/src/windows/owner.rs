@@ -345,7 +345,7 @@ impl Launch {
                 self.check()?;
                 let _project = shell.pin_project()?;
                 if let Some(permit) = &self.permit {
-                    if permit.validate(std::path::Path::new("")).is_ok() {
+                    if permit.validate().is_ok() {
                         shell.command.allow_project_edits();
                     } else {
                         // A missing grant must never enable a staging write.
@@ -447,7 +447,7 @@ impl Launch {
         let project = if let Running::Isolated(active) = session {
             let project = active.workspace.pin()?;
             if let Some(permit) = &self.permit {
-                permit.validate(std::path::Path::new(""))?;
+                permit.validate()?;
             }
             if let Some(dir) = &active.external {
                 dir.validate(&active.workspace)?;

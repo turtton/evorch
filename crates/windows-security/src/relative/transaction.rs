@@ -1,4 +1,4 @@
-//! Conditional single-file writes on local NTFS. TxF is optional. Never
+//! Atomic conditional writes on local NTFS. TxF is optional. Never
 //! retry a failed transaction as an ordinary write.
 use super::{check_name, denied, identity, pin_parents};
 use std::{
@@ -142,70 +142,103 @@ fn replace(
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Update> {
     replace_guarded(
-        path,
-        parent,
-        id,
-        expected,
-        replacement,
-        |_| Ok(()),
+        &[Replacement {
+            path,
+            parent,
+            id,
+            expected,
+            replacement,
+        }],
+        |_, _| Ok(()),
+        || Ok(()),
         before_commit,
     )
 }
 
-/// Check additional source invariants on the exclusive transacted handle.
-/// Only a successful gate permits committing the already verified data.
+/// One element of an atomic conditional update. The caller keeps each
+/// parent open until the whole outcome (including reconciliation) is known.
+pub(crate) struct Replacement<'a> {
+    pub path: &'a Path,
+    pub parent: &'a File,
+    pub id: (u64, u64),
+    pub expected: &'a [u8],
+    pub replacement: &'a [u8],
+}
+
+fn unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error().map(|v| v as u32),
+        Some(
+            ERROR_NOT_SUPPORTED
+                | ERROR_RM_NOT_ACTIVE
+                | ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE
+                | ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED
+        )
+    )
+}
+
+/// Acquire files in stable identity order and recheck every original on
+/// its exclusive handle before staging anything. Releasing the handles
+/// still leaves writer exclusion with the transaction until commit.
 pub(crate) fn replace_guarded(
-    path: &Path,
-    parent: &File,
-    id: (u64, u64),
-    expected: &[u8],
-    replacement: &[u8],
-    validate: impl FnOnce(&File) -> io::Result<()>,
+    changes: &[Replacement<'_>],
+    validate: impl Fn(usize, &File) -> io::Result<()>,
+    mut check: impl FnMut() -> io::Result<()>,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Update> {
-    check_name(
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(denied)?,
-    )?;
-    let pins = pin_parents(path)?;
-    let held = pins.last().ok_or_else(denied)?;
-    if identity(held)? != identity(parent)? {
-        return Ok(Update::Changed);
+    if changes.is_empty() || changes.windows(2).any(|pair| pair[0].id >= pair[1].id) {
+        return Err(denied());
     }
-    if !local_ntfs(path, held)? {
-        return Ok(Update::Unsupported);
-    }
-    let opened = Transaction::begin().and_then(|tx| tx.open(path).map(|file| (tx, file)));
-    let (tx, mut file) = match opened {
-        Ok(pair) => pair,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Update::Changed),
-        Err(e)
-            if matches!(
-                e.raw_os_error().map(|v| v as u32),
-                Some(
-                    ERROR_NOT_SUPPORTED
-                        | ERROR_RM_NOT_ACTIVE
-                        | ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE
-                        | ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED
-                )
-            ) =>
-        {
+    let mut ancestors = Vec::with_capacity(changes.len());
+    for change in changes {
+        check()?;
+        let path = change.path;
+        check_name(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(denied)?,
+        )?;
+        let pins = pin_parents(path)?;
+        let held = pins.last().ok_or_else(denied)?;
+        if identity(held)? != identity(change.parent)? {
+            return Ok(Update::Changed);
+        }
+        if !local_ntfs(path, held)? {
             return Ok(Update::Unsupported);
         }
+        ancestors.push(pins);
+    }
+    let tx = match Transaction::begin() {
+        Ok(tx) => tx,
+        Err(e) if unsupported(&e) => return Ok(Update::Unsupported),
         Err(e) => return Err(e),
     };
-    if !matches(&mut file, id, expected)? {
-        return Ok(Update::Changed);
+    // Dropped before tx on every early return, including cancellation.
+    let mut files = Vec::with_capacity(changes.len());
+    for (index, change) in changes.iter().enumerate() {
+        check()?;
+        let mut file = match tx.open(change.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Update::Changed),
+            Err(e) if unsupported(&e) => return Ok(Update::Unsupported),
+            Err(e) => return Err(e),
+        };
+        if !matches(&mut file, change.id, change.expected)? {
+            return Ok(Update::Changed);
+        }
+        validate(index, &file)?;
+        files.push(file);
     }
-    validate(&file)?;
-    file.rewind()?;
-    file.write_all(replacement)?;
-    file.set_len(replacement.len() as u64)?;
-    if !matches(&mut file, id, replacement)? {
-        return Err(io::Error::other("unverified transaction contents"));
+    for (file, change) in files.iter_mut().zip(changes) {
+        check()?;
+        file.rewind()?;
+        file.write_all(change.replacement)?;
+        file.set_len(change.replacement.len() as u64)?;
+        if !matches(file, change.id, change.replacement)? {
+            return Err(io::Error::other("unverified transaction contents"));
+        }
     }
-    drop(file);
+    drop(files);
     before_commit()?;
     tx.commit()?;
     Ok(Update::Committed)

@@ -26,7 +26,7 @@ use crate::tools::shell_escalation::{
 
 mod guidance;
 #[cfg(windows)]
-pub(in crate::tools) use guidance::SEARCH;
+pub(in crate::tools) use guidance::{EDITS, SEARCH};
 #[cfg(test)]
 mod job_tests;
 mod jobs;

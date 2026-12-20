@@ -10,7 +10,7 @@ fn prepare(root: &Path, paths: &LivePaths, ledger: &SpawnLedger) -> IsolatedProc
         crate::platform::detect_owned(SandboxConfig::from_boundary(boundary), ledger).unwrap();
     let mut shell = plan(sandbox.as_ref());
     shell.command = windows_security::appcontainer::Invocation::parse(
-        "echo changed>data.txt&&echo ready".into(),
+        "echo changed>data.txt&&echo new>example.rs&&echo ready".into(),
     )
     .unwrap();
     shell
@@ -34,6 +34,8 @@ async fn a_pending_edit_requires_live_setup_and_an_unchanged_host_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.txt");
         fs::write(&path, "original").unwrap();
+        let source = dir.path().join("example.rs");
+        fs::write(&source, "old").unwrap();
         let ledger = SpawnLedger::new();
         let paths = LivePaths::default();
         let (stop, cancel) = watch::channel(false);
@@ -115,6 +117,11 @@ async fn a_pending_edit_requires_live_setup_and_an_unchanged_host_file() {
             _ => "original",
         };
         assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{action}");
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            if action == "commit" { "new\r\n" } else { "old" },
+            "{action}"
+        );
     }
 }
 

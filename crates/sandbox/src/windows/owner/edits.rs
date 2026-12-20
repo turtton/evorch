@@ -1,9 +1,10 @@
-//! A successful shell may publish a single validated data edit. Keep the
+//! A successful shell may publish one atomic set of edits. Keep the
 //! registered owner through the transaction and any uncertain-outcome check.
 use super::super::{Workspace, directory::Generation};
 use super::{ChildEntry, Launch, Request};
 use crate::{PathAccess, ledger::FenceState, upload::normalized_root};
 use std::{
+    cell::Cell,
     io,
     path::Path,
     sync::{
@@ -97,7 +98,11 @@ impl Permit {
 
     // The owner separately pins the workspace, scratch and thread exclusions.
     // Project precedence in the mount plan must not shadow a protected root.
-    pub(super) fn validate(&self, relative: &Path) -> io::Result<()> {
+    pub(super) fn validate(&self) -> io::Result<()> {
+        self.validate_paths(std::iter::empty())
+    }
+
+    fn validate_paths<'a>(&self, mut paths: impl Iterator<Item = &'a Path>) -> io::Result<()> {
         drop(self.hold()?);
         let root = &self.workspace.root;
         let boundary = &self.workspace.boundary;
@@ -105,7 +110,7 @@ impl Permit {
         snapshot.require_complete().map_err(io::Error::other)?;
         if boundary.is_scratch_only_writes()
             || snapshot.access(root) != Some(PathAccess::ReadWrite)
-            || snapshot.access(&root.join(relative)) != Some(PathAccess::ReadWrite)
+            || paths.any(|path| snapshot.access(&root.join(path)) != Some(PathAccess::ReadWrite))
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -181,25 +186,36 @@ impl Permit {
         entry: &ChildEntry,
         edit: PendingEdit,
     ) -> io::Result<bool> {
-        let mut denied = None;
-        let mut admit = |result: io::Result<()>| {
+        let denied = Cell::new(None);
+        let admit = |result: io::Result<()>| {
             if let Err(ref error) = result {
-                denied = match error.kind() {
+                denied.set(match error.kind() {
                     io::ErrorKind::Interrupted => Some(CANCELLED),
                     io::ErrorKind::TimedOut => Some(TIMED_OUT),
                     _ => None,
-                };
+                });
             }
             result
         };
         let result = (|| {
             admit(self.wait_attached(launch, entry))?;
             let _pins = self.workspace.pin()?;
-            self.validate(edit.relative_path())?;
-            edit.commit(|| admit(self.begin(launch, entry)))
+            self.validate_paths(edit.relative_paths())?;
+            edit.commit_with(
+                || {
+                    admit(launch.check().and_then(|()| {
+                        if launch.stop.stopped() {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        drop(entry.admit_publication()?);
+                        Ok(())
+                    }))
+                },
+                || admit(self.begin(launch, entry)),
+            )
         })();
         let control = &launch.stop.0;
-        if let Some(state) = denied {
+        if let Some(state) = denied.get() {
             control.store(state, Ordering::Release);
             return Ok(false);
         }

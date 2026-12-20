@@ -54,27 +54,43 @@ pub(super) async fn supervised_shell_edits(project: &Path, ledger: &SpawnLedger)
         };
         assert_eq!(fs::read_to_string(&notes).unwrap(), text);
     }
-    let expected = fs::read(&notes).unwrap();
-    for cmd in [
-        "echo partial>notes.txt&exit /b 7",
-        "echo first>notes.txt&&echo second>other.csv",
-    ] {
-        let result = shell.execute(json!({"command":cmd, "cwd":"編集"})).await;
-        if cmd.contains("other.csv") {
-            let message = match result {
-                Ok(output) => {
-                    assert!(output.is_error);
-                    output.content
-                }
-                Err(error) => error.to_string(),
-            };
-            assert!(message.contains("multiple project files"), "{message}");
-        } else {
-            assert!(result.unwrap().is_error);
-        }
-        assert_eq!(fs::read(&notes).unwrap(), expected);
-        assert_eq!(fs::read(&other).unwrap(), b"1,2\r\n");
+    let source = dir.join("example.rs");
+    fs::write(&source, "// old\r\n").unwrap();
+    for interactive in [false, true] {
+        let before = Instant::now();
+        let result = shell
+            .execute(json!({
+                "command":"echo // changed>>example.rs&&echo x,y>>other.csv", "cwd":"編集",
+                "interactive": interactive, "timeout_ms":30000
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        eprintln!(
+            "Isolated two-file commit, ConPTY={interactive}: {:?}",
+            before.elapsed()
+        );
+        let count = if interactive { 2 } else { 1 };
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            format!("// old\r\n{}", "// changed\r\n".repeat(count))
+        );
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            format!("1,2\r\n{}", "x,y\r\n".repeat(count))
+        );
     }
+    let expected = fs::read(&notes).unwrap();
+    let original = fs::read(&source).unwrap();
+    let result = shell
+        .execute(json!({
+            "command":"echo partial>notes.txt&&echo partial>example.rs&exit /b 7", "cwd":"編集"
+        }))
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert_eq!(fs::read(&notes).unwrap(), expected);
+    assert_eq!(fs::read(&source).unwrap(), original);
     let result = shell
         .execute(json!({
             "command":"echo denied>>notes.txt", "cwd":external
@@ -87,7 +103,7 @@ pub(super) async fn supervised_shell_edits(project: &Path, ledger: &SpawnLedger)
     for action in ["stop", "conflict"] {
         let result = shell
             .execute(json!({
-                "command":"echo transient>notes.txt&&echo pending&&set /p value=",
+                "command":"echo transient>example.rs&&echo transient>notes.txt&&echo pending&&set /p value=",
                 "cwd":"編集", "yield_ms":0,"timeout_ms":30000
             }))
             .await
@@ -134,6 +150,7 @@ pub(super) async fn supervised_shell_edits(project: &Path, ledger: &SpawnLedger)
             );
             assert_eq!(fs::read(&notes).unwrap(), b"host edit");
         }
+        assert_eq!(fs::read(&source).unwrap(), original);
     }
     shell.drain_shell_jobs("").await.unwrap();
 }
