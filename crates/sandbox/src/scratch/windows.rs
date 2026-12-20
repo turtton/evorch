@@ -80,21 +80,45 @@ impl Drop for Temporary {
 }
 pub(crate) fn temporary(base: &Path, prefix: &str) -> io::Result<Temporary> {
     let path = base.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
-    ensure_private(&path)?;
+    windows_security::create_private(&path)?;
     Ok(Temporary(Some(path)))
 }
 
 pub(super) mod managed {
     use super::*;
-    use sha2::{Digest, Sha256};
-    pub(in crate::scratch) fn owner_digest(owner: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(owner))
-    }
+    use crate::scratch::marker::{Format, LIMIT, MARKER};
+    use std::io::Write;
     #[derive(Debug)]
     pub(crate) struct Lease(File);
     impl Lease {
         pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
             Ok(Self(open_private(path)?))
+        }
+        pub(in crate::scratch) fn mark(&self, path: &Path, format: &Format) -> io::Result<()> {
+            self.validate(path)?;
+            let marker = path.join(MARKER);
+            match marker.symlink_metadata() {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let data = serde_json::to_vec(format)?;
+            if data.len() as u64 > LIMIT {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let mut staged = crate::private_temp_file(path)?;
+            staged.write_all(&data)?;
+            match staged.persist_noclobber(marker) {
+                Ok(_) => Ok(()),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(e.error),
+            }
+        }
+        pub(crate) fn mark_attachments(&self, path: &Path, owner: &Path) -> io::Result<()> {
+            self.mark(
+                path,
+                &Format::new(crate::scratch::marker::Kind::Attachments, Some(owner)),
+            )
         }
         pub(crate) fn validate(&self, path: &Path) -> io::Result<()> {
             if identity(&self.0)? != identity(&open_private(path)?)? {
@@ -105,8 +129,10 @@ pub(super) mod managed {
     }
 }
 
+mod orphans;
 pub(super) mod cleanup {
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, mpsc};
     use std::thread::{Builder, JoinHandle};
     pub(in crate::scratch) type Identity = (u64, u64);
@@ -114,6 +140,7 @@ pub(super) mod cleanup {
         identity(&open_private(path)?)
     }
     enum Task {
+        Orphans(PathBuf),
         Exact(PathBuf, Identity),
         Trash(PathBuf, Identity),
     }
@@ -136,6 +163,7 @@ pub(super) mod cleanup {
     }
     fn run(task: Task) -> io::Result<()> {
         match task {
+            Task::Orphans(base) => orphans::scan(&base),
             Task::Exact(path, expected) => remove(&path, expected),
             Task::Trash(parent, expected) => {
                 let pin = open_private(&parent)?;
@@ -203,22 +231,21 @@ pub(super) mod cleanup {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(Worker { queue, handle }) = worker.take() {
+            orphans::STOP.store(true, Ordering::Release);
             drop(queue);
-            handle
-                .join()
-                .map_err(|_| io::Error::other("scratch cleanup failed"))?;
+            let joined = handle.join();
+            orphans::STOP.store(false, Ordering::Release);
+            joined.map_err(|_| io::Error::other("scratch cleanup failed"))?;
         }
         Ok(())
     }
-    /// New work starts the worker lazily.
     pub fn resume_scratch_cleanup() -> io::Result<()> {
+        if orphans::RETRY.swap(false, Ordering::AcqRel) {
+            request_orphan_scratch_cleanup()?;
+        }
         Ok(())
     }
-    /// Never infer ownership of an orphan from names alone.
     pub fn request_orphan_scratch_cleanup() -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Windows scratch cannot reclaim unverified orphan roots",
-        ))
+        service().submit(Task::Orphans(crate::scratch::base()))
     }
 }

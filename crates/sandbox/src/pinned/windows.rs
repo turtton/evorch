@@ -128,6 +128,12 @@ pub fn list_directory_names_bounded(dir: &File, limit: usize) -> io::Result<Vec<
     if windows_security::identity(&handle)? != windows_security::identity(dir)? {
         return Err(changed(Path::new(".")));
     }
+    enumerate_from_start(&handle, limit)
+}
+
+/// Caller owns the cursor exclusively. Used when a DELETE lease prohibits
+/// reopening the directory with a second independent cursor.
+pub(crate) fn enumerate_from_start(handle: &File, limit: usize) -> io::Result<Vec<OsString>> {
     let mut names = Vec::new();
     let mut words = vec![0u64; 8192];
     let mut mode = FileIdBothDirectoryRestartInfo;

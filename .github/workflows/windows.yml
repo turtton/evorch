@@ -39,6 +39,7 @@ jobs:
       - run: cargo test --locked -p windows-security -p core-instance -p renderer-ipc
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
+      - run: cargo test --locked -p sandbox --features keychain --lib scratch::windows::orphans
       - run: cargo check --locked -p workbench-client --tests
       - run: cargo test --locked -p storage --test live_read
       - run: cargo test --locked -p tools --test windows_shell

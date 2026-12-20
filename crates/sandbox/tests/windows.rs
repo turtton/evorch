@@ -172,3 +172,149 @@ fn replay_creates_link_parents_before_resolving_directory_targets() {
         links.reverse();
     }
 }
+
+// The subprocess owns both the worker and its temporary base. Never point a
+// test scan at a developer's real temporary directory.
+#[test]
+fn orphan_collection_requires_proof_age_and_an_idle_root() {
+    use sandbox::scratch::{
+        request_orphan_scratch_cleanup, resume_scratch_cleanup, stop_scratch_cleanup,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        path::Path,
+        time::{Duration, Instant, UNIX_EPOCH},
+    };
+    const ENV: &str = "EVORCH_TEST_ORPHAN_BASE";
+    let Some(base) = std::env::var_os(ENV) else {
+        let temp = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "orphan_collection_requires_proof_age_and_an_idle_root",
+                "--nocapture",
+            ])
+            .env("TMP", temp.path())
+            .env("TEMP", temp.path())
+            .env(ENV, temp.path())
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    };
+    let base = Path::new(&base);
+    assert_eq!(
+        fs::canonicalize(std::env::temp_dir()).unwrap(),
+        fs::canonicalize(base).unwrap()
+    );
+    let marker = ".evorch-scratch.json";
+    let age = |dir: &Path| {
+        fs::File::options()
+            .write(true)
+            .open(dir.join(marker))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+    };
+    let barrier = || {
+        let last = ScratchRoot::ephemeral().unwrap();
+        let path = last.parent().to_owned();
+        drop(last);
+        let start = Instant::now();
+        while path.try_exists().unwrap() {
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "cleanup worker stalled"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let scan = || {
+        request_orphan_scratch_cleanup().unwrap();
+        barrier();
+    };
+    let owner = base.join("保管元");
+    let digest = format!("{:x}", Sha256::digest(owner.as_os_str().as_encoded_bytes()));
+    let fixed = ScratchRoot::fixed_for_owner(&digest[..8], &digest, &owner).unwrap();
+    fixed.prepare("thread").unwrap();
+    let path = fixed.parent().to_owned();
+    let attachments = AttachmentRoot::for_scope(&owner);
+    let held = attachments.prepare().unwrap();
+    let files = attachments.path().to_owned();
+    drop(attachments);
+    scan();
+    assert!(path.exists() && files.exists());
+    age(&path);
+    age(&files);
+    scan();
+    assert!(path.exists() && files.exists(), "live leases");
+    fs::create_dir(&owner).unwrap();
+    drop(held);
+    drop(fixed);
+    scan();
+    assert!(path.exists() && files.exists(), "live owner");
+    fs::remove_dir(&owner).unwrap();
+    fs::write(path.join(".owner"), "wrong").unwrap();
+    scan();
+    assert!(
+        path.exists() && !files.exists(),
+        "digest mismatch retains fixed root"
+    );
+    fs::write(path.join(".owner"), digest).unwrap();
+
+    let make = |prefix: &str, kind: &str| {
+        let dir = base.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+        windows_security::create_private(&dir).unwrap();
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let mut file = windows_security::create_file(
+            &dir.join(marker),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            CREATE_NEW,
+        )
+        .unwrap();
+        file.write_all(
+            &serde_json::to_vec(&serde_json::json!({"version":1,"kind":kind,"owner":null}))
+                .unwrap(),
+        )
+        .unwrap();
+        drop(file);
+        age(&dir);
+        dir
+    };
+    let fresh = make("evo-", "standalone");
+    fs::File::options()
+        .write(true)
+        .open(fresh.join(marker))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    let future = make("evo-", "standalone");
+    fs::File::options()
+        .write(true)
+        .open(future.join(marker))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(86400))
+        .unwrap();
+    let standalone = make("evo-", "standalone");
+    let ephemeral = make("evo-user-", "ephemeral");
+    let mismatch = make("evo-user-", "standalone");
+    let unmarked = make("evo-", "standalone");
+    fs::remove_file(unmarked.join(marker)).unwrap();
+    let unsafe_tree = make("evo-", "standalone");
+    let outside = base.join("outside");
+    fs::write(&outside, b"preserved").unwrap();
+    fs::hard_link(&outside, unsafe_tree.join("alias")).unwrap();
+    request_orphan_scratch_cleanup().unwrap();
+    stop_scratch_cleanup().unwrap();
+    resume_scratch_cleanup().unwrap();
+    barrier();
+    assert!(!path.exists(), "idle fixed scratch");
+    assert!(!standalone.exists() && !ephemeral.exists());
+    assert!(mismatch.exists() && unmarked.exists());
+    assert!(fresh.exists() && future.exists());
+    assert!(unsafe_tree.join(marker).exists());
+    assert_eq!(fs::read(outside).unwrap(), b"preserved");
+    stop_scratch_cleanup().unwrap();
+}

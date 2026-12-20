@@ -25,6 +25,7 @@ pub(crate) use windows::ensure_layout;
 use windows::{cleanup, is_private, managed, private_dir, read_marker};
 #[cfg(unix)]
 mod managed;
+mod marker;
 pub use cleanup::{request_orphan_scratch_cleanup, resume_scratch_cleanup, stop_scratch_cleanup};
 pub(crate) use managed::Lease;
 
@@ -123,10 +124,7 @@ pub struct ScratchRoot {
     /// The full identity a fixed parent's marker must hold. The parent name carries
     /// only a short prefix of it, so two identities can share a parent.
     identity: Option<String>,
-    #[cfg(unix)]
-    managed: Option<managed::Format>,
-    #[cfg(windows)]
-    managed: bool,
+    managed: Option<marker::Format>,
     lease: std::sync::Mutex<Option<managed::Lease>>,
 }
 
@@ -159,7 +157,7 @@ impl ScratchRoot {
         owner: &Path,
     ) -> io::Result<Self> {
         check_scope(scope)?;
-        let digest = managed::owner_digest(owner.as_os_str().as_encoded_bytes());
+        let digest = marker::owner_digest(owner.as_os_str().as_encoded_bytes());
         if identity != digest || !digest.starts_with(scope) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -167,14 +165,7 @@ impl ScratchRoot {
             ));
         }
         let mut root = Self::at(scope_path(base, scope)).identified(identity);
-        #[cfg(unix)]
-        {
-            root.managed = Some(managed::Format::new(managed::Kind::Fixed, Some(owner)));
-        }
-        #[cfg(windows)]
-        {
-            root.managed = true;
-        }
+        root.managed = Some(marker::Format::new(marker::Kind::Fixed, Some(owner)));
         Ok(root)
     }
 
@@ -189,10 +180,7 @@ impl ScratchRoot {
             parent,
             ephemeral: None,
             identity: None,
-            #[cfg(unix)]
             managed: None,
-            #[cfg(windows)]
-            managed: false,
             lease: std::sync::Mutex::default(),
         }
     }
@@ -211,17 +199,16 @@ impl ScratchRoot {
         #[cfg(windows)]
         let directory = temporary(base, "evo-user-")?;
         let lease = managed::Lease::acquire(directory.path())?;
-        #[cfg(unix)]
-        managed::Format::new(managed::Kind::Ephemeral, None).write(lease.fd())?;
+        lease.mark(
+            directory.path(),
+            &marker::Format::new(marker::Kind::Ephemeral, None),
+        )?;
         let identity = cleanup::created_identity(directory.path())?;
         Ok(Self {
             parent: directory.keep(),
             ephemeral: Some(identity),
             identity: None,
-            #[cfg(unix)]
             managed: None,
-            #[cfg(windows)]
-            managed: false,
             lease: std::sync::Mutex::new(Some(lease)),
         })
     }
@@ -272,9 +259,8 @@ impl ScratchRoot {
         self.check_identity(true)?;
         // Reaching here proves the parent is this owner's: this call created or
         // initialized it, or its identity marker was already there and matched.
-        #[cfg(unix)]
         if let Some(format) = &self.managed {
-            format.ensure(held.fd())?;
+            held.mark(&self.parent, format)?;
         }
         private_dir(&dir)?;
         ensure_layout(&dir)?;
@@ -536,10 +522,7 @@ impl ScratchRoot {
                 // A collector-managed parent holding contents without an identity marker
                 // is older than the markers: nothing proves whose they are, so it is
                 // neither claimed nor marked, and is refused rather than used.
-                #[cfg(unix)]
                 let managed = self.managed.is_some();
-                #[cfg(windows)]
-                let managed = self.managed;
                 if managed && self.has_visible_entries()? {
                     // A concurrent first user writes its marker before any entry, so
                     // the entries may be its own: read the marker once more first.
@@ -625,8 +608,10 @@ impl Scratch {
     fn new_in(base: &Path) -> io::Result<Self> {
         let directory = temporary(base, "evo-")?;
         let lease = managed::Lease::acquire(directory.path())?;
-        #[cfg(unix)]
-        managed::Format::new(managed::Kind::Standalone, None).write(lease.fd())?;
+        lease.mark(
+            directory.path(),
+            &marker::Format::new(marker::Kind::Standalone, None),
+        )?;
         ensure_layout(directory.path())?;
         let identity = cleanup::created_identity(directory.path())?;
         let path = directory.keep();
@@ -665,7 +650,7 @@ impl Drop for Scratch {
 /// is an already validated private directory; an existing marker is left as it is.
 #[cfg(unix)]
 pub(crate) fn mark_attachments(directory: impl std::os::fd::AsFd, owner: &Path) -> io::Result<()> {
-    managed::Format::new(managed::Kind::Attachments, Some(owner)).ensure(directory)?;
+    marker::Format::new(marker::Kind::Attachments, Some(owner)).ensure(directory)?;
     Ok(())
 }
 

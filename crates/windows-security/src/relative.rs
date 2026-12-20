@@ -61,7 +61,14 @@ fn child(
     kind: u32,
     disposition: u32,
 ) -> io::Result<File> {
-    open_relative(directory, &mut component(path)?, access, kind, disposition)
+    open_relative(
+        directory,
+        &mut component(path)?,
+        access,
+        kind,
+        disposition,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
 }
 
 /// An empty NT relative name reopens the directory itself. Request enumeration
@@ -73,6 +80,7 @@ pub fn enumeration_cursor(directory: &File) -> io::Result<File> {
         FILE_LIST_DIRECTORY,
         FILE_DIRECTORY_FILE,
         FILE_OPEN,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
     )
 }
 
@@ -82,6 +90,7 @@ fn open_relative(
     access: u32,
     kind: u32,
     disposition: u32,
+    share: u32,
 ) -> io::Result<File> {
     let len = (units.len() * 2) as u16;
     let name = UNICODE_STRING {
@@ -112,7 +121,7 @@ fn open_relative(
             &mut iosb,
             null(),
             FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            share,
             disposition,
             kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             null(),
@@ -242,6 +251,31 @@ pub fn remove_checked(
     }
     delete(source)
 }
+/// A deletion lease conflicts with open_private directory leases. The
+/// caller can inspect the exact object and delete without a second lookup.
+/// Never follow a reparse point or accept a multiply linked file.
+pub struct Removal(File);
+impl Removal {
+    pub fn open(parent: &File, name: &Path) -> io::Result<Self> {
+        let file = open_relative(
+            parent,
+            &mut component(name)?,
+            FILE_GENERIC_READ | DELETE,
+            0,
+            FILE_OPEN,
+            FILE_SHARE_READ,
+        )?;
+        super::verify_owner(&file)?;
+        Ok(Self(file))
+    }
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+    pub fn remove(self) -> io::Result<()> {
+        delete(self.0)
+    }
+}
+
 fn delete(source: File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: valid live handle, fixed-size initialized structure.

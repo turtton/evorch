@@ -75,7 +75,13 @@ cargo build --locked --release -p evorch-renderer --lib
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling
   targets and paths through other links are refused.
-* Atomic exchange of improvement proposals and orphan scratch cleanup
-  still need Windows implementations. Use a local project on a drive path.
+* Core scans the user temp directory on cold startup for private managed
+  scratch roots older than seven days. A live lease prevents collection.
+  For fixed scratch and attachments the owner must be absent and its
+  parent accessible. Unmarked roots, reparse points and ambiguous entries
+  are retained. Scans inspect up to 65,536 base entries, with limits of
+  8,192 entries per directory and 65,536 entries per managed tree.
+* Atomic exchange of improvement proposals still needs a Windows
+  implementation. Use a local project on a drive path.
 * The Windows artifact is unsigned. Native CEF display, provider sign-in
   and full interactive sessions require additional verification.

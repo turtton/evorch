@@ -139,7 +139,7 @@ impl AttachmentRoot {
     pub fn prepare(&self) -> io::Result<PrivateDirectory> {
         ensure_private(&self.path)?;
         let mut directory = PrivateDirectory::open(&self.path)?;
-        if self.owner.is_some() {
+        if let Some(owner) = &self.owner {
             let mut slot = self
                 .lease
                 .lock()
@@ -148,7 +148,7 @@ impl AttachmentRoot {
                 *slot = Some(Arc::new(Lease::acquire(&self.path)?));
             }
             let lease = slot.as_ref().expect("acquired lease");
-            lease.validate(&self.path)?;
+            lease.mark_attachments(&self.path, owner)?;
             directory.lease = Some(Arc::clone(lease));
         }
         Ok(directory)
