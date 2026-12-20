@@ -4,7 +4,7 @@
 pub mod budget;
 #[path = "handoff_diagnostics.rs"]
 pub mod diagnostics;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod handoff;
 #[cfg(unix)]
 pub mod successor;
@@ -231,7 +231,7 @@ impl Launcher {
             diagnostic_after: Duration::from_secs(30),
         })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     /// Where this launcher connects, for a connect-only wait (a planned restart):
     /// the same configuration and socket, and nothing that can start a core.
     pub fn connect_target(&self) -> handoff::diagnostics::connect::ConnectTarget {

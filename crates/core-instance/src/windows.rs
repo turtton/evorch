@@ -125,6 +125,38 @@ pub(super) fn probe_shared(path: &Path) -> Result<Option<File>, InstanceError> {
     }
 }
 
+/// A share violation on its own is insufficient. An attributes-only
+/// handle could name a file locked by a different owner. The transferred
+/// handle must itself have read/write data rights. Access would otherwise
+/// be impossible alongside a zero-share owner. Probe with all sharing
+/// enabled so the probe itself cannot cause the conflict.
+pub(super) fn validate_lock(file: &File, path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_DATA, FILE_WRITE_DATA};
+    validate_private_file(file)?;
+    let rights = windows_security::startup::granted_access(file)?;
+    let data = FILE_READ_DATA | FILE_WRITE_DATA;
+    let named = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if rights & data != data
+        || windows_security::identity(file)? != windows_security::identity(&named)?
+    {
+        return Err(unsafe_path());
+    }
+    for access in [FILE_READ_DATA, FILE_WRITE_DATA, DELETE] {
+        let probe = OpenOptions::new()
+            .access_mode(access)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path);
+        if !matches!(probe, Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)) {
+            return Err(unsafe_path());
+        }
+    }
+    Ok(())
+}
+
 /// A shell may have passed inheritable pipe handles to this client. Even when
 /// Command supplies NUL for the child's standard streams, CreateProcess can
 /// inherit the original handles as well. That keeps a capturing shell waiting
@@ -185,18 +217,7 @@ impl LaunchGuard {
     }
 
     fn adopt_file(config: &ConfigIdentity, file: File) -> io::Result<Self> {
-        validate_private_file(&file)?;
-        // An attributes-only open can name the same object even under share mode 0.
-        let path = config.launch_path();
-        let named = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?;
-        if windows_security::identity(&file)? != windows_security::identity(&named)?
-            || !matches!(probe_shared(&path), Err(InstanceError::AlreadyRunning))
-        {
-            return Err(unsafe_path());
-        }
+        validate_lock(&file, &config.launch_path())?;
         Ok(Self {
             config: config.clone(),
             file,
@@ -449,6 +470,33 @@ mod tests {
         ));
         drop(held);
         LaunchGuard::acquire(&config).unwrap();
+    }
+
+    #[test]
+    fn an_attributes_handle_cannot_claim_another_owners_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigIdentity::new(&dir.path().join("config")).unwrap();
+        let launch = LaunchGuard::acquire(&config).unwrap();
+        let instance = Instance::acquire_default(&launch).unwrap();
+        let path = config.lifetime_path();
+        let attributes = OpenOptions::new()
+            .access_mode(
+                FILE_READ_ATTRIBUTES | windows_sys::Win32::Storage::FileSystem::READ_CONTROL,
+            )
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .unwrap();
+        validate_private_file(&attributes).unwrap();
+        assert!(validate_lock(&attributes, &path).is_err());
+        validate_lock(&instance._lifetime.try_clone().unwrap(), &path).unwrap();
+        drop(instance);
+        let shared = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(SHARE_ALL)
+            .open(&path)
+            .unwrap();
+        assert!(validate_lock(&shared, &path).is_err());
     }
 
     #[test]

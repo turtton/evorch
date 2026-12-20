@@ -13,6 +13,13 @@ Push-Location $project
 try {
     & "$bin/evorch-gui.exe" --help
     if ($LASTEXITCODE) { throw 'GUI argument parsing failed' }
+    $description = & "$bin/evorch-core.exe" --describe-handoff | ConvertFrom-Json
+    $identity = "sha256:" + (Get-FileHash "$bin/evorch-core.exe").Hash.ToLowerInvariant()
+    if ($LASTEXITCODE -or $description.build_identity -ne $identity -or
+        $description.platform -ne 'windows-x86_64' -or !$description.tool_catalog -or
+        $description.protocol -lt 1 -or (Test-Path "$root/config/evorch-events.db")) {
+        throw 'Incorrect read-only Windows Core self-description'
+    }
     # Recovery commands are connect-only, even for a fresh configuration.
     & "$bin/evorch.exe" core graphs list --user-config "$root/config"
     if ($LASTEXITCODE -ne 1 -or @(Get-Process evorch-core -ErrorAction SilentlyContinue | Where-Object Path -EQ "$bin\evorch-core.exe").Count) {
@@ -96,6 +103,24 @@ try {
         $response = & "$bin/evorch.exe" core stop --yes --user-config "$root/config"
         Write-Host ($response -join "`n")
         if ($LASTEXITCODE -or !($response -match '^Seal confirmed ')) {
+            # Only the isolated smoke-test Core's shutdown diagnostics. A
+            # public terminal deliberately omits the owner's internal error.
+            $null = $cores[0].WaitForExit(15000)
+            $log = "$env:LOCALAPPDATA/evorch/logs/core-$($cores[0].Id).log"
+            if (Test-Path -LiteralPath $log) {
+                Get-Content -LiteralPath $log -Tail 80 |
+                    Select-String 'clean_stop|clean stop exited|clean stop sealed' |
+                    ForEach-Object { Write-Host $_.Line }
+            }
+            if ($VerifyDatabase) {
+                @'
+import pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True) as db:
+    print("Stop diagnostic", db.execute(
+        "SELECT phase, revision, failure_reason FROM restart_transactions WHERE purpose = 'clean_stop'"
+    ).fetchall())
+'@ | python -I - "$root/config/evorch-events.db"
+            }
             throw "Core did not confirm the seal for generation $generation"
         }
         if (!$cores[0].WaitForExit(15000)) { throw 'Sealed Core did not exit' }
@@ -126,7 +151,7 @@ assert first[0] in ("adopted", "completed") and second[0] == "sealed", rows
 assert first[1] != first[2] and first[2] == second[1], rows
 assert first[3] == first[4] == second[3] == sys.argv[2], rows
 print("Cold boot adopted the first seal under a fresh epoch")
-'@ | python -I - "$root/config/evorch-events.db" ("sha256:" + (Get-FileHash "$bin/evorch-core.exe").Hash.ToLowerInvariant())
+'@ | python -I - "$root/config/evorch-events.db" $identity
         if ($LASTEXITCODE) { throw 'Clean stop storage verification failed' }
     }
 } finally {

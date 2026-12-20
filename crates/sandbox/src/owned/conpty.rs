@@ -15,6 +15,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{Mutex, mpsc},
 };
+use windows_security::startup::{Attributes, command_line};
 use windows_sys::Win32::{
     Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     System::{Console::*, Pipes::CreatePipe, Threading::*},
@@ -174,67 +175,6 @@ impl Child {
     }
 }
 
-struct Attributes(Vec<usize>);
-impl Attributes {
-    fn new(console: HPCON) -> io::Result<Self> {
-        let mut bytes = 0;
-        // SAFETY: sizing query followed by a pointer-aligned buffer kept
-        // live through process creation. The pseudoconsole attribute takes
-        // the handle value itself, not a pointer to a handle.
-        unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes);
-            if bytes == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut data = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-            let ptr = data.as_mut_ptr().cast();
-            if InitializeProcThreadAttributeList(ptr, 1, 0, &mut bytes) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let list = Self(data);
-            if UpdateProcThreadAttribute(
-                ptr,
-                0,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                console as _,
-                size_of::<HPCON>(),
-                null_mut(),
-                null(),
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(list)
-        }
-    }
-}
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        // SAFETY: constructed only for an initialized list.
-        unsafe {
-            DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast());
-        }
-    }
-}
-
-// Quote each argument according to Windows CRT backslash and quote rules.
-fn quote(line: &mut Vec<u16>, arg: &OsStr) {
-    line.push(34);
-    let mut slashes = 0;
-    for c in arg.encode_wide() {
-        if c == 92 {
-            slashes += 1;
-            continue;
-        }
-        let count = if c == 34 { slashes * 2 + 1 } else { slashes };
-        line.extend(std::iter::repeat_n(92, count));
-        line.push(c);
-        slashes = 0;
-    }
-    line.extend(std::iter::repeat_n(92, slashes * 2));
-    line.push(34);
-}
-
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
 }
@@ -307,20 +247,20 @@ pub(super) fn spawn(
         return Err(invalid());
     }
     let exe = wide(program);
-    let mut line = Vec::new();
-    quote(&mut line, program);
-    for arg in cmd.get_args() {
-        line.push(32);
-        quote(&mut line, arg);
-    }
-    line.push(0);
-    if line.len() > 32767 {
-        return Err(invalid());
-    }
+    let mut line = command_line(program, cmd.get_args())?;
     let env = environment(cmd, inherit.then(std::env::vars_os).into_iter().flatten())?;
     let cwd = cmd.get_current_dir().map(|p| wide(p.as_os_str()));
     let master = Master::new(size)?;
-    let mut attrs = Attributes::new(master.console)?;
+    let mut attrs = Attributes::new(1)?;
+    // SAFETY: the pseudoconsole stays open through CreateProcess, and its
+    // attribute takes the value itself, not a pointer to the handle.
+    unsafe {
+        attrs.update(
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            master.console as _,
+            size_of::<HPCON>(),
+        )?;
+    }
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     // As in portable-pty, invalidate all three explicit streams. Otherwise
@@ -330,7 +270,7 @@ pub(super) fn spawn(
     startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
     startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
     startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
-    startup.lpAttributeList = attrs.0.as_mut_ptr().cast();
+    startup.lpAttributeList = attrs.as_ptr();
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: all UTF-16 buffers are terminated and live. No ordinary
     // handles are inherited. The command was checked for embedded NULs.

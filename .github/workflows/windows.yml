@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked -p windows-security -p core-instance -p renderer-ipc
+      - run: cargo test --locked -p core-instance --features recovery-test-support --test windows_handoff
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty

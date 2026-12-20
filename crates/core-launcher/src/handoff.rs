@@ -2,24 +2,26 @@
 //! configuration, production request entry, or capability advertisement.
 use crate::CoreBinary;
 pub use crate::diagnostics;
+use core_instance::running_build_identity;
+#[cfg(target_os = "linux")]
 use core_instance::{
     Instance,
     handoff::{
-        BlockedShutdownSignals, HandoffRecord, elf_identity, preflight_exec, running_elf_identity,
+        BlockedShutdownSignals, HandoffRecord, elf_identity as image_identity, preflight_exec,
     },
 };
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
+use std::{convert::Infallible, ffi::OsString, fs::File, io::Read, os::unix::fs::MetadataExt};
 use std::{
-    convert::Infallible,
-    ffi::OsString,
-    fs::File,
     future::Future,
-    io::{self, Read},
-    os::unix::fs::MetadataExt,
+    io,
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg_attr(windows, path = "handoff/windows_probe.rs")]
 mod supervisor;
 #[path = "handoff_targets.rs"]
 pub mod targets;
@@ -74,7 +76,7 @@ impl HandoffDescription {
         tool_catalog: String,
     ) -> io::Result<Self> {
         Self::for_running_with_verified_identity(
-            running_elf_identity()?,
+            running_build_identity()?,
             handoff_format,
             restart_format,
             snapshot_format,
@@ -104,7 +106,7 @@ impl HandoffDescription {
             snapshot_format,
             schema,
             protocol,
-            platform: format!("linux-{}", std::env::consts::ARCH),
+            platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             tool_catalog,
         })
     }
@@ -161,7 +163,7 @@ impl HandoffDescription {
             ));
         }
         let elf = CoreBinary::explicit(&self.elf_path)?;
-        if elf_identity(&elf.0)? != self.build_identity {
+        if image_identity(&elf.0)? != self.build_identity {
             return Err(changed());
         }
         Ok(())
@@ -195,6 +197,24 @@ impl ProbeLimits {
         Ok(self)
     }
 }
+#[cfg(windows)]
+fn image_identity(path: &Path) -> io::Result<String> {
+    let _pins = core_instance::handoff::pin_running_image(path)?;
+    running_build_identity()
+}
+
+// Only the verified running image can be selected on Windows. Rechecking the
+// mapped object is stronger than comparing two names or two equal digests.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct Fingerprint(String);
+#[cfg(windows)]
+impl Fingerprint {
+    fn read(binary: &CoreBinary) -> io::Result<Self> {
+        image_identity(&binary.0).map(Self)
+    }
+}
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 struct Fingerprint {
     device: u64,
@@ -204,6 +224,7 @@ struct Fingerprint {
     ctime_nsec: i64,
     digest: String,
 }
+#[cfg(target_os = "linux")]
 impl Fingerprint {
     fn read(binary: &CoreBinary) -> io::Result<Self> {
         let mut file = File::open(&binary.0)?;
@@ -231,19 +252,24 @@ fn changed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "handoff target changed")
 }
 
-/// ELF recorded at startup, not the wrapper used to start this process. A
+/// Executable recorded at startup, not the wrapper used to start this process. A
 /// replaced/deleted path never silently resolves to a different current build.
-pub struct CurrentElf {
+pub struct CurrentImage {
     path: PathBuf,
     fingerprint: Fingerprint,
 }
-impl CurrentElf {
+/// Compatibility name for the Linux entrypoint.
+#[cfg(target_os = "linux")]
+pub type CurrentElf = CurrentImage;
+impl CurrentImage {
     pub fn record() -> io::Result<Self> {
         let current = Self::record_path(&std::env::current_exe()?)?;
+        #[cfg(target_os = "linux")]
         let live = std::fs::metadata("/proc/self/exe")?;
+        #[cfg(target_os = "linux")]
         if current.fingerprint.device != live.dev()
             || current.fingerprint.inode != live.ino()
-            || format!("sha256:{}", current.fingerprint.digest) != running_elf_identity()?
+            || format!("sha256:{}", current.fingerprint.digest) != running_build_identity()?
         {
             return Err(changed());
         }
@@ -251,7 +277,8 @@ impl CurrentElf {
     }
     fn record_path(path: &Path) -> io::Result<Self> {
         let binary = CoreBinary::explicit(path)?;
-        elf_identity(&binary.0)?;
+        #[cfg(target_os = "linux")]
+        image_identity(&binary.0)?;
         Ok(Self {
             fingerprint: Fingerprint::read(&binary)?,
             path: binary.0,
@@ -307,6 +334,7 @@ impl HandoffTarget {
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
         let limits = limits.validate()?;
+        #[cfg(target_os = "linux")]
         preflight_exec()?;
         let binary = CoreBinary::explicit(path)?;
         check_containment(&binary, output_root)?;
@@ -370,6 +398,7 @@ impl HandoffTarget {
     /// # Safety
     /// All Instance::exec_handoff final-fence requirements apply. An error is
     /// FailedClosed; retain Instance, never acquire again or retry automatically.
+    #[cfg(target_os = "linux")]
     pub unsafe fn exec(
         &self,
         instance: &Instance,
@@ -385,7 +414,7 @@ impl HandoffTarget {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::fs;
@@ -401,7 +430,7 @@ mod tests {
         let p = dir.path().join("elf");
         fs::copy(std::env::current_exe().unwrap(), &p).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
-        let current = CurrentElf::record_path(&p).unwrap();
+        let current = CurrentImage::record_path(&p).unwrap();
         let replacement = dir.path().join("replacement");
         fs::copy(&p, &replacement).unwrap();
         fs::rename(replacement, &p).unwrap();

@@ -33,7 +33,14 @@ pub fn running_build_identity() -> io::Result<String> {
 }
 
 fn verify_and_hash(path: &Path) -> io::Result<String> {
-    let mut file = File::options()
+    let mut file = open_mapped(path)?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
+
+fn open_mapped(path: &Path) -> io::Result<File> {
+    let file = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -72,9 +79,16 @@ fn verify_and_hash(path: &Path) -> io::Result<String> {
             ));
         }
     }
-    let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
-    Ok(format!("sha256:{:x}", hash.finalize()))
+    Ok(file)
+}
+
+/// Retain the exact mapped image and every parent through process creation.
+/// Checking the path alone leaves a gap before CreateProcess resolves it.
+pub fn pin_running_image(path: &Path) -> io::Result<Vec<File>> {
+    let mut pins = windows_security::relative::pin_parents(path)?;
+    pins.push(open_mapped(path)?);
+    windows_security::validate_executable(path)?;
+    Ok(pins)
 }
 
 #[cfg(test)]

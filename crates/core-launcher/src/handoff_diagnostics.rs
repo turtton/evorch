@@ -6,10 +6,10 @@
 pub mod connect;
 #[path = "handoff_diagnostics/reconnect.rs"]
 pub mod reconnect;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use core_instance::{ConfigIdentity, handoff::receipt::RestartBootReceipt};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum BootDiagnostic {
     Missing,
@@ -18,7 +18,7 @@ pub enum BootDiagnostic {
     Historical(RestartBootReceipt),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn read_boot_diagnostic(
     config: &ConfigIdentity,
     transaction_id: &str,

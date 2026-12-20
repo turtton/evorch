@@ -1,7 +1,6 @@
 //! Planned explicit shutdown, independent of Tokio through runtime destruction.
 //! Code 74 does NOT certify cleanup/lease release. Child-process guarantees are
 //! a separate follow-up: the expiry thread never locks or kills via a ledger.
-#[cfg(target_os = "linux")]
 use core_instance::handoff::ShutdownInbox;
 use std::{
     io,
@@ -74,7 +73,7 @@ struct Shared {
     wiring: AtomicU8,
     clock: Clock,
     #[cfg(windows)]
-    console: &'static super::signals::Console,
+    console: &'static core_instance::handoff::Console,
     #[cfg(target_os = "linux")]
     wake: UnixStream,
     #[cfg(target_os = "linux")]
@@ -407,15 +406,14 @@ fn run<I: AsRawFd, C, T, E: From<io::Error>>(
 #[cfg(windows)]
 pub fn run_with_runtime<C, T, E: From<io::Error>>(
     context: C,
-    entry: impl FnOnce(C, &Runtime, Observer) -> Result<T, E>,
+    inbox: ShutdownInbox,
+    entry: impl FnOnce(C, &Runtime, ShutdownInbox, Observer) -> Result<T, E>,
 ) -> Result<Result<T, E>, SetupFailure<C>> {
-    let watchdog = match prepare_console() {
+    let watchdog = match prepare_console(inbox) {
         Ok(watchdog) => watchdog,
         Err(error) => return Err(SetupFailure { error, context }),
     };
-    drive(context, watchdog, (), |context, runtime, (), observer| {
-        entry(context, runtime, observer)
-    })
+    drive(context, watchdog, inbox, entry)
 }
 
 fn drive<C, T, I, E: From<io::Error>>(
@@ -460,13 +458,13 @@ fn drive<C, T, I, E: From<io::Error>>(
 }
 
 #[cfg(windows)]
-fn prepare_console() -> io::Result<Watchdog> {
+fn prepare_console(inbox: ShutdownInbox) -> io::Result<Watchdog> {
     let shared = Arc::new(Shared {
         clock: Clock::Real(Instant::now()),
         deadline: Deadline::new(),
         observations: AtomicU8::new(0),
         wiring: AtomicU8::new(0),
-        console: super::signals::Console::install()?,
+        console: inbox.console(),
     });
     let worker = shared.clone();
     let handle = thread::Builder::new()
@@ -492,7 +490,7 @@ fn prepare_console() -> io::Result<Watchdog> {
                 let timeout = if state == DORMANT {
                     -1
                 } else {
-                    worker.clock.timeout(deadline_of(state))
+                    worker.clock.timeout(deadline_of(state)).min(1000)
                 };
                 if !worker.console.wait(timeout) {
                     terminate();
@@ -507,11 +505,5 @@ fn prepare_console() -> io::Result<Watchdog> {
 
 #[cfg(windows)]
 fn terminate() -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    // SAFETY: the process failed to reach a confirmed shutdown. Do not
-    // unwind into a blocked runtime, flush a stream or acquire a lock.
-    unsafe {
-        TerminateProcess(GetCurrentProcess(), 74);
-    }
-    std::process::abort()
+    windows_security::job::exit_immediately(74)
 }

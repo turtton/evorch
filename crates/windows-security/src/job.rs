@@ -105,3 +105,14 @@ fn start(pid: u32) -> io::Result<()> {
         ))
     }
 }
+
+/// Stop this process at an irreversible handoff or watchdog boundary. A
+/// normal CRT exit runs DLL detach callbacks which may be blocked behind
+/// the same loader, I/O or runtime lock as the work being timed out.
+pub fn exit_immediately(code: u32) -> ! {
+    // SAFETY: only this process is targeted. No handle lookup or cleanup.
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), code);
+    }
+    std::process::abort()
+}

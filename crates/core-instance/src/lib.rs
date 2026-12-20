@@ -1,6 +1,6 @@
 //! Config-scoped discovery and launch -> lifetime locking. No runtime, DB or GUI.
 //! Ownership locks are released only by close; lock files are never unlinked.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod handoff;
 #[cfg(target_os = "linux")]
 pub use handoff::running_elf_identity as running_build_identity;
@@ -44,7 +44,7 @@ pub fn ownership_root() -> io::Result<PathBuf> {
 }
 
 /// Owner-free planned handoff. Older tickets are rejected before adoption. Defined on every
-/// platform: restart records carry it even where the handoff itself (Linux only) cannot run.
+/// platform because restart records carry it even where handoff cannot run.
 pub const HANDOFF_FORMAT_VERSION: u32 = 2;
 
 /// Synthetic physical evidence for recovery tests only. Never enabled by default.
@@ -469,7 +469,7 @@ pub struct Instance {
     pub socket: PathBuf,
     config: ConfigIdentity,
     _lifetime: File,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     cold_proof: Option<std::sync::OnceLock<()>>,
 }
 impl Instance {

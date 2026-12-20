@@ -3,6 +3,7 @@
 #![cfg(windows)]
 pub mod job;
 mod private_file;
+pub mod startup;
 pub use private_file::{create_file, publish};
 mod executable;
 pub use executable::{validate_executable, validate_library};

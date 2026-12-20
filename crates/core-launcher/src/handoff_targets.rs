@@ -1,5 +1,5 @@
 //! Internal preflight helpers. This does not register or advertise restart.
-use super::{CurrentElf, HandoffDescription, HandoffTarget, ProbeLimits};
+use super::{CurrentImage, HandoffDescription, HandoffTarget, ProbeLimits};
 use std::{
     future::Future,
     io,
@@ -40,7 +40,7 @@ impl RestartTarget {
     /// boundary; a wire adapter must never construct this from an arbitrary path.
     pub async fn preflight(
         selection: TargetSelection<'_>,
-        current: &CurrentElf,
+        current: &CurrentImage,
         requirements: TargetRequirements<'_>,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
@@ -52,7 +52,7 @@ impl RestartTarget {
     pub async fn preflight_resolved(
         selection: TargetSelection<'_>,
         output: &Path,
-        current: &CurrentElf,
+        current: &CurrentImage,
         requirements: TargetRequirements<'_>,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
@@ -77,7 +77,7 @@ impl RestartTarget {
     async fn preflight_within(
         selection: TargetSelection<'_>,
         output: Option<&Path>,
-        current: &CurrentElf,
+        current: &CurrentImage,
         requirements: TargetRequirements<'_>,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
@@ -97,6 +97,13 @@ impl RestartTarget {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid local target selection",
+            ));
+        }
+        #[cfg(windows)]
+        if id != "current" || output.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows requires the running Core image",
             ));
         }
         let path = match (id, configured_path) {
@@ -147,7 +154,7 @@ impl RestartTarget {
     /// Stage 2: the last reversible point, before the spawn fence closes.
     pub async fn before_capture(
         self,
-        current: &CurrentElf,
+        current: &CurrentImage,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<CaptureCheckedTarget> {
@@ -174,7 +181,7 @@ impl CaptureCheckedTarget {
     }
     /// Stage 3: no child is spawned. Any error after capture means FailedClosed,
     /// never permission to return to Running or automatically pick another build.
-    pub fn before_exec(&self, current: &CurrentElf) -> io::Result<&HandoffTarget> {
+    pub fn before_exec(&self, current: &CurrentImage) -> io::Result<&HandoffTarget> {
         if let Some(check) = &self.selection_check {
             check()?;
         }

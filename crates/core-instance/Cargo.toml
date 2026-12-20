@@ -19,13 +19,16 @@ thiserror.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "sync"] }
 windows-security = { path = "../windows-security" }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Wdk_System_Threading",
+    "Win32_System_Kernel",
+    "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",
@@ -34,3 +37,11 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 tokio = { workspace = true, features = ["rt", "io-util", "time"] }
+
+# This test re-enters its own executable with the real handoff arguments.
+# libtest would intercept the arguments before the production parser.
+[[test]]
+name = "windows_handoff"
+path = "tests/windows_handoff.rs"
+harness = false
+required-features = ["recovery-test-support"]
