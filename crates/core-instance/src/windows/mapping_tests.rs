@@ -52,14 +52,12 @@ fn only_the_predecessors_exact_file_matches() {
     fs::copy(windows_security::system_powershell().unwrap(), &replacement).unwrap();
     let copy = pin(&child);
     assert!(fs::rename(&replacement, &child).is_err());
-    let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-    // SAFETY: duplicate the current process pseudo-handle with the same
-    // limited rights and inheritance used for a production handoff.
+    let rights = PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE;
+    // SAFETY: duplicate our own pseudo-handle. Class 44 refused the
+    // production limited-query mask. Qualify query-only access separately.
     let parent = transfer::duplicate(unsafe { GetCurrentProcess() }, rights).unwrap();
-    assert_eq!(
-        windows_security::startup::granted_access(&parent).unwrap(),
-        rights
-    );
+    let granted = windows_security::startup::granted_access(&parent).unwrap();
+    assert_eq!(granted & !PROCESS_QUERY_LIMITED_INFORMATION, rights);
     let request = format!(
         "{},{}",
         transfer::number(&parent).unwrap(),

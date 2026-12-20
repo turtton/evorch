@@ -15,6 +15,7 @@ on:
       - crates/renderer-ipc/tests/inherited_channels.rs
       - crates/storage/tests/live_read.rs
       - crates/config/assets/**
+      - crates/config/tests/settings_suite/core.rs
       - crates/runtime/skills/builtin/**
       - .gitattributes
       - crates/gui/assets/**
@@ -41,6 +42,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --no-fail-fast -p windows-security -p core-instance -p renderer-ipc -p workbench-client -p evorch
+      - run: cargo test --locked -p config --test settings_suite -- "core::"
       - run: cargo test --locked -p core-instance --features recovery-test-support --test windows_handoff
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows

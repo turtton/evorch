@@ -44,14 +44,22 @@ impl Package {
 
     pub(super) fn verify(&self, process: &OwnedHandle) -> io::Result<()> {
         let mut raw = null_mut();
-        // SAFETY: borrow the suspended child, taking only its token query right.
-        if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut raw) } == 0 {
+        // SAFETY: query the suspended child and create an identification-only
+        // duplicate for AccessCheck. Neither token handle is inherited.
+        if unsafe {
+            OpenProcessToken(
+                process.as_raw_handle(),
+                TOKEN_QUERY | TOKEN_DUPLICATE,
+                &mut raw,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         let token = unsafe { OwnedHandle::from_raw_handle(raw) };
         let info = |class, minimum| token_information(&token, class, minimum);
         let app = info(TokenIsAppContainer, size_of::<u32>())?;
-        let lpac = info(TokenIsLessPrivilegedAppContainer, size_of::<u32>())?;
+        verify_restricted(&token, &self.string()?)?;
         let id = info(
             TokenAppContainerSid,
             size_of::<TOKEN_APPCONTAINER_INFORMATION>(),
@@ -67,7 +75,6 @@ impl Package {
                 .Label
                 .Sid;
             *app.as_ptr().cast::<u32>() == 1
-                && *lpac.as_ptr().cast::<u32>() == 1
                 && *capabilities.as_ptr().cast::<u32>() == 0
                 && !sid.is_null()
                 && EqualSid(sid, self.0) != 0
@@ -123,5 +130,104 @@ fn token_information(
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(data)
+    }
+}
+
+// Class 46 is not implemented on all Windows releases. A successful
+// response must explicitly say LPAC. In all cases require that the OS
+// distinguishes an ordinary app-package grant from restricted grants.
+fn verify_restricted(token: &OwnedHandle, package: &str) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    let mut lpac = 0u32;
+    let mut got = 0;
+    // SAFETY: fixed DWORD query on a retained token with writable outputs.
+    let available = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIsLessPrivilegedAppContainer,
+            (&raw mut lpac).cast(),
+            size_of_val(&lpac) as u32,
+            &mut got,
+        )
+    };
+    if available == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32) {
+            return Err(err);
+        }
+    } else if got != size_of_val(&lpac) as u32 || lpac != 1 {
+        return Err(io::Error::other("token did not report LPAC"));
+    }
+    let mut raw = null_mut();
+    // SAFETY: a successful call transfers the new token handle to us.
+    if unsafe { DuplicateToken(token.as_raw_handle(), SecurityIdentification, &mut raw) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let check = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let own = allows_read(&check, package)?;
+    let ordinary = allows_read(&check, "S-1-15-2-1")?;
+    let restricted = allows_read(&check, "S-1-15-2-2")?;
+    if !own || ordinary || !restricted {
+        return Err(io::Error::other(format!(
+            "unexpected package grants: own={own}, ordinary={ordinary}, restricted={restricted}"
+        )));
+    }
+    Ok(())
+}
+
+fn allows_read(token: &OwnedHandle, grantee: &str) -> io::Result<bool> {
+    use windows_sys::Win32::{Security::Authorization::*, Storage::FileSystem::*};
+    let user = crate::user(|sid| {
+        // SAFETY: the caller retains the user SID throughout conversion.
+        unsafe { crate::sid_string(sid) }
+    })?;
+    let sddl: Vec<u16> = format!("O:SYG:SYD:P(A;;FR;;;{user})(A;;FR;;;{grantee})\0")
+        .encode_utf16()
+        .collect();
+    let mut raw = null_mut();
+    // SAFETY: terminated security descriptor string and writable out parameter.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut raw,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let descriptor = crate::Local(raw);
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    let mut privileges = PRIVILEGE_SET::default();
+    let mut size = size_of_val(&privileges) as u32;
+    let mut granted = 0;
+    let mut allowed = 0;
+    // SAFETY: all storage is live and the output capacity is exact. A
+    // short buffer or failed query is an error, never evidence of denial.
+    if unsafe {
+        AccessCheck(
+            descriptor.0,
+            token.as_raw_handle(),
+            FILE_READ_DATA,
+            &mapping,
+            &mut privileges,
+            &mut size,
+            &mut granted,
+            &mut allowed,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    match (allowed != 0, granted) {
+        (true, FILE_READ_DATA) => Ok(true),
+        (false, 0) => Ok(false),
+        _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }

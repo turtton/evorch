@@ -164,6 +164,10 @@ fn qualify_io() {
     write_new(&secret, b"private");
     let other_temp = other.scratch.join("kept.txt");
     write_new(&other_temp, b"untouched");
+    let apps = root.join("all packages");
+    stage::create(&apps, "(A;OICI;GRGX;;;S-1-15-2-1)").unwrap();
+    let ordinary = apps.join("ordinary.txt");
+    write_new(&ordinary, b"not for LPAC");
     let outside = root.join("outside.txt");
     write_new(&outside, b"unchanged");
     assert_eq!(fs::read_to_string(&outside).unwrap(), "unchanged");
@@ -185,6 +189,7 @@ fn qualify_io() {
             }}
             exit 11
         }}
+        Require-Denied {{ [IO.File]::ReadAllText({ordinary}) }}
         Require-Denied {{ [IO.File]::ReadAllText({outside}) }}
         Require-Denied {{ [IO.File]::WriteAllText({outside},'changed') }}
         Require-Denied {{ [IO.File]::WriteAllText($inputPath,'changed') }}
@@ -195,6 +200,7 @@ fn qualify_io() {
         [Console]::WriteLine('private')
     "#,
         scratch = ps_path(&stage.scratch),
+        ordinary = ps_path(&ordinary),
         outside = ps_path(&outside),
         secret = ps_path(&secret),
         other_temp = ps_path(&other_temp),

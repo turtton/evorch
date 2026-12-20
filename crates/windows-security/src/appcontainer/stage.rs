@@ -81,7 +81,7 @@ impl Stage {
     }
 }
 
-fn create(path: &Path, grant: &str) -> io::Result<()> {
+pub(super) fn create(path: &Path, grant: &str) -> io::Result<()> {
     let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
     if name.contains(&0) {
         return Err(denied());
