@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "windows_shell/checker.rs"]
+mod checker;
+
 use sandbox::{BwrapConfig, SpawnLedger, composition, platform_owned};
 use serde_json::json;
 use std::sync::{Arc, Mutex};

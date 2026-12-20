@@ -57,18 +57,22 @@ impl Session {
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         check()?;
-        let command = command.pin()?;
         let profile = Profile::new()?;
         let package = Package::derive(profile.id)?;
-        let project = Project::for_package(
-            parent,
-            source,
-            expected,
-            cwd,
-            Limits::default(),
-            check,
-            package,
-        )?;
+        let mut project = if command.stdin_only() {
+            Project::empty(parent, package)?
+        } else {
+            Project::for_package(
+                parent,
+                source,
+                expected,
+                cwd,
+                Limits::default(),
+                check,
+                package,
+            )?
+        };
+        let command = command.pin(&mut project.stage, expected, check)?;
         Ok(Self {
             resources: Some(Resources {
                 profile,

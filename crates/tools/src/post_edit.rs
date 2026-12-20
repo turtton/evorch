@@ -4,7 +4,6 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
@@ -13,8 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use config::CommentCheckerConfig;
-use sandbox::owned::{OwnedChild, OwnedCommand};
-use sandbox::{ChildKind, CommandSpec, Sandbox, SpawnLedger};
+use sandbox::exec::{ProcessLaunch, ProcessSpec};
+use sandbox::{Sandbox, SpawnLedger};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
@@ -133,6 +132,8 @@ pub trait PostEditHook: Send + Sync {
 pub struct CommentChecker {
     sandbox: Arc<dyn Sandbox>,
     program: PathBuf,
+    #[cfg(windows)]
+    forbidden: Arc<[PathBuf]>,
     timeout: Duration,
     prompt: String,
     unavailable_notified: AtomicBool,
@@ -171,6 +172,8 @@ impl CommentChecker {
         Some(Self {
             sandbox,
             program,
+            #[cfg(windows)]
+            forbidden: roots.into(),
             timeout: Duration::from_millis(config.timeout_ms),
             prompt: config
                 .prompt
@@ -384,11 +387,11 @@ fn payload(input: &PostEditInput) -> Result<Vec<u8>, PostEditOutcome> {
 
 // Only the supervisor owns the child. Dropping the tool future sends cancellation
 // instead of dropping a child without an asynchronous wait/reap.
-struct CancelOnDrop(Option<oneshot::Sender<()>>);
+struct CancelOnDrop(Option<watch::Sender<bool>>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if let Some(cancel) = self.0.take() {
-            let _ = cancel.send(());
+            let _ = cancel.send(true);
         }
     }
 }
@@ -444,14 +447,14 @@ async fn capture_stderr(mut reader: impl AsyncRead + Unpin) -> io::Result<Captur
 }
 
 async fn supervise(
-    command: OwnedCommand,
+    command: ProcessLaunch,
     ledger: Option<SpawnLedger>,
     payload: Vec<u8>,
     deadline: tokio::time::Instant,
-    mut cancel: oneshot::Receiver<()>,
+    mut cancel: watch::Receiver<bool>,
 ) -> PostEditOutcome {
     // Cancellation can arrive before this detached task first gets scheduled.
-    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+    if *cancel.borrow() || cancel.has_changed().is_err() {
         return unavailable(UnavailableReason::Io, "checker cancelled before launch");
     }
     if tokio::time::Instant::now() >= deadline {
@@ -460,20 +463,24 @@ async fn supervise(
             "checker deadline elapsed before launch",
         );
     }
-    // Admission, launch and registration run together on a blocking thread, so
-    // the guard handshake never holds this async worker. The launch is awaited
-    // to its end (cancellation and the deadline are applied to the checker
-    // below, exactly as when the launch was inline), so the child is always
-    // owned here and reaped by `kill_and_wait`.
-    let spawned = OwnedChild::spawn_blocking(
-        ledger,
-        ChildKind::SandboxSession,
-        Some("comment-checker".to_owned()),
-        command,
-    )
-    .await;
+    // Always await the blocking owner through registration or retirement.
+    // The Windows stage copy and pre-resume checks share this same deadline
+    // and stop signal. Linux keeps the existing guard handshake.
+    let spawned = command.spawn_until(ledger, &cancel, deadline).await;
     let mut child = match spawned {
         Ok(child) => child,
+        Err(error)
+            if error.kind() == io::ErrorKind::TimedOut
+                && tokio::time::Instant::now() >= deadline =>
+        {
+            return unavailable(
+                UnavailableReason::Timeout,
+                "checker deadline elapsed during launch",
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted && *cancel.borrow() => {
+            return unavailable(UnavailableReason::Io, "checker cancelled during launch");
+        }
         Err(error) => return unavailable(UnavailableReason::SpawnFailed, error),
     };
     let pipes = (child.take_stdin(), child.take_stdout(), child.take_stderr());
@@ -500,7 +507,8 @@ async fn supervise(
             Ok((status, stderr))
         };
         tokio::select! {
-            _ = &mut cancel => unavailable(UnavailableReason::Io, "checker cancelled"),
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => unavailable(UnavailableReason::Io, "checker cancelled"),
             result = tokio::time::timeout_at(deadline, completion) => match result {
                 Err(_) => unavailable(UnavailableReason::Timeout, "checker exceeded its configured deadline"),
                 Ok(Err(error)) => unavailable(UnavailableReason::Io, error),
@@ -543,29 +551,23 @@ impl PostEditHook for CommentChecker {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let wrapped = match self.sandbox.wrap(CommandSpec {
+        let command = match self.sandbox.prepare_process(ProcessSpec::CommentChecker {
             program: program.to_owned(),
-            args: vec!["check".into(), "--prompt".into(), self.prompt.clone()],
-            cwd: Some(cwd.to_path_buf()),
-            extra_env: Vec::new(),
+            prompt: self.prompt.clone(),
+            cwd: cwd.to_path_buf(),
+            #[cfg(windows)]
+            forbidden: self.forbidden.clone(),
         }) {
-            Ok(wrapped) => wrapped,
+            Ok(command) => command,
             Err(error) => return unavailable(UnavailableReason::Io, error),
         };
-        // The guard gives the checker its own session and process group, which
-        // it kills with any descendants.
-        let mut command = wrapped.to_owned_command();
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
         let ledger = self
             .ledger
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let (cancel, cancelled) = oneshot::channel();
+        let (cancel, cancelled) = watch::channel(false);
         let mut cancellation = CancelOnDrop(Some(cancel));
         let (send, receive) = oneshot::channel();
         self.supervisors.send_modify(|active| *active += 1);

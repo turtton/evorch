@@ -97,6 +97,15 @@ against a running Core. These commands never launch a Core. Use `show ID`
 to inspect an entry before confirming a graph release, resume or quarantine
 discard. Recovery uses the same confirmation and operation journal as Linux.
 
+The optional post-edit comment checker uses the same settings, JSON input,
+warning handling and separate permission check as Linux. Install a standalone
+`comment-checker.exe` on PATH or select an absolute executable in the trusted
+user settings. Windows copies the verified executable (up to 64 MiB) into
+a fresh read-only directory. It receives the edit on stdin, with private
+scratch storage and no project mount or network access. Project-controlled
+binaries and hard links are refused. Dependencies outside Windows system
+libraries are unavailable to the checker.
+
 Live evaluation inspection works on local drive paths when the database
 and its existing SQLite `-wal` and `-shm` files are present. The reader pins
 the files and their parent directories against replacement until it closes.

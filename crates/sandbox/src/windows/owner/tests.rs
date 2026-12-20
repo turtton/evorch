@@ -15,7 +15,7 @@ async fn an_unconfirmed_launch_before_registration_remains_sticky() {
     assert!(ledger.reap_all_children().await.is_err());
 }
 
-fn plan(sandbox: &dyn Sandbox) -> IsolatedShell {
+fn plan(sandbox: &dyn Sandbox) -> IsolatedProcess {
     let spec = ShellSpec {
         script: "set /p value=".into(),
         interactive: false,
@@ -43,7 +43,28 @@ async fn cancellation_ownership_deadline_and_fence_precede_creation() {
     assert!(spawn(ledger.clone(), Some(Instant::now())).await.is_err());
     stop.send_replace(true);
     assert!(spawn(ledger.clone(), None).await.is_err());
+    // A missing binary would fail with NotFound. The supervisor's signal
+    // and deadline must reach the blocking owner before it opens the image.
+    let checker = || {
+        sandbox
+            .prepare_process(crate::exec::ProcessSpec::CommentChecker {
+                program: dir.path().join("absent.exe").display().to_string(),
+                cwd: dir.path().to_owned(),
+                prompt: "review".into(),
+                forbidden: Vec::new().into(),
+            })
+            .unwrap()
+    };
+    let now = tokio::time::Instant::now();
+    let stopped = checker()
+        .spawn_until(Some(ledger.clone()), &cancel, now + Duration::from_secs(60))
+        .await;
+    assert!(matches!(stopped, Err(e) if e.kind()==io::ErrorKind::Interrupted));
     stop.send_replace(false);
+    let expired = checker()
+        .spawn_until(Some(ledger.clone()), &cancel, now)
+        .await;
+    assert!(matches!(expired,Err(e) if e.kind()==io::ErrorKind::TimedOut));
     ledger.close_fence();
     assert!(spawn(ledger.clone(), None).await.is_err());
     ledger.join_workers().await.unwrap();

@@ -9,7 +9,17 @@ use crate::{
 use std::{io, path::PathBuf, process::Stdio};
 
 pub enum ProcessSpec {
-    GitDiff { cwd: PathBuf, path: Option<String> },
+    GitDiff {
+        cwd: PathBuf,
+        path: Option<String>,
+    },
+    CommentChecker {
+        program: String,
+        cwd: PathBuf,
+        prompt: String,
+        #[cfg(windows)]
+        forbidden: std::sync::Arc<[PathBuf]>,
+    },
 }
 
 impl ProcessSpec {
@@ -18,6 +28,25 @@ impl ProcessSpec {
         sandbox: &(impl Sandbox + ?Sized),
     ) -> Result<ProcessLaunch, SandboxError> {
         match self {
+            Self::CommentChecker {
+                program,
+                cwd,
+                prompt,
+                ..
+            } => {
+                let command = sandbox.wrap(CommandSpec {
+                    program,
+                    args: vec!["check".to_owned(), "--prompt".to_owned(), prompt],
+                    cwd: Some(cwd),
+                    extra_env: Vec::new(),
+                })?;
+                Ok(ProcessLaunch(Backend::Command {
+                    command,
+                    stdin: Stdio::piped(),
+                    kind: ChildKind::SandboxSession,
+                    label: "comment-checker",
+                }))
+            }
             Self::GitDiff { cwd, path } => {
                 let mut args = vec!["diff".to_owned()];
                 if let Some(path) = path {
@@ -47,6 +76,8 @@ impl ProcessSpec {
 pub struct ProcessLaunch(Backend);
 
 enum Backend {
+    #[cfg(windows)]
+    Isolated(Box<crate::windows::IsolatedProcess>),
     Command {
         command: WrappedCommand,
         stdin: Stdio,
@@ -56,14 +87,60 @@ enum Backend {
 }
 
 impl ProcessLaunch {
+    #[cfg(windows)]
+    pub(crate) fn isolated(plan: crate::windows::IsolatedProcess) -> Self {
+        Self(Backend::Isolated(Box::new(plan)))
+    }
+
     pub fn program(&self) -> &str {
         match &self.0 {
+            #[cfg(windows)]
+            Backend::Isolated(plan) => plan.purpose.label(),
             Backend::Command { command, .. } => &command.program,
         }
     }
 
     pub async fn spawn(self, ledger: Option<SpawnLedger>) -> io::Result<PipeChild> {
+        self.start(ledger, None).await
+    }
+
+    /// Forward the supervisor's stop signal and absolute budget through
+    /// blocking Windows preparation. Keep the owner until launch settles.
+    pub async fn spawn_until(
+        self,
+        ledger: Option<SpawnLedger>,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<PipeChild> {
+        self.start(ledger, Some((cancel, deadline))).await
+    }
+
+    async fn start(
+        self,
+        ledger: Option<SpawnLedger>,
+        control: Option<(&tokio::sync::watch::Receiver<bool>, tokio::time::Instant)>,
+    ) -> io::Result<PipeChild> {
+        #[cfg(not(windows))]
+        let _ = control;
         match self.0 {
+            #[cfg(windows)]
+            Backend::Isolated(plan) => {
+                // A dropped launch closes both delivery channels. The owner
+                // checks them before resuming and joins even on abandonment.
+                let _keep;
+                let (cancel, deadline) = match control {
+                    Some((signal, deadline)) => (signal.clone(), Some(deadline.into_std())),
+                    None => {
+                        let (sender, signal) = tokio::sync::watch::channel(false);
+                        _keep = sender;
+                        (signal, None)
+                    }
+                };
+                let closed = plan.purpose.closed_stdin();
+                plan.spawn(ledger.as_ref(), cancel, deadline, closed)
+                    .await
+                    .map(PipeChild::Isolated)
+            }
             Backend::Command {
                 command,
                 stdin,

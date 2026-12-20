@@ -392,3 +392,35 @@ fn terminal_refuses_a_pipeline_before_spawning() {
     session.retire().unwrap().cleanup.unwrap();
     f.clean();
 }
+
+#[test]
+fn cancelling_while_copying_a_checker_retires_the_unstarted_stage() {
+    let f = Fixture::new();
+    let local = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+    let dir = local.path().join("private");
+    crate::create_private(&dir).unwrap();
+    let exe = dir.join("checker.exe");
+    fs::write(&exe, vec![0; 256 * 1024]).unwrap();
+    let mut copying = false;
+    let workspace = crate::identity(&crate::relative::open_root(&f.project).unwrap()).unwrap();
+    let res = Session::prepare(
+        &f.parent,
+        &f.project,
+        workspace,
+        Path::new(""),
+        Invocation::checker(exe, vec![f.project.clone()].into(), "review".into()),
+        &mut || {
+            for entry in fs::read_dir(&f.parent)? {
+                if entry?.path().join("workspace/checker.exe").try_exists()? {
+                    copying = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            Ok(())
+        },
+    );
+    assert!(copying);
+    assert!(matches!(res, Err(e) if e.kind()==io::ErrorKind::Interrupted));
+    f.clean();
+    local.close().unwrap();
+}

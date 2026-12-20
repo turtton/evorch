@@ -19,7 +19,7 @@ enum IsolatedLaunch {
 
 #[cfg(windows)]
 async fn launch_isolated(
-    plan: sandbox::windows::IsolatedShell,
+    plan: sandbox::windows::IsolatedProcess,
     job: &Arc<Job>,
     cancel: &watch::Receiver<bool>,
     timeout: Option<Duration>,

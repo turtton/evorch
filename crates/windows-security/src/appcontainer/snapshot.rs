@@ -99,24 +99,8 @@ impl Project {
         if identity(source_dir)? != expected || !relative::local_ntfs(source, source_dir)? {
             return Err(denied());
         }
-        let parents = relative::pin_directory(parent)?;
-        let dest = parents.last().ok_or_else(denied)?;
-        let parent_id = identity(&open_private(parent)?)?;
-        if identity(dest)? != parent_id || !relative::local_ntfs(parent, dest)? {
-            return Err(denied());
-        }
-        excludes(&roots, parent_id)?;
-        excludes(&parents, expected)?;
         relative::require_unnamed_stream(source_dir)?;
-        let path = parent.join(format!("isolated-{}", uuid::Uuid::new_v4().simple()));
-        crate::create_private(&path)?;
-        let mut area = Area {
-            id: Some(identity(&open_private(&path)?)?),
-            path,
-            parents,
-        };
-        let prepared = (|| {
-            let mut stage = Stage::with_package(&area.path, package)?;
+        Self::build(parent, package, Some((&roots, expected)), |stage| {
             let mut buffer = vec![0u8; 64 * 1024];
             let grant = super::stage::read_grant(&stage.package)?;
             let tree = relative::StagedObjects::with_acl(&grant, |objects| {
@@ -147,6 +131,42 @@ impl Project {
                 stage.cwd.push(name);
             }
             check()?;
+            Ok(())
+        })
+    }
+
+    /// For stdin-only tools the read-only stage contains the verified
+    /// executable alone. Never import files from the caller's workspace.
+    pub(super) fn empty(parent: &Path, package: super::token::Package) -> io::Result<Self> {
+        Self::build(parent, package, None, |_| Ok(()))
+    }
+
+    fn build(
+        parent: &Path,
+        package: super::token::Package,
+        source: Option<(&[File], Object)>,
+        populate: impl FnOnce(&mut Stage) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let parents = relative::pin_directory(parent)?;
+        let dest = parents.last().ok_or_else(denied)?;
+        let parent_id = identity(&open_private(parent)?)?;
+        if identity(dest)? != parent_id || !relative::local_ntfs(parent, dest)? {
+            return Err(denied());
+        }
+        if let Some((roots, expected)) = source {
+            excludes(roots, parent_id)?;
+            excludes(&parents, expected)?;
+        }
+        let path = parent.join(format!("isolated-{}", uuid::Uuid::new_v4().simple()));
+        crate::create_private(&path)?;
+        let mut area = Area {
+            id: Some(identity(&open_private(&path)?)?),
+            path,
+            parents,
+        };
+        let prepared = (|| {
+            let mut stage = Stage::with_package(&area.path, package)?;
+            populate(&mut stage)?;
             Ok::<_, io::Error>(stage)
         })();
         match prepared {

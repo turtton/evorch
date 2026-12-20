@@ -145,7 +145,7 @@ pub struct ShellSpec {
 pub enum ShellLaunch {
     Command(WrappedCommand),
     #[cfg(windows)]
-    Isolated(crate::windows::IsolatedShell),
+    Isolated(crate::windows::IsolatedProcess),
 }
 
 impl ShellLaunch {

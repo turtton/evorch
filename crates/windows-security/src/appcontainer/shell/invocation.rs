@@ -1,17 +1,22 @@
 //! Parse a single command or a two-stage pipeline. A shell command is
 //! never built from a program's output or from the parsed arguments.
 use super::{super::process::Program, Image};
-use std::{ffi::OsString, io};
+use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 
 /// An immutable Windows command. Native utility names are resolved from
 /// the system directory by the blocking launch owner.
-#[derive(Debug)]
 pub struct Invocation {
     first: Command,
     last: Option<Command>,
 }
 
-#[derive(Debug)]
+// Scripts and checker prompts can contain private data.
+impl std::fmt::Debug for Invocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invocation").finish_non_exhaustive()
+    }
+}
+
 struct Command(Kind);
 
 pub(in crate::appcontainer) struct Pinned {
@@ -30,9 +35,13 @@ impl Stage {
     }
 }
 
-#[derive(Debug)]
 enum Kind {
     Script(OsString),
+    Checker {
+        image: PathBuf,
+        forbidden: Arc<[PathBuf]>,
+        args: Vec<OsString>,
+    },
     Utility {
         image: &'static str,
         args: Vec<OsString>,
@@ -104,10 +113,35 @@ impl Invocation {
         })
     }
 
-    pub(in crate::appcontainer) fn pin(self) -> io::Result<Pinned> {
+    /// A trusted user-configured checker receives only the fixed protocol
+    /// and standard streams. Its arguments never pass through the shell.
+    pub fn checker(image: PathBuf, forbidden: Arc<[PathBuf]>, prompt: String) -> Self {
+        Self {
+            first: Command(Kind::Checker {
+                image,
+                forbidden,
+                args: vec!["check".into(), "--prompt".into(), prompt.into()],
+            }),
+            last: None,
+        }
+    }
+
+    pub(in crate::appcontainer) fn stdin_only(&self) -> bool {
+        matches!(self.first.0, Kind::Checker { .. })
+    }
+
+    pub(in crate::appcontainer) fn pin(
+        self,
+        stage: &mut super::super::stage::Stage,
+        workspace: (u64, u64),
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Pinned> {
         Ok(Pinned {
-            first: self.first.pin()?,
-            last: self.last.map(Command::pin).transpose()?,
+            first: self.first.pin(stage, workspace, check)?,
+            last: self
+                .last
+                .map(|last| last.pin(stage, workspace, check))
+                .transpose()?,
         })
     }
 }
@@ -168,8 +202,16 @@ impl Command {
         Ok(Self(Kind::Utility { image, args }))
     }
 
-    fn pin(self) -> io::Result<Stage> {
+    fn pin(
+        self,
+        stage: &mut super::super::stage::Stage,
+        workspace: (u64, u64),
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Stage> {
         let image = match &self.0 {
+            Kind::Checker {
+                image, forbidden, ..
+            } => Image::checker(stage, image, workspace, forbidden, check)?,
             Kind::Script(_) => Image::installed()?,
             Kind::Utility { image, .. } => Image::system(image)?,
         };
@@ -182,7 +224,9 @@ impl Command {
     fn program<'a>(&'a self, image: &'a Image) -> Program<'a> {
         match &self.0 {
             Kind::Script(script) => Program::Script(image, script),
-            Kind::Utility { args, .. } => Program::Executable(image, args),
+            Kind::Utility { args, .. } | Kind::Checker { args, .. } => {
+                Program::Executable(image, args)
+            }
         }
     }
 }

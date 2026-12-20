@@ -1,6 +1,6 @@
 //! One ledger-owned blocking worker per Job. No file copy, Win32 wait or
 //! package cleanup on the async executor, including cancellation and Drop.
-use super::IsolatedShell;
+use super::IsolatedProcess;
 use crate::{
     ScratchRoot, SpawnLedger,
     ledger::{ChildEntry, ChildKind},
@@ -63,7 +63,7 @@ struct Launch {
     stop: Arc<AtomicBool>,
 }
 
-impl IsolatedShell {
+impl IsolatedProcess {
     pub async fn spawn(
         self,
         job_ledger: Option<&SpawnLedger>,
@@ -100,7 +100,7 @@ pub async fn restart_resolver(
 }
 
 enum Request {
-    Isolated(IsolatedShell),
+    Isolated(IsolatedProcess),
     Resolver(Vec<String>),
 }
 
@@ -205,6 +205,7 @@ impl Launch {
                     &mut || self.check(),
                 )?;
                 Running::Isolated(Box::new(Isolation {
+                    purpose: shell.purpose,
                     workspace: shell.workspace,
                     interactive: shell.interactive,
                     session,
@@ -245,8 +246,8 @@ impl Launch {
         self.check()?;
         let (kind, label, streams) = match session {
             Running::Isolated(active) => (
-                ChildKind::ShellJob,
-                "isolated-shell",
+                active.purpose.kind(),
+                active.purpose.label(),
                 if active.interactive {
                     let (group, master) = active.session.start_terminal(80, 24)?;
                     Streams::Terminal(group, OwnedPtyMaster::from_terminal(master))
@@ -286,6 +287,7 @@ impl Launch {
 }
 
 struct Isolation {
+    purpose: super::Purpose,
     interactive: bool,
     workspace: Arc<super::Workspace>,
     session: Session,

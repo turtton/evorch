@@ -2,7 +2,7 @@
 //! The generic network and command interfaces cannot carry this contract.
 use crate::{
     CommandSpec, Sandbox, SandboxBoundary, SandboxError, SpawnLedger, WrappedCommand,
-    exec::{ShellLaunch, ShellSpec},
+    exec::{ProcessLaunch, ProcessSpec, ShellLaunch, ShellSpec},
 };
 use std::{
     io,
@@ -33,12 +33,39 @@ struct Workspace {
 /// A single-use request. There is deliberately no conversion to a raw
 /// command, mutable environment, or unregistered token.
 #[derive(Debug)]
-pub struct IsolatedShell {
+pub struct IsolatedProcess {
+    pub(crate) purpose: Purpose,
     workspace: Arc<Workspace>,
     ledger: Option<SpawnLedger>,
     cwd: PathBuf,
     command: windows_security::appcontainer::Invocation,
     interactive: bool,
+}
+
+#[derive(Debug, Copy, Clone)]
+pub(crate) enum Purpose {
+    Shell,
+    Checker,
+}
+
+impl Purpose {
+    fn kind(self) -> crate::ChildKind {
+        match self {
+            Self::Shell => crate::ChildKind::ShellJob,
+            Self::Checker => crate::ChildKind::SandboxSession,
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Shell => "isolated-shell",
+            Self::Checker => "comment-checker",
+        }
+    }
+    pub(crate) fn closed_stdin(self) -> bool {
+        match self {
+            Self::Shell | Self::Checker => false,
+        }
+    }
 }
 
 fn unavailable(detail: impl Into<String>) -> SandboxError {
@@ -128,6 +155,39 @@ impl Sandbox for WindowsSandbox {
         ))
     }
 
+    fn prepare_process(&self, spec: ProcessSpec) -> Result<ProcessLaunch, SandboxError> {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .map_err(|e| unavailable(e.to_owned()))?;
+        let (purpose, command) = match spec {
+            ProcessSpec::CommentChecker {
+                program,
+                prompt,
+                forbidden,
+                ..
+            } => (
+                Purpose::Checker,
+                windows_security::appcontainer::Invocation::checker(
+                    program.into(),
+                    forbidden,
+                    prompt,
+                ),
+            ),
+            ProcessSpec::GitDiff { .. } => {
+                return Err(unavailable("Isolated Git is unavailable on Windows"));
+            }
+        };
+        Ok(ProcessLaunch::isolated(IsolatedProcess {
+            purpose,
+            workspace: workspace.clone(),
+            ledger: self.ledger.clone(),
+            cwd: PathBuf::new(),
+            command,
+            interactive: false,
+        }))
+    }
+
     fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
         if !spec.extra_env.is_empty() {
             return Err(unavailable(
@@ -145,7 +205,8 @@ impl Sandbox for WindowsSandbox {
             .as_ref()
             .map_err(|e| unavailable(e.to_owned()))?;
         let cwd = workspace.relative_cwd(spec.cwd.as_deref())?;
-        Ok(ShellLaunch::Isolated(IsolatedShell {
+        Ok(ShellLaunch::Isolated(IsolatedProcess {
+            purpose: Purpose::Shell,
             workspace: workspace.clone(),
             ledger: self.ledger.clone(),
             cwd,

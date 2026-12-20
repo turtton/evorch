@@ -37,6 +37,10 @@ fn main() {
     }
     assert_eq!(args.len(), 3);
     assert_eq!(&args[..2], ["check", "--prompt"]);
+    #[cfg(windows)]
+    if args[2].starts_with("lpac-") {
+        return isolated(&args[2]);
+    }
     std::fs::write("checker.args", format!("{}\n", args.join("\n"))).unwrap();
     std::fs::write(
         "checker.cwd",
@@ -151,4 +155,39 @@ fn main() {
         std::process::exit(2);
     }
     println!("ignored stdout");
+}
+
+// A standalone checker receives the same argv and JSON even though
+// there is no writable project or socket directory in its package.
+#[cfg(windows)]
+fn isolated(mode: &str) {
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 1);
+    assert!(std::fs::File::create_new("write-test").is_err());
+    if mode == "lpac-slow" {
+        std::thread::sleep(std::time::Duration::from_secs(45));
+        panic!("the supervisor should have reaped this checker");
+    }
+    // Force the host to drain output concurrently with the long write.
+    std::io::stdout()
+        .write_all(&vec![b'o'; 256 * 1024])
+        .unwrap();
+    let input: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
+    assert_eq!(input["tool_name"], "Write");
+    let payload = &input["tool_input"];
+    let content = payload["content"].as_str().unwrap();
+    assert!(content.starts_with("// 確認") && content.len() > 512 * 1024);
+    let path = payload["file_path"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(path).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    match mode {
+        "lpac-pass" => {}
+        "lpac-警告 \"text\"" => {
+            eprintln!("確認 sk-abcdefghijklmnopqrstuvwxyz0123456789");
+            std::process::exit(2);
+        }
+        _ => panic!("unexpected prompt"),
+    }
 }
