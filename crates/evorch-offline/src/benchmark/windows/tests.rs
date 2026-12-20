@@ -524,3 +524,41 @@ async fn native_verification_waits_for_exit_rejects_tampering_and_keeps_large_lo
         );
     }
 }
+
+#[tokio::test]
+async fn cancelled_publication_holds_the_record_and_trial_names_until_the_writer_exits() {
+    use crate::benchmark::storage::Publication;
+    use std::time::Duration;
+
+    let temp = Fixture::new();
+    let record = temp.root.join("record");
+    let (_, guards) = temp.prepare(&record).unwrap();
+    let trial = Publication::new(private::trial(&record, "test").unwrap());
+    let path = trial.path().to_owned();
+    drop(guards);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (resume, go) = std::sync::mpsc::channel();
+    let (drop_on_return, dropped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        trial
+            .blocking(move |dir| {
+                started.send(()).unwrap();
+                go.recv_timeout(Duration::from_secs(20)).unwrap();
+                private::publish(&dir.join("events.json"), b"[]")?;
+                Ok(drop_on_return)
+            })
+            .await
+    });
+    ready.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let moved = temp.root.join("moved");
+    for source in [&path, &record] {
+        assert!(fs::rename(source, &moved).is_err());
+    }
+    resume.send(()).unwrap();
+    assert!(dropped.await.is_err());
+    assert_eq!(fs::read(path.join("events.json")).unwrap(), b"[]");
+    fs::rename(path, &moved).unwrap();
+    fs::rename(record, temp.root.join("old")).unwrap();
+}

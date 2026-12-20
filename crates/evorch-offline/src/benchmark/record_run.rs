@@ -1,6 +1,6 @@
 use super::engine::{Lease, compose, local_metrics, millis, terminal_outcome, wait_bounded};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use event_bus::AgentRunPhase;
@@ -10,8 +10,8 @@ use runtime::snapshot::{SnapshotId, SnapshotStore};
 use runtime::{Role, RunConfig};
 
 use super::storage::{
-    Baseline, CaptureState, Metrics, Recorder, Trial, copy_fixture, file_inventory,
-    protected_files, reject_git_metadata, skipped_evaluation, write_json,
+    Baseline, Metrics, Publication, Recorder, Trial, copy_fixture, file_inventory, protected_files,
+    reject_git_metadata, skipped_evaluation, write_json,
 };
 use super::verifier::{VerificationContext, evaluate};
 use super::{BenchmarkResult, TaskSpec, invalid};
@@ -41,7 +41,7 @@ pub async fn record(
     };
     #[cfg(windows)]
     let (absolute_output, user_config_dir, model_catalog_dir) = (
-        pins.output.path().to_owned(),
+        pins.output.clone(),
         Some(pins.host.user()),
         Some(pins.host.cache()),
     );
@@ -75,18 +75,19 @@ pub async fn record(
             return Err(invalid("benchmark output must be outside the fixture"));
         }
         std::fs::create_dir(&absolute_output)?;
-        (spec, absolute_output, user_config_dir)
+        (spec, Publication::new(absolute_output), user_config_dir)
     };
     // Publish failure evidence only after this call has created the
     // output exclusively. Hold its lease through the final publication.
-    let lease = Lease::acquire(&absolute_output)?;
+    let lease = Lease::acquire(absolute_output.path())?;
     let output = absolute_output.clone();
     // An interrupted future cannot drop the NTFS pins or remove the
     // marker while the blocking copy still has work to do.
     #[cfg(not(windows))]
     let pins = ();
     let (_pins, mut lease, prepared) =
-        tokio::task::spawn_blocking(move || (pins, lease, prepare_fixture(spec, &output))).await?;
+        tokio::task::spawn_blocking(move || (pins, lease, prepare_fixture(spec, output.path())))
+            .await?;
     let result = match prepared {
         Ok(inputs) => {
             record_inner(
@@ -104,7 +105,7 @@ pub async fn record(
     };
     if let Err(error) = &result {
         write_json(
-            &absolute_output.join("failure.json"),
+            &absolute_output.path().join("failure.json"),
             &serde_json::json!({"status":"error", "error":error.to_string()}),
         )?;
     } else {
@@ -237,7 +238,7 @@ fn prepare_fixture(spec: TaskSpec, output: &Path) -> BenchmarkResult<Inputs> {
 async fn record_inner(
     lease: &mut Lease,
     inputs: Inputs,
-    absolute_output: PathBuf,
+    absolute_output: Publication,
     user_config_dir: Option<PathBuf>,
     env: Arc<dyn EnvLookup>,
     sandbox: SandboxChoice,
@@ -264,15 +265,7 @@ async fn record_inner(
         #[cfg(not(windows))]
         sandbox,
     });
-    let recorder = Arc::new(Recorder {
-        state: Mutex::new(CaptureState {
-            store,
-            checkpoint: None,
-            snapshot: None,
-            local: None,
-        }),
-        directory: absolute_output.clone(),
-    });
+    let recorder = Arc::new(Recorder::new(absolute_output.clone(), store));
     let session = compose(
         &workspace,
         user_config_dir.clone(),
@@ -330,60 +323,68 @@ async fn record_inner(
         }
     }
     let events = session.finish_events().await?;
-    write_json(&absolute_output.join("baseline-events.json"), &events)?;
     let (phase, error) = terminal_outcome(phase, error, &events, &spec, run);
-    let full_elapsed = millis(started.elapsed());
-    let (checkpoint, checkpoint_snapshot, local, poisoned, final_snapshot) = {
-        let mut state = recorder.state.lock().map_err(|e| invalid(e.to_string()))?;
-        let reason = if phase != AgentRunPhase::Done {
-            Some(
-                error
-                    .clone()
-                    .unwrap_or_else(|| "baseline execution did not complete".into()),
-            )
-        } else if let Some(reason) = incomplete_reason {
-            Some(reason)
-        } else if state
-            .local
-            .as_ref()
-            .is_some_and(|(phase, _, _)| *phase != AgentRunPhase::Done)
-            || (state.checkpoint.is_some() && state.local.is_none())
-            || super::storage::present(&absolute_output.join("poisoned.json"))?
-        {
-            Some("selected delegation did not complete; process teardown is not proven".into())
-        } else {
-            None
-        };
-        let snapshot = if reason.is_none() {
-            reject_git_metadata(&workspace)?;
-            Some(state.store.capture_all()?)
-        } else {
-            None
-        };
-        (
-            state.checkpoint.clone(),
-            state.snapshot.clone(),
-            state.local.clone(),
-            reason,
-            snapshot,
+    let reason = if phase != AgentRunPhase::Done {
+        Some(
+            error
+                .clone()
+                .unwrap_or_else(|| "baseline execution did not complete".into()),
         )
-    };
-    if let Some(reason) = &poisoned {
-        write_json(
-            &absolute_output.join("poisoned.json"),
-            &serde_json::json!({"reason":reason}),
-        )?;
-    }
-    let full_diff = if let Some(final_snapshot) = &final_snapshot {
-        recorder
-            .state
-            .lock()
-            .map_err(|e| invalid(e.to_string()))?
-            .store
-            .diff(&initial, final_snapshot)?
     } else {
-        String::new()
+        incomplete_reason
     };
+    let source = workspace.clone();
+    let first = initial.clone();
+    let (
+        events,
+        full_elapsed,
+        checkpoint,
+        checkpoint_snapshot,
+        local,
+        poisoned,
+        final_snapshot,
+        full_diff,
+    ) = recorder
+        .update(move |state, directory| {
+            write_json(&directory.join("baseline-events.json"), &events)?;
+            let full_elapsed = millis(started.elapsed());
+            let reason = if reason.is_some() {
+                reason
+            } else if state
+                .local
+                .as_ref()
+                .is_some_and(|(phase, _, _)| *phase != AgentRunPhase::Done)
+                || (state.checkpoint.is_some() && state.local.is_none())
+                || super::storage::present(&directory.join("poisoned.json"))?
+            {
+                Some("selected delegation did not complete; process teardown is not proven".into())
+            } else {
+                None
+            };
+            let (snapshot, diff) = if let Some(reason) = &reason {
+                write_json(
+                    &directory.join("poisoned.json"),
+                    &serde_json::json!({"reason":reason}),
+                )?;
+                (None, String::new())
+            } else {
+                reject_git_metadata(&source)?;
+                let final_snapshot = state.store.capture_all()?;
+                let diff = state.store.diff(&first, &final_snapshot)?;
+                (Some(final_snapshot), diff)
+            };
+            Ok((
+                events,
+                full_elapsed,
+                state.checkpoint.take(),
+                state.snapshot.take(),
+                state.local.take(),
+                reason,
+                snapshot,
+                diff,
+            ))
+        })
+        .await?;
     let full_evaluation = if poisoned.is_none() {
         evaluate(&workspace, &verification).await?
     } else {
@@ -412,21 +413,22 @@ async fn record_inner(
         };
         let (diff, evaluation) = if poisoned.is_none() {
             if let (Some(snapshot), Some(before), Some(final_snapshot)) =
-                (&snapshot, &checkpoint_snapshot, &final_snapshot)
+                (snapshot, checkpoint_snapshot.clone(), final_snapshot)
             {
-                let diff = {
-                    let mut state = recorder.state.lock().map_err(|e| invalid(e.to_string()))?;
-                    let diff = state.store.diff(before, snapshot)?;
-                    state.store.restore_all(snapshot)?;
-                    diff
-                };
+                let diff = recorder
+                    .update(move |state, _| {
+                        let diff = state.store.diff(&before, &snapshot)?;
+                        state.store.restore_all(&snapshot)?;
+                        Ok(diff)
+                    })
+                    .await?;
                 let evaluation = evaluate(&workspace, &verification).await?;
                 recorder
-                    .state
-                    .lock()
-                    .map_err(|e| invalid(e.to_string()))?
-                    .store
-                    .restore_all(final_snapshot)?;
+                    .update(move |state, _| {
+                        state.store.restore_all(&final_snapshot)?;
+                        Ok(())
+                    })
+                    .await?;
                 (diff, evaluation)
             } else {
                 (String::new(), skipped_evaluation())
@@ -466,7 +468,11 @@ async fn record_inner(
         original_files,
         poisoned,
     };
-    write_json(&absolute_output.join("baseline.json"), &baseline)?;
-    super::report::save_report(&absolute_output)?;
-    Ok(baseline)
+    absolute_output
+        .blocking(move |output| {
+            write_json(&output.join("baseline.json"), &baseline)?;
+            super::report::save_report(output)?;
+            Ok(baseline)
+        })
+        .await
 }

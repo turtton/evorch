@@ -1,7 +1,7 @@
 use super::engine::{Lease, compose, local_metrics, terminal_outcome, wait_bounded};
 use super::storage::{
-    Baseline, Evaluation, MetadataReader, Metrics, Trial, present, reject_git_metadata,
-    skipped_evaluation, write_json,
+    Baseline, Evaluation, MetadataReader, Metrics, Publication, Trial, present,
+    reject_git_metadata, skipped_evaluation, write_json,
 };
 use super::verifier::{VerificationContext, evaluate};
 use super::{BenchmarkResult, invalid};
@@ -26,20 +26,20 @@ pub async fn replay(
         return Err(invalid("invalid trial name"));
     }
     let directory = directory.to_owned();
-    let (_root_pin, directory, mut lease, mut baseline) =
+    let (output, lease, mut baseline) =
         tokio::task::spawn_blocking(move || -> BenchmarkResult<_> {
             #[cfg(windows)]
-            let pin = super::windows::private::directory(&directory)?;
-            #[cfg(windows)]
-            let directory = pin.path().to_owned();
+            let output = Publication::new(super::windows::private::directory(&directory)?);
             #[cfg(not(windows))]
-            let (pin, directory) = ((), directory.canonicalize()?);
-            let lease = Lease::acquire(&directory)?;
+            let output = Publication::new(directory.canonicalize()?);
+            let directory = output.path();
+            let lease = Lease::acquire(directory)?;
             let baseline: Baseline =
                 MetadataReader::new().json(&directory.join("baseline.json"))?;
-            Ok((pin, directory, lease, baseline))
+            Ok((output, lease, baseline))
         })
         .await??;
+    let directory = output.path();
     if baseline.poisoned.is_some() || present(&directory.join("poisoned.json"))? {
         return Err(invalid(
             "benchmark record is poisoned; create a new record instead of reusing the workspace",
@@ -76,41 +76,48 @@ pub async fn replay(
             .ok_or_else(|| invalid("missing checkpoint snapshot"))?,
     )?;
     #[cfg(windows)]
-    let (_root_pin, pins) = {
-        let root = directory.clone();
-        let (pin, bound, verified, held) =
-            tokio::task::spawn_blocking(move || -> BenchmarkResult<_> {
+    let (pins, lease) = {
+        let (bound, verified, held) = output
+            .blocking(move |root| {
                 let pins = super::windows::private::Replay::prepare(
-                    &root,
+                    root,
                     &baseline,
                     user_config_dir.as_deref(),
                     model_catalog_dir.as_deref(),
                 )?;
-                Ok((_root_pin, pins, baseline, lease))
+                Ok((pins, baseline, lease))
             })
-            .await??;
+            .await?;
         baseline = verified;
-        lease = held;
-        (pin, bound)
+        (bound, held)
     };
     #[cfg(windows)]
     let (user_config_dir, model_catalog_dir) = (Some(pins.host.user()), Some(pins.host.cache()));
-    reject_git_metadata(&baseline.workspace)?;
-    let mut store = SnapshotStore::open(&baseline.workspace, &directory.join("snapshots"))?;
-    #[cfg(windows)]
-    let trial = super::windows::private::trial(&directory, trial_name)?;
-    #[cfg(windows)]
-    let trial_dir = trial.path();
     #[cfg(not(windows))]
-    let trial_dir = {
-        let trials = directory.join("trials");
-        std::fs::create_dir_all(&trials)?;
-        let trial_dir = trials.join(trial_name);
-        std::fs::create_dir(&trial_dir)?;
-        trial_dir
-    };
-    write_json(&trial_dir.join("candidate.json"), &candidate)?;
-    store.restore_all(&before)?;
+    let pins = ();
+    let target = baseline.workspace.clone();
+    let name = trial_name.to_owned();
+    // Keep the lease and store owned by the worker through the restore,
+    // even when the caller drops this future before the first agent.
+    let (_pins, mut lease, mut store, before, trial_dir, candidate) = output
+        .blocking(move |root| {
+            reject_git_metadata(&target)?;
+            let mut store = SnapshotStore::open(&target, &root.join("snapshots"))?;
+            #[cfg(windows)]
+            let trial = Publication::new(super::windows::private::trial(root, &name)?);
+            #[cfg(not(windows))]
+            let trial = {
+                let trials = root.join("trials");
+                std::fs::create_dir_all(&trials)?;
+                let trial_dir = trials.join(&name);
+                std::fs::create_dir(&trial_dir)?;
+                Publication::new(trial_dir)
+            };
+            write_json(&trial.path().join("candidate.json"), &candidate)?;
+            store.restore_all(&before)?;
+            Ok((pins, lease, store, before, trial, candidate))
+        })
+        .await?;
     let mut runtime_started = false;
     let mut candidate_metrics = Metrics::default();
     let attempt = async {
@@ -134,16 +141,20 @@ pub async fn replay(
             wait_bounded(&session.runtime, run, &baseline.spec, &session.token_usage).await;
         let final_text = session.runtime.run_result(run).ok().flatten();
         let events = session.finish_events().await?;
-        write_json(&trial_dir.join("events.json"), &events)?;
         let (phase, error) = terminal_outcome(phase, error, &events, &baseline.spec, run);
         candidate_metrics = local_metrics(&events, Some(run));
-        let diff = if phase == AgentRunPhase::Done {
-            reject_git_metadata(&baseline.workspace)?;
-            let after = store.capture_all()?;
-            store.diff(&before, &after)?
-        } else {
-            String::new()
-        };
+        let workspace = baseline.workspace.clone();
+        let diff = trial_dir
+            .blocking(move |dir| {
+                write_json(&dir.join("events.json"), &events)?;
+                if phase != AgentRunPhase::Done {
+                    return Ok(String::new());
+                }
+                reject_git_metadata(&workspace)?;
+                let after = store.capture_all()?;
+                Ok(store.diff(&before, &after)?)
+            })
+            .await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Trial {
             name: trial_name.into(),
             candidate: Some(candidate.clone()),
@@ -178,7 +189,7 @@ pub async fn replay(
             original_files: baseline.original_files,
             fixture: directory.join("verifier-fixture"),
             #[cfg(windows)]
-            directories: pins.bound.directories.clone(),
+            directories: _pins.bound.directories.clone(),
             #[cfg(not(windows))]
             sandbox,
         });
@@ -188,15 +199,23 @@ pub async fn replay(
             .error
             .clone()
             .unwrap_or_else(|| "candidate did not complete; process teardown is not proven".into());
-        write_json(
-            &directory.join("poisoned.json"),
-            &serde_json::json!({"reason":reason}),
-        )?;
-        baseline.poisoned = Some(reason);
-        write_json(&directory.join("baseline.json"), &baseline)?;
+        output
+            .blocking(move |root| {
+                write_json(
+                    &root.join("poisoned.json"),
+                    &serde_json::json!({"reason":reason}),
+                )?;
+                baseline.poisoned = Some(reason);
+                write_json(&root.join("baseline.json"), &baseline)
+            })
+            .await?;
     }
-    write_json(&trial_dir.join("trial.json"), &trial)?;
-    super::report::save_report(&directory)?;
-    lease.published();
-    Ok(trial)
+    output
+        .blocking(move |root| {
+            write_json(&trial_dir.path().join("trial.json"), &trial)?;
+            super::report::save_report(root)?;
+            lease.published();
+            Ok(trial)
+        })
+        .await
 }

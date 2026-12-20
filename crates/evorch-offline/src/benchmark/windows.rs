@@ -257,7 +257,7 @@ impl HostPaths {
 
 pub(super) struct RecordPaths {
     pub(super) host: HostPaths,
-    pub(super) output: Directory,
+    pub(super) output: super::storage::Publication,
     _fixture: Directory,
 }
 
@@ -315,7 +315,7 @@ impl RecordPaths {
             spec,
             Self {
                 host,
-                output,
+                output: super::storage::Publication::new(output),
                 _fixture: fixture,
             },
         ))
