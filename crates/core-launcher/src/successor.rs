@@ -467,9 +467,12 @@ impl EnvPolicy {
             wrapper_bin: exe
                 .as_deref()
                 .and_then(|exe| wrapper_bin(exe, Path::new(STORE))),
-            renderer_default: exe.map(|exe| {
-                exe.with_file_name(format!("evorch-renderer{}", std::env::consts::EXE_SUFFIX))
-            }),
+            #[cfg(windows)]
+            renderer_default: exe
+                .as_deref()
+                .map(windows_security::installation::renderer_for),
+            #[cfg(unix)]
+            renderer_default: exe.map(|exe| exe.with_file_name("evorch-renderer")),
         }
     }
 
@@ -477,9 +480,17 @@ impl EnvPolicy {
         self.apply_to(command, |name| std::env::var_os(name));
     }
 
+    fn matches_default(value: &Path, default: &Path) -> bool {
+        #[cfg(windows)]
+        if windows_security::installation::same_name(value, default).is_ok() {
+            return true;
+        }
+        value == default
+    }
+
     fn apply_to(&self, command: &mut Command, var: impl Fn(&str) -> Option<OsString>) {
         if let (Some(value), Some(default)) = (var(RENDERER_VAR), &self.renderer_default)
-            && Path::new(&value) == default
+            && Self::matches_default(Path::new(&value), default)
         {
             command.env_remove(RENDERER_VAR);
         }
@@ -613,6 +624,40 @@ mod tests {
             .filter(|(k, _)| *k != OsStr::new(WRAPPER_MARK))
             .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_successor_uses_the_new_bundle_unless_explicitly_overridden() {
+        let policy = EnvPolicy::current();
+        let exe = std::env::current_exe().unwrap();
+        let installed = exe.with_file_name("renderer").join("evorch-renderer.exe");
+        assert_eq!(
+            policy.renderer_default.as_deref(),
+            Some(installed.as_path())
+        );
+        let policy = EnvPolicy {
+            renderer_default: Some(r"\\?\C:\Old\renderer\evorch-renderer.exe".into()),
+            wrapper_bin: None,
+        };
+        let mut own = Command::new("x");
+        policy.apply_to(
+            &mut own,
+            env(&[(
+                RENDERER_VAR,
+                OsStr::new("c:/old/renderer/evorch-renderer.exe"),
+            )]),
+        );
+        assert_eq!(changes(&own), [(RENDERER_VAR.into(), None)]);
+        let mut explicit = Command::new("x");
+        policy.apply_to(
+            &mut explicit,
+            env(&[(
+                RENDERER_VAR,
+                OsStr::new(r"C:\Other\renderer\evorch-renderer.exe"),
+            )]),
+        );
+        assert!(changes(&explicit).is_empty());
     }
 
     #[test]

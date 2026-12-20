@@ -67,6 +67,29 @@ Push-Location $project
 try {
     & "$bin/evorch-gui.exe" --help
     if ($LASTEXITCODE) { throw 'GUI argument parsing failed' }
+    # Resolution is diagnostic only, even if the optional bundle is missing.
+    $probe = Join-Path $root 'unused configuration'
+    $originalHelper = $env:EVORCH_RENDERER_EXEC
+    try {
+        Remove-Item Env:EVORCH_RENDERER_EXEC -ErrorAction SilentlyContinue
+        $helper = & $currentCore --config-dir $probe --print-renderer-helper
+        if ($LASTEXITCODE -or !$helper -or $helper.Replace('\\?\', '') -ne "$bin\renderer\evorch-renderer.exe") {
+            throw 'Core did not select its installed renderer bundle'
+        }
+        $env:EVORCH_RENDERER_EXEC = "$nextBin\custom renderer.exe"
+        $helper = & $currentCore --config-dir $probe --print-renderer-helper
+        if ($LASTEXITCODE -or $helper -cne $env:EVORCH_RENDERER_EXEC) {
+            throw 'Core did not preserve an absolute renderer override'
+        }
+        $env:EVORCH_RENDERER_EXEC = '.\renderer.exe'
+        $reason = & $currentCore --config-dir $probe --print-renderer-helper 2>&1
+        if (!$LASTEXITCODE -or ($reason -join ' ') -notmatch 'EVORCH_RENDERER_EXEC must be') {
+            throw 'Core did not reject a relative renderer override'
+        }
+        if (Test-Path -LiteralPath $probe) { throw 'Renderer diagnostics touched Core state' }
+    } finally {
+        $env:EVORCH_RENDERER_EXEC = $originalHelper
+    }
     $description = & "$bin/evorch-core.exe" --describe-handoff | ConvertFrom-Json
     $identity = "sha256:" + (Get-FileHash "$bin/evorch-core.exe").Hash.ToLowerInvariant()
     if ($LASTEXITCODE -or $description.version -ne 3 -or $description.build_identity -ne $identity -or

@@ -44,6 +44,14 @@ pub(crate) fn program_files() -> io::Result<PathBuf> {
     Ok(PathBuf::from(dir))
 }
 
+/// The optional CEF bundle has its own DLL search directory beside the
+/// installed applications. Resolving a diagnostic path never probes it.
+pub fn renderer_for(application: &Path) -> PathBuf {
+    application
+        .with_file_name("renderer")
+        .join("evorch-renderer.exe")
+}
+
 /// No filesystem access. Refuse UNC, device names, drive-relative paths,
 /// traversal, alternate streams and path components Win32 would normalize.
 pub fn local_name(path: &Path) -> io::Result<()> {

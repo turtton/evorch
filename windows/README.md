@@ -204,8 +204,15 @@ Use the optional `evorch-windows-x64-renderer` archive from the **Windows
 renderer** workflow for the same commit and build profile. Extract it into
 the directory containing `evorch-gui.exe`. Keep the complete `renderer`
 subdirectory together. Its `evorch-build.json` identifies the commit and CEF
-distribution. The launcher expects `renderer\evorch-renderer.exe`. Do not
-place the renderer's graphics libraries beside the desktop executables.
+distribution. Both the workbench preview and the Core browser tools use
+`renderer\evorch-renderer.exe`. Keep the renderer's graphics libraries in
+that subdirectory. Use `.\evorch-core.exe --print-renderer-helper` to check
+the configured path without starting the Core or opening a page.
+
+For Core browser tools, an absolute `EVORCH_RENDERER_EXEC` selects a trusted
+alternative bootstrap with a matching DLL of the same basename and a full
+CEF bundle in its directory. A restart preserves explicit alternatives.
+The workbench preview always uses the bundle beside the running GUI.
 
 To build the add-on locally, use an x64 Visual Studio developer shell with
 CMake, Ninja and PowerShell 7. Run the following from the repository root.

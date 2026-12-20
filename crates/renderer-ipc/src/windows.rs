@@ -1,6 +1,7 @@
 //! The installed Windows renderer. Job membership controls lifetime; the CEF
 //! bootstrap separately supplies the Chromium sandbox for untrusted pages.
 use std::{
+    ffi::OsString,
     fs::{self, File},
     io::{self, Read, Write},
     os::windows::{
@@ -86,21 +87,53 @@ fn collect(root: &Path) -> io::Result<()> {
 // sharing limited to reads, including delayed graphics dependencies.
 const CEF_LIBRARIES: &str = include_str!("windows/cef-dlls.txt");
 
-fn pin_renderer(exe: &Path) -> io::Result<Vec<File>> {
-    let (bootstrap, mut pins) = installation::pin_executable(exe)?;
-    pins.push(bootstrap);
-    for name in std::iter::once("evorch-renderer.dll").chain(CEF_LIBRARIES.lines()) {
-        let path = exe.with_file_name(name);
-        let library = File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?;
-        identity(&library)?;
-        validate_library(&path)?;
-        pins.push(library);
+/// Keep the bootstrap, client, loader directories and CEF libraries
+/// stable through the lifetime of a GUI or Core renderer generation.
+#[derive(Debug)]
+pub struct RendererInstallation {
+    _pins: Vec<File>,
+}
+
+impl RendererInstallation {
+    pub fn pin(exe: &Path) -> io::Result<Self> {
+        let (bootstrap, mut pins) = installation::pin_executable(exe)?;
+        pins.push(bootstrap);
+        // The stock CEF bootstrap loads the DLL with the same basename.
+        // An explicit override may rename the pair but cannot alias CEF.
+        let client = exe.with_extension("dll");
+        let libraries = CEF_LIBRARIES.lines().map(|name| exe.with_file_name(name));
+        if libraries
+            .clone()
+            .any(|path| installation::same_name(&client, &path).is_ok())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for path in std::iter::once(client).chain(libraries) {
+            let library = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)?;
+            identity(&library)?;
+            validate_library(&path)?;
+            pins.push(library);
+        }
+        Ok(Self { _pins: pins })
     }
-    Ok(pins)
+
+    /// Use after clearing the environment. CEF needs system libraries
+    /// and a private writable profile, never the parent process's secrets.
+    pub fn environment(profile: &Path) -> io::Result<[(&'static str, OsString); 4]> {
+        let root = std::env::var_os("SystemRoot")
+            .filter(|root| Path::new(root).is_absolute())
+            .ok_or_else(|| io::Error::other("Missing or invalid SystemRoot"))?;
+        Ok([
+            ("SystemRoot", root),
+            ("TEMP", profile.into()),
+            ("TMP", profile.into()),
+            ("USERPROFILE", profile.into()),
+        ])
+    }
 }
 
 /// The profile is retained on unconfirmed launch or shutdown. The shared
@@ -111,15 +144,13 @@ pub struct Helper {
     profile: PathBuf,
     lease: File,
     _root: File,
-    _images: Vec<File>,
+    _installation: RendererInstallation,
 }
 
 impl Helper {
     pub fn launch(config: &Path, stdin: Stdio, stdout: Stdio) -> io::Result<Self> {
-        let exe = std::env::current_exe()?
-            .with_file_name("renderer")
-            .join("evorch-renderer.exe");
-        let images = pin_renderer(&exe)?;
+        let exe = installation::renderer_for(&std::env::current_exe()?);
+        let installation = RendererInstallation::pin(&exe)?;
         let root = config.canonicalize()?.join("gui-preview-profiles");
         ensure_private(&root)?;
         let root_pin = open_private(&root)?;
@@ -135,14 +166,7 @@ impl Helper {
             .arg(&profile)
             .current_dir(&profile)
             .env_clear()
-            .env(
-                "SystemRoot",
-                std::env::var_os("SystemRoot")
-                    .ok_or_else(|| io::Error::other("Missing SystemRoot"))?,
-            )
-            .env("TEMP", &profile)
-            .env("TMP", &profile)
-            .env("USERPROFILE", &profile)
+            .envs(RendererInstallation::environment(&profile)?)
             .stdin(stdin)
             .stdout(stdout)
             .stderr(Stdio::null());
@@ -161,7 +185,7 @@ impl Helper {
             profile,
             lease,
             _root: root_pin,
-            _images: images,
+            _installation: installation,
         })
     }
 
@@ -306,7 +330,7 @@ mod tests {
             fs::write(dir.join(name), b"inert")?;
         }
         let secondary = dir.join("vk_swiftshader.dll");
-        let pins = pin_renderer(&exe)?;
+        let pins = RendererInstallation::pin(&exe)?;
         assert!(fs::write(&secondary, b"changed").is_err());
         assert!(fs::remove_file(&secondary).is_err());
         drop(pins);
@@ -315,9 +339,38 @@ mod tests {
         fs::write(&replacement, b"untrusted")?;
         fs::hard_link(&replacement, &secondary)?;
         assert_eq!(
-            pin_renderer(&exe).unwrap_err().kind(),
+            RendererInstallation::pin(&exe).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn renamed_bootstrap_requires_its_own_distinct_pinned_client() -> io::Result<()> {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join(Uuid::new_v4().to_string());
+        ensure_private(&dir)?;
+        for name in CEF_LIBRARIES.lines() {
+            fs::write(dir.join(name), b"inert")?;
+        }
+        let collision = dir.join("LibCef.exe");
+        fs::write(&collision, b"inert")?;
+        assert_eq!(
+            RendererInstallation::pin(&collision).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let exe = dir.join("my preview.exe");
+        let client = exe.with_extension("dll");
+        fs::write(&exe, b"inert")?;
+        fs::write(dir.join("evorch-renderer.dll"), b"unrelated")?;
+        assert!(RendererInstallation::pin(&exe).is_err());
+        fs::write(&client, b"inert")?;
+        let installation = RendererInstallation::pin(&exe)?;
+        for file in [&exe, &client] {
+            assert!(fs::write(file, b"changed").is_err());
+            assert!(fs::remove_file(file).is_err());
+        }
+        drop(installation);
         fs::remove_dir_all(dir)
     }
 

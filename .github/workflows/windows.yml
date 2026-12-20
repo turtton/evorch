@@ -78,11 +78,11 @@ jobs:
           $flags = @('--locked')
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $flags += '--release' }
           cargo test @flags -p gui --lib -- core_client::connection::data:: core_client::update:: core_client::clean_stop:: theme::fonts::
-      - name: Test shared issue reporting and private ownership roots
+      - name: Test shared issue reporting, renderer lookup and private ownership roots
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          cargo test --locked -p workbench-host --lib -- issue_submission:: fresh_state_root_is_private_and_ready_without_owner_artifacts | Tee-Object -Variable lines
+          cargo test --locked -p workbench-host --lib -- issue_submission:: areas::browser::renderer::installation_tests:: fresh_state_root_is_private_and_ready_without_owner_artifacts | Tee-Object -Variable lines
           if ($LASTEXITCODE) { throw 'Workbench tests failed' }
           if (-not ($lines -match 'a_closed_fence_reports_create_not_started_before_looking_up_gh .* ok')) {
             throw 'The issue submission admission test did not run'
