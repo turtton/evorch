@@ -235,23 +235,30 @@ impl Invocation {
     pub(in crate::appcontainer) fn layout<'a>(
         &'a self,
         cwd: &'a std::path::Path,
-    ) -> Option<Layout<'a>> {
+    ) -> io::Result<Option<Layout<'a>>> {
         let image = match &self.first.0 {
-            Kind::Standalone { .. } | Kind::Video { .. } => return None,
+            Kind::Standalone { .. } | Kind::Video { .. } => return Ok(None),
             Kind::WorkspaceExecutable { image, .. } => Some(image.as_path()),
             _ => None,
         };
-        Some(Layout {
+        Ok(Some(Layout {
             cwd,
             image,
             edit_data: self.edit_data,
             nested: matches!(self.first.0, Kind::GitDiff(_)) || self.uses_search(),
-            scope: if matches!(self.first.0, Kind::Search(..)) && !cwd.as_os_str().is_empty() {
-                Scope::Search(cwd)
-            } else {
-                Scope::Full
+            scope: match &self.first.0 {
+                Kind::Search(..) if !cwd.as_os_str().is_empty() => Scope::Search(cwd),
+                Kind::GitDiff(Some(path)) => {
+                    let target = git::resolve(cwd.to_owned(), std::path::Path::new(path))?;
+                    if target.as_os_str().is_empty() {
+                        Scope::Full
+                    } else {
+                        Scope::Git { cwd, target }
+                    }
+                }
+                _ => Scope::Full,
             },
-        })
+        }))
     }
 
     pub(in crate::appcontainer) fn pin(
@@ -603,7 +610,7 @@ mod tests {
             let mut plan = Invocation::parse(command.into()).unwrap();
             assert!(plan.requires_project());
             plan.allow_project_edits();
-            let layout = plan.layout(std::path::Path::new("")).unwrap();
+            let layout = plan.layout(std::path::Path::new("")).unwrap().unwrap();
             assert!(layout.nested);
             assert_eq!(layout.edit_data, matches!(plan.first.0, Kind::Script(_)));
         }
@@ -647,22 +654,30 @@ mod tests {
         assert!(matches!(plan.first.0, Kind::WorkspaceExecutable { .. }));
         let mut plan = Invocation::parse(r".\tool.exe | rg marker -".into()).unwrap();
         plan.allow_project_edits();
-        let layout = plan.layout(std::path::Path::new("sub")).unwrap();
+        let layout = plan.layout(std::path::Path::new("sub")).unwrap().unwrap();
         assert!(layout.nested && layout.edit_data && layout.image.is_some());
         assert!(matches!(layout.scope, Scope::Full));
         for command in ["fd", "rg --files | sort", "fd | rg doc -"] {
             let plan = Invocation::parse(command.to_owned()).unwrap();
             let path = std::path::Path::new("src");
-            assert!(matches!(plan.layout(path).unwrap().scope, Scope::Search(p) if p == path));
+            assert!(
+                matches!(plan.layout(path).unwrap().unwrap().scope, Scope::Search(p) if p == path)
+            );
             assert!(matches!(
-                plan.layout(std::path::Path::new("")).unwrap().scope,
+                plan.layout(std::path::Path::new(""))
+                    .unwrap()
+                    .unwrap()
+                    .scope,
                 Scope::Full
             ));
         }
         for command in ["dir", "type file.txt | rg term -"] {
             let plan = Invocation::parse(command.to_owned()).unwrap();
             assert!(matches!(
-                plan.layout(std::path::Path::new("src")).unwrap().scope,
+                plan.layout(std::path::Path::new("src"))
+                    .unwrap()
+                    .unwrap()
+                    .scope,
                 Scope::Full
             ));
         }

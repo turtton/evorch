@@ -67,7 +67,7 @@ impl Session {
         check()?;
         let profile = Profile::new()?;
         let package = Package::derive(profile.id)?;
-        let mut project = match command.layout(cwd) {
+        let mut project = match command.layout(cwd)? {
             None => Project::empty(parent, package)?,
             Some(layout) => Project::for_package(
                 parent,

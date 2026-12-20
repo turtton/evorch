@@ -357,3 +357,51 @@ fn isolated_diff_obeys_tracked_lf_rules_with_or_without_autocrlf() {
     fixture.git(&["add", ".gitattributes"]);
     fixture.worker("", selected, false);
 }
+
+#[test]
+fn filtered_diff_keeps_the_nearest_repository_and_verified_deletions() {
+    if !requested() {
+        return;
+    }
+    let f = Fixture::new();
+    let path = |name: &str| f.workspace.join(name);
+    fs::create_dir_all(path("src/deleted")).unwrap();
+    fs::write(path("src/edited"), "original\r\n").unwrap();
+    fs::write(path("src/deleted/file"), "original\r\n").unwrap();
+    fs::write(path("elsewhere"), "unrelated").unwrap();
+    fs::write(path(".gitattributes"), "/src/** text eol=lf\n").unwrap();
+    f.git(&["add", "."]);
+    fs::write(path("src/edited"), "changed\r\n").unwrap();
+    fs::remove_file(path("src/deleted/file")).unwrap();
+    fs::remove_dir(path("src/deleted")).unwrap();
+    let modified = f.git(&["diff", "--", "src/edited"]);
+    let deleted = f.git(&["diff", "--", "src/deleted/file"]);
+    assert!(!modified.is_empty() && !deleted.is_empty());
+    assert_eq!(
+        f.worker("sub folder", Some("../src/edited"), true),
+        modified
+    );
+    assert_eq!(f.worker("", Some("src/deleted/file"), true), deleted);
+    fs::hard_link(path("elsewhere"), path("alias")).unwrap();
+    assert!(f.session("", None).is_err());
+    assert_eq!(f.worker("src", Some("edited"), true), modified);
+    assert!(f.session("", Some("src/EDITED")).is_err());
+    fs::write(path("src/.gitattributes"), "edited -text\n").unwrap();
+    f.worker("", Some("src/edited"), false);
+    fs::remove_file(path("src/.gitattributes")).unwrap();
+    fs::hard_link(path("src/edited"), path("selected-link")).unwrap();
+    assert!(f.session("", Some("src/edited")).is_err());
+    fs::remove_file(path("selected-link")).unwrap();
+    // A nested repository takes precedence, even if the filter names
+    // a path that also exists relative to the outer directory.
+    f.git(&["-C", "sub folder", "init", "--template="]);
+    f.git(&["-C", "sub folder", "config", "core.autocrlf", "true"]);
+    fs::write(path("sub folder/elsewhere"), "inside\r\n").unwrap();
+    f.git(&["-C", "sub folder", "add", "elsewhere"]);
+    fs::write(path("sub folder/elsewhere"), "new\r\n").unwrap();
+    let nested = f.git(&["-C", "sub folder", "diff", "--", "elsewhere"]);
+    assert!(!nested.is_empty());
+    assert_eq!(f.worker("sub folder", Some("elsewhere"), true), nested);
+    assert!(f.session("sub folder", Some("../src/edited")).is_err());
+    assert_eq!(fs::read_dir(&f.private).unwrap().count(), 0);
+}

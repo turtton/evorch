@@ -109,8 +109,7 @@ impl Project {
         if limits.depth > ceiling.depth
             || limits.entries > ceiling.entries
             || limits.bytes > ceiling.bytes
-            || matches!(layout.scope, Scope::Search(_))
-                && (layout.edit_data || layout.image.is_some())
+            || !matches!(layout.scope, Scope::Full) && (layout.edit_data || layout.image.is_some())
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -149,7 +148,7 @@ impl Project {
                         destination,
                         depth,
                         selection.as_deref(),
-                        layout.scope,
+                        &layout.scope,
                         check,
                     )?;
                     if selection.is_some() {
@@ -168,7 +167,7 @@ impl Project {
                 }
             })?;
             let mut remaining = limits.entries;
-            verify(source_dir, &tree, layout.scope, &mut remaining, check)?;
+            verify(source_dir, &tree, &layout.scope, &mut remaining, check)?;
             relative::require_unnamed_stream(source_dir)?;
             // Reject aliases, absolute paths and short-name spellings. Do not
             // resolve the working directory again through the live host path.
@@ -274,45 +273,8 @@ fn names(dir: &File, max: usize, check: Check<'_>) -> io::Result<Vec<OsString>> 
     Ok(names)
 }
 
-/// Only a bundled search producer with relative operands may see a
-/// narrower view. Preserve the entire directory hierarchy down to cwd
-/// so the staged path and the original authorization still agree.
-#[derive(Clone, Copy)]
-pub(super) enum Scope<'a> {
-    Full,
-    Search(&'a Path),
-}
-
-impl<'a> Scope<'a> {
-    /// Apply the same membership check on the copy and verification passes.
-    /// Count all enumerated names, including those we never open or copy.
-    fn select(
-        self,
-        dir: &File,
-        remaining: &mut usize,
-        check: Check<'_>,
-    ) -> io::Result<(Vec<OsString>, Self)> {
-        let listing = names(dir, *remaining, check)?;
-        *remaining -= listing.len();
-        let Self::Search(relative) = self else {
-            return Ok((listing, Self::Full));
-        };
-        let mut parts = relative.components();
-        let Some(Component::Normal(name)) = parts.next() else {
-            return Err(denied());
-        };
-        let index = listing
-            .binary_search_by(|s| s.as_os_str().cmp(name))
-            .map_err(|_| denied())?;
-        let tail = parts.as_path();
-        let next = if tail.as_os_str().is_empty() {
-            Self::Full
-        } else {
-            Self::Search(tail)
-        };
-        Ok((vec![listing[index].clone()], next))
-    }
-}
+mod scope;
+pub(super) use scope::Scope;
 
 struct Import<'a> {
     objects: &'a relative::StagedObjects<'a>,
@@ -331,7 +293,7 @@ impl Import<'_> {
         destination: &File,
         depth: usize,
         selected: Option<&Path>,
-        scope: Scope<'_>,
+        scope: &Scope<'_>,
         check: Check<'_>,
     ) -> io::Result<Vec<Item>> {
         if depth > self.remaining.depth {
@@ -342,7 +304,7 @@ impl Import<'_> {
         if inherited.is_some() && !edits::visible(&source.metadata()?) {
             self.writable = None;
         }
-        let (names, next) = scope.select(source, &mut self.remaining.entries, check)?;
+        let names = scope.select(source, &mut self.remaining.entries, check)?;
         let mut items = Vec::with_capacity(names.len());
         for name in names {
             check()?;
@@ -366,7 +328,7 @@ impl Import<'_> {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 let dest = self.objects.create(destination, path, true)?;
-                Some(self.copy_dir(&handle, &dest, depth + 1, tail, next, check)?)
+                Some(self.copy_dir(&handle, &dest, depth + 1, tail, &scope.child(&name)?, check)?)
             } else if meta.is_file() {
                 self.remaining.bytes = self
                     .remaining
@@ -428,11 +390,11 @@ impl Import<'_> {
 fn verify(
     dir: &File,
     items: &[Item],
-    scope: Scope<'_>,
+    scope: &Scope<'_>,
     remaining: &mut usize,
     check: Check<'_>,
 ) -> io::Result<()> {
-    let (current, next) = scope.select(dir, remaining, check)?;
+    let current = scope.select(dir, remaining, check)?;
     if current.len() != items.len() {
         return Err(denied());
     }
@@ -450,7 +412,7 @@ fn verify(
             return Err(denied());
         }
         if let Some(children) = &item.children {
-            verify(&file, children, next, remaining, check)?;
+            verify(&file, children, &scope.child(name)?, remaining, check)?;
         }
     }
     Ok(())

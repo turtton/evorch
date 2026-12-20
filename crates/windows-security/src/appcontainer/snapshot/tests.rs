@@ -272,7 +272,7 @@ fn scoped_search_pins_the_exact_cwd_and_limits_the_entire_walk() {
             &f.parent,
             &f.root,
             f.id,
-            plan.layout(Path::new(cwd)).unwrap(),
+            plan.layout(Path::new(cwd))?.unwrap(),
             limits,
             check,
             Package::new()?,
