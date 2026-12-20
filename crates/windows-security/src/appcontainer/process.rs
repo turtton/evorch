@@ -1,0 +1,271 @@
+//! Launch in a private Job and LPAC in the same CreateProcess call.
+//! Validate both before the first instruction. No alternate launch path.
+use super::stage::Stage;
+use crate::{
+    job,
+    startup::{Attributes, command_line},
+    system_powershell,
+};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
+    ptr::{null, null_mut},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::{
+        JobObjects::*, Threading::*,
+        WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
+    },
+};
+
+fn environment(shell: &Path, temp: &Path) -> io::Result<Vec<u16>> {
+    let system32 = shell
+        .ancestors()
+        .nth(3)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let windows = system32.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut block = Vec::new();
+    for (key, value) in [
+        ("PATH", system32),
+        ("SystemRoot", windows),
+        ("TEMP", temp),
+        ("TMP", temp),
+        ("USERPROFILE", temp),
+        ("windir", windows),
+    ] {
+        let mut pair = OsString::from(key);
+        pair.push("=");
+        pair.push(value);
+        let units: Vec<_> = pair.encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        block.extend(units);
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+fn inheritable(handle: &impl AsRawHandle) -> io::Result<OwnedHandle> {
+    let mut copied = null_mut();
+    // SAFETY: duplicate only this borrowed stdio endpoint. The original
+    // remains non-inheritable. The caller closes the duplicate after spawn.
+    unsafe {
+        let own = GetCurrentProcess();
+        if DuplicateHandle(
+            own,
+            handle.as_raw_handle(),
+            own,
+            &mut copied,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(copied))
+    }
+}
+
+pub(super) struct Suspended {
+    pub process: OwnedHandle,
+    thread: OwnedHandle,
+    pub job: OwnedHandle,
+}
+
+impl Suspended {
+    pub fn create(
+        stage: &Stage,
+        script: &OsStr,
+        stdin: &impl AsRawHandle,
+        stdout: &impl AsRawHandle,
+        stderr: &impl AsRawHandle,
+    ) -> io::Result<Self> {
+        let shell = system_powershell()?;
+        let mut line = command_line(
+            shell.as_os_str(),
+            [
+                OsStr::new("-NoLogo"),
+                OsStr::new("-NoProfile"),
+                OsStr::new("-NonInteractive"),
+                OsStr::new("-Command"),
+                script,
+            ],
+        )?;
+        let mut env = environment(&shell, &stage.scratch)?;
+        let executable: Vec<_> = shell.as_os_str().encode_wide().chain([0]).collect();
+        let cwd: Vec<_> = stage
+            .workspace
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let input = inheritable(stdin)?;
+        let output = inheritable(stdout)?;
+        let error = inheritable(stderr)?;
+        let handles = [
+            input.as_raw_handle(),
+            output.as_raw_handle(),
+            error.as_raw_handle(),
+        ];
+        let job = job::kill_on_close()?;
+        let jobs = [job.as_raw_handle()];
+        let capabilities = stage.package.capabilities();
+        let policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+        let mut attrs = Attributes::new(4)?;
+        // SAFETY: each attribute has the corresponding Win32 layout. The
+        // package, handles and payloads are retained through process creation.
+        unsafe {
+            attrs.update(
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_ptr().cast(),
+                size_of_val(&jobs),
+            )?;
+            attrs.update(
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&raw const capabilities).cast(),
+                size_of_val(&capabilities),
+            )?;
+            attrs.update(
+                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                (&raw const policy).cast(),
+                size_of_val(&policy),
+            )?;
+            attrs.update(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                size_of_val(&handles),
+            )?;
+        }
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        startup.StartupInfo.hStdError = handles[2];
+        startup.lpAttributeList = attrs.as_ptr();
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: NUL-terminated buffers and an explicit double-NUL Unicode
+        // environment. The extended startup information is live and the
+        // only inheritable handles listed are the three child stdio ends.
+        unsafe {
+            if CreateProcessW(
+                executable.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_NO_WINDOW
+                    | CREATE_SUSPENDED
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT,
+                env.as_mut_ptr().cast(),
+                cwd.as_ptr(),
+                &startup.StartupInfo,
+                &mut info,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            drop(attrs);
+            let child = Self {
+                process: OwnedHandle::from_raw_handle(info.hProcess),
+                thread: OwnedHandle::from_raw_handle(info.hThread),
+                job,
+            };
+            let mut member = 0;
+            if IsProcessInJob(
+                child.process.as_raw_handle(),
+                child.job.as_raw_handle(),
+                &mut member,
+            ) == 0
+                || member == 0
+            {
+                return Err(io::Error::other("child not in sandbox job"));
+            }
+            stage.package.verify(&child.process)?;
+            Ok(child)
+        }
+    }
+
+    pub fn resume(&self) -> io::Result<()> {
+        // SAFETY: this is the exact startup thread returned at creation.
+        if unsafe { ResumeThread(self.thread.as_raw_handle()) } != 1 {
+            return Err(io::Error::other("unexpected sandbox suspension count"));
+        }
+        Ok(())
+    }
+
+    pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
+        let mut code = 0;
+        // SAFETY: the process is retained throughout both calls.
+        unsafe {
+            match WaitForSingleObject(
+                self.process.as_raw_handle(),
+                timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+            ) {
+                WAIT_OBJECT_0 => (),
+                WAIT_TIMEOUT => return Err(io::ErrorKind::TimedOut.into()),
+                _ => return Err(io::Error::last_os_error()),
+            }
+            if GetExitCodeProcess(self.process.as_raw_handle(), &mut code) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(code)
+    }
+
+    pub fn retire(&self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: the retained Job is private to this command. Test the
+        // kernel count rather than inferring tree exit from the leader.
+        unsafe {
+            if TerminateJobObject(self.job.as_raw_handle(), 1) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            loop {
+                let mut data = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                if QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut data).cast(),
+                    size_of_val(&data) as u32,
+                    null_mut(),
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if data.ActiveProcesses == 0 {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        // Even a failed membership check must not strand a suspended child.
+        // The job's final handle remains the fallback on abrupt parent death.
+        // SAFETY: only the child owned by this object is affected.
+        unsafe {
+            if WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT {
+                TerminateProcess(self.process.as_raw_handle(), 1);
+                WaitForSingleObject(self.process.as_raw_handle(), 5000);
+            }
+        }
+    }
+}

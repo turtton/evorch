@@ -23,6 +23,32 @@ pub fn apply_foreground_policy(cmd: &mut std::process::Command) {
     cmd.creation_flags(CREATE_SUSPENDED);
 }
 
+/// A private, non-inheritable job. It is safe to put the handle in a
+/// process creation attribute list before any child thread exists.
+pub(crate) fn kill_on_close() -> io::Result<OwnedHandle> {
+    // SAFETY: the job is unnamed, with default security and an owned handle.
+    // The initialized limits buffer is live throughout SetInformationJobObject.
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&info) as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
 /// Take lifetime ownership of a newly created suspended child and start it.
 /// The final job handle closes the entire process tree. On failure the caller
 /// receives no running process and should still reap its child.
@@ -32,21 +58,8 @@ pub fn assign(child: &impl AsRawHandle) -> io::Result<OwnedHandle> {
     // We own only the job handle, and close it on every failure after creation.
     unsafe {
         let result = (|| {
-            let job = CreateJobObjectW(null(), null());
-            if job.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let job = OwnedHandle::from_raw_handle(job);
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of_val(&info) as u32,
-            ) == 0
-                || AssignProcessToJobObject(job.as_raw_handle(), process) == 0
-            {
+            let job = kill_on_close()?;
+            if AssignProcessToJobObject(job.as_raw_handle(), process) == 0 {
                 return Err(io::Error::last_os_error());
             }
             let pid = GetProcessId(process);

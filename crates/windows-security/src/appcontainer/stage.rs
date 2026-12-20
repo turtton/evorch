@@ -1,0 +1,88 @@
+//! Only disposable, newly created directories receive the per-job SID.
+//! The host project and the parent temp directory never receive an ACE.
+use super::token::Package;
+use crate::{denied, identity, open_private, relative, with_directory_security};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+pub(super) struct Stage {
+    pub workspace: PathBuf,
+    pub scratch: PathBuf,
+    pub package: Package,
+    snapshot: File,
+    _pins: Vec<File>,
+}
+
+impl Stage {
+    pub fn create(parent: &Path) -> io::Result<Self> {
+        let package = Package::new()?;
+        let sid = package.string()?;
+        let workspace = parent.join("workspace");
+        let scratch = parent.join("scratch");
+        let mut pins = relative::pin_parents(&workspace)?;
+        let dir = pins.last().ok_or_else(denied)?;
+        if identity(dir)? != identity(&open_private(parent)?)? {
+            return Err(denied());
+        }
+        if !relative::local_ntfs(parent, dir)? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        // No low-integrity write label on the read-only snapshot.
+        create(&workspace, &format!("(A;OICI;GRGX;;;{sid})"))?;
+        create(
+            &scratch,
+            &format!("(A;OICI;0x1301ff;;;{sid})S:(ML;OICI;NW;;;LW)"),
+        )?;
+        let work = relative::open_directory(dir, Path::new("workspace"))?;
+        let temp = relative::open_directory(dir, Path::new("scratch"))?;
+        pins.push(temp);
+        Ok(Self {
+            workspace,
+            scratch,
+            package,
+            snapshot: work,
+            _pins: pins,
+        })
+    }
+    // This qualification copies a single known file. Never grant a child
+    // a handle to the source or import its security descriptor.
+    pub fn stage_file(&self, source: &File, name: &Path, max: usize) -> io::Result<()> {
+        let file = relative::open_file(source, name)?;
+        let before = file.metadata()?;
+        if before.len() > max as u64 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take(max.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max
+            || bytes.len() as u64 != before.len()
+            || file.metadata()?.modified()? != before.modified()?
+            || identity(&file)? != identity(&relative::open_file(source, name)?)?
+        {
+            return Err(denied());
+        }
+        relative::create_new(&self.snapshot, name)?.write_all(&bytes)
+    }
+}
+
+fn create(path: &Path, grant: &str) -> io::Result<()> {
+    let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(denied());
+    }
+    name.push(0);
+    with_directory_security(grant, |attributes| {
+        // SAFETY: terminated name and a descriptor live throughout creation.
+        if unsafe { CreateDirectoryW(name.as_ptr(), attributes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}

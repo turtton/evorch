@@ -1,12 +1,14 @@
 //! Windows object ownership checks shared by the launcher, Core and private data stores.
 //! New private directories have a protected DACL. Files and directories inside inherit it.
 #![cfg(windows)]
+#[cfg(test)]
+mod appcontainer;
 pub mod job;
 mod private_file;
 pub mod startup;
 pub use private_file::{create_file, publish};
 mod executable;
-pub use executable::{validate_executable, validate_library};
+pub use executable::{system_powershell, validate_executable, validate_library};
 
 use std::{
     ffi::{OsString, c_void},
@@ -85,22 +87,38 @@ fn user<T>(check: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
 pub fn with_private_security<T>(
     callback: impl FnOnce(*mut SECURITY_ATTRIBUTES) -> io::Result<T>,
 ) -> io::Result<T> {
-    user(|sid| {
-        let mut string = null_mut();
-        // SAFETY: valid token SID, ownership of the zero-terminated string goes to Local.
-        if unsafe { ConvertSidToStringSidW(sid, &mut string) } == 0 {
-            return Err(io::Error::last_os_error());
+    with_directory_security("", callback)
+}
+
+/// # Safety
+/// The supplied SID must remain valid for the duration of this call.
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
+    let mut string = null_mut();
+    // SAFETY: valid SID, ownership of the zero-terminated string goes to Local.
+    if unsafe { ConvertSidToStringSidW(sid, &mut string) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _text = Local(string.cast());
+    let mut len = 0;
+    let name = unsafe {
+        while *string.add(len) != 0 {
+            len += 1;
         }
-        let _text = Local(string.cast());
-        let mut len = 0;
-        let name = unsafe {
-            while *string.add(len) != 0 {
-                len += 1;
-            }
-            OsString::from_wide(std::slice::from_raw_parts(string, len))
-        };
-        let name = name.to_string_lossy();
-        let sddl: Vec<_> = format!("O:{name}D:P(A;OICI;FA;;;{name})\0")
+        OsString::from_wide(std::slice::from_raw_parts(string, len))
+    };
+    Ok(name.to_string_lossy().into_owned())
+}
+
+// The caller may extend this ACL only when creating a new disposable
+// staging directory. No existing object ever receives a grant.
+fn with_directory_security<T>(
+    extra: &str,
+    callback: impl FnOnce(*mut SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    user(|sid| {
+        // SAFETY: user retains the token information for this callback.
+        let name = unsafe { sid_string(sid)? };
+        let sddl: Vec<_> = format!("O:{name}D:P(A;OICI;FA;;;{name}){extra}\0")
             .encode_utf16()
             .collect();
         let mut descriptor = null_mut();

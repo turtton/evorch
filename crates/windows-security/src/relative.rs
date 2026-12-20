@@ -351,6 +351,8 @@ fn check_name(name: &str) -> io::Result<()> {
 }
 
 mod transaction;
+#[cfg(test)]
+pub(crate) use transaction::local_ntfs;
 pub use transaction::{Update, replace_if_unchanged};
 mod symlink;
 pub use symlink::create_local_symlink;

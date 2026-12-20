@@ -79,7 +79,7 @@ impl Transaction {
 // Closing the last transaction handle automatically rolls back uncommitted
 // work. The file must be dropped first, including when a check returns early.
 
-fn local_ntfs(path: &Path, dir: &File) -> io::Result<bool> {
+pub(crate) fn local_ntfs(path: &Path, dir: &File) -> io::Result<bool> {
     let root = path.ancestors().last().ok_or_else(denied)?;
     let mut drive: Vec<_> = root.as_os_str().encode_wide().collect();
     if drive.contains(&0) {
