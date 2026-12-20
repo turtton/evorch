@@ -263,6 +263,9 @@ pub fn create_directory(dir: &File, name: &Path) -> io::Result<File> {
     child(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE, FILE_CREATE)
 }
 
+mod symlink;
+pub use symlink::create_local_symlink;
+
 #[cfg(test)]
 mod tests {
     use super::*;

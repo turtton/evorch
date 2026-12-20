@@ -255,3 +255,34 @@ pub fn open_absolute_directory(path: &Path) -> io::Result<PinnedDirectory> {
         ancestors,
     })
 }
+
+/// Materialize the parent directories of *all* links before inspecting any
+/// targets. A link may point at a directory containing only another link.
+pub fn restore_local_links<'a>(
+    root: &Path,
+    links: &[(&'a str, &[u8])],
+) -> Result<(), (&'a str, io::Error)> {
+    let parent = |path: &str| -> io::Result<File> {
+        let mut dir = relative::open_root(root)?;
+        let mut parts = Path::new(path).components();
+        if !matches!(parts.next_back(), Some(Component::Normal(_))) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for part in parts {
+            let Component::Normal(name) = part else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            dir = open_or_create_child_directory(&dir, name)?;
+        }
+        Ok(dir)
+    };
+    for &(name, _) in links {
+        parent(name).map_err(|error| (name, error))?;
+    }
+    for &(name, target) in links {
+        parent(name)
+            .and_then(|dir| relative::create_local_symlink(root, Path::new(name), &dir, target))
+            .map_err(|error| (name, error))?;
+    }
+    Ok(())
+}

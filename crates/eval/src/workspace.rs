@@ -261,9 +261,23 @@ pub fn prepare(
     }
     let mut untracked: Vec<_> = snapshot.untracked.iter().collect();
     untracked.sort_by_key(|entry| entry.kind == UntrackedKind::Symlink);
+    #[cfg(windows)]
+    let mut links = Vec::new();
     for entry in untracked {
+        #[cfg(windows)]
+        if entry.kind == UntrackedKind::Symlink {
+            links.push((entry.path.as_str(), entry.content.as_slice()));
+            continue;
+        }
         restore_untracked(&toplevel, entry)?;
     }
+    #[cfg(windows)]
+    sandbox::pinned::restore_local_links(&std::path::absolute(&toplevel)?, &links).map_err(
+        |(path, error)| PrepareError::Untracked {
+            path: path.to_owned(),
+            reason: error.to_string(),
+        },
+    )?;
 
     let start_tree = clone_git.worktree_tree(&toplevel)?;
     git::run(&toplevel, &["update-ref", START_REF, &start_tree])?;
@@ -361,19 +375,16 @@ fn restore_entry(
 ) -> Result<(), PrepareError> {
     use std::io::Write;
     use windows_security::relative as fs;
-    if matches!(entry.kind, UntrackedKind::Symlink) {
-        return Err(fail(
-            "cannot safely replay an untracked symbolic link on Windows".into(),
-        ));
-    }
     let restore = || -> std::io::Result<()> {
-        let mut parent = fs::open_root(&std::path::absolute(toplevel)?)?;
+        let root = std::path::absolute(toplevel)?;
+        let mut parent = fs::open_root(&root)?;
         let mut parts = relative.components();
         let name = parts.next_back().ok_or(std::io::ErrorKind::InvalidInput)?;
         for component in parts {
             parent =
                 sandbox::pinned::open_or_create_child_directory(&parent, component.as_os_str())?;
         }
+        debug_assert_eq!(entry.kind, UntrackedKind::File);
         fs::create_new(&parent, Path::new(name.as_os_str()))?.write_all(&entry.content)
     };
     restore().map_err(|error| fail(error.to_string()))

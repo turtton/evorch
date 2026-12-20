@@ -71,8 +71,11 @@ cargo build --locked --release -p evorch-renderer --lib
   as Internet content before the Windows shell receives it.
 * Linux-specific Claude Agent SDK isolation,
   automatic update/restart and administrative operations are unavailable.
-* Untracked symlink replay in evaluations,
-  atomic exchange of improvement proposals and orphan scratch cleanup
+* Replaying untracked symbolic links requires Developer Mode or the
+  Windows privilege to create links. Only relative links to existing
+  local files and directories inside the clone are supported. Dangling
+  targets and paths through other links are refused.
+* Atomic exchange of improvement proposals and orphan scratch cleanup
   still need Windows implementations. Use a local project on a drive path.
 * The Windows artifact is unsigned. Native CEF display, provider sign-in
   and full interactive sessions require additional verification.

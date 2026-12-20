@@ -151,3 +151,24 @@ fn upload_names_and_regions_are_checked_twice() {
             .is_err()
     );
 }
+
+#[test]
+fn replay_creates_link_parents_before_resolving_directory_targets() {
+    let mut links: [(&str, &[u8]); 2] = [("a-link", b"z-dir"), ("z-dir/inner", b"../tracked.txt")];
+    for _ in 0..2 {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("tracked.txt"), "original").unwrap();
+        if let Err((name, error)) = sandbox::pinned::restore_local_links(tmp.path(), &links) {
+            if error.raw_os_error() == Some(1314) && std::env::var_os("GITHUB_ACTIONS").is_none() {
+                eprintln!("Creating symbolic links requires Developer Mode or privilege");
+                return;
+            }
+            panic!("{name}: {error}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("a-link/inner")).unwrap(),
+            "original"
+        );
+        links.reverse();
+    }
+}
