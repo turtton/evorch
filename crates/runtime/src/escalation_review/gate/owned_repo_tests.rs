@@ -1,7 +1,6 @@
 use std::{
     collections::VecDeque,
     ffi::OsString,
-    os::unix::ffi::OsStringExt,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -11,6 +10,8 @@ use std::{
 use event_bus::{EventBus, EventKind};
 use providers::FinishReason;
 use sandbox::Sandbox;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use tokio::sync::Notify;
 use tools::tools::shell_escalation::ShellExecutionContext;
 
@@ -25,7 +26,9 @@ mod fake_gh;
 #[path = "../../../tests/support/paused_process_clock.rs"]
 mod paused_process_clock;
 
-use fake_gh::{FakeGh, OWN_REPO_JSON, USER_JSON};
+#[cfg(unix)]
+use fake_gh::FakeGh;
+use fake_gh::{OWN_REPO_JSON, USER_JSON};
 
 fn pinned(command: &str) -> Call {
     match parse(command) {
@@ -290,6 +293,7 @@ fn a_missing_repository_is_told_apart_from_a_malformed_call() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn the_word_split_agrees_with_sh() {
     let sh = std::fs::canonicalize(
@@ -421,6 +425,7 @@ fn entry(launch: &PinnedLaunch, name: &str) -> Option<OsString> {
         .map(|(_, value)| value.clone())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn gh_is_taken_from_the_path_that_wins_and_resolved_once() {
     let dir = tempfile::tempdir().expect("dir");
@@ -452,6 +457,7 @@ async fn gh_is_taken_from_the_path_that_wins_and_resolved_once() {
     assert_eq!(inherited.captures.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unusable_path_or_host_is_left_to_the_ordinary_review() {
     let dir = tempfile::tempdir().expect("dir");
@@ -724,6 +730,7 @@ async fn a_failed_or_unreadable_first_call_ends_the_check() {
     }
 }
 
+#[cfg(unix)]
 fn probe_launch(fake: &FakeGh) -> PinnedLaunch {
     PinnedLaunch {
         program: fake.dir().join("gh").to_str().expect("utf-8").to_owned(),
@@ -744,6 +751,7 @@ fn assert_all_reaped(ledger: &SpawnLedger, registered: u64) {
     assert_eq!(stats.unconfirmed, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -772,6 +780,7 @@ async fn an_answer_of_exactly_the_limit_is_read_and_one_byte_more_is_refused() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -794,6 +803,7 @@ async fn standard_error_is_not_read_and_cannot_stall_or_change_the_answer() {
     assert_all_reaped(&ledger, 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -844,6 +854,7 @@ async fn failures_of_the_probe_are_waited_for_before_they_are_reported() {
     assert_all_reaped(&ledger, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -899,6 +910,7 @@ fn a_probe_that_cannot_be_confirmed_reaped_is_never_reported_as_an_ordinary_fail
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -928,6 +940,7 @@ async fn the_deadline_is_shared_by_both_calls_and_is_not_restarted() {
     assert_all_reaped(&ledger, 2);
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -972,6 +985,7 @@ struct World {
     gate: SandboxEscalationGate,
     ctx: ToolExecutionContext,
     model: Arc<support::ScriptedModel>,
+    #[cfg(unix)]
     fake: FakeGh,
     host: Arc<dyn Sandbox>,
     env: Arc<FixedEnv>,
@@ -1005,6 +1019,7 @@ async fn world_with_env(
     runner: Arc<dyn GhRunner>,
     env: Arc<FixedEnv>,
 ) -> World {
+    #[cfg(unix)]
     let fake = FakeGh::owned();
     let bus = Arc::new(EventBus::new(256));
     let model = Arc::new(support::ScriptedModel::new(script));
@@ -1037,6 +1052,7 @@ async fn world_with_env(
             ..Default::default()
         },
         model,
+        #[cfg(unix)]
         fake,
         host: host(),
         env,
@@ -1046,7 +1062,13 @@ async fn world_with_env(
 
 impl World {
     fn extra_env(&self) -> Vec<(String, String)> {
-        vec![("PATH".into(), self.fake.path())]
+        #[cfg(unix)]
+        let path = self.fake.path();
+        // No subprocess is expected on this platform. Only exercise decisions
+        // with an injected reviewer and a runner that rejects every probe.
+        #[cfg(windows)]
+        let path = String::new();
+        vec![("PATH".into(), path)]
     }
 
     async fn decide(&self, command: &str) -> PinnedDecision {
@@ -1117,6 +1139,7 @@ fn expect_gate(decision: PinnedDecision) -> (EscalationDecision, Option<&'static
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1148,6 +1171,7 @@ async fn an_owned_repository_runs_the_fixed_argv_without_asking_the_model() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1166,6 +1190,7 @@ async fn one_environment_serves_both_checks_and_the_run() {
     assert!(entry(&launch, "OR_SENT").is_some());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1200,6 +1225,7 @@ async fn environment_values_never_reach_debug_output_or_diagnostics() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1290,6 +1316,7 @@ async fn a_suspended_run_is_not_probed_and_stays_suspended() {
     assert_eq!(w.model_calls().await, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1321,6 +1348,7 @@ async fn a_suspension_that_begins_during_the_probe_wins() {
     assert_eq!(w.model_calls().await, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1350,6 +1378,7 @@ async fn settings_that_change_during_the_probe_void_the_answer() {
     assert_eq!(hint, None);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1379,6 +1408,7 @@ async fn a_review_prompt_that_changes_during_the_probe_voids_the_answer() {
     assert_eq!(w.model_calls().await, 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1394,6 +1424,7 @@ async fn a_review_prompt_that_was_already_in_effect_does_not_narrow_the_pass() {
     assert_eq!(w.model_calls().await, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1449,6 +1480,7 @@ async fn the_repository_hint_goes_only_with_a_final_refusal_of_an_unnamed_reposi
     assert_eq!(hint, None);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1468,6 +1500,7 @@ async fn the_pass_leaves_the_denial_streak_alone() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),

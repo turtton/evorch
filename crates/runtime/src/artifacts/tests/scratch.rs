@@ -1,5 +1,4 @@
 //! `render_artifact` in a sandboxed runtime reads the thread's `$TMPDIR` (ADR 0038).
-use std::os::unix::fs::DirBuilderExt as _;
 
 use base64::Engine as _;
 
@@ -8,7 +7,17 @@ use super::*;
 use crate::artifacts::ArtifactPages;
 use crate::scratch::ThreadScratch;
 
+#[cfg(windows)]
 fn private_dir(path: &Path) {
+    if let Some(parent) = path.parent().filter(|p| !p.exists()) {
+        private_dir(parent);
+    }
+    windows_security::ensure_private(path).unwrap();
+}
+
+#[cfg(unix)]
+fn private_dir(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

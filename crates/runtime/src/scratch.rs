@@ -23,6 +23,20 @@ mod conditional_reset;
 pub(crate) mod usage;
 pub(crate) use conditional_reset::GraphDisposalKey;
 #[cfg(test)]
+fn assert_private_directory(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+    #[cfg(windows)]
+    windows_security::open_private(path).unwrap();
+}
+
+#[cfg(test)]
 mod planner_tests;
 #[cfg(test)]
 #[path = "scratch/publication_tests.rs"]
@@ -771,7 +785,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         assert!(ThreadScratch::for_ownership_root(&temp.path().join("missing")).is_err());
         let loop_path = temp.path().join("loop");
-        std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
+        test_support::files::symlink_dir(&loop_path, &loop_path).unwrap();
         assert!(ThreadScratch::for_ownership_root(&loop_path).is_err());
     }
 
@@ -865,11 +879,15 @@ mod tests {
                 .unwrap()
                 .parent()
         );
+        #[cfg(unix)]
         let uid = std::fs::metadata(first.path()).map(|meta| {
             use std::os::unix::fs::MetadataExt;
             meta.uid()
         });
         let name = a.parent().file_name().unwrap().to_str().unwrap().to_owned();
+        #[cfg(windows)]
+        let scope = name.strip_prefix("evo-user-").unwrap();
+        #[cfg(unix)]
         let scope = name
             .strip_prefix(&format!("evo-{}-", uid.unwrap()))
             .unwrap();
@@ -880,6 +898,7 @@ mod tests {
     // Given: a real thread's scratch under a fixed parent / When: a socket is bound in a
     // temporary directory below it, as tools do under $TMPDIR / Then: the path fits
     // sun_path and the bind succeeds
+    #[cfg(unix)]
     #[test]
     fn a_socket_in_a_temporary_directory_below_the_scratch_binds() {
         use std::os::unix::net::UnixListener;
@@ -923,19 +942,11 @@ mod tests {
     // releases it / Then: reset empties it, release deletes it, and the parent is 0700
     #[test]
     fn reset_empties_and_release_deletes_the_thread_directory() {
-        use std::os::unix::fs::PermissionsExt;
         let base = tempfile::tempdir().unwrap();
         let scratch = ThreadScratch::at(base.path().join("scratch"));
         let key = ScratchKey::Thread("thread".into());
         let dir = scratch.prepare(&key).unwrap();
-        assert_eq!(
-            std::fs::metadata(scratch.parent())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+        assert_private_directory(scratch.parent());
         std::fs::write(dir.join("file"), "old").unwrap();
         scratch.prepare(&key).unwrap();
         scratch.reset_thread("thread");
@@ -968,7 +979,7 @@ mod tests {
         std::fs::write(plain.join("file"), "x").unwrap();
         std::fs::create_dir_all(plain.join("deep/er")).unwrap();
         std::fs::write(plain.join("deep/er/leaf"), "x").unwrap();
-        std::os::unix::fs::symlink(&outside, plain.join("link-out")).unwrap();
+        test_support::files::symlink_dir(&outside, plain.join("link-out")).unwrap();
 
         assert!(scratch.thread_dir_exists("gone").unwrap());
         let first = scratch.remove_thread("gone", usize::MAX).unwrap();
@@ -1046,7 +1057,6 @@ mod tests {
     // complete; once the obstacle is gone the same call finishes the job.
     #[test]
     fn remove_thread_reports_a_failed_unlink_and_retries_to_completion() {
-        use std::os::unix::fs::PermissionsExt;
         let base = tempfile::tempdir().unwrap();
         let scratch = ThreadScratch::at(base.path().join("scratch"));
         let dir = scratch
@@ -1055,20 +1065,18 @@ mod tests {
         let locked = dir.join("locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::write(locked.join("file"), "x").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let writable_anyway = std::fs::write(locked.join("probe"), "x").is_ok();
-        if writable_anyway {
-            // Running with privileges that ignore permissions: the obstacle cannot be built.
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(guard) = test_support::files::deny_unlink(&locked.join("file")) else {
             return;
-        }
-
+        };
         let error = scratch.remove_thread("stuck", usize::MAX).unwrap_err();
+        #[cfg(unix)]
         assert_eq!(error.error.kind(), io::ErrorKind::PermissionDenied);
+        #[cfg(windows)]
+        assert_eq!(error.error.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
         assert!(error.to_string().contains("locked"), "{error}");
         assert!(dir.exists(), "a failed deletion leaves the directory");
 
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         assert!(scratch.remove_thread("stuck", usize::MAX).unwrap().complete);
         assert!(!dir.exists());
     }

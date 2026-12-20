@@ -104,10 +104,10 @@ fn ac9_output_and_reference_boundary_symlink_other_thread_and_atomic_overwrite()
     assert!(roots.destination(&other.path().join("out.png")).is_err());
     std::fs::write(other.path().join("secret.png"), &bytes).unwrap();
     assert!(roots.read_image(&other.path().join("secret.png")).is_err());
-    std::os::unix::fs::symlink(other.path(), workspace.path().join("escape")).unwrap();
+    test_support::files::symlink_dir(other.path(), workspace.path().join("escape")).unwrap();
     assert!(roots.destination(Path::new("escape/out.png")).is_err());
     assert!(roots.read_image(Path::new("escape/secret.png")).is_err());
-    std::os::unix::fs::symlink(
+    test_support::files::symlink_file(
         other.path().join("secret.png"),
         workspace.path().join("link.png"),
     )
@@ -116,7 +116,7 @@ fn ac9_output_and_reference_boundary_symlink_other_thread_and_atomic_overwrite()
     assert!(roots.destination(Path::new("missing/out.png")).is_err());
     // A swapped final symlink is atomically replaced, not followed.
     let (path, dir) = roots.destination(Path::new("race.png")).unwrap();
-    std::os::unix::fs::symlink(other.path().join("secret.png"), &path).unwrap();
+    test_support::files::symlink_file(other.path().join("secret.png"), &path).unwrap();
     save(&dir, &path, b"new").unwrap();
     assert_eq!(
         std::fs::read(other.path().join("secret.png")).unwrap(),
@@ -183,7 +183,7 @@ fn ac9_descriptor_relative_output_refuses_ancestor_swap() {
         workspace.path().join("pinned"),
     )
     .unwrap();
-    std::os::unix::fs::symlink(outside.path(), workspace.path().join("images")).unwrap();
+    test_support::files::symlink_dir(outside.path(), workspace.path().join("images")).unwrap();
     assert!(roots.destination(Path::new("images/other.png")).is_err());
     save(&directory, &path, b"png").unwrap();
     assert!(!outside.path().join("output.png").exists());

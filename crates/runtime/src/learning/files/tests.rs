@@ -389,7 +389,7 @@ fn an_automatic_pass_offers_only_the_canonical_roots_project_files() {
     assert_eq!(scope.files[1].paragraphs().len(), 2);
 
     std::fs::remove_file(root.join("AGENTS.md")).unwrap();
-    std::os::unix::fs::symlink(worktree.join("AGENTS.md"), root.join("AGENTS.md")).unwrap();
+    test_support::files::symlink_file(worktree.join("AGENTS.md"), root.join("AGENTS.md")).unwrap();
     let scope = fixture
         .runtime
         .capture_file_scope(&root, "project", &FileSelection::automatic(), false)

@@ -95,8 +95,8 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::os::unix::fs::symlink;
     use std::path::Path;
+    use test_support::files::symlink_file as symlink;
 
     /// Given/When 用ヘルパー: dir 下の relative にファイルを作る (親ディレクトリも作成)。
     fn write_skill_file(dir: &Path, relative: &str, contents: &[u8]) {

@@ -333,7 +333,6 @@ mod tests {
         assert_eq!(route(&outside.join("x.rs")), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinks_are_judged_by_where_they_lead() {
         // Given: a link inside the allowed directory to outside, and one from outside into it
@@ -344,8 +343,8 @@ mod tests {
         for dir in [&allowed, &outside] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::os::unix::fs::symlink(&outside, allowed.join("escape")).unwrap();
-        std::os::unix::fs::symlink(&allowed, outside.join("into")).unwrap();
+        test_support::files::symlink_dir(&outside, allowed.join("escape")).unwrap();
+        test_support::files::symlink_dir(&allowed, outside.join("into")).unwrap();
         let list = vec![allowed.clone()];
         let route = |target: &Path| {
             resolve(target, None).and_then(|resolved| allowed_root(&resolved, None, &list).cloned())
@@ -355,7 +354,6 @@ mod tests {
         assert_eq!(route(&outside.join("into/x.rs")), Some(allowed));
     }
 
-    #[cfg(unix)]
     #[test]
     fn skills_must_live_inside_their_allowed_directory() {
         // Given: one real skill, and a skill directory linked from outside
@@ -365,8 +363,11 @@ mod tests {
         skill(&allowed, ".agents/evorch/skills", "local");
         skill(&base.join("outside"), "skills", "foreign");
         std::fs::create_dir_all(allowed.join(".agents")).unwrap();
-        std::os::unix::fs::symlink(base.join("outside/skills"), allowed.join(".agents/skills"))
-            .unwrap();
+        test_support::files::symlink_dir(
+            base.join("outside/skills"),
+            allowed.join(".agents/skills"),
+        )
+        .unwrap();
         // When
         let names: Vec<_> = directory_skills(&allowed)
             .into_iter()

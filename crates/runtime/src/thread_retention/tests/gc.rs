@@ -1,7 +1,6 @@
 //! Stage 7 (artifact blob collection): which blobs survive, and that no error is ever
 //! read as "unreferenced". Files live in a temporary directory; nothing waits on time.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -253,7 +252,7 @@ fn an_unreadable_meta_stops_the_sweep_until_it_is_repaired() {
             std::fs::create_dir(path).unwrap();
         }),
         ("a dangling link", |_, path| {
-            std::os::unix::fs::symlink("/nonexistent/target", path).unwrap();
+            test_support::files::symlink_file("/nonexistent/target", path).unwrap();
         }),
         ("wrong identity", |_, path| {
             std::fs::write(path, Store::meta_json(99, &sha(1), "T")).unwrap();
@@ -313,16 +312,20 @@ fn a_meta_without_read_permission_blocks_the_sweep() {
     let store = Store::new();
     store.add_blob(&sha(9));
     store.add_meta(1, &sha(1), "T");
-    std::fs::set_permissions(store.meta(1), std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::File::open(store.meta(1)).is_ok() {
-        // Running as a user that ignores file modes (root): the injection is impossible.
+    let Some(guard) = test_support::files::deny_read(&store.meta(1)) else {
         return;
-    }
-
+    };
     let blocked = store.collect();
 
     assert!(!blocked.refs_complete, "{blocked:?}");
     assert_eq!(blocked.unknown_remaining, 1);
+    #[cfg(windows)]
+    assert!(
+        blocked.unknown_sample[0].1.contains("os error 32"),
+        "{:?}",
+        blocked.unknown_sample
+    );
+    #[cfg(unix)]
     assert!(
         blocked.unknown_sample[0]
             .1
@@ -334,7 +337,7 @@ fn a_meta_without_read_permission_blocks_the_sweep() {
     assert_nothing_unlinked(&blocked);
     assert!(store.blob(&sha(9)).is_file());
 
-    std::fs::set_permissions(store.meta(1), std::fs::Permissions::from_mode(0o644)).unwrap();
+    drop(guard);
     let repaired = store.collect();
     assert!(repaired.refs_complete, "{repaired:?}");
     assert_eq!(repaired.blobs_unlinked, 1);
@@ -373,25 +376,12 @@ fn a_meta_directory_that_cannot_be_listed_sweeps_nothing() {
     );
 
     std::fs::create_dir(store.dir.join("meta")).unwrap();
-    std::fs::set_permissions(
-        store.dir.join("meta"),
-        std::fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
-    if std::fs::read_dir(store.dir.join("meta")).is_ok() {
-        std::fs::set_permissions(
-            store.dir.join("meta"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+    let Some(guard) = test_support::files::deny_read(&store.dir.join("meta")) else {
         return;
-    }
+    };
     let unreadable = store.collect();
-    std::fs::set_permissions(
-        store.dir.join("meta"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    drop(guard);
+    std::fs::read_dir(store.dir.join("meta")).unwrap();
     assert!(!unreadable.refs_complete);
     assert!(
         unreadable
@@ -448,7 +438,7 @@ fn only_blob_files_are_touched() {
     std::fs::create_dir(blobs.join(format!("{}.png", sha(3)))).unwrap();
     let outside = store.dir.join("outside.txt");
     std::fs::write(&outside, b"kept").unwrap();
-    std::os::unix::fs::symlink(&outside, blobs.join(format!("{}.png", sha(4)))).unwrap();
+    test_support::files::symlink_file(&outside, blobs.join(format!("{}.png", sha(4)))).unwrap();
     store.add_blob(&sha(9));
 
     let report = store.collect();

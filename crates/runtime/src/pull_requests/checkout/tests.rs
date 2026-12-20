@@ -248,7 +248,7 @@ fn a_checkout_reached_in_several_ways_is_one_candidate() {
     let repo = f.repo("project", "feat/x", ORIGIN);
     std::fs::create_dir(repo.join("sub")).unwrap();
     let link = f.path("link-to-project");
-    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    test_support::files::symlink_dir(&repo, &link).unwrap();
 
     let checkout = found(f.resolve(
         &[&repo, &repo, &link, &repo.join("sub"), &repo.join("sub/..")],
@@ -605,7 +605,7 @@ fn a_directory_that_is_not_certainly_the_one_the_call_ran_in_starts_no_git() {
     let (repo, worktree) = f.project_with_worktree();
     let elsewhere = f.repo("elsewhere", "feat/x", ORIGIN);
     let link = f.path("link-to-worktree");
-    std::os::unix::fs::symlink(&worktree, &link).unwrap();
+    test_support::files::symlink_dir(&worktree, &link).unwrap();
     std::fs::create_dir_all(worktree.join("sub")).unwrap();
     let dotdot = worktree.join("sub/..");
     let gone = worktree.join("gone");

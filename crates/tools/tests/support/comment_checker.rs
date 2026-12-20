@@ -50,6 +50,14 @@ fn main() {
     assert_eq!(args.len(), 3);
     assert_eq!(&args[..2], ["check", "--prompt"]);
     #[cfg(windows)]
+    if args[2] == "runtime-checker" {
+        let input: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
+        assert_eq!(input["tool_name"], "Write");
+        assert_eq!(input["tool_input"]["content"], "// comment\nfn main() {}");
+        eprintln!("explain why, not what");
+        std::process::exit(2);
+    }
+    #[cfg(windows)]
     if args[2].starts_with("lpac-") {
         return isolated(&args[2]);
     }

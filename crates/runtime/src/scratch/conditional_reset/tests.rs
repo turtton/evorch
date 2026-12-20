@@ -85,18 +85,24 @@ fn changed_epoch_users_and_reset_overflow_fail_closed() {
 }
 #[test]
 fn detach_failure_retains_namespace_and_bookkeeping() {
-    use std::os::unix::fs::PermissionsExt;
     let (_dir, scratch, effect) = setup();
     let key = ScratchKey::Thread("thread".into());
     let path = scratch.prepare(&key).unwrap();
     std::fs::write(path.join("keep"), "keep").unwrap();
-    std::fs::set_permissions(scratch.parent(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let guard = test_support::files::deny_unlink(&path).expect("test needs unlink restrictions");
     let outcome = scratch.reset_thread_if_unused("thread", 0, &effect);
-    std::fs::set_permissions(scratch.parent(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(guard);
     assert!(outcome.is_err());
     assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"keep");
     assert!(scratch.lock().resets.is_empty());
     assert!(scratch.lock().reset_effects.is_empty());
+    assert_eq!(
+        scratch
+            .reset_thread_if_unused("thread", 0, &effect)
+            .unwrap(),
+        Some(true)
+    );
+    assert!(!path.exists());
 }
 #[test]
 fn bounded_results_never_evict_unknown_resets() {

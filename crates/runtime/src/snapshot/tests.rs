@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+#[cfg(unix)]
 use std::process::Command;
 
 #[test]

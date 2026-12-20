@@ -461,7 +461,7 @@ pub fn git(repo: &Path, args: &[&str]) -> Output {
     let mut command = Command::new("git");
     // Hooks export repository-local Git variables; fixtures must never use that repository.
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
+        if sandbox::exec::environment::key_starts_with(&name, "GIT_") {
             command.env_remove(name);
         }
     }

@@ -30,6 +30,8 @@ on:
       - crates/config/assets/**
       - crates/config/tests/settings_suite/core.rs
       - crates/runtime/skills/builtin/**
+      - crates/runtime/shared-test-support/**
+      - crates/runtime/tests/support/fake_gh.rs
       - .gitattributes
       - crates/gui/assets/**
       - vendor/egui*/**
@@ -96,9 +98,9 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $dir -Recurse -Force
           }
-      # Resolve the two test suites together so Cargo shares their dev
+      # Resolve the suites together so Cargo shares their dev
       # dependencies. Keep the packaged desktop on its own critical path.
-      - name: Test shared workbench screens, data channels and host services
+      - name: Test shared workbench screens, host services and runtime
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
@@ -108,14 +110,26 @@ jobs:
           $env:EVORCH_TEST_MCP_SERVER = Join-Path $PWD 'target/debug/mcp-test-server.exe'
           $nativeMcp = 'windows_mcp_uses_the_approved_native_server_and_reaps_it'
           $hostTests = @('--include-ignored', $nativeMcp, 'windows_checks_every_context_selector_and_place_regardless_of_case', 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
+          $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
+          $runtimeTests = @(
+            'pull_requests::environment::tests::',
+            'git_read::tests::',
+            'scratch::conditional_reset::tests::',
+            'reset_empties_and_release_deletes_the_thread_directory',
+            'ownership_roots_get_separate_fixed_parents',
+            'only_the_admitting_incarnation_can_start_or_end_its_job',
+            'rescan_takes_only_pending_jobs_of_a_dead_core_of_the_same_config',
+            'attachment_capture_uses_the_run_start_identity_and_is_read_only',
+            'per_run_composition_honors_config_trust_and_policy_without_dialogs'
+          )
           $guiExit = 0
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             cargo test --locked --release -p gui --lib -- @gui | Tee-Object -Variable screens
             $guiExit = $LASTEXITCODE
-            cargo test --locked -p workbench-host --lib -- @hostTests | Tee-Object -Variable services
+            cargo test --locked --no-fail-fast -p workbench-host -p runtime --lib -- @hostTests @runtimeTests | Tee-Object -Variable services
             $lines = @($screens) + @($services)
           } else {
-            cargo test --locked --no-fail-fast -p gui -p workbench-host --lib -- @gui @hostTests | Tee-Object -Variable lines
+            cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime --lib -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
           }
           if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
           if (-not ($lines -match 'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body .* ok')) {
@@ -126,6 +140,11 @@ jobs:
           }
           if (-not ($lines -match 'a_closed_fence_reports_create_not_started_before_looking_up_gh .* ok')) {
             throw 'The issue submission admission test did not run'
+          }
+          foreach ($case in $runtimeTests) {
+            if (-not ($lines -match "test .*$( [regex]::Escape($case) ).* ok")) {
+              throw "Missing runtime coverage for $case"
+            }
           }
   guest:
     runs-on: ubuntu-latest

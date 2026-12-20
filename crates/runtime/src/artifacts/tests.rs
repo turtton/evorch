@@ -35,7 +35,9 @@ fn attachment_capture_uses_the_run_start_identity_and_is_read_only() {
     files
         .file(
             "picture.png",
-            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL,
+            sandbox::attachments::OFlags::WRONLY
+                | sandbox::attachments::OFlags::CREATE
+                | sandbox::attachments::OFlags::EXCL,
         )
         .unwrap()
         .write_all(PNG)
@@ -58,7 +60,16 @@ fn attachment_capture_uses_the_run_start_identity_and_is_read_only() {
         .with_attachments(&identities)
         .unwrap();
     assert!(roots.destination(&path).is_err());
-    std::fs::rename(files.path(), files.path().with_file_name("old-files")).unwrap();
+    let original = files.path().to_owned();
+    let moved = original.with_file_name("old-files");
+    #[cfg(windows)]
+    assert!(
+        std::fs::rename(&original, &moved).is_err(),
+        "the Windows handle pins the root"
+    );
+    drop(roots);
+    drop(files);
+    std::fs::rename(&original, &moved).unwrap();
     root.files("thread").unwrap();
     assert!(
         store
@@ -231,7 +242,8 @@ fn capture_rejects_files_outside_or_unlike_supported_artifacts() {
     let outside = tempfile::tempdir().unwrap();
     let root = workspace.path();
     std::fs::write(outside.path().join("secret.png"), PNG).unwrap();
-    std::os::unix::fs::symlink(outside.path().join("secret.png"), root.join("link.png")).unwrap();
+    test_support::files::symlink_file(outside.path().join("secret.png"), root.join("link.png"))
+        .unwrap();
     std::fs::create_dir(root.join("folder.png")).unwrap();
     std::fs::write(root.join("vector.svg"), "<svg/>").unwrap();
     std::fs::write(root.join("text.png"), "not an image").unwrap();
@@ -1009,7 +1021,7 @@ fn only_an_explicit_not_found_counts_as_already_gone() {
     let (store_dir, store) = store();
     let dir = meta_dir(&store_dir);
     std::fs::create_dir(dir.join(meta_name(1))).unwrap();
-    std::os::unix::fs::symlink(dir.join("nowhere"), dir.join(meta_name(2))).unwrap();
+    test_support::files::symlink_file(dir.join("nowhere"), dir.join(meta_name(2))).unwrap();
     std::fs::write(
         dir.join(meta_name(3)),
         vec![b' '; (crate::artifacts::MAX_META_BYTES + 10) as usize],
@@ -1034,19 +1046,18 @@ fn only_an_explicit_not_found_counts_as_already_gone() {
 // Then: it is a failure (skipped when the process ignores permissions).
 #[test]
 fn a_permission_error_is_a_failure_not_an_absence() {
-    use std::os::unix::fs::PermissionsExt;
     let (store_dir, store) = store();
     let path = meta_dir(&store_dir).join(meta_name(7));
     std::fs::write(&path, br#"{"thread_id":"gone"}"#).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::File::open(&path).is_ok() {
+    let Some(guard) = test_support::files::deny_read(&path) else {
         return;
-    }
-
+    };
     let removal = store.remove_meta_for(&set(&["gone"]), &set(&[]), 10);
 
     assert_eq!(removal.failed_total, 1);
     assert!(removal.removed.is_empty() && path.exists());
+    drop(guard);
+    std::fs::File::open(&path).unwrap();
 }
 
 // Given: thousands of meta files and a small budget / When: removing in steps

@@ -937,7 +937,7 @@ mod tests {
                 let root = tempdir().unwrap();
                 let link = root.path().join(relative_link);
                 fs::create_dir_all(link.parent().unwrap()).unwrap();
-                std::os::unix::fs::symlink(&target, &link).unwrap();
+                test_support::files::symlink_existing(&target, &link).unwrap();
                 let followed = root.path().join(&linked_dir).join("SKILL.md");
                 assert!(followed.is_file(), "{}: the link resolves", link.display());
 

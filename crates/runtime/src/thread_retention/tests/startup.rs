@@ -34,7 +34,9 @@ fn a_confirmed_family_has_its_outside_state_reclaimed() {
     files
         .file(
             "left-after-failed-archive.txt",
-            rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL | rustix::fs::OFlags::WRONLY,
+            sandbox::attachments::OFlags::CREATE
+                | sandbox::attachments::OFlags::EXCL
+                | sandbox::attachments::OFlags::WRONLY,
         )
         .unwrap()
         .write_all(b"remaining attachment")
@@ -384,18 +386,15 @@ fn a_scratch_tree_is_reported_removed_only_when_it_is_gone() {
 // the tombstone stays; once the obstacle is gone the next start finishes.
 #[test]
 fn a_scratch_failure_is_reported_and_retried() {
-    use std::os::unix::fs::PermissionsExt;
     let world = World::new();
     world.archived_thread("T", "rt");
     let dir = scratch_dir_with_files(&world, "T", 2);
     let locked = dir.join("locked");
     std::fs::create_dir(&locked).unwrap();
     std::fs::write(locked.join("file"), "x").unwrap();
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-    if std::fs::write(locked.join("probe"), "x").is_ok() {
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(guard) = test_support::files::deny_unlink(&locked.join("file")) else {
         return;
-    }
+    };
     let input = world.input(&["T"], &[]);
 
     world.confirm_archived(&["T"], &[]);
@@ -407,7 +406,7 @@ fn a_scratch_failure_is_reported_and_retried() {
     assert!(dir.exists());
     assert!(report.tombstones.contains_thread("T"));
 
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(guard);
     let again = world.phase(&policy(), &input);
     assert_eq!(ran(&again).scratch.removed, 1);
     assert!(!dir.exists());
@@ -435,12 +434,11 @@ fn entries_on_disk(path: &std::path::Path) -> usize {
 // exactly what disappeared.
 #[test]
 fn entries_removed_before_a_failure_count_against_the_start_budget() {
-    use std::os::unix::fs::PermissionsExt;
     let world = World::new();
     for (thread, run) in [("A", "ra"), ("B", "rb")] {
         world.archived_thread(thread, run);
     }
-    // A holds only `sub`, full of files. Its own mode stops `sub` from being unlinked, so
+    // Prevent removal of the subdirectory itself, so
     // the failure comes last, after all of `sub`'s files were removed.
     let a = world.scratch_dir("A");
     for entry in std::fs::read_dir(&a).unwrap().flatten() {
@@ -456,12 +454,10 @@ fn entries_removed_before_a_failure_count_against_the_start_budget() {
     for index in 0..8 {
         std::fs::write(sub.join(format!("file-{index}")), "x").unwrap();
     }
-    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let b = scratch_dir_with_files(&world, "B", 30);
-    if std::fs::write(a.join("probe"), "x").is_ok() {
-        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(guard) = test_support::files::deny_unlink(&sub) else {
         return;
-    }
+    };
+    let b = scratch_dir_with_files(&world, "B", 30);
     let budget = StartupBudget {
         scratch_entries: 12,
         ..StartupBudget::default()
@@ -489,7 +485,8 @@ fn entries_removed_before_a_failure_count_against_the_start_budget() {
         view.scratch.entries_removed, 12,
         "8 from A, the 4 left from B"
     );
-    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(guard);
+    std::fs::remove_dir(sub).unwrap();
 }
 
 // Given: a scratch parent that cannot be examined (a symlink loop) and a confirmed thread
@@ -502,7 +499,7 @@ fn a_scratch_directory_that_cannot_be_examined_is_reported_not_skipped() {
     let parent = world.scratch().parent().to_path_buf();
     let name = parent.file_name().unwrap().to_owned();
     assert!(!parent.exists());
-    std::os::unix::fs::symlink(&name, &parent).unwrap();
+    test_support::files::symlink_dir(&name, &parent).unwrap();
 
     world.confirm_archived(&["T"], &[]);
     let report = world.phase(&policy(), &world.input(&["T"], &[]));
@@ -516,7 +513,7 @@ fn a_scratch_directory_that_cannot_be_examined_is_reported_not_skipped() {
     assert_eq!(view.scratch.failed.len(), 1, "{:?}", view.scratch);
     assert_eq!(view.scratch.failed[0].0, "T");
 
-    std::fs::remove_file(&parent).unwrap();
+    test_support::files::unlink_dir(&parent).unwrap();
     let dir = world.scratch_dir("T");
     let again = world.phase(&policy(), &world.input(&["T"], &[]));
     assert_eq!(ran(&again).scratch.removed, 1);
@@ -529,7 +526,7 @@ fn a_scratch_directory_that_cannot_be_examined_is_reported_not_skipped() {
 fn a_path_that_cannot_be_resolved_is_an_error() {
     let world = World::new();
     let looped = world.dir.path().join("loop");
-    std::os::unix::fs::symlink("loop", &looped).unwrap();
+    test_support::files::symlink_dir("loop", &looped).unwrap();
     let mut paths = world.paths();
     paths.sidebar_path = looped.join("sidebar.json");
     assert!(super::super::startup_input(&paths, vec![], NOW_NS).is_err());

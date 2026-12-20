@@ -115,7 +115,7 @@ fn capture_reads_the_workspace_and_this_threads_scratch_only() {
     fixture.write(&fixture.scratch.join("draft.html"), "<p>draft</p>");
     fixture.write(&fixture.other_thread.join("foreign.png"), PNG);
     fixture.write(&fixture.outside.join("allowed.png"), PNG);
-    std::os::unix::fs::symlink(
+    test_support::files::symlink_file(
         fixture.outside.join("allowed.png"),
         fixture.scratch.join("escape.png"),
     )
@@ -247,7 +247,7 @@ fn html_images_are_inlined_from_the_html_files_directory() {
         &png,
     );
     fixture.write(&pages.join("mock.html"), &source);
-    std::os::unix::fs::symlink(pages.join("mock.html"), fixture.workspace.join("link.html"))
+    test_support::files::symlink_file(pages.join("mock.html"), fixture.workspace.join("link.html"))
         .unwrap();
 
     let record = fixture.capture("pages/mock.html").unwrap();
@@ -378,7 +378,7 @@ fn any_reference_that_cannot_be_inlined_rejects_the_whole_capture() {
     let foreign = fixture.other_thread.join("foreign.png");
     fixture.write(&allowed, PNG);
     fixture.write(&foreign, PNG);
-    std::os::unix::fs::symlink(&allowed, root.join("escape.png")).unwrap();
+    test_support::files::symlink_file(&allowed, root.join("escape.png")).unwrap();
     let source = format!(
         r#"<style>@font-face {{ font-family: x; src: url(font.woff2) format("woff2"); }}</style>
 <img src="img/ok.png"><img src="missing.png"><img src="missing.png">
