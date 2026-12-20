@@ -236,7 +236,28 @@ async fn isolated_pipes(
         result.content
     );
     let before = ledger.child_stats().registered;
-    for command in ["findstr marker >copy", "sort %PATH%", "fc a && echo denied"] {
+    let result = shell
+        .execute(json!({
+            "command": r#"type "input rows.txt" | findstr marker"#,
+            "cwd": "日本語"
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !result.is_error && result.content.contains("marker") && !result.content.contains("other"),
+        "{}",
+        result.content
+    );
+    // Both restricted primaries share one lifetime and one ledger entry.
+    assert_eq!(ledger.child_stats().registered, before + 1);
+    let before = ledger.child_stats().registered;
+    for command in [
+        "findstr marker >copy",
+        "sort %PATH%",
+        "fc a && echo denied",
+        "dir | cmd",
+        "type a|sort|sort",
+    ] {
         assert!(shell.execute(json!({"command": command})).await.is_err());
     }
     assert_eq!(ledger.child_stats().registered, before);
@@ -301,7 +322,7 @@ async fn isolated_pipes(
         timed.content
     );
     let pending = shell
-        .execute(json!({"command":"set /p input=", "yield_ms":0}))
+        .execute(json!({"command":"findstr blocked | sort", "yield_ms":0}))
         .await
         .unwrap();
     let id = &pending.detail.as_ref().unwrap()["shell_job"]["job_id"];

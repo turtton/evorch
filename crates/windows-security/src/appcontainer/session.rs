@@ -3,7 +3,7 @@
 use super::{
     process::Suspended,
     profile::Profile,
-    shell::{Image, Invocation},
+    shell::{Invocation, Pinned},
     snapshot::{Limits, Project},
     token::Package,
 };
@@ -16,13 +16,12 @@ pub use crate::job::{Pipes, Retired};
 struct Resources {
     profile: Profile,
     project: Project,
-    image: Image,
-    command: Invocation,
+    command: Pinned,
 }
 
 impl Resources {
     fn close(self, owner: Option<&super::ScratchOwner>) -> io::Result<()> {
-        drop(self.image);
+        drop(self.command);
         let project = self.project.retire(owner);
         let profile = self.profile.close();
         match (project, profile) {
@@ -55,7 +54,7 @@ impl Session {
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         check()?;
-        let image = command.pin()?;
+        let command = command.pin()?;
         let profile = Profile::new()?;
         let package = Package::derive(profile.id)?;
         let project = Project::for_package(
@@ -71,7 +70,6 @@ impl Session {
             resources: Some(Resources {
                 profile,
                 project,
-                image,
                 command,
             }),
             job: PipeSession::default(),
@@ -81,23 +79,44 @@ impl Session {
 
     pub fn start(&mut self) -> io::Result<Pipes> {
         let Some(Resources {
-            project,
-            image,
-            command,
-            ..
+            project, command, ..
         }) = self.resources.as_ref()
         else {
             return Err(denied());
         };
-        self.job.start(
-            |input, output, error| {
-                Suspended::create(&project.stage, command.program(image), input, output, error)
-            },
-            |child| {
-                self.scratch_owner = child.verify(&project.stage)?;
+        let stage = &project.stage;
+        let first = |input: &io::PipeReader, output: &io::PipeWriter, error: &io::PipeWriter| {
+            Suspended::create(stage, command.first.program(), input, output, error)
+        };
+        if let Some(last) = &command.last {
+            self.job.start_pipeline(
+                first,
+                |input, output, error, job| {
+                    Suspended::in_job(
+                        stage,
+                        last.program(),
+                        input,
+                        output,
+                        error,
+                        job,
+                        super::process::Children::Restricted,
+                    )
+                },
+                |producer, consumer| {
+                    let owner = producer.verify(stage)?;
+                    if consumer.verify(stage)?.is_some() != owner.is_some() {
+                        return Err(denied());
+                    }
+                    self.scratch_owner = owner;
+                    Ok(())
+                },
+            )
+        } else {
+            self.job.start(first, |child| {
+                self.scratch_owner = child.verify(stage)?;
                 Ok(())
-            },
-        )
+            })
+        }
     }
 
     /// The caller holds spawn admission through registration and resume.

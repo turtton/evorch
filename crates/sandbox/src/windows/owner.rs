@@ -242,7 +242,7 @@ impl Launch {
         };
         *entry = admission.register_pty_group(kind, Some(label), &pipes.group);
         self.check()?;
-        // Linearize cancellation against the one ResumeThread call. The
+        // Linearize cancellation against resuming the verified Job. The
         // watch guard never covers filesystem work or a wait for the child.
         let cancelled = self.cancel.borrow();
         if *cancelled || self.done.is_closed() {

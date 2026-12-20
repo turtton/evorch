@@ -1,4 +1,4 @@
-//! Interpret only an unambiguous direct invocation. A shell command is
+//! Parse a single command or a two-stage pipeline. A shell command is
 //! never built from a program's output or from the parsed arguments.
 use super::{super::process::Program, Image};
 use std::{ffi::OsString, io};
@@ -6,7 +6,29 @@ use std::{ffi::OsString, io};
 /// An immutable Windows command. Native utility names are resolved from
 /// the system directory by the blocking launch owner.
 #[derive(Debug)]
-pub struct Invocation(Kind);
+pub struct Invocation {
+    first: Command,
+    last: Option<Command>,
+}
+
+#[derive(Debug)]
+struct Command(Kind);
+
+pub(in crate::appcontainer) struct Pinned {
+    pub first: Stage,
+    pub last: Option<Stage>,
+}
+
+pub(in crate::appcontainer) struct Stage {
+    command: Command,
+    image: Image,
+}
+
+impl Stage {
+    pub fn program(&self) -> Program<'_> {
+        self.command.program(&self.image)
+    }
+}
 
 #[derive(Debug)]
 enum Kind {
@@ -20,7 +42,7 @@ enum Kind {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected one command with simple literal arguments, quote whole arguments containing spaces",
+        "expected a simple command or supported two-stage pipeline with whole, literal arguments",
     )
 }
 
@@ -33,7 +55,106 @@ impl Invocation {
         {
             return Err(invalid());
         }
-        let (name, rest) = text.split_at(text.find([' ', '\t']).unwrap_or(text.len()));
+        let Some((producer, consumer)) = split_pipeline(text)? else {
+            return Ok(Self {
+                first: Command::parse(script)?,
+                last: None,
+            });
+        };
+        let producer = producer.trim_matches([' ', '\t']);
+        let consumer = consumer.trim_matches([' ', '\t']);
+        let first = Command::parse(producer.to_owned())?;
+        if matches!(first.0, Kind::Script(_)) {
+            let (name, args) = split_name(producer);
+            if !["echo", "type", "dir"]
+                .iter()
+                .any(|word| name.eq_ignore_ascii_case(word))
+            {
+                return Err(invalid());
+            }
+            literal_arguments(args)?;
+        }
+        let last = Command::parse(consumer.to_owned())?;
+        match &last.0 {
+            Kind::Utility {
+                image: "sort.exe",
+                args,
+            } if args.is_empty() => {}
+            // This stage reads the preceding command's bytes, never a
+            // file chosen by expanding a shell parameter.
+            Kind::Utility {
+                image: "findstr.exe",
+                args,
+            } if args.split_last().is_some_and(|(pattern, switches)| {
+                let pattern = pattern.to_string_lossy();
+                !pattern.is_empty()
+                    && !pattern.starts_with('/')
+                    && switches.iter().all(|value| {
+                        matches!(
+                            value.to_string_lossy().to_ascii_lowercase().as_str(),
+                            "/i" | "/n" | "/l" | "/v" | "/r" | "/x"
+                        )
+                    })
+            }) => {}
+            _ => return Err(invalid()),
+        }
+        Ok(Self {
+            first,
+            last: Some(last),
+        })
+    }
+
+    pub(in crate::appcontainer) fn pin(self) -> io::Result<Pinned> {
+        Ok(Pinned {
+            first: self.first.pin()?,
+            last: self.last.map(Command::pin).transpose()?,
+        })
+    }
+}
+
+fn split_name(text: &str) -> (&str, &str) {
+    text.split_at(text.find([' ', '\t']).unwrap_or(text.len()))
+}
+
+/// Recognize one unquoted pipe. Standalone builtin commands keep their
+/// quoted or escaped bars and conditional OR semantics. They still run
+/// only in the child-restricted interpreter.
+fn split_pipeline(text: &str) -> io::Result<Option<(&str, &str)>> {
+    let mut chars = text.char_indices().peekable();
+    let mut quoted = false;
+    let mut pipe = None;
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '^' if !quoted => {
+                chars.next();
+            }
+            '|' if !quoted => {
+                if chars.next_if(|(_, next)| *next == '|').is_some() {
+                    continue;
+                }
+                if pipe.replace(index).is_some() {
+                    return Err(invalid());
+                }
+            }
+            _ => (),
+        }
+    }
+    match pipe {
+        Some(at)
+            if quoted || text.contains("||") || at == 0 || text[at + 1..].trim().is_empty() =>
+        {
+            Err(invalid())
+        }
+        Some(at) => Ok(Some((&text[..at], &text[at + 1..]))),
+        None => Ok(None),
+    }
+}
+
+impl Command {
+    fn parse(script: String) -> io::Result<Self> {
+        let text = script.trim_start_matches([' ', '\t']);
+        let (name, rest) = split_name(text);
         let Some(image) = ["findstr.exe", "sort.exe", "fc.exe"]
             .into_iter()
             .find(|image| {
@@ -47,14 +168,18 @@ impl Invocation {
         Ok(Self(Kind::Utility { image, args }))
     }
 
-    pub(in crate::appcontainer) fn pin(&self) -> io::Result<Image> {
-        match &self.0 {
-            Kind::Script(_) => Image::installed(),
-            Kind::Utility { image, .. } => Image::system(image),
-        }
+    fn pin(self) -> io::Result<Stage> {
+        let image = match &self.0 {
+            Kind::Script(_) => Image::installed()?,
+            Kind::Utility { image, .. } => Image::system(image)?,
+        };
+        Ok(Stage {
+            image,
+            command: self,
+        })
     }
 
-    pub(in crate::appcontainer) fn program<'a>(&'a self, image: &'a Image) -> Program<'a> {
+    fn program<'a>(&'a self, image: &'a Image) -> Program<'a> {
         match &self.0 {
             Kind::Script(script) => Program::Script(image, script),
             Kind::Utility { args, .. } => Program::Executable(image, args),
@@ -101,7 +226,7 @@ mod tests {
         let plan =
             Invocation::parse(r#"  FiNdStR.ExE /n "two words" "日本語 dir\data.txt" """#.into())
                 .unwrap();
-        let Kind::Utility { image, args } = plan.0 else {
+        let Kind::Utility { image, args } = plan.first.0 else {
             panic!("unrecognized utility")
         };
         assert_eq!(image, "findstr.exe");
@@ -117,7 +242,7 @@ mod tests {
             "dir /b",
         ] {
             assert!(matches!(
-                Invocation::parse(command.into()).unwrap().0,
+                Invocation::parse(command.into()).unwrap().first.0,
                 Kind::Script(_)
             ));
         }
@@ -141,6 +266,40 @@ mod tests {
             "a\0b",
         ] {
             assert!(Invocation::parse(format!("sort {arg}")).is_err(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn pipelines_bind_exactly_two_commands_and_no_expansion_or_conditional() {
+        for command in [
+            "type data.txt | sort",
+            "dir /b|findstr /i txt",
+            r#"findstr abc "a file.txt" | sort.exe"#,
+            "echo あ | findstr /n あ",
+        ] {
+            let plan = Invocation::parse(command.into()).unwrap();
+            assert!(plan.last.is_some());
+        }
+        for command in [
+            "type foo |",
+            "|sort",
+            "dir|sort|sort",
+            "type f || echo a | sort",
+            "echo a | cmd",
+            "type f | findstr /g:afile",
+            "dir | findstr mark file.txt",
+            "dir | sort >out",
+            "type %x% | sort",
+            "echo x&echo y|sort",
+            "dir|sort <foo",
+            "unknown|sort",
+            "dir|sort /o out",
+            r#"echo x|"bad"#,
+        ] {
+            assert!(Invocation::parse(command.into()).is_err(), "{command}");
+        }
+        for cmd in [r#"echo "plain|text""#, "echo a^|b", "type f || echo no"] {
+            assert!(Invocation::parse(cmd.into()).unwrap().last.is_none());
         }
     }
 }

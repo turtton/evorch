@@ -2,6 +2,7 @@
 mod invocation;
 use crate::{executable::system_directory, relative, validate_executable};
 pub use invocation::Invocation;
+pub(in crate::appcontainer) use invocation::Pinned;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,

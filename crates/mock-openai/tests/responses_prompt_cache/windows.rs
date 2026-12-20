@@ -37,7 +37,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     tools::set_shell_job_handle_dir(root.path().join("handles")).unwrap();
     let project = root.path().join("work");
     std::fs::create_dir(&project).unwrap();
-    std::fs::write(project.join("marker.txt"), "stable-input").unwrap();
+    std::fs::write(project.join("marker.txt"), "stable-input\r\n").unwrap();
     let ledger = sandbox::SpawnLedger::new();
     let policy =
         sandbox::platform_owned(sandbox::BwrapConfig::new(project.clone()), &ledger).unwrap();
@@ -69,7 +69,15 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             "shell",
             [r#"{"command":"findstr stable marker.txt"}"#],
         ),
-        ScriptedResponse::text_stream("resp-4", "m", ["Done."]),
+        ScriptedResponse::tool_call(
+            "resp-4",
+            "m",
+            0,
+            "call-4",
+            "shell",
+            [r#"{"command":"type marker.txt | findstr stable"}"#],
+        ),
+        ScriptedResponse::text_stream("resp-5", "m", ["Done."]),
     ]);
     let client = OpenAiClient::new(OpenAiConfig {
         base_url: server.base_url(),
@@ -84,7 +92,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         }],
     }];
     let mut previous = 0;
-    for step in 0..4 {
+    for step in 0..5 {
         let response = client
             .send(&auth, &request(messages.clone(), &shell))
             .await
@@ -92,7 +100,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(response.usage.cache_read_tokens, previous);
         assert!(response.usage.input_tokens > previous);
         previous = response.usage.input_tokens;
-        if step == 3 {
+        if step == 4 {
             assert_eq!(response.finish_reason, FinishReason::Stop);
             break;
         }
@@ -120,7 +128,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         });
     }
     let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::Codex, &pair[0].body, &pair[1].body).unwrap();
     }
@@ -134,7 +142,8 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         spec["description"].as_str().unwrap()
     };
     assert!(description("shell").contains("cmd.exe"));
-    assert!(description("run_js").contains("dir /b"));
+    assert!(description("run_js").contains("dir /b | findstr"));
+    assert!(description("shell").contains("type README.md | findstr"));
     assert!(
         requests[2].body["input"]
             .to_string()
@@ -142,7 +151,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     );
     assert_eq!(
         std::fs::read_to_string(project.join("marker.txt")).unwrap(),
-        "stable-input"
+        "stable-input\r\n"
     );
-    assert_eq!(ledger.child_stats().reaped, 3);
+    assert_eq!(ledger.child_stats().reaped, 4);
 }

@@ -154,7 +154,11 @@ mod isolated {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const COMMANDS: [&str; 2] = ["type input.txt", "findstr isolated input.txt"];
+    const COMMANDS: [&str; 3] = [
+        "type input.txt",
+        "findstr isolated input.txt",
+        "type input.txt | findstr isolated",
+    ];
     struct Host {
         shell: Shell,
         calls: AtomicUsize,
@@ -207,7 +211,7 @@ mod isolated {
         tools::set_shell_job_handle_dir(root.path().join("handles")).unwrap();
         let project = root.path().join("project");
         std::fs::create_dir(&project).unwrap();
-        std::fs::write(project.join("input.txt"), "isolated-result").unwrap();
+        std::fs::write(project.join("input.txt"), "isolated-result\r\n").unwrap();
         let ledger = SpawnLedger::new();
         let policy =
             sandbox::platform_owned(sandbox::BwrapConfig::new(project.clone()), &ledger).unwrap();
@@ -227,7 +231,7 @@ mod isolated {
             ..Default::default()
         };
         let result = js.execute_with_context(&ctx,json!({
-            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); const line=await tools.shell({command:'findstr isolated input.txt'}); if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text); return line.text.trim().toUpperCase();",
+            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); const line=await tools.shell({command:'findstr isolated input.txt'}); if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text); const pipe=await tools.shell({command:'type input.txt | findstr isolated'}); if (!pipe.ok || pipe.text.trim()!==line.text.trim()) throw new Error(pipe.text); return pipe.text.trim().toUpperCase();",
             "timeout_ms":30000,
         })).await.unwrap();
         assert!(
@@ -237,8 +241,8 @@ mod isolated {
         );
         let stats = ledger.child_stats();
         assert_eq!(host.calls.load(Ordering::SeqCst), COMMANDS.len());
-        assert_eq!(stats.registered, 3);
-        assert_eq!(stats.reaped, 3);
+        assert_eq!(stats.registered, 4);
+        assert_eq!(stats.reaped, 4);
         assert_eq!(stats.unconfirmed, 0);
     }
 }

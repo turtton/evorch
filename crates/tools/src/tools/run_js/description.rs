@@ -60,7 +60,7 @@ pub fn render(tools: &[(String, Value)], limits: &config::RunJsConfig) -> String
     #[cfg(unix)]
     let survey = "To cover many files (a count, a survey), do not read them one by one: run one shell command that counts or extracts (git ls-files -z | xargs -0 wc -l, grep -c, awk) and aggregate its output here.";
     #[cfg(windows)]
-    let survey = "Use isolated cmd.exe builtins such as dir or type. Only the read-only project snapshot and temporary per-job files are available. External programs, pipelines and network access are unavailable inside tools.shell.";
+    let survey = "Use isolated cmd.exe builtins such as dir or type. Only the read-only project snapshot and temporary per-job files are available. Use findstr, sort and fc with literal arguments. One pipe can pass dir, type, echo or utility output to findstr or sort, for example dir /b | findstr /i txt. Other external programs and network access are unavailable inside tools.shell.";
     let seconds = limits.default_timeout_ms.div_ceil(1000);
     format!(
         "{BASE_DESCRIPTION}\n\

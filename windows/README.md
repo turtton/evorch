@@ -155,12 +155,21 @@ cargo build --locked --release -p evorch-renderer --lib
   project root. A command can redirect temporary output to
   `"%EVORCH_SCRATCH%\result.txt"`. This directory is private to one job.
   Use the file tools to edit project files.
+* For searching, sorting and comparing files, use the system copies of
+  `findstr`, `sort` and `fc`. Pass literal arguments and put double quotes
+  around a whole argument containing spaces. Expansion, redirection and
+  shell metacharacters in utility arguments are refused. One pipe can
+  send output from `type`, `dir`, `echo` or a supported utility to
+  `sort` (no options) or `findstr` (one pattern and optional `/i`, `/n`,
+  `/l`, `/v`, `/r`, `/x` switches). Try `type README.md | findstr /i build`
+  or `dir /b | sort`. Both stages use the same snapshot and time limit.
+  A nonzero exit code from either command makes the job fail.
 * Isolation requires a local fixed NTFS volume and a registered, zero-capability
   Less Privileged AppContainer with a fresh identity for each job. The launcher
   verifies the token, child restriction and Job membership before resuming
-  the interpreter. Job Objects manage process lifetime. Isolation refuses
-  external commands, child processes, shell pipelines, interactive terminals
-  and network-only requests. The interpreter reads a snapshot of the selected
+  each process. Job Objects manage process lifetime. Isolation refuses
+  other external commands, child creation, longer pipelines, interactive
+  terminals and network-only requests. The interpreter reads a snapshot of the selected
   workspace. Additional allowed directories and host caches are not mounted.
   The snapshot is bounded to 32,768 entries, 512 MiB and 64 levels. Reparse
   points, hard-linked files, named data streams and changing inputs fail
