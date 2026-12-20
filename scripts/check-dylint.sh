@@ -234,6 +234,7 @@ passes=(
   "-p core-instance -p core-launcher -- --features core-instance/recovery-test-support,core-launcher/handoff-test-support"
   "-p event-bus -- --features otel-exporter"
   "-p evorch-core -- --features evorch-core/bootstrap-test-support,evorch-core/renderer-test-helper,evorch-core/windows-handoff-test"
+  "-p windows-security -- --features diff-worker"
 )
 
 run_check() { # <json out> [-p PKG...]

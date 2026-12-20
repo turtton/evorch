@@ -197,3 +197,4 @@
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Isolated Git text attributes for tracked LF rules (F3). Both reviewers approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Shared packaged CLI edit, Git diff and exact cache reuse scenario (F3). Both reviewers approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Native process identity for learning job cleanup and cold quarantine (F2,F4). Both reviewers approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
+| #1954 | Yes | 0 | 0 | 0 | unavailable | Include the feature-gated Git worker in Dylint coverage. Both reviewers approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
