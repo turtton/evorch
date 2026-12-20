@@ -143,6 +143,7 @@ fn isolated_index_diff_matches_git_for_windows() {
         id,
         Path::new("sub folder"),
         Invocation::git_diff(Some("変更.txt".into())),
+        None,
         &mut || Ok(()),
     )
     .unwrap();

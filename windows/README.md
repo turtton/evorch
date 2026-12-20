@@ -136,6 +136,28 @@ in **Agent Roles**. From the same directory, try the CLI with an existing projec
 .\evorch.exe run --project C:\work\example --role worker --prompt 'Summarize this project'
 ```
 
+## Shell CPU limits
+
+Use the same `[sandbox]` setting as Linux to limit the combined CPU time
+of isolated commands, including pipelines, ConPTY jobs and `tools.shell`.
+
+```toml
+[sandbox]
+cpu_limit = 6
+```
+
+A project can set a smaller value in `.agents/evorch/config.toml`. The
+project budget follows the run's original project even when a command
+selects another directory or an evaluation uses a temporary clone.
+Restart Core to apply changes. The default leaves one logical processor
+available when possible. These are bandwidth limits, with no CPU reservation.
+
+Windows enforces aggregate caps with nested Job Objects. It rounds rates
+down to hundredths of a percent. A limit inherited from an outer Job can
+further reduce available CPU time. If the OS cannot configure rate control,
+Core logs the cause and keeps the remaining sandbox protections. Approved
+host commands, the GUI terminal and other tools are outside these caps.
+
 ## Issue reports
 
 Install the official GitHub CLI 2.57 or later for all users at

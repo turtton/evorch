@@ -76,6 +76,15 @@ struct Launch {
 }
 
 impl IsolatedProcess {
+    /// Supply only the run's host-selected placement. Typed tools are exempt.
+    #[must_use]
+    pub fn with_shell_cpu(mut self, placement: Option<crate::ShellCpuPlacement>) -> Self {
+        if let super::Purpose::Shell(cpu) = &mut self.purpose {
+            *cpu = placement;
+        }
+        self
+    }
+
     pub async fn spawn(
         self,
         job_ledger: Option<&SpawnLedger>,
@@ -233,6 +242,11 @@ impl Launch {
         self.check()?;
         let mut session = match plan {
             Request::Isolated(shell) => {
+                let cpu = match &shell.purpose {
+                    super::Purpose::Shell(Some(placement)) => placement.prepare(self.deadline),
+                    _ => None,
+                };
+                self.check()?;
                 let _project = shell.workspace.pin()?;
                 let (cwd, external) = match shell.cwd {
                     Directory::Project(path) => (path, None),
@@ -246,14 +260,21 @@ impl Launch {
                         (&dir.root, dir.id)
                     });
                 let staging = ScratchRoot::ephemeral()?;
-                let session =
-                    Session::prepare(staging.parent(), root, id, &cwd, shell.command, &mut || {
+                let session = Session::prepare(
+                    staging.parent(),
+                    root,
+                    id,
+                    &cwd,
+                    shell.command,
+                    cpu,
+                    &mut || {
                         self.check()?;
                         if let Some(dir) = &external {
                             drop(dir.hold()?);
                         }
                         Ok(())
-                    })?;
+                    },
+                )?;
                 Running::Isolated(Box::new(Isolation {
                     purpose: shell.purpose,
                     workspace: shell.workspace,

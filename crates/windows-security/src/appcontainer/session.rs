@@ -54,6 +54,7 @@ impl Session {
         expected: (u64, u64),
         cwd: &Path,
         command: Invocation,
+        cpu: Option<crate::job::CpuQuota>,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         check()?;
@@ -71,6 +72,7 @@ impl Session {
                 package,
             )?,
         };
+        project.stage.cpu = cpu;
         let command = command.pin(&mut project.stage, expected, check)?;
         Ok(Self {
             resources: Some(Resources {

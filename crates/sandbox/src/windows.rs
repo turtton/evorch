@@ -47,14 +47,14 @@ pub struct IsolatedProcess {
 pub(crate) enum Purpose {
     Video(String),
     LanguageServer,
-    Shell,
+    Shell(Option<crate::ShellCpuPlacement>),
     Checker,
 }
 
 impl Purpose {
     fn kind(&self) -> crate::ChildKind {
         match self {
-            Self::Shell => crate::ChildKind::ShellJob,
+            Self::Shell(_) => crate::ChildKind::ShellJob,
             Self::Checker | Self::LanguageServer | Self::Video(_) => {
                 crate::ChildKind::SandboxSession
             }
@@ -62,7 +62,7 @@ impl Purpose {
     }
     pub(crate) fn label(&self) -> &str {
         match self {
-            Self::Shell => "isolated-shell",
+            Self::Shell(_) => "isolated-shell",
             Self::Checker => "comment-checker",
             Self::Video(label) => label,
             Self::LanguageServer => "language-server",
@@ -238,7 +238,7 @@ impl Sandbox for WindowsSandbox {
             .map_err(|e| unavailable(e.to_owned()))?;
         let cwd = directory::Directory::shell(workspace, spec.cwd.as_deref())?;
         Ok(ShellLaunch::Isolated(IsolatedProcess {
-            purpose: Purpose::Shell,
+            purpose: Purpose::Shell(None),
             workspace: workspace.clone(),
             ledger: self.ledger.clone(),
             cwd,

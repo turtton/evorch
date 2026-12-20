@@ -22,6 +22,7 @@ pub(super) struct Stage {
     pub scratch: PathBuf,
     pub roots: Roots,
     pub package: Package,
+    pub cpu: Option<crate::job::CpuQuota>,
     pub(super) snapshot: File,
     _pins: Vec<File>,
 }
@@ -68,6 +69,7 @@ impl Stage {
             roots,
             package,
             snapshot: work,
+            cpu: None,
             _pins: pins,
         })
     }

@@ -172,6 +172,7 @@ impl Suspended {
                 authority: Authority::Isolated {
                     capabilities: &capabilities,
                     restrict_children: policy == Children::Restricted,
+                    cpu: stage.cpu.as_ref(),
                 },
             },
             streams,
@@ -201,6 +202,9 @@ impl Suspended {
 
     pub(super) fn verify(&self, stage: &Stage) -> io::Result<Option<super::ScratchOwner>> {
         self.verify_job()?;
+        if let Some(cpu) = &stage.cpu {
+            self.verify_cpu(cpu)?;
+        }
         let child = self;
         let bits = child.child_policy()?;
         // NoChildProcessCreation, without audit-only or secure child exceptions.

@@ -1,4 +1,6 @@
 //! Shared process lifetime for trusted Windows helpers. Jobs do not isolate files or network.
+mod cpu;
+pub use cpu::CpuQuota;
 mod group;
 mod session;
 pub(crate) mod suspended;
@@ -31,17 +33,22 @@ pub fn apply_foreground_policy(cmd: &mut std::process::Command) {
     cmd.creation_flags(CREATE_SUSPENDED);
 }
 
+fn unnamed() -> io::Result<OwnedHandle> {
+    // SAFETY: an unnamed, non-inheritable Job with default security.
+    let job = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful call transfers ownership of the new Job.
+    Ok(unsafe { OwnedHandle::from_raw_handle(job) })
+}
+
 /// A private, non-inheritable job. It is safe to put the handle in a
 /// process creation attribute list before any child thread exists.
 pub(crate) fn kill_on_close() -> io::Result<OwnedHandle> {
-    // SAFETY: the job is unnamed, with default security and an owned handle.
-    // The initialized limits buffer is live throughout SetInformationJobObject.
+    let job = unnamed()?;
+    // SAFETY: the Job and the initialized limits buffer are live throughout the call.
     unsafe {
-        let job = CreateJobObjectW(null(), null());
-        if job.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = OwnedHandle::from_raw_handle(job);
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if SetInformationJobObject(

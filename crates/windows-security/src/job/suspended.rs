@@ -68,6 +68,7 @@ pub(crate) enum Authority<'a> {
     Isolated {
         capabilities: &'a SECURITY_CAPABILITIES,
         restrict_children: bool,
+        cpu: Option<&'a super::CpuQuota>,
     },
     TrustedHost,
 }
@@ -135,7 +136,16 @@ impl Suspended {
         }
         let executable: Vec<_> = shell.as_os_str().encode_wide().chain([0]).collect();
         let cwd: Vec<_> = cwd.as_os_str().encode_wide().chain([0]).collect();
-        let jobs = [job.as_raw_handle()];
+        // Job lists are ordered outermost first. Only the last, private
+        // Job is retained by the child owner as a termination capability.
+        let mut jobs = Vec::new();
+        if let Authority::Isolated {
+            cpu: Some(quota), ..
+        } = authority
+        {
+            jobs.extend(quota.handles());
+        }
+        jobs.push(job.as_raw_handle());
         let (count, restrict) = match authority {
             Authority::Isolated {
                 restrict_children, ..
@@ -152,7 +162,7 @@ impl Suspended {
                 .update(
                     PROC_THREAD_ATTRIBUTE_JOB_LIST,
                     jobs.as_ptr().cast(),
-                    size_of_val(&jobs),
+                    size_of_val(jobs.as_slice()),
                 )
                 .map_err(at("set Job list"))?;
             if let Authority::Isolated { capabilities, .. } = authority {
@@ -253,17 +263,20 @@ impl Suspended {
     }
 
     pub(crate) fn verify_job(&self) -> io::Result<()> {
+        self.verify_membership(self.job.as_raw_handle())
+    }
+
+    pub(crate) fn verify_cpu(&self, cpu: &super::CpuQuota) -> io::Result<()> {
+        cpu.handles()
+            .try_for_each(|handle| self.verify_membership(handle))
+    }
+
+    fn verify_membership(&self, job: HANDLE) -> io::Result<()> {
         // SAFETY: the child is still suspended. The owner retains both
         // handles even if verification fails and retirement is required.
         unsafe {
-            let child = self;
             let mut member = 0;
-            if IsProcessInJob(
-                child.process.as_raw_handle(),
-                child.job.as_raw_handle(),
-                &mut member,
-            ) == 0
-            {
+            if IsProcessInJob(self.process.as_raw_handle(), job, &mut member) == 0 {
                 return Err(at("IsProcessInJob")(io::Error::last_os_error()));
             }
             if member == 0 {

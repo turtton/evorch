@@ -48,12 +48,12 @@ impl ProjectCache {
         Some((cell, Some(worker)))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn active(&self) -> usize {
         self.active.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn get(&self, root: &Path) -> Option<Arc<Resolution>> {
         self.roots.get(root).cloned()
     }
@@ -90,6 +90,7 @@ pub(super) struct ResolverWorker {
 }
 
 impl ResolverWorker {
+    #[cfg(target_os = "linux")]
     pub(super) fn start(self, root: PathBuf, resolve: Arc<ProjectLimit>, cap: NonZeroU32) {
         // This read-only worker may outlive both the waiters and the Budget.
         // It owns no manager, ledger or placement, and shutdown does not join it.

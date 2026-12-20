@@ -38,6 +38,7 @@ impl Fixture {
             expected,
             Path::new("日本語"),
             Invocation::parse(command.into())?,
+            None,
             check,
         )
     }
@@ -463,6 +464,7 @@ fn cancelling_while_copying_a_standalone_tool_retires_the_unstarted_stage() {
             workspace,
             Path::new(""),
             command,
+            None,
             &mut || {
                 for entry in fs::read_dir(&f.parent)? {
                     if entry?.path().join(image).try_exists()? {

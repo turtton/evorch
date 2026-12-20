@@ -4,6 +4,21 @@ use std::{fmt, num::NonZeroU32, path::Path, sync::Arc};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(any(target_os = "linux", windows))]
+mod project_resolution;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(any(target_os = "linux", windows))]
+const PREPARE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(any(target_os = "linux", windows))]
+fn remaining(deadline: std::time::Instant) -> std::io::Result<std::time::Duration> {
+    deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+}
 
 type ProjectLimit = dyn Fn(&Path) -> Option<NonZeroU32> + Send + Sync;
 
@@ -11,6 +26,8 @@ type ProjectLimit = dyn Fn(&Path) -> Option<NonZeroU32> + Send + Sync;
 pub struct ShellCpuBudget {
     #[cfg(target_os = "linux")]
     linux: linux::Budget,
+    #[cfg(windows)]
+    windows: windows::Budget,
 }
 
 impl fmt::Debug for ShellCpuBudget {
@@ -38,7 +55,15 @@ impl ShellCpuBudget {
                 linux: linux::Budget::new(config_identity, cores, project_limit, core_ledger),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            // Each Core owns its own unnamed kernel objects.
+            let _ = config_identity;
+            Self {
+                windows: windows::Budget::new(cores, project_limit, core_ledger),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (config_identity, project_limit, core_ledger);
             tracing::warn!(%cores, "sandbox shell CPU quota requires Linux cgroup v2; not applying");
@@ -48,12 +73,12 @@ impl ShellCpuBudget {
 
     /// Bind to a run's canonical project, not to a shell's cwd or GUI state.
     pub fn for_project(self: &Arc<Self>, canonical_root: Option<&Path>) -> ShellCpuPlacement {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = canonical_root;
         ShellCpuPlacement {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             budget: Arc::clone(self),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             project: canonical_root.map(Path::to_owned),
         }
     }
@@ -67,9 +92,9 @@ fn default_limit(parallelism: usize) -> NonZeroU32 {
 /// A host-created launch setting. It is not part of shell arguments or schemas.
 #[derive(Clone, Debug)]
 pub struct ShellCpuPlacement {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     budget: Arc<ShellCpuBudget>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     project: Option<std::path::PathBuf>,
 }
 
@@ -77,6 +102,16 @@ pub struct ShellCpuPlacement {
 impl ShellCpuPlacement {
     pub(crate) fn prepare(self) -> std::io::Result<Option<linux::Placement>> {
         self.budget.linux.prepare(self.project.as_deref())
+    }
+}
+
+#[cfg(windows)]
+impl ShellCpuPlacement {
+    pub(crate) fn prepare(
+        &self,
+        end: Option<std::time::Instant>,
+    ) -> Option<windows_security::job::CpuQuota> {
+        self.budget.windows.prepare(self.project.as_deref(), end)
     }
 }
 

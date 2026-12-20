@@ -23,11 +23,13 @@ async fn launch_isolated(
     job: &Arc<Job>,
     cancel: &watch::Receiver<bool>,
     timeout: Option<Duration>,
+    cpu: Option<sandbox::ShellCpuPlacement>,
 ) -> Result<IsolatedLaunch, ToolError> {
     // Preparation (including the snapshot) counts against this
     // launch's single timeout. Its worker waits through retirement.
     let end = timeout.map(|value| std::time::Instant::now() + value);
     let launched = plan
+        .with_shell_cpu(cpu)
         .spawn(job.ledger.as_ref(), cancel.clone(), end, job.synchronous)
         .await;
     let child = match launched {
@@ -110,7 +112,7 @@ pub(super) async fn run_pipe(
                     "isolated shells cannot inherit an approved host environment",
                 ));
             }
-            match launch_isolated(plan, job, &cancel, timeout).await? {
+            match launch_isolated(plan, job, &cancel, timeout, cpu).await? {
                 IsolatedLaunch::Ended(completion) => return Ok(completion),
                 IsolatedLaunch::Running(child, remaining) => {
                     (PipeChild::Isolated(*child), remaining)
@@ -267,22 +269,24 @@ pub(super) async fn run_pty(
             )
         }
         #[cfg(windows)]
-        ShellLaunch::Isolated(plan) => match launch_isolated(plan, job, &cancel, timeout).await? {
-            IsolatedLaunch::Ended(completion) => return Ok(completion),
-            IsolatedLaunch::Running(mut child, remaining) => {
-                let Some(master) = child.take_terminal() else {
-                    let result = child.kill_and_wait().await;
-                    if child.retirement_confirmed() {
-                        job.confirm_teardown();
-                        job.mark_exited();
-                    }
-                    result.map_err(io_failed)?;
-                    return Err(io_failed("missing Windows pseudoconsole"));
-                };
-                let group = child.group().clone();
-                (PtyWait::Isolated(child), master, group, remaining)
+        ShellLaunch::Isolated(plan) => {
+            match launch_isolated(plan, job, &cancel, timeout, cpu).await? {
+                IsolatedLaunch::Ended(completion) => return Ok(completion),
+                IsolatedLaunch::Running(mut child, remaining) => {
+                    let Some(master) = child.take_terminal() else {
+                        let result = child.kill_and_wait().await;
+                        if child.retirement_confirmed() {
+                            job.confirm_teardown();
+                            job.mark_exited();
+                        }
+                        result.map_err(io_failed)?;
+                        return Err(io_failed("missing Windows pseudoconsole"));
+                    };
+                    let group = child.group().clone();
+                    (PtyWait::Isolated(child), master, group, remaining)
+                }
             }
-        },
+        }
     };
     // Also covers abandonment after the child moves into the blocking waiter.
     let _stop_on_drop = StopPty(group.clone());
