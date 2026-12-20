@@ -15,6 +15,7 @@ struct Walk {
     op: Operation,
     remaining: SnapshotLimits,
     files: BTreeMap<PathBuf, Vec<u8>>,
+    directories: BTreeSet<PathBuf>,
 }
 
 impl Walk {
@@ -25,6 +26,7 @@ impl Walk {
             op,
             remaining: SnapshotLimits::default(),
             files: BTreeMap::new(),
+            directories: BTreeSet::new(),
         };
         walk.visit(source.handle(), dest, Path::new(""), 0)?;
         Ok(walk)
@@ -66,6 +68,9 @@ impl Walk {
             {
                 continue;
             }
+            if text.eq_ignore_ascii_case(".git") {
+                return Err(invalid("benchmark workspace must stay .git-free"));
+            }
             validate_benchmark_entry(&path)?;
             if (key == "TARGET" && text != "target")
                 || (key == ".BENCHMARK-TOOL-OUTPUT"
@@ -77,6 +82,9 @@ impl Walk {
             let mut input = relative::open_source(parent, name)?;
             let metadata = input.metadata()?;
             if metadata.is_dir() {
+                if self.op == Operation::Pristine {
+                    self.directories.insert(path.clone());
+                }
                 let child = dest
                     .map(|dir| relative::create_directory(dir, name))
                     .transpose()?;
@@ -124,8 +132,11 @@ pub(in crate::benchmark) fn copy_fixture(source: &Path, destination: &Path) -> B
     Ok(())
 }
 
-pub(super) fn pristine_inventory(workspace: &Path) -> BenchmarkResult<BTreeMap<PathBuf, Vec<u8>>> {
-    Ok(Walk::start(workspace, None, Operation::Pristine)?.files)
+pub(super) fn pristine_inventory(
+    workspace: &Path,
+) -> BenchmarkResult<(projection::Files, projection::Directories)> {
+    let tree = Walk::start(workspace, None, Operation::Pristine)?;
+    Ok((tree.files, tree.directories))
 }
 
 pub(in crate::benchmark) fn file_inventory(

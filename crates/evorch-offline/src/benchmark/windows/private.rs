@@ -1,8 +1,9 @@
 //! Durable record files. Keep the directory and selected object pinned
 //! through each operation. Never acquire ownership by repairing an ACL.
 
+use super::projection::{self, Directories, Files};
 use super::*;
-use crate::benchmark::{Baseline, spec::valid_trial, storage::protected_files};
+use crate::benchmark::{Baseline, spec::valid_trial};
 use std::fs::File;
 use windows_security::relative::Removal;
 
@@ -140,19 +141,57 @@ pub(in crate::benchmark) fn trial_paths(root: &Path) -> BenchmarkResult<Vec<Path
 /// The canonical record path is part of the shared checkpoint contract.
 /// On NTFS a directory at that path can be replaced between invocations.
 /// Record local object identities without changing the common JSON schema.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Binding {
+    roots: [(u64, u64); 3],
+    directories: Directories,
+    verifier: Verifier,
+}
+
 pub(in crate::benchmark) struct BoundDirectories {
     snapshots: Directory,
     workspace: Directory,
     verifier: Directory,
+    pub(in crate::benchmark) directories: Directories,
 }
 
 impl BoundDirectories {
-    fn open(root: &Path) -> BenchmarkResult<Self> {
-        Ok(Self {
+    fn open(
+        root: &Path,
+        spec: &TaskSpec,
+        original: &Files,
+        protected: &Files,
+        expected: Option<&Binding>,
+    ) -> BenchmarkResult<Self> {
+        let mut paths = Self {
             snapshots: directory(&root.join("snapshots"))?,
             workspace: directory(&root.join("workspace"))?,
             verifier: directory(&root.join("verifier-fixture"))?,
-        })
+            directories: Directories::new(),
+        };
+        if let Some(expected) = expected
+            && expected.roots != paths.identities()?
+        {
+            return Err(invalid("benchmark directory replaced since recording"));
+        }
+        // Only the checked, original fixture supplies trusted names.
+        let (pristine, directories) = super::tree::pristine_inventory(paths.verifier.path())?;
+        if &pristine != original
+            || protected.len() != spec.verifier.protected_paths.len()
+            || spec.verifier.protected_paths.iter().any(|path| {
+                !protected
+                    .get(path)
+                    .is_some_and(|bytes| pristine.get(path) == Some(bytes))
+            })
+        {
+            return Err(invalid(
+                "benchmark verifier fixture or protected set changed",
+            ));
+        }
+        drop(pristine);
+        projection::preflight(spec, original, protected, &directories)?;
+        paths.directories = directories;
+        Ok(paths)
     }
 
     fn identities(&self) -> BenchmarkResult<[(u64, u64); 3]> {
@@ -163,20 +202,40 @@ impl BoundDirectories {
         ])
     }
 
-    pub(in crate::benchmark) fn record(root: &Path) -> BenchmarkResult<Self> {
-        let paths = Self::open(root)?;
+    pub(in crate::benchmark) fn record(
+        root: &Path,
+        spec: &TaskSpec,
+        original: &Files,
+        protected: &Files,
+    ) -> BenchmarkResult<Self> {
+        let paths = Self::open(root, spec, original, protected, None)?;
         crate::benchmark::storage::write_json(
             &root.join("windows-directories.json"),
-            &paths.identities()?,
+            &Binding {
+                roots: paths.identities()?,
+                directories: paths.directories.clone(),
+                verifier: spec.verifier.clone(),
+            },
         )?;
         Ok(paths)
     }
 
-    fn reopen(root: &Path) -> BenchmarkResult<Self> {
-        let paths = Self::open(root)?;
-        let expected: [(u64, u64); 3] =
-            serde_json::from_slice(&read(&root.join("windows-directories.json"), &mut 1024)?)?;
-        if paths.identities()? != expected {
+    fn reopen(root: &Path, baseline: &Baseline) -> BenchmarkResult<Self> {
+        let expected: Binding = crate::benchmark::storage::MetadataReader::new()
+            .json(&root.join("windows-directories.json"))?;
+        if expected.verifier != baseline.spec.verifier {
+            return Err(invalid(
+                "benchmark verifier definition changed since recording",
+            ));
+        }
+        let paths = Self::open(
+            root,
+            &baseline.spec,
+            &baseline.original_files,
+            &baseline.protected,
+            Some(&expected),
+        )?;
+        if paths.directories != expected.directories {
             return Err(invalid("benchmark directory replaced since recording"));
         }
         Ok(paths)
@@ -198,19 +257,9 @@ impl Replay {
         let mut host = HostPaths::resolve(user.or(baseline.user_config_dir.as_deref()), cache)?;
         host.check(root)?;
         host.check_location(&Location::resolve(root)?)?;
-        let pins = BoundDirectories::reopen(root)?;
+        let pins = BoundDirectories::reopen(root, baseline)?;
         if pins.workspace.path().as_os_str() != baseline.workspace.as_os_str() {
             return Err(invalid("benchmark workspace identity mismatch"));
-        }
-        // No deserialized key selects a path. Require the entire inventory
-        // and exactly the protected subset from the verified fixture.
-        let pristine = super::tree::pristine_inventory(pins.verifier.path())?;
-        if pristine != baseline.original_files
-            || protected_files(&baseline.spec, &pristine)? != baseline.protected
-        {
-            return Err(invalid(
-                "benchmark verifier fixture or protected set changed",
-            ));
         }
         host.bind()?;
         Ok(Self { host, _pins: pins })

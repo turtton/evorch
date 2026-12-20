@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use event_bus::AgentRunPhase;
 use routing::EnvLookup;
 use runtime::budget_tracker::ResourceLimit;
-use runtime::snapshot::SnapshotStore;
+use runtime::snapshot::{SnapshotId, SnapshotStore};
 use runtime::{Role, RunConfig};
 
 use super::storage::{
@@ -26,12 +26,19 @@ pub async fn record(
     model_catalog_dir: Option<PathBuf>,
 ) -> BenchmarkResult<Baseline> {
     #[cfg(windows)]
-    let (spec, pins) = super::windows::RecordPaths::prepare(
-        spec_path,
-        output,
-        user_config_dir.as_deref(),
-        model_catalog_dir.as_deref(),
-    )?;
+    let (spec, pins) = {
+        let spec_path = spec_path.to_owned();
+        let output = output.to_owned();
+        tokio::task::spawn_blocking(move || {
+            super::windows::RecordPaths::prepare(
+                &spec_path,
+                &output,
+                user_config_dir.as_deref(),
+                model_catalog_dir.as_deref(),
+            )
+        })
+        .await??
+    };
     #[cfg(windows)]
     let (absolute_output, user_config_dir, model_catalog_dir) = (
         pins.output.path().to_owned(),
@@ -72,17 +79,29 @@ pub async fn record(
     };
     // Publish failure evidence only after this call has created the
     // output exclusively. Hold its lease through the final publication.
-    let mut lease = Lease::acquire(&absolute_output)?;
-    let result = record_inner(
-        &mut lease,
-        spec,
-        absolute_output.clone(),
-        user_config_dir,
-        env,
-        sandbox,
-        model_catalog_dir,
-    )
-    .await;
+    let lease = Lease::acquire(&absolute_output)?;
+    let output = absolute_output.clone();
+    // An interrupted future cannot drop the NTFS pins or remove the
+    // marker while the blocking copy still has work to do.
+    #[cfg(not(windows))]
+    let pins = ();
+    let (_pins, mut lease, prepared) =
+        tokio::task::spawn_blocking(move || (pins, lease, prepare_fixture(spec, &output))).await?;
+    let result = match prepared {
+        Ok(inputs) => {
+            record_inner(
+                &mut lease,
+                inputs,
+                absolute_output.clone(),
+                user_config_dir,
+                env,
+                sandbox,
+                model_catalog_dir,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
     if let Err(error) = &result {
         write_json(
             &absolute_output.join("failure.json"),
@@ -173,21 +192,68 @@ fn refuse_settings_database_output(
     Ok(())
 }
 
+struct Inputs {
+    spec: TaskSpec,
+    workspace: PathBuf,
+    original_files: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    protected: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    verifier_fixture: PathBuf,
+    store: SnapshotStore,
+    initial: SnapshotId,
+    #[cfg(windows)]
+    directories: super::windows::private::BoundDirectories,
+}
+
+fn prepare_fixture(spec: TaskSpec, output: &Path) -> BenchmarkResult<Inputs> {
+    let workspace = output.join("workspace");
+    copy_fixture(&spec.fixture_dir, &workspace)?;
+    let original_files = file_inventory(&workspace)?;
+    let protected = protected_files(&spec, &original_files)?;
+    let verifier_fixture = output.join("verifier-fixture");
+    copy_fixture(&workspace, &verifier_fixture)?;
+    let mut store = SnapshotStore::open(&workspace, &output.join("snapshots"))?;
+    #[cfg(windows)]
+    let directories = super::windows::private::BoundDirectories::record(
+        output,
+        &spec,
+        &original_files,
+        &protected,
+    )?;
+    let initial = store.capture_all()?;
+    write_json(&output.join("spec.json"), &spec)?;
+    Ok(Inputs {
+        spec,
+        workspace,
+        original_files,
+        protected,
+        verifier_fixture,
+        store,
+        initial,
+        #[cfg(windows)]
+        directories,
+    })
+}
+
 async fn record_inner(
     lease: &mut Lease,
-    spec: TaskSpec,
+    inputs: Inputs,
     absolute_output: PathBuf,
     user_config_dir: Option<PathBuf>,
     env: Arc<dyn EnvLookup>,
     sandbox: SandboxChoice,
     model_catalog_dir: Option<PathBuf>,
 ) -> BenchmarkResult<Baseline> {
-    let workspace = absolute_output.join("workspace");
-    copy_fixture(&spec.fixture_dir, &workspace)?;
-    let original_files = file_inventory(&workspace)?;
-    let protected = protected_files(&spec, &original_files)?;
-    let verifier_fixture = absolute_output.join("verifier-fixture");
-    copy_fixture(&workspace, &verifier_fixture)?;
+    let Inputs {
+        spec,
+        workspace,
+        protected,
+        original_files,
+        verifier_fixture,
+        store,
+        initial,
+        #[cfg(windows)]
+            directories: _directories,
+    } = inputs;
     let verification = VerificationContext {
         spec: &spec,
         protected: &protected,
@@ -195,11 +261,6 @@ async fn record_inner(
         fixture: &verifier_fixture,
         sandbox,
     };
-    let mut store = SnapshotStore::open(&workspace, &absolute_output.join("snapshots"))?;
-    #[cfg(windows)]
-    let _directories = super::windows::private::BoundDirectories::record(&absolute_output)?;
-    let initial = store.capture_all()?;
-    write_json(&absolute_output.join("spec.json"), &spec)?;
     let recorder = Arc::new(Recorder {
         state: Mutex::new(CaptureState {
             store,

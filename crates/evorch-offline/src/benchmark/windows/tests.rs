@@ -264,8 +264,10 @@ fn replay_requires_the_same_directories_and_exact_trusted_inventory() {
     copy_fixture(&spec.fixture_dir, &workspace).unwrap();
     copy_fixture(&workspace, &trusted).unwrap();
     windows_security::create_private(&root.join("snapshots")).unwrap();
-    drop(private::BoundDirectories::record(&root).unwrap());
+    fs::create_dir(trusted.join("empty")).unwrap();
     let original_files = file_inventory(&workspace).unwrap();
+    let protected = protected_files(&spec, &original_files).unwrap();
+    drop(private::BoundDirectories::record(&root, &spec, &original_files, &protected).unwrap());
     let mut baseline = Baseline {
         version: 1,
         user_config_dir: Some(temp.root.join("user")),
@@ -283,7 +285,7 @@ fn replay_requires_the_same_directories_and_exact_trusted_inventory() {
             metrics: Metrics::default(),
             evaluation: skipped_evaluation(),
         },
-        protected: protected_files(&spec, &original_files).unwrap(),
+        protected,
         spec,
         workspace: workspace.clone(),
         original_files,
@@ -293,6 +295,12 @@ fn replay_requires_the_same_directories_and_exact_trusted_inventory() {
         private::Replay::prepare(&root, record, None, Some(&temp.root.join("cache")))
     };
     drop(prepare(&baseline).unwrap());
+    baseline.spec.verifier.args.push("new argument".into());
+    assert!(prepare(&baseline).is_err());
+    baseline.spec.verifier.args.clear();
+    fs::remove_dir(trusted.join("empty")).unwrap();
+    assert!(prepare(&baseline).is_err());
+    fs::create_dir(trusted.join("empty")).unwrap();
     fs::write(trusted.join("verify.exe"), b"replacement").unwrap();
     assert!(prepare(&baseline).is_err());
     fs::write(trusted.join("verify.exe"), b"stand-in").unwrap();
@@ -304,4 +312,52 @@ fn replay_requires_the_same_directories_and_exact_trusted_inventory() {
     windows_security::create_private(&workspace).unwrap();
     assert!(prepare(&baseline).is_err());
     assert!(!root.join("trials").exists());
+}
+
+#[test]
+fn verifier_preflight_refuses_loader_inputs_aliases_and_ambiguous_commands() {
+    let temp = Fixture::new();
+    let mut spec = TaskSpec::load(&temp.root.join("task.json")).unwrap();
+    let protected = file_inventory(&spec.fixture_dir).unwrap();
+    let mut original = protected.clone();
+    original.insert("notes.txt".into(), b"text".to_vec());
+    let dirs = BTreeSet::from([PathBuf::from("Source")]);
+    let check = |spec: &TaskSpec| projection::preflight(spec, &original, &protected, &dirs);
+    spec.verifier
+        .allowed_changed_paths
+        .push("Source/sub/新規.rs".into());
+    check(&spec).unwrap();
+    for bad in [
+        "c.dll",
+        "verify.exe.config",
+        "verify.exe.local/code.rs",
+        "verify.exe.manifest",
+        "source/sub/code.rs",
+        "notes.txt/child.rs",
+        "NOTES.txt",
+        ".cargo/config.rs",
+        ".hidden.py",
+        "build/tool.exe",
+        "native.ocx",
+        "run.cmd",
+    ] {
+        let mut other = spec.clone();
+        other.verifier.allowed_changed_paths.push(bad.into());
+        assert!(check(&other).is_err(), "{bad}");
+    }
+    spec.verifier.args = vec!["space here".into(), "".into(), "文字".into()];
+    check(&spec).unwrap();
+    for bad in [
+        "sh",
+        "verify.exe",
+        "./VERIFY.exe",
+        "./other.exe",
+        "./verify.exe | sort",
+    ] {
+        let mut other = spec.clone();
+        other.verifier.program = bad.into();
+        assert!(check(&other).is_err(), "{bad}");
+    }
+    spec.verifier.args.push("%PATH%".into());
+    assert!(check(&spec).is_err());
 }

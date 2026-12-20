@@ -42,7 +42,7 @@ pub struct TaskSpec {
     pub budget: Budget,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verifier {
     pub program: String,

@@ -25,14 +25,21 @@ pub async fn replay(
     if !super::spec::valid_trial(trial_name) {
         return Err(invalid("invalid trial name"));
     }
-    #[cfg(windows)]
-    let record = super::windows::private::directory(directory)?;
-    #[cfg(windows)]
-    let directory = record.path().to_owned();
-    #[cfg(not(windows))]
-    let directory = directory.canonicalize()?;
-    let mut lease = Lease::acquire(&directory)?;
-    let mut baseline: Baseline = MetadataReader::new().json(&directory.join("baseline.json"))?;
+    let directory = directory.to_owned();
+    let (_root_pin, directory, mut lease, mut baseline) =
+        tokio::task::spawn_blocking(move || -> BenchmarkResult<_> {
+            #[cfg(windows)]
+            let pin = super::windows::private::directory(&directory)?;
+            #[cfg(windows)]
+            let directory = pin.path().to_owned();
+            #[cfg(not(windows))]
+            let (pin, directory) = ((), directory.canonicalize()?);
+            let lease = Lease::acquire(&directory)?;
+            let baseline: Baseline =
+                MetadataReader::new().json(&directory.join("baseline.json"))?;
+            Ok((pin, directory, lease, baseline))
+        })
+        .await??;
     if baseline.poisoned.is_some() || present(&directory.join("poisoned.json"))? {
         return Err(invalid(
             "benchmark record is poisoned; create a new record instead of reusing the workspace",
@@ -69,12 +76,23 @@ pub async fn replay(
             .ok_or_else(|| invalid("missing checkpoint snapshot"))?,
     )?;
     #[cfg(windows)]
-    let pins = super::windows::private::Replay::prepare(
-        &directory,
-        &baseline,
-        user_config_dir.as_deref(),
-        model_catalog_dir.as_deref(),
-    )?;
+    let (_root_pin, pins) = {
+        let root = directory.clone();
+        let (pin, bound, verified, held) =
+            tokio::task::spawn_blocking(move || -> BenchmarkResult<_> {
+                let pins = super::windows::private::Replay::prepare(
+                    &root,
+                    &baseline,
+                    user_config_dir.as_deref(),
+                    model_catalog_dir.as_deref(),
+                )?;
+                Ok((_root_pin, pins, baseline, lease))
+            })
+            .await??;
+        baseline = verified;
+        lease = held;
+        (pin, bound)
+    };
     #[cfg(windows)]
     let (user_config_dir, model_catalog_dir) = (Some(pins.host.user()), Some(pins.host.cache()));
     reject_git_metadata(&baseline.workspace)?;
