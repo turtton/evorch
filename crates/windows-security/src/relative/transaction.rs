@@ -20,6 +20,9 @@ use windows_sys::Win32::{
     System::WindowsProgramming::DRIVE_FIXED,
 };
 
+#[cfg(test)]
+mod create;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Update {
     Committed,
@@ -40,6 +43,10 @@ impl Transaction {
     }
 
     fn open(&self, path: &Path) -> io::Result<File> {
+        self.open_with(path, OPEN_EXISTING)
+    }
+
+    fn open_with(&self, path: &Path, disposition: FILE_CREATION_DISPOSITION) -> io::Result<File> {
         let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(denied());
@@ -53,7 +60,7 @@ impl Transaction {
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE,
                 0,
                 null(),
-                OPEN_EXISTING,
+                disposition,
                 FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
                 self.0.as_raw_handle(),
