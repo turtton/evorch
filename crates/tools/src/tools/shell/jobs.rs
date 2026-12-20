@@ -1081,7 +1081,7 @@ impl Job {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .teardown = Teardown::NotStarted;
         }
-        super::spawn_failed(program, error)
+        ToolError::spawn_failed(program, error)
     }
 
     fn confirm_teardown(&self) {

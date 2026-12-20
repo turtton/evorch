@@ -1055,15 +1055,19 @@ impl BootstrappedHost {
                 Arc<dyn crate::discord::identity::BotIdentity>,
                 crate::discord::editor::KeyringOpener,
             ) = {
-                #[cfg(any(test, feature = "test-support"))]
-                let injected = discord_editor_seam::injected();
-                #[cfg(not(any(test, feature = "test-support")))]
-                let injected = None;
-                injected.unwrap_or_else(|| {
+                let system = || {
                     let identity: Arc<dyn crate::discord::identity::BotIdentity> =
                         Arc::new(crate::discord::identity::DiscordIdentity::default());
                     (identity, crate::discord::editor::system_keyring())
-                })
+                };
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    discord_editor_seam::injected().unwrap_or_else(system)
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    system()
+                }
             };
             let editor = crate::discord::editor::DiscordEditor::new(
                 options.config_dir.clone(),

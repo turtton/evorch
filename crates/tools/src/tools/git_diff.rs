@@ -107,10 +107,7 @@ impl Tool for GitDiff {
             })?;
 
         let program = launch.program().to_owned();
-        let spawn_failed = |error: std::io::Error| ToolError::SpawnFailed {
-            command: program.clone(),
-            detail: error.to_string(),
-        };
+        let spawn_failed = |error| ToolError::spawn_failed(&program, error);
         let ledger = self
             .ledger
             .read()

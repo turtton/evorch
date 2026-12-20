@@ -350,7 +350,6 @@ evorch_error_cause_stringified	crates/tools/src/tools/code_symbols/mod.rs	tools:
 evorch_error_cause_stringified	crates/tools/src/tools/code_symbols/syntax.rs	tools::code_symbols::syntax::new_parser	arg: ToolError::Io { detail: format!("the Rust grammar could not be loaded: {error}"), } [in closure]	1
 evorch_error_cause_stringified	crates/tools/src/tools/edit.rs	tools::edit::io_error	tail: ToolError::Io { detail: format!("{stage}: {error}"), }	1
 evorch_error_cause_stringified	crates/tools/src/tools/git_diff.rs	<tools::git_diff::GitDiff as tool::Tool>::execute	arg: ToolError::SandboxUnavailable { detail: error.to_string(), } [in closure > closure #3]	1
-evorch_error_cause_stringified	crates/tools/src/tools/git_diff.rs	<tools::git_diff::GitDiff as tool::Tool>::execute	arg: ToolError::SpawnFailed { command: wrapped.program.clone(), detail: error.to_string(), } [in closure > closure #4]	1
 evorch_error_cause_stringified	crates/tools/src/tools/grep.rs	tools::grep::Grep::run	arg: ToolError::InvalidPattern { detail: error.to_string(), } [in closure > closure #2]	1
 evorch_error_cause_stringified	crates/tools/src/tools/grep.rs	tools::grep::Grep::run	arg: ToolError::Io { detail: format!("grep task failed: {error}"), } [in closure > closure #5]	1
 evorch_error_cause_stringified	crates/tools/src/tools/grep.rs	tools::grep::Grep::run	arg: ToolError::Io { detail: format!("grep task failed: {error}"), } [in closure > closure #6]	1

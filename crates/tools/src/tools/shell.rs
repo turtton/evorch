@@ -658,20 +658,9 @@ impl Shell {
                 })?;
             (wrapped, None)
         };
-        #[cfg_attr(
-            dylint_lib = "evorch_lints",
-            allow(
-                evorch_error_cause_stringified,
-                reason = "ToolError exposes shell launch failures as final detail text"
-            )
-        )]
-        wrapped.preflight().map_err(|error| {
-            // error-boundary: presentation — ToolError detail is the final shell launch failure text
-            ToolError::SpawnFailed {
-                command: wrapped.program().to_owned(),
-                detail: error.to_string(),
-            }
-        })?;
+        wrapped
+            .preflight()
+            .map_err(|error| ToolError::spawn_failed(wrapped.program(), error))?;
         self.jobs
             .start(
                 ctx,
@@ -701,14 +690,6 @@ fn build_shell_command(command: &str, args: &[String]) -> String {
         combined.push_str(arg);
     }
     combined
-}
-
-/// 起動系の失敗を [`ToolError::SpawnFailed`] へ変換する。
-fn spawn_failed(command: &str, error: impl std::fmt::Display) -> ToolError {
-    ToolError::SpawnFailed {
-        command: command.to_string(),
-        detail: error.to_string(),
-    }
 }
 
 /// 入出力の失敗を [`ToolError::Io`] へ変換する。
