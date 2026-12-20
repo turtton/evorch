@@ -359,3 +359,139 @@ fn user_override_replaces_only_the_reviewer_gpt5_layer() {
         }
     }
 }
+
+/// 同梱の Worker モデル専用補足 preset 名と、その本文を識別する先頭。
+const WORKER_DEEPSEEK_PRESET: &str = "role-worker-deepseek-v4p1-flash";
+const WORKER_DEEPSEEK_HEADING: &str = "When available, prefer `grep`";
+
+// Given: 同梱プリセットのみで production 経路から構築したカタログ
+// When: Worker を category・model を変えて system_prompt_sections_for する
+// Then: 同梱の role-worker-deepseek-v4p1-flash は確認済みの 2 ID の Worker にだけ、
+//       カテゴリの有無にかかわらず ModelFamily の直後に一度だけ入る
+#[test]
+fn bundled_worker_deepseek_preset_applies_only_to_the_confirmed_ids() {
+    let user_dir = empty_user_dir();
+    std::fs::write(
+        user_dir.path().join("presets/family-generic.md"),
+        "USER-GENERIC-FAMILY\n",
+    )
+    .unwrap();
+    let config = bound_config();
+    let sources = resolve_prompt_sources(&config, Some(user_dir.path())).unwrap();
+    let body = sources.role_family_sections
+        [&("worker".to_owned(), "deepseek-v4p1-flash".to_owned())]
+        .clone();
+    assert!(body.starts_with(WORKER_DEEPSEEK_HEADING));
+    let catalog = production_catalog(&config, &user_dir).unwrap();
+
+    for category in [
+        None,
+        Some("conversation"),
+        Some("quick"),
+        Some("module-fix"),
+    ] {
+        for model in [
+            "deepseek-v4.1-flash",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        ] {
+            let sections = catalog
+                .system_prompt_sections_for(Role::Worker, category, model)
+                .unwrap();
+            let layers: Vec<_> = sections
+                .iter()
+                .filter(|section| section.kind == PromptPartKind::RoleFamily)
+                .collect();
+            assert_eq!(layers.len(), 1, "{category:?} {model}");
+            assert_eq!(layers[0].preset.as_deref(), Some(WORKER_DEEPSEEK_PRESET));
+            assert_eq!(layers[0].text, body.trim_end());
+            let family = sections
+                .iter()
+                .position(|section| section.kind == PromptPartKind::ModelFamily)
+                .unwrap();
+            assert_eq!(sections[family + 1].kind, PromptPartKind::RoleFamily);
+            let prompt = catalog
+                .system_prompt_for(Role::Worker, category, model)
+                .unwrap();
+            assert_eq!(prompt.matches(WORKER_DEEPSEEK_HEADING).count(), 1);
+            assert!(prompt.contains(sources.role_baselines["worker"].trim_end()));
+        }
+    }
+
+    let skipped = [
+        (Role::Worker, None, "deepseek-v4-flash"),
+        (Role::Worker, None, "deepseek-v4.1-pro"),
+        (Role::Worker, None, "deepseek"),
+        (Role::Worker, None, "claude-opus-4-1"),
+        (Role::Worker, Some("quick"), "claude-opus-4-1"),
+        (Role::Orchestrator, None, "deepseek-v4.1-flash"),
+        (Role::Reviewer, None, "deepseek-v4.1-flash"),
+        (Role::Explorer, None, "deepseek-v4p1-flash-1214-ultrafast"),
+    ];
+    for (role, category, model) in skipped {
+        let prompt = catalog.system_prompt_for(role, category, model).unwrap();
+        assert!(
+            !prompt.contains(WORKER_DEEPSEEK_HEADING),
+            "{} / {category:?} / {model}",
+            role.name()
+        );
+    }
+}
+
+// Given: role-worker-deepseek-v4p1-flash をユーザー上書きした設定ディレクトリ
+// When: 上書き前後のカタログで Worker / 対象 ID の各セクションを比較する
+// Then: RoleFamily 層だけが上書き本文に差し替わり、他の層は同一
+#[test]
+fn user_override_replaces_only_the_worker_deepseek_layer() {
+    let user_dir = empty_user_dir();
+    let config = bound_config();
+    let model = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+    let before = production_catalog(&config, &user_dir)
+        .unwrap()
+        .system_prompt_sections_for(Role::Worker, None, model)
+        .unwrap();
+    std::fs::write(
+        user_dir
+            .path()
+            .join(format!("presets/{WORKER_DEEPSEEK_PRESET}.md")),
+        format!("{OVERRIDE_SENTINEL}\n"),
+    )
+    .unwrap();
+    let after = production_catalog(&config, &user_dir)
+        .unwrap()
+        .system_prompt_sections_for(Role::Worker, None, model)
+        .unwrap();
+
+    assert_eq!(before.len(), after.len());
+    for (old, new) in before.iter().zip(&after) {
+        if new.kind == PromptPartKind::RoleFamily {
+            assert_eq!(new.text, OVERRIDE_SENTINEL);
+            assert_ne!(old.text, new.text);
+        } else {
+            assert_eq!(old, new);
+        }
+    }
+}
+
+// Given: Worker の共通 preset が同梱のモデル専用補足と同じ名前を指す設定
+// When: 対象 ID の Worker プロンプトを解決する
+// Then: 共通 appendix として一度だけ現れ、RoleFamily 層の自動分は付かない
+#[test]
+fn worker_common_appendix_with_the_supplement_name_appears_once() {
+    let user_dir = empty_user_dir();
+    let mut config = bound_config();
+    config.agents.worker.base.preset = Some(WORKER_DEEPSEEK_PRESET.to_owned());
+    let catalog = production_catalog(&config, &user_dir).unwrap();
+    let sections = catalog
+        .system_prompt_sections_for(Role::Worker, None, "deepseek-v4.1-flash")
+        .unwrap();
+    assert!(
+        sections
+            .iter()
+            .all(|section| section.kind != PromptPartKind::RoleFamily)
+    );
+    let prompt = catalog
+        .system_prompt_for(Role::Worker, None, "deepseek-v4.1-flash")
+        .unwrap();
+    assert_eq!(prompt.matches(WORKER_DEEPSEEK_HEADING).count(), 1);
+    assert_eq!(prompt.matches(OVERRIDE_SENTINEL).count(), 0);
+}

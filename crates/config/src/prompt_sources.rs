@@ -18,11 +18,14 @@ pub(crate) const FAMILY_NAMES: &[&str] = &[
     "generic",
 ];
 
-/// 同梱の role×family preset (`role-<role>-<family>`) を持つ (ロール, ファミリー) の組。
+/// 同梱の role×family preset (`role-<role>-<family>`) を持つ (ロール, 検索キー) の組。
 ///
-/// ロール名は `role_bindings`、ファミリー名は [`FAMILY_NAMES`] のキー。組み合わせの
-/// 適用条件 (カテゴリなしのロールにだけ付く) は runtime のカタログが決める。
-const ROLE_FAMILY_PRESETS: &[(&str, &str)] = &[("reviewer", "gpt")];
+/// ロール名は `role_bindings`。検索キーは [`FAMILY_NAMES`] のキーか、
+/// `deepseek-v4p1-flash` のようなモデル専用キーで、設定キーではない。
+/// 組み合わせの適用条件 (カテゴリなしのロールにだけ付く系統層と、カテゴリに
+/// よらず付くモデル専用補足) は runtime のカタログが決める。
+const ROLE_FAMILY_PRESETS: &[(&str, &str)] =
+    &[("reviewer", "gpt"), ("worker", "deepseek-v4p1-flash")];
 
 /// 収集したエージェントプロンプトのソース集合。
 #[derive(Debug, Clone, PartialEq)]
@@ -31,7 +34,9 @@ pub struct AgentPromptSources {
     pub role_baselines: BTreeMap<String, String>,
     /// モデルファミリー別セクション (キー: ファミリー名、generic を含む全 6 種)。
     pub family_sections: BTreeMap<String, String>,
-    /// ロール × ファミリー別セクション (キー: (ロール名, ファミリー名))。
+    /// ロール × ファミリー別セクション (キー: (ロール名, 検索キー))。
+    ///
+    /// 検索キーはファミリー名 ([`FAMILY_NAMES`]) か、モデル専用 preset の内部キー。
     pub role_family_sections: BTreeMap<(String, String), String>,
     /// カテゴリ別オーバーレイ (worker/reviewer 公開カテゴリと内部カテゴリ)。
     pub category_overlays: BTreeMap<String, String>,

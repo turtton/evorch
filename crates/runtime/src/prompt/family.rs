@@ -45,6 +45,22 @@ impl ModelFamily {
     }
 }
 
+/// Preset name of the bundled Worker supplement for the confirmed DeepSeek IDs.
+pub(super) const WORKER_DEEPSEEK_V41_FLASH_PRESET: &str = "role-worker-deepseek-v4p1-flash";
+/// Catalog lookup key of that supplement (not a [`ModelFamily`] key).
+pub(super) const WORKER_DEEPSEEK_V41_FLASH_SECTION: &str = "family-deepseek-v4p1-flash";
+
+/// Whether `model_id` names one of the two confirmed DeepSeek v4.1 Flash IDs.
+///
+/// Prompt-internal selector for the Worker model supplement. The comparison is an
+/// ASCII case-insensitive exact match on the final `/` segment, the same segment
+/// [`classify`] reads. [`classify`] keeps these IDs `Unknown` / `generic`.
+pub(super) fn is_deepseek_v41_flash(model_id: &str) -> bool {
+    let id = model_id.rsplit('/').next().unwrap_or(model_id);
+    id.eq_ignore_ascii_case("deepseek-v4.1-flash")
+        || id.eq_ignore_ascii_case("deepseek-v4p1-flash-1214-ultrafast")
+}
+
 /// model id を [`ModelFamily`] に分類する純粋関数。
 ///
 /// 判定は小文字化した id の最終パスセグメントに対して行う。runtime が選択した
@@ -190,5 +206,42 @@ mod tests {
     #[test]
     fn unknown_family_maps_to_generic_base_section() {
         assert_eq!(ModelFamily::Unknown.base_section_key(), "family-generic");
+    }
+
+    #[test]
+    fn deepseek_v41_flash_selector_matches_only_the_two_confirmed_ids() {
+        let matches = [
+            "deepseek-v4.1-flash",
+            "DEEPSEEK-V4.1-FLASH",
+            "fireworks/deepseek-v4.1-flash",
+            "deepseek-v4p1-flash-1214-ultrafast",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+            "a/b/DEEPSEEK-V4P1-FLASH-1214-ULTRAFAST",
+        ];
+        for model_id in matches {
+            assert!(is_deepseek_v41_flash(model_id), "model_id = {model_id}");
+        }
+        let others = [
+            "",
+            "deepseek",
+            "deepseek-v4-flash",
+            "deepseek-v4.1-pro",
+            "deepseek-v4.1-flash-extra",
+            "deepseek-v4.1-flash ",
+            "xdeepseek-v4.1-flash",
+            "deepseek-v4p1-flash-1214",
+            "deepseek-v4p1-flash-1214-ultrafast-fast",
+            "deepseek-v4.1-flash/other",
+            "fireworks/deepseek-v4-flash",
+        ];
+        for model_id in others {
+            assert!(!is_deepseek_v41_flash(model_id), "model_id = {model_id}");
+        }
+        for model_id in [
+            "deepseek-v4.1-flash",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        ] {
+            assert_eq!(classify(model_id), ModelFamily::Unknown);
+        }
     }
 }

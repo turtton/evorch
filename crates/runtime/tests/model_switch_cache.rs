@@ -1,5 +1,7 @@
 //! A chain fallback to a smaller window compacts at an explicit cache boundary, then the
 //! new member's prefix is preserved across later turns (ADR 0030).
+#[path = "model_switch_cache/deepseek_supplement.rs"]
+mod deepseek_supplement;
 #[path = "model_switch_cache/force.rs"]
 mod force;
 #[path = "model_switch_cache/input_selection.rs"]
