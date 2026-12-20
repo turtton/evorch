@@ -176,6 +176,8 @@ fn qualify_io() {
         [Console]::WriteLine($text)
         [IO.File]::WriteAllText([IO.Path]::Combine($env:TEMP,'output.txt'),$text)
         if ($env:EVORCH_TEST_LPAC_PRIVATE) {{ exit 10 }}
+        if ($env:USERPROFILE -ne {scratch} -or $env:TEMP -ne {scratch} -or $env:TMP -ne {scratch}) {{ exit 12 }}
+        if (!$env:LOCALAPPDATA -or !$env:APPDATA) {{ exit 13 }}
         function Require-Denied([scriptblock]$action) {{
             try {{ & $action }} catch {{
                 if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) {{return}}
@@ -192,6 +194,7 @@ fn qualify_io() {
         Require-Denied {{ [IO.File]::WriteAllText({other_temp},'changed') }}
         [Console]::WriteLine('private')
     "#,
+        scratch = ps_path(&stage.scratch),
         outside = ps_path(&outside),
         secret = ps_path(&secret),
         other_temp = ps_path(&other_temp),

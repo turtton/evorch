@@ -9,6 +9,42 @@ use windows_sys::{
     },
 };
 
+/// Use the same explicit user owner for every staged object, including
+/// when an elevated token would otherwise select the Administrators group.
+/// The descriptor cannot escape its allocation or be used on existing data.
+pub(crate) struct StagedObjects<'a>(&'a windows_sys::Win32::Security::SECURITY_ATTRIBUTES);
+impl StagedObjects<'_> {
+    pub(crate) fn with_acl<T>(
+        acl: &str,
+        copy: impl FnOnce(&StagedObjects<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        crate::with_directory_security(acl, |security| {
+            // SAFETY: The host keeps both attributes and descriptor live
+            // until copy returns, including all synchronous NtCreateFile calls.
+            copy(&StagedObjects(unsafe { &*security }))
+        })
+    }
+    pub(crate) fn create(&self, parent: &File, name: &Path, directory: bool) -> io::Result<File> {
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
+        };
+        let (access, kind) = if directory {
+            (FILE_TRAVERSE, FILE_DIRECTORY_FILE)
+        } else {
+            (FILE_GENERIC_WRITE, FILE_NON_DIRECTORY_FILE)
+        };
+        super::open_with_security(
+            parent,
+            &mut component(name)?,
+            access,
+            kind,
+            FILE_CREATE,
+            FILE_SHARE_READ,
+            Some(self.0),
+        )
+    }
+}
+
 /// No sharing for writers or deleters, including those that were already
 /// writing. Retain the handle through the final comparison of all names.
 pub(crate) fn open_source(parent: &File, name: &Path) -> io::Result<File> {

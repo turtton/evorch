@@ -39,6 +39,8 @@ fn environment(shell: &Path, temp: &Path) -> io::Result<Vec<u16>> {
     let windows = system32.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut block = Vec::new();
     for (key, value) in [
+        ("APPDATA", temp),
+        ("LOCALAPPDATA", temp),
         ("PATH", system32),
         ("SystemRoot", windows),
         ("TEMP", temp),
@@ -285,4 +287,27 @@ impl Drop for Suspended {
             }
         }
     }
+}
+
+#[test]
+fn profile_variables_are_built_only_from_scratch() {
+    let scratch = Path::new(r"C:\private\作業 temp");
+    let env = environment(&system_powershell().unwrap(), scratch).unwrap();
+    assert!(env.ends_with(&[0, 0]));
+    let block = String::from_utf16(&env).unwrap();
+    let vars: Vec<_> = block
+        .split('\0')
+        .filter_map(|v| v.split_once('='))
+        .collect();
+    let mut aliases = Vec::new();
+    for (name, value) in vars {
+        if !matches!(name, "PATH" | "SystemRoot" | "windir") {
+            assert_eq!(value, scratch.to_str().unwrap());
+            aliases.push(name);
+        }
+    }
+    assert_eq!(
+        aliases,
+        ["APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE"]
+    );
 }

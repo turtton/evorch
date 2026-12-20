@@ -272,8 +272,10 @@ mod tests {
         );
         let client = client.unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let target =
-            ConnectTarget::new(core_instance::ConfigIdentity::new(temp.path()).unwrap()).unwrap();
+        let target = ConnectTarget::new(
+            core_instance::ConfigIdentity::new(&temp.path().join("config")).unwrap(),
+        )
+        .unwrap();
         let (interrupt, interrupted) = tokio::sync::oneshot::channel();
         let mut interrupted = std::pin::pin!(async {
             let _ = interrupted.await;

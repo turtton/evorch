@@ -92,6 +92,18 @@ fn open_relative(
     disposition: u32,
     share: u32,
 ) -> io::Result<File> {
+    open_with_security(directory, units, access, kind, disposition, share, None)
+}
+
+fn open_with_security(
+    directory: &File,
+    units: &mut [u16],
+    access: u32,
+    kind: u32,
+    disposition: u32,
+    share: u32,
+    security: Option<&windows_sys::Win32::Security::SECURITY_ATTRIBUTES>,
+) -> io::Result<File> {
     let len = (units.len() * 2) as u16;
     let name = UNICODE_STRING {
         Length: len,
@@ -107,6 +119,7 @@ fn open_relative(
         RootDirectory: directory.as_raw_handle(),
         ObjectName: &name,
         Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: security.map_or(null(), |s| s.lpSecurityDescriptor.cast()),
         ..Default::default()
     };
     let mut handle = null_mut();
@@ -361,7 +374,7 @@ pub use enumerate::enumerate_from_start;
 #[cfg(test)]
 mod snapshot;
 #[cfg(test)]
-pub(crate) use snapshot::{open_source, require_unnamed_stream};
+pub(crate) use snapshot::{StagedObjects, open_source, require_unnamed_stream};
 
 mod transaction;
 #[cfg(test)]

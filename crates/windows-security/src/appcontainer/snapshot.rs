@@ -143,14 +143,18 @@ impl Project {
         let prepared = (|| {
             let mut stage = Stage::create(&area.path)?;
             let mut buffer = vec![0u8; 64 * 1024];
-            let tree = copy_dir(
-                source_dir,
-                &stage.snapshot,
-                &mut limits,
-                0,
-                &mut buffer,
-                check,
-            )?;
+            let grant = super::stage::read_grant(&stage.package)?;
+            let tree = relative::StagedObjects::with_acl(&grant, |objects| {
+                copy_dir(
+                    source_dir,
+                    &stage.snapshot,
+                    objects,
+                    &mut limits,
+                    0,
+                    &mut buffer,
+                    check,
+                )
+            })?;
             verify(source_dir, &tree, check)?;
             relative::require_unnamed_stream(source_dir)?;
             // Reject aliases, absolute paths and short-name spellings. Do not
@@ -214,6 +218,7 @@ fn names(dir: &File, max: usize, check: Check<'_>) -> io::Result<Vec<OsString>> 
 fn copy_dir(
     source: &File,
     destination: &File,
+    objects: &relative::StagedObjects<'_>,
     remaining: &mut Limits,
     depth: usize,
     buffer: &mut [u8],
@@ -236,10 +241,11 @@ fn copy_dir(
             if depth == remaining.depth {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let dest = relative::create_directory(destination, path)?;
+            let dest = objects.create(destination, path, true)?;
             Some(copy_dir(
                 &handle,
                 &dest,
+                objects,
                 remaining,
                 depth + 1,
                 buffer,
@@ -250,7 +256,7 @@ fn copy_dir(
                 .bytes
                 .checked_sub(bytes)
                 .ok_or(io::ErrorKind::FileTooLarge)?;
-            let mut out = relative::create_new(destination, path)?;
+            let mut out = objects.create(destination, path, false)?;
             let mut left = bytes;
             while left > 0 {
                 check()?;

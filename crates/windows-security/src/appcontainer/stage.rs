@@ -19,6 +19,10 @@ pub(super) struct Stage {
     _pins: Vec<File>,
 }
 
+pub(super) fn read_grant(package: &Package) -> io::Result<String> {
+    Ok(format!("(A;OICI;GRGX;;;{})", package.string()?))
+}
+
 impl Stage {
     pub fn create(parent: &Path) -> io::Result<Self> {
         Self::with_package(parent, Package::new()?)
@@ -37,7 +41,7 @@ impl Stage {
             return Err(io::ErrorKind::Unsupported.into());
         }
         // No low-integrity write label on the read-only snapshot.
-        create(&workspace, &format!("(A;OICI;GRGX;;;{sid})"))?;
+        create(&workspace, &read_grant(&package)?)?;
         create(
             &scratch,
             &format!("(A;OICI;0x1301ff;;;{sid})S:(ML;OICI;NW;;;LW)"),

@@ -51,6 +51,10 @@ fn nested_path_is_selected_inside_new_read_only_objects() {
         .unwrap();
     let stage = &project.stage;
     assert_eq!(stage.cwd, stage.workspace.join("sub folder"));
+    let nested = relative::open_source(&stage.snapshot, Path::new("sub folder")).unwrap();
+    crate::verify_owner(&nested).unwrap();
+    crate::verify_owner(&relative::open_file(&nested, Path::new("日本語.txt")).unwrap()).unwrap();
+    drop(nested);
     assert_eq!(
         fs::read_to_string(stage.cwd.join("日本語.txt")).unwrap(),
         "確認"
