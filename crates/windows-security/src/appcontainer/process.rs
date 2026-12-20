@@ -19,7 +19,7 @@ use std::{
 #[cfg(test)]
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::*;
-fn environment(temp: &Path) -> io::Result<Vec<u16>> {
+fn environment(temp: &Path, cargo_offline: bool) -> io::Result<Vec<u16>> {
     let system32 = system_directory()?;
     let windows = system32.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut block = Vec::new();
@@ -39,6 +39,9 @@ fn environment(temp: &Path) -> io::Result<Vec<u16>> {
     .into_iter()
     .map(|(k, v)| (k, v.as_os_str()))
     .collect();
+    if cargo_offline {
+        values.push(("CARGO_NET_OFFLINE", OsStr::new("true")));
+    }
     values.sort_unstable_by_key(|pair| pair.0);
     for (key, value) in values {
         let mut pair = OsString::from(key);
@@ -167,7 +170,8 @@ impl Suspended {
                 executable: shell,
                 cwd: &stage.cwd,
                 line,
-                env: environment(&stage.scratch).map_err(at("build environment"))?,
+                env: environment(&stage.scratch, stage.cargo_offline)
+                    .map_err(at("build environment"))?,
                 authority: Authority::Isolated {
                     capabilities: &capabilities,
                     restrict_children: policy == Children::Restricted,
@@ -244,7 +248,13 @@ impl Suspended {
 #[test]
 fn profile_variables_are_built_only_from_scratch() {
     let scratch = Path::new(r"C:\private\作業 temp");
-    let env = environment(scratch).unwrap();
+    let env = environment(scratch, false).unwrap();
+    let offline = String::from_utf16(&environment(scratch, true).unwrap()).unwrap();
+    assert_eq!(offline.matches("CARGO_NET_OFFLINE=true\0").count(), 1);
+    assert_eq!(
+        offline.replace("CARGO_NET_OFFLINE=true\0", ""),
+        String::from_utf16(&env).unwrap()
+    );
     assert!(env.ends_with(&[0, 0]));
     let block = String::from_utf16(&env).unwrap();
     let vars: Vec<_> = block

@@ -129,6 +129,7 @@ fn fixture(root: &Path, format: &str) -> (PathBuf, ThreadStartSnapshot) {
 
 fn assert_rebuilt(workspace: &Workspace, snapshot: &ThreadStartSnapshot, later: &str) {
     let root = &workspace.toplevel;
+    windows_security::open_private(&workspace.project_dir).unwrap();
     if snapshot.repo_prefix.is_empty() {
         assert_eq!(workspace.project_dir.as_os_str(), root.as_os_str());
     } else {
@@ -313,4 +314,134 @@ fn untracked_files_share_the_post_patch_names_and_directory_budget() {
         "{error}"
     );
     assert!(!target.join("dir0").exists());
+}
+
+#[tokio::test]
+async fn native_verification_preserves_tails_and_retires_before_reuse() {
+    use eval::verify::{DEFAULT_TIMEOUT, run_with_ledger};
+    use sandbox::{
+        SandboxConfig, SpawnLedger,
+        exec::{ProcessSpec, ShellSpec},
+        platform,
+    };
+    use std::time::Duration;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("verification");
+    windows_security::create_private(&root).unwrap();
+    let project = root.join("sub");
+    windows_security::create_private(&project).unwrap();
+    fs::write(project.join("answer.txt"), "done").unwrap();
+    fs::copy(
+        std::env::var_os("EVORCH_TEST_CHECKER").expect("checker fixture"),
+        project.join("verify.exe"),
+    )
+    .unwrap();
+    let offline = || vec![("CARGO_NET_OFFLINE".to_owned(), "true".to_owned())];
+    let run = async |script: &str, timeout: Duration, cancel: bool| {
+        let ledger = SpawnLedger::new();
+        let owner = runtime::ProcessOwner::new(ledger.clone(), None);
+        let sandbox = platform::detect_owned(SandboxConfig::new(project.clone()), &ledger).unwrap();
+        let (send, stop) = tokio::sync::watch::channel(false);
+        let mut children = ledger.watch_children();
+        let verify = run_with_ledger(
+            sandbox.as_ref(),
+            script,
+            &project,
+            offline(),
+            timeout,
+            Some(&stop),
+            Some(ledger.clone()),
+        );
+        let result = if cancel {
+            let (result, ()) = tokio::join!(verify, async {
+                tokio::time::timeout(Duration::from_secs(20), children.wait_for(|s| s.live != 0))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                send.send_replace(true);
+            });
+            result
+        } else {
+            verify.await
+        };
+        owner.finish().await.unwrap();
+        assert_eq!(ledger.watch_children().borrow().live, 0);
+        assert_eq!(ledger.watch_workers().borrow().live, 0);
+        result
+    };
+    let large = run(r".\verify.exe --replay-fixture", DEFAULT_TIMEOUT, false).await;
+    assert!(large.passed, "{large:?}");
+    for (tail, end) in [
+        (&large.stdout_tail, "output-end"),
+        (&large.stderr_tail, "error-end"),
+    ] {
+        let shown = tail.strip_prefix("[earlier output omitted]\n").unwrap();
+        assert_eq!(shown.len(), 8192);
+        assert!(shown.trim_end().ends_with(end));
+    }
+    assert_eq!(fs::read(project.join("answer.txt")).unwrap(), b"done");
+    assert!(!project.join("new.txt").exists());
+    let failed = run("exit /b 17", DEFAULT_TIMEOUT, false).await;
+    assert_eq!(failed.exit_code, Some(17), "{failed:?}");
+    let slow = r".\verify.exe --hold-shell";
+    let stopped = run(slow, Duration::from_secs(40), true).await;
+    assert!(
+        !stopped.passed
+            && !stopped.timed_out
+            && stopped
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("cancelled")),
+        "{stopped:?}"
+    );
+    let timed = run(slow, Duration::from_secs(2), false).await;
+    assert!(!timed.passed && timed.timed_out, "{timed:?}");
+    let expired = run("echo late", Duration::ZERO, false).await;
+    assert!(
+        expired.timed_out && expired.exit_code.is_none(),
+        "{expired:?}"
+    );
+
+    let ledger = SpawnLedger::new();
+    let sandbox = platform::detect_owned(SandboxConfig::new(project.clone()), &ledger).unwrap();
+    let script = || "echo %CARGO_NET_OFFLINE%".to_owned();
+    let shell = |extra_env| ShellSpec {
+        script: script(),
+        extra_env,
+        interactive: false,
+        cwd: Some(project.clone()),
+    };
+    let spec = |extra_env, cwd| ProcessSpec::EvalVerification {
+        script: script(),
+        extra_env,
+        cwd,
+    };
+    assert!(sandbox.prepare_shell(shell(offline())).is_ok());
+    assert!(sandbox.prepare_process(spec(offline(), root)).is_err());
+    let mut mixed = offline();
+    mixed.push(("Path".to_owned(), ".".to_owned()));
+    for bad in [
+        mixed,
+        [offline(), offline()].concat(),
+        vec![("cargo_net_offline".into(), "true".into())],
+        vec![("CARGO_NET_OFFLINE".into(), "false".into())],
+    ] {
+        assert!(sandbox.prepare_shell(shell(bad.clone())).is_err());
+        assert!(sandbox.prepare_process(spec(bad, project.clone())).is_err());
+    }
+    let launch = || {
+        sandbox
+            .prepare_process(spec(offline(), project.clone()))
+            .unwrap()
+    };
+    assert!(launch().spawn(Some(ledger.clone())).await.is_err());
+    let (_keep, stop) = tokio::sync::watch::channel(false);
+    let end = tokio::time::Instant::now() + Duration::from_secs(1);
+    assert!(
+        launch()
+            .spawn_until(Some(SpawnLedger::new()), &stop, end)
+            .await
+            .is_err()
+    );
+    assert!(ledger.children().is_empty());
 }

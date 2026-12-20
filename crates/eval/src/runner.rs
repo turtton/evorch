@@ -13,8 +13,8 @@ use recorder::storage_bridge::{OwnedStorageBridge, StorageBridge};
 use routing::EnvLookup;
 use runtime::tool_descriptions::BuiltinCatalog;
 use runtime::{
-    AgentModel, ExecutionPolicy, ModelSource, ProjectTrust, Role, RunConfig, RunStore,
-    RuntimeComposition, compose_runtime,
+    AgentModel, ModelSource, ProjectTrust, Role, RunConfig, RunStore, RuntimeComposition,
+    compose_runtime,
 };
 use sandbox::credential::CredentialStore;
 #[cfg(not(windows))]
@@ -753,7 +753,7 @@ async fn replay_once(
     };
     let verification = match &context.verify {
         Some(command) if !driver::is_cancelled(context.deps.cancel.as_ref()) => {
-            Some(verify_in(context, &workspace.project_dir, command).await)
+            Some(verify_in(context, &workspace.project_dir, command).await?)
         }
         _ => None,
     };
@@ -882,33 +882,47 @@ fn finish_in(isolation: Isolation, workspace: &Workspace) -> Result<WorkspaceRes
 }
 
 /// Run the verification command under the sandbox the replay's tools used.
-async fn verify_in(context: &Context, project: &Path, command: &str) -> Verification {
-    let sandbox: Arc<dyn Sandbox> = match context.deps.isolation {
-        Isolation::Production => {
-            match runtime::build_sandbox(
-                &ExecutionPolicy::for_role(context.thread.role),
-                project.to_path_buf(),
-            ) {
-                Ok(sandbox) => sandbox,
-                Err(error) => {
-                    return Verification::unstarted(
-                        command,
-                        format!("verification sandbox: {error}"),
-                    );
-                }
+async fn verify_in(
+    context: &Arc<Context>,
+    project: &Path,
+    command: &str,
+) -> Result<Verification, EvalError> {
+    let ledger = sandbox::SpawnLedger::new();
+    let owner = context.own_phase(ledger.clone(), None, None);
+    let sandbox = {
+        let context = context.clone();
+        let ledger = ledger.clone();
+        let project = project.to_owned();
+        tokio::task::spawn_blocking(move || match context.deps.isolation {
+            Isolation::Production => context.isolated_tools(&project, &ledger),
+            Isolation::DirectUnchecked => {
+                Ok(Arc::new(DirectSandbox::new_unchecked()) as Arc<dyn Sandbox>)
             }
-        }
-        Isolation::DirectUnchecked => Arc::new(DirectSandbox::new_unchecked()),
+        })
+        .await
     };
-    verify::run(
-        sandbox.as_ref(),
-        command,
-        project,
-        shell_environment(),
-        context.verify_timeout,
-        context.deps.cancel.as_ref(),
-    )
-    .await
+    let verification = match sandbox {
+        Ok(Ok(sandbox)) => {
+            verify::run_with_ledger(
+                sandbox.as_ref(),
+                command,
+                project,
+                shell_environment(),
+                context.verify_timeout,
+                context.deps.cancel.as_ref(),
+                Some(ledger),
+            )
+            .await
+        }
+        Ok(Err(error)) => {
+            Verification::unstarted(command, format!("verification sandbox: {error}"))
+        }
+        Err(error) => {
+            Verification::unstarted(command, format!("verification sandbox task: {error}"))
+        }
+    };
+    owner.finish().await.map_err(EvalError::Retirement)?;
+    Ok(verification)
 }
 
 /// Record the initial system and tools size this replay's own runtime composes,

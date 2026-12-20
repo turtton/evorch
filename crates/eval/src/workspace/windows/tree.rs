@@ -123,11 +123,12 @@ impl<'a> Layout<'a> {
     }
 }
 
-pub(super) fn validate_checkout(
+pub(super) fn prepare_checkout(
     git: &Git,
     dir: &Path,
     tree: &str,
     untracked: &[UntrackedEntry],
+    project: &str,
 ) -> Result<(), PrepareError> {
     let list = git.run(dir, &["ls-tree", "-rztl", tree, "--"])?;
     let mut layout = Layout::default();
@@ -169,6 +170,22 @@ pub(super) fn validate_checkout(
         }
         layout.add(&item.path, false, item.content.len() as u64)?;
     }
+    // An elevated Git process can create Administrators-owned directories.
+    // Reserve the recorded project path with the user's private descriptor
+    // before checkout. A patch can introduce the project, so do this again
+    // for the checked replacement tree. Never invent a missing directory.
+    let mut path = dir.to_owned();
+    let mut parents = Vec::new();
+    for (end, _) in project.match_indices('/') {
+        let prefix = &project[..end];
+        if layout.names.get(&prefix.to_uppercase()) != Some(&(prefix, true)) {
+            break;
+        }
+        git.check()?;
+        path.push(prefix.rsplit('/').next().unwrap());
+        windows_security::ensure_private(&path)?;
+        parents.push(windows_security::open_private(&path)?);
+    }
     Ok(())
 }
 
@@ -208,7 +225,13 @@ impl Preparation<'_> {
             )
             .map_err(PrepareError::Apply)?;
         let tree = self.write_tree(&patch)?;
-        validate_checkout(&self.git, &self.toplevel, &tree, &self.snapshot.untracked)?;
+        prepare_checkout(
+            &self.git,
+            &self.toplevel,
+            &tree,
+            &self.snapshot.untracked,
+            &self.snapshot.repo_prefix,
+        )?;
         // Materialize only the checked tree. The primary index stays at HEAD.
         let checkout = self.index("restore.index")?;
         self.git.input(

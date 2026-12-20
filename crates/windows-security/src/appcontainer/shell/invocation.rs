@@ -24,6 +24,7 @@ pub struct Invocation {
     first: Command,
     tail: Vec<Command>,
     edit_data: bool,
+    cargo_offline: bool,
 }
 
 // Scripts and checker prompts can contain private data.
@@ -111,6 +112,7 @@ impl Invocation {
                 first: Command::parse(script, false)?,
                 tail: Vec::new(),
                 edit_data: false,
+                cargo_offline: false,
             });
         }
         let producer = producer.trim_matches([' ', '\t']);
@@ -133,7 +135,15 @@ impl Invocation {
             first,
             tail,
             edit_data: false,
+            cargo_offline: false,
         })
+    }
+
+    /// The only extra setting admitted to the isolated environment.
+    pub fn replay(script: String) -> io::Result<Self> {
+        let mut invocation = Self::parse(script)?;
+        invocation.cargo_offline = true;
+        Ok(invocation)
     }
 
     pub fn verifier(plan: Arc<Verifier>) -> Self {
@@ -141,6 +151,7 @@ impl Invocation {
             first: Command(Kind::Verifier(plan)),
             tail: Vec::new(),
             edit_data: false,
+            cargo_offline: false,
         }
     }
 
@@ -156,6 +167,7 @@ impl Invocation {
             }),
             tail: Vec::new(),
             edit_data: false,
+            cargo_offline: false,
         }
     }
 
@@ -191,6 +203,7 @@ impl Invocation {
             }),
             tail: Vec::new(),
             edit_data: false,
+            cargo_offline: false,
         })
     }
 
@@ -206,6 +219,7 @@ impl Invocation {
             }),
             tail: Vec::new(),
             edit_data: false,
+            cargo_offline: false,
         }
     }
 
@@ -220,6 +234,7 @@ impl Invocation {
             first: Command(Kind::Git(git::Operation::Diff(path))),
             tail: Vec::new(),
             edit_data: false,
+            cargo_offline: false,
         }
     }
 
@@ -230,6 +245,7 @@ impl Invocation {
             first: Command(Kind::Git(git::Operation::Measure(baseline))),
             tail: Vec::new(),
             edit_data: false,
+            cargo_offline: false,
         }
     }
 
@@ -281,7 +297,8 @@ impl Invocation {
             cwd,
             image,
             edit_data: self.edit_data,
-            nested: expected.is_some()
+            nested: self.cargo_offline
+                || expected.is_some()
                 || matches!(self.first.0, Kind::Git(_))
                 || self.uses_search(),
             scope: match &self.first.0 {
@@ -305,6 +322,7 @@ impl Invocation {
         workspace: (u64, u64),
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Pinned> {
+        stage.cargo_offline = self.cargo_offline;
         Ok(Pinned {
             verifier: matches!(self.first.0, Kind::Verifier(_)),
             first: self.first.pin(stage, workspace, 0, check)?,

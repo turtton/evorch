@@ -41,6 +41,24 @@ fn main() {
         return benchmark_fixture(&args[1..]);
     }
     #[cfg(windows)]
+    if args == ["--replay-fixture"] {
+        assert_eq!(std::env::var("CARGO_NET_OFFLINE").as_deref(), Ok("true"));
+        assert!(std::env::var_os("EVORCH_TEST_CHECKER").is_none());
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string("answer.txt").unwrap(), "done");
+        assert!(std::fs::write("answer.txt", "changed").is_err());
+        assert!(std::fs::write("new.txt", "new").is_err());
+        std::io::stdout()
+            .write_all(&vec![b'x'; 256 * 1024])
+            .unwrap();
+        std::io::stderr()
+            .write_all(&vec![b'y'; 256 * 1024])
+            .unwrap();
+        println!("output-end");
+        eprintln!("error-end");
+        return;
+    }
+    #[cfg(windows)]
     if args == ["--hold-shell"] {
         std::thread::sleep(std::time::Duration::from_secs(90));
         panic!("the cancelled benchmark should have retired this command");

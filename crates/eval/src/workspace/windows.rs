@@ -186,7 +186,13 @@ impl<'a> Preparation<'a> {
         } else {
             &[]
         };
-        tree::validate_checkout(git, &self.toplevel, head, additions)?;
+        tree::prepare_checkout(
+            git,
+            &self.toplevel,
+            head,
+            additions,
+            &self.snapshot.repo_prefix,
+        )?;
         windows_security::create_private(origin)?;
         let bare = Directory::pin(origin)?;
         git.run(
@@ -222,8 +228,11 @@ impl<'a> Preparation<'a> {
         if prefix.is_empty() {
             return Ok(self.toplevel.clone());
         }
-        let project = self.toplevel.join(prefix.trim_end_matches('/'));
+        let mut project = self.toplevel.clone();
+        // Join validated components individually even under a verbatim path.
+        project.extend(prefix.trim_end_matches('/').split('/'));
         let pin = Directory::pin(&project)?;
+        relative::verify_private_directory(pin.handle())?;
         if !self.checkout.contains_directory(&pin)? || pin.path() != project {
             return Err(invalid("the recorded project does not match the checkout").into());
         }

@@ -47,6 +47,13 @@ impl VideoCommand {
 
 pub enum ProcessSpec {
     LanguageServer(CommandSpec),
+    /// A non-interactive command in the final replay workspace. The Windows
+    /// backend supplies a read-only snapshot and never publishes edits.
+    EvalVerification {
+        script: String,
+        cwd: PathBuf,
+        extra_env: Vec<(String, String)>,
+    },
     Video {
         command: VideoCommand,
         label: String,
@@ -78,6 +85,29 @@ impl ProcessSpec {
                 kind: ChildKind::SandboxSession,
                 label: "language-server".into(),
             })),
+            #[cfg(not(windows))]
+            Self::EvalVerification {
+                script,
+                cwd,
+                extra_env,
+            } => {
+                let command = sandbox.wrap(CommandSpec {
+                    program: "sh".to_owned(),
+                    args: vec!["-c".to_owned(), script],
+                    cwd: Some(cwd),
+                    extra_env,
+                })?;
+                Ok(ProcessLaunch(Backend::Command {
+                    command,
+                    stdin: Stdio::null(),
+                    kind: ChildKind::SandboxSession,
+                    label: "verify".to_owned(),
+                }))
+            }
+            #[cfg(windows)]
+            Self::EvalVerification { .. } => Err(SandboxError::Unavailable {
+                detail: "Replay verification requires Windows isolation".into(),
+            }),
             Self::Video { command, label } => {
                 let (program, args, input) = command.parts();
                 let command = sandbox.wrap(CommandSpec {

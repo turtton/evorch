@@ -187,6 +187,7 @@ jobs:
                              'incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_verifier',
                              'failed_nonselected_delegate_poison_survives_parent_recovery_and_selected_success',
                              'native_replays_exclude_future_objects_and_preserve_the_source',
+                             'native_verification_preserves_tails_and_retires_before_reuse',
                              'native_preparation_rejects_redirects_and_aliases_before_checkout',
                              'native_preparation_validates_patched_tree_before_materialization',
                              'artifacts_are_atomic_and_confined_to_the_selected_directory') {

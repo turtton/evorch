@@ -99,6 +99,17 @@ impl PipeChild {
         Err(failure)
     }
 
+    /// Observe exit while draining output. Unix keeps the group leader
+    /// unreaped so a later kill cannot hit a reused process group. A Windows
+    /// Job has stable identity and the owner caches its final status.
+    pub async fn exited(&mut self) -> io::Result<()> {
+        match self {
+            Self::Command(child) => child.exited().await,
+            #[cfg(windows)]
+            Self::Isolated(child) => child.wait().await.map(|_| ()),
+        }
+    }
+
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         match self {
             Self::Command(child) => child.wait().await,

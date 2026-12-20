@@ -23,6 +23,7 @@ pub(super) struct Stage {
     pub roots: Roots,
     pub package: Package,
     pub cpu: Option<crate::job::CpuQuota>,
+    pub cargo_offline: bool,
     /// Identity of the one explicitly selected executable copy, if any.
     pub selected_image: Option<(u64, u64)>,
     /// Retain the exact imported directory, which may be nested beside loader images.
@@ -74,6 +75,7 @@ impl Stage {
             package,
             snapshot: work,
             cpu: None,
+            cargo_offline: false,
             selected_image: None,
             edits: None,
             _pins: pins,

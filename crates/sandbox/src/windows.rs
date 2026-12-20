@@ -48,6 +48,7 @@ pub struct IsolatedProcess {
 pub(crate) enum Purpose {
     GitDiff,
     EvalMeasurement,
+    EvalVerification,
     Video(String),
     LanguageServer,
     Shell(Option<crate::ShellCpuPlacement>),
@@ -56,11 +57,15 @@ pub(crate) enum Purpose {
 }
 
 impl Purpose {
+    fn is_replay(&self) -> bool {
+        matches!(self, Self::EvalMeasurement | Self::EvalVerification)
+    }
+
     fn kind(&self) -> crate::ChildKind {
         match self {
             Self::GitDiff | Self::EvalMeasurement => crate::ChildKind::Other,
             Self::Shell(_) | Self::Verifier => crate::ChildKind::ShellJob,
-            Self::Checker | Self::LanguageServer | Self::Video(_) => {
+            Self::Checker | Self::LanguageServer | Self::Video(_) | Self::EvalVerification => {
                 crate::ChildKind::SandboxSession
             }
         }
@@ -69,6 +74,7 @@ impl Purpose {
         match self {
             Self::GitDiff => "git-diff",
             Self::EvalMeasurement => "eval-measurement",
+            Self::EvalVerification => "eval-verification",
             Self::Shell(_) => "isolated-shell",
             Self::Verifier => "benchmark-verifier",
             Self::Checker => "comment-checker",
@@ -79,7 +85,11 @@ impl Purpose {
     pub(crate) fn closed_stdin(&self) -> bool {
         matches!(
             self,
-            Self::Video(_) | Self::GitDiff | Self::EvalMeasurement | Self::Verifier
+            Self::Video(_)
+                | Self::GitDiff
+                | Self::EvalMeasurement
+                | Self::EvalVerification
+                | Self::Verifier
         )
     }
 }
@@ -169,6 +179,31 @@ impl Workspace {
     }
 }
 
+// Convert the one replay setting to a typed flag. Never append arbitrary
+// names or values to the private environment, including case variants.
+fn cargo_offline(env: &[(String, String)]) -> bool {
+    matches!(env, [(key, value)] if key=="CARGO_NET_OFFLINE" && value=="true")
+}
+
+fn parse_shell(
+    script: String,
+    env: &[(String, String)],
+) -> Result<windows_security::appcontainer::Invocation, SandboxError> {
+    use windows_security::appcontainer::Invocation;
+    let invocation = if env.is_empty() {
+        Invocation::parse(script)
+    } else if cargo_offline(env) {
+        Invocation::replay(script)
+    } else {
+        return Err(unavailable(
+            "Isolated Windows commands require a private environment",
+        ));
+    };
+    invocation.map_err(|error| SandboxError::InvalidSpec {
+        detail: error.to_string(),
+    })
+}
+
 impl Sandbox for WindowsSandbox {
     fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, SandboxError> {
         Err(unavailable(
@@ -218,19 +253,22 @@ impl Sandbox for WindowsSandbox {
                     prompt,
                 ),
             ),
-            ProcessSpec::EvalMeasurement(baseline) => {
-                if self.ledger.is_none()
-                    || workspace.configured.as_os_str() != workspace.root.as_os_str()
-                {
+            ProcessSpec::EvalVerification {
+                script,
+                cwd,
+                extra_env,
+            } => {
+                if cwd.as_os_str() != workspace.root.as_os_str() || !cargo_offline(&extra_env) {
                     return Err(unavailable(
-                        "Replay measurement requires a canonical workspace and process owner",
+                        "Replay verification requires the offline project root",
                     ));
                 }
-                (
-                    Purpose::EvalMeasurement,
-                    windows_security::appcontainer::Invocation::measure_replay(baseline),
-                )
+                (Purpose::EvalVerification, parse_shell(script, &extra_env)?)
             }
+            ProcessSpec::EvalMeasurement(baseline) => (
+                Purpose::EvalMeasurement,
+                windows_security::appcontainer::Invocation::measure_replay(baseline),
+            ),
             ProcessSpec::GitDiff { cwd, path } => {
                 use windows_security::appcontainer::Invocation;
                 let relative = if cwd.is_absolute() {
@@ -244,6 +282,14 @@ impl Sandbox for WindowsSandbox {
                 (Purpose::GitDiff, Invocation::git_diff(path))
             }
         };
+        if purpose.is_replay()
+            && (self.ledger.is_none()
+                || workspace.configured.as_os_str() != workspace.root.as_os_str())
+        {
+            return Err(unavailable(
+                "Replay processes require a canonical workspace and process owner",
+            ));
+        }
         Ok(ProcessLaunch::isolated(IsolatedProcess {
             purpose,
             workspace: workspace.clone(),
@@ -266,17 +312,7 @@ impl Sandbox for WindowsSandbox {
     }
 
     fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
-        if !spec.extra_env.is_empty() {
-            return Err(unavailable(
-                "Isolated Windows commands require a private environment",
-            ));
-        }
-        let command =
-            windows_security::appcontainer::Invocation::parse(spec.script).map_err(|error| {
-                SandboxError::InvalidSpec {
-                    detail: error.to_string(),
-                }
-            })?;
+        let command = parse_shell(spec.script, &spec.extra_env)?;
         let workspace = self
             .workspace
             .as_ref()
