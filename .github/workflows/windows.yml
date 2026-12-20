@@ -72,21 +72,27 @@ jobs:
       # passing libtest flags to the CLI-style Core handoff test executable.
       - run: cargo test --locked -p windows-security -- --show-output
         if: ${{ !cancelled() }}
-      # Keep the GUI test build off the critical path for the desktop artifact.
-      # Its dev dependencies differ from those of the packaged workbench.
-      - name: Test shared workbench screens and named pipe data channels
+      # Resolve the two test suites together so Cargo shares their dev
+      # dependencies. Keep the packaged desktop on its own critical path.
+      - name: Test shared workbench screens, data channels and host services
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          $flags = @('--locked')
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $flags += '--release' }
-          cargo test @flags -p gui --lib -- core_client::connection::data:: core_client::update:: core_client::clean_stop:: theme::fonts::
-      - name: Test shared issue reporting, renderer lookup and private ownership roots
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          cargo test --locked -p workbench-host --lib -- issue_submission:: areas::browser::renderer::installation_tests:: fresh_state_root_is_private_and_ready_without_owner_artifacts | Tee-Object -Variable lines
-          if ($LASTEXITCODE) { throw 'Workbench tests failed' }
+          $gui = @('core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::', 'theme::fonts::')
+          $hostTests = @('issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts')
+          $guiExit = 0
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            cargo test --locked --release -p gui --lib -- @gui | Tee-Object -Variable screens
+            $guiExit = $LASTEXITCODE
+            cargo test --locked -p workbench-host --lib -- @hostTests | Tee-Object -Variable services
+            $lines = @($screens) + @($services)
+          } else {
+            cargo test --locked --no-fail-fast -p gui -p workbench-host --lib -- @gui @hostTests | Tee-Object -Variable lines
+          }
+          if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
+          if (-not ($lines -match 'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body .* ok')) {
+            throw 'The GUI data channel test did not run'
+          }
           if (-not ($lines -match 'a_closed_fence_reports_create_not_started_before_looking_up_gh .* ok')) {
             throw 'The issue submission admission test did not run'
           }
