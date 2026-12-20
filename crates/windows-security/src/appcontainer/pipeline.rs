@@ -1,23 +1,23 @@
-//! Exercise the production two-process supervisor with fixed programs.
-//! Neither process is authorized to launch the other.
+//! Exercise the production supervisor with fixed programs. Each stage
+//! is an independent primary with child creation disabled.
 use super::*;
 use crate::job::{JobSession, Pipes};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 
-struct Pair {
+struct Pipeline {
     owner: JobSession,
     pipes: Pipes,
-    producer: OwnedHandle,
-    consumer: OwnedHandle,
+    leaders: Vec<OwnedHandle>,
 }
-impl Pair {
-    fn new(stage: &Stage, a: Program<'_>, b: Program<'_>) -> Self {
+impl Pipeline {
+    fn new<const N: usize>(stage: &Stage, a: Program<'_>, tail: [Program<'_>; N]) -> Self {
         let mut owner = JobSession::default();
-        let mut handles = None;
+        let mut leaders = Vec::new();
         let pipes = owner
             .start_pipeline(
                 |input, output, error| Suspended::create(stage, a, input, output, error),
-                |input, output, error, job| {
+                tail.into_iter(),
+                |b, input, output, error, job| {
                     Suspended::in_job(
                         stage,
                         b,
@@ -28,31 +28,33 @@ impl Pair {
                         process::Children::Restricted,
                     )
                 },
-                |producer, consumer| {
-                    producer.verify(stage)?;
-                    consumer.verify(stage)?;
-                    let mut member = 0;
-                    // SAFETY: both handles refer to the live, suspended launches above.
-                    let ok = unsafe {
-                        IsProcessInJob(
-                            consumer.process.as_raw_handle(),
-                            producer.job.as_raw_handle(),
-                            &mut member,
-                        )
-                    };
-                    assert_ne!(ok, 0);
-                    assert_ne!(member, 0);
-                    handles = Some((producer.process.try_clone()?, consumer.process.try_clone()?));
+                |producer, consumers| {
+                    assert_eq!(consumers.len(), N);
+                    let owner = producer.verify(stage)?;
+                    leaders.push(producer.process.try_clone()?);
+                    for consumer in consumers {
+                        assert_eq!(consumer.verify(stage)?.is_some(), owner.is_some());
+                        let mut member = 0;
+                        // SAFETY: both handles refer to the live, suspended launches above.
+                        let ok = unsafe {
+                            IsProcessInJob(
+                                consumer.process.as_raw_handle(),
+                                producer.job.as_raw_handle(),
+                                &mut member,
+                            )
+                        };
+                        assert_ne!(ok, 0);
+                        assert_ne!(member, 0);
+                        leaders.push(consumer.process.try_clone()?);
+                    }
                     Ok(())
                 },
             )
             .unwrap();
-        let (producer, consumer) = handles.unwrap();
         Self {
             owner,
             pipes,
-            producer,
-            consumer,
+            leaders,
         }
     }
 
@@ -71,8 +73,7 @@ impl Pair {
         let result = self.owner.wait(Duration::from_secs(15));
         self.owner.finish().unwrap();
         assert!(self.pipes.group.leader().is_none());
-        require_gone(&self.producer);
-        require_gone(&self.consumer);
+        self.leaders.iter().for_each(require_gone);
         let out = output.join().unwrap();
         let err = error.join().unwrap();
         (result.unwrap(), out, err)
@@ -90,10 +91,10 @@ fn both_ends_of_the_pipeline_are_independent_restricted_primaries() {
         let stage = fixture_with(&root.path().join("job"), profile.id);
         let fixture = fixture::install(&stage, mode, &[]);
         let shell = Shell::installed().unwrap();
-        let (code, out, err) = Pair::new(
+        let (code, out, err) = Pipeline::new(
             &stage,
             Program::Script(&shell, script.as_ref()),
-            Program::Fixture(&fixture),
+            [Program::Fixture(&fixture)],
         )
         .run();
         let text = String::from_utf8_lossy(&out);
@@ -133,10 +134,11 @@ fn partial_launch_never_releases_a_suspended_producer() {
             retained = Some((producer.process.try_clone()?, producer.job.try_clone()?));
             Ok(producer)
         },
-        |input, output, error, job| {
+        ["echo first", "bad\0argument"].into_iter(),
+        |script, input, output, error, job| {
             Suspended::in_job(
                 &stage,
-                Program::Script(&shell, "bad\0argument".as_ref()),
+                Program::Script(&shell, script.as_ref()),
                 input,
                 output,
                 error,
@@ -158,16 +160,16 @@ fn partial_launch_never_releases_a_suspended_producer() {
 
 #[test]
 fn failed_resume_keeps_cleanup_proof_only_when_the_consumer_ran() {
-    for fail_at in [1, 2] {
+    for fail_at in 1..=4 {
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::new().unwrap();
         let stage = fixture_with(&root.path().join("job"), profile.id);
         let shell = Shell::installed().unwrap();
         let script = r#"echo unapproved>"%EVORCH_SCRATCH%\marker""#;
-        let mut pair = Pair::new(
+        let mut pair = Pipeline::new(
             &stage,
             Program::Script(&shell, script.as_ref()),
-            Program::Script(&shell, "set /p answer=".as_ref()),
+            std::array::from_fn::<_, 3, _>(|_| Program::Script(&shell, "set /p answer=".as_ref())),
         );
         let mut calls = 0;
         let failed = pair.owner.resume_with(|| {
@@ -180,12 +182,11 @@ fn failed_resume_keeps_cleanup_proof_only_when_the_consumer_ran() {
         });
         assert!(matches!(failed,Err(e) if e.kind()==io::ErrorKind::Interrupted));
         assert_eq!(calls, fail_at);
-        assert_eq!(pair.owner.resumed(), fail_at == 2);
+        assert_eq!(pair.owner.resumed(), fail_at > 1);
         assert!(pair.owner.resume().is_err());
         assert!(pair.owner.wait(Duration::ZERO).is_err());
         pair.owner.finish().unwrap();
-        require_gone(&pair.producer);
-        require_gone(&pair.consumer);
+        pair.leaders.iter().for_each(require_gone);
         assert!(pair.pipes.group.leader().is_none());
         assert!(!stage.scratch.join("marker").try_exists().unwrap());
         drop((pair, stage));
@@ -211,13 +212,58 @@ fn early_consumer_exit_does_not_leave_a_blocked_producer() {
     let shell = Shell::installed().unwrap();
     // The consumer never reads. A stray copy of the read end would leave
     // the producer waiting indefinitely once the buffer was full.
-    let (code, _, _) = Pair::new(
+    let (code, _, _) = Pipeline::new(
         &stage,
         Program::Script(&shell, "type bulk.txt".as_ref()),
-        Program::Script(&shell, "exit 3".as_ref()),
+        [Program::Script(&shell, "exit 3".as_ref())],
     )
     .run();
     assert_ne!(code, 0);
+    drop(stage);
+    profile.close().unwrap();
+    root.close().unwrap();
+}
+
+#[test]
+fn a_blocked_middle_stage_terminates_with_its_job() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::new().unwrap();
+    let stage = fixture_with(&root.path().join("job"), profile.id);
+    let shell = Shell::installed().unwrap();
+    let mut chain = Pipeline::new(
+        &stage,
+        Program::Script(&shell, "set /p producer=".as_ref()),
+        [
+            Program::Script(&shell, "set /p middle=".as_ref()),
+            Program::Script(&shell, "set /p last=".as_ref()),
+        ],
+    );
+    chain.owner.resume().unwrap();
+    assert!(
+        matches!(chain.owner.wait(Duration::from_millis(100)),Err(e) if e.kind()==io::ErrorKind::TimedOut)
+    );
+    chain.pipes.group.terminate();
+    chain.owner.finish().unwrap();
+    chain.leaders.iter().for_each(require_gone);
+    assert!(chain.pipes.group.leader().is_none());
+    drop((chain, stage));
+    profile.close().unwrap();
+    root.close().unwrap();
+}
+
+#[test]
+fn a_failing_middle_stage_reports_the_first_nonzero_status() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::new().unwrap();
+    let stage = fixture_with(&root.path().join("job"), profile.id);
+    let shell = Shell::installed().unwrap();
+    let (status, _, _) = Pipeline::new(
+        &stage,
+        Program::Script(&shell, "exit 0".as_ref()),
+        ["exit 3", "exit 4", "exit 0"].map(|script| Program::Script(&shell, script.as_ref())),
+    )
+    .run();
+    assert_eq!(status, 3);
     drop(stage);
     profile.close().unwrap();
     root.close().unwrap();

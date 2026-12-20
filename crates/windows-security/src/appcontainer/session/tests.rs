@@ -317,7 +317,7 @@ fn bare_directory_listing_prints_literal_names_once_without_expansion() {
 }
 
 #[test]
-fn one_pipeline_reports_an_error_in_either_stage_and_closes_both_input_ends() {
+fn a_pipeline_reports_an_error_in_any_stage_and_closes_all_input_ends() {
     let f = Fixture::new();
     fs::write(
         f.project.join("日本語/rows.txt"),
@@ -328,6 +328,11 @@ fn one_pipeline_reports_an_error_in_either_stage_and_closes_both_input_ends() {
         ("type rows.txt | findstr /i BETA", "beta"),
         ("findstr /v beta rows.txt | sort", "alpha\r\nzebra"),
         ("dir /b | findstr /i rows", "rows.txt"),
+        ("type rows.txt | findstr /v beta | sort", "alpha\r\nzebra"),
+        (
+            "type rows.txt | findstr /v beta | sort | findstr /i ALPHA",
+            "alpha",
+        ),
     ] {
         let (code, text) = utility(&f, command);
         assert_eq!(code, 0, "{command}: {text}");
@@ -335,11 +340,20 @@ fn one_pipeline_reports_an_error_in_either_stage_and_closes_both_input_ends() {
     }
     // SORT succeeds with an empty stream, but the missing input is an
     // upstream error. A downstream no-match is also a nonzero exit.
-    for command in ["type missing.txt | sort", "type rows.txt | findstr missing"] {
+    for command in [
+        "type missing.txt | sort",
+        "type rows.txt | findstr missing",
+        "type rows.txt | findstr missing | sort",
+    ] {
         let (code, text) = utility(&f, command);
         assert_ne!(code, 0, "{command}: {text}");
     }
-    let mut session = f.prepare("findstr data | sort", &mut || Ok(())).unwrap();
+    let mut session = f
+        .prepare(
+            "findstr data | sort | findstr /v missing | sort",
+            &mut || Ok(()),
+        )
+        .unwrap();
     let pipes = session.start().unwrap();
     let leader = pipes.group.leader().unwrap();
     session.resume().unwrap();
@@ -358,54 +372,57 @@ fn intermediate_output_larger_than_the_pipe_buffer_is_drained_while_running() {
     let f = Fixture::new();
     let input = "kept\r\nremoved\r\n".repeat(16384);
     fs::write(f.project.join("日本語/rows.txt"), input).unwrap();
-    let before = std::time::Instant::now();
-    let mut session = f
-        .prepare("type rows.txt | findstr kept", &mut || Ok(()))
-        .unwrap();
-    let staged = before.elapsed();
-    let Pipes {
-        input,
-        output,
-        error,
-        group,
-    } = session.start().unwrap();
-    let started = before.elapsed();
-    drop(input);
-    let drain = |pipe: io::PipeReader| {
-        thread::spawn(move || {
-            let mut data = Vec::new();
-            pipe.take(512 * 1024).read_to_end(&mut data).unwrap();
-            data
-        })
-    };
-    let stdout = drain(output);
-    let stderr = drain(error);
-    session.resume().unwrap();
-    let code = session.wait(Duration::from_secs(30));
-    let exited = before.elapsed();
-    session.retire().unwrap().cleanup.unwrap();
-    eprintln!(
-        "LPAC pipeline stage {staged:?}, start {:?}, run {:?}, retire {:?}",
-        started - staged,
-        exited - started,
-        before.elapsed() - exited
-    );
-    assert!(group.leader().is_none());
-    let out = stdout.join().unwrap();
-    let err = stderr.join().unwrap();
-    assert_eq!(
-        code.unwrap(),
-        0,
-        "{}",
-        String::from_utf8_lossy(&err[..err.len().min(512)])
-    );
-    assert!(err.is_empty());
-    assert!(
-        out == "kept\r\n".repeat(16384).as_bytes(),
-        "{} output bytes",
-        out.len()
-    );
-    f.clean();
+    for command in [
+        "type rows.txt | findstr kept",
+        "type rows.txt | findstr kept | findstr /v removed | findstr /i KEPT",
+    ] {
+        let before = std::time::Instant::now();
+        let mut session = f.prepare(command, &mut || Ok(())).unwrap();
+        let staged = before.elapsed();
+        let Pipes {
+            input,
+            output,
+            error,
+            group,
+        } = session.start().unwrap();
+        let started = before.elapsed();
+        drop(input);
+        let drain = |pipe: io::PipeReader| {
+            thread::spawn(move || {
+                let mut data = Vec::new();
+                pipe.take(512 * 1024).read_to_end(&mut data).unwrap();
+                data
+            })
+        };
+        let stdout = drain(output);
+        let stderr = drain(error);
+        session.resume().unwrap();
+        let code = session.wait(Duration::from_secs(30));
+        let exited = before.elapsed();
+        session.retire().unwrap().cleanup.unwrap();
+        eprintln!(
+            "LPAC pipeline {command}: stage {staged:?}, start {:?}, run {:?}, retire {:?}",
+            started - staged,
+            exited - started,
+            before.elapsed() - exited
+        );
+        assert!(group.leader().is_none());
+        let out = stdout.join().unwrap();
+        let err = stderr.join().unwrap();
+        assert_eq!(
+            code.unwrap(),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err[..err.len().min(512)])
+        );
+        assert!(err.is_empty());
+        assert!(
+            out == "kept\r\n".repeat(16384).as_bytes(),
+            "{} output bytes",
+            out.len()
+        );
+        f.clean();
+    }
 }
 
 #[test]

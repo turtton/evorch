@@ -300,23 +300,30 @@ impl Launch {
         };
         *entry = admission.register_pty_group(kind, Some(label), streams.group());
         self.check()?;
-        // Linearize cancellation against resuming the verified Job. The
-        // watch guard never covers filesystem work or a wait for the child.
-        let cancelled = self.cancel.borrow();
-        if *cancelled || self.done.is_closed() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        if self.deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        match session {
-            Running::Isolated(active) => active.session.resume()?,
-            Running::Host(ChildKind::IssueSubmission, host) => {
-                host.resume().map_err(io::Error::other)?
+        // Linearize cancellation with each ResumeThread, never with disk
+        // access or a wait for a child. The admission covers every stage.
+        let authorize = || {
+            self.check()?;
+            let cancelled = self.cancel.borrow();
+            if *cancelled || self.done.is_closed() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
-            Running::Host(_, host) => host.resume()?,
+            if self.deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(cancelled)
+        };
+        match session {
+            Running::Isolated(active) => active.session.resume_with(authorize)?,
+            Running::Host(kind, host) => {
+                let _guard = authorize()?;
+                if *kind == ChildKind::IssueSubmission {
+                    host.resume().map_err(io::Error::other)?
+                } else {
+                    host.resume()?
+                }
+            }
         }
-        drop(cancelled);
         drop(admission);
         self.ready
             .take()

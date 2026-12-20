@@ -76,7 +76,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             0,
             "call-4",
             "shell",
-            [r#"{"command":"type marker.txt | findstr stable"}"#],
+            [r#"{"command":"type marker.txt | findstr stable | sort | findstr /i STABLE"}"#],
         ),
         ScriptedResponse::tool_call(
             "resp-5",

@@ -1,4 +1,4 @@
-//! Parse a single command or a two-stage pipeline. A shell command is
+//! Parse a single command or a bounded pipeline. A shell command is
 //! never built from a program's output or from the parsed arguments.
 use super::{
     super::{process::Program, snapshot::Layout},
@@ -15,7 +15,7 @@ pub enum MediaTool {
 /// the system directory by the blocking launch owner.
 pub struct Invocation {
     first: Command,
-    last: Option<Box<Command>>,
+    tail: Vec<Command>,
 }
 
 // Scripts and checker prompts can contain private data.
@@ -29,7 +29,7 @@ struct Command(Kind);
 
 pub(in crate::appcontainer) struct Pinned {
     pub first: Stage,
-    pub last: Option<Stage>,
+    pub tail: Vec<Stage>,
 }
 
 pub(in crate::appcontainer) struct Stage {
@@ -77,7 +77,7 @@ enum Kind {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected a simple command or supported two-stage pipeline with whole, literal arguments",
+        "expected a simple command or pipeline of up to four commands with whole, literal arguments",
     )
 }
 
@@ -90,14 +90,14 @@ impl Invocation {
         {
             return Err(invalid());
         }
-        let Some((producer, consumer)) = split_pipeline(text)? else {
+        let (producer, consumers) = split_pipeline(text)?;
+        if consumers.is_empty() {
             return Ok(Self {
                 first: Command::parse(script)?,
-                last: None,
+                tail: Vec::new(),
             });
-        };
+        }
         let producer = producer.trim_matches([' ', '\t']);
-        let consumer = consumer.trim_matches([' ', '\t']);
         let first = Command::parse(producer.to_owned())?;
         if matches!(first.0, Kind::Script(_)) {
             let (name, args) = split_name(producer);
@@ -109,34 +109,11 @@ impl Invocation {
             }
             literal_arguments(args)?;
         }
-        let last = Command::parse(consumer.to_owned())?;
-        match &last.0 {
-            Kind::Utility {
-                image: "sort.exe",
-                args,
-            } if args.is_empty() => {}
-            // This stage reads the preceding command's bytes, never a
-            // file chosen by expanding a shell parameter.
-            Kind::Utility {
-                image: "findstr.exe",
-                args,
-            } if args.split_last().is_some_and(|(pattern, switches)| {
-                let pattern = pattern.to_string_lossy();
-                !pattern.is_empty()
-                    && !pattern.starts_with('/')
-                    && switches.iter().all(|value| {
-                        matches!(
-                            value.to_string_lossy().to_ascii_lowercase().as_str(),
-                            "/i" | "/n" | "/l" | "/v" | "/r" | "/x"
-                        )
-                    })
-            }) => {}
-            _ => return Err(invalid()),
-        }
-        Ok(Self {
-            first,
-            last: Some(Box::new(last)),
-        })
+        let tail = consumers
+            .into_iter()
+            .map(Command::consumer)
+            .collect::<io::Result<_>>()?;
+        Ok(Self { first, tail })
     }
 
     /// A trusted user-configured checker receives only the fixed protocol
@@ -149,7 +126,7 @@ impl Invocation {
                 forbidden,
                 args: vec!["check".into(), "--prompt".into(), prompt.into()],
             }),
-            last: None,
+            tail: Vec::new(),
         }
     }
 
@@ -183,7 +160,7 @@ impl Invocation {
                 forbidden: Arc::from([]),
                 args: args.into_iter().map(Into::into).collect(),
             }),
-            last: None,
+            tail: Vec::new(),
         })
     }
 
@@ -197,14 +174,14 @@ impl Invocation {
                 args: args.into_iter().map(Into::into).collect(),
                 input,
             }),
-            last: None,
+            tail: Vec::new(),
         }
     }
 
     pub fn git_diff(path: Option<String>) -> Self {
         Self {
             first: Command(Kind::GitDiff(path)),
-            last: None,
+            tail: Vec::new(),
         }
     }
 
@@ -227,10 +204,14 @@ impl Invocation {
     ) -> io::Result<Pinned> {
         Ok(Pinned {
             first: self.first.pin(stage, workspace, check)?,
-            last: self
-                .last
-                .map(|last| last.pin(stage, workspace, check))
-                .transpose()?,
+            tail: self
+                .tail
+                .into_iter()
+                .map(|command| {
+                    check()?;
+                    command.pin(stage, workspace, check)
+                })
+                .collect::<io::Result<_>>()?,
         })
     }
 }
@@ -239,13 +220,15 @@ fn split_name(text: &str) -> (&str, &str) {
     text.split_at(text.find([' ', '\t']).unwrap_or(text.len()))
 }
 
-/// Recognize one unquoted pipe. Standalone builtin commands keep their
-/// quoted or escaped bars and conditional OR semantics. They still run
-/// only in the child-restricted interpreter.
-fn split_pipeline(text: &str) -> io::Result<Option<(&str, &str)>> {
+/// Split only unquoted pipe operators. A standalone command retains
+/// its original spelling, including escapes and conditional OR.
+fn split_pipeline(text: &str) -> io::Result<(&str, Vec<&str>)> {
+    use crate::job::JobSession;
     let mut chars = text.char_indices().peekable();
     let mut quoted = false;
-    let mut pipe = None;
+    let mut first = None;
+    let mut tail = Vec::new();
+    let mut start = 0;
     while let Some((index, ch)) = chars.next() {
         match ch {
             '"' => quoted = !quoted,
@@ -256,25 +239,64 @@ fn split_pipeline(text: &str) -> io::Result<Option<(&str, &str)>> {
                 if chars.next_if(|(_, next)| *next == '|').is_some() {
                     continue;
                 }
-                if pipe.replace(index).is_some() {
+                let part = text[start..index].trim_matches([' ', '\t']);
+                if part.is_empty() {
                     return Err(invalid());
                 }
+                if first.is_none() {
+                    first = Some(part);
+                } else {
+                    // Leave room for both the producer and the final stage.
+                    if tail.len() + 2 >= JobSession::MAX_PIPELINE_STAGES {
+                        return Err(invalid());
+                    }
+                    tail.push(part);
+                }
+                start = index + 1;
             }
             _ => (),
         }
     }
-    match pipe {
-        Some(at)
-            if quoted || text.contains("||") || at == 0 || text[at + 1..].trim().is_empty() =>
-        {
-            Err(invalid())
-        }
-        Some(at) => Ok(Some((&text[..at], &text[at + 1..]))),
-        None => Ok(None),
+    let Some(first) = first else {
+        return Ok((text, tail));
+    };
+    let last = text[start..].trim_matches([' ', '\t']);
+    if quoted || text.contains("||") || last.is_empty() {
+        return Err(invalid());
     }
+    tail.push(last);
+    Ok((first, tail))
 }
 
 impl Command {
+    fn consumer(consumer: &str) -> io::Result<Self> {
+        let stage = Self::parse(consumer.to_owned())?;
+        match &stage.0 {
+            Kind::Utility {
+                image: "sort.exe",
+                args,
+            } if args.is_empty() => {}
+            // This stage reads the preceding command's bytes, never a
+            // file chosen by expanding a shell parameter.
+            Kind::Utility {
+                image: "findstr.exe",
+                args,
+            } if args.split_last().is_some_and(|(pattern, switches)| {
+                let pattern = pattern.to_string_lossy();
+                !pattern.is_empty()
+                    && !pattern.starts_with('/')
+                    && switches.iter().all(|value| {
+                        matches!(
+                            value.to_string_lossy().to_ascii_lowercase().as_str(),
+                            "/i" | "/n" | "/l" | "/v" | "/r" | "/x"
+                        )
+                    })
+            }) => {}
+            _ => return Err(invalid()),
+        }
+        Ok(stage)
+    }
+
     fn parse(script: String) -> io::Result<Self> {
         let text = script.trim_start_matches([' ', '\t']);
         let (name, rest) = split_name(text);
@@ -432,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn pipelines_bind_exactly_two_commands_and_no_expansion_or_conditional() {
+    fn pipelines_bind_each_stage_without_expansion_or_conditionals() {
         for command in [
             "type data.txt | sort",
             "dir /b|findstr /i txt",
@@ -440,12 +462,25 @@ mod tests {
             "echo あ | findstr /n あ",
         ] {
             let plan = Invocation::parse(command.into()).unwrap();
-            assert!(plan.last.is_some());
+            assert_eq!(plan.tail.len(), 1);
+        }
+        for (cmd, count) in [
+            ("dir|sort|sort", 2),
+            ("type a | findstr /i yes | sort | findstr /n yes", 3),
+        ] {
+            assert_eq!(Invocation::parse(cmd.into()).unwrap().tail.len(), count);
         }
         for command in [
             "type foo |",
             "|sort",
-            "dir|sort|sort",
+            "dir|sort|sort|sort|sort",
+            "dir | | sort",
+            "dir | cmd | sort",
+            "dir | findstr /g:file | sort",
+            "dir | sort | findstr mark file.txt",
+            "dir | sort | sort /o out",
+            "dir | sort || echo x | sort",
+            "type foo |sort |",
             "type f || echo a | sort",
             "echo a | cmd",
             "type f | findstr /g:afile",
@@ -461,7 +496,7 @@ mod tests {
             assert!(Invocation::parse(command.into()).is_err(), "{command}");
         }
         for cmd in [r#"echo "plain|text""#, "echo a^|b", "type f || echo no"] {
-            assert!(Invocation::parse(cmd.into()).unwrap().last.is_none());
+            assert!(Invocation::parse(cmd.into()).unwrap().tail.is_empty());
         }
     }
 }

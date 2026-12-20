@@ -200,12 +200,13 @@ cargo build --locked --release -p evorch-renderer --lib
 * For searching, sorting and comparing files, use the system copies of
   `findstr`, `sort` and `fc`. Pass literal arguments and put double quotes
   around a whole argument containing spaces. Expansion, redirection and
-  shell metacharacters in utility arguments are refused. One pipe can
-  send output from `type`, `dir`, `echo` or a supported utility to
-  `sort` (no options) or `findstr` (one pattern and optional `/i`, `/n`,
-  `/l`, `/v`, `/r`, `/x` switches). Try `type README.md | findstr /i build`
-  or `dir /b | sort`. Both stages use the same snapshot and time limit.
-  A nonzero exit code from either command makes the job fail.
+  shell metacharacters in utility arguments are refused. Pipe output
+  from `type`, `dir`, `echo` or a supported utility through up to three
+  filters. Each filter can be `sort` (no options) or `findstr` (one pattern
+  and optional `/i`, `/n`, `/l`, `/v`, `/r`, `/x` switches).
+  Try `type README.md | findstr /i build | sort` or `dir /b | sort`.
+  All stages share a snapshot and a time limit. A pipeline reports
+  the first nonzero exit code in command order.
 * Isolation requires a local fixed NTFS volume and a registered, zero-capability
   Less Privileged AppContainer with a fresh identity for each job. The launcher
   verifies the token, child restriction and Job membership before resuming

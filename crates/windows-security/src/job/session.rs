@@ -32,12 +32,14 @@ enum State {
 #[derive(Default)]
 pub(crate) struct JobSession {
     process: Option<Suspended>,
-    consumer: Option<Suspended>,
+    consumers: Vec<Suspended>,
     control: Option<ProcessGroup>,
     state: State,
 }
 
 impl JobSession {
+    pub(crate) const MAX_PIPELINE_STAGES: usize = 4;
+
     pub(crate) fn start(
         &mut self,
         create: impl FnOnce(&io::PipeReader, &io::PipeWriter, &io::PipeWriter) -> io::Result<Suspended>,
@@ -49,30 +51,45 @@ impl JobSession {
         })
     }
 
-    /// Register both primaries under a single Job. No pipe or resume
-    /// capability is returned until both have been verified. A failure
-    /// at any step still leaves every child owned by this session.
-    pub(crate) fn start_pipeline(
+    /// Wire adjacent primaries directly, retaining all suspended leaders
+    /// in this session even when a later creation or verification fails.
+    pub(crate) fn start_pipeline<T>(
         &mut self,
         first: impl FnOnce(&io::PipeReader, &io::PipeWriter, &io::PipeWriter) -> io::Result<Suspended>,
-        second: impl FnOnce(
+        tail: impl ExactSizeIterator<Item = T>,
+        mut next: impl FnMut(
+            T,
             &io::PipeReader,
             &io::PipeWriter,
             &io::PipeWriter,
             OwnedHandle,
         ) -> io::Result<Suspended>,
-        verify: impl FnOnce(&Suspended, &Suspended) -> io::Result<()>,
+        verify: impl FnOnce(&Suspended, &[Suspended]) -> io::Result<()>,
     ) -> io::Result<Pipes> {
+        let count = tail.len();
+        if !(1..Self::MAX_PIPELINE_STAGES).contains(&count) {
+            return Err(denied());
+        }
         self.prepare(|session, input, output, error| {
-            let (rx, tx) = io::pipe()?;
+            session.consumers.reserve_exact(count);
+            let (mut rx, tx) = io::pipe()?;
             let producer = session.process.insert(first(input, &tx, error)?);
             drop(tx);
-            let consumer =
+            for (i, stage) in tail.enumerate() {
+                let edge = (i + 1 < count).then(io::pipe).transpose()?;
+                let out = edge.as_ref().map_or(output, |(_, tx)| tx);
                 session
-                    .consumer
-                    .insert(second(&rx, output, error, producer.job.try_clone()?)?);
-            drop(rx);
-            verify(producer, consumer)
+                    .consumers
+                    .push(next(stage, &rx, out, error, producer.job.try_clone()?)?);
+                // No other stage may keep the reader or its writer alive.
+                drop(rx);
+                let Some((reader, _)) = edge else { break };
+                rx = reader;
+            }
+            if session.consumers.len() != count {
+                return Err(denied());
+            }
+            verify(producer, &session.consumers)
         })
     }
 
@@ -126,9 +143,9 @@ impl JobSession {
         self.resume_with(|| Ok(()))
     }
 
-    pub(crate) fn resume_with(
+    pub(crate) fn resume_with<G>(
         &mut self,
-        mut before_resume: impl FnMut() -> io::Result<()>,
+        mut before_resume: impl FnMut() -> io::Result<G>,
     ) -> io::Result<()> {
         if self.state != State::Suspended
             || self
@@ -142,14 +159,16 @@ impl JobSession {
         // A failed attempt cannot be retried. Only a successful resume
         // can authorize cleanup under the verified child's owner.
         self.state = State::Aborted;
-        if let Some(consumer) = &self.consumer {
-            before_resume()?;
+        // Release the cancellation guard between resumes, while the
+        // caller retains a single spawn admission for the whole Job.
+        for consumer in self.consumers.iter().rev() {
+            let _guard = before_resume()?;
             consumer.resume()?;
             // If the producer cannot resume, a verified consumer may
             // already have written scratch. Preserve its ownership proof.
             self.state = State::ConsumerRunning;
         }
-        before_resume()?;
+        let _guard = before_resume()?;
         self.process.as_ref().ok_or_else(denied)?.resume()?;
         self.state = State::Running;
         Ok(())
@@ -164,25 +183,30 @@ impl JobSession {
             return Err(denied());
         }
         let start = Instant::now();
-        let code = self.process.as_ref().ok_or_else(denied)?.wait(timeout)?;
-        let Some(consumer) = &self.consumer else {
-            return Ok(code);
-        };
-        let last = consumer.wait(timeout.saturating_sub(start.elapsed()))?;
-        // An upstream error (e.g. refused input) must stay visible even
-        // when the consumer successfully processed an empty stream.
-        Ok(if code == 0 { last } else { code })
+        let mut code = self.process.as_ref().ok_or_else(denied)?.wait(timeout)?;
+        for consumer in &self.consumers {
+            let status = consumer.wait(timeout.saturating_sub(start.elapsed()))?;
+            // Report the first failure, even when the last reader
+            // successfully processed an empty stream.
+            if code == 0 {
+                code = status;
+            }
+        }
+        Ok(code)
     }
 
     pub(crate) fn finish(&mut self) -> io::Result<()> {
-        let first = self.process.as_ref().map_or(Ok(()), Suspended::retire);
-        let second = self.consumer.as_ref().map_or(Ok(()), Suspended::retire);
+        let mut result = self.process.as_ref().map_or(Ok(()), Suspended::retire);
+        for consumer in &self.consumers {
+            // Evaluate every retirement, including after an earlier error.
+            result = result.and(consumer.retire());
+        }
         if let Some(group) = self.control.take() {
             group.release();
         }
-        drop(self.consumer.take());
+        self.consumers.clear();
         drop(self.process.take());
-        first.and(second)
+        result
     }
 }
 

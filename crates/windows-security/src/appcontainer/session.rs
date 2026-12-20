@@ -99,13 +99,14 @@ impl Session {
                 None => Suspended::create(stage, command.first.program(), input, output, error),
             }
         };
-        if let Some(last) = &command.last {
+        if !command.tail.is_empty() {
             self.job.start_pipeline(
                 first,
-                |input, output, error, job| {
+                command.tail.iter().map(|item| item.program()),
+                |program, input, output, error, job| {
                     Suspended::in_job(
                         stage,
-                        last.program(),
+                        program,
                         input,
                         output,
                         error,
@@ -113,10 +114,12 @@ impl Session {
                         super::process::Children::Restricted,
                     )
                 },
-                |producer, consumer| {
+                |producer, consumers| {
                     let owner = producer.verify(stage)?;
-                    if consumer.verify(stage)?.is_some() != owner.is_some() {
-                        return Err(denied());
+                    for consumer in consumers {
+                        if consumer.verify(stage)?.is_some() != owner.is_some() {
+                            return Err(denied());
+                        }
                     }
                     self.scratch_owner = owner;
                     Ok(())
@@ -139,7 +142,7 @@ impl Session {
         else {
             return Err(denied());
         };
-        if command.last.is_some() || command.first.input.is_some() {
+        if !command.tail.is_empty() || command.first.input.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Windows pipelines and file input require ordinary pipes",
@@ -160,6 +163,12 @@ impl Session {
     /// The caller holds spawn admission through registration and resume.
     pub fn resume(&mut self) -> io::Result<()> {
         self.job.resume()
+    }
+
+    /// Hold each returned guard across its own ResumeThread only.
+    /// The caller keeps the ledger admission across the whole transition.
+    pub fn resume_with<G>(&mut self, check: impl FnMut() -> io::Result<G>) -> io::Result<()> {
+        self.job.resume_with(check)
     }
 
     pub fn wait(&self, timeout: Duration) -> io::Result<u32> {

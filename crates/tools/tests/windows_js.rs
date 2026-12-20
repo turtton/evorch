@@ -157,7 +157,7 @@ mod isolated {
     const COMMANDS: [&str; 3] = [
         "type input.txt",
         "findstr isolated input.txt",
-        "type input.txt | findstr isolated",
+        "type input.txt | findstr isolated | sort | findstr /i ISOLATED",
     ];
     struct Host {
         shell: Shell,
@@ -232,7 +232,7 @@ mod isolated {
             ..Default::default()
         };
         let result = js.execute_with_context(&ctx,json!({
-            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); const line=await tools.shell({command:'findstr isolated input.txt'}); if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text); const pipe=await tools.shell({command:'type input.txt | findstr isolated'}); if (!pipe.ok || pipe.text.trim()!==line.text.trim()) throw new Error(pipe.text); return pipe.text.trim().toUpperCase();",
+            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); const line=await tools.shell({command:'findstr isolated input.txt'}); if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text); const pipe=await tools.shell({command:'type input.txt | findstr isolated | sort | findstr /i ISOLATED'}); if (!pipe.ok || pipe.text.trim()!==line.text.trim()) throw new Error(pipe.text); return pipe.text.trim().toUpperCase();",
             "timeout_ms":30000,
         })).await.unwrap();
         assert!(
