@@ -16,7 +16,7 @@ use std::{
     sync::{Mutex, mpsc},
 };
 use windows_sys::Win32::{
-    Foundation::WAIT_OBJECT_0,
+    Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     System::{Console::*, Pipes::CreatePipe, Threading::*},
 };
 
@@ -323,6 +323,13 @@ pub(super) fn spawn(
     let mut attrs = Attributes::new(master.console)?;
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    // As in portable-pty, invalidate all three explicit streams. Otherwise
+    // Windows can substitute the resident Core's redirected standard handles
+    // for the pseudoconsole even with bInheritHandles set to FALSE.
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
     startup.lpAttributeList = attrs.0.as_mut_ptr().cast();
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: all UTF-16 buffers are terminated and live. No ordinary
