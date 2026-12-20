@@ -326,3 +326,25 @@ impl Drop for Session {
         }
     }
 }
+
+/// Complete one entire process lifetime before accepting its results or
+/// reusing its workspace. A timed-out fence still leaves the lease retained.
+pub(super) async fn finish_children(ledger: sandbox::SpawnLedger) -> BenchmarkResult<()> {
+    tokio::time::timeout(Duration::from_secs(30), async move {
+        let ledger = tokio::task::spawn_blocking(move || {
+            ledger.close_fence();
+            ledger.stop_all_children();
+            ledger
+        })
+        .await?;
+        let (children, workers) = tokio::join!(ledger.reap_all_children(), ledger.join_workers());
+        children?;
+        workers?;
+        if ledger.worker_stats().panicked != 0 {
+            return Err(invalid("benchmark supervisor panicked"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| invalid("benchmark process teardown could not be confirmed"))?
+}

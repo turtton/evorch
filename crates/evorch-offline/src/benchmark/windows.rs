@@ -15,7 +15,7 @@ use windows_security::{
 };
 
 pub(super) mod private;
-mod projection;
+pub(super) mod projection;
 mod tree;
 pub(super) use tree::{copy_fixture, file_inventory, reject_git_metadata};
 

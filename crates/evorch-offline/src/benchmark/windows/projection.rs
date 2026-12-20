@@ -122,3 +122,48 @@ pub(super) fn preflight(
     Projection::new(spec, original, dirs, None)?.bind(spec, protected)?;
     Ok(())
 }
+
+/// Reconstruct only the approved projection, without looking up either
+/// the original fixture or the candidate a second time. The launcher
+/// checks this inventory again as it copies the files into isolation.
+pub(in crate::benchmark) fn materialize(
+    workspace: &Path,
+    spec: &TaskSpec,
+    original: &Files,
+    directories: &Directories,
+    protected: &Files,
+    current: &Files,
+) -> BenchmarkResult<Program> {
+    use std::io::Write;
+
+    let view = Projection::new(spec, original, directories, Some(current))?;
+    let program = view.bind(spec, protected)?;
+    let _parent = Directory::pin(
+        workspace
+            .parent()
+            .ok_or_else(|| invalid("missing verifier parent"))?,
+    )?;
+    windows_security::create_private(workspace)?;
+    let root = private::directory(workspace)?;
+    let parent = |path: &Path| {
+        relative::open_directory(
+            root.handle(),
+            path.parent().expect("validated relative name"),
+        )
+    };
+    // Path ordering places every parent before its descendants. Every
+    // creation is exclusive, even for optional files and empty directories.
+    for path in view.dirs {
+        relative::create_directory(
+            &parent(&path)?,
+            Path::new(path.file_name().expect("directory")),
+        )?;
+    }
+    for (path, bytes) in view.files {
+        let dir = parent(path)?;
+        let mut file = relative::StagedFile::new(&dir)?;
+        file.write_all(bytes)?;
+        file.install(Path::new(path.file_name().expect("file")), false)?;
+    }
+    Ok(program)
+}

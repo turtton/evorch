@@ -244,7 +244,7 @@ impl BoundDirectories {
 
 pub(in crate::benchmark) struct Replay {
     pub host: HostPaths,
-    _pins: BoundDirectories,
+    pub(in crate::benchmark) bound: BoundDirectories,
 }
 
 impl Replay {
@@ -262,6 +262,46 @@ impl Replay {
             return Err(invalid("benchmark workspace identity mismatch"));
         }
         host.bind()?;
-        Ok(Self { host, _pins: pins })
+        Ok(Self { host, bound: pins })
     }
+}
+
+/// The shared executor publishes one generated .log below this workspace.
+/// Retain that exact object, once, before the temporary workspace is removed.
+pub(in crate::benchmark) fn save_artifact(
+    parent: &Path,
+    workspace: &Path,
+    source: &Path,
+) -> BenchmarkResult<PathBuf> {
+    use std::io::Write;
+
+    let workspace = directory(workspace)?;
+    let output = Path::new(".benchmark-tool-output");
+    let name = Path::new(
+        source
+            .file_name()
+            .ok_or_else(|| invalid("missing verifier log"))?,
+    );
+    if name.extension().is_none_or(|ext| ext != "log")
+        || source.as_os_str() != workspace.path().join(output).join(name).as_os_str()
+    {
+        return Err(invalid("unexpected verifier log location"));
+    }
+    let logs = relative::open_source(workspace.handle(), output)?;
+    let input = relative::open_source(&logs, name)?;
+    let info = input.metadata()?;
+    if !info.is_file() || info.len() > tools::output::CAPTURE_BYTES as u64 {
+        return Err(invalid("invalid verifier log"));
+    }
+    let record = directory(parent)?;
+    let dest = record.path().join("verifier-artifacts");
+    windows_security::ensure_private(&dest)?;
+    let dest = directory(&dest)?;
+    let mut saved = relative::StagedFile::new(dest.handle())?;
+    if io::copy(&mut input.take(info.len()), &mut saved)? != info.len() {
+        return Err(invalid("verifier log changed during publication"));
+    }
+    saved.flush()?;
+    saved.install(name, false)?;
+    Ok(dest.path().join(name))
 }

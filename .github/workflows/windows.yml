@@ -122,6 +122,7 @@ jobs:
             'git_read::tests::',
             'snapshot::tests::',
             'benchmark::windows::tests::',
+            'native_verification_waits_for_exit_rejects_tampering_and_keeps_large_logs',
             'scratch::conditional_reset::tests::',
             'reset_empties_and_release_deletes_the_thread_directory',
             'ownership_roots_get_separate_fixed_parents',

@@ -254,13 +254,16 @@ async fn record_inner(
         #[cfg(windows)]
             directories: _directories,
     } = inputs;
-    let verification = VerificationContext {
-        spec: &spec,
-        protected: &protected,
-        original_files: &original_files,
-        fixture: &verifier_fixture,
+    let verification = Arc::new(VerificationContext {
+        spec: spec.clone(),
+        protected,
+        original_files,
+        fixture: verifier_fixture,
+        #[cfg(windows)]
+        directories: _directories.directories.clone(),
+        #[cfg(not(windows))]
         sandbox,
-    };
+    });
     let recorder = Arc::new(Recorder {
         state: Mutex::new(CaptureState {
             store,
@@ -382,7 +385,7 @@ async fn record_inner(
         String::new()
     };
     let full_evaluation = if poisoned.is_none() {
-        evaluate(&workspace, &verification).await
+        evaluate(&workspace, &verification).await?
     } else {
         skipped_evaluation()
     };
@@ -417,7 +420,7 @@ async fn record_inner(
                     state.store.restore_all(snapshot)?;
                     diff
                 };
-                let evaluation = evaluate(&workspace, &verification).await;
+                let evaluation = evaluate(&workspace, &verification).await?;
                 recorder
                     .state
                     .lock()
@@ -444,6 +447,11 @@ async fn record_inner(
     } else {
         None
     };
+    let VerificationContext {
+        protected,
+        original_files,
+        ..
+    } = Arc::into_inner(verification).ok_or_else(|| invalid("verifier still active"))?;
     let baseline = Baseline {
         version: 1,
         spec,

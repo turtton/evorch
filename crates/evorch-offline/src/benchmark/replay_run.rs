@@ -111,14 +111,6 @@ pub async fn replay(
     };
     write_json(&trial_dir.join("candidate.json"), &candidate)?;
     store.restore_all(&before)?;
-    let verifier_fixture = directory.join("verifier-fixture");
-    let verification = VerificationContext {
-        spec: &baseline.spec,
-        protected: &baseline.protected,
-        original_files: &baseline.original_files,
-        fixture: &verifier_fixture,
-        sandbox,
-    };
     let mut runtime_started = false;
     let mut candidate_metrics = Metrics::default();
     let attempt = async {
@@ -145,15 +137,12 @@ pub async fn replay(
         write_json(&trial_dir.join("events.json"), &events)?;
         let (phase, error) = terminal_outcome(phase, error, &events, &baseline.spec, run);
         candidate_metrics = local_metrics(&events, Some(run));
-        let (diff, evaluation) = if phase == AgentRunPhase::Done {
+        let diff = if phase == AgentRunPhase::Done {
             reject_git_metadata(&baseline.workspace)?;
             let after = store.capture_all()?;
-            (
-                store.diff(&before, &after)?,
-                evaluate(&baseline.workspace, &verification).await,
-            )
+            store.diff(&before, &after)?
         } else {
-            (String::new(), skipped_evaluation())
+            String::new()
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Trial {
             name: trial_name.into(),
@@ -163,11 +152,11 @@ pub async fn replay(
             error,
             diff,
             metrics: candidate_metrics.clone(),
-            evaluation,
+            evaluation: skipped_evaluation(),
         })
     }
     .await;
-    let trial = attempt.unwrap_or_else(|error| Trial {
+    let mut trial = attempt.unwrap_or_else(|error| Trial {
         name: trial_name.into(),
         candidate: Some(candidate),
         phase: AgentRunPhase::Error,
@@ -182,7 +171,19 @@ pub async fn replay(
             unexpected_changes: vec![],
         },
     });
-    if runtime_started && trial.phase != AgentRunPhase::Done {
+    if trial.phase == AgentRunPhase::Done {
+        let verification = Arc::new(VerificationContext {
+            spec: baseline.spec,
+            protected: baseline.protected,
+            original_files: baseline.original_files,
+            fixture: directory.join("verifier-fixture"),
+            #[cfg(windows)]
+            directories: pins.bound.directories.clone(),
+            #[cfg(not(windows))]
+            sandbox,
+        });
+        trial.evaluation = evaluate(&baseline.workspace, &verification).await?;
+    } else if runtime_started {
         let reason = trial
             .error
             .clone()

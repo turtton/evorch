@@ -361,3 +361,166 @@ fn verifier_preflight_refuses_loader_inputs_aliases_and_ambiguous_commands() {
     spec.verifier.args.push("%PATH%".into());
     assert!(check(&spec).is_err());
 }
+
+#[test]
+fn materialize_only_the_frozen_tree_and_approved_replacements_additions_and_deletions() {
+    let temp = Fixture::new();
+    let mut spec = TaskSpec::load(&temp.root.join("task.json")).unwrap();
+    let protected = file_inventory(&spec.fixture_dir).unwrap();
+    let mut original = protected.clone();
+    original.insert("notes.txt".into(), b"stable".to_vec());
+    original.insert("answer.txt".into(), b"old".to_vec());
+    original.insert("delete.txt".into(), b"remove".to_vec());
+    spec.verifier
+        .allowed_changed_paths
+        .extend(["src/sub/新規.rs".into(), "delete.txt".into()]);
+    let dirs = BTreeSet::from([PathBuf::from("empty")]);
+    let mut current = original.clone();
+    current.remove(Path::new("delete.txt"));
+    current.insert("answer.txt".into(), b"new".to_vec());
+    current.insert("src/sub/新規.rs".into(), b"fn main() {}".to_vec());
+    current.insert("notes.txt".into(), b"do not import".to_vec());
+    current.insert("target/poison".into(), b"cache".to_vec());
+    fs::write(spec.fixture_dir.join("verify.exe"), "changed on disk").unwrap();
+    let workspace = temp.root.join("fresh");
+    let project = |protected: &projection::Files| {
+        projection::materialize(&workspace, &spec, &original, &dirs, protected, &current)
+    };
+    assert!(project(&Default::default()).is_err());
+    assert!(!workspace.exists());
+    project(&protected).unwrap();
+    let (files, actual_dirs) = tree::pristine_inventory(&workspace).unwrap();
+    assert_eq!(files.len(), 4);
+    assert_eq!(files[Path::new("notes.txt")], b"stable");
+    assert_eq!(files[Path::new("answer.txt")], b"new");
+    assert_eq!(files[Path::new("src/sub/新規.rs")], b"fn main() {}");
+    assert_eq!(files[Path::new("verify.exe")], b"stand-in");
+    assert_eq!(
+        actual_dirs,
+        BTreeSet::from(["empty".into(), "src".into(), "src/sub".into()])
+    );
+    assert!(project(&protected).is_err());
+}
+
+#[test]
+fn verifier_artifacts_require_a_new_log_and_no_redirects_or_aliases() {
+    let temp = Fixture::new();
+    let root = temp.root.join("record");
+    let (_spec, _guards) = temp.prepare(&root).unwrap();
+    let workspace = root.join("workspace");
+    windows_security::create_private(&workspace).unwrap();
+    let dir = workspace.join(".benchmark-tool-output");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("result.log");
+    fs::write(&path, b"log").unwrap();
+    let publish = |path: &Path| private::save_artifact(&root, &workspace, path);
+    let alias = workspace.join("other.log");
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(publish(&path).is_err());
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, b"other").unwrap();
+    assert!(publish(&alias).is_err());
+    let saved = publish(&path).unwrap();
+    assert_eq!(saved, root.join(r"verifier-artifacts\result.log"));
+    fs::write(&path, b"later").unwrap();
+    assert!(publish(&path).is_err());
+    assert_eq!(fs::read(saved).unwrap(), b"log");
+}
+
+#[tokio::test]
+#[ignore = "requires the standalone Windows checker fixture"]
+async fn native_verification_waits_for_exit_rejects_tampering_and_keeps_large_logs() {
+    use crate::benchmark::{
+        storage::protected_files,
+        verifier::{VerificationContext, evaluate},
+    };
+    use std::sync::Arc;
+
+    let temp = Fixture::new();
+    tools::set_shell_job_handle_dir(temp.root.join("handles")).unwrap();
+    let record = temp.root.join("record");
+    let (mut spec, _guards) = temp.prepare(&record).unwrap();
+    let workspace = record.join("workspace");
+    let checker = std::env::var_os("EVORCH_TEST_CHECKER").expect("checker fixture");
+    fs::copy(checker, spec.fixture_dir.join("verify.exe")).unwrap();
+    fs::write(spec.fixture_dir.join(".gitignore"), b"ignored.txt\n").unwrap();
+    fs::write(
+        spec.fixture_dir.join("verify.sh"),
+        "test ! -e target/poison",
+    )
+    .unwrap();
+    fs::create_dir(spec.fixture_dir.join("empty")).unwrap();
+    spec.verifier.protected_paths.push("verify.sh".into());
+    spec.verifier.args = vec![
+        "--benchmark-fixture".into(),
+        "two words".into(),
+        "".into(),
+        "文字".into(),
+    ];
+    spec.budget.timeout_seconds = 20;
+    copy_fixture(&spec.fixture_dir, &workspace).unwrap();
+    let fixture = record.join("verifier-fixture");
+    copy_fixture(&workspace, &fixture).unwrap();
+    let (original_files, directories) = tree::pristine_inventory(&fixture).unwrap();
+    let protected = protected_files(&spec, &original_files).unwrap();
+    let mut context = Arc::new(VerificationContext {
+        spec,
+        original_files,
+        protected,
+        directories,
+        fixture,
+    });
+    fs::create_dir(workspace.join("target")).unwrap();
+    fs::write(workspace.join("target/poison"), b"not an input").unwrap();
+    fs::write(workspace.join("answer.txt"), b"good").unwrap();
+    let pass = evaluate(&workspace, &context).await.unwrap();
+    assert!(pass.passed && pass.output.contains("verified"), "{pass:?}");
+    fs::write(workspace.join("answer.txt"), b"bad").unwrap();
+    let fail = evaluate(&workspace, &context).await.unwrap();
+    assert!(
+        !fail.passed && fail.output.starts_with("exit_code: 7"),
+        "{fail:?}"
+    );
+    fs::write(workspace.join("unexpected.txt"), b"extra").unwrap();
+    let unexpected = evaluate(&workspace, &context).await.unwrap();
+    assert_eq!(unexpected.unexpected_changes, [Path::new("unexpected.txt")]);
+    fs::remove_file(workspace.join("unexpected.txt")).unwrap();
+    fs::write(workspace.join("verify.sh"), b"replacement").unwrap();
+    let tamper = evaluate(&workspace, &context).await.unwrap();
+    assert_eq!(tamper.verifier_tampered, [Path::new("verify.sh")]);
+    fs::write(
+        workspace.join("verify.sh"),
+        &context.protected[Path::new("verify.sh")],
+    )
+    .unwrap();
+
+    Arc::get_mut(&mut context).unwrap().spec.verifier.args =
+        vec!["--benchmark-fixture".into(), "--large".into()];
+    let large = evaluate(&workspace, &context).await.unwrap();
+    assert!(
+        !large.passed && large.output.starts_with("exit_code: 7"),
+        "{large:?}"
+    );
+    let mut files = fs::read_dir(record.join("verifier-artifacts")).unwrap();
+    let log = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    assert!(large.output.contains(&*log.to_string_lossy()), "{large:?}");
+    assert!(fs::metadata(&log).unwrap().len() >= 512 << 10);
+    let spec = &mut Arc::get_mut(&mut context).unwrap().spec;
+    spec.verifier.args[1] = "--wait".into();
+    spec.budget.timeout_seconds = 2;
+    let timeout = evaluate(&workspace, &context).await.unwrap();
+    assert!(
+        !timeout.passed && timeout.output.contains("timed out"),
+        "{timeout:?}"
+    );
+    for entry in fs::read_dir(&record).unwrap() {
+        assert!(
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".tmp")
+        );
+    }
+}
