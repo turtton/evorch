@@ -35,13 +35,29 @@ in **Agent Roles**. From the same directory, try the CLI with an existing projec
 
 ## Build from the repository
 
-Install x64 MSVC Rust (see the workspace rust-version), Visual Studio 2022
+Install PowerShell 7, x64 MSVC Rust (see the workspace rust-version), Visual Studio 2022
 Build Tools with Desktop development with C++ and a Windows SDK, and Git.
 
 ```powershell
-cargo build --locked -p evorch -p gui -p evorch-core -p evorch-offline -p evorch-js-worker --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline --bin evorch-js-worker
+rustup target add wasm32-wasip1
+# Set WASI_SDK to an extracted WASI SDK 24 directory.
+cargo build --locked --release --target wasm32-wasip1 -p evorch-js-worker
+.\windows\build.ps1 -TestWorker
 .\windows\smoke.ps1 target/debug
 ```
+
+The packaged worker embeds QuickJS compiled to WebAssembly. A separate
+Windows interpreter runs the guest with only standard streams, clocks and
+randomness. The guest receives no filesystem mounts, host environment or
+network sockets. Core mediates tool calls and enforces the outer deadline.
+The interpreter limits linear memory to 512 MiB in addition to the configured
+QuickJS budget. As on Linux, `run_js` must be enabled in the tool settings.
+
+The build script binds Core and the other clients to the SHA-256 of the
+packaged worker. If signing executables, sign the worker before computing
+that digest and building clients. Keep matching versions together.
+Windows refuses the `EVORCH_JS_WORKER` override. A plain Cargo build
+without the packaged guest and digest leaves `run_js` unavailable.
 
 The optional local browser pane requires a matching CEF runtime. The basic
 CI artifact omits it. To build the renderer separately on MSVC, run the
@@ -57,8 +73,8 @@ cargo build --locked --release -p evorch-renderer --lib
 ## Current limitations
 
 * Agent shell commands default to isolated mode. Isolated and network-only
-  agent commands fail closed. The sandboxed JavaScript
-  worker is unavailable. Job Objects only manage process lifetime.
+  agent commands fail closed. This also applies to shell requests from
+  JavaScript. Job Objects only manage process lifetime.
 * Explicit host shell requests use Windows PowerShell without a profile.
   They require a justification and follow the same escalation settings as
   Linux, including separate decisions for stdin. The default is automatic

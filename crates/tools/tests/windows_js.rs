@@ -1,0 +1,141 @@
+//! Test the packaged interpreter with the production launcher and job ledger.
+#![cfg(windows)]
+use sandbox::SpawnLedger;
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::time::{Instant, timeout};
+use tools::tools::run_js::{
+    WorkerLauncher,
+    protocol::{read_message, write_message},
+    worker::{LaunchError, WorkerConnection},
+};
+
+async fn launch(ledger: &SpawnLedger) -> Result<WorkerConnection, LaunchError> {
+    WorkerLauncher::production()
+        .with_ledger(ledger.clone())
+        .launch(
+            Instant::now() + Duration::from_secs(20),
+            Arc::new(|error| panic!("{error}")),
+        )
+        .await
+}
+
+async fn exercise(ledger: &SpawnLedger, code: &str, wait_for_tool: bool) -> Value {
+    let mut worker = launch(ledger).await.unwrap();
+    let mut writer = worker.take_writer().unwrap();
+    let mut reader = worker.take_reader().unwrap();
+    let frame = json!({"type":"run","code":code,"timeout_ms":5000,"memory_limit_bytes":67108864,"tools":["read"]});
+    write_message(&mut writer, &frame).await.unwrap();
+    let mut pending = Vec::<Value>::new();
+    loop {
+        let Some(msg) = read_message::<Value, _>(&mut reader).await.unwrap() else {
+            worker.settle_stderr().await;
+            panic!("worker died: {}", worker.stderr_tail());
+        };
+        match msg["type"].as_str().unwrap() {
+            "tool_call" => {
+                assert_eq!(msg["name"], "read");
+                if wait_for_tool {
+                    assert!(
+                        timeout(
+                            Duration::from_millis(200),
+                            read_message::<Value, _>(&mut reader)
+                        )
+                        .await
+                        .is_err()
+                    );
+                    return Value::Null;
+                }
+                pending.push(msg);
+                if pending.len() == 2 {
+                    for call in pending.drain(..).rev() {
+                        write_message(&mut writer,&json!({"type":"tool_result","id":call["id"],"result":call["args"]["path"]})).await.unwrap();
+                    }
+                }
+            }
+            "done" => {
+                assert!(!wait_for_tool, "expected a pending tool call, got {msg}");
+                return msg;
+            }
+            _ => panic!("unexpected message {msg}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn verified_worker_runs_without_host_capabilities_and_reaps_on_drop() {
+    let ledger = SpawnLedger::new();
+    if std::env::var_os("EVORCH_TEST_JS_REFUSAL").is_some()
+        || option_env!("EVORCH_WINDOWS_JS_SHA256").is_none()
+    {
+        assert!(std::env::var_os("EVORCH_TEST_JS_REQUIRED").is_none());
+        let Err(LaunchError::Failed(reason)) = launch(&ledger).await else {
+            panic!("expected an interpreter authentication failure");
+        };
+        let expected =
+            std::env::var("EVORCH_TEST_JS_REFUSAL").unwrap_or_else(|_| "no packaged".into());
+        assert!(reason.contains(&expected), "{reason}");
+        assert_eq!(ledger.child_stats().registered, 0);
+        return;
+    }
+    let harness = std::env::current_exe().unwrap();
+    let temp = tempfile::tempdir_in(harness.parent().unwrap()).unwrap();
+    let copy = temp.path().join("test.exe");
+    std::fs::copy(&harness, &copy).unwrap();
+    let check = |program: &std::path::Path, expected: &str| {
+        let mut command = std::process::Command::new(program);
+        command
+            .env_remove("EVORCH_TEST_JS_REQUIRED")
+            .env("EVORCH_TEST_JS_REFUSAL", expected);
+        if expected == "cannot override" {
+            command.env("EVORCH_JS_WORKER", "untrusted.exe");
+        }
+        assert!(command.status().unwrap().success());
+    };
+    check(&copy, "cannot authenticate");
+    std::fs::write(
+        temp.path().join("evorch-js-worker.exe"),
+        b"incompatible worker",
+    )
+    .unwrap();
+    check(&copy, "does not match");
+    check(&harness, "cannot override");
+
+    timeout(Duration::from_secs(75), async {
+        let done = exercise(
+            &ledger,
+            "return await Promise.all([tools.read({path:'一'}), tools.read({path:'二'})])",
+            false,
+        )
+        .await;
+        assert_eq!(done["value"], json!(["一", "二"]), "{done}");
+        let denied = exercise(
+            &ledger,
+            "return [typeof process,typeof require,typeof fetch,typeof tools.shell]",
+            false,
+        )
+        .await;
+        assert_eq!(
+            denied["value"],
+            json!(["undefined", "undefined", "undefined", "undefined"]),
+            "{denied}"
+        );
+        let oom = exercise(
+            &ledger,
+            "return new ArrayBuffer(128*1024*1024).byteLength",
+            false,
+        )
+        .await;
+        assert!(oom["error"].is_object(), "{oom}");
+        let timed = exercise(&ledger, "while(true){}", false).await;
+        assert_eq!(timed["timed_out"], true, "{timed}");
+        // End the host wait while WASI stdin is blocked on an unanswered tool.
+        exercise(&ledger, "return await tools.read({path:'blocked'})", true).await;
+    })
+    .await
+    .unwrap();
+    let stats = ledger.child_stats();
+    assert_eq!(stats.registered, 5);
+    assert_eq!(stats.reaped, 5);
+    assert_eq!(stats.unconfirmed, 0);
+}

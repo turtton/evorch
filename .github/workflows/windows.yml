@@ -43,7 +43,30 @@ jobs:
       - run: cargo check --locked -p workbench-client --tests
       - run: cargo test --locked -p storage --test live_read
       - run: cargo test --locked -p tools --test windows_shell
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-js-guest
+      - name: Build the isolated QuickJS guest
+        run: |
+          rustup target add wasm32-wasip1
+          curl --fail --location --retry 3 --output wasi.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-24/wasi-sdk-24.0-x86_64-linux.tar.gz
+          echo 'c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5  wasi.tar.gz' | sha256sum -c -
+          tar -xf wasi.tar.gz -C "$RUNNER_TEMP"
+          export WASI_SDK="$RUNNER_TEMP/wasi-sdk-24.0-x86_64-linux"
+          cargo build --locked --release --target wasm32-wasip1 -p evorch-js-worker
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-js-guest
+          path: target/wasm32-wasip1/release/evorch-js-worker.wasm
+          if-no-files-found: error
+          retention-days: 1
   windows:
+    needs: guest
     runs-on: windows-latest
     timeout-minutes: 55
     env:
@@ -54,12 +77,13 @@ jobs:
         with:
           cache-on-failure: true
           shared-key: desktop-msvc-${{ env.PROFILE }}
-      - name: Build shared desktop binaries
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-js-guest
+          path: target/wasm32-wasip1/release
+      - name: Build desktop binaries and exercise the isolated JS worker
         shell: pwsh
-        run: |
-          $flags = @('--locked')
-          if ($env:PROFILE -eq 'release') { $flags += '--release' }
-          cargo build @flags -p evorch -p gui -p evorch-core -p evorch-offline -p evorch-js-worker --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline --bin evorch-js-worker
+        run: ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker
       - name: Exercise the native workbench, CLI and resident Core
         timeout-minutes: 4
         shell: pwsh

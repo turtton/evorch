@@ -10,10 +10,36 @@
 //! no process; it initialises no logging and no panic capture, because its
 //! stdout is the protocol and its sandbox shows it nothing else.
 
+#[cfg(target_os = "wasi")]
+mod guest;
+#[cfg(windows)]
+mod interpreter;
+#[cfg(target_os = "wasi")]
+#[path = "../../tools/src/tools/run_js/protocol.rs"]
+mod protocol;
+#[cfg(not(windows))]
 mod serve;
 
+#[cfg(not(target_os = "wasi"))]
 use std::process::ExitCode;
 
+#[cfg(windows)]
+fn main() -> ExitCode {
+    match interpreter::run(include_bytes!(concat!(env!("OUT_DIR"), "/worker.wasm"))) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("isolated JS worker failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "wasi")]
+fn main() -> std::io::Result<()> {
+    guest::run()
+}
+
+#[cfg(unix)]
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
