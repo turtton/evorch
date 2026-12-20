@@ -346,7 +346,12 @@ fn conpty_registers_before_return_and_reaps_the_tree() {
                 .spawn()
                 .unwrap();
             std::fs::write("pid", child.id().to_string()).unwrap();
+            // ConPTY renders screen updates and may coalesce a short
+            // message with the following flood. Hold it until acknowledged.
             println!("READY");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ack");
             // A disconnected output consumer must not prevent cancellation.
             let _ = std::io::stdout().write_all(&vec![b'x'; 256 * 1024]);
             let _ = child.wait();
@@ -376,23 +381,37 @@ fn conpty_registers_before_return_and_reaps_the_tree() {
         .resize(portable_pty::PtySize { cols: 80, ..size })
         .unwrap();
     let mut read = master.try_clone_reader().unwrap();
+    let mut write = master.take_writer().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut bytes = vec![];
         let mut buf = [0u8; 1024];
         while let Ok(n) = read.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buf[..n]);
-            if bytes.windows(5).any(|w| w == b"READY") || bytes.len() > 16384 {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
-        drop(read);
-        let _ = tx.send(bytes);
     });
-    let output = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    let mut output = Vec::new();
+    let start = std::time::Instant::now();
+    for needle in [b"READY", b"xxxxx"] {
+        while !output.windows(needle.len()).any(|w| w == needle) {
+            let limit = Duration::from_secs(15).saturating_sub(start.elapsed());
+            let chunk = rx.recv_timeout(limit).unwrap_or_else(|error| {
+                panic!(
+                    "{error:?}, child {:?}, pid {:?}, output {:?}",
+                    child.try_wait(),
+                    std::fs::read_to_string(tmp.path().join("pid")),
+                    String::from_utf8_lossy(&output)
+                );
+            });
+            output.extend(chunk);
+            assert!(output.len() < 32768);
+        }
+        if needle == b"READY" {
+            write.write_all(b"ack\n").unwrap();
+        }
+    }
+    drop(rx);
     let pid = std::fs::read_to_string(tmp.path().join("pid"))
         .unwrap_or_else(|e| panic!("{e} {:?}", String::from_utf8_lossy(&output)))
         .parse()
