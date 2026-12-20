@@ -5,7 +5,7 @@ use super::stage::Stage;
 use crate::{denied, identity, open_private, relative};
 use std::{
     ffi::OsString,
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     time::SystemTime,
@@ -34,21 +34,59 @@ impl Default for Limits {
 pub(super) struct Project {
     pub stage: Stage,
     // Drop the stage leases before its temporary directory.
-    _area: Area,
+    area: Area,
 }
 
 struct Area {
     path: PathBuf,
-    id: Object,
-    _parents: Vec<File>,
+    id: Option<Object>,
+    parents: Vec<File>,
+}
+
+impl Area {
+    fn remove(&mut self) -> io::Result<()> {
+        use crate::relative::Removal;
+        // A failed cleanup must never retry a lookup against a replacement.
+        let Some(id) = self.id.take() else {
+            return Ok(());
+        };
+        let parent = self.parents.last().ok_or_else(denied)?;
+        let name = Path::new(self.path.file_name().ok_or_else(denied)?);
+        let root = Removal::open(parent, name)?;
+        crate::verify_private(root.file())?;
+        if !root.file().metadata()?.is_dir() || identity(root.file())? != id {
+            return Err(denied());
+        }
+        // Account for workspace, its maximum tree, scratch and an equally
+        // large set of child-created scratch entries.
+        let mut left = 2 * Limits::default().entries + 2;
+        clear(root.file(), 0, &mut left)?;
+        root.remove()
+    }
+}
+
+fn clear(dir: &File, depth: usize, left: &mut usize) -> io::Result<()> {
+    if depth > Limits::default().depth + 1 {
+        return Err(denied());
+    }
+    let entries = relative::enumerate_from_start(dir, *left + 1)?;
+    *left = left.checked_sub(entries.len()).ok_or_else(denied)?;
+    for name in entries {
+        let entry = relative::Removal::open(dir, Path::new(&name))?;
+        if entry.file().metadata()?.is_dir() {
+            clear(entry.file(), depth + 1, left)?;
+        }
+        entry.remove()?;
+    }
+    Ok(())
 }
 
 impl Drop for Area {
     fn drop(&mut self) {
-        // A failed copy has no child. The parent is pinned and only a fresh
-        // private directory created by this invocation may be removed.
-        if open_private(&self.path).and_then(|f| identity(&f)).ok() == Some(self.id) {
-            let _ = fs::remove_dir_all(&self.path);
+        // Unwinding is the only path that does not report an error to the
+        // caller. Normal preparation failure and retirement use remove().
+        if let Err(error) = self.remove() {
+            eprintln!("could not retire isolated workspace: {error}");
         }
     }
 }
@@ -74,6 +112,13 @@ impl Project {
         check: Check<'_>,
     ) -> io::Result<Self> {
         check()?;
+        let ceiling = Limits::default();
+        if limits.depth > ceiling.depth
+            || limits.entries > ceiling.entries
+            || limits.bytes > ceiling.bytes
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let roots = relative::pin_directory(source)?;
         let source_dir = roots.last().ok_or_else(denied)?;
         if identity(source_dir)? != expected || !relative::local_ntfs(source, source_dir)? {
@@ -90,39 +135,58 @@ impl Project {
         relative::require_unnamed_stream(source_dir)?;
         let path = parent.join(format!("isolated-{}", uuid::Uuid::new_v4().simple()));
         crate::create_private(&path)?;
-        let area = Area {
-            id: identity(&open_private(&path)?)?,
+        let mut area = Area {
+            id: Some(identity(&open_private(&path)?)?),
             path,
-            _parents: parents,
+            parents,
         };
-        let mut stage = Stage::create(&area.path)?;
-        let mut buffer = vec![0u8; 64 * 1024];
-        let tree = copy_dir(
-            source_dir,
-            &stage.snapshot,
-            &mut limits,
-            0,
-            &mut buffer,
-            check,
-        )?;
-        verify(source_dir, &tree, check)?;
-        relative::require_unnamed_stream(source_dir)?;
-        // Reject aliases, absolute paths and short-name spellings. Do not
-        // resolve the working directory again through the live host path.
-        let mut entries = tree.as_slice();
-        for part in cwd.components() {
-            let Component::Normal(name) = part else {
-                return Err(denied());
-            };
-            let selected = entries
-                .iter()
-                .find(|item| item.name == name)
-                .ok_or_else(denied)?;
-            entries = selected.children.as_deref().ok_or_else(denied)?;
-            stage.cwd.push(name);
+        let prepared = (|| {
+            let mut stage = Stage::create(&area.path)?;
+            let mut buffer = vec![0u8; 64 * 1024];
+            let tree = copy_dir(
+                source_dir,
+                &stage.snapshot,
+                &mut limits,
+                0,
+                &mut buffer,
+                check,
+            )?;
+            verify(source_dir, &tree, check)?;
+            relative::require_unnamed_stream(source_dir)?;
+            // Reject aliases, absolute paths and short-name spellings. Do not
+            // resolve the working directory again through the live host path.
+            let mut entries = tree.as_slice();
+            for part in cwd.components() {
+                let Component::Normal(name) = part else {
+                    return Err(denied());
+                };
+                let selected = entries
+                    .iter()
+                    .find(|item| item.name == name)
+                    .ok_or_else(denied)?;
+                entries = selected.children.as_deref().ok_or_else(denied)?;
+                stage.cwd.push(name);
+            }
+            check()?;
+            Ok::<_, io::Error>(stage)
+        })();
+        match prepared {
+            Ok(stage) => Ok(Self { stage, area }),
+            Err(error) => {
+                if let Err(cleanup) = area.remove() {
+                    return Err(io::Error::other(format!(
+                        "workspace preparation failed ({error}) and cleanup failed ({cleanup})"
+                    )));
+                }
+                Err(error)
+            }
         }
-        check()?;
-        Ok(Self { stage, _area: area })
+    }
+
+    pub fn close(self) -> io::Result<()> {
+        let Self { stage, mut area } = self;
+        drop(stage);
+        area.remove()
     }
 }
 
@@ -169,6 +233,9 @@ fn copy_dir(
         let modified = meta.modified()?;
         let bytes = meta.len();
         let children = if meta.is_dir() {
+            if depth == remaining.depth {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let dest = relative::create_directory(destination, path)?;
             Some(copy_dir(
                 &handle,

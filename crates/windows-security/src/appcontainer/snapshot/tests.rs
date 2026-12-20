@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -59,7 +60,7 @@ fn nested_path_is_selected_inside_new_read_only_objects() {
         fs::read_to_string(stage.workspace.join("data")).unwrap(),
         "file"
     );
-    drop(project);
+    project.close().unwrap();
     f.clean();
 }
 
@@ -155,4 +156,69 @@ fn concurrent_tree_change_is_detected_and_copy_cancellation_is_bounded() {
     });
     assert!(changed && stale.is_err());
     f.clean();
+}
+
+#[test]
+fn alternate_stream_on_a_directory_is_not_silently_stripped() {
+    let f = Fixture::new();
+    fs::write(f.root.join("sub folder:private"), "extra").unwrap();
+    assert!(f.prepare("", Limits::default(), &mut || Ok(())).is_err());
+    f.clean();
+}
+
+#[test]
+fn a_nested_junction_cannot_import_or_remove_a_sibling() {
+    let f = Fixture::new();
+    let outside = f.root.parent().unwrap().join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("kept"), "unchanged").unwrap();
+    let link = f.root.join("sub folder").join("alias");
+    let result = std::process::Command::new(crate::system_powershell().unwrap())
+        .args(["-NoLogo","-NoProfile","-NonInteractive","-Command"])
+        .arg("New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null")
+        .env("TEST_LINK",&link)
+        .env("TEST_TARGET",&outside)
+        .output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        link.canonicalize().unwrap(),
+        outside.canonicalize().unwrap()
+    );
+    assert!(f.prepare("", Limits::default(), &mut || Ok(())).is_err());
+    f.clean();
+    assert_eq!(
+        fs::read_to_string(outside.join("kept")).unwrap(),
+        "unchanged"
+    );
+}
+
+#[test]
+fn cleanup_rejects_replacement_and_never_retries_against_another_directory() {
+    let f = Fixture::new();
+    let Project { stage, mut area } = f.prepare("", Limits::default(), &mut || Ok(())).unwrap();
+    drop(stage);
+    let saved = f.parent.join("saved");
+    fs::rename(&area.path, &saved).unwrap();
+    crate::create_private(&area.path).unwrap();
+    let sentinel = area.path.join("sentinel");
+    fs::write(&sentinel, "keep").unwrap();
+    assert!(area.remove().is_err());
+    drop(area);
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
+    assert!(saved.join("workspace").join("data").exists());
+}
+
+#[test]
+fn a_failed_preparation_reports_an_unconfirmed_cleanup() {
+    let f = Fixture::new();
+    let mut blocker = None;
+    let result = f.prepare("", Limits::default(), &mut || {
+        if let Some(entry) = fs::read_dir(&f.parent)?.next() {
+            blocker = Some(open_private(&entry?.path())?);
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    });
+    assert!(matches!(result,Err(error) if error.to_string().contains("cleanup failed")));
+    drop(blocker);
 }
