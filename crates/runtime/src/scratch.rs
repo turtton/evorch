@@ -176,18 +176,18 @@ struct State {
 }
 
 impl ThreadScratch {
-    /// Directories under `/var/tmp/evo-<uid>-<first 8 digits of the ownership root's
-    /// digest>`, shared by every process using that ownership root. The parent also
-    /// records the full digest, so a root whose short prefix collides is refused
-    /// instead of sharing (and sweeping) the other root's directories.
+    /// Private directories below the platform's scratch base. Each parent
+    /// name incorporates the user and the first eight digits of the ownership
+    /// root's digest. The full digest prevents a colliding root from sharing
+    /// or sweeping another root's directories.
     ///
     /// # Errors
     /// Propagates [`ScratchRoot::fixed`] failures.
     pub fn for_ownership_root(ownership_root: &Path) -> io::Result<Self> {
-        Self::for_ownership_root_in(Path::new("/var/tmp"), ownership_root)
+        Self::for_ownership_root_in(&sandbox::scratch::base(), ownership_root)
     }
 
-    /// [`Self::for_ownership_root`] with both parents under `base` instead of `/var/tmp`,
+    /// [`Self::for_ownership_root`] with both parents under a custom `base`,
     /// so a test can keep them inside its temporary directory.
     ///
     /// # Errors

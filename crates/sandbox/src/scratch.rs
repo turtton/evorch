@@ -29,13 +29,17 @@ mod marker;
 pub use cleanup::{request_orphan_scratch_cleanup, resume_scratch_cleanup, stop_scratch_cleanup};
 pub(crate) use managed::Lease;
 
-#[cfg(unix)]
-pub(crate) fn base() -> PathBuf {
-    PathBuf::from("/var/tmp")
-}
-#[cfg(windows)]
-pub(crate) fn base() -> PathBuf {
-    std::env::temp_dir()
+/// Shared parent for managed scratch and attachment roots. The orphan
+/// collector scans this same location. Only the per-owner children are private.
+pub fn base() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/var/tmp")
+    }
+    #[cfg(windows)]
+    {
+        std::env::temp_dir()
+    }
 }
 
 #[cfg(unix)]
