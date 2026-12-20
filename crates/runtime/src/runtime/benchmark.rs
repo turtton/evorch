@@ -3,23 +3,32 @@ use crate::benchmark::{
     BenchmarkCheckpoint, BenchmarkRecorder, BenchmarkSelector, Recording, unsupported,
 };
 
-pub(crate) fn production_executor(
+/// Build the same restricted executor for the offline session and each
+/// delegated or replayed run. A benchmark never offers host escalation.
+pub async fn production_executor(
     bus: Arc<event_bus::EventBus>,
     root: PathBuf,
+    ledger: Option<sandbox::SpawnLedger>,
 ) -> Result<Arc<tools::ToolExecutor>, RuntimeError> {
-    // Global output artifacts may contain later baseline evidence. Benchmark
-    // executors return artifacts inside the trial workspace instead.
-    // Linux-only (ADR 0052): it needs the PID namespace of `isolate_processes`, which only bwrap gives.
-    let sandbox = sandbox::BwrapSandbox::detect(
-        sandbox::SandboxConfig::new(root.clone())
-            .allow_network(false)
-            .isolate_processes(),
-    )
-    .map_err(unsupported)?;
-    tools::ToolExecutor::with_standard_tools_in(bus, Arc::new(sandbox), Some(root))
-        .with_web_tools()
-        .map(Arc::new)
-        .map_err(unsupported)
+    tokio::task::spawn_blocking(move || {
+        let sandbox = sandbox::platform::detect_benchmark(root.clone(), ledger.as_ref())
+            .map_err(unsupported)?;
+        let executor =
+            tools::ToolExecutor::with_standard_tools_in(bus, sandbox, Some(root.clone()))
+                .with_web_tools()
+                .map_err(unsupported)?;
+        let executor = match ledger {
+            Some(ledger) => executor.with_spawn_ledger(ledger),
+            None => executor,
+        };
+        // Global output artifacts can reveal later baseline evidence.
+        // Publish tool artifacts only inside this trial's workspace.
+        executor.set_workspace_boundary(root).map_err(unsupported)?;
+        executor.deny_host_access();
+        Ok(Arc::new(executor))
+    })
+    .await
+    .map_err(unsupported)?
 }
 
 impl AgentRuntime {

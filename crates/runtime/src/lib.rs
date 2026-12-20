@@ -163,7 +163,7 @@ pub use runtime::{
     FollowUpStatus, FollowUpWithdrawalError, GroupAnswerOutcome, HostCompletedOutput, HostSkill,
     PausedRecoveryComponent, ProjectModelPeek, ProjectModelResolver, ProjectSlugResolver,
     RecoveryClaimHandle, RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels, RunWait,
-    SandboxFactory, WeakAgentRuntime, WorkspaceMounts, production_executor,
+    SandboxFactory, WeakAgentRuntime, WorkspaceMounts, benchmark_executor, production_executor,
     production_executor_with_config, production_executor_with_host_tools,
     production_executor_with_prepared_sandbox,
     production_executor_with_prepared_sandbox_and_ledger,

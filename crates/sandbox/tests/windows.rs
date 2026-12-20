@@ -652,3 +652,62 @@ async fn verifier_admits_one_exact_request_on_its_original_ledger() {
         assert_eq!(owner.worker_stats().spawned, 0);
     }
 }
+
+#[test]
+fn benchmark_agents_require_a_private_workspace_and_a_live_owner() {
+    use sandbox::{
+        SpawnLedger,
+        exec::{ProcessSpec, ShellLaunch, ShellSpec},
+        platform::detect_benchmark,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let root = parent.join("trial");
+    let ledger = SpawnLedger::new();
+    let detect = || detect_benchmark(root.clone(), Some(&ledger));
+    assert!(detect().is_err());
+    windows_security::create_private(&root).unwrap();
+    assert!(detect_benchmark(root.clone(), None).is_err());
+    let dos = windows_security::installation::Directory::pin(&root).unwrap();
+    assert!(detect_benchmark(dos.dos_path().unwrap().to_owned(), Some(&ledger)).is_err());
+    let agent = detect().unwrap();
+    assert!(agent.with_network_access().is_err());
+    assert!(
+        agent
+            .prepare_process(ProcessSpec::GitDiff {
+                cwd: root.clone(),
+                path: None
+            })
+            .is_err()
+    );
+    let spec = || ShellSpec {
+        script: "type answer.txt".into(),
+        cwd: Some(root.clone()),
+        interactive: false,
+        extra_env: vec![],
+    };
+    assert!(matches!(
+        agent.prepare_shell(spec()),
+        Ok(ShellLaunch::Isolated(_))
+    ));
+    for request in [
+        ShellSpec {
+            interactive: true,
+            ..spec()
+        },
+        ShellSpec {
+            extra_env: vec![("HOME".into(), "other".into())],
+            ..spec()
+        },
+        ShellSpec {
+            cwd: Some(parent),
+            ..spec()
+        },
+    ] {
+        assert!(agent.prepare_shell(request).is_err());
+    }
+    ledger.close_fence();
+    assert!(detect().is_err());
+    assert!(agent.prepare_shell(spec()).is_err());
+    assert_eq!(ledger.child_stats().registered, 0);
+}

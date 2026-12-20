@@ -17,6 +17,7 @@ on:
       - crates/evorch/tests/restart_admin.rs
       - crates/evorch/tests/restart_admin/**
       - crates/evorch/tests/*_e2e.rs
+      - crates/evorch-offline/tests/benchmark_e2e.rs
       - crates/evorch-offline/tests/inspect_e2e.rs
       - crates/evorch-offline/tests/lane_inspect_e2e.rs
       - crates/evorch-offline/tests/maintenance_e2e.rs
@@ -123,6 +124,7 @@ jobs:
             'snapshot::tests::',
             'benchmark::windows::tests::',
             'cancelled_callback_keeps_the_snapshot_store_until_its_worker_exits',
+            'cancelled_benchmark_stops_the_active_shell_and_fences_its_session',
             'native_verification_waits_for_exit_rejects_tampering_and_keeps_large_logs',
             'scratch::conditional_reset::tests::',
             'reset_empties_and_release_deletes_the_thread_directory',
@@ -156,17 +158,28 @@ jobs:
               throw "Missing runtime coverage for $case"
             }
           }
-      - name: Check offline CLI inspection, leases and maintenance
+      - name: Check offline inspection, leases, maintenance and frozen benchmark replays
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $timer = [Diagnostics.Stopwatch]::StartNew()
-          cargo test --locked --no-fail-fast -p evorch-offline --test inspect_e2e --test lane_inspect_e2e --test maintenance_e2e | Tee-Object -Variable offline
+          $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
+          # Match the preceding debug build so the integration tests can reuse
+          # its Cargo features and dependencies. Keep all four suites unfiltered.
+          $packages = @('-p', 'workbench-host', '-p', 'runtime', '-p', 'evorch-offline')
+          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { $packages += @('-p', 'gui') }
+          cargo test --locked --no-fail-fast @packages --test inspect_e2e --test lane_inspect_e2e --test maintenance_e2e --test benchmark_e2e -- --include-ignored | Tee-Object -Variable offline
           if ($LASTEXITCODE) { throw 'Offline CLI tests failed' }
           foreach ($case in 'inspecting_a_live_wal_reads_its_data_and_leaves_the_database_file_unchanged',
                              'run_adds_the_lane_section_with_the_marker_the_runtime_serialized',
                              'an_apply_in_progress_keeps_every_writer_out_until_it_ends',
-                             'a_killed_apply_releases_the_lease_and_leaves_the_database_as_it_was') {
+                             'a_killed_apply_releases_the_lease_and_leaves_the_database_as_it_was',
+                             'stats_restores_unconverted_rows_from_their_payload_once',
+                             'baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests',
+                             'record_never_opens_the_settings_database_or_rewrites_credentials',
+                             'final_usage_over_budget_poison_is_durable_and_skips_verification',
+                             'incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_verifier',
+                             'failed_nonselected_delegate_poison_survives_parent_recovery_and_selected_success') {
             if (-not ($offline -match "$case .* ok")) { throw "Missing offline test $case" }
           }
           Write-Host "Offline CLI checks including build took $($timer.ElapsedMilliseconds) ms"

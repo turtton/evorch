@@ -119,6 +119,7 @@ pub async fn replay(
         })
         .await?;
     let mut runtime_started = false;
+    let mut retired = false;
     let mut candidate_metrics = Metrics::default();
     let attempt = async {
         let session = compose(
@@ -127,7 +128,6 @@ pub async fn replay(
             model_catalog_dir,
             env,
             sandbox,
-            checkpoint.role,
         )
         .await?;
         lease.executing();
@@ -141,6 +141,7 @@ pub async fn replay(
             wait_bounded(&session.runtime, run, &baseline.spec, &session.token_usage).await;
         let final_text = session.runtime.run_result(run).ok().flatten();
         let events = session.finish_events().await?;
+        retired = true;
         let (phase, error) = terminal_outcome(phase, error, &events, &baseline.spec, run);
         candidate_metrics = local_metrics(&events, Some(run));
         let workspace = baseline.workspace.clone();
@@ -167,6 +168,13 @@ pub async fn replay(
         })
     }
     .await;
+    // An unconfirmed teardown cannot turn into a published trial.
+    // Keep active.lock even if the caller loses the error report.
+    if runtime_started && !retired {
+        return Err(attempt
+            .err()
+            .unwrap_or_else(|| invalid("candidate process teardown not proven")));
+    }
     let mut trial = attempt.unwrap_or_else(|error| Trial {
         name: trial_name.into(),
         candidate: Some(candidate),

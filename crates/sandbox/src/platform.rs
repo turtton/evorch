@@ -5,8 +5,8 @@
 //! has no backend and fails closed: detection returns [`SandboxError::Unavailable`] without
 //! starting anything, and there is no fallback to running unsandboxed.
 //!
-//! Callers that need the Linux PID namespace (evaluation measurement, benchmarks) keep using
-//! [`crate::BwrapSandbox`] directly; they stay Linux-only.
+//! Benchmark tools additionally require private processes. Evaluation measurement
+//! still needs the Linux PID namespace until its typed backend is available.
 
 use std::sync::Arc;
 
@@ -14,6 +14,27 @@ use std::sync::Arc;
 pub use crate::windows::verifier::detect_benchmark_verifier;
 
 use crate::{config::SandboxConfig, error::SandboxError, exec::Sandbox};
+
+/// Benchmark agents cannot opt into network or shared host processes.
+/// The Windows launch also requires a private, canonical directory and
+/// an owner for every Job. Call this probe from a blocking worker.
+pub fn detect_benchmark(
+    root: std::path::PathBuf,
+    ledger: Option<&crate::SpawnLedger>,
+) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    #[cfg(windows)]
+    return crate::windows::verifier::detect_agent(root, ledger);
+    #[cfg(not(windows))]
+    {
+        let config = SandboxConfig::new(root)
+            .isolate_processes()
+            .allow_network(false);
+        match ledger {
+            Some(ledger) => detect_owned(config, ledger),
+            None => detect(config),
+        }
+    }
+}
 
 /// Detect this platform's backend for `config`, probing it without a spawn ledger.
 pub fn detect(config: SandboxConfig) -> Result<Arc<dyn Sandbox>, SandboxError> {

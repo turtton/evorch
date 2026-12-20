@@ -272,7 +272,6 @@ async fn record_inner(
         model_catalog_dir,
         env,
         sandbox,
-        Role::Orchestrator,
     )
     .await?;
     let runtime = session

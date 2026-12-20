@@ -249,6 +249,39 @@ the verified `target\renderer-add-on\renderer` directory to `target\release`.
 Omit `-Release` for debug builds. Choose a fresh `-Destination` for each run.
 The desktop can run without this add-on.
 
+## Frozen benchmark runs
+
+Install Git for Windows for all users under Program Files. Run
+`evorch.exe benchmark record --spec task.json --output record`
+with a fresh output directory on local NTFS, outside the fixture and
+the configuration and model directories. Use the same
+provider settings as the workbench. The provider can receive fixture contents during the run.
+
+In the task JSON, use a standalone Windows executable as the verifier.
+For example, a verifier that checks `answer.txt` can use this definition.
+
+```json
+{
+  "program": ".\\verify.exe",
+  "args": ["--check", "answer.txt"],
+  "protected_paths": ["verify.exe"],
+  "allowed_changed_paths": ["answer.txt"]
+}
+```
+
+The program must be in the fixture and listed in `protected_paths`.
+Use literal arguments. Bundle dependencies into the program. It runs
+from a separate directory with the fresh verification tree as its
+working directory. It can read the projected files and cannot create
+children, write there or reach the network. Only declared changes
+are copied into that tree. The agent shell is noninteractive.
+
+Use `evorch.exe benchmark replay --record record --trial trial1 --profile local --model MODEL`
+with an existing profile and model, then `evorch.exe benchmark report --record record`.
+An interrupted run can leave `active.lock` in place to prevent reuse
+of a workspace while process cleanup is uncertain. Keep that record
+for diagnosis and use a new output directory.
+
 ## Current limitations
 
 * `git_diff` compares the index with the working tree in a private,

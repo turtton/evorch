@@ -10,14 +10,7 @@ struct VerifierSandbox {
     plan: Mutex<Option<Verifier>>,
 }
 
-/// Bind a single native trial to the canonical, private verification
-/// directory and to the same ledger as the trial's tool executor.
-/// Call from the blocking owner after reconstructing the expected tree.
-pub fn detect_benchmark_verifier(
-    root: PathBuf,
-    ledger: &SpawnLedger,
-    plan: Verifier,
-) -> Result<Arc<dyn Sandbox>, SandboxError> {
+fn private_workspace(root: PathBuf, ledger: &SpawnLedger) -> Result<Arc<Workspace>, SandboxError> {
     drop(ledger.admit().map_err(|e| unavailable(e.to_string()))?);
     let workspace =
         Workspace::capture(&SandboxBoundary::new(root)).map_err(|e| unavailable(e.to_string()))?;
@@ -27,13 +20,56 @@ pub fn detect_benchmark_verifier(
             .last()
             .is_some_and(|dir| relative::verify_private_directory(dir).is_ok())
     {
-        return Err(unavailable(
-            "The verifier needs a private canonical workspace",
-        ));
+        return Err(unavailable("Benchmarks need a private canonical workspace"));
     }
+    Ok(Arc::new(workspace))
+}
+
+/// Only expose the synchronous isolated shell. In particular this
+/// wrapper does not delegate network access or generic process starts.
+struct BenchmarkAgent(WindowsSandbox);
+
+impl Sandbox for BenchmarkAgent {
+    fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, SandboxError> {
+        Err(unavailable("Benchmark agents require supervised commands"))
+    }
+
+    fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
+        if spec.interactive {
+            return Err(unavailable("Benchmark commands must be noninteractive"));
+        }
+        let _guard = SpawnLedger::admit_optional(self.0.ledger.as_ref())
+            .map_err(|error| unavailable(error.to_string()))?;
+        self.0.prepare_shell(spec)
+    }
+}
+
+pub(crate) fn detect_agent(
+    root: PathBuf,
+    ledger: Option<&SpawnLedger>,
+) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    let ledger =
+        ledger.ok_or_else(|| unavailable("A Windows benchmark requires a process owner"))?;
+    let workspace = private_workspace(root, ledger)?;
+    let _guard = ledger.admit().map_err(|e| unavailable(e.to_string()))?;
+    Ok(Arc::new(BenchmarkAgent(WindowsSandbox {
+        workspace: Ok(workspace),
+        ledger: Some(ledger.clone()),
+    })))
+}
+
+/// Bind a single native trial to the canonical, private verification
+/// directory and to the same ledger as the trial's tool executor.
+/// Call from the blocking owner after reconstructing the expected tree.
+pub fn detect_benchmark_verifier(
+    root: PathBuf,
+    ledger: &SpawnLedger,
+    plan: Verifier,
+) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    let workspace = private_workspace(root, ledger)?;
     let _guard = ledger.admit().map_err(|e| unavailable(e.to_string()))?;
     Ok(Arc::new(VerifierSandbox {
-        workspace: Arc::new(workspace),
+        workspace,
         ledger: ledger.clone(),
         plan: Mutex::new(Some(plan)),
     }))

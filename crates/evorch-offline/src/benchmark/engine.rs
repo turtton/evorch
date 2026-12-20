@@ -5,10 +5,9 @@ use std::time::Duration;
 use event_bus::{AgentRunPhase, Event, EventBus};
 use routing::EnvLookup;
 use runtime::{
-    AgentRuntime, ExecutionPolicy, ModelSource, Role, RunId, RuntimeComposition, compose_runtime,
-    production_executor,
+    AgentRuntime, ModelSource, RunId, RuntimeComposition, benchmark_executor, compose_runtime,
 };
-use sandbox::DirectSandbox;
+use sandbox::{DirectSandbox, SpawnLedger};
 use tools::ToolExecutor;
 
 use super::storage::Metrics;
@@ -25,28 +24,16 @@ pub(super) struct Session {
     pub runtime: AgentRuntime,
     events: Arc<Mutex<Vec<Event>>>,
     pub token_usage: tokio::sync::watch::Receiver<BudgetUsage>,
-    stop_events: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    event_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stop_events: tokio::sync::oneshot::Sender<()>,
+    event_task: tokio::task::JoinHandle<()>,
+    owner: ProcessOwner,
 }
 
 impl Session {
-    pub async fn finish_events(&self) -> BenchmarkResult<Vec<Event>> {
-        if let Some(sender) = self
-            .stop_events
-            .lock()
-            .map_err(|e| invalid(e.to_string()))?
-            .take()
-        {
-            let _ = sender.send(());
-        }
-        let task = self
-            .event_task
-            .lock()
-            .map_err(|e| invalid(e.to_string()))?
-            .take();
-        if let Some(task) = task {
-            task.await?;
-        }
+    pub async fn finish_events(self) -> BenchmarkResult<Vec<Event>> {
+        self.owner.finish().await?;
+        let _ = self.stop_events.send(());
+        self.event_task.await?;
         Ok(self
             .events
             .lock()
@@ -61,7 +48,6 @@ pub(super) async fn compose(
     model_catalog_dir: Option<PathBuf>,
     env: Arc<dyn EnvLookup>,
     sandbox: SandboxChoice,
-    role: Role,
 ) -> BenchmarkResult<Session> {
     let config = config::Config::load(&config::LoadOptions {
         project_dir: Some(workspace.into()),
@@ -70,19 +56,23 @@ pub(super) async fn compose(
         ..Default::default()
     })?;
     let bus = Arc::new(EventBus::new(65536));
+    let ledger = SpawnLedger::new();
     let executor = match sandbox {
-        SandboxChoice::Production => production_executor(
-            bus.clone(),
-            &ExecutionPolicy::for_role(role),
-            workspace.into(),
-        )?,
-        SandboxChoice::DirectUnchecked => Arc::new(ToolExecutor::with_standard_tools_in(
-            bus.clone(),
-            Arc::new(DirectSandbox::new_unchecked()),
-            Some(workspace.into()),
-        )),
+        SandboxChoice::Production => {
+            benchmark_executor(bus.clone(), workspace.into(), Some(ledger.clone())).await?
+        }
+        SandboxChoice::DirectUnchecked => {
+            let executor = ToolExecutor::with_standard_tools_in(
+                bus.clone(),
+                Arc::new(DirectSandbox::new_unchecked()),
+                Some(workspace.into()),
+            )
+            .with_spawn_ledger(ledger.clone());
+            executor.set_workspace_boundary(workspace.into())?;
+            executor.deny_host_access();
+            Arc::new(executor)
+        }
     };
-    executor.set_workspace_boundary(workspace.into())?;
     let credential_dir = user_config_dir
         .clone()
         .or_else(config::user_config_dir)
@@ -103,6 +93,7 @@ pub(super) async fn compose(
         workspace: None,
     })?
     .runtime
+    .with_spawn_ledger(ledger.clone())
     // Run IDs appear in model context; fixed IDs keep trial prompts comparable.
     .with_sequential_run_ids();
     let runtime = match sandbox {
@@ -139,11 +130,12 @@ pub(super) async fn compose(
         }
     });
     Ok(Session {
+        owner: ProcessOwner::new(ledger, Some(runtime.clone())),
         runtime,
         events,
         token_usage,
-        stop_events: Mutex::new(Some(stop)),
-        event_task: Mutex::new(Some(task)),
+        stop_events: stop,
+        event_task: task,
     })
 }
 
@@ -317,19 +309,44 @@ impl Drop for Lease {
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        if let Ok(task) = self.event_task.get_mut()
-            && let Some(task) = task.take()
-        {
-            task.abort();
-        }
+/// An independent task owns retirement from before the first dispatch.
+/// Dropping the sender requests cancellation. Dropping the join handle while
+/// already finishing leaves that same task in charge of reaping the children.
+pub(super) struct ProcessOwner {
+    done: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<BenchmarkResult<()>>,
+}
+
+impl ProcessOwner {
+    pub(super) fn new(ledger: SpawnLedger, runtime: Option<AgentRuntime>) -> Self {
+        let (done, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if stopped.await.is_err()
+                && let Some(runtime) = &runtime
+            {
+                for agent in runtime.list_agents() {
+                    if matches!(
+                        agent.phase,
+                        AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
+                    ) {
+                        let _ = runtime.cancel_subtree(agent.run_id);
+                    }
+                }
+            }
+            finish_children(ledger).await
+        });
+        Self { done, task }
+    }
+
+    pub(super) async fn finish(self) -> BenchmarkResult<()> {
+        let _ = self.done.send(());
+        self.task.await?
     }
 }
 
 /// Complete one entire process lifetime before accepting its results or
 /// reusing its workspace. A timed-out fence still leaves the lease retained.
-pub(super) async fn finish_children(ledger: sandbox::SpawnLedger) -> BenchmarkResult<()> {
+async fn finish_children(ledger: SpawnLedger) -> BenchmarkResult<()> {
     tokio::time::timeout(Duration::from_secs(30), async move {
         let ledger = tokio::task::spawn_blocking(move || {
             ledger.close_fence();
@@ -348,3 +365,6 @@ pub(super) async fn finish_children(ledger: sandbox::SpawnLedger) -> BenchmarkRe
     .await
     .map_err(|_| invalid("benchmark process teardown could not be confirmed"))?
 }
+
+#[cfg(test)]
+mod tests;

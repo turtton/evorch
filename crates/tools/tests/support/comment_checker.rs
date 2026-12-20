@@ -41,6 +41,11 @@ fn main() {
         return benchmark_fixture(&args[1..]);
     }
     #[cfg(windows)]
+    if args == ["--hold-shell"] {
+        std::thread::sleep(std::time::Duration::from_secs(90));
+        panic!("the cancelled benchmark should have retired this command");
+    }
+    #[cfg(windows)]
     if args == ["--publish-search"] {
         std::fs::write("notes.txt", b"updated").unwrap();
         println!("published");
@@ -263,6 +268,7 @@ fn benchmark_fixture(args: &[String]) {
     }
     assert_eq!(args, ["two words", "", "文字"]);
     assert!(!fs::exists("target/poison").unwrap());
+    assert!(!fs::exists(".benchmark-tool-output").unwrap());
     assert_eq!(fs::read(".gitignore").unwrap(), b"ignored.txt\n");
     assert!(
         fs::read_to_string("verify.sh")

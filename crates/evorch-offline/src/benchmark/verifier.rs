@@ -66,13 +66,14 @@ pub(super) async fn evaluate(
     };
     // From the first possible dispatch to the last reaped process, even
     // cancellation of this future must not remove the workspace.
+    let owner = super::engine::ProcessOwner::new(job.ledger.clone(), None);
     job.directory.disable_cleanup(true);
     let result = job
         .executor
         .execute(&ctx, "shell", "benchmark-verifier", job.args.take())
         .await;
     let drained = job.executor.drain_shell_jobs(&ctx.run_id).await;
-    super::engine::finish_children(job.ledger.clone()).await?;
+    owner.finish().await?;
     drained?;
     tokio::task::spawn_blocking(move || {
         let Job {
@@ -164,7 +165,7 @@ fn prepare(workspace: &Path, context: &VerificationContext) -> BenchmarkResult<P
         (sandbox, command)
     };
     #[cfg(not(windows))]
-    let (sandbox, command) = prepare_script(&workspace, context, &current)?;
+    let (sandbox, command) = prepare_script(&workspace, context, &current, &ledger)?;
     let executor = ToolExecutor::with_standard_tools_in(
         Arc::new(EventBus::new(32)),
         sandbox,
@@ -193,8 +194,9 @@ fn prepare_script(
     workspace: &Path,
     context: &VerificationContext,
     current: &BTreeMap<PathBuf, Vec<u8>>,
+    ledger: &SpawnLedger,
 ) -> BenchmarkResult<(Arc<dyn sandbox::Sandbox>, String)> {
-    use sandbox::{BwrapSandbox, DirectSandbox, SandboxConfig};
+    use sandbox::DirectSandbox;
     super::storage::copy_fixture(&context.fixture, workspace)?;
     for path in &context.spec.verifier.allowed_changed_paths {
         let target = workspace.join(path);
@@ -208,11 +210,9 @@ fn prepare_script(
         }
     }
     let sandbox: Arc<dyn sandbox::Sandbox> = match context.sandbox {
-        SandboxChoice::Production => Arc::new(BwrapSandbox::detect(
-            SandboxConfig::new(workspace.to_owned())
-                .isolate_processes()
-                .allow_network(false),
-        )?),
+        SandboxChoice::Production => {
+            sandbox::platform::detect_benchmark(workspace.to_owned(), Some(ledger))?
+        }
         SandboxChoice::DirectUnchecked => Arc::new(DirectSandbox::new_unchecked()),
     };
     let command = std::iter::once(&context.spec.verifier.program)
