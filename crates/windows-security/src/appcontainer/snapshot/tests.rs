@@ -257,3 +257,95 @@ fn scratch_cleanup_rejects_a_hard_link_to_an_existing_file() {
     assert!(project.close().is_err());
     assert_eq!(fs::read_to_string(original).unwrap(), "file");
 }
+
+#[test]
+fn scoped_search_pins_the_exact_cwd_and_limits_the_entire_walk() {
+    use crate::appcontainer::{Invocation, token::Package};
+    let f = Fixture::new();
+    let dir = f.root.join("sub folder").join("対象");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("input"), b"found").unwrap();
+    fs::hard_link(f.root.join("data"), f.root.join("sibling")).unwrap();
+    let prepare = |cmd: &str, cwd: &str, limits: Limits, check: Check<'_>| {
+        let plan = Invocation::parse(cmd.into())?;
+        Project::for_package(
+            &f.parent,
+            &f.root,
+            f.id,
+            plan.layout(Path::new(cwd)).unwrap(),
+            limits,
+            check,
+            Package::new()?,
+        )
+    };
+    let cwd = "sub folder/対象";
+    // Three names at root, two under sub folder, one under the selected cwd.
+    let limits = Limits {
+        entries: 6,
+        depth: 3,
+        bytes: 5,
+    };
+    // The other file in "sub folder" alone exceeds the five-byte cap.
+    let start = std::time::Instant::now();
+    let stage = prepare("fd | rg input -", cwd, limits, &mut || Ok(())).unwrap();
+    eprintln!(
+        "Scoped search snapshot, six names and five bytes: {:?}",
+        start.elapsed()
+    );
+    let view = stage.stage.workspace.join("source");
+    assert_eq!(stage.stage.cwd, view.join(cwd));
+    assert_eq!(fs::read(stage.stage.cwd.join("input")).unwrap(), b"found");
+    assert_eq!(fs::read_dir(view.join("sub folder")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(view).unwrap().count(), 1);
+    stage.close().unwrap();
+    for (command, path, cap) in [
+        ("rg found", "Sub folder/対象", limits),
+        ("fd", "sub folder/../対象", limits),
+        ("fd", "sub folder/日本語.txt", limits),
+        (
+            "rg found",
+            cwd,
+            Limits {
+                entries: 5,
+                ..limits
+            },
+        ),
+        ("rg found", cwd, Limits { bytes: 4, ..limits }),
+        ("rg found", cwd, Limits { depth: 2, ..limits }),
+        ("rg found", "", Limits::default()),
+        ("type input | rg found -", cwd, Limits::default()),
+    ] {
+        assert!(
+            prepare(command, path, cap, &mut || Ok(())).is_err(),
+            "{command} {path}"
+        );
+        f.clean();
+    }
+    let mut visited = 0;
+    let mut check = || {
+        visited += 1;
+        if visited == 5 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    };
+    assert!(
+        matches!(prepare("rg found",cwd,limits,&mut check), Err(e) if e.kind()==io::ErrorKind::Interrupted)
+    );
+    f.clean();
+    let mut held = false;
+    let prepared = prepare("rg found", cwd, limits, &mut || {
+        if !held && File::options().write(true).open(dir.join("input")).is_err() {
+            assert!(fs::rename(&dir, f.root.join("moved")).is_err());
+            held = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(held);
+    prepared.close().unwrap();
+    f.clean();
+    fs::hard_link(dir.join("input"), f.root.join("alias")).unwrap();
+    assert!(prepare("fd", cwd, Limits::default(), &mut || Ok(())).is_err());
+    f.clean();
+}

@@ -100,6 +100,51 @@ async fn packaged_search_uses_only_the_verified_images() {
         result.content
     );
     assert_eq!(fs::read_to_string(notes).unwrap(), "updated");
+    // Scope belongs to the producer. A project command piped to rg
+    // must still validate its entire workspace before executing.
+    fs::create_dir(project.join(".git")).unwrap();
+    fs::write(cwd.join(".gitignore"), "omitted.txt\n").unwrap();
+    fs::write(cwd.join("omitted.txt"), "ignored").unwrap();
+    let search = || shell.execute(json!({"command":"rg --files", "cwd":"sub"}));
+    let initial = search().await.unwrap();
+    assert!(
+        !initial.is_error
+            && initial.content.contains("needle 項目.txt")
+            && !initial.content.contains("omitted.txt"),
+        "{}",
+        initial.content
+    );
+    fs::hard_link(project.join("source"), project.join("alias")).unwrap();
+    let scoped = search().await.unwrap();
+    assert!(
+        !scoped.is_error
+            && scoped.content.contains("needle 項目.txt")
+            && !scoped.content.contains("omitted.txt"),
+        "{}",
+        scoped.content
+    );
+    let found = shell
+        .execute(json!({"command":"fd -e txt | rg needle -", "cwd":"sub"}))
+        .await
+        .unwrap();
+    assert!(
+        !found.is_error && found.content.contains("needle 項目.txt"),
+        "{}",
+        found.content
+    );
+    let before = ledger.child_stats().registered;
+    for command in [
+        r".\producer.exe --publish-search | rg published -",
+        "type notes.txt | rg updated -",
+    ] {
+        assert!(matches!(
+            shell.execute(json!({"command":command, "cwd":"sub"})).await,
+            Err(ToolError::SpawnFailed { .. })
+        ));
+    }
+    fs::hard_link(cwd.join("notes.txt"), cwd.join("alias")).unwrap();
+    assert!(matches!(search().await, Err(ToolError::SpawnFailed { .. })));
+    assert_eq!(ledger.child_stats().registered, before);
     shell.drain_shell_jobs("").await.unwrap();
     ledger.join_workers().await.unwrap();
     let stats = ledger.child_stats();

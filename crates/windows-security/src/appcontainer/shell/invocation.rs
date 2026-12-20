@@ -1,7 +1,10 @@
 //! Parse a single command or a bounded pipeline. A shell command is
 //! never built from a program's output or from the parsed arguments.
 use super::{
-    super::{process::Program, snapshot::Layout},
+    super::{
+        process::Program,
+        snapshot::{Layout, Scope},
+    },
     Image, git,
     search::Search,
 };
@@ -243,6 +246,11 @@ impl Invocation {
             image,
             edit_data: self.edit_data,
             nested: matches!(self.first.0, Kind::GitDiff(_)) || self.uses_search(),
+            scope: if matches!(self.first.0, Kind::Search(..)) && !cwd.as_os_str().is_empty() {
+                Scope::Search(cwd)
+            } else {
+                Scope::Full
+            },
         })
     }
 
@@ -641,6 +649,23 @@ mod tests {
         plan.allow_project_edits();
         let layout = plan.layout(std::path::Path::new("sub")).unwrap();
         assert!(layout.nested && layout.edit_data && layout.image.is_some());
+        assert!(matches!(layout.scope, Scope::Full));
+        for command in ["fd", "rg --files | sort", "fd | rg doc -"] {
+            let plan = Invocation::parse(command.to_owned()).unwrap();
+            let path = std::path::Path::new("src");
+            assert!(matches!(plan.layout(path).unwrap().scope, Scope::Search(p) if p == path));
+            assert!(matches!(
+                plan.layout(std::path::Path::new("")).unwrap().scope,
+                Scope::Full
+            ));
+        }
+        for command in ["dir", "type file.txt | rg term -"] {
+            let plan = Invocation::parse(command.to_owned()).unwrap();
+            assert!(matches!(
+                plan.layout(std::path::Path::new("src")).unwrap().scope,
+                Scope::Full
+            ));
+        }
     }
 
     #[test]
