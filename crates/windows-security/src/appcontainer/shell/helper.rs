@@ -89,6 +89,23 @@ impl Image {
         Self::install(stage, None, (name, file), limit, None, check)
     }
 
+    /// Keep the verified installation and the selected project disjoint.
+    pub(super) fn pin_source(
+        path: &Path,
+        workspace: (u64, u64),
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<File> {
+        check()?;
+        let (file, parents) = installation::pin_executable(path)?;
+        for dir in &parents {
+            if identity(dir)? == workspace {
+                return Err(denied());
+            }
+        }
+        relative::require_unnamed_stream(&file)?;
+        Ok(file)
+    }
+
     /// Only accept pinned sources selected by a typed operation. Keep the
     /// verified file identities locked through confirmed Job retirement.
     pub(super) fn install(
@@ -152,7 +169,7 @@ impl Image {
                 if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "Windows Git worker does not match this build",
+                        format!("Windows {name} does not match this build"),
                     ));
                 }
             }

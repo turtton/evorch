@@ -1,7 +1,7 @@
 //! Keep the LPAC loader directory separate from every project file.
 mod repository;
 use super::{super::stage, *};
-use crate::{denied, identity, installation};
+use crate::denied;
 pub use repository::NotRepository;
 pub(super) use repository::{prepare, resolve};
 
@@ -40,13 +40,7 @@ impl Image {
     ) -> io::Result<Self> {
         check()?;
         let (path, digest) = worker()?;
-        let (file, parents) = installation::pin_executable(&path)?;
-        for dir in &parents {
-            if identity(dir)? == workspace {
-                return Err(denied());
-            }
-        }
-        relative::require_unnamed_stream(&file)?;
+        let file = Self::pin_source(&path, workspace, check)?;
         Self::install(
             stage,
             Some("git bin"),

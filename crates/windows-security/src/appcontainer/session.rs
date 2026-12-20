@@ -206,7 +206,7 @@ impl Session {
         }
         let stage = &mut resources.project.stage;
         let edit = match stage.edits.take() {
-            Some(manifest) if successful => manifest.collect(&stage.snapshot),
+            Some((manifest, source)) if successful => manifest.collect(&source),
             _ => Ok(None),
         };
         let cleanup = resources.close(owner);

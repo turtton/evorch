@@ -31,13 +31,12 @@ impl Default for Limits {
     }
 }
 
-pub(super) enum Layout<'a> {
-    Workspace {
-        cwd: &'a Path,
-        image: Option<&'a Path>,
-        edit_data: bool,
-    },
-    Repository(&'a Path),
+pub(super) struct Layout<'a> {
+    pub cwd: &'a Path,
+    pub image: Option<&'a Path>,
+    pub edit_data: bool,
+    /// Reserve sibling directories for verified loader images.
+    pub nested: bool,
 }
 
 pub(super) struct Project {
@@ -82,10 +81,11 @@ impl Project {
             parent,
             source,
             expected,
-            Layout::Workspace {
+            Layout {
                 cwd,
                 image: None,
                 edit_data: false,
+                nested: false,
             },
             limits,
             check,
@@ -122,15 +122,13 @@ impl Project {
                 // A separate read-only subtree keeps imported project
                 // files out of the worker's loader directory.
                 let nested;
-                let (destination, depth, selection) = match layout {
-                    Layout::Workspace { cwd, image, .. } => {
-                        (&stage.snapshot, 0, image.map(|name| cwd.join(name)))
-                    }
-                    Layout::Repository(_) => {
-                        nested = objects.create(&stage.snapshot, Path::new("source"), true)?;
-                        stage.cwd.push("source");
-                        (&nested, 1, None)
-                    }
+                let selection = layout.image.map(|name| layout.cwd.join(name));
+                let (destination, depth) = if layout.nested {
+                    nested = objects.create(&stage.snapshot, Path::new("source"), true)?;
+                    stage.cwd.push("source");
+                    (&nested, 1)
+                } else {
+                    (&stage.snapshot, 0)
                 };
                 let mut copy = |writable: Option<&relative::StagedObjects<'_>>| {
                     let mut import = Import {
@@ -152,16 +150,12 @@ impl Project {
                     if selection.is_some() {
                         stage.selected_image = Some(import.selected.ok_or_else(denied)?);
                     }
-                    stage.edits = import.edits;
+                    if let Some(manifest) = import.edits {
+                        stage.edits = Some((manifest, destination.try_clone()?));
+                    }
                     Ok(tree)
                 };
-                if matches!(
-                    layout,
-                    Layout::Workspace {
-                        edit_data: true,
-                        ..
-                    }
-                ) {
+                if layout.edit_data {
                     let grant = format!("(A;;GRGW;;;{})S:(ML;;NW;;;LW)", stage.package.string()?);
                     relative::StagedObjects::with_acl(&grant, |edit| copy(Some(edit)))
                 } else {
@@ -173,8 +167,7 @@ impl Project {
             // Reject aliases, absolute paths and short-name spellings. Do not
             // resolve the working directory again through the live host path.
             let mut entries = tree.as_slice();
-            let (Layout::Workspace { cwd, .. } | Layout::Repository(cwd)) = layout;
-            for part in cwd.components() {
+            for part in layout.cwd.components() {
                 let Component::Normal(name) = part else {
                     return Err(denied());
                 };

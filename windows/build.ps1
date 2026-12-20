@@ -8,6 +8,7 @@ if ($Release) { $flags += '--release'; $profileName = 'release' }
 $guest = 'target/wasm32-wasip1/release/evorch-js-worker.wasm'
 if (!(Test-Path $guest -PathType Leaf)) { throw "Build the WASI guest first ($guest)" }
 $env:EVORCH_JS_GUEST_WASM = (Resolve-Path $guest).Path
+& "$PSScriptRoot/install-search.ps1" -ProfileName $profileName
 # A previous build in the same PowerShell must not affect the worker image.
 $env:EVORCH_WINDOWS_GIT_SHA256 = $null
 cargo build @flags -p evorch-js-worker --bin evorch-js-worker -p windows-security --features windows-security/diff-worker --bin evorch-git-worker
@@ -46,6 +47,7 @@ if ($TestWorker -or $TestRecovery) {
     $previousWorker = $env:EVORCH_TEST_JS_REQUIRED
     try {
         Copy-Item -Path $worker, $gitWorker -Destination $install.FullName
+        Copy-Item -LiteralPath "target/$profileName/search" -Destination $install.FullName -Recurse
         if ($TestWorker) {
             $test = @($tests | Where-Object { $_.target.name -eq 'windows_js' })
             if ($test.Count -ne 1) { throw 'Expected one Windows JS test binary' }
@@ -53,7 +55,9 @@ if ($TestWorker -or $TestRecovery) {
             Copy-Item $test[0].executable $harness
             $env:EVORCH_TEST_JS_REQUIRED = "1"
             $suite = & $harness --list
-            if ($LASTEXITCODE -or !($suite -match 'git::packaged_worker_reports_unstaged_changes: test') -or !($suite -match 'verified_worker_runs_without_host_capabilities_and_reaps_on_drop: test')) {
+            if ($LASTEXITCODE -or !($suite -match 'git::packaged_worker_reports_unstaged_changes: test') -or
+                !($suite -match 'search::packaged_search_uses_only_the_verified_images: test') -or
+                !($suite -match 'verified_worker_runs_without_host_capabilities_and_reaps_on_drop: test')) {
                 throw 'A packaged worker test is missing'
             }
             & $harness --nocapture

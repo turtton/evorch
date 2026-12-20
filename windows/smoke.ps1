@@ -7,8 +7,10 @@ $project = New-Item -ItemType Directory -Path "$root/テスト project"
 foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline', 'evorch-js-worker', 'evorch-git-worker') {
     Copy-Item "$BuildDir/$name.exe" $bin
 }
+Copy-Item -LiteralPath "$BuildDir/search" -Destination $bin -Recurse
 $nextBin = New-Item -ItemType Directory -Path "$root/次の Core"
 Copy-Item "$bin/*.exe" $nextBin
+Copy-Item -LiteralPath "$bin/search" -Destination $nextBin -Recurse
 $currentCore = "$bin\evorch-core.exe"
 $nextCore = "$nextBin\evorch-core.exe"
 $installations = [ordered]@{current = $currentCore; alternate = $nextCore}
@@ -17,6 +19,7 @@ if ($TestHandoff) {
     Copy-Item "$BuildDir/e2e-update-gui.exe" $driver
     $upgradeBin = New-Item -ItemType Directory -Path "$root/別のビルド"
     Copy-Item "$bin/*.exe" $upgradeBin
+    Copy-Item -LiteralPath "$bin/search" -Destination $upgradeBin -Recurse
     $upgradeCore = "$upgradeBin\evorch-core.exe"
     Copy-Item "$BuildDir/windows-handoff-test-core.exe" $upgradeCore -Force
     $selector = New-Item -ItemType Directory -Path "$root/選択 editor"

@@ -3,6 +3,7 @@
 use super::{
     super::{process::Program, snapshot::Layout},
     Image, git,
+    search::Search,
 };
 use std::{ffi::OsString, fs::File, io, path::PathBuf, sync::Arc};
 
@@ -58,6 +59,7 @@ impl Stage {
 enum Kind {
     Script(OsString),
     GitDiff(Option<String>),
+    Search(Search, Vec<OsString>),
     WorkspaceExecutable {
         image: PathBuf,
         args: Vec<OsString>,
@@ -98,13 +100,13 @@ impl Invocation {
         let (producer, consumers) = split_pipeline(text)?;
         if consumers.is_empty() {
             return Ok(Self {
-                first: Command::parse(script)?,
+                first: Command::parse(script, false)?,
                 tail: Vec::new(),
                 edit_data: false,
             });
         }
         let producer = producer.trim_matches([' ', '\t']);
-        let first = Command::parse(producer.to_owned())?;
+        let first = Command::parse(producer.to_owned(), false)?;
         if matches!(first.0, Kind::Script(_)) {
             let (name, args) = split_name(producer);
             if !["echo", "type", "dir"]
@@ -215,30 +217,33 @@ impl Invocation {
         );
     }
 
-    /// Explicit project binaries cannot be selected from attachment or
-    /// external read grants. Only the first stage can name a binary.
+    fn uses_search(&self) -> bool {
+        std::iter::once(&self.first)
+            .chain(&self.tail)
+            .any(|item| matches!(item.0, Kind::Search(..)))
+    }
+
+    /// Keep explicit project binaries and bundled search commands out
+    /// of attachment and external read grants, even in a pipeline.
     pub fn requires_project(&self) -> bool {
-        matches!(self.first.0, Kind::WorkspaceExecutable { .. })
+        matches!(self.first.0, Kind::WorkspaceExecutable { .. }) || self.uses_search()
     }
 
     pub(in crate::appcontainer) fn layout<'a>(
         &'a self,
         cwd: &'a std::path::Path,
     ) -> Option<Layout<'a>> {
-        match &self.first.0 {
-            Kind::Standalone { .. } | Kind::Video { .. } => None,
-            Kind::GitDiff(_) => Some(Layout::Repository(cwd)),
-            Kind::WorkspaceExecutable { image, .. } => Some(Layout::Workspace {
-                cwd,
-                image: Some(image),
-                edit_data: self.edit_data,
-            }),
-            _ => Some(Layout::Workspace {
-                cwd,
-                image: None,
-                edit_data: self.edit_data,
-            }),
-        }
+        let image = match &self.first.0 {
+            Kind::Standalone { .. } | Kind::Video { .. } => return None,
+            Kind::WorkspaceExecutable { image, .. } => Some(image.as_path()),
+            _ => None,
+        };
+        Some(Layout {
+            cwd,
+            image,
+            edit_data: self.edit_data,
+            nested: matches!(self.first.0, Kind::GitDiff(_)) || self.uses_search(),
+        })
     }
 
     pub(in crate::appcontainer) fn pin(
@@ -248,13 +253,14 @@ impl Invocation {
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Pinned> {
         Ok(Pinned {
-            first: self.first.pin(stage, workspace, check)?,
+            first: self.first.pin(stage, workspace, 0, check)?,
             tail: self
                 .tail
                 .into_iter()
-                .map(|command| {
+                .enumerate()
+                .map(|(index, command)| {
                     check()?;
-                    command.pin(stage, workspace, check)
+                    command.pin(stage, workspace, index + 1, check)
                 })
                 .collect::<io::Result<_>>()?,
         })
@@ -315,8 +321,9 @@ fn split_pipeline(text: &str) -> io::Result<(&str, Vec<&str>)> {
 
 impl Command {
     fn consumer(consumer: &str) -> io::Result<Self> {
-        let stage = Self::parse(consumer.to_owned())?;
+        let stage = Self::parse(consumer.to_owned(), true)?;
         match &stage.0 {
+            Kind::Search(Search::Ripgrep, _) => {}
             Kind::Utility {
                 image: "sort.exe",
                 args,
@@ -342,7 +349,7 @@ impl Command {
         Ok(stage)
     }
 
-    fn parse(script: String) -> io::Result<Self> {
+    fn parse(script: String, filter: bool) -> io::Result<Self> {
         let text = script.trim_start_matches([' ', '\t']);
         let start = text.strip_prefix('"').unwrap_or(text);
         if start.starts_with(r".\") || start.starts_with("./") {
@@ -370,6 +377,10 @@ impl Command {
             }));
         }
         let (name, rest) = split_name(text);
+        if let Some(tool) = Search::resolve(name) {
+            let args = tool.arguments(&literal_arguments(rest)?, filter)?;
+            return Ok(Self(Kind::Search(tool, args)));
+        }
         // DIR probes the volume root even for /B. An LPAC can list
         // its working directory but must not acquire rights on that root.
         // Enumerate with a constant FOR command instead. FOR variables
@@ -400,6 +411,7 @@ impl Command {
         self,
         stage: &mut super::super::stage::Stage,
         workspace: (u64, u64),
+        slot: usize,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Stage> {
         let mut input = None;
@@ -427,6 +439,10 @@ impl Command {
             Kind::WorkspaceExecutable { image, args } => {
                 (Image::workspace(stage, &image)?, Bound::Executable(args))
             }
+            Kind::Search(tool, args) => (
+                tool.pin(stage, workspace, slot, check)?,
+                Bound::Executable(args),
+            ),
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
             Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
             Kind::GitDiff(path) => {
@@ -562,6 +578,109 @@ mod tests {
             "a\0b",
         ] {
             assert!(Invocation::parse(format!("sort {arg}")).is_err(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn searches_only_read_the_project_or_the_explicit_pipe() {
+        for command in [
+            "rG.ExE --files -g *.rs",
+            r#"rg -n -F "two words" "日本語 dir\data.txt""#,
+            "fd -t f -e md",
+            "fd --hidden test ./src",
+            "fd | rg pattern - | rg -v filter - | rg ending -",
+            "type file.txt|rg word -",
+            "echo marker | sort | rg marker -",
+        ] {
+            let mut plan = Invocation::parse(command.into()).unwrap();
+            assert!(plan.requires_project());
+            plan.allow_project_edits();
+            let layout = plan.layout(std::path::Path::new("")).unwrap();
+            assert!(layout.nested);
+            assert_eq!(layout.edit_data, matches!(plan.first.0, Kind::Script(_)));
+        }
+        let plan = Invocation::parse("rg -i -- --pre".into()).unwrap();
+        let Kind::Search(Search::Ripgrep, args) = plan.first.0 else {
+            panic!()
+        };
+        assert_eq!(
+            args,
+            [
+                "--no-config",
+                "--no-ignore-parent",
+                "--no-ignore-global",
+                "--color=never",
+                "-j2",
+                "-i",
+                "--",
+                "--pre",
+                "."
+            ]
+            .map(OsString::from)
+        );
+        let plan = Invocation::parse("fd".into()).unwrap();
+        let Kind::Search(Search::Fd, args) = plan.first.0 else {
+            panic!()
+        };
+        assert_eq!(
+            args,
+            [
+                "--no-ignore",
+                "--no-ignore-parent",
+                "--color=never",
+                "-j2",
+                "--",
+                ".",
+                "."
+            ]
+            .map(OsString::from)
+        );
+        let plan = Invocation::parse(r".\rg.exe -x".into()).unwrap();
+        assert!(matches!(plan.first.0, Kind::WorkspaceExecutable { .. }));
+        let mut plan = Invocation::parse(r".\tool.exe | rg marker -".into()).unwrap();
+        plan.allow_project_edits();
+        let layout = plan.layout(std::path::Path::new("sub")).unwrap();
+        assert!(layout.nested && layout.edit_data && layout.image.is_some());
+    }
+
+    #[test]
+    fn search_refuses_command_execution_external_paths_and_ambiguous_filters() {
+        for cmd in [
+            "rg",
+            "rg --pre cat abc",
+            "rg -z abc",
+            "rg p --search-zip",
+            "rg --ignore-file foo p",
+            "rg -f foo",
+            "rg -g --pre p",
+            "rg -t",
+            "fd --exec helper",
+            "fd -X helper",
+            "fd -x echo",
+            "fd --base-directory ..",
+            "rg term ..",
+            "rg abc /tmp",
+            r"rg abc \other",
+            "fd abc ../other",
+            r"fd abc C:\other",
+            r"rg --files \\host\dir",
+            "rg --files aux.log",
+            "rg p file:stream",
+            r"rg t .\other\..\..",
+            r"rg t sub\\dir",
+            "rg p -",
+            "fd p -",
+            "fd|fd",
+            "type data | rg --files -",
+            "type data | rg term",
+            "echo hi | rg term file",
+            "echo hi | rg term - .",
+            "rg p || echo",
+            "fd name > file",
+            "fd --exec-batch=x",
+            "rg -g -- p",
+        ] {
+            assert!(Invocation::parse(cmd.into()).is_err(), "{cmd}");
         }
     }
 

@@ -263,7 +263,7 @@ impl Sandbox for WindowsSandbox {
         let cwd = directory::Directory::shell(workspace, spec.cwd.as_deref())?;
         if command.requires_project() && !matches!(cwd, directory::Directory::Project(_)) {
             return Err(unavailable(
-                "Only the selected project can supply an isolated executable",
+                "Isolated project executables and search commands require a project working directory",
             ));
         }
         Ok(ShellLaunch::Isolated(IsolatedProcess {

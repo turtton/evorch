@@ -25,7 +25,8 @@ pub(super) struct Stage {
     pub cpu: Option<crate::job::CpuQuota>,
     /// Identity of the one explicitly selected executable copy, if any.
     pub selected_image: Option<(u64, u64)>,
-    pub(super) edits: Option<super::snapshot::Manifest>,
+    /// Retain the exact imported directory, which may be nested beside loader images.
+    pub(super) edits: Option<(super::snapshot::Manifest, File)>,
     pub(super) snapshot: File,
     _pins: Vec<File>,
 }

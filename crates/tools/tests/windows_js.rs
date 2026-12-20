@@ -1,7 +1,9 @@
-//! Test both packaged workers with their production launchers and job ledger.
+//! Test the packaged tools with their production launchers and job ledger.
 #![cfg(windows)]
 #[path = "windows_js/git.rs"]
 mod git;
+#[path = "windows_js/search.rs"]
+mod search;
 use sandbox::SpawnLedger;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -11,6 +13,13 @@ use tools::tools::run_js::{
     protocol::{read_message, write_message},
     worker::{LaunchError, WorkerConnection},
 };
+
+// The shell handle allocator belongs to the process. build.ps1 owns and
+// removes this private installation after every test in the harness exits.
+fn configure_shell_handles() {
+    let handles = std::env::current_exe().unwrap().with_file_name("handles");
+    tools::set_shell_job_handle_dir(handles).unwrap();
+}
 
 async fn launch(ledger: &SpawnLedger) -> Result<WorkerConnection, LaunchError> {
     WorkerLauncher::production()
@@ -214,7 +223,7 @@ mod isolated {
             return;
         }
         let root = tempfile::tempdir().unwrap();
-        tools::set_shell_job_handle_dir(root.path().join("handles")).unwrap();
+        super::configure_shell_handles();
         let project = root.path().join("project");
         std::fs::create_dir(&project).unwrap();
         std::fs::write(project.join("input.txt"), "isolated-result\r\n").unwrap();

@@ -5,6 +5,14 @@ or the Apache License 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE)), at your option.
 This file lists code and material in this repository that originates elsewhere,
 where it lives, and under which license it is used.
 
+## Windows search tools (MIT)
+
+The Windows desktop package includes the unmodified x64 MSVC executables
+of [ripgrep 16.0.0](https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0)
+and [fd 10.5.2](https://github.com/sharkdp/fd/releases/tag/v10.5.2) under
+their MIT licenses. The package includes the upstream license notices beside
+the executables in the search directory.
+
 ## oh-my-pi (MIT)
 
 - Upstream: <https://github.com/can1357/oh-my-pi>

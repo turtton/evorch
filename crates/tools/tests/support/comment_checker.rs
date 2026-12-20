@@ -36,6 +36,12 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "--project-fixture") {
         return workspace_fixture(&args[1..]);
     }
+    #[cfg(windows)]
+    if args == ["--publish-search"] {
+        std::fs::write("notes.txt", b"updated").unwrap();
+        println!("published");
+        return;
+    }
     if args == ["--descendant"] {
         let mut stream = ready("checker.child.sock");
         block(&mut stream);

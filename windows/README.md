@@ -9,7 +9,8 @@ for a project that requires automated command execution.
 
 Extract the Windows workflow artifact. In PowerShell, change into its
 `target\debug` directory (or `target\release` for a manual build).
-Keep all six executables together in a directory writable only by trusted users.
+Keep the six executables and the complete `search` folder together in a
+directory writable only by trusted users.
 
 ```powershell
 .\evorch-gui.exe
@@ -34,8 +35,8 @@ and confirm. The CLI waits for the successor and the workbench reconnects.
 Use `evorch.exe core restart status` to check progress after disconnecting.
 Planned restarts require single-link executables on a fixed local NTFS drive.
 
-To switch to a compatible installation, keep all six matching executables
-together in each directory. Add a fixed target to the user
+To switch to a compatible installation, keep the matching binaries and
+`search` folder together in each directory. Add a fixed target to the user
 `config.toml` and run `evorch.exe core restart request --target alternate`.
 
 ```toml
@@ -190,6 +191,11 @@ cargo build --locked --release --target wasm32-wasip1 -p evorch-js-worker
 .\windows\build.ps1 -TestWorker -TestRecovery
 .\windows\smoke.ps1 target/debug
 ```
+
+The build downloads the x64 ripgrep and fd archives from their upstream
+GitHub releases using curl.exe. The version and SHA-256 digests of the
+archives and executables come from crates/windows-security/search-tools.txt.
+Keep the bundled executables unchanged and retain their license files.
 
 The optional `-TestRecovery` check runs the packaged CLI and Core against
 a local mock provider and isolated databases. It checks that an agent can

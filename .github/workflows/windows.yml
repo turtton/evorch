@@ -178,6 +178,7 @@ jobs:
           retention-days: 7
           path: |
             target/${{ env.PROFILE }}/evorch*.exe
+            target/${{ env.PROFILE }}/search/*
             windows/README.md
             LICENSE-*
             NOTICE

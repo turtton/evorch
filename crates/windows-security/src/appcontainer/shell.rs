@@ -2,6 +2,7 @@
 pub(super) mod git;
 mod helper;
 mod invocation;
+mod search;
 use crate::{executable::system_directory, relative, validate_executable};
 pub(in crate::appcontainer) use invocation::Pinned;
 pub use invocation::{Invocation, MediaTool};

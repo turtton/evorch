@@ -1,0 +1,113 @@
+//! Exercise the bundled executables through the same shell and Job as the Core.
+use sandbox::{SandboxConfig, SpawnLedger, platform};
+use serde_json::json;
+use std::{fs, process::Command, time::Instant};
+use tools::{Tool, ToolError, tools::Shell};
+
+fn reject_alternate_images() {
+    let current = std::env::current_exe().unwrap();
+    let temp = tempfile::tempdir_in(current.parent().unwrap()).unwrap();
+    let harness = temp.path().join("harness.exe");
+    fs::copy(&current, &harness).unwrap();
+    let folder = temp.path().join("search");
+    fs::create_dir(&folder).unwrap();
+    let rejected = |reason| {
+        let out = Command::new(&harness)
+            .args([
+                "--exact",
+                "search::packaged_search_uses_only_the_verified_images",
+                "--nocapture",
+            ])
+            .env("EVORCH_TEST_SEARCH_REFUSAL", reason)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    rejected("missing");
+    let mut wrong = fs::read(current.with_file_name("search").join("rg.exe")).unwrap();
+    *wrong.last_mut().unwrap() ^= 1;
+    fs::write(folder.join("rg.exe"), wrong).unwrap();
+    rejected("does not match");
+}
+
+#[tokio::test]
+async fn packaged_search_uses_only_the_verified_images() {
+    if std::env::var_os("EVORCH_TEST_JS_REQUIRED").is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    super::configure_shell_handles();
+    let project = root.path().join("project 日本語");
+    let cwd = project.join("sub");
+    fs::create_dir_all(&cwd).unwrap();
+    for name in ["rg.exe", "fd.exe", "bin-0", "bin-1", "search", "source"] {
+        fs::write(project.join(name), "shadow").unwrap();
+    }
+    fs::write(cwd.join("needle 項目.txt"), "first\nmatching-line\n").unwrap();
+    fs::write(cwd.join("other.txt"), "other").unwrap();
+    let ledger = SpawnLedger::new();
+    let policy = platform::detect_owned(SandboxConfig::new(project.clone()), &ledger).unwrap();
+    let shell = Shell::new(policy)
+        .with_spawn_ledger(ledger.clone())
+        .with_default_cwd(project.clone());
+    if let Ok(reason) = std::env::var("EVORCH_TEST_SEARCH_REFUSAL") {
+        let result = shell.execute(json!({"command":"rg matching-line"})).await;
+        let Err(ToolError::SpawnFailed { detail, .. }) = result else {
+            panic!("expected {reason}: {result:?}");
+        };
+        assert!(reason == "missing" || detail.contains(&reason), "{detail}");
+        assert_eq!(ledger.child_stats().registered, 0);
+        ledger.join_workers().await.unwrap();
+        return;
+    }
+    let start = Instant::now();
+    for (cmd, expected) in [
+        ("rg -n matching-line", "2:matching-line"),
+        ("rg --files -g *needle*", "needle 項目.txt"),
+        ("fd -e txt | rg needle - | rg txt -", "needle 項目.txt"),
+    ] {
+        let result = shell.execute(json!({"command":cmd})).await.unwrap();
+        assert!(
+            !result.is_error
+                && result.content.contains(expected)
+                && !result.content.contains("other.txt"),
+            "{cmd}: {}",
+            result.content
+        );
+    }
+    let notes = cwd.join("notes.txt");
+    fs::write(&notes, "original").unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_comment-checker-test-fixture"),
+        cwd.join("producer.exe"),
+    )
+    .unwrap();
+    let result = shell
+        .execute(json!({
+            "command": r".\producer.exe --publish-search | rg published -",
+            "cwd":"sub"
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !result.is_error && result.content.contains("published"),
+        "{}",
+        result.content
+    );
+    assert_eq!(fs::read_to_string(notes).unwrap(), "updated");
+    shell.drain_shell_jobs("").await.unwrap();
+    ledger.join_workers().await.unwrap();
+    let stats = ledger.child_stats();
+    assert!(stats.registered >= 4);
+    assert_eq!((stats.reaped, stats.unconfirmed), (stats.registered, 0));
+    eprintln!(
+        "Packaged Windows searches and pipeline edit: {:?}",
+        start.elapsed()
+    );
+    reject_alternate_images();
+}
