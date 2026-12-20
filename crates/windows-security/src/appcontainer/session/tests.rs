@@ -76,7 +76,8 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
     let f = Fixture::new();
     let mut session = f.prepare(&mut || Ok(())).unwrap();
     let stage = &session.resources.as_ref().unwrap().project.stage;
-    let script = crate::appcontainer::fixture::install(stage, "duplex", &[]);
+    let installed = crate::appcontainer::fixture::install(stage, "duplex", &[]);
+    let script = installed.script();
     let Pipes {
         mut input,
         output,
@@ -97,6 +98,7 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
     let write = input.write_all(b"ready\r\n");
     drop(input);
     let code = session.wait(Duration::from_secs(30));
+    drop(installed);
     session.retire().unwrap().cleanup.unwrap();
     assert!(group.leader().is_none());
     let out = stdout.join().unwrap();

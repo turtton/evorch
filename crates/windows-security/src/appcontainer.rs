@@ -1,4 +1,5 @@
 //! Native qualification before enabling isolated agent commands.
+mod controls;
 mod fixture;
 mod process;
 mod profile;
@@ -8,7 +9,7 @@ mod snapshot;
 mod stage;
 mod token;
 
-use process::Suspended;
+use process::{Program, Suspended};
 use profile::Profile;
 use shell::Shell;
 use stage::Stage;
@@ -93,7 +94,13 @@ fn launch(stage: &Stage, shell: &Shell, script: &str) -> io::Result<(Suspended, 
     let (input, eof) = io::pipe()?;
     drop(eof);
     let (read, output) = io::pipe()?;
-    let child = Suspended::create(stage, shell, script.as_ref(), &input, &output, &output)?;
+    let child = Suspended::create(
+        stage,
+        Program::Script(shell, script.as_ref()),
+        &input,
+        &output,
+        &output,
+    )?;
     child.verify(stage)?;
     Ok((child, read))
 }
@@ -143,9 +150,19 @@ fn helper(test: &str, dir: &Path, profile: &Profile) -> Command {
 
 #[test]
 fn shell_descendant_reads_only_the_staged_fixture_and_writes_scratch() {
+    qualify_access("shell")
+}
+
+#[test]
+fn direct_process_reads_only_the_staged_fixture_and_writes_scratch() {
+    qualify_access("direct")
+}
+
+fn qualify_access(route: &str) {
     let temp = tempfile::tempdir().unwrap();
     let profile = Profile::new().unwrap();
     let status = helper("appcontainer::qualify_io", temp.path(), &profile)
+        .env("EVORCH_TEST_LPAC_ROUTE", route)
         .status()
         .unwrap();
     profile.close().unwrap();
@@ -191,7 +208,11 @@ fn qualify_io() {
         &other.workspace.join("input.txt"),
     ]
     .map(|p| p.to_str().unwrap().to_string());
-    let text = fixture::run(&stage, "io", &args);
+    let text = match std::env::var("EVORCH_TEST_LPAC_ROUTE").unwrap().as_str() {
+        "direct" => fixture::direct(&stage, "io", &args),
+        "shell" => fixture::run(&stage, "io", &args),
+        _ => unreachable!(),
+    };
     assert!(text.contains("確認済み"), "{text}");
     assert_eq!(
         fs::read_to_string(stage.scratch.join("output.txt")).unwrap(),
@@ -213,6 +234,15 @@ fn host_reachable(address: SocketAddr) -> bool {
 
 #[test]
 fn lpac_has_no_network_capabilities() {
+    qualify_network(fixture::run);
+}
+
+#[test]
+fn primary_lpac_has_no_network_capabilities() {
+    qualify_network(fixture::direct);
+}
+
+fn qualify_network(launch: fn(&Stage, &str, &[String]) -> String) {
     let root = tempfile::tempdir().unwrap();
     let profile = Profile::new().unwrap();
     let stage = fixture_with(&root.path().join("job"), profile.id);
@@ -233,7 +263,7 @@ fn lpac_has_no_network_capabilities() {
         .iter()
         .map(SocketAddr::to_string)
         .collect::<Vec<_>>();
-    let text = fixture::run(&stage, "network", &args);
+    let text = launch(&stage, "network", &args);
     assert_eq!(
         text.matches("access-denied").count(),
         targets.len(),

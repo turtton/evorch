@@ -1,7 +1,7 @@
 //! One blocking owner keeps the verified profile, project and Job together.
 //! A caller can receive pipes and a stop handle, never a raw child or token.
 use super::{
-    process::Suspended,
+    process::{Program, Suspended},
     profile::Profile,
     shell::Shell,
     snapshot::{Limits, Project},
@@ -100,8 +100,7 @@ impl Session {
         let (error, stderr) = io::pipe()?;
         let child = self.process.insert(Suspended::create(
             &project.stage,
-            shell,
-            script,
+            Program::Script(shell, script),
             &stdin,
             &stdout,
             &stderr,

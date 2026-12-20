@@ -34,6 +34,7 @@ fn environment(temp: &Path) -> io::Result<Vec<u16>> {
     for (key, value) in [
         ("APPDATA", temp),
         ("ComSpec", &system32.join("cmd.exe")),
+        ("EVORCH_TEST_SCRATCH", temp),
         ("LOCALAPPDATA", temp),
         ("PATH", system32.as_path()),
         ("SystemRoot", windows),
@@ -85,19 +86,28 @@ pub(super) struct Suspended {
     retired: std::cell::Cell<bool>,
 }
 
+pub(super) enum Program<'a> {
+    Script(&'a super::shell::Shell, &'a OsStr),
+    Fixture(&'a super::fixture::Installed),
+}
+
 impl Suspended {
     pub fn create(
         stage: &Stage,
-        shell: &super::shell::Shell,
-        script: &OsStr,
+        program: Program<'_>,
         stdin: &impl AsRawHandle,
         stdout: &impl AsRawHandle,
         stderr: &impl AsRawHandle,
     ) -> io::Result<Self> {
-        let mut line = shell
-            .command_line(script)
-            .map_err(at("build cmd command line"))?;
-        let shell = shell.path();
+        let (shell, mut line) = match program {
+            Program::Script(shell, script) => (
+                shell.path(),
+                shell
+                    .command_line(script)
+                    .map_err(at("build cmd command line"))?,
+            ),
+            Program::Fixture(fixture) => (fixture.path(), fixture.line()?),
+        };
         let mut env = environment(&stage.scratch).map_err(at("build environment"))?;
         let executable: Vec<_> = shell.as_os_str().encode_wide().chain([0]).collect();
         let cwd: Vec<_> = stage.cwd.as_os_str().encode_wide().chain([0]).collect();
@@ -321,6 +331,13 @@ fn profile_variables_are_built_only_from_scratch() {
     }
     assert_eq!(
         aliases,
-        ["APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE"]
+        [
+            "APPDATA",
+            "EVORCH_TEST_SCRATCH",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "USERPROFILE"
+        ]
     );
 }

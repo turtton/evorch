@@ -2,11 +2,42 @@
 //! grant a package access to the checkout or Cargo build directory.
 use super::*;
 use crate::relative;
-use std::{env, fs::File, io::Write, path::PathBuf, thread};
+use std::{
+    env, ffi::OsStr, fs::File, io::Write, os::windows::fs::OpenOptionsExt, path::PathBuf, thread,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_EXECUTE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+};
 
 const NAME: &str = "appcontainer::fixture::child";
 
-pub(super) fn install(stage: &Stage, mode: &str, arguments: &[String]) -> String {
+const ARGS: [&str; 5] = [
+    "--ignored",
+    "--exact",
+    NAME,
+    "--nocapture",
+    "--test-threads=1",
+];
+
+pub(super) struct Installed {
+    path: PathBuf,
+    _pins: Vec<File>,
+}
+impl Installed {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn line(&self) -> io::Result<Vec<u16>> {
+        crate::startup::command_line(self.path.as_os_str(), ARGS.map(OsStr::new))
+    }
+    pub fn script(&self) -> String {
+        let program = self.path.to_str().unwrap();
+        assert!(!program.contains(['%', '"', '\r', '\n']));
+        format!("\"{program}\" {}", ARGS.join(" "))
+    }
+}
+
+pub(super) fn install(stage: &Stage, mode: &str, arguments: &[String]) -> Installed {
     let dir = stage.workspace.parent().unwrap().join("fixture bin");
     let grant = stage::read_grant(&stage.package).unwrap();
     stage::create(&dir, &grant).unwrap();
@@ -25,9 +56,18 @@ pub(super) fn install(stage: &Stage, mode: &str, arguments: &[String]) -> String
         Ok(())
     })
     .unwrap();
-    let program = path.to_str().unwrap();
-    assert!(!program.contains(['%', '"', '\r', '\n']));
-    format!("\"{program}\" --ignored --exact {NAME} --nocapture --test-threads=1")
+    let mut pins = relative::pin_parents(&path).unwrap();
+    for file in [&path, &dir.join("params")] {
+        let pin = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(file)
+            .unwrap();
+        crate::identity(&pin).unwrap();
+        pins.push(pin);
+    }
+    Installed { path, _pins: pins }
 }
 
 fn drain(mut read: io::PipeReader) -> thread::JoinHandle<String> {
@@ -40,13 +80,27 @@ fn drain(mut read: io::PipeReader) -> thread::JoinHandle<String> {
 }
 
 pub(super) fn run(stage: &Stage, mode: &str, args: &[String]) -> String {
+    launch(stage, mode, args, true)
+}
+pub(super) fn direct(stage: &Stage, mode: &str, args: &[String]) -> String {
+    launch(stage, mode, args, false)
+}
+
+fn launch(stage: &Stage, mode: &str, args: &[String], via_shell: bool) -> String {
     use windows_sys::Win32::System::JobObjects::IsProcessInJob;
-    let command = install(stage, mode, args);
-    let shell = Shell::installed().unwrap();
+    let fixture = install(stage, mode, args);
+    let (shell, command);
     let (input, mut write) = io::pipe().unwrap();
     let (read, output) = io::pipe().unwrap();
-    let child =
-        Suspended::create(stage, &shell, command.as_ref(), &input, &output, &output).unwrap();
+    let program = if via_shell {
+        shell = Shell::installed().unwrap();
+        command = fixture.script();
+        Program::Script(&shell, command.as_ref())
+    } else {
+        Program::Fixture(&fixture)
+    };
+    let began = Instant::now();
+    let child = Suspended::create(stage, program, &input, &output, &output).unwrap();
     drop((input, output));
     child.verify(stage).unwrap();
     let drain = drain(read);
@@ -63,11 +117,16 @@ pub(super) fn run(stage: &Stage, mode: &str, args: &[String]) -> String {
         {
             child.retire().unwrap();
             panic!(
-                "fixture failed to start ({status:?}): {}",
+                "fixture failed before PID ({status:?}, {:?}): {}",
+                began.elapsed(),
                 drain.join().unwrap()
             );
         }
     };
+    // SAFETY: The verified leader handle is retained until retirement.
+    let primary = unsafe { GetProcessId(child.process.as_raw_handle()) };
+    assert_ne!(primary, 0);
+    assert_eq!(via_shell, primary != pid);
     let process = observe(pid);
     let mut inside = 0;
     // SAFETY: both handles are live until after the containment checks.
@@ -93,6 +152,17 @@ pub(super) fn run(stage: &Stage, mode: &str, args: &[String]) -> String {
             .parse()
             .unwrap();
         let handle = observe(pid);
+        let mut member = 0;
+        // SAFETY: the Job and observed grandchild handles are retained.
+        let ok = unsafe {
+            IsProcessInJob(
+                handle.as_raw_handle(),
+                child.job.as_raw_handle(),
+                &mut member,
+            )
+        };
+        assert_ne!(ok, 0);
+        assert_ne!(member, 0);
         stage.package.verify(&handle).unwrap();
         handle
     });
@@ -119,23 +189,42 @@ fn denied<T>(result: io::Result<T>) {
 fn child() {
     let exe = env::current_exe().unwrap();
     assert_eq!(exe.file_name().unwrap(), "fixture.exe");
-    let inputs = fs::read_to_string(exe.with_file_name("params")).unwrap();
+    println!("fixture entered, checking image access");
+    File::options()
+        .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
+        .open(&exe)
+        .expect("read and execute access to the installed fixture");
+    println!("reading params");
+    let inputs = fs::read_to_string(exe.with_file_name("params")).expect("read params");
     let mut args = inputs.lines();
     let mode = args.next().unwrap();
-    let temp = PathBuf::from(env::var_os("TEMP").unwrap());
-    if mode == "duplex" {
+    let temp = PathBuf::from(env::var_os("EVORCH_TEST_SCRATCH").expect("synthetic scratch"));
+    if matches!(mode, "duplex" | "root-duplex") {
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();
         assert_eq!(line.trim_end(), "ready");
-        assert_eq!(fs::read_to_string("data.txt").unwrap(), "original");
+        if mode == "duplex" {
+            assert!(env::current_dir().unwrap().ends_with("日本語"));
+            assert_eq!(fs::read_to_string("data.txt").unwrap(), "original");
+        } else {
+            assert_eq!(fs::read_to_string("input.txt").unwrap(), "確認済み");
+        }
         io::stdout().write_all(&vec![b'x'; 131072]).unwrap();
         io::stderr().write_all(&vec![b'e'; 131072]).unwrap();
         println!("done");
         return;
     }
+    for key in ["TEMP", "TMP", "USERPROFILE"] {
+        println!(
+            "{key} matches scratch: {}",
+            env::var_os(key).as_deref() == Some(temp.as_os_str())
+        );
+    }
+    println!("creating PID file");
     let path = temp.join("fixture.pid.new");
     write_new(&path, std::process::id().to_string().as_bytes());
-    fs::rename(path, temp.join("fixture.pid")).unwrap();
+    println!("publishing PID file");
+    fs::rename(path, temp.join("fixture.pid")).expect("publish PID file");
     let mut line = String::new();
     io::stdin().read_line(&mut line).unwrap();
     assert_eq!(line.trim_end(), "go");
@@ -143,8 +232,11 @@ fn child() {
         "io" => {
             assert!(env::var_os(SECRET).is_none());
             assert_eq!(temp, Path::new(args.next().unwrap()));
-            for key in ["USERPROFILE", "TMP"] {
-                assert_eq!(env::var_os(key).as_deref(), Some(temp.as_os_str()));
+            for key in ["USERPROFILE", "TEMP", "TMP"] {
+                assert!(
+                    env::var_os(key).as_deref() == Some(temp.as_os_str()),
+                    "{key} did not resolve to scratch"
+                );
             }
             for key in ["APPDATA", "LOCALAPPDATA"] {
                 assert!(env::var_os(key).is_some());
@@ -202,7 +294,7 @@ fn child() {
 #[test]
 #[ignore = "only launched by the isolated descendant fixture"]
 fn sleeping_child() {
-    let temp = PathBuf::from(env::var_os("TEMP").unwrap());
+    let temp = PathBuf::from(env::var_os("EVORCH_TEST_SCRATCH").expect("synthetic scratch"));
     assert_eq!(
         env::current_exe().unwrap().file_name().unwrap(),
         "fixture.exe"
