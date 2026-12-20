@@ -6,7 +6,6 @@ pub mod budget;
 pub mod diagnostics;
 #[cfg(any(target_os = "linux", windows))]
 pub mod handoff;
-#[cfg(unix)]
 pub mod successor;
 pub mod update_paths;
 
