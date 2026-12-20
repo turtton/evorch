@@ -64,13 +64,21 @@ mod raw {
             kind: ChildKind,
             label: Option<&str>,
             mut command: std::process::Command,
+            #[cfg(windows)] single_process: bool,
         ) -> io::Result<Self> {
             process::apply_launch_policy(&mut command);
             let child = command.spawn()?;
             #[cfg(unix)]
             let group = ProcessGroup::new(Some(child.id()));
             #[cfg(windows)]
-            let group = ProcessGroup::assign(std::os::windows::io::AsHandle::as_handle(&child))?;
+            let group = {
+                let handle = std::os::windows::io::AsHandle::as_handle(&child);
+                if single_process {
+                    ProcessGroup::assign_single(handle)?
+                } else {
+                    ProcessGroup::assign(handle)?
+                }
+            };
             let entry = admission.register_pty_group(kind, label, &group);
             Ok(Self {
                 child,

@@ -113,49 +113,13 @@ impl GitReader {
         limit: usize,
     ) -> Result<GitOutput, GitReadError> {
         #[cfg(not(windows))]
-        let command = {
+        {
             let mut command = OwnedCommand::new("git");
             command.current_dir(dir);
-            command
-        };
+            self.read(command, arguments, limit)
+        }
         #[cfg(windows)]
-        let (installation, directory) = {
-            use windows_security::installation::{Directory, MachineGit};
-            (
-                MachineGit::pin().map_err(|_| GitReadError::Failed)?,
-                Directory::pin(dir).map_err(|_| GitReadError::Failed)?,
-            )
-        };
-        #[cfg(windows)]
-        let command = {
-            // Keep both pins through the final reap. The checkout is only
-            // selected by the builtin after the Windows loader has run.
-            let command =
-                || native_command(&installation, &directory).map_err(|_| GitReadError::Failed);
-            if matches!(arguments.first().copied(), Some("diff" | "status")) {
-                // --no-ext-diff and --no-textconv do not disable conversions
-                // from the worktree. Include conditional and global config.
-                let filters = self.read(
-                    command()?,
-                    &[
-                        "config",
-                        "--includes",
-                        "--name-only",
-                        "--get-regexp",
-                        r"^filter\..*\.(clean|process)$",
-                    ],
-                    STDERR_LIMIT,
-                )?;
-                if filters.status.code() != Some(1)
-                    || !filters.stdout.is_empty()
-                    || !filters.stderr.is_empty()
-                {
-                    return Err(GitReadError::Failed);
-                }
-            }
-            command()?
-        };
-        self.read(command, arguments, limit)
+        windows::run(self, dir, arguments, limit)
     }
 
     fn read(
@@ -199,7 +163,11 @@ impl GitReader {
         }
         // The session kills the command's whole group and reaps it when dropped,
         // so a timeout leaves neither the command nor a helper of it behind.
-        let mut child = OwnedSession::spawn_owned(
+        #[cfg(windows)]
+        let spawn = OwnedSession::spawn_single_owned;
+        #[cfg(not(windows))]
+        let spawn = OwnedSession::spawn_owned;
+        let mut child = spawn(
             self.ledger.as_ref(),
             ChildKind::Other,
             Some("git-read"),
@@ -275,24 +243,7 @@ impl GitReader {
 }
 
 #[cfg(windows)]
-fn native_command(
-    installation: &windows_security::installation::MachineGit,
-    directory: &windows_security::installation::Directory,
-) -> std::io::Result<OwnedCommand> {
-    let image = installation.path();
-    let system = windows_security::system_directory()?;
-    let mut command = OwnedCommand::new(image);
-    command
-        .current_dir(image.parent().ok_or(std::io::ErrorKind::InvalidData)?)
-        .env("PATH", &system)
-        .env(
-            "SystemRoot",
-            system.parent().ok_or(std::io::ErrorKind::InvalidData)?,
-        )
-        .args(["--no-pager", "-C"])
-        .arg(directory.dos_path()?);
-    Ok(command)
-}
+mod windows;
 
 #[cfg(test)]
 mod tests {
@@ -330,7 +281,14 @@ mod tests {
         if let Some(project) = std::env::var_os(CHILD) {
             let project = PathBuf::from(project);
             let start = Instant::now();
-            let capture = || capture(&project, Instant::now() + CAPTURE_DEADLINE, None);
+            let ledger = SpawnLedger::new();
+            let capture = || {
+                capture(
+                    &project,
+                    Instant::now() + CAPTURE_DEADLINE,
+                    Some(ledger.clone()),
+                )
+            };
             let snapshot = match capture() {
                 ThreadStartCapture::Replayable(state) => state,
                 other => panic!("System32-only capture: {other:?}"),
@@ -345,6 +303,30 @@ mod tests {
             assert_eq!(snapshot.untracked.len(), 1);
             assert_eq!(snapshot.untracked[0].path, "作業/extra.txt");
             let root = project.parent().unwrap();
+            let status = || {
+                reader(&ledger).run(
+                    root,
+                    &["status", "--porcelain=v1", "--untracked-files=all"],
+                    STDERR_LIMIT,
+                )
+            };
+            let expected = status().unwrap().stdout;
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let global = home.join(".gitconfig");
+            let existing = fs::read_to_string(&global).unwrap();
+            fs::write(&global, format!("{existing}\n[filter \"lfs\"]\nclean=git-lfs clean -- %f\nprocess=git-lfs filter-process\nrequired=true\n")).unwrap();
+            let start = Instant::now();
+            let with_lfs = match capture() {
+                ThreadStartCapture::Replayable(state) => state,
+                other => panic!("unused global filter: {other:?}"),
+            };
+            eprintln!(
+                "Native thread capture with globally configured LFS took {:?}",
+                start.elapsed()
+            );
+            assert_eq!(with_lfs.diff, snapshot.diff);
+            assert_eq!(with_lfs.untracked, snapshot.untracked);
+            assert_eq!(expected, status().unwrap().stdout);
             fs::write(root.join(".gitattributes"), "*.txt filter=test\n").unwrap();
             let config = root.join(".git/config");
             let clean = fs::read_to_string(&config).unwrap();
@@ -359,8 +341,13 @@ mod tests {
                     capture(),
                     ThreadStartCapture::NotReplayable(NotReplayableReason::CaptureFailed)
                 ));
+                assert!(status().is_err());
                 assert!(!root.join("marker").exists());
+                assert_eq!(fs::read(project.join("tracked.txt")).unwrap(), b"after!\n");
             }
+            let stats = ledger.child_stats();
+            assert_eq!(stats.reaped, stats.registered);
+            assert_eq!(stats.unconfirmed, 0);
             return;
         }
         let dir = test_support::files::long_tempdir().unwrap();
@@ -374,7 +361,15 @@ mod tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "initial"]);
         let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
-        fs::write(sub.join("tracked.txt"), "after\n").unwrap();
+        // Keep the size unchanged so status must really compare content
+        // instead of deciding from the stat data that this path is dirty.
+        fs::write(sub.join("tracked.txt"), "after!\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(sub.join("tracked.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_675_026_054))
+            .unwrap();
         fs::write(sub.join("extra.txt"), "extra").unwrap();
         fs::write(sub.join("omit.tmp"), "ignored").unwrap();
         fs::write(home.join("excludes"), "*.tmp\n").unwrap();

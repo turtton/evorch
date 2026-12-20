@@ -104,10 +104,48 @@ impl OwnedSession {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        StdioSession::spawn_command_in(admission, kind, label, command.raw()?).map(|session| Self {
+        StdioSession::spawn_command_in(
+            admission,
+            kind,
+            label,
+            command.raw()?,
+            #[cfg(windows)]
+            false,
+        )
+        .map(Self::from_session)
+    }
+
+    /// Run a single trusted image with a Job that cannot start helpers.
+    /// The caller must still select the executable and constrain its inputs.
+    #[cfg(windows)]
+    pub fn spawn_single_owned(
+        ledger: Option<&crate::SpawnLedger>,
+        kind: ChildKind,
+        label: Option<&str>,
+        command: &mut OwnedCommand,
+    ) -> io::Result<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        let admission = crate::SpawnLedger::admit_optional(ledger).map_err(io::Error::from)?;
+        let raw = command.raw()?;
+        // Conservative upper bound including program name, separators,
+        // doubled backslashes, quotes and the terminating NUL.
+        let size = std::iter::once(raw.get_program())
+            .chain(raw.get_args())
+            .fold(1usize, |n, arg| {
+                n.saturating_add(3)
+                    .saturating_add(arg.encode_wide().count().saturating_mul(2))
+            });
+        if size > 32_767 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        StdioSession::spawn_command_in(&admission, kind, label, raw, true).map(Self::from_session)
+    }
+
+    fn from_session(session: StdioSession) -> Self {
+        Self {
             group: OwnedGroup(session.owned_group().clone()),
             session,
-        })
+        }
     }
     pub fn id(&self) -> Option<u32> {
         self.session

@@ -286,9 +286,10 @@ Use a regular checkout with its own `.git` directory. The recorded commit
 must be available locally. Replays support SHA-1 and SHA-256. The isolated
 worker enforces the file and attribute limits described below for
 `git_diff`. Private snapshots are bounded, including Git objects. An
-unsupported checkout fails preflight. The Windows capture step currently
-refuses configured clean and process filters, including Git LFS, even
-when no file uses the filter.
+unsupported checkout fails preflight. An unused global Git LFS setting is
+allowed. Each capture command runs in a single-process Job. If Git needs to
+run a clean or process filter to read the working tree, the capture fails
+and the conversation can continue without a replayable snapshot.
 
 The installed comparison test runs in debug builds. Release activation
 is pending that test on Windows.

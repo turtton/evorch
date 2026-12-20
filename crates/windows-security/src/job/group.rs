@@ -58,6 +58,13 @@ impl ProcessGroup {
         Self::from_job(process, job)
     }
 
+    /// As for assign, for a trusted builtin which must not run helpers.
+    /// The Job admits just the suspended leader, with no breakaway flags.
+    pub fn assign_single(process: BorrowedHandle<'_>) -> io::Result<Self> {
+        let job = super::assign_with_limit(&process, true)?;
+        Self::from_job(process, job)
+    }
+
     /// The isolation backend assigns the Job at creation. Never assign a
     /// second one or resume a child while constructing this control object.
     pub(crate) fn from_job(process: BorrowedHandle<'_>, job: OwnedHandle) -> io::Result<Self> {

@@ -103,6 +103,8 @@ jobs:
             foreach ($case in @(
               'verifier_runs_the_bound_program_with_data_only_input_and_reaps_timeouts',
               'isolated_replay_reports_the_whole_clone_and_ignores_replaced_start_ref',
+              'source_edits_commit_atomically_and_keep_the_eighth_file_checked',
+              'reconciliation_holds_all_files_and_reports_mixed_or_unreadable_results',
               'reversible_measurement_matches_git_for_both_object_formats'
             )) {
               if (!($isolated -match "$case .* ok")) { throw "Missing isolation test $case" }
@@ -126,6 +128,9 @@ jobs:
           $runtimeTests = @(
             'pull_requests::environment::tests::',
             'git_read::tests::',
+            'native_capture_needs_no_git_on_path_and_rejects_included_filters',
+            'inventory_is_bounded_and_preserves_the_exact_driver_name',
+            'only_the_single_process_session_blocks_a_helper_start',
             'runtime::process_owner::tests::',
             'snapshot::tests::',
             'benchmark::windows::tests::',

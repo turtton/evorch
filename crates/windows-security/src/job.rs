@@ -53,10 +53,18 @@ pub(crate) fn kill_on_close() -> io::Result<OwnedHandle> {
 
 /// Only configure freshly created private Jobs before process creation.
 pub(crate) fn configure_private_job(job: &OwnedHandle, memory: Option<usize>) -> io::Result<()> {
+    set_limits(job, memory, false)
+}
+
+fn set_limits(job: &OwnedHandle, memory: Option<usize>, single_process: bool) -> io::Result<()> {
     // SAFETY: the Job and the initialized limits buffer are live throughout the call.
     unsafe {
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if single_process {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            info.BasicLimitInformation.ActiveProcessLimit = 1;
+        }
         if let Some(bytes) = memory {
             info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
             info.JobMemoryLimit = bytes;
@@ -78,12 +86,17 @@ pub(crate) fn configure_private_job(job: &OwnedHandle, memory: Option<usize>) ->
 /// The final job handle closes the entire process tree. On failure the caller
 /// receives no running process and should still reap its child.
 pub fn assign(child: &impl AsRawHandle) -> io::Result<OwnedHandle> {
+    assign_with_limit(child, false)
+}
+
+fn assign_with_limit(child: &impl AsRawHandle, single_process: bool) -> io::Result<OwnedHandle> {
     let process = child.as_raw_handle();
     // SAFETY: the caller keeps its child alive during this synchronous call.
     // We own only the job handle, and close it on every failure after creation.
     unsafe {
         let result = (|| {
-            let job = kill_on_close()?;
+            let job = unnamed()?;
+            set_limits(&job, None, single_process)?;
             if AssignProcessToJobObject(job.as_raw_handle(), process) == 0 {
                 return Err(io::Error::last_os_error());
             }
