@@ -34,16 +34,8 @@ fn evaluate(profile: &SeatbeltProfile, op: Op, path: &Path) -> bool {
     assert_eq!(lines.next(), Some("(deny default)"));
     let mut allowed = false;
     for line in lines {
-        let words: Vec<_> = line
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .split([' ', '(', ')'])
-            .filter(|word| !word.is_empty())
-            .collect();
-        let [action, operation, filter, "param", name] = words[..] else {
-            panic!("unexpected rule {line:?}");
-        };
-        let root = params[name.trim_matches('"')];
+        let (action, operation, filter, name) = rule(line);
+        let root = params[name];
         let covers_op = match operation {
             "file-read*" => matches!(op, Op::Read | Op::Metadata),
             "file-read-metadata" => op == Op::Metadata,
@@ -64,6 +56,23 @@ fn evaluate(profile: &SeatbeltProfile, op: Op, path: &Path) -> bool {
         }
     }
     allowed
+}
+
+/// One rule of the exact form `(ACTION OPERATION (FILTER (param "NAME")))`, the only form the
+/// compiler emits. Anything else, such as a missing parenthesis, fails the test.
+fn rule(line: &str) -> (&str, &str, &str, &str) {
+    let parse = || {
+        let body = line.strip_prefix('(')?.strip_suffix(")))")?;
+        let (action, rest) = body.split_once(' ')?;
+        let (operation, rest) = rest.split_once(" (")?;
+        let (filter, rest) = rest.split_once(" (param \"")?;
+        let name = rest.strip_suffix('"')?;
+        [action, operation, filter, name]
+            .iter()
+            .all(|word| !word.is_empty() && !word.contains(['(', ')', ' ', '"']))
+            .then_some((action, operation, filter, name))
+    };
+    parse().unwrap_or_else(|| panic!("malformed rule {line:?}"))
 }
 
 fn access(profile: &SeatbeltProfile, path: &Path) -> Expect {
@@ -404,5 +413,53 @@ fn a_snapshot_missing_its_project_root_is_refused() {
     assert!(
         error.to_string().contains(&*project.to_string_lossy()),
         "{error}"
+    );
+}
+
+// Given: two overlapping regions / When: compiled / Then: the source and the parameters are
+// exactly the expected text, so the grammar the evaluator relies on is pinned as well.
+#[test]
+fn a_small_boundary_compiles_to_exactly_the_expected_source() {
+    let profile = compile(&[("/a", ReadOnly), ("/a/b", ReadWrite)]);
+    assert_eq!(
+        profile.source(),
+        "(version 1)\n\
+         (deny default)\n\
+         (allow file-read-metadata (literal (param \"P0\")))\n\
+         (allow file-read* (subpath (param \"P1\")))\n\
+         (deny file-write* (subpath (param \"P1\")))\n\
+         (allow file-read* (subpath (param \"P2\")))\n\
+         (allow file-write* (subpath (param \"P2\")))\n"
+    );
+    assert_eq!(
+        profile.params(),
+        [
+            ("P0".to_owned(), PathBuf::from("/")),
+            ("P1".to_owned(), PathBuf::from("/a")),
+            ("P2".to_owned(), PathBuf::from("/a/b")),
+        ]
+    );
+}
+
+// Given: rules with a missing or extra parenthesis, a stray quote, or a missing parameter / When:
+// the test evaluator reads them / Then: it rejects each, so it cannot accept malformed SBPL.
+#[test]
+fn the_evaluator_rejects_malformed_rules() {
+    for line in [
+        "(allow file-read* (subpath (param \"P0\"))",
+        "(allow file-read* (subpath (param \"P0\"))))",
+        "allow file-read* (subpath (param \"P0\")))",
+        "(allow file-read* (subpath (param \"P\"0\")))",
+        "(allow file-read* (subpath (param \"\")))",
+        "(allow file-read* (subpath \"/\"))",
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| rule(line)).is_err(),
+            "accepted {line:?}"
+        );
+    }
+    assert_eq!(
+        rule("(deny file-write* (literal (param \"P7\")))"),
+        ("deny", "file-write*", "literal", "P7")
     );
 }
