@@ -4,6 +4,8 @@
 //! never on time; the 120 second window runs on the paused clock.
 #![cfg(target_os = "linux")]
 
+#[path = "restart_admin/busy.rs"]
+mod busy;
 #[path = "restart_admin/fake_core.rs"]
 mod fake_core;
 #[path = "restart_admin/flows.rs"]

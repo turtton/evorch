@@ -75,7 +75,28 @@ enum Waited {
 
 enum ReadFailed {
     Lost,
-    Fatal(String),
+    Busy,
+    Completed(AdminReceipt),
+    Fatal(AdminError),
+}
+
+fn unavailable(error: &ClientError) -> bool {
+    use workbench_protocol::{ErrorCode, RetryAdvice};
+    matches!(error, ClientError::Server(e) if
+        matches!(e.code, ErrorCode::Busy | ErrorCode::Draining)
+        && e.retry != RetryAdvice::UserActionRequired)
+}
+
+impl From<AdminError> for ReadFailed {
+    fn from(error: AdminError) -> Self {
+        if lost(&error) {
+            Self::Lost
+        } else if matches!(&error, AdminError::Client(e) if unavailable(e)) {
+            Self::Busy
+        } else {
+            Self::Fatal(error)
+        }
+    }
 }
 
 type Rebuilt = (WorkbenchClient, Subscription, Option<AdminReceipt>);
@@ -508,7 +529,7 @@ impl Flow<'_> {
         op: &AdminId,
         (client, subscription, receipt): Rebuilt,
     ) -> Result<Readback, u8> {
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = receipt.filter(|r| &r.operation_id == op) {
             return Ok((client, subscription, receipt));
         }
         self.warn(format!(
@@ -525,6 +546,9 @@ impl Flow<'_> {
             self.settle_once(&op, None).await
         };
         match readback {
+            Ok((_, _, receipt)) if receipt.state == AdminOperationState::Completed => {
+                self.finish(&receipt)
+            }
             Ok((client, subscription, receipt)) => {
                 for line in describe_receipt(&receipt) {
                     self.say(line);
@@ -546,22 +570,65 @@ impl Flow<'_> {
         ReadFailed,
     > {
         let admin = RestartAdmin::new(client);
-        let result = async {
-            let receipt = admin.operation(op).await?;
-            let status = admin.status_for(op).await?;
-            Ok::<_, AdminError>((receipt, status))
+        let receipt = admin.operation(op).await?;
+        match admin.status_for(op).await {
+            Ok(status) => Ok((receipt, status)),
+            Err(error) => match receipt {
+                // A diagnostic read cannot revoke a verified terminal receipt.
+                Some(r) if r.state == AdminOperationState::Completed => {
+                    Err(ReadFailed::Completed(r))
+                }
+                _ => Err(error.into()),
+            },
         }
-        .await;
-        result.map_err(|error| {
-            if lost(&error) {
-                ReadFailed::Lost
-            } else {
-                ReadFailed::Fatal(match error {
-                    AdminError::Client(error) => describe_failure(&error),
-                    other => other.to_string(),
-                })
+    }
+
+    fn unconfirmed(&mut self, op: &AdminId, cause: impl std::fmt::Display) -> u8 {
+        self.warn(format!(
+            "could not confirm restart operation {} ({cause}). The outcome is unknown. The request was not resent. Check `evorch core restart status`",
+            op.as_str()
+        ));
+        exit::FAILURE
+    }
+
+    /// The final spawn fence may close management reads before the last
+    /// Restarting event. Keep draining this exact subscription without
+    /// repeating a refused query. Only the validated reader can turn the
+    /// final event into restart evidence, even when it races EOF.
+    async fn await_close(
+        &mut self,
+        op: &AdminId,
+        client: &WorkbenchClient,
+        mut subscription: Option<&mut Subscription>,
+        observer: &EvidenceObserver,
+        cursor: &mut Option<EventCursor>,
+    ) -> Result<(), u8> {
+        use workbench_client::restart::reconnect::RESTARTING_TO_READY;
+        let start = client
+            .planned_restart_evidence(observer.evidence().cloned())
+            .map_or_else(clock_now, |e| e.observed_at);
+        let limit = tokio::time::sleep_until((start + RESTARTING_TO_READY).into());
+        tokio::pin!(limit);
+        self.warn(format!(
+            "management reads are unavailable. Waiting for the connection to close for operation {}",
+            op.as_str()
+        ));
+        let closed = client.closed();
+        tokio::pin!(closed);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut self.env.interrupt => return Err(self.interrupted(op)),
+                _ = &mut closed => return Ok(()),
+                () = &mut limit => return Err(self.unconfirmed(op, "the core kept the connection open")),
+                event = async { subscription.as_mut().expect("guarded branch").next().await }, if subscription.is_some() => {
+                    match event {
+                        Some(event) => *cursor = Some(event.cursor),
+                        None => subscription = None,
+                    }
+                }
             }
-        })
+        }
     }
 
     async fn wait_change(
@@ -596,6 +663,22 @@ impl Flow<'_> {
         }
     }
 
+    fn finish_readback(
+        &mut self,
+        receipt: &AdminReceipt,
+        started_epoch: workbench_protocol::wire::InstanceEpoch,
+        epoch: workbench_protocol::wire::InstanceEpoch,
+    ) -> u8 {
+        if epoch != started_epoch && receipt.outcome == AdminOutcome::Succeeded {
+            self.say(format!(
+                "core restarted: epoch {} to {}",
+                started_epoch.get(),
+                epoch.get()
+            ));
+        }
+        self.finish(receipt)
+    }
+
     /// Follow the operation until the core says it completed.
     async fn follow(
         &mut self,
@@ -615,6 +698,10 @@ impl Flow<'_> {
         let mut last_refusal = None;
         let started_epoch = client.server_hello().instance_epoch;
         loop {
+            let epoch = client.server_hello().instance_epoch;
+            if receipt.state == AdminOperationState::Completed {
+                return self.finish_readback(&receipt, started_epoch, epoch);
+            }
             let mut subscription = match pending.take() {
                 Some(subscription) => subscription,
                 None => match tokio::select! {
@@ -624,7 +711,15 @@ impl Flow<'_> {
                 } {
                     Ok(subscription) => subscription,
                     Err(error) => {
-                        if matches!(error, ClientError::Transport(_)) {
+                        let busy = unavailable(&error);
+                        if busy
+                            && let Err(code) = self
+                                .await_close(&op, &client, None, &observer, &mut cursor)
+                                .await
+                        {
+                            return code;
+                        }
+                        if busy || matches!(error, ClientError::Transport(_)) {
                             match self
                                 .recover(
                                     client.planned_restart_evidence(observer.evidence().cloned()),
@@ -643,12 +738,11 @@ impl Flow<'_> {
                                 Err(code) => return code,
                             }
                         }
-                        return self.fail(&AdminError::Client(error));
+                        return self.unconfirmed(&op, error);
                     }
                 },
             };
             cursor = Some(subscription.started().high_water);
-            let epoch = client.server_hello().instance_epoch;
             let mut lost_connection = false;
             loop {
                 match tokio::select! {
@@ -711,24 +805,33 @@ impl Flow<'_> {
                             {
                                 self.warn("No restart diagnostic is available for this operation.");
                             }
-                            if epoch != started_epoch {
-                                self.say(format!(
-                                    "core restarted: epoch {} to {}",
-                                    started_epoch.get(),
-                                    epoch.get()
-                                ));
-                            }
-                            return self.finish(&receipt);
+                            return self.finish_readback(&receipt, started_epoch, epoch);
                         }
                     }
                     Err(ReadFailed::Lost) => {
                         lost_connection = true;
                         break;
                     }
-                    Err(ReadFailed::Fatal(text)) => {
-                        self.warn(text);
-                        return exit::FAILURE;
+                    Err(ReadFailed::Completed(found)) => {
+                        return self.finish_readback(&found, started_epoch, epoch);
                     }
+                    Err(ReadFailed::Busy) => {
+                        if let Err(code) = self
+                            .await_close(
+                                &op,
+                                &client,
+                                Some(&mut subscription),
+                                &observer,
+                                &mut cursor,
+                            )
+                            .await
+                        {
+                            return code;
+                        }
+                        lost_connection = true;
+                        break;
+                    }
+                    Err(ReadFailed::Fatal(error)) => return self.unconfirmed(&op, error),
                 }
                 match self.wait_change(&mut subscription, &mut cursor).await {
                     Waited::Interrupted => return self.interrupted(&op),

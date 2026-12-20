@@ -18,7 +18,7 @@ fn never() -> std::future::Pending<()> {
     std::future::pending()
 }
 
-fn operation_reads(core: &FakeCore) -> Vec<String> {
+pub(super) fn operation_reads(core: &FakeCore) -> Vec<String> {
     core.state()
         .seen
         .iter()
@@ -49,6 +49,7 @@ async fn the_last_status_before_a_lost_reply_allows_only_readback_on_the_success
             let op = the_operation(&a);
             a.stop_admitting();
             let b = core(&env, 8);
+            b.state().busy_read = Some(Readback::AfterFirstOperation);
             b.complete_operation(&op, AdminOutcome::Succeeded);
             (b, op)
         },
@@ -63,7 +64,7 @@ async fn the_last_status_before_a_lost_reply_allows_only_readback_on_the_success
     );
     assert_eq!(a.restart_commands().len(), 1);
     assert!(b.restart_commands().is_empty());
-    assert!(operation_reads(&b).contains(&op));
+    assert_eq!(operation_reads(&b), [op]);
 }
 
 #[tokio::test]
@@ -101,8 +102,8 @@ async fn a_lost_ack_is_read_back_by_the_same_operation_id_and_never_resent() {
     let op = the_operation(&core);
     assert_eq!(
         operation_reads(&core),
-        vec![op.clone(), op],
-        "read back by the same id"
+        [op],
+        "one read by the same id is authoritative"
     );
 }
 

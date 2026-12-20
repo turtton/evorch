@@ -102,6 +102,13 @@ pub enum OnRequest {
     Silent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Readback {
+    Operation,
+    AfterFirstOperation,
+    StatusFor,
+}
+
 #[derive(Clone, Debug)]
 pub enum PrepareMode {
     /// A build that never ends.
@@ -178,6 +185,7 @@ pub struct State {
     pub handshakes: usize,
     /// Read operation queries but never answer them.
     pub hold_operation_status: bool,
+    pub busy_read: Option<Readback>,
     pub blockers: Option<ShellBlockers>,
     pub quarantine: Option<QuarantineDetail>,
     pub graph: Option<OwnedGraphView>,
@@ -288,6 +296,7 @@ impl FakeCore {
                 started: Vec::new(),
                 handshakes: 0,
                 hold_operation_status: false,
+                busy_read: None,
                 blockers: None,
                 quarantine: None,
                 graph: None,
@@ -395,6 +404,19 @@ impl FakeCore {
                 audit_warning,
             },
         );
+    }
+
+    pub fn announce_handoff(&self) {
+        use workbench_protocol::{events::CloseReason, namespaces::projection::ProjectionEvent};
+        let mut status = hello(&self.shared).status;
+        status.state = CoreState::Restarting;
+        self.push(UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged {
+            status,
+        }));
+        self.push(UiEvent::Projection(ProjectionEvent::SubscriptionClosed {
+            reason: CloseReason::CoreShuttingDown,
+        }));
+        self.stop_after_flush();
     }
 
     /// Push an event to every live subscription.
@@ -748,6 +770,24 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
             count_served(&mut state, &reply);
             Reaction::Reply(reply)
         }
+        RequestBody::Query(Query::Lifecycle(query))
+            if matches!(
+                (state.busy_read, query),
+                (
+                    Some(Readback::Operation),
+                    LifecycleQuery::OperationStatus { .. }
+                ) | (
+                    Some(Readback::StatusFor),
+                    LifecycleQuery::Restart(RestartQuery::StatusFor { .. })
+                )
+            ) =>
+        {
+            Reaction::Reply(ReplyResult::Error(WorkbenchError::new(
+                ErrorCode::Busy,
+                "management capacity is exhausted",
+                RetryAdvice::Never,
+            )))
+        }
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::OperationStatus { .. }))
             if state.hold_operation_status =>
         {
@@ -941,6 +981,9 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
             |reply| Reaction::Reply(lifecycle_reply(LifecycleReply::OwnedGraphs(reply))),
         ),
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::OperationStatus { operation_id })) => {
+            if state.busy_read == Some(Readback::AfterFirstOperation) {
+                state.busy_read = Some(Readback::Operation);
+            }
             match state.operations.get(operation_id.as_str()) {
                 Some(receipt) => Reaction::Reply(lifecycle_reply(LifecycleReply::OperationStatus(
                     receipt.clone(),
