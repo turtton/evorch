@@ -9,7 +9,12 @@ fn main() {
 fn main() -> eframe::Result {
     eframe::run_native(
         "evorch",
-        eframe::NativeOptions::default(),
+        eframe::NativeOptions {
+            viewport: eframe::egui::ViewportBuilder::default()
+                .with_inner_size([860.0, 680.0])
+                .with_min_inner_size([490.0, 360.0]),
+            ..Default::default()
+        },
         Box::new(|cc| {
             desktop::fonts(&cc.egui_ctx);
             Ok(Box::new(desktop::Window::default()))
@@ -110,6 +115,16 @@ mod desktop {
                     Err(TryRecvError::Empty) => {}
                 }
             }
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.content(ui));
+            });
+        }
+    }
+
+    impl Window {
+        fn content(&mut self, ui: &mut egui::Ui) {
             ui.heading("evorch");
             ui.label("Windows preview   •   Local inference");
             ui.separator();
@@ -219,25 +234,23 @@ mod desktop {
                 ui.spinner();
                 ui.label("Waiting for Core…");
             } else {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add(egui::Label::new(&self.answer).selectable(true).wrap());
-                    if let Some(change) = &self.proposal {
-                        ui.separator();
-                        ui.heading("Review proposed file");
-                        ui.label(change.path().display().to_string());
-                        ui.monospace(change.text());
-                        if ui.button("Apply reviewed update").clicked() {
-                            let change = self.proposal.take().unwrap();
-                            let status = match change.apply() {
-                                Ok(()) => "Saved the reviewed file.".to_string(),
-                                Err(e) => format!("Update failed: {e}"),
-                            };
-                            self.answer.push_str(&format!("\n\n{status}"));
-                        } else if ui.button("Discard").clicked() {
-                            self.proposal = None;
-                        }
+                ui.add(egui::Label::new(&self.answer).selectable(true).wrap());
+                if let Some(change) = &self.proposal {
+                    ui.separator();
+                    ui.heading("Review proposed file");
+                    ui.label(change.path().display().to_string());
+                    ui.monospace(change.text());
+                    if ui.button("Apply reviewed update").clicked() {
+                        let change = self.proposal.take().unwrap();
+                        let status = match change.apply() {
+                            Ok(()) => "Saved the reviewed file.".to_string(),
+                            Err(e) => format!("Update failed: {e}"),
+                        };
+                        self.answer.push_str(&format!("\n\n{status}"));
+                    } else if ui.button("Discard").clicked() {
+                        self.proposal = None;
                     }
-                });
+                }
             }
         }
     }
