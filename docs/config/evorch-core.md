@@ -85,6 +85,19 @@ When `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` in `GLIBC_TUNABLES` is speci
 environment variables are not rewritten. If the call fails, a fixed-text warning is written to
 stderr and startup continues. Nothing is done in the GUI, the CLI, or on non-glibc systems.
 
+## Tool sandbox per platform
+
+The shell and git commands of agent runs run inside an OS sandbox. There is no unsandboxed fallback;
+only a reviewed escalation runs such a command on the host.
+
+- **Linux** uses bubblewrap ([ADR 0021](../adr/0021-bwrap-linux-sandbox.md)). When bubblewrap is
+  missing or does not work, a configured core does not run tools.
+- **macOS has no tool sandbox yet**, so a configured core does not run tools there. The planned macOS
+  sandbox uses Seatbelt and is **an explicitly weaker guarantee level than the Linux sandbox**
+  ([ADR 0052](../adr/0052-macos-seatbelt-tool-sandbox.md), proposed). For example, it has no private
+  loopback (local test servers need a reviewed network escalation, which comes in a later step than
+  the sandbox itself), no process namespace, and no path remapping. ADR 0052 lists every gap.
+
 ## CPU limit for the sandbox shell
 
 When Linux cgroup v2 and the systemd user manager are available, a single CPU-time budget is
