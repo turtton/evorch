@@ -7,7 +7,7 @@ use std::{
 };
 
 use sandbox::owned::OwnedSession;
-use sandbox::{BwrapConfig, BwrapSandbox, CommandSpec, DirectSandbox, Sandbox};
+use sandbox::{BwrapSandbox, CommandSpec, DirectSandbox, Sandbox, SandboxConfig};
 
 const SECRET: &str = "opaque-fixture-credential-94376821";
 const VARIABLES: &[(&str, &str)] = &[
@@ -154,7 +154,7 @@ fn host_environment_policy_preserves_native_values_and_explicit_overrides() {
     std::fs::write(&fake_bwrap, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
     let isolated =
-        BwrapSandbox::detect_with_program(&fake_bwrap, BwrapConfig::new(temp.path().into()))
+        BwrapSandbox::detect_with_program(&fake_bwrap, SandboxConfig::new(temp.path().into()))
             .unwrap();
     let network = isolated.with_network_access().unwrap();
     for sandbox in [&isolated as &dyn Sandbox, network.as_ref()] {

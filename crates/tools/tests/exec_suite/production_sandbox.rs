@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use event_bus::EventBus;
-use sandbox::{BwrapConfig, BwrapSandbox, CommandSpec, Sandbox, SandboxError, WrappedCommand};
+use sandbox::{BwrapSandbox, CommandSpec, Sandbox, SandboxConfig, SandboxError, WrappedCommand};
 use tools::{ToolExecutionContext, ToolExecutor};
 
 fn workspace_dir() -> tempfile::TempDir {
@@ -27,7 +27,7 @@ async fn production_executor_runs_shell_inside_bwrap() {
     let bus = Arc::new(EventBus::new(16));
     let executor = ToolExecutor::with_production_sandbox(
         Arc::clone(&bus),
-        BwrapConfig::new(workspace.path().to_path_buf()),
+        SandboxConfig::new(workspace.path().to_path_buf()),
     )
     .expect("bwrap 実行環境が必要です");
 
@@ -84,7 +84,7 @@ async fn assert_shell_listing(command: &'static str) {
     std::fs::write(workspace.path().join(".shell-listing-marker"), "marker")
         .expect("create listing fixture");
     let sandbox = ShellBoundarySandbox {
-        inner: BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()))
+        inner: BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
             .expect("bwrap execution environment required"),
         command,
     };
@@ -140,7 +140,7 @@ async fn output_artifact_and_scratch_survive_between_calls() {
             .unwrap();
     let executor = ToolExecutor::with_production_sandbox(
         Arc::new(EventBus::new(32)),
-        BwrapConfig::new(workspace.path().to_path_buf()),
+        SandboxConfig::new(workspace.path().to_path_buf()),
     )
     .unwrap();
     let ctx = tools::ToolExecutionContext {

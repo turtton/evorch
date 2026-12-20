@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sandbox::{BwrapConfig, BwrapSandbox, Sandbox, SandboxBoundary, SandboxError};
+use sandbox::{Sandbox, SandboxBoundary, SandboxConfig, SandboxError};
 
 use crate::policy::ExecutionPolicy;
 use crate::runtime::{SandboxFactory, WorkspaceMounts};
@@ -20,10 +20,10 @@ pub fn build_sandbox(
     detect(boundary)
 }
 
-/// The one place a run's boundary is assembled. Production bwrap mounts and
+/// The one place a run's boundary is assembled. The platform sandbox (bwrap mounts on Linux) and
 /// the direct file-tool check are both built from its result (ADR 0033).
 pub(crate) fn sandbox_boundary(mounts: &WorkspaceMounts) -> Result<SandboxBoundary, SandboxError> {
-    let outputs = tools::output::output_root().map_err(|error| SandboxError::BwrapUnavailable {
+    let outputs = tools::output::output_root().map_err(|error| SandboxError::Unavailable {
         detail: format!("一時ツール出力ディレクトリを作成できません: {error}"),
     })?;
     let mut boundary = SandboxBoundary::new(mounts.workspace_root.clone()).read_only(outputs);
@@ -62,31 +62,29 @@ pub fn sandbox_boundary_for_startup(root: PathBuf) -> Result<SandboxBoundary, Sa
 }
 
 fn detect(boundary: SandboxBoundary) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    BwrapSandbox::detect(confine(
-        BwrapConfig::from_boundary(boundary).allow_network(false),
+    sandbox::platform::detect(confine(
+        SandboxConfig::from_boundary(boundary).allow_network(false),
     ))
-    .map(|detected| Arc::new(detected) as Arc<dyn Sandbox>)
 }
 
-pub(crate) struct BwrapFactory;
+pub(crate) struct PlatformFactory;
 
 /// Per-run probes belong to the same core as the tools they prepare.
-pub(crate) struct OwnedBwrapFactory(pub sandbox::SpawnLedger);
-impl SandboxFactory for OwnedBwrapFactory {
+pub(crate) struct OwnedPlatformFactory(pub sandbox::SpawnLedger);
+impl SandboxFactory for OwnedPlatformFactory {
     fn build(
         &self,
         _: &ExecutionPolicy,
         mounts: &WorkspaceMounts,
     ) -> Result<Arc<dyn Sandbox>, SandboxError> {
-        BwrapSandbox::detect_owned(
-            confine(BwrapConfig::from_boundary(sandbox_boundary(mounts)?)),
+        sandbox::platform::detect_owned(
+            confine(SandboxConfig::from_boundary(sandbox_boundary(mounts)?)),
             &self.0,
         )
-        .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>)
     }
 }
 
-impl SandboxFactory for BwrapFactory {
+impl SandboxFactory for PlatformFactory {
     fn build(
         &self,
         _policy: &ExecutionPolicy,
@@ -98,7 +96,7 @@ impl SandboxFactory for BwrapFactory {
 
 /// A run that may write only to its scratch also hides the host's processes, so no
 /// `/proc/<pid>/root` path leads around its read-only mounts.
-fn confine(config: BwrapConfig) -> BwrapConfig {
+fn confine(config: SandboxConfig) -> SandboxConfig {
     if config.boundary().is_scratch_only_writes() {
         config.isolate_processes()
     } else {
@@ -212,7 +210,7 @@ mod tests {
             );
         }
         assert_eq!(
-            BwrapConfig::from_boundary(boundary).boundary().regions(),
+            SandboxConfig::from_boundary(boundary).boundary().regions(),
             regions
         );
     }

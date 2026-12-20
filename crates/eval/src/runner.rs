@@ -17,7 +17,7 @@ use runtime::{
     RuntimeComposition, compose_runtime, production_executor_with_config,
 };
 use sandbox::credential::CredentialStore;
-use sandbox::{BwrapConfig, BwrapSandbox, DirectSandbox, Sandbox};
+use sandbox::{BwrapSandbox, DirectSandbox, Sandbox, SandboxConfig};
 use tools::ToolExecutor;
 
 use crate::changes::{self, Changes};
@@ -795,8 +795,9 @@ fn finish_in(isolation: Isolation, workspace: &Workspace) -> Result<WorkspaceRes
         Isolation::Production => {
             // The replay's project_dir can be nested; only the measurement
             // sandbox needs the whole clone, including .git and its origin.
+            // Linux-only (ADR 0052): it needs the PID namespace of `isolate_processes`, which only bwrap gives.
             let sandbox = BwrapSandbox::detect(
-                BwrapConfig::new(workspace.toplevel.clone()).isolate_processes(),
+                SandboxConfig::new(workspace.toplevel.clone()).isolate_processes(),
             )
             .map_err(because("workspace measurement sandbox"))?;
             workspace.finish(&sandbox)

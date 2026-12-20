@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use event_bus::{EventBus, EventKind, ToolEvent};
 use sandbox::{
-    ApprovalGate, ApprovalMode, ApprovalPolicy, BwrapConfig, BwrapSandbox, CommandSpec,
-    DirectSandbox, Sandbox, SandboxError, WrappedCommand,
+    ApprovalGate, ApprovalMode, ApprovalPolicy, BwrapSandbox, CommandSpec, DirectSandbox, Sandbox,
+    SandboxConfig, SandboxError, WrappedCommand,
 };
 use tools::{ToolExecutionContext, ToolExecutor};
 
@@ -89,7 +89,7 @@ async fn approved_execution_still_routes_through_sandbox() {
 async fn approved_bwrap_write_is_confined_to_workspace() {
     let workspace = workspace_dir();
     let outside = tempfile::tempdir().expect("外部領域を作成できるはずです");
-    let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()))
+    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
         .expect("bwrap 実行環境が必要です");
     let bus = Arc::new(EventBus::new(32));
     let mut executor = ToolExecutor::with_standard_tools(Arc::clone(&bus), Arc::new(sandbox));
@@ -155,7 +155,7 @@ async fn approved_bwrap_write_is_confined_to_workspace() {
 #[ignore = "bwrap 実行環境が必要"]
 async fn interactive_shell_runs_inside_bwrap() {
     let workspace = workspace_dir();
-    let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()))
+    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
         .expect("bwrap 実行環境が必要です");
     let bus = Arc::new(EventBus::new(16));
     let mut executor = ToolExecutor::with_standard_tools(Arc::clone(&bus), Arc::new(sandbox));

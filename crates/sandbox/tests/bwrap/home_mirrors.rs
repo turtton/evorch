@@ -64,7 +64,7 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
         if !caches {
             b = b.without_tool_caches();
         }
-        BwrapSandbox::detect(BwrapConfig::from_boundary(b)).unwrap()
+        BwrapSandbox::detect(SandboxConfig::from_boundary(b)).unwrap()
     };
     let first = make(scratch1.path(), PathAccess::ReadWrite, true);
     let second = make(scratch2.path(), PathAccess::ReadWrite, false);
@@ -112,7 +112,7 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
     );
     let project = targets.join("project");
     fs::create_dir(&project).unwrap();
-    let workspace_override = BwrapSandbox::detect(BwrapConfig::from_boundary(
+    let workspace_override = BwrapSandbox::detect(SandboxConfig::from_boundary(
         SandboxBoundary::new(project)
             .without_tool_caches()
             .with_allowed(paths.clone(), PathAccess::ReadOnly),
@@ -130,7 +130,7 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
         .status
         .success()
     );
-    let rw_override = BwrapSandbox::detect(BwrapConfig::from_boundary(
+    let rw_override = BwrapSandbox::detect(SandboxConfig::from_boundary(
         boundary()
             .without_tool_caches()
             .with_allowed(paths.clone(), PathAccess::ReadOnly)
@@ -186,7 +186,7 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
     // A deep Rustup mirror must override both RO aliases when PID-isolated.
     paths.set(vec![rustup.clone()]);
     let isolated = BwrapSandbox::detect(
-        BwrapConfig::from_boundary(boundary().with_allowed(paths.clone(), PathAccess::ReadWrite))
+        SandboxConfig::from_boundary(boundary().with_allowed(paths.clone(), PathAccess::ReadWrite))
             .isolate_processes(),
     )
     .unwrap();
@@ -205,7 +205,7 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
     let linked_locked = linked.join("deep/locked");
     fs::create_dir_all(&linked_locked).unwrap();
     std::os::unix::fs::symlink(&linked, home.join(".cargo/registry/index")).unwrap();
-    let linked_sandbox = BwrapSandbox::detect(BwrapConfig::from_boundary(
+    let linked_sandbox = BwrapSandbox::detect(SandboxConfig::from_boundary(
         boundary()
             .with_allowed(paths.clone(), PathAccess::ReadWrite)
             .with_thread_read_directory(ThreadReadDirectory::capture(&linked_locked).unwrap()),
@@ -307,7 +307,7 @@ fn cargo_fork_reuses_one_pool_from_two_private_homes() {
             .without_tool_caches()
             .with_allowed(LivePaths::new(vec![targets.clone()]), PathAccess::ReadWrite)
             .with_scratch(scratch);
-        let sandbox = BwrapSandbox::detect(BwrapConfig::from_boundary(boundary)).unwrap();
+        let sandbox = BwrapSandbox::detect(SandboxConfig::from_boundary(boundary)).unwrap();
         let output = run(sandbox
             .wrap(CommandSpec {
                 program: cargo.clone(),
@@ -418,7 +418,7 @@ fn explicit_mirrors_win_over_custom_cache_aliases() {
                     ),
                 _ => boundary,
             };
-            let sandbox = BwrapSandbox::detect(BwrapConfig::from_boundary(boundary)).unwrap();
+            let sandbox = BwrapSandbox::detect(SandboxConfig::from_boundary(boundary)).unwrap();
             success(sh(
                 &sandbox,
                 r#"set -eu
@@ -486,7 +486,7 @@ fn scratch_only_writes_confines_every_write_to_the_scratch() {
     let scratch = tempdir().unwrap();
     let paths = LivePaths::new(vec![in_home.clone(), targets.clone(), outside.clone()]);
     let sandbox = BwrapSandbox::detect(
-        BwrapConfig::from_boundary(
+        SandboxConfig::from_boundary(
             SandboxBoundary::new(workspace.path().into())
                 .with_allowed(paths.clone(), PathAccess::ReadOnly)
                 .with_scratch(scratch.path())

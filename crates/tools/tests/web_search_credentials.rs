@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
-use sandbox::{BwrapConfig, BwrapSandbox, CommandSpec, DirectSandbox, Sandbox};
+use sandbox::{BwrapSandbox, CommandSpec, DirectSandbox, Sandbox, SandboxConfig};
 use serde_json::json;
 use tools::{SearchError, SearchOptions, SearchProvider, SearchResults, Tool, WebSearch};
 
@@ -195,7 +195,7 @@ async fn provider_api_keys_stay_in_main_process_and_out_of_sandbox_child_env() {
     // 検証できる。
     let bwrap = BwrapSandbox::detect_with_program(
         Path::new("true"),
-        BwrapConfig::new(std::env::temp_dir()),
+        SandboxConfig::new(std::env::temp_dir()),
     )
     .expect("機能確認用 program で bwrap sandbox を構築できるはずです");
     let bwrap_wrapped = bwrap

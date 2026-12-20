@@ -9,7 +9,7 @@ use std::{
 };
 
 use sandbox::owned::OwnedSession;
-use sandbox::{BwrapConfig, BwrapSandbox, CommandSpec, DirectSandbox, Sandbox, SandboxError};
+use sandbox::{BwrapSandbox, CommandSpec, DirectSandbox, Sandbox, SandboxConfig, SandboxError};
 
 fn spec(program: &str, args: &[&str]) -> CommandSpec {
     CommandSpec {
@@ -125,7 +125,7 @@ fn echoes_when_cat_runs_inside_bwrap() {
     let workspace =
         tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
             .expect("workspace");
-    let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()))
+    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
         .expect("bwrap required");
     round_trip(&sandbox, spec("cat", &[]));
 }

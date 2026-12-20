@@ -1,7 +1,7 @@
 //! The product bwrap boundary of the resident Claude Agent SDK child (ADR 0048,
 //! decision 4). Linux only.
 //!
-//! Unlike [`crate::BwrapConfig`] this boundary has no workspace, no home, no tool
+//! Unlike [`crate::SandboxConfig`] this boundary has no workspace, no home, no tool
 //! caches and no host environment: the child sees a read-only runtime closure, an
 //! empty `/work`, private tmpfs `/tmp` and `/home`, the one writable directory
 //! that holds this run's SDK transcript, the egress relay socket and nothing else.
@@ -55,7 +55,7 @@ impl InferenceSandbox {
         relay_socket: PathBuf,
         ledger: Option<&crate::SpawnLedger>,
     ) -> Result<Self, SandboxError> {
-        let bwrap = crate::bwrap::locate_bwrap().ok_or_else(|| SandboxError::BwrapUnavailable {
+        let bwrap = crate::bwrap::locate_bwrap().ok_or_else(|| SandboxError::Unavailable {
             detail: "bwrap 実行ファイルが見つかりません".to_owned(),
         })?;
         Self::detect_with_program(&bwrap, runtime_ro, loader, config_dir, relay_socket, ledger)

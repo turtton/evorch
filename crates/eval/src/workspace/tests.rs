@@ -713,7 +713,7 @@ fn finish_fails_closed_if_the_measurement_cannot_be_sandboxed() {
             &self,
             _spec: sandbox::CommandSpec,
         ) -> Result<sandbox::WrappedCommand, sandbox::SandboxError> {
-            Err(sandbox::SandboxError::BwrapUnavailable {
+            Err(sandbox::SandboxError::Unavailable {
                 detail: "test boundary unavailable".into(),
             })
         }

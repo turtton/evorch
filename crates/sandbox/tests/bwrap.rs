@@ -12,7 +12,7 @@ use std::{
 };
 
 use sandbox::{
-    BwrapConfig, BwrapSandbox, CommandSpec, LivePaths, PathAccess, Sandbox, SandboxBoundary,
+    BwrapSandbox, CommandSpec, LivePaths, PathAccess, Sandbox, SandboxBoundary, SandboxConfig,
     WrappedCommand,
 };
 use tempfile::{TempDir, tempdir, tempdir_in};
@@ -54,9 +54,10 @@ fn private_process_namespace_hides_host_root_and_cwd() {
     fs::write(&sentinel, "future-baseline-secret").unwrap();
     let host_pid = std::process::id();
     assert!(Path::new(&format!("/proc/{host_pid}/root")).exists());
-    let sandbox =
-        BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()).isolate_processes())
-            .expect("bwrap 実行環境が必要です");
+    let sandbox = BwrapSandbox::detect(
+        SandboxConfig::new(workspace.path().to_path_buf()).isolate_processes(),
+    )
+    .expect("bwrap 実行環境が必要です");
     let script = format!(
         "test -r /proc/self/status && test ! -e /proc/{host_pid}/root && test ! -e /proc/{host_pid}/cwd && test ! -e /proc/{host_pid}/root{} && cargo test --offline --quiet && printf isolated",
         sentinel.display()
@@ -109,7 +110,7 @@ fn credentials_are_isolated() {
     }
 
     let workspace = workspace();
-    let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()))
+    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
         .expect("bwrap 実行環境が必要です");
     let outside = tempdir().expect("資格情報領域を作成できるはずです");
     let credential = outside.path().join("credentials.json");
@@ -143,7 +144,7 @@ fn credentials_are_isolated() {
 #[test]
 fn network_is_denied() {
     let workspace = workspace();
-    let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()))
+    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
         .expect("bwrap 実行環境が必要です");
     let listener = TcpListener::bind("127.0.0.1:0").expect("ローカル待受を作成できるはずです");
     let address = listener
@@ -171,7 +172,7 @@ fn network_is_denied() {
 #[test]
 fn writes_are_scoped_to_workspace() {
     let workspace = workspace();
-    let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()))
+    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
         .expect("bwrap 実行環境が必要です");
     let inside = workspace.path().join("inside.txt");
     let outside = format!("/tmp/evorch-bwrap-test-{}", std::process::id());
@@ -208,7 +209,7 @@ fn writes_are_scoped_to_workspace() {
 #[test]
 fn scratch_survives_calls_and_relative_cwd_is_workspace_based() {
     let workspace = workspace();
-    let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf())).unwrap();
+    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf())).unwrap();
     let command = |script: &str| CommandSpec {
         program: "sh".into(),
         args: vec!["-c".into(), script.into()],
@@ -234,7 +235,7 @@ fn scratch_survives_calls_and_relative_cwd_is_workspace_based() {
         String::from_utf8_lossy(&second.stderr)
     );
     assert_eq!(second.stdout, b"retained");
-    let other = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf())).unwrap();
+    let other = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf())).unwrap();
     assert!(
         !run(other.wrap(command("test -e /tmp/evorch-retained")).unwrap())
             .status
@@ -252,8 +253,10 @@ fn configured_scratch_is_shared_at_its_host_path_and_tmp() {
     let root = sandbox::ScratchRoot::ephemeral().unwrap();
     let scratch = root.prepare("t-thread").unwrap();
     let detect = || {
-        BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()).scratch_dir(&scratch))
-            .unwrap()
+        BwrapSandbox::detect(
+            SandboxConfig::new(workspace.path().to_path_buf()).scratch_dir(&scratch),
+        )
+        .unwrap()
     };
     let command = |script: String| CommandSpec {
         program: "sh".into(),
@@ -295,7 +298,7 @@ fn nested_evorch_outputs_go_to_the_writable_scratch() {
     let workspace = workspace();
     let host_outputs = tempdir().unwrap();
     let sandbox = BwrapSandbox::detect(
-        BwrapConfig::new(workspace.path().to_path_buf()).ro_bind(host_outputs.path()),
+        SandboxConfig::new(workspace.path().to_path_buf()).ro_bind(host_outputs.path()),
     )
     .unwrap();
     let output = sh(
@@ -325,7 +328,7 @@ fn cargo_cache_is_readable_without_credentials_and_cannot_be_modified() {
     .unwrap();
     fs::write(cache.path().join("credentials.toml"), "private credential").unwrap();
     let sandbox = BwrapSandbox::detect(
-        BwrapConfig::new(workspace.path().to_path_buf()).cargo_cache(cache.path()),
+        SandboxConfig::new(workspace.path().to_path_buf()).cargo_cache(cache.path()),
     )
     .unwrap();
     let result = run(sandbox.wrap(CommandSpec {
@@ -349,7 +352,7 @@ fn cargo_builds_cached_dependency_offline_inside_sandbox() {
     fs::write(workspace.path().join("Cargo.toml"), "[workspace]\n[package]\nname = \"evorch-sandbox-offline-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nserde = \"1\"\n").unwrap();
     fs::create_dir(workspace.path().join("src")).unwrap();
     fs::write(workspace.path().join("src/main.rs"), "fn main() { let _: Option<serde::de::IgnoredAny> = None; println!(\"offline build ok\"); }").unwrap();
-    let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf())).unwrap();
+    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf())).unwrap();
     let output = run(sandbox
         .wrap(CommandSpec {
             program: "cargo".into(),
@@ -393,7 +396,7 @@ fn allowed_directories_follow_access_and_the_current_declaration() {
     let paths = LivePaths::new(vec![allowed.clone(), missing.clone()]);
     fs::remove_dir(&missing).unwrap();
     let sandbox = |access| {
-        BwrapSandbox::detect(BwrapConfig::from_boundary(
+        BwrapSandbox::detect(SandboxConfig::from_boundary(
             SandboxBoundary::new(workspace.path().to_path_buf())
                 .with_allowed(paths.clone(), access),
         ))

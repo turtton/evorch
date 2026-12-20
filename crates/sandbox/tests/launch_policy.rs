@@ -187,7 +187,7 @@ mod linux {
 
     use rustix::process::Pid;
     use sandbox::owned::{OwnedChild, OwnedSession};
-    use sandbox::{BwrapConfig, BwrapSandbox, DirectSandbox, Sandbox};
+    use sandbox::{BwrapSandbox, DirectSandbox, Sandbox, SandboxConfig};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
     use super::{owned_sh, owned_stdout, sh, spec, stdout_of};
@@ -296,7 +296,7 @@ mod linux {
             std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
         )
         .expect("workspace");
-        let sandbox = BwrapSandbox::detect(BwrapConfig::new(workspace.path().to_path_buf()))
+        let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
             .expect("bwrap required");
         let (_file, fd, name) = inheritable_descriptor();
         let probe = format!(
