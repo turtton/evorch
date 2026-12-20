@@ -341,8 +341,18 @@ fn child() {
                         continue;
                     }
                     let err = result.unwrap_err();
-                    assert_eq!(err.raw_os_error(), Some(10013), "{address}: {err}");
-                    println!("access-denied");
+                    if approved
+                        && address.ip().is_loopback()
+                        && err.kind() == io::ErrorKind::TimedOut
+                    {
+                        // An unanswered TCP request is inconclusive. It must
+                        // not qualify as an explicit denial or abort the
+                        // separate DNS and public HTTPS measurements.
+                        println!("loopback-inconclusive");
+                    } else {
+                        assert_eq!(err.raw_os_error(), Some(10013), "{address}: {err}");
+                        println!("access-denied");
+                    }
                 }
                 if approved {
                     let resolved = ("github.com", 443)

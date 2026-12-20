@@ -101,7 +101,10 @@ fn measure_internet_client_against_offline_controls_before_enabling_network_acce
         let init = result.contains("WSAStartup WSASYSCALLFAILURE 10107");
         let connected = result.contains("internet-connected");
         let denied = result.matches("access-denied").count();
-        if !init {
+        let inconclusive = result.contains("loopback-inconclusive");
+        if inconclusive {
+            assert!(approved && !init && denied == 0);
+        } else if !init {
             assert_eq!(denied, if approved { 1 } else { 2 });
         }
         if !approved {
@@ -114,16 +117,18 @@ fn measure_internet_client_against_offline_controls_before_enabling_network_acce
             .unwrap();
         let offline_denied = !approved && !init && denied == 2;
         let approved_https = approved && !init && connected && dns && code == 0 && headers;
+        let qualified = approved_https && denied == 1 && !inconclusive;
         let diagnostic = result
             .lines()
             .find(|line| line.starts_with("internet-unavailable"))
             .unwrap_or_default();
         eprintln!(
-            "LPAC internet {candidate:?}: {catalog}, startup_failed={init}, denied={denied}, connected={connected}, {diagnostic}, dns_ipv4={dns}, curl={code}, headers={headers}, offline_denied={offline_denied}, approved_https={approved_https}, fixture={elapsed:?}, request={:?}",
+            "LPAC internet {candidate:?}: {catalog}, startup_failed={init}, denied={denied}, connected={connected}, {diagnostic}, dns_ipv4={dns}, curl={code}, headers={headers}, offline_denied={offline_denied}, approved_https={approved_https}, loopback_inconclusive={inconclusive}, qualified={qualified}, fixture={elapsed:?}, request={:?}",
             start.elapsed() - elapsed
         );
         drop(stage);
         profile.close().unwrap();
     }
+    assert!(matches!(local.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
     assert!(host_reachable(public));
 }

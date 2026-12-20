@@ -220,20 +220,30 @@ pub fn verify_owner(handle: &impl AsRawHandle) -> io::Result<()> {
 
 /// Return volume and file index for a regular object, refusing reparse points and hard-linked files.
 pub fn identity(file: &File) -> io::Result<(u64, u64)> {
+    let info = file_information(file)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1 {
+        return Err(denied());
+    }
+    Ok(object_id(&info))
+}
+
+fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: live handle and writable output of the requested type.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) != 0
-        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1)
-    {
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) != 0 {
         return Err(denied());
     }
-    Ok((
+    Ok(info)
+}
+
+fn object_id(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
+    (
         u64::from(info.dwVolumeSerialNumber),
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    ))
+    )
 }
 
 /// NTFS metadata change and content modification times, each expressed
