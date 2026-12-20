@@ -7,6 +7,9 @@ fn main() {}
 mod resolver;
 
 #[cfg(windows)]
+mod windows_update;
+
+#[cfg(windows)]
 fn main() {
     use std::{
         env, fs,
@@ -15,6 +18,25 @@ fn main() {
         time::Duration,
     };
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|mode| mode == "prepare") {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    windows_update::check(
+                        args[1].as_ref(),
+                        args[2].as_ref(),
+                        args[3].parse().unwrap(),
+                    ),
+                )
+                .await
+                .unwrap();
+            });
+        return;
+    }
     if args == ["check"] {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -49,6 +71,16 @@ fn main() {
     );
     assert_eq!(std::io::stdin().read(&mut [0; 1]).unwrap(), 0);
     match args[0].as_str() {
+        "bundle" => {
+            let mut marker = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(image.with_extension("builds"))
+                .unwrap();
+            writeln!(marker, "built").unwrap();
+            assert_eq!(args.len(), 2);
+            println!("{}", args[1]);
+        }
         "choose" => {
             assert_eq!(args.len(), 4);
             assert_eq!(args[1], r#"日本語 & %PATH% ! "quoted" \"#);

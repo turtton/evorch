@@ -10,7 +10,6 @@ mod pending;
 mod resolver;
 #[path = "shell.rs"]
 mod shell;
-#[cfg(target_os = "linux")]
 #[path = "update.rs"]
 mod update;
 use super::recipes::*;
@@ -36,7 +35,6 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
-#[cfg(target_os = "linux")]
 pub use update::UpdateService;
 use workbench_host::admin::*;
 use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;

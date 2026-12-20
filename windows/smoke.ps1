@@ -125,6 +125,29 @@ try {
         elseif ($cores[0].Id -ne $first) { throw 'The second client did not reuse Core' }
     }
 
+    if ($TestHandoff) {
+        $resolvePair = ConvertTo-Json -InputObject @($resolver, 'bundle', $upgradeBin.FullName) -Compress
+        $outLink = ConvertTo-Json -InputObject @($resolver, 'bundle', $upgradeBin.FullName, '{out_link}') -Compress
+        $entries = @"
+[core.restart.targets.bundle]
+argv = $resolvePair
+gui_suffix = 'evorch-gui.exe'
+core_suffix = 'evorch-core.exe'
+resolve_timeout_secs = 20
+
+[core.restart.targets.links]
+argv = $outLink
+gui_suffix = 'evorch-gui.exe'
+core_suffix = 'evorch-core.exe'
+resolve_timeout_secs = 20
+"@
+        Add-Content -LiteralPath "$root/config/config.toml" -Encoding utf8NoBOM -Value ("`n" + $entries + "`n")
+        & $resolver prepare $root $upgradeBin.FullName $first
+        if ($LASTEXITCODE -or $cores[0].HasExited) { throw 'Update preparation failed or stopped Core' }
+        $builds = @(Get-Content -LiteralPath "$selector/select build.builds")
+        if ($builds.Count -ne 1 -or $builds[0] -ne 'built') { throw 'An unauthorized update resolver ran' }
+    }
+
     foreach ($query in 'status', 'targets') {
         & "$bin/evorch.exe" core restart $query --user-config "$root/config"
         if ($LASTEXITCODE) { throw "Restart query failed for $query" }

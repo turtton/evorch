@@ -34,7 +34,6 @@ fn install_supported(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::A
         .map_err(|_| finalization::unavailable())?;
     let core = handle.coordinator().clone();
     let epoch = inputs.host.admin.epoch();
-    #[cfg(target_os = "linux")]
     inputs
         .backend
         .install_update(Arc::new(crate::restart::public::UpdateService::new(

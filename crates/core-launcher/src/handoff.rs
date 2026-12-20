@@ -366,6 +366,28 @@ impl HandoffTarget {
     ) -> io::Result<Self> {
         Self::probe_within(path, Source::Direct, limits, cancel).await
     }
+    /// Run only a trusted, locally configured update's Core. A full update
+    /// can change the protocol and snapshot format, so it does not impose
+    /// the additional compatibility checks of an in-place Core handoff.
+    pub async fn probe_update(
+        output: &crate::update_paths::Output,
+        target_id: &str,
+        limits: ProbeLimits,
+        cancel: impl Future<Output = ()>,
+    ) -> io::Result<Self> {
+        #[cfg(windows)]
+        let source = Source::Resolved {
+            id: target_id.to_owned(),
+            root: output.root.clone(),
+        };
+        // A Linux launcher can wrap an ELF in a different Nix store path.
+        #[cfg(target_os = "linux")]
+        let source = {
+            let _ = target_id;
+            Source::Direct
+        };
+        Self::probe_within(&output.core.path, source, limits, cancel).await
+    }
     async fn probe_within(
         path: &Path,
         source: Source,

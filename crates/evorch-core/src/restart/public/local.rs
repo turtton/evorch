@@ -22,7 +22,6 @@ pub(super) struct CommandPlan {
     pub(super) budget: Duration,
     preparation_timeout: Duration,
 }
-#[cfg(target_os = "linux")]
 pub(super) struct UpdatePlan {
     pub(super) argv: Vec<String>,
     pub(super) gui_suffix: PathBuf,
@@ -77,16 +76,6 @@ impl LocalTargets {
     fn reload_sync(&self) -> Result<(config::RestartConfig, Revision), AdminFailure> {
         let settings =
             config::Config::load_restart_settings(&self.directory).map_err(|_| invalid())?;
-        // The same filtered catalog drives listing and every later check.
-        // A combined GUI/Core update still needs the update coordinator.
-        #[cfg(windows)]
-        let settings = {
-            let mut settings = settings;
-            settings
-                .targets
-                .retain(|_, entry| !matches!(entry, RestartTargetConfig::Update { .. }));
-            settings
-        };
         let mut catalog = self.catalog.lock().unwrap();
         if catalog.settings.as_ref() != Some(&settings) {
             catalog.revision = Revision(catalog.revision.get().checked_add(1).ok_or_else(failed)?);
@@ -95,7 +84,6 @@ impl LocalTargets {
         Ok((settings, catalog.revision))
     }
     /// Every call reads the file again: a target saved after the core started is usable at once.
-    #[cfg(target_os = "linux")]
     pub(super) async fn update_targets(self: &Arc<Self>) -> Result<Vec<String>, AdminFailure> {
         let (settings, _) = self.reload().await?;
         Ok(settings
@@ -105,7 +93,6 @@ impl LocalTargets {
             .map(|(name, _)| name.clone())
             .collect())
     }
-    #[cfg(target_os = "linux")]
     pub(super) async fn update_target(
         self: &Arc<Self>,
         id: &str,
@@ -131,11 +118,9 @@ impl LocalTargets {
     pub(super) fn directory(&self) -> &Path {
         &self.directory
     }
-    #[cfg(target_os = "linux")]
     pub(super) fn running_schema(&self) -> u32 {
         self.requirements.storage_schema
     }
-    #[cfg(target_os = "linux")]
     pub(super) fn platform(&self) -> &str {
         &self.requirements.platform
     }
