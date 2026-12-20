@@ -101,7 +101,7 @@ jobs:
         shell: pwsh
         run: |
           $gui = @('core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::', 'theme::fonts::')
-          $hostTests = @('issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts')
+          $hostTests = @('issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
           $guiExit = 0
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             cargo test --locked --release -p gui --lib -- @gui | Tee-Object -Variable screens

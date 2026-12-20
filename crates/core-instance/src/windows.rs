@@ -395,6 +395,38 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
+    fn live_start_tracks_a_process_through_exit_without_waiting_for_pid_reuse() {
+        use crate::handoff::receipt::ProcessStart;
+        const CHILD: &str = "EVORCH_TEST_PROCESS_START_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut message = String::new();
+            io::stdin().read_line(&mut message).unwrap();
+            return;
+        }
+        assert_eq!(
+            ProcessStart::live_start_ticks(std::process::id()).unwrap(),
+            Some(ProcessStart::current().unwrap().start_ticks)
+        );
+        assert!(ProcessStart::live_start_ticks(0).is_err());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("live_start_tracks_a_process_through_exit_without_waiting_for_pid_reuse")
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let observed = ProcessStart::live_start_ticks(pid);
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        // The child handle is deliberately still open, so there is a
+        // signaled process object even if its exit code could mean active.
+        let opened = observed.unwrap().unwrap();
+        assert!(opened > 0);
+        assert_eq!(ProcessStart::live_start_ticks(pid).unwrap(), None);
+    }
+
+    #[test]
     fn only_config_scoped_local_names_are_accepted() {
         let id = "a".repeat(64);
         validate_endpoint_path(Path::new(&format!("{PREFIX}{id}"))).unwrap();

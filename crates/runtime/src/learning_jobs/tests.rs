@@ -395,6 +395,7 @@ async fn the_janitor_ends_dead_work_without_running_anything_and_spares_the_rest
     assert_eq!(fixture.state("pending-unknown"), LearningJobState::Pending);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_proc_probe_judges_liveness_from_start_ticks_and_never_guesses() {
     // Field 22 is the start time; the command name may hold spaces and parentheses.
@@ -640,8 +641,8 @@ fn child_that_dies_owning_jobs() {
 
 #[tokio::test]
 #[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "process liveness is read from /proc"
+    not(any(target_os = "linux", windows)),
+    ignore = "requires native process liveness"
 )]
 async fn a_core_recovers_the_jobs_of_a_process_that_really_died() {
     let fixture = Fixture::new();

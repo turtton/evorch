@@ -38,10 +38,10 @@ pub struct LearningOrigin {
     /// cannot tell the successor from its predecessor; the instance can.
     pub instance: String,
     pub pid: u32,
-    /// `/proc/<pid>/stat` start time, so a recycled pid is not mistaken for the origin.
+    /// Linux procfs start ticks or absolute Windows creation FILETIME (100 ns).
     pub start_ticks: Option<u64>,
     pub boot_id: Option<String>,
-    /// Pid namespace, so a pid that this namespace cannot see is "unknown", not "dead".
+    /// Linux PID namespace or the versioned Windows FILETIME marker.
     pub pid_ns: Option<String>,
     /// Identity of the config directory a core serves; a core only takes over its own.
     pub config_identity: Option<String>,

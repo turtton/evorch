@@ -27,6 +27,55 @@ pub struct ProcessStart {
     pub start_ticks: u64,
 }
 impl ProcessStart {
+    /// Creation FILETIME of a process still running on this machine.
+    /// A missing or signaled process is distinct from an observation
+    /// failure. This observation does not grant ownership or access.
+    #[cfg(windows)]
+    pub fn live_start_ticks(pid: u32) -> io::Result<Option<u64>> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
+        };
+        if pid == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: non-inheritable handle, limited to observation.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: OpenProcess returned a new non-null handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: the process handle is live and has synchronize access.
+        // Test its state without waiting. PID reuse cannot change the
+        // object queried by GetProcessTimes on the very same handle.
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(None),
+            WAIT_TIMEOUT => {
+                let ticks = super::platform::process_start(process.as_raw_handle())?;
+                if ticks == 0 || ticks > i64::MAX as u64 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(Some(ticks))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
     #[cfg(windows)]
     pub fn current() -> io::Result<Self> {
         // Windows process creation time is an absolute 100 ns FILETIME,

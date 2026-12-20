@@ -52,6 +52,8 @@ mod setup_sdk_refusal_tests;
 #[cfg(test)]
 mod tests;
 mod thread_index;
+#[cfg(all(test, windows))]
+mod windows_learning;
 use crate::areas::{AreaHandles, AreaTasks, Areas};
 use crate::projects::ProjectDirectory;
 use crate::{CommandHost, commands::CommandService, projects::StaticProjects};
