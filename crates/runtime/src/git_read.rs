@@ -112,10 +112,63 @@ impl GitReader {
         arguments: &[&str],
         limit: usize,
     ) -> Result<GitOutput, GitReadError> {
+        #[cfg(not(windows))]
+        let command = {
+            let mut command = OwnedCommand::new("git");
+            command.current_dir(dir);
+            command
+        };
+        #[cfg(windows)]
+        let (installation, directory) = {
+            use windows_security::installation::{Directory, MachineGit};
+            (
+                MachineGit::pin().map_err(|_| GitReadError::Failed)?,
+                Directory::pin(dir).map_err(|_| GitReadError::Failed)?,
+            )
+        };
+        #[cfg(windows)]
+        let command = {
+            // Keep both pins through the final reap. The checkout is only
+            // selected by the builtin after the Windows loader has run.
+            let command =
+                || native_command(&installation, &directory).map_err(|_| GitReadError::Failed);
+            if matches!(arguments.first().copied(), Some("diff" | "status")) {
+                // --no-ext-diff and --no-textconv do not disable conversions
+                // from the worktree. Include conditional and global config.
+                let filters = self.read(
+                    command()?,
+                    &[
+                        "config",
+                        "--includes",
+                        "--name-only",
+                        "--get-regexp",
+                        r"^filter\..*\.(clean|process)$",
+                    ],
+                    STDERR_LIMIT,
+                )?;
+                if filters.status.code() != Some(1)
+                    || !filters.stdout.is_empty()
+                    || !filters.stderr.is_empty()
+                {
+                    return Err(GitReadError::Failed);
+                }
+            }
+            command()?
+        };
+        self.read(command, arguments, limit)
+    }
+
+    fn read(
+        &self,
+        mut command: OwnedCommand,
+        arguments: &[&str],
+        limit: usize,
+    ) -> Result<GitOutput, GitReadError> {
         let deadline = self.deadline;
-        let mut command = OwnedCommand::new("git");
         // Inherited GIT_DIR/GIT_INDEX_FILE must not point the read at another repository.
         command.remove_inherited_git_environment();
+        #[cfg(windows)]
+        command.env("GIT_ALLOW_PROTOCOL", "");
         // The user's global config stays readable so its core.excludesFile still
         // hides ignored files; everything that could write, prompt, fetch or run
         // user programs is turned off.
@@ -135,12 +188,14 @@ impl GitReader {
                 "diff.autoRefreshIndex=false",
             ])
             .args(arguments)
-            .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(path) = &self.global_config {
             command.env("GIT_CONFIG_GLOBAL", path);
+        }
+        if Instant::now() >= deadline {
+            return Err(GitReadError::TimedOut);
         }
         // The session kills the command's whole group and reaps it when dropped,
         // so a timeout leaves neither the command nor a helper of it behind.
@@ -219,6 +274,26 @@ impl GitReader {
     }
 }
 
+#[cfg(windows)]
+fn native_command(
+    installation: &windows_security::installation::MachineGit,
+    directory: &windows_security::installation::Directory,
+) -> std::io::Result<OwnedCommand> {
+    let image = installation.path();
+    let system = windows_security::system_directory()?;
+    let mut command = OwnedCommand::new(image);
+    command
+        .current_dir(image.parent().ok_or(std::io::ErrorKind::InvalidData)?)
+        .env("PATH", &system)
+        .env(
+            "SystemRoot",
+            system.parent().ok_or(std::io::ErrorKind::InvalidData)?,
+        )
+        .args(["--no-pager", "-C"])
+        .arg(directory.dos_path()?);
+    Ok(command)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,7 +305,7 @@ mod tests {
     #[test]
     fn a_read_registers_its_git_and_the_ledger_sees_it_reaped() {
         let ledger = SpawnLedger::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_support::files::long_tempdir().unwrap();
 
         let output = reader(&ledger)
             .run(directory.path(), &["--version"], 4096)
@@ -245,11 +320,90 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_capture_needs_no_git_on_path_and_rejects_included_filters() {
+        use crate::thread_start::{CAPTURE_DEADLINE, capture, tests::git};
+        use std::fs;
+        use storage::thread_start::{NotReplayableReason, ThreadStartCapture};
+        const CHILD: &str = "EVORCH_TEST_CAPTURE_GIT";
+        if let Some(project) = std::env::var_os(CHILD) {
+            let project = PathBuf::from(project);
+            let start = Instant::now();
+            let capture = || capture(&project, Instant::now() + CAPTURE_DEADLINE, None);
+            let snapshot = match capture() {
+                ThreadStartCapture::Replayable(state) => state,
+                other => panic!("System32-only capture: {other:?}"),
+            };
+            eprintln!("Native thread capture took {:?}", start.elapsed());
+            assert_eq!(snapshot.repo_prefix, "作業/");
+            assert_eq!(
+                snapshot.head_commit,
+                std::env::var("EVORCH_TEST_HEAD").unwrap()
+            );
+            assert!(String::from_utf8_lossy(&snapshot.diff).contains("+after"));
+            assert_eq!(snapshot.untracked.len(), 1);
+            assert_eq!(snapshot.untracked[0].path, "作業/extra.txt");
+            let root = project.parent().unwrap();
+            fs::write(root.join(".gitattributes"), "*.txt filter=test\n").unwrap();
+            let config = root.join(".git/config");
+            let clean = fs::read_to_string(&config).unwrap();
+            fs::write(&config, format!("{clean}\n[include]\npath=extra-filters\n")).unwrap();
+            for key in ["clean", "process"] {
+                fs::write(
+                    root.join(".git/extra-filters"),
+                    format!("[filter \"test\"]\n{key}=echo unexpected > marker\n"),
+                )
+                .unwrap();
+                assert!(matches!(
+                    capture(),
+                    ThreadStartCapture::NotReplayable(NotReplayableReason::CaptureFailed)
+                ));
+                assert!(!root.join("marker").exists());
+            }
+            return;
+        }
+        let dir = test_support::files::long_tempdir().unwrap();
+        let directory = windows_security::installation::Directory::pin(dir.path()).unwrap();
+        let home = directory.dos_path().unwrap();
+        let repo = home.join("repository");
+        let sub = repo.join("作業");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("tracked.txt"), "before\n").unwrap();
+        git(&repo, &["init", "--template="]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "initial"]);
+        let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+        fs::write(sub.join("tracked.txt"), "after\n").unwrap();
+        fs::write(sub.join("extra.txt"), "extra").unwrap();
+        fs::write(sub.join("omit.tmp"), "ignored").unwrap();
+        fs::write(home.join("excludes"), "*.tmp\n").unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            "[core]\nexcludesFile = ~/excludes\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, sub.canonicalize().unwrap())
+            .env("HOME", home)
+            .env("EVORCH_TEST_HEAD", head.trim())
+            .env("PATH", windows_security::system_directory().unwrap())
+            .arg("native_capture_needs_no_git_on_path_and_rejects_included_filters")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+
     #[test]
     fn a_closed_fence_starts_no_git() {
         let ledger = SpawnLedger::new();
         ledger.close_fence();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_support::files::long_tempdir().unwrap();
 
         let error = reader(&ledger)
             .run(directory.path(), &["--version"], 4096)
