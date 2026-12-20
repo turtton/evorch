@@ -1,6 +1,12 @@
 //! Shared process lifetime for trusted Windows helpers. Jobs do not isolate files or network.
 mod group;
+mod session;
+pub(crate) mod suspended;
+pub(crate) use session::PipeSession;
+pub use session::{Pipes, Retired};
+mod resolver;
 pub use group::{Pid, ProcessGroup, has_exited, wait_for_exit};
+pub use resolver::Resolver;
 use std::{
     io,
     os::windows::{

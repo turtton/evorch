@@ -304,6 +304,12 @@ impl CurrentImage {
 }
 
 fn check_containment(binary: &CoreBinary, root: Option<&Path>) -> io::Result<()> {
+    // The Windows probe has pinned every ancestor of the executable,
+    // including the original output directory, before any canonicalization.
+    #[cfg(windows)]
+    let canonical = root.map(Path::canonicalize).transpose()?;
+    #[cfg(windows)]
+    let root = canonical.as_deref();
     if root.is_some_and(|root| binary.0 == root || !binary.0.starts_with(root)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -320,12 +326,16 @@ enum Source {
     Direct,
     #[cfg(windows)]
     Configured(String),
-    Resolved(PathBuf),
+    Resolved {
+        root: PathBuf,
+        #[cfg(windows)]
+        id: String,
+    },
 }
 impl Source {
     fn output(&self) -> Option<&Path> {
         match self {
-            Self::Resolved(path) => Some(path),
+            Self::Resolved { root, .. } => Some(root),
             _ => None,
         }
     }
@@ -376,6 +386,8 @@ impl HandoffTarget {
         let output = supervisor::probe(&binary.0, limits, cancel).await?;
         let description: HandoffDescription = serde_json::from_slice(&output)?;
         description.validate()?;
+        #[cfg(windows)]
+        windows_security::installation::same_name(image.path(), &description.elf_path)?;
         let elf = CoreBinary::explicit(&description.elf_path)?;
         check_containment(&elf, output_root)?;
         #[cfg(target_os = "linux")]

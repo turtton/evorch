@@ -17,10 +17,15 @@ if ($TestHandoff) {
     Copy-Item "$bin/*.exe" $upgradeBin
     $upgradeCore = "$upgradeBin\evorch-core.exe"
     Copy-Item "$BuildDir/windows-handoff-test-core.exe" $upgradeCore -Force
+    $selector = New-Item -ItemType Directory -Path "$root/選択 editor"
+    $resolver = Join-Path $selector.FullName 'select build.exe'
+    Copy-Item "$BuildDir/windows-resolver-fixture.exe" $resolver
+    $installations.Add('resolved', $currentCore)
     $installations.Add('upgrade', $upgradeCore)
 }
 $env:LOCALAPPDATA = "$root/data"
 $env:RUST_BACKTRACE = '1'
+$env:EVORCH_RESOLVER_SENTINEL = 'must not reach a resolver'
 # The regular GUI logs a session-open event only after a successful handshake.
 # Observe that evidence in the same GUI process before and after the handoff.
 function Wait-WorkbenchSession([Diagnostics.Process]$Process, [decimal]$PreviousEpoch = 0) {
@@ -69,6 +74,8 @@ try {
     }
     $lastIdentity = $identity
     if ($TestHandoff) {
+        & $resolver check
+        if ($LASTEXITCODE) { throw 'Native resolver controls failed' }
         $other = & $upgradeCore --describe-handoff | ConvertFrom-Json
         $lastIdentity = "sha256:" + (Get-FileHash $upgradeCore).Hash.ToLowerInvariant()
         if ($LASTEXITCODE -or $other.version -ne 3 -or $other.build_identity -ne $lastIdentity -or
@@ -149,7 +156,21 @@ try {
         $previousEpoch = $initialEpoch
         foreach ($target in $installations.Keys) {
             $expected = $installations[$target]
-            if ($target -ne 'current') {
+            if ($target -eq 'resolved') {
+                $literal = '日本語 & %PATH% ! "quoted" \'
+                $arguments = ConvertTo-Json -InputObject @($resolver, 'choose', $literal, '', $root) -Compress
+                $entry = @"
+[core.restart.targets.resolved]
+argv = $arguments
+result_suffix = 'bin/evorch-core.exe'
+resolve_timeout_secs = 20
+"@
+                Add-Content -LiteralPath "$root/config/config.toml" -Encoding utf8NoBOM -Value ("`n" + $entry + "`n")
+                $list = & "$bin/evorch.exe" core restart targets --user-config "$root/config"
+                if ($LASTEXITCODE -or !(($list -join ' ') -match 'resolved') -or (Test-Path "$selector/select build.calls")) {
+                    throw 'Listing the catalog must discover the resolver without running it'
+                }
+            } elseif ($target -ne 'current') {
                 # Change the local catalog while Core and the original GUI run.
                 $quoted = ConvertTo-Json -InputObject $expected -Compress
                 Add-Content -LiteralPath "$root/config/config.toml" -Encoding utf8NoBOM -Value "`n[core.restart.targets.$target]`npath = $quoted"
@@ -186,6 +207,12 @@ with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", 
             & "$bin/evorch.exe" core restart status --user-config "$root/config"
             if ($LASTEXITCODE) { throw 'Successor rejected restart status query' }
             Write-Host "Workbench reconnected across $target Core handoff $($previous.Id) -> $($cores[0].Id) in $($duration.ElapsedMilliseconds) ms"
+        }
+        if ($TestHandoff) {
+            $invocations = @(Get-Content -LiteralPath "$selector/select build.calls")
+            if ($invocations.Count -ne 1 -or $invocations[0] -ne 'called') {
+                throw 'Reprobe must not run the resolver again'
+            }
         }
         # WM_CLOSE prompts the user. Test a lost client without selecting a
         # shutdown action, then verify that the same Core survives the loss.
@@ -259,7 +286,7 @@ initial, last = sys.argv[2], sys.argv[5]
 assert first[3] == last and first[4] == second[3] == initial, rows
 targets = [("current", initial), ("alternate", initial)]
 if last != initial:
-    targets.append(("upgrade", last))
+    targets.extend([("resolved", initial), ("upgrade", last)])
 assert len(restarts) == len(targets), restarts
 epoch = int(sys.argv[3])
 build = initial

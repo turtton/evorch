@@ -116,14 +116,17 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::Codex, &pair[0].body, &pair[1].body).unwrap();
     }
-    let tools = &requests[0].body["tools"];
-    assert!(
-        tools[0]["description"]
-            .as_str()
-            .unwrap()
-            .contains("cmd.exe")
-    );
-    assert!(tools[1]["description"].as_str().unwrap().contains("dir /b"));
+    // Responses orders declarations by name before serialization.
+    let tools = requests[0].body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    let description = |name: &str| {
+        let mut matches = tools.iter().filter(|tool| tool["name"] == name);
+        let spec = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        spec["description"].as_str().unwrap()
+    };
+    assert!(description("shell").contains("cmd.exe"));
+    assert!(description("run_js").contains("dir /b"));
     assert!(
         requests[2].body["input"]
             .to_string()

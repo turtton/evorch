@@ -226,3 +226,34 @@ fn a_failed_preparation_reports_an_unconfirmed_cleanup() {
     assert!(matches!(result,Err(error) if error.to_string().contains("cleanup failed")));
     drop(blocker);
 }
+
+#[test]
+fn substituted_scratch_directory_is_not_cleaned() {
+    for replacement in ["scratch", "Scratch", "new-dir"] {
+        let f = Fixture::new();
+        let Project { stage, mut area } = f.prepare("", Limits::default(), &mut || Ok(())).unwrap();
+        let roots = stage.roots;
+        let path = stage.scratch.clone();
+        let original = stage.workspace.join("data");
+        drop(stage);
+        fs::rename(&path, f.parent.join("detached")).unwrap();
+        let substitute = area.path.join(replacement);
+        crate::create_private(&substitute).unwrap();
+        let sentinel = substitute.join("keep");
+        fs::write(&sentinel, "keep").unwrap();
+        assert!(area.retire(Some((roots, None))).is_err());
+        drop(area);
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(original).unwrap(), "file");
+    }
+}
+
+#[test]
+fn scratch_cleanup_rejects_a_hard_link_to_an_existing_file() {
+    let f = Fixture::new();
+    let project = f.prepare("", Limits::default(), &mut || Ok(())).unwrap();
+    let original = f.root.join("data");
+    fs::hard_link(&original, project.stage.scratch.join("alias")).unwrap();
+    assert!(project.close().is_err());
+    assert_eq!(fs::read_to_string(original).unwrap(), "file");
+}

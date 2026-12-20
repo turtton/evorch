@@ -51,6 +51,24 @@ junctions, incompatible handoff versions, protocols and storage schemas.
 Keep both installations in place until the transfer completes. A restart
 changes the resident Core. The current workbench window stays open.
 
+To select a build dynamically, configure a trusted local executable in the
+same user file. The Restart tab and CLI use the same catalog.
+
+```toml
+[core.restart.targets.stable]
+argv = ['C:\Apps\selectors\choose.exe', 'stable']
+result_suffix = 'bin/evorch-core.exe'
+resolve_timeout_secs = 20
+```
+
+Listing targets does not run the selector. Confirming the request runs it
+once as your Windows user in its installation directory. Its arguments are
+literal. It receives only the system directory on PATH, SystemRoot and
+windir. It must print one absolute local directory in UTF-8, up to 4096
+bytes plus an optional LF or CRLF. Core appends the suffix and verifies
+the executable under that directory before running it. Use a trusted,
+single-link .exe in a directory protected against writes by other users.
+
 Use `evorch.exe core graphs list` and `evorch.exe core quarantine list`
 against a running Core. These commands never launch a Core. Use `show ID`
 to inspect an entry before confirming a graph release, resume or quarantine
@@ -138,8 +156,7 @@ cargo build --locked --release -p evorch-renderer --lib
 * Opening HTML in the system default app requires NTFS zone streams.
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
-* Claude Agent SDK isolation, automatic update and command-based restart
-  targets are unavailable.
+* Claude Agent SDK isolation and automatic update are unavailable.
 * Replaying untracked symbolic links requires Developer Mode or the
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling

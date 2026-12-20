@@ -43,53 +43,7 @@ struct Area {
     parents: Vec<File>,
 }
 
-impl Area {
-    fn remove(&mut self) -> io::Result<()> {
-        use crate::relative::Removal;
-        // A failed cleanup must never retry a lookup against a replacement.
-        let Some(id) = self.id.take() else {
-            return Ok(());
-        };
-        let parent = self.parents.last().ok_or_else(denied)?;
-        let name = Path::new(self.path.file_name().ok_or_else(denied)?);
-        let root = Removal::open(parent, name)?;
-        crate::verify_private(root.file())?;
-        if !root.file().metadata()?.is_dir() || identity(root.file())? != id {
-            return Err(denied());
-        }
-        // Account for workspace, its maximum tree, scratch and an equally
-        // large set of child-created scratch entries.
-        let mut left = 2 * Limits::default().entries + 2;
-        clear(root.file(), 0, &mut left)?;
-        root.remove()
-    }
-}
-
-fn clear(dir: &File, depth: usize, left: &mut usize) -> io::Result<()> {
-    if depth > Limits::default().depth + 1 {
-        return Err(denied());
-    }
-    let entries = relative::enumerate_from_start(dir, *left + 1)?;
-    *left = left.checked_sub(entries.len()).ok_or_else(denied)?;
-    for name in entries {
-        let entry = relative::Removal::open(dir, Path::new(&name))?;
-        if entry.file().metadata()?.is_dir() {
-            clear(entry.file(), depth + 1, left)?;
-        }
-        entry.remove()?;
-    }
-    Ok(())
-}
-
-impl Drop for Area {
-    fn drop(&mut self) {
-        // Unwinding is the only path that does not report an error to the
-        // caller. Normal preparation failure and retirement use remove().
-        if let Err(error) = self.remove() {
-            eprintln!("could not retire isolated workspace: {error}");
-        }
-    }
-}
+mod cleanup;
 
 fn excludes(pins: &[File], forbidden: Object) -> io::Result<()> {
     for pin in pins {
@@ -212,10 +166,16 @@ impl Project {
         self.area.id = None;
     }
 
+    #[cfg(test)]
     pub fn close(self) -> io::Result<()> {
+        self.retire(None)
+    }
+
+    pub(super) fn retire(self, owner: Option<&super::ScratchOwner>) -> io::Result<()> {
         let Self { stage, mut area } = self;
+        let roots = stage.roots;
         drop(stage);
-        area.remove()
+        area.retire(Some((roots, owner)))
     }
 }
 

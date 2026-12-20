@@ -303,6 +303,13 @@ pub fn remove_checked(
 pub struct Removal(File);
 impl Removal {
     pub fn open(parent: &File, name: &Path) -> io::Result<Self> {
+        Self::for_removal(parent, name, None)
+    }
+    pub(crate) fn for_removal(
+        parent: &File,
+        name: &Path,
+        owner: Option<&crate::appcontainer::ScratchOwner>,
+    ) -> io::Result<Self> {
         let file = open_relative(
             parent,
             &mut component(name)?,
@@ -311,7 +318,8 @@ impl Removal {
             FILE_OPEN,
             FILE_SHARE_READ,
         )?;
-        super::verify_owner(&file)?;
+        super::verify(&file, super::SE_FILE_OBJECT, false, owner)
+            .map_err(|e| io::Error::new(e.kind(), format!("check removal owner: {e}")))?;
         Ok(Self(file))
     }
     pub fn file(&self) -> &File {

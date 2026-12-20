@@ -1,5 +1,9 @@
 //! Run only the local target's literal argv, never anything supplied by the client.
-use sandbox::{SpawnLedger, owned::OwnedChild};
+use sandbox::SpawnLedger;
+#[cfg(target_os = "linux")]
+use sandbox::owned::OwnedChild;
+#[cfg(windows)]
+use sandbox::windows::Child as OwnedChild;
 #[cfg(target_os = "linux")]
 use sandbox::{ledger::ChildKind, owned::OwnedCommand};
 #[cfg(target_os = "linux")]
@@ -14,9 +18,10 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-// One Linux path and its optional terminating LF. Stderr is counted, not
+// One UTF-8 path and an optional LF or Windows CRLF. Stderr is counted, not
 // retained: even one short line could contain credentials or the build argv.
-const STDOUT_LIMIT: usize = 4097;
+const PATH_LIMIT: usize = 4096;
+const STDOUT_LIMIT: usize = PATH_LIMIT + if cfg!(windows) { 2 } else { 1 };
 const STDERR_LIMIT: u64 = 256 * 1024;
 #[cfg(target_os = "linux")]
 const HOST_ENV: &[&str] = &["HOME", "TMPDIR", "NIX_SSL_CERT_FILE"];
@@ -87,17 +92,8 @@ async fn launch(
     .await
 }
 
-// Windows publishes only the running image. Never execute a resolver if an
-// alternate target slips through catalog validation.
 #[cfg(windows)]
-async fn launch(
-    _: SpawnLedger,
-    _: &[String],
-    _: watch::Receiver<bool>,
-    _: Instant,
-) -> std::io::Result<OwnedChild> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
+use sandbox::windows::restart_resolver as launch;
 
 pub(super) async fn resolve(
     argv: &[String],
@@ -172,14 +168,23 @@ async fn collect(
 }
 
 fn parse(output: &[u8]) -> Result<PathBuf, ResolveError> {
+    #[cfg(windows)]
+    let output = output
+        .strip_suffix(b"\r\n")
+        .or_else(|| output.strip_suffix(b"\n"))
+        .unwrap_or(output);
+    #[cfg(target_os = "linux")]
     let output = output.strip_suffix(b"\n").unwrap_or(output);
     let path = std::str::from_utf8(output).map_err(|_| ResolveError::InvalidOutput)?;
-    if output.len() >= STDOUT_LIMIT
+    if output.len() > PATH_LIMIT
         || path.chars().any(char::is_control)
         || !Path::new(path).is_absolute()
     {
         return Err(ResolveError::InvalidOutput);
     }
+    #[cfg(windows)]
+    windows_security::installation::local_name(Path::new(path))
+        .map_err(|_| ResolveError::InvalidOutput)?;
     Ok(PathBuf::from(path))
 }
 

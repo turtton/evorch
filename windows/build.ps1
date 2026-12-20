@@ -21,7 +21,7 @@ $env:EVORCH_WINDOWS_JS_SHA256 = (Get-FileHash -Algorithm SHA256 $worker).Hash
 # Link the second Core in the same build graph. No extra dependency build.
 $handoff = @()
 if ($TestHandoff) {
-    $handoff = @('--features', 'evorch-core/windows-handoff-test', '--bin', 'windows-handoff-test-core')
+    $handoff = @('--features', 'evorch-core/windows-handoff-test', '--bin', 'windows-handoff-test-core', '--bin', 'windows-resolver-fixture')
 }
 cargo build @flags @handoff -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
 if ($LASTEXITCODE) { throw 'Desktop build failed' }

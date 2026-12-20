@@ -78,13 +78,13 @@ impl LocalTargets {
         let settings =
             config::Config::load_restart_settings(&self.directory).map_err(|_| invalid())?;
         // The same filtered catalog drives listing and every later check.
-        // Command resolvers and updates require their own execution policy.
+        // A combined GUI/Core update still needs the update coordinator.
         #[cfg(windows)]
         let settings = {
             let mut settings = settings;
             settings
                 .targets
-                .retain(|_, entry| matches!(entry, RestartTargetConfig::Fixed { .. }));
+                .retain(|_, entry| !matches!(entry, RestartTargetConfig::Update { .. }));
             settings
         };
         let mut catalog = self.catalog.lock().unwrap();

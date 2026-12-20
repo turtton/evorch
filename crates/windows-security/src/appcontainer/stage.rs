@@ -10,11 +10,18 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
+#[derive(Clone, Copy)]
+pub(super) struct Roots {
+    pub workspace: (u64, u64),
+    pub scratch: (u64, u64),
+}
+
 pub(super) struct Stage {
     #[cfg(test)]
     pub workspace: PathBuf,
     pub cwd: PathBuf,
     pub scratch: PathBuf,
+    pub roots: Roots,
     pub package: Package,
     pub(super) snapshot: File,
     _pins: Vec<File>,
@@ -50,12 +57,17 @@ impl Stage {
         )?;
         let work = relative::open_directory(dir, Path::new("workspace"))?;
         let temp = relative::open_directory(dir, Path::new("scratch"))?;
+        let roots = Roots {
+            workspace: identity(&work)?,
+            scratch: identity(&temp)?,
+        };
         pins.push(temp);
         Ok(Self {
             cwd: workspace.clone(),
             #[cfg(test)]
             workspace,
             scratch,
+            roots,
             package,
             snapshot: work,
             _pins: pins,

@@ -57,8 +57,24 @@ impl RestartTarget {
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
         let output = output.canonicalize()?;
-        if !output.is_dir() || selection.id == "current" {
+        #[cfg(target_os = "linux")]
+        let output = output.as_path();
+        #[cfg(target_os = "linux")]
+        let invalid = !output.is_dir();
+        #[cfg(windows)]
+        let invalid = {
+            // Check both original names before opening either. The probe
+            // owner pins and verifies the output and exact executable.
+            windows_security::installation::local_name(output)?;
+            let path = selection
+                .configured_path
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            windows_security::installation::local_name(path)?;
+            path == output || !path.starts_with(output)
+        };
+        if invalid || selection.id == "current" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid resolver output directory",
@@ -66,7 +82,7 @@ impl RestartTarget {
         }
         Self::preflight_within(
             selection,
-            Some(&output),
+            Some(output),
             current,
             requirements,
             limits,
@@ -99,13 +115,6 @@ impl RestartTarget {
                 "invalid local target selection",
             ));
         }
-        #[cfg(windows)]
-        if output.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Windows requires a fixed Core installation",
-            ));
-        }
         let path = match (id, configured_path) {
             ("current", None) => {
                 current.revalidate()?;
@@ -124,7 +133,11 @@ impl RestartTarget {
             }
         };
         let source = match output {
-            Some(root) => super::Source::Resolved(root.to_owned()),
+            Some(root) => super::Source::Resolved {
+                root: root.to_owned(),
+                #[cfg(windows)]
+                id: id.to_owned(),
+            },
             #[cfg(windows)]
             None if id != "current" => super::Source::Configured(id.to_owned()),
             None => super::Source::Direct,

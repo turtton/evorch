@@ -12,8 +12,8 @@ use std::{
 use windows_security::{identity, overlap, relative};
 
 mod owner;
-pub use owner::Child;
 pub(crate) use owner::Unconfirmed;
+pub use owner::{Child, restart_resolver};
 
 type Object = (u64, u64);
 

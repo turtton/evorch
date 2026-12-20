@@ -43,7 +43,7 @@ impl Package {
         }
     }
 
-    pub(super) fn verify(&self, process: &OwnedHandle) -> io::Result<()> {
+    pub(super) fn verify(&self, process: &OwnedHandle) -> io::Result<Option<ScratchOwner>> {
         let mut raw = null_mut();
         // SAFETY: query the suspended child and create an identification-only
         // duplicate for AccessCheck. Neither token handle is inherited.
@@ -88,9 +88,44 @@ impl Package {
                 "unexpected LPAC token",
             ));
         }
-        Ok(())
+        ScratchOwner::for_verified_child(&token)
     }
 }
+
+// A scratch file created by an elevated child can inherit the local
+// Administrators SID as its owner. Accept exactly that well-known SID
+// only if both tokens select it and the host is actually elevated. No
+// untrusted names or SID pointers survive the query.
+pub(crate) struct ScratchOwner(());
+
+impl ScratchOwner {
+    fn for_verified_child(child: &OwnedHandle) -> io::Result<Option<Self>> {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        fn admin_owner(token: &OwnedHandle) -> io::Result<bool> {
+            let info = token_information(token, TokenOwner, size_of::<TOKEN_OWNER>())?;
+            // SAFETY: the query returned a TOKEN_OWNER and owns its SID.
+            unsafe {
+                let sid = (*info.as_ptr().cast::<TOKEN_OWNER>()).Owner;
+                Ok(!sid.is_null() && IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
+            }
+        }
+        if !admin_owner(child)? {
+            return Ok(None);
+        }
+        let mut raw = null_mut();
+        // SAFETY: the process pseudo-handle is live and success transfers
+        // one query handle to this scope.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let host = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let info = token_information(&host, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
+        // SAFETY: retained buffer contains the queried elevation structure.
+        let elevated = unsafe { (*info.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0 };
+        Ok((elevated && admin_owner(&host)?).then_some(Self(())))
+    }
+}
+
 impl Drop for Package {
     fn drop(&mut self) {
         // SAFETY: one owned SID returned by DeriveAppContainerSidFromAppContainerName.

@@ -10,6 +10,7 @@ mod stage;
 mod token;
 
 pub use session::{Pipes, Retired, Session};
+pub(crate) use token::ScratchOwner;
 
 #[cfg(test)]
 mod tests;

@@ -19,6 +19,13 @@ bootstrap-test-support = ["browser/startup-test-support", "core-instance/recover
 renderer-test-helper = ["dep:renderer-ipc"]
 
 [[bin]]
+name = "windows-resolver-fixture"
+path = "tests/support/windows_resolver.rs"
+required-features = ["windows-handoff-test"]
+test = false
+bench = false
+
+[[bin]]
 name = "windows-handoff-test-core"
 path = "tests/support/windows_handoff_build.rs"
 required-features = ["windows-handoff-test"]

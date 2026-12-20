@@ -7,15 +7,11 @@ use super::{
     snapshot::{Limits, Project},
     token::Package,
 };
-use crate::{denied, job::ProcessGroup};
-use std::{ffi::OsStr, io, os::windows::io::AsHandle, path::Path, time::Duration};
+use crate::denied;
+use std::{ffi::OsStr, io, path::Path, time::Duration};
 
-pub struct Pipes {
-    pub input: io::PipeWriter,
-    pub output: io::PipeReader,
-    pub error: io::PipeReader,
-    pub group: ProcessGroup,
-}
+use crate::job::PipeSession;
+pub use crate::job::{Pipes, Retired};
 
 struct Resources {
     profile: Profile,
@@ -24,9 +20,9 @@ struct Resources {
 }
 
 impl Resources {
-    fn close(self) -> io::Result<()> {
+    fn close(self, owner: Option<&super::ScratchOwner>) -> io::Result<()> {
         drop(self.shell);
-        let project = self.project.close();
+        let project = self.project.retire(owner);
         let profile = self.profile.close();
         match (project, profile) {
             (Err(x), Err(y)) => Err(io::Error::other(format!(
@@ -44,15 +40,8 @@ impl Resources {
 
 pub struct Session {
     resources: Option<Resources>,
-    process: Option<Suspended>,
-    control: Option<ProcessGroup>,
-    resumed: bool,
-}
-
-/// The leader and every Job member are gone. File cleanup is distinct
-/// from the proof needed to retire the spawn ledger entry.
-pub struct Retired {
-    pub cleanup: io::Result<()>,
+    job: PipeSession,
+    scratch_owner: Option<super::ScratchOwner>,
 }
 
 impl Session {
@@ -82,61 +71,39 @@ impl Session {
                 project,
                 shell,
             }),
-            process: None,
-            control: None,
-            resumed: false,
+            job: PipeSession::default(),
+            scratch_owner: None,
         })
     }
 
     pub fn start(&mut self, script: &OsStr) -> io::Result<Pipes> {
-        if self.process.is_some() {
-            return Err(denied());
-        }
         let Some(Resources { project, shell, .. }) = self.resources.as_ref() else {
             return Err(denied());
         };
-        let (stdin, input) = io::pipe()?;
-        let (output, stdout) = io::pipe()?;
-        let (error, stderr) = io::pipe()?;
-        let child = self.process.insert(Suspended::create(
-            &project.stage,
-            Program::Script(shell, script),
-            &stdin,
-            &stdout,
-            &stderr,
-        )?);
-        child.verify(&project.stage)?;
-        let group = ProcessGroup::from_job(child.process.as_handle(), child.job.try_clone()?)?;
-        self.control = Some(group.clone());
-        Ok(Pipes {
-            input,
-            output,
-            error,
-            group,
-        })
+        self.job.start(
+            |input, output, error| {
+                Suspended::create(
+                    &project.stage,
+                    Program::Script(shell, script),
+                    input,
+                    output,
+                    error,
+                )
+            },
+            |child| {
+                self.scratch_owner = child.verify(&project.stage)?;
+                Ok(())
+            },
+        )
     }
 
     /// The caller holds spawn admission through registration and resume.
     pub fn resume(&mut self) -> io::Result<()> {
-        if self.resumed
-            || self
-                .control
-                .as_ref()
-                .and_then(ProcessGroup::leader)
-                .is_none()
-        {
-            return Err(denied());
-        }
-        self.process.as_ref().ok_or_else(denied)?.resume()?;
-        self.resumed = true;
-        Ok(())
+        self.job.resume()
     }
 
     pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
-        if !self.resumed {
-            return Err(denied());
-        }
-        self.process.as_ref().ok_or_else(denied)?.wait(timeout)
+        self.job.wait(timeout)
     }
 
     pub fn retire(mut self) -> io::Result<Retired> {
@@ -144,11 +111,8 @@ impl Session {
     }
 
     fn finish(&mut self) -> io::Result<Retired> {
-        let proof = self.process.as_ref().map_or(Ok(()), Suspended::retire);
-        if let Some(group) = self.control.take() {
-            group.release();
-        }
-        drop(self.process.take());
+        let owner = self.scratch_owner.as_ref().filter(|_| self.job.resumed());
+        let proof = self.job.finish();
         let resources = self.resources.take().ok_or_else(denied)?;
         if let Err(error) = proof {
             // Never remove resources that a still-running process may use.
@@ -156,7 +120,7 @@ impl Session {
             return Err(error);
         }
         Ok(Retired {
-            cleanup: resources.close(),
+            cleanup: resources.close(owner),
         })
     }
 }

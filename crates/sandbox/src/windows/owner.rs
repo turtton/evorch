@@ -21,7 +21,10 @@ use tokio::{
     process::{ChildStderr, ChildStdin, ChildStdout},
     sync::{Semaphore, oneshot, watch},
 };
-use windows_security::appcontainer::{Pipes, Retired, Session};
+use windows_security::{
+    appcontainer::Session,
+    job::{Pipes, Resolver, Retired},
+};
 
 // Each in-flight launch has one bounded disk snapshot, a profile and one
 // blocking owner. Bound this across runs too, including abandoned requests.
@@ -63,9 +66,50 @@ impl IsolatedShell {
             (Some(owner), _) | (None, Some(owner)) => owner.clone(),
             (None, None) => return Err(io::Error::other("Isolated jobs require a spawn ledger")),
         };
-        let slot = SLOTS
-            .try_acquire()
-            .map_err(|_| io::Error::other("Windows isolation is at capacity"))?;
+        Request::Isolated(self)
+            .spawn(ledger, cancel, deadline, synchronous)
+            .await
+    }
+}
+
+/// A literal host resolver authorized by the local restart target catalog.
+/// Never pass arguments or executable paths supplied by a client or a tool.
+pub async fn restart_resolver(
+    ledger: SpawnLedger,
+    argv: &[String],
+    cancel: watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> io::Result<Child> {
+    Request::Resolver(argv.to_owned())
+        .spawn(ledger, cancel, Some(deadline.into_std()), true)
+        .await
+}
+
+enum Request {
+    Isolated(IsolatedShell),
+    Resolver(Vec<String>),
+}
+
+impl Request {
+    async fn spawn(
+        self,
+        ledger: SpawnLedger,
+        cancel: watch::Receiver<bool>,
+        deadline: Option<Instant>,
+        synchronous: bool,
+    ) -> io::Result<Child> {
+        let (name, join, slot) = match self {
+            Self::Isolated(_) => (
+                "windows-isolation",
+                "windows-isolation-join",
+                Some(
+                    SLOTS
+                        .try_acquire()
+                        .map_err(|_| io::Error::other("Windows isolation is at capacity"))?,
+                ),
+            ),
+            Self::Resolver(_) => ("restart-resolver", "restart-resolver-join", None),
+        };
         let (ready, pending) = oneshot::channel();
         let (done, receipt) = oneshot::channel();
         let stop = Arc::<AtomicBool>::default();
@@ -83,12 +127,12 @@ impl IsolatedShell {
         let (finish, finished) = oneshot::channel();
         {
             let admission = ledger.admit()?;
-            let id = admission.spawn_registered_worker_thread("windows-isolation", move || {
+            let id = admission.spawn_registered_worker_thread(name, move || {
                 let outcome = launch.run(self);
                 let _ = finish.send((launch, outcome));
             })?;
             let owner = ledger.clone();
-            admission.spawn_worker("windows-isolation-join", async move {
+            admission.spawn_worker(join, async move {
                 let outcome = finished.await;
                 let joined = owner.join_worker_ids(&[id]).await;
                 drop(slot);
@@ -108,7 +152,7 @@ impl IsolatedShell {
         }
         let pipes = pending
             .await
-            .map_err(|_| unconfirmed(io::Error::other("Windows isolation owner was lost")))??;
+            .map_err(|_| unconfirmed(io::Error::other("Windows process owner was lost")))??;
         Child::attach(pipes, receipt, synchronous, stop).await
     }
 }
@@ -132,23 +176,29 @@ impl Launch {
         Ok(())
     }
 
-    fn run(&mut self, plan: IsolatedShell) -> io::Result<ExitStatus> {
+    fn run(&mut self, plan: Request) -> io::Result<ExitStatus> {
         self.check()?;
-        plan.workspace.check()?;
-        let staging = ScratchRoot::ephemeral()?;
-        let mut session = Session::prepare(
-            staging.parent(),
-            &plan.workspace.root,
-            plan.workspace.id,
-            &plan.cwd,
-            &mut || self.check(),
-        )?;
-        // Uncertain retirement retains the private area and its lease until
-        // process exit, including during unwinding. No background collector
-        // may remove the parent's tree while it could still be in use.
-        let staging = ManuallyDrop::new(staging);
+        let mut session = match plan {
+            Request::Isolated(shell) => {
+                shell.workspace.check()?;
+                let staging = ScratchRoot::ephemeral()?;
+                let session = Session::prepare(
+                    staging.parent(),
+                    &shell.workspace.root,
+                    shell.workspace.id,
+                    &shell.cwd,
+                    &mut || self.check(),
+                )?;
+                Running::Isolated(Box::new(Isolation {
+                    shell,
+                    session,
+                    staging: ManuallyDrop::new(staging),
+                }))
+            }
+            Request::Resolver(argv) => Running::Resolver(Resolver::prepare(&argv)?),
+        };
         let mut entry = None;
-        let result = self.start(&mut session, &plan, &mut entry).and_then(|()| {
+        let result = self.start(&mut session, &mut entry).and_then(|()| {
             loop {
                 if self.done.is_closed() {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -165,33 +215,83 @@ impl Launch {
             }
         });
         let retired = confirm_retirement(&self.ledger, entry, session.retire())?;
-        drop(ManuallyDrop::into_inner(staging));
         retired
             .cleanup
             .map_err(|e| io::Error::other(format!("Windows sandbox cleanup failed: {e}")))?;
         result
     }
 
-    fn start(
-        &mut self,
-        session: &mut Session,
-        plan: &IsolatedShell,
-        entry: &mut Option<ChildEntry>,
-    ) -> io::Result<()> {
-        plan.workspace.check()?;
+    fn start(&mut self, session: &mut Running, entry: &mut Option<ChildEntry>) -> io::Result<()> {
+        if let Running::Isolated(active) = session {
+            active.shell.workspace.check()?;
+        }
         let admission = self.ledger.admit()?;
         self.check()?;
-        let pipes = session.start(plan.script.as_ref())?;
-        *entry =
-            admission.register_pty_group(ChildKind::ShellJob, Some("isolated-shell"), &pipes.group);
+        let (kind, label, pipes) = match session {
+            Running::Isolated(active) => (
+                ChildKind::ShellJob,
+                "isolated-shell",
+                active.session.start(active.shell.script.as_ref())?,
+            ),
+            Running::Resolver(host) => (
+                ChildKind::RestartResolver,
+                "restart-resolver",
+                host.start()?,
+            ),
+        };
+        *entry = admission.register_pty_group(kind, Some(label), &pipes.group);
         self.check()?;
-        session.resume()?;
+        // Linearize cancellation against the one ResumeThread call. The
+        // watch guard never covers filesystem work or a wait for the child.
+        let cancelled = self.cancel.borrow();
+        if *cancelled || self.done.is_closed() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match session {
+            Running::Isolated(active) => active.session.resume()?,
+            Running::Resolver(host) => host.resume()?,
+        }
+        drop(cancelled);
         drop(admission);
         self.ready
             .take()
             .expect("only one launch per session")
             .send(Ok(pipes))
             .map_err(|_| io::ErrorKind::Interrupted.into())
+    }
+}
+
+struct Isolation {
+    shell: IsolatedShell,
+    session: Session,
+    // Keep the lease through uncertain retirement and unwinding. A collector
+    // must not remove a stage that could still be in use.
+    staging: ManuallyDrop<ScratchRoot>,
+}
+enum Running {
+    Isolated(Box<Isolation>),
+    Resolver(Resolver),
+}
+
+impl Running {
+    fn wait(&self, timeout: Duration) -> io::Result<u32> {
+        match self {
+            Self::Isolated(active) => active.session.wait(timeout),
+            Self::Resolver(host) => host.wait(timeout),
+        }
+    }
+    fn retire(self) -> io::Result<Retired> {
+        match self {
+            Self::Isolated(active) => {
+                let retired = active.session.retire()?;
+                drop(ManuallyDrop::into_inner(active.staging));
+                Ok(retired)
+            }
+            Self::Resolver(host) => host.retire(),
+        }
     }
 }
 
@@ -295,7 +395,7 @@ impl Child {
         if self.outcome.is_none() {
             let result = (&mut self.done).await.unwrap_or_else(|_| {
                 Err(unconfirmed(io::Error::other(
-                    "Windows isolation owner was lost",
+                    "Windows process owner was lost",
                 )))
             });
             self.outcome = Some(result);
@@ -308,11 +408,16 @@ impl Child {
             Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
         }
     }
-    pub async fn kill_and_wait(&mut self) -> io::Result<ExitStatus> {
+    pub fn kill(&self) -> io::Result<()> {
         if self.outcome.is_none() {
             self.stop.store(true, Ordering::Release);
             self.group.kill()?;
         }
+        Ok(())
+    }
+
+    pub async fn kill_and_wait(&mut self) -> io::Result<ExitStatus> {
+        self.kill()?;
         self.wait().await
     }
 }

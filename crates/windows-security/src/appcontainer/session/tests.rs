@@ -166,3 +166,39 @@ fn workspace_cleanup_failure_does_not_erase_confirmed_process_retirement() {
     assert!(crate::job::has_exited(leader).unwrap());
     drop(blocked);
 }
+
+#[test]
+fn retirement_removes_nested_objects_created_with_the_verified_default_owner() {
+    let f = Fixture::new();
+    let mut session = f.prepare(&mut || Ok(())).unwrap();
+    let scratch = session
+        .resources
+        .as_ref()
+        .unwrap()
+        .project
+        .stage
+        .scratch
+        .clone();
+    let script = r#"md "%EVORCH_SCRATCH%\group"&&echo ready>"%EVORCH_SCRATCH%\group\output.txt""#;
+    let pipes = session.start(script.as_ref()).unwrap();
+    session.resume().unwrap();
+    assert_eq!(session.wait(Duration::from_secs(30)).unwrap(), 0);
+    drop(pipes);
+    let nested = scratch.join("group");
+    assert_eq!(
+        fs::read_to_string(nested.join("output.txt"))
+            .unwrap()
+            .trim(),
+        "ready"
+    );
+    let dir = crate::relative::open_root(&nested).unwrap();
+    let strict = crate::relative::Removal::open(&dir, Path::new("output.txt")).is_ok();
+    drop(dir);
+    eprintln!(
+        "LPAC scratch strict owner={strict} verified elevated default={}",
+        session.scratch_owner.is_some()
+    );
+    assert!(strict || session.scratch_owner.is_some());
+    session.retire().unwrap().cleanup.unwrap();
+    f.clean();
+}

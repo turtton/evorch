@@ -2,6 +2,7 @@
 //! New private directories have a protected DACL. Files and directories inside inherit it.
 #![cfg(windows)]
 pub mod appcontainer;
+pub mod installation;
 pub mod job;
 mod private_file;
 pub mod startup;
@@ -144,7 +145,12 @@ fn with_directory_security<T>(
     })
 }
 
-fn verify(handle: &impl AsRawHandle, kind: SE_OBJECT_TYPE, private: bool) -> io::Result<()> {
+fn verify(
+    handle: &impl AsRawHandle,
+    kind: SE_OBJECT_TYPE,
+    private: bool,
+    scratch: Option<&appcontainer::ScratchOwner>,
+) -> io::Result<()> {
     user(|sid| {
         let mut owner = null_mut();
         let mut dacl = null_mut();
@@ -173,7 +179,12 @@ fn verify(handle: &impl AsRawHandle, kind: SE_OBJECT_TYPE, private: bool) -> io:
         let _descriptor = Local(descriptor);
         // SAFETY: the security descriptor and user token remain live for every ACL access.
         unsafe {
-            if owner.is_null() || EqualSid(owner, sid) == 0 {
+            if owner.is_null()
+                || (EqualSid(owner, sid) == 0
+                    && (private
+                        || scratch.is_none()
+                        || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) == 0))
+            {
                 return Err(denied());
             }
             if !private {
@@ -203,7 +214,7 @@ fn verify(handle: &impl AsRawHandle, kind: SE_OBJECT_TYPE, private: bool) -> io:
 }
 
 pub fn verify_owner(handle: &impl AsRawHandle) -> io::Result<()> {
-    verify(handle, SE_KERNEL_OBJECT, false)
+    verify(handle, SE_KERNEL_OBJECT, false, None)
 }
 
 /// Return volume and file index for a regular object, refusing reparse points and hard-linked files.
@@ -227,7 +238,7 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
 /// Open with FILE_FLAG_OPEN_REPARSE_POINT before calling. Never repair an untrusted ACL.
 pub fn verify_private(file: &File) -> io::Result<()> {
     identity(file)?;
-    verify(file, SE_FILE_OBJECT, true)
+    verify(file, SE_FILE_OBJECT, true, None)
 }
 
 pub fn validate_private_file(file: &File) -> io::Result<()> {

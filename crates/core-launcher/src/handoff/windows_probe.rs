@@ -31,7 +31,16 @@ pub(super) async fn probe(
             match source {
                 Source::Direct => PinnedImage::same_build(&image, &mut check),
                 Source::Configured(id) => PinnedImage::configured(&id, &image, &mut check),
-                Source::Resolved(_) => Err(io::ErrorKind::Unsupported.into()),
+                Source::Resolved { id, root } => {
+                    check()?;
+                    let directory = windows_security::installation::Directory::pin(&root)?;
+                    let pins = PinnedImage::configured(&id, &image, &mut check)?;
+                    // PinnedImage holds the whole parent chain even after
+                    // the directory verifier drops, through reprobe and exec.
+                    directory.require_member(pins.path())?;
+                    check()?;
+                    Ok(pins)
+                }
             }
         })
         .await

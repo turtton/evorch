@@ -5,10 +5,7 @@ use crate::windows::image::hash_image;
 use std::{
     fs::File,
     io,
-    os::windows::{
-        fs::OpenOptionsExt,
-        io::{AsRawHandle, OwnedHandle},
-    },
+    os::windows::io::{AsRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -16,13 +13,8 @@ use std::{
 use windows_security::{identity, relative, startup::granted_access, validate_installation};
 use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFileMapping},
-    Win32::{
-        Storage::FileSystem::{
-            FILE_EXECUTE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
-        },
-        System::Threading::{
-            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        },
+    Win32::System::Threading::{
+        PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     },
 };
 
@@ -66,13 +58,7 @@ impl Image {
     }
 
     fn open(path: &Path) -> io::Result<Self> {
-        let parents = relative::pin_parents(path)?;
-        validate_installation(path)?;
-        let file = File::options()
-            .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
+        let (file, parents) = windows_security::installation::pin_executable(path)?;
         Self::new(path, file, parents)
     }
 
