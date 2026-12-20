@@ -505,13 +505,16 @@ fn tree_state(root: &Path) -> Vec<(String, Vec<u8>)> {
 /// something opened the file, with no timing assumption and no hook in the code under test.
 /// An attempt that fails before reading is invisible, but SQLite reads the header on its
 /// first statement.
+#[cfg(unix)]
 struct AccessSentinel {
     path: PathBuf,
     stamp: Stamp,
 }
 
+#[cfg(unix)]
 type Stamp = (std::time::SystemTime, std::time::SystemTime, u64);
 
+#[cfg(unix)]
 impl AccessSentinel {
     const CONTENT: &[u8] = b"not a database, only a sentinel for open attempts";
 
@@ -554,6 +557,7 @@ impl AccessSentinel {
 /// Fails with its own message when the temporary directory's filesystem does not move the
 /// access time on a read (a `noatime` mount): the open-attempt measurement cannot work
 /// there, and that must not read as a regression of the code under test.
+#[cfg(unix)]
 fn require_atime_updates() {
     let dir = tempfile::tempdir().unwrap();
     let probe = AccessSentinel::new(&dir.path().join("probe"));
@@ -568,6 +572,34 @@ fn require_atime_updates() {
     );
 }
 
+// NTFS access times may be deferred or disabled. Prove that recording can
+// succeed with reads denied, and check the bytes after releasing the guard.
+#[cfg(windows)]
+struct AccessSentinel {
+    path: PathBuf,
+    guard: test_support::files::AccessGuard,
+}
+
+#[cfg(windows)]
+impl AccessSentinel {
+    const CONTENT: &[u8] = b"synthetic settings database";
+
+    fn new(path: &Path) -> Self {
+        std::fs::write(path, Self::CONTENT).unwrap();
+        let guard = test_support::files::deny_read(path).expect("deny database reads");
+        assert!(std::fs::read(path).is_err());
+        Self {
+            path: path.to_owned(),
+            guard,
+        }
+    }
+
+    fn untouched(self) -> bool {
+        drop(self.guard);
+        std::fs::read(&self.path).is_ok_and(|bytes| bytes == Self::CONTENT)
+    }
+}
+
 // Control for the sentinel: a real attempt to open a database at that path is detected,
 // and a file nobody opened is not reported.
 #[test]
@@ -575,6 +607,7 @@ fn require_atime_updates() {
     target_vendor = "apple",
     ignore = "APFS does not update access times on read"
 )]
+#[cfg(unix)]
 fn the_sentinel_detects_an_attempt_to_open_a_database() {
     require_atime_updates();
     let dir = tempfile::tempdir().unwrap();
@@ -601,8 +634,8 @@ fn the_sentinel_detects_an_attempt_to_open_a_database() {
     ignore = "APFS does not update access times on read"
 )]
 async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
+    #[cfg(unix)]
     require_atime_updates();
-    use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
     let mock = StreamingMockOpenAi::spawn_with_models(
@@ -630,18 +663,33 @@ async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
         std::fs::write(user.join(sentinel).join("keep"), sentinel).unwrap();
     }
     let credentials = user.join("credentials");
-    std::fs::create_dir(&credentials).unwrap();
-    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(
-        credentials.join("credentials.json"),
-        br#"{"provider/api-key":"sentinel-secret"}"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        credentials.join("credentials.json"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(&credentials).unwrap();
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            credentials.join("credentials.json"),
+            br#"{"provider/api-key":"sentinel-secret"}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            credentials.join("credentials.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    #[cfg(windows)]
+    {
+        windows_security::create_private(&credentials).unwrap();
+        windows_security::replace_private_if(
+            &credentials,
+            Path::new("credentials.json"),
+            br#"{"provider/api-key":"sentinel-secret"}"#,
+            || true,
+        )
+        .unwrap();
+    }
     let before = tree_state(&user);
     let database = AccessSentinel::new(&user.join("evorch-events.db"));
 
@@ -659,7 +707,7 @@ async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
     assert_eq!(baseline.full.phase, AgentRunPhase::Done);
     assert!(
         database.untouched(),
-        "something opened the settings database during the benchmark"
+        "the settings database sentinel changed during the benchmark"
     );
     let mut after = tree_state(&user);
     after.retain(|(name, _)| name != "evorch-events.db");
@@ -678,7 +726,7 @@ async fn record_refuses_an_output_at_the_settings_databases_place() {
     let spec = fixture(root.path(), "http://127.0.0.1:1/v1");
     let user = root.path().join("user");
     let alias = root.path().join("alias");
-    std::os::unix::fs::symlink(&user, &alias).unwrap();
+    test_support::files::symlink_dir(&user, &alias).unwrap();
     let mut outputs = vec![
         user.join("evorch-events.db"),
         user.join("evorch-events.db-wal"),
@@ -705,6 +753,11 @@ async fn record_refuses_an_output_at_the_settings_databases_place() {
         user.clone(),
         root.path().to_path_buf(),
     ];
+    #[cfg(windows)]
+    outputs.extend([
+        user.join("EVORCH-EVENTS.DB"),
+        user.join("Evorch-Events.db-WaL").join("inside"),
+    ]);
     std::fs::write(user.join("evorch-events.db-journal"), b"existing").unwrap();
     outputs.push(user.join("evorch-events.db-journal"));
     let before = tree_state(root.path());
@@ -721,6 +774,20 @@ async fn record_refuses_an_output_at_the_settings_databases_place() {
         .await
         .err()
         .unwrap_or_else(|| panic!("{} was accepted", output.display()));
+        #[cfg(windows)]
+        if output.starts_with(&alias)
+            || output
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            assert!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+                "{error}"
+            );
+            continue;
+        }
         assert!(
             error.to_string().contains("settings database"),
             "{}: {error}",
@@ -888,6 +955,7 @@ async fn incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_ver
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executable_trusted_verifier_keeps_large_output_artifacts_after_temp_workspace_cleanup() {
     use std::os::unix::fs::PermissionsExt;
@@ -1070,6 +1138,12 @@ async fn failed_nonselected_delegate_poison_survives_parent_recovery_and_selecte
 async fn report_and_replay_accept_legacy_oracle_baseline_selector() {
     let dir = tempfile::tempdir().unwrap();
     let directory = dir.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let directory = {
+        let record = directory.join("record");
+        windows_security::create_private(&record).unwrap();
+        record
+    };
     std::fs::create_dir(directory.join("workspace")).unwrap();
     // No checkpoint is needed to verify replay reaches its normal admission
     // checks after decoding the same baseline consumed by report.
@@ -1090,7 +1164,16 @@ async fn report_and_replay_accept_legacy_oracle_baseline_selector() {
         },
         "protected": {}, "original_files": {}, "poisoned": null
     });
+    #[cfg(unix)]
     std::fs::write(directory.join("baseline.json"), legacy.to_string()).unwrap();
+    #[cfg(windows)]
+    windows_security::replace_private_if(
+        &directory,
+        Path::new("baseline.json"),
+        legacy.to_string().as_bytes(),
+        || true,
+    )
+    .unwrap();
     let report = read_report(&directory).unwrap();
     assert_eq!(report.baseline.spec.target.role, runtime::Role::Advisor);
     assert_eq!(

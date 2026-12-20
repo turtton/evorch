@@ -392,9 +392,9 @@ fn inspection_through_an_alias_is_refused_while_maintenance_holds_the_lease() {
         .unwrap();
     let aliases = tempfile::tempdir().unwrap();
     let file_link = aliases.path().join("file.db");
-    std::os::unix::fs::symlink(&db, &file_link).unwrap();
+    test_support::files::symlink_file(&db, &file_link).unwrap();
     let dir_link = aliases.path().join("dir");
-    std::os::unix::fs::symlink(dir.path(), &dir_link).unwrap();
+    test_support::files::symlink_dir(dir.path(), &dir_link).unwrap();
 
     for alias in [file_link, dir_link.join("evorch-events.db")] {
         let error = inspect(&alias, &["storage"]).unwrap_err();

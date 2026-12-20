@@ -352,9 +352,9 @@ mod live_core {
         let dir = place.db.parent().unwrap().to_path_buf();
         let alias_dir = tempfile::tempdir().unwrap();
         let link = alias_dir.path().join("link.db");
-        std::os::unix::fs::symlink(&place.db, &link).unwrap();
+        test_support::files::symlink_file(&place.db, &link).unwrap();
         let dir_link = alias_dir.path().join("dir");
-        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        test_support::files::symlink_dir(&dir, &dir_link).unwrap();
         let dotted = dir.join(".").join("..").join(dir.file_name().unwrap());
         let aliases = [
             place.db.clone(),
