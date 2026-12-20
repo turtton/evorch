@@ -31,6 +31,10 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi
 tools = { path = "../tools" }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+catalog = { path = "../catalog" }
+windows-security = { path = "../windows-security" }
+
 [dev-dependencies]
 libc = "0.2"
 tracing = { workspace = true }

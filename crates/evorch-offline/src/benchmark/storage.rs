@@ -8,6 +8,8 @@ use runtime::benchmark::{BenchmarkCheckpoint, BenchmarkRecorder};
 use runtime::snapshot::{SnapshotId, SnapshotStore};
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+pub(super) use super::windows::{copy_fixture, file_inventory, reject_git_metadata};
 use super::{BenchmarkResult, TaskSpec, invalid};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -101,6 +103,7 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> BenchmarkResult
 
 /// Copy source files only. Symlinks and special files cannot acquire authority
 /// over the original fixture or escape the benchmark workspace.
+#[cfg(not(windows))]
 pub(crate) fn copy_fixture(source: &Path, destination: &Path) -> BenchmarkResult<()> {
     std::fs::create_dir(destination)?;
     for entry in std::fs::read_dir(source)? {
@@ -127,6 +130,7 @@ pub(crate) fn copy_fixture(source: &Path, destination: &Path) -> BenchmarkResult
 /// Git's snapshot index omits repository metadata and treats embedded repos as
 /// gitlinks. Reject newly created repositories instead of carrying future refs
 /// into another frozen replay.
+#[cfg(not(windows))]
 pub(crate) fn reject_git_metadata(workspace: &Path) -> BenchmarkResult<()> {
     for entry in std::fs::read_dir(workspace)? {
         let entry = entry?;
@@ -143,6 +147,7 @@ pub(crate) fn reject_git_metadata(workspace: &Path) -> BenchmarkResult<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 pub(crate) fn file_inventory(workspace: &Path) -> BenchmarkResult<BTreeMap<PathBuf, Vec<u8>>> {
     fn walk(
         root: &Path,
@@ -177,34 +182,28 @@ pub(crate) fn file_inventory(workspace: &Path) -> BenchmarkResult<BTreeMap<PathB
 
 pub(crate) fn protected_files(
     spec: &TaskSpec,
-    workspace: &Path,
+    inventory: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> BenchmarkResult<BTreeMap<PathBuf, Vec<u8>>> {
-    let mut files = BTreeMap::new();
-    for path in &spec.verifier.protected_paths {
-        let full = workspace.join(path);
-        if !full.is_file() || !full.canonicalize()?.starts_with(workspace) {
-            return Err(invalid(
-                "protected verifier file is missing or outside workspace",
-            ));
-        }
-        files.insert(path.clone(), std::fs::read(full)?);
-    }
-    Ok(files)
+    spec.verifier
+        .protected_paths
+        .iter()
+        .map(|path| {
+            let bytes = inventory.get(path).ok_or_else(|| {
+                invalid("protected verifier file is missing or outside workspace")
+            })?;
+            Ok((path.clone(), bytes.clone()))
+        })
+        .collect()
 }
 
 pub(crate) fn tampered_files(
     protected: &BTreeMap<PathBuf, Vec<u8>>,
-    workspace: &Path,
+    inventory: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Vec<PathBuf> {
     protected
         .iter()
-        .filter_map(|(path, bytes)| {
-            let full = workspace.join(path);
-            let safe = full
-                .canonicalize()
-                .is_ok_and(|resolved| resolved.starts_with(workspace));
-            (!safe || std::fs::read(full).ok().as_ref() != Some(bytes)).then(|| path.clone())
-        })
+        .filter(|(path, bytes)| inventory.get(*path) != Some(*bytes))
+        .map(|(path, _)| path.clone())
         .collect()
 }
 

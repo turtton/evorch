@@ -179,13 +179,24 @@ impl Directory {
         {
             return Ok(true);
         }
+        Ok(self.relative_directory(other)?.is_some())
+    }
+
+    /// Return the suffix below this *object* if it is in the other
+    /// directory's pinned chain, including an alternate drive mapping.
+    pub fn relative_directory<'a>(&self, other: &'a Self) -> io::Result<Option<&'a Path>> {
         let id = identity(self.handle())?;
-        for parent in &other._pins {
-            if identity(parent)? == id {
-                return Ok(true);
+        for (depth, pin) in other._pins.iter().rev().enumerate() {
+            if identity(pin)? == id {
+                let ancestor = other.path().ancestors().nth(depth).ok_or_else(denied)?;
+                return other
+                    .path()
+                    .strip_prefix(ancestor)
+                    .map(Some)
+                    .map_err(|_| denied());
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// The candidate and all its parents must be pinned independently

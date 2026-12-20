@@ -19,15 +19,6 @@ pub(super) struct VerificationContext<'a> {
 }
 
 pub(super) async fn evaluate(workspace: &Path, context: &VerificationContext<'_>) -> Evaluation {
-    let tampered = tampered_files(context.protected, workspace);
-    if !tampered.is_empty() {
-        return Evaluation {
-            passed: false,
-            output: "trusted verifier files changed; verification rejected".into(),
-            verifier_tampered: tampered,
-            unexpected_changes: vec![],
-        };
-    }
     let result = evaluate_inner(workspace, context).await;
     match result {
         Ok(evaluation) => evaluation,
@@ -44,7 +35,33 @@ async fn evaluate_inner(
     workspace: &Path,
     context: &VerificationContext<'_>,
 ) -> BenchmarkResult<Evaluation> {
-    let current = file_inventory(workspace)?;
+    let inventory = file_inventory(workspace);
+    let tampered = match &inventory {
+        Ok(current) => tampered_files(context.protected, current),
+        // Preserve the evidence when an escaping symlink or other
+        // unsupported object prevents a complete inventory.
+        #[cfg(unix)]
+        Err(_) => context
+            .protected
+            .iter()
+            .filter_map(|(path, bytes)| {
+                let full = workspace.join(path);
+                let safe = full.canonicalize().is_ok_and(|p| p.starts_with(workspace));
+                (!safe || std::fs::read(full).ok().as_ref() != Some(bytes)).then(|| path.clone())
+            })
+            .collect(),
+        #[cfg(not(unix))]
+        Err(_) => vec![],
+    };
+    if !tampered.is_empty() {
+        return Ok(Evaluation {
+            passed: false,
+            output: "trusted verifier files changed; verification rejected".into(),
+            verifier_tampered: tampered,
+            unexpected_changes: vec![],
+        });
+    }
+    let current = inventory?;
     let paths: BTreeSet<_> = current
         .keys()
         .chain(context.original_files.keys())
@@ -160,6 +177,38 @@ mod auto_yield_contract_tests {
     use std::future::Future;
     use std::task::Poll;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escaping_verifier_symlink_preserves_tamper_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("workspace");
+        std::fs::create_dir(&work).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, "trusted").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("verify")).unwrap();
+        let protected = BTreeMap::from([(PathBuf::from("verify"), b"trusted".to_vec())]);
+        let spec: TaskSpec = serde_json::from_value(serde_json::json!({
+            "fixture_dir": work, "root_prompt": "verify",
+            "target": {"role": "worker", "category": null, "occurrence": 1},
+            "verifier": {"program":"verify","protected_paths":["verify"]},
+            "budget": {"max_tokens":1,"max_tool_calls":1,"timeout_seconds":1}
+        }))
+        .unwrap();
+        let evaluation = evaluate(
+            &work,
+            &VerificationContext {
+                spec: &spec,
+                protected: &protected,
+                original_files: &protected,
+                fixture: &work,
+                sandbox: SandboxChoice::Production,
+            },
+        )
+        .await;
+        assert!(!evaluation.passed);
+        assert_eq!(evaluation.verifier_tampered, [Path::new("verify")]);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn evaluator_waits_past_ten_seconds_then_rejects_exit_seven() {

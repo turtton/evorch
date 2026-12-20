@@ -2583,6 +2583,7 @@ version = "0.1.0"
 dependencies = [
  "agents",
  "async-trait",
+ "catalog",
  "config",
  "core-instance",
  "eval",
@@ -2603,6 +2604,7 @@ dependencies = [
  "tools",
  "tracing",
  "tracing-subscriber",
+ "windows-security",
  "workspace-state",
 ]
 

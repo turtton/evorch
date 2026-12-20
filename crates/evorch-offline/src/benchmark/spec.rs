@@ -67,15 +67,21 @@ pub struct Budget {
 
 impl TaskSpec {
     pub fn load(path: &Path) -> BenchmarkResult<Self> {
-        let path = path.canonicalize()?;
-        let mut spec: Self = serde_json::from_slice(&std::fs::read(&path)?)?;
-        if !spec.fixture_dir.is_absolute() {
-            spec.fixture_dir = path
-                .parent()
-                .ok_or_else(|| invalid("spec has no parent"))?
-                .join(&spec.fixture_dir);
-        }
-        spec.fixture_dir = spec.fixture_dir.canonicalize()?;
+        #[cfg(windows)]
+        let spec = super::windows::read_spec(path)?;
+        #[cfg(not(windows))]
+        let spec = {
+            let path = path.canonicalize()?;
+            let mut spec: Self = serde_json::from_slice(&std::fs::read(&path)?)?;
+            if !spec.fixture_dir.is_absolute() {
+                spec.fixture_dir = path
+                    .parent()
+                    .ok_or_else(|| invalid("spec has no parent"))?
+                    .join(&spec.fixture_dir);
+            }
+            spec.fixture_dir = spec.fixture_dir.canonicalize()?;
+            spec
+        };
         spec.validate()?;
         Ok(spec)
     }
@@ -112,6 +118,8 @@ impl TaskSpec {
                 ));
             }
         }
+        #[cfg(windows)]
+        super::windows::validate_paths(&self.verifier)?;
         for path in self
             .verifier
             .protected_paths
@@ -145,6 +153,10 @@ pub(crate) fn safe_relative(path: &Path) -> bool {
 }
 
 pub(crate) fn valid_trial(name: &str) -> bool {
+    #[cfg(windows)]
+    if windows_security::relative::check_long_name(name).is_err() {
+        return false;
+    }
     !name.is_empty()
         && name != "."
         && name != ".."

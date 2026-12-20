@@ -7,6 +7,8 @@ mod report;
 pub mod spec;
 mod storage;
 mod verifier;
+#[cfg(windows)]
+mod windows;
 
 pub use record_run::record;
 pub use replay_run::replay;

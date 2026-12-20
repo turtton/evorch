@@ -15,7 +15,9 @@ type Object = (u64, u64);
 type Check<'a> = &'a mut dyn FnMut() -> io::Result<()>;
 
 #[derive(Clone, Copy)]
-pub(super) struct Limits {
+/// Cumulative ceilings for a staged project. Callers preparing a separate
+/// benchmark fixture use the same defaults before allocating buffers.
+pub struct Limits {
     pub entries: usize,
     pub bytes: u64,
     pub depth: usize,

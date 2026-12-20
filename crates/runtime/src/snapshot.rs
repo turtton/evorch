@@ -11,6 +11,8 @@ use sandbox::{ChildKind, SpawnLedger};
 mod benchmark;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::validate_entry as validate_benchmark_entry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotId(String);

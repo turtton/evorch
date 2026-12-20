@@ -237,15 +237,10 @@ fn validate_repository(repository: &File) -> Result<[File; 2], SnapshotError> {
 /// Windows may otherwise treat a path as a stream, a device or an alias
 /// for a different index entry. Check the original text before Path folds
 /// repeated separators or embedded dot components.
-pub(super) fn validate_entry(path: &Path) -> Result<(), SnapshotError> {
+pub fn validate_entry(path: &Path) -> Result<(), SnapshotError> {
     let text = path.to_str().ok_or(InvalidStore)?;
     for part in text.split(['/', '\\']) {
-        let stem = part.split('.').next().unwrap_or_default();
-        let short = stem.rsplit_once('~').is_some_and(|(_, suffix)| {
-            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
-        });
-        if short
-            || relative::check_name(part).is_err()
+        if relative::check_long_name(part).is_err()
             || part.eq_ignore_ascii_case(".git")
             || part.eq_ignore_ascii_case(".gitattributes")
         {

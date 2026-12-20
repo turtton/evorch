@@ -400,6 +400,20 @@ pub fn check_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Require a long name even for entries that do not exist yet. An 8.3
+/// spelling may resolve to an existing object as the tree is populated.
+pub fn check_long_name(name: &str) -> io::Result<()> {
+    check_name(name)?;
+    let stem = name.split('.').next().unwrap_or_default();
+    if stem
+        .rsplit_once('~')
+        .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 mod enumerate;
 pub(crate) use enumerate::enumerate_checked;
 pub use enumerate::enumerate_from_start;

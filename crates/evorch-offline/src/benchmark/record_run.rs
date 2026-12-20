@@ -25,22 +25,66 @@ pub async fn record(
     sandbox: SandboxChoice,
     model_catalog_dir: Option<PathBuf>,
 ) -> BenchmarkResult<Baseline> {
-    let existed = output.exists();
-    let result = record_inner(
+    #[cfg(windows)]
+    let (spec, pins) = super::windows::RecordPaths::prepare(
         spec_path,
         output,
+        user_config_dir.as_deref(),
+        model_catalog_dir.as_deref(),
+    )?;
+    #[cfg(windows)]
+    let (absolute_output, user_config_dir, model_catalog_dir) = (
+        pins.output.path().to_owned(),
+        Some(pins.host.user()),
+        Some(pins.host.cache()),
+    );
+    #[cfg(not(windows))]
+    let (spec, absolute_output, user_config_dir) = {
+        refuse_settings_database_output(output, user_config_dir.as_deref())?;
+        let spec = TaskSpec::load(spec_path)?;
+        let user_config_dir = user_config_dir
+            .map(|dir| {
+                if dir.is_absolute() {
+                    Ok(dir)
+                } else {
+                    std::env::current_dir().map(|cwd| cwd.join(dir))
+                }
+            })
+            .transpose()?;
+        // Refuse reuse and nesting: a run never edits the supplied fixture.
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let absolute_output = parent.canonicalize()?.join(
+            output
+                .file_name()
+                .ok_or_else(|| invalid("output needs a directory name"))?,
+        );
+        if absolute_output.starts_with(&spec.fixture_dir)
+            || spec.fixture_dir.starts_with(&absolute_output)
+        {
+            return Err(invalid("benchmark output must be outside the fixture"));
+        }
+        std::fs::create_dir(&absolute_output)?;
+        (spec, absolute_output, user_config_dir)
+    };
+    // Publish failure evidence only after this call has created the
+    // output exclusively. Hold its lease through the final publication.
+    let _lease = Lease::acquire(&absolute_output)?;
+    let result = record_inner(
+        spec,
+        absolute_output.clone(),
         user_config_dir,
         env,
         sandbox,
         model_catalog_dir,
     )
     .await;
-    if !existed
-        && output.is_dir()
-        && let Err(error) = &result
-    {
+    if let Err(error) = &result {
         write_json(
-            &output.join("failure.json"),
+            &absolute_output.join("failure.json"),
             &serde_json::json!({"status":"error", "error":error.to_string()}),
         )?;
     }
@@ -50,11 +94,13 @@ pub async fn record(
 /// The user configuration directory's settings database and everything SQLite or the
 /// lease protocol puts beside it (`-wal`, `-shm`, `.maintenance-lock`, ...) all start
 /// with this name.
+#[cfg(not(windows))]
 const SETTINGS_DATABASE: &str = "evorch-events.db";
 
 /// `path` made absolute with every symlink and `..` resolved as far as it exists; the rest
 /// is normalised lexically, so a path that does not exist yet still compares equal to its
 /// aliases.
+#[cfg(not(windows))]
 fn resolve(path: &Path) -> std::io::Result<PathBuf> {
     use std::path::Component;
     let absolute = if path.is_absolute() {
@@ -85,6 +131,7 @@ fn resolve(path: &Path) -> std::io::Result<PathBuf> {
 /// that database, a file beside it, or a place that contains it: a directory created there
 /// would keep the next core from creating its database. The check runs before anything is
 /// created.
+#[cfg(not(windows))]
 fn refuse_settings_database_output(
     output: &Path,
     user_config_dir: Option<&Path>,
@@ -124,46 +171,17 @@ fn refuse_settings_database_output(
 }
 
 async fn record_inner(
-    spec_path: &Path,
-    output: &Path,
+    spec: TaskSpec,
+    absolute_output: PathBuf,
     user_config_dir: Option<PathBuf>,
     env: Arc<dyn EnvLookup>,
     sandbox: SandboxChoice,
     model_catalog_dir: Option<PathBuf>,
 ) -> BenchmarkResult<Baseline> {
-    refuse_settings_database_output(output, user_config_dir.as_deref())?;
-    let spec = TaskSpec::load(spec_path)?;
-    let user_config_dir = user_config_dir
-        .map(|dir| {
-            if dir.is_absolute() {
-                Ok(dir)
-            } else {
-                std::env::current_dir().map(|cwd| cwd.join(dir))
-            }
-        })
-        .transpose()?;
-    // Refuse reuse and nesting: a run never edits the supplied fixture.
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let absolute_output = parent.canonicalize()?.join(
-        output
-            .file_name()
-            .ok_or_else(|| invalid("output needs a directory name"))?,
-    );
-    if absolute_output.starts_with(&spec.fixture_dir)
-        || spec.fixture_dir.starts_with(&absolute_output)
-    {
-        return Err(invalid("benchmark output must be outside the fixture"));
-    }
-    std::fs::create_dir(&absolute_output)?;
-    let _lease = Lease::acquire(&absolute_output)?;
     let workspace = absolute_output.join("workspace");
     copy_fixture(&spec.fixture_dir, &workspace)?;
-    let protected = protected_files(&spec, &workspace)?;
     let original_files = file_inventory(&workspace)?;
+    let protected = protected_files(&spec, &original_files)?;
     let verifier_fixture = absolute_output.join("verifier-fixture");
     copy_fixture(&workspace, &verifier_fixture)?;
     let verification = VerificationContext {
