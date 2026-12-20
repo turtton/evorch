@@ -10,7 +10,7 @@ mod stage;
 mod token;
 
 pub use session::{Pipes, Retired, Session};
-pub use shell::Invocation;
+pub use shell::{Invocation, git::NotRepository};
 pub(crate) use token::ScratchOwner;
 
 #[cfg(test)]

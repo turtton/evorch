@@ -11,7 +11,7 @@ uuid.workspace = true
 libc = "0.2"
 windows-sys = {version = "0.61.2", features = [
     "Win32_Foundation",
-    "Win32_Globalization",
+    "Win32_Globalization", "Win32_UI_Shell", "Win32_System_Com",
     "Wdk_Storage_FileSystem", "Wdk_Foundation", "Win32_System_IO",
     "Win32_Security_Authorization", "Win32_Security_Isolation",
     "Win32_System_Pipes",
@@ -26,7 +26,7 @@ windows-sys = {version = "0.61.2", features = [
 ]}
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_UI_Shell", "Win32_System_Com"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

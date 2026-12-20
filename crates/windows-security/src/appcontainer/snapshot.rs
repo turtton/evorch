@@ -31,6 +31,11 @@ impl Default for Limits {
     }
 }
 
+pub(super) enum Layout<'a> {
+    Workspace(&'a Path),
+    Repository(&'a Path),
+}
+
 pub(super) struct Project {
     pub stage: Stage,
     // Drop the stage leases before its temporary directory.
@@ -70,7 +75,7 @@ impl Project {
             parent,
             source,
             expected,
-            cwd,
+            Layout::Workspace(cwd),
             limits,
             check,
             super::token::Package::new()?,
@@ -81,7 +86,7 @@ impl Project {
         parent: &Path,
         source: &Path,
         expected: Object,
-        cwd: &Path,
+        layout: Layout<'_>,
         mut limits: Limits,
         check: Check<'_>,
         package: super::token::Package,
@@ -104,12 +109,23 @@ impl Project {
             let mut buffer = vec![0u8; 64 * 1024];
             let grant = super::stage::read_grant(&stage.package)?;
             let tree = relative::StagedObjects::with_acl(&grant, |objects| {
+                // A separate read-only subtree keeps imported project
+                // files out of the Git loader and synthetic metadata.
+                let nested;
+                let (destination, depth) = match layout {
+                    Layout::Workspace(_) => (&stage.snapshot, 0),
+                    Layout::Repository(_) => {
+                        nested = objects.create(&stage.snapshot, Path::new("source"), true)?;
+                        stage.cwd.push("source");
+                        (&nested, 1)
+                    }
+                };
                 copy_dir(
                     source_dir,
-                    &stage.snapshot,
+                    destination,
                     objects,
                     &mut limits,
-                    0,
+                    depth,
                     &mut buffer,
                     check,
                 )
@@ -119,6 +135,7 @@ impl Project {
             // Reject aliases, absolute paths and short-name spellings. Do not
             // resolve the working directory again through the live host path.
             let mut entries = tree.as_slice();
+            let (Layout::Workspace(cwd) | Layout::Repository(cwd)) = layout;
             for part in cwd.components() {
                 let Component::Normal(name) = part else {
                     return Err(denied());

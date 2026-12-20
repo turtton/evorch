@@ -1,6 +1,9 @@
 //! Parse a single command or a two-stage pipeline. A shell command is
 //! never built from a program's output or from the parsed arguments.
-use super::{super::process::Program, Image};
+use super::{
+    super::{process::Program, snapshot::Layout},
+    Image, git,
+};
 use std::{ffi::OsString, io, path::PathBuf, sync::Arc};
 
 /// An immutable Windows command. Native utility names are resolved from
@@ -25,18 +28,29 @@ pub(in crate::appcontainer) struct Pinned {
 }
 
 pub(in crate::appcontainer) struct Stage {
-    command: Command,
+    command: Bound,
     image: Image,
+}
+
+enum Bound {
+    Script(OsString),
+    Executable(Vec<OsString>),
+    Git(git::Parameters),
 }
 
 impl Stage {
     pub fn program(&self) -> Program<'_> {
-        self.command.program(&self.image)
+        match &self.command {
+            Bound::Script(script) => Program::Script(&self.image, script),
+            Bound::Executable(args) => Program::Executable(&self.image, args),
+            Bound::Git(params) => Program::Git(&self.image, params),
+        }
     }
 }
 
 enum Kind {
     Script(OsString),
+    GitDiff(Option<String>),
     Checker {
         image: PathBuf,
         forbidden: Arc<[PathBuf]>,
@@ -126,8 +140,22 @@ impl Invocation {
         }
     }
 
-    pub(in crate::appcontainer) fn stdin_only(&self) -> bool {
-        matches!(self.first.0, Kind::Checker { .. })
+    pub fn git_diff(path: Option<String>) -> Self {
+        Self {
+            first: Command(Kind::GitDiff(path)),
+            last: None,
+        }
+    }
+
+    pub(in crate::appcontainer) fn layout<'a>(
+        &self,
+        cwd: &'a std::path::Path,
+    ) -> Option<Layout<'a>> {
+        match &self.first.0 {
+            Kind::Checker { .. } => None,
+            Kind::GitDiff(_) => Some(Layout::Repository(cwd)),
+            _ => Some(Layout::Workspace(cwd)),
+        }
     }
 
     pub(in crate::appcontainer) fn pin(
@@ -189,6 +217,19 @@ impl Command {
     fn parse(script: String) -> io::Result<Self> {
         let text = script.trim_start_matches([' ', '\t']);
         let (name, rest) = split_name(text);
+        // DIR probes the volume root even for /B. An LPAC can list
+        // its working directory but must not acquire rights on that root.
+        // Enumerate with a constant FOR command instead. FOR variables
+        // expand after command parsing and delayed expansion stays off.
+        // No filename or caller-supplied text is interpolated here.
+        if name.eq_ignore_ascii_case("dir") {
+            let flags = rest.trim_matches([' ', '\t']);
+            if flags.is_empty() || flags.eq_ignore_ascii_case("/b") {
+                return Ok(Self(Kind::Script(
+                    "(for %G in (*) do @echo(%G)&(for /d %G in (*) do @echo(%G)".into(),
+                )));
+            }
+        }
         let Some(image) = ["findstr.exe", "sort.exe", "fc.exe"]
             .into_iter()
             .find(|image| {
@@ -208,26 +249,25 @@ impl Command {
         workspace: (u64, u64),
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Stage> {
-        let image = match &self.0 {
+        let (image, command) = match self.0 {
             Kind::Checker {
-                image, forbidden, ..
-            } => Image::checker(stage, image, workspace, forbidden, check)?,
-            Kind::Script(_) => Image::installed()?,
-            Kind::Utility { image, .. } => Image::system(image)?,
-        };
-        Ok(Stage {
-            image,
-            command: self,
-        })
-    }
-
-    fn program<'a>(&'a self, image: &'a Image) -> Program<'a> {
-        match &self.0 {
-            Kind::Script(script) => Program::Script(image, script),
-            Kind::Utility { args, .. } | Kind::Checker { args, .. } => {
-                Program::Executable(image, args)
+                image,
+                forbidden,
+                args,
+            } => (
+                Image::checker(stage, &image, workspace, &forbidden, check)?,
+                Bound::Executable(args),
+            ),
+            Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
+            Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
+            Kind::GitDiff(path) => {
+                let params = git::prepare(stage, path.as_deref(), check)?;
+                let image = Image::git(stage, check)?;
+                stage.cwd = image.path().parent().ok_or_else(crate::denied)?.to_owned();
+                (image, Bound::Git(params))
             }
-        }
+        };
+        Ok(Stage { image, command })
     }
 }
 

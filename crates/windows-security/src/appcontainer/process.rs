@@ -19,13 +19,14 @@ use std::{
 #[cfg(test)]
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::*;
-fn environment(temp: &Path) -> io::Result<Vec<u16>> {
+fn environment(temp: &Path, extra: &[(&str, OsString)]) -> io::Result<Vec<u16>> {
     let system32 = system_directory()?;
     let windows = system32.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut block = Vec::new();
-    for (key, value) in [
+    let cmd = system32.join("cmd.exe");
+    let mut values: Vec<_> = [
         ("APPDATA", temp),
-        ("ComSpec", &system32.join("cmd.exe")),
+        ("ComSpec", cmd.as_path()),
         ("EVORCH_SCRATCH", temp),
         ("LOCALAPPDATA", temp),
         ("PATH", system32.as_path()),
@@ -34,7 +35,13 @@ fn environment(temp: &Path) -> io::Result<Vec<u16>> {
         ("TMP", temp),
         ("USERPROFILE", temp),
         ("windir", windows),
-    ] {
+    ]
+    .into_iter()
+    .map(|(k, v)| (k, v.as_os_str()))
+    .chain(extra.iter().map(|(k, v)| (*k, v.as_os_str())))
+    .collect();
+    values.sort_unstable_by_key(|pair| pair.0);
+    for (key, value) in values {
         let mut pair = OsString::from(key);
         pair.push("=");
         pair.push(value);
@@ -60,6 +67,7 @@ pub(super) enum Children {
 pub(super) enum Program<'a> {
     Script(&'a super::shell::Image, &'a OsStr),
     Executable(&'a super::shell::Image, &'a [OsString]),
+    Git(&'a super::shell::Image, &'a super::shell::git::Parameters),
     #[cfg(test)]
     Fixture(&'a super::tests::fixture::Installed),
 }
@@ -122,6 +130,7 @@ impl Suspended {
         job: OwnedHandle,
         policy: Children,
     ) -> io::Result<Self> {
+        let mut extra = &[][..];
         let (shell, line) = match program {
             Program::Script(shell, script) => (
                 shell.path(),
@@ -129,13 +138,11 @@ impl Suspended {
                     .command_line(script)
                     .map_err(at("build cmd command line"))?,
             ),
-            Program::Executable(image, args) => (
-                image.path(),
-                crate::startup::command_line(
-                    image.path().as_os_str(),
-                    args.iter().map(OsString::as_os_str),
-                )?,
-            ),
+            Program::Executable(image, args) => (image.path(), image.arguments(args)?),
+            Program::Git(image, params) => {
+                extra = &params.env;
+                (image.path(), image.arguments(&params.args)?)
+            }
             #[cfg(test)]
             Program::Fixture(fixture) => (fixture.path(), fixture.line()?),
         };
@@ -145,7 +152,7 @@ impl Suspended {
                 executable: shell,
                 cwd: &stage.cwd,
                 line,
-                env: environment(&stage.scratch).map_err(at("build environment"))?,
+                env: environment(&stage.scratch, extra).map_err(at("build environment"))?,
                 authority: Authority::Isolated {
                     capabilities: &capabilities,
                     restrict_children: policy == Children::Restricted,
@@ -218,7 +225,7 @@ impl Suspended {
 #[test]
 fn profile_variables_are_built_only_from_scratch() {
     let scratch = Path::new(r"C:\private\作業 temp");
-    let env = environment(scratch).unwrap();
+    let env = environment(scratch, &[]).unwrap();
     assert!(env.ends_with(&[0, 0]));
     let block = String::from_utf16(&env).unwrap();
     let vars: Vec<_> = block

@@ -290,6 +290,33 @@ fn direct_read_is_confined_and_utility_waiting_on_stdin_can_be_retired() {
 }
 
 #[test]
+fn bare_directory_listing_prints_literal_names_once_without_expansion() {
+    let f = Fixture::new();
+    let cwd = f.project.join("日本語");
+    let files = [
+        "off",
+        "a&echo INJECTED",
+        "b %PATH%.txt",
+        "exclamation!",
+        "test (1).txt",
+    ];
+    for name in files {
+        fs::write(cwd.join(name), b"").unwrap();
+    }
+    fs::create_dir(cwd.join("folder one")).unwrap();
+    let mut expected = files.to_vec();
+    expected.extend(["folder one", "data.txt"]);
+    expected.sort_unstable();
+    for command in ["DIR", "dir /B", "dir /b | sort"] {
+        let (code, text) = utility(&f, command);
+        assert_eq!(code, 0, "{command}: {text}");
+        let mut names: Vec<_> = text.lines().collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{command}");
+    }
+}
+
+#[test]
 fn one_pipeline_reports_an_error_in_either_stage_and_closes_both_input_ends() {
     let f = Fixture::new();
     fs::write(

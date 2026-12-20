@@ -59,18 +59,17 @@ impl Session {
         check()?;
         let profile = Profile::new()?;
         let package = Package::derive(profile.id)?;
-        let mut project = if command.stdin_only() {
-            Project::empty(parent, package)?
-        } else {
-            Project::for_package(
+        let mut project = match command.layout(cwd) {
+            None => Project::empty(parent, package)?,
+            Some(layout) => Project::for_package(
                 parent,
                 source,
                 expected,
-                cwd,
+                layout,
                 Limits::default(),
                 check,
                 package,
-            )?
+            )?,
         };
         let command = command.pin(&mut project.stage, expected, check)?;
         Ok(Self {

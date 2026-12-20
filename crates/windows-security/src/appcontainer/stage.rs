@@ -17,7 +17,6 @@ pub(super) struct Roots {
 }
 
 pub(super) struct Stage {
-    #[cfg(test)]
     pub workspace: PathBuf,
     pub cwd: PathBuf,
     pub scratch: PathBuf,
@@ -64,7 +63,6 @@ impl Stage {
         pins.push(temp);
         Ok(Self {
             cwd: workspace.clone(),
-            #[cfg(test)]
             workspace,
             scratch,
             roots,

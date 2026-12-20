@@ -1,7 +1,8 @@
 //! Pin inbox applications independently of PATH, ComSpec and the project.
-#[cfg(test)]
-mod git;
+pub(super) mod git;
 mod helper;
+#[cfg(test)]
+pub(super) use helper::program_files;
 mod invocation;
 use crate::{executable::system_directory, relative, validate_executable};
 pub use invocation::Invocation;
@@ -40,6 +41,9 @@ impl Image {
         pins.push(exe);
         validate_executable(&path)?;
         Ok(Self { path, _pins: pins })
+    }
+    pub fn arguments(&self, args: &[OsString]) -> io::Result<Vec<u16>> {
+        crate::startup::command_line(self.path.as_os_str(), args.iter().map(OsString::as_os_str))
     }
     pub fn path(&self) -> &Path {
         &self.path
