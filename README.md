@@ -18,16 +18,22 @@ it takes a while.
 
 ### 2. Register a provider
 
-1. Open **Model Settings** from the ⚙ menu at the bottom of the window.
-2. In the **Providers** tab, add a provider and follow the on-screen sign-in or key entry.
-3. Select the models to enable, choose a default, and save.
+On the first start, evorch opens **Model Settings** on the **Providers** tab. Add a provider,
+follow the on-screen sign-in or key entry, select the models to enable, choose a default, and save.
+Later, open Model Settings from the ⚙ menu at the bottom of the window.
 
 The providers that evorch supports, and how each one authenticates, are listed in
 [Providers](docs/providers.md).
 
-### 3. Assign models to roles
+### 3. Set up the agents
 
-In Model Settings, open the **Agent Roles** tab and choose the model for each role. The
+When the first provider is saved, the **Settings assistant** opens.
+
+The first provider is saved but not yet in use: press **Reload models** at the bottom of the
+Model Settings navigation to apply it. The assistant can start once the saved settings are applied.
+
+Choose a model and press **Start with this model** to let it help you assign models to roles.
+You can also choose them yourself in the **Agent Roles** tab of Model Settings; the
 [model routing guide](docs/model-routing-guide.md) describes each role and suggests models.
 
 ## Features
@@ -36,31 +42,34 @@ In Model Settings, open the **Agent Roles** tab and choose the model for each ro
 
 ![Subagents and lanes](docs/assets/screenshots/subagents-and-lanes.png)
 
-The Orchestrator hands work to subagents and runs independent lanes in parallel. Each one is shown
-with its status and transcript.
+The Orchestrator hands work to subagents and opens lanes, threads that run in parallel. The sidebar
+lists each thread's lanes, and the Agents tab shows every subagent with its status and transcript.
 
-### Cache, speed, and cache hit rate
+### Cache hit rate, TPS and TTFT
 
-![Cache, speed, and cache hit rate](docs/assets/screenshots/cache-tps-ttft.png)
+![Cache hit rate, TPS and TTFT](docs/assets/screenshots/cache-tps-ttft.png)
 
-Each run shows its prompt cache hit rate, tokens per second (TPS), and time to first token (TTFT).
+Each subagent card shows its cost, the prompt cache hit rate of its latest request, and its average
+tokens per second (TPS) and time to first token (TTFT). The status line shows the thread's latest
+request next to its average.
 
 ### Plan
 
 ![Plan](docs/assets/screenshots/plan.png)
 
-A thread keeps a plan that the agents update as they work.
+A thread keeps a plan that the agents update as they work. The band above the message box shows its
+progress, and the Plan tab shows each task and its state.
 
 ### Role-based agents
 
 ![Role-based agents](docs/assets/screenshots/role-agents.png)
 
-Each role, such as Orchestrator, Explorer, Planner, Worker or Reviewer, has its own model chain
-and its own permissions.
+Each role, such as Orchestrator, Explorer, Planner, Worker or Reviewer, has its own chain of models,
+tried in order.
 
 ### Usage
 
 ![Usage](docs/assets/screenshots/usage.png)
 
-Token usage and cost are shown per thread, project and provider, with the remaining subscription
-quota where the provider reports it.
+The Usage tab shows requests, tokens and recorded cost across all projects, day by day. The footer
+shows today's cost and, where the provider reports it, the subscription quota left.

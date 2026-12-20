@@ -14,7 +14,7 @@ use visual::{
     compare::{self, Status},
     environment, font,
     manifest::{self, Capture, EnvironmentRecord, FontRecord, Manifest, ScenarioRecord},
-    scenarios,
+    readme, scenarios,
 };
 
 fn solid(width: u32, height: u32, colour: [u8; 4]) -> RgbaImage {
@@ -472,4 +472,323 @@ fn a_forbidden_text_on_screen_fails_the_build() {
 #[test]
 fn an_unknown_scenario_is_an_error() {
     assert!(scenarios::build("nope", &[]).is_err());
+}
+
+// Given: the README scenarios
+// Then: they are the five shots, with names that are safe as file names, and the size and density
+//       are those of the 2560x1600 pictures
+#[test]
+fn readme_scenarios_are_well_formed() {
+    let ids: Vec<_> = readme::SCENARIOS.iter().map(|s| s.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "subagents-and-lanes",
+            "cache-tps-ttft",
+            "plan",
+            "role-agents",
+            "usage"
+        ]
+    );
+    assert!(ids.iter().all(|id| manifest::valid_id(id)));
+    assert_eq!(readme::SIZE, (1280.0, 800.0));
+    assert_eq!(readme::DPI.to_bits(), 2.0_f32.to_bits());
+}
+
+// Given: the two committed README fixtures
+// Then: they carry where each value came from, every run they show is attributed to its thread,
+//       and what each shot is about is in them (an open lane, two subagents with a transcript,
+//       the plan with its original in-progress tasks, the five roles, a week of requests)
+#[test]
+fn the_readme_fixture_meets_the_conditions_of_its_shots() {
+    let fixture = readme::Fixture::load().expect("the fixtures load");
+    let (inputs, measured) = (&fixture.inputs, &fixture.measured);
+
+    assert!(!measured.note.is_empty() && !inputs.structure.source.is_empty());
+    assert!(!inputs.settings.source.is_empty());
+    assert_eq!(inputs.quota.source, "user-provided quota reading");
+    assert!(!inputs.quota.answer_recorded_at.is_empty());
+    for record in measured.runs.values() {
+        assert!(!record.view.received_at.is_empty() && !record.usage.received_at.is_empty());
+        assert!(
+            matches!(record.attribution.result.as_str(), "ok" | "live_no_rows"),
+            "{}",
+            record.attribution.result
+        );
+    }
+    let lengths: std::collections::BTreeSet<_> = measured.runs.keys().map(String::len).collect();
+    assert_eq!(lengths.len(), 1, "run keys are fixed width: {lengths:?}");
+
+    let lead = inputs
+        .threads
+        .iter()
+        .find(|t| t.key == "lead")
+        .expect("the lead");
+    assert!(
+        lead.lanes
+            .iter()
+            .any(|lane| inputs.threads.iter().any(|t| &t.key == lane && !t.closed)),
+        "an open lane"
+    );
+    assert!(measured.runs.len() >= 2, "at least two subagents");
+    assert!(
+        (2..=4).contains(&lead.transcript.len()),
+        "two to four paraphrased messages"
+    );
+
+    assert!(measured.selections.cache_thread.is_some());
+    let plan_thread = measured
+        .selections
+        .plan_thread
+        .as_deref()
+        .expect("a plan thread");
+    let plan = &measured.plans[plan_thread];
+    assert!(plan.tree.value.nodes.len() >= 2);
+    use workbench_protocol::namespaces::execution::plan::PlanTaskStatus;
+    let expected_in_progress = [
+        ("lane-a", &[][..]),
+        ("lane-b", &["t003"][..]),
+        ("lead", &["t005", "t006"][..]),
+    ];
+    assert_eq!(measured.plans.len(), expected_in_progress.len());
+    for (thread, expected_ids) in expected_in_progress {
+        let plans = &measured.plans[thread];
+        let progress = &plans.tree.value.progress;
+        let nodes = &plans.tree.value.nodes;
+        let actual_in_progress: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.status == Some(PlanTaskStatus::InProgress))
+            .map(|node| node.task_id.as_str())
+            .collect();
+        assert_eq!(actual_in_progress, expected_ids, "{thread}");
+        assert!(
+            nodes.iter().all(|node| matches!(
+                node.status,
+                Some(PlanTaskStatus::Completed | PlanTaskStatus::InProgress)
+            )),
+            "{thread} has an unexpected plan node state"
+        );
+        for node in nodes {
+            let completed = node.status == Some(PlanTaskStatus::Completed);
+            let in_progress = node.status == Some(PlanTaskStatus::InProgress);
+            assert_eq!(node.progress_ppm.pending, 0, "{thread}/{}", node.task_id);
+            assert_eq!(
+                node.progress_ppm.completed,
+                if completed { 1_000_000 } else { 0 },
+                "{thread}/{}",
+                node.task_id
+            );
+            assert_eq!(
+                node.progress_ppm.in_progress,
+                if in_progress { 1_000_000 } else { 0 },
+                "{thread}/{}",
+                node.task_id
+            );
+            assert_eq!(node.progress_ppm.blocked, 0, "{thread}/{}", node.task_id);
+            assert_eq!(
+                node.progress_ppm.interrupted, 0,
+                "{thread}/{}",
+                node.task_id
+            );
+        }
+        assert_eq!(progress.leaf_counts.blocked, 0, "{thread}");
+        assert_eq!(progress.leaf_counts.pending, 0, "{thread}");
+        assert_eq!(progress.leaf_counts.interrupted, 0, "{thread}");
+        assert_eq!(progress.weighted_ppm.blocked, 0, "{thread}");
+        assert_eq!(progress.weighted_ppm.pending, 0, "{thread}");
+        assert_eq!(progress.weighted_ppm.interrupted, 0, "{thread}");
+        assert_eq!(
+            progress.leaf_counts.completed + progress.leaf_counts.in_progress,
+            progress.leaf_count,
+            "{thread}"
+        );
+        assert_eq!(
+            progress.weighted_ppm.completed + progress.weighted_ppm.in_progress,
+            1_000_000,
+            "{thread}"
+        );
+        assert_eq!(
+            progress.leaf_counts.in_progress,
+            expected_ids.len() as u32,
+            "{thread}"
+        );
+        let leaf_weight: u64 = nodes
+            .iter()
+            .filter(|node| node.child_count == 0)
+            .map(|node| u64::from(node.weight))
+            .sum();
+        let completed_weight: u64 = nodes
+            .iter()
+            .filter(|node| node.child_count == 0 && node.status == Some(PlanTaskStatus::Completed))
+            .map(|node| u64::from(node.weight))
+            .sum();
+        let in_progress_weight: u64 = nodes
+            .iter()
+            .filter(|node| node.child_count == 0 && node.status == Some(PlanTaskStatus::InProgress))
+            .map(|node| u64::from(node.weight))
+            .sum();
+        assert!(leaf_weight > 0, "{thread}");
+        assert_eq!(
+            u64::from(progress.weighted_ppm.completed),
+            completed_weight * 1_000_000 / leaf_weight,
+            "{thread}"
+        );
+        assert_eq!(
+            u64::from(progress.weighted_ppm.in_progress),
+            in_progress_weight * 1_000_000 / leaf_weight,
+            "{thread}"
+        );
+        assert_eq!(plans.summary.value.progress, *progress);
+    }
+    for node in &plan.tree.value.nodes {
+        assert!(
+            inputs.plan_titles[plan_thread].contains_key(&node.task_id),
+            "no English title for {}",
+            node.task_id
+        );
+    }
+
+    for run in measured
+        .runs
+        .values()
+        .filter(|r| r.view.value.summary.parent_run.is_some())
+    {
+        let key = run
+            .view
+            .value
+            .summary
+            .id
+            .as_str()
+            .trim_start_matches("run-");
+        let rows = fixture
+            .run_messages(key)
+            .expect("the transcript rows parse");
+        assert!(rows.len() >= 2, "the subagent {key} has a transcript");
+    }
+
+    for role in [
+        "orchestrator",
+        "explorer",
+        "worker",
+        "reviewer",
+        "web_researcher",
+        "planner",
+        "advisor",
+        "multimodal_looker",
+        "evaluator",
+        "compactor",
+    ] {
+        assert!(
+            !inputs.settings.roles[role].is_empty(),
+            "{role} has a chain"
+        );
+        for member in &inputs.settings.roles[role] {
+            assert!(
+                inputs.settings.routes.contains_key(&member.route),
+                "{role}: no route {}",
+                member.route
+            );
+        }
+    }
+    assert!(measured.usage.last_7_days.value.totals.requests >= 1);
+}
+
+// Given: the runs of the README fixture
+// When: they are listed the way the core lists them, for each thread
+// Then: a list holds only runs of the asked thread; the roots are the runs without a parent, by
+//       id; the children of a parent are its direct children, newest first
+#[test]
+fn the_readme_run_lists_follow_the_cores_scope_and_order() {
+    use workbench_protocol::{ids::ThreadId, namespaces::execution::RunScope};
+    let fixture = readme::Fixture::load().expect("the fixtures load");
+    assert!(!fixture.measured.threads.is_empty());
+    let mut children_seen = 0;
+    for key in fixture.measured.threads.keys() {
+        let thread = ThreadId::new(readme::thread_id(key)).expect("an id");
+        let roots = fixture
+            .list_run_details(&thread, &RunScope::Roots)
+            .expect("roots");
+        assert!(roots.iter().all(|r| r.summary.thread == thread));
+        assert!(roots.iter().all(|r| r.summary.parent_run.is_none()));
+        assert!(roots.windows(2).all(|w| w[0].summary.id < w[1].summary.id));
+        for root in &roots {
+            let parent = root.summary.id.clone();
+            let children = fixture
+                .list_run_details(
+                    &thread,
+                    &RunScope::Children {
+                        parent: parent.clone(),
+                    },
+                )
+                .expect("children");
+            children_seen += children.len();
+            assert!(children.iter().all(|r| r.summary.thread == thread));
+            assert!(
+                children
+                    .iter()
+                    .all(|r| r.summary.parent_run.as_ref() == Some(&parent))
+            );
+            assert!(
+                children.windows(2).all(|w| w[0]
+                    .summary
+                    .id
+                    .cmp_newest_first(&w[1].summary.id)
+                    .is_le()),
+                "newest first"
+            );
+        }
+    }
+    assert!(children_seen >= 2, "the fixture lists subagents");
+}
+
+// Given: each README scenario / When: the real screen is built from the fixtures
+// Then: it asks only what they answer, shows what the shot is about, draws no CJK text and no
+//       relative time, and draws nothing of this process's paths
+#[test]
+fn every_readme_scenario_builds_and_shows_its_content() {
+    let forbidden = environment::forbidden_texts(&[]);
+    for spec in readme::SCENARIOS {
+        let built = readme::build(spec.id, &forbidden)
+            .unwrap_or_else(|error| panic!("{}: {error}", spec.id));
+        let texts = built.texts();
+        let has = |part: &str| texts.iter().any(|t| t.contains(part));
+        let expected: &[&str] = match spec.id {
+            "subagents-and-lanes" => &["Total cost", "Lane · "],
+            "cache-tps-ttft" => &["cache ", "tok/s (avg ", "TTFT "],
+            "plan" => &["Plan ", "complete"],
+            "role-agents" => &[
+                "Orchestrator",
+                "Explorer",
+                "Planner",
+                "Worker",
+                "Reviewer",
+                "7 / 7 set",
+            ],
+            "usage" => &["Codex · ", "OpenCode Go · ", "Cache read"],
+            other => panic!("no expectation for {other}"),
+        };
+        for part in expected {
+            assert!(has(part), "{} lacks {part:?}", spec.id);
+        }
+        for text in &texts {
+            assert!(
+                !text.chars().any(|c| matches!(c,
+                    '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')),
+                "{} draws CJK text {text:?}",
+                spec.id
+            );
+            assert!(
+                !text.contains("resets in") && !text.split_whitespace().any(|w| w == "ago"),
+                "{} draws a relative time {text:?}",
+                spec.id
+            );
+        }
+        assert!(!has("Loading usage"), "{} is still loading", spec.id);
+        assert!(
+            !has("No events"),
+            "{} shows an empty subagent pane",
+            spec.id
+        );
+        assert!(!has("No route"), "{} shows a role without a route", spec.id);
+    }
 }
