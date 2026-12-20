@@ -1424,6 +1424,10 @@ fn approval_preview(
     }
 }
 
+#[cfg(all(windows, test))]
+#[path = "windows_mcp.rs"]
+mod windows_mcp;
+
 #[cfg(test)]
 mod tests {
     use super::*;

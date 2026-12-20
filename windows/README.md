@@ -97,6 +97,17 @@ against a running Core. These commands never launch a Core. Use `show ID`
 to inspect an entry before confirming a graph release, resume or quarantine
 discard. Recovery uses the same confirmation and operation journal as Linux.
 
+A configured MCP stdio server runs as your Windows user after approval.
+Use a local .exe in a trusted directory, a path such as
+`./bin/server` relative to the server working directory, or a bare name
+such as `node`. A missing .exe suffix is added automatically. Bare
+names use absolute directories on PATH. Shell scripts, command files,
+drive-relative paths, alternate streams and network shares are refused.
+Preview and launch resolve the same canonical paths. A different executable
+path needs fresh approval. Replacing a binary at the same path does not
+change the fingerprint, so protect the installation against other writers.
+Only the existing MCP environment allowlist and explicit settings are passed.
+
 The optional post-edit comment checker uses the same settings, JSON input,
 warning handling and separate permission check as Linux. Install a standalone
 `comment-checker.exe` on PATH or select an absolute executable in the trusted

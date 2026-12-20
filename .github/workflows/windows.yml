@@ -12,6 +12,7 @@ on:
       - crates/**/tests/windows*/**
       - crates/tools/tests/support/comment_checker.rs
       - crates/tools/tests/support/lsp_server.rs
+      - crates/tools/tests/support/mcp_server.rs
       - crates/mock-openai/tests/responses_prompt_cache.rs
       - crates/evorch/tests/restart_admin.rs
       - crates/evorch/tests/restart_admin/**
@@ -101,7 +102,11 @@ jobs:
         shell: pwsh
         run: |
           $gui = @('core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::', 'theme::fonts::')
-          $hostTests = @('issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
+          # A missing fixture should fail its own test and leave the GUI
+          # and the other host checks running after earlier step failures.
+          $env:EVORCH_TEST_MCP_SERVER = Join-Path $PWD 'target/debug/mcp-test-server.exe'
+          $nativeMcp = 'windows_mcp_uses_the_approved_native_server_and_reaps_it'
+          $hostTests = @('--include-ignored', $nativeMcp, 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
           $guiExit = 0
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             cargo test --locked --release -p gui --lib -- @gui | Tee-Object -Variable screens
@@ -114,6 +119,9 @@ jobs:
           if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
           if (-not ($lines -match 'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body .* ok')) {
             throw 'The GUI data channel test did not run'
+          }
+          if (-not ($lines -match "$nativeMcp .* ok")) {
+            throw 'The approved MCP stdio test did not run'
           }
           if (-not ($lines -match 'a_closed_fence_reports_create_not_started_before_looking_up_gh .* ok')) {
             throw 'The issue submission admission test did not run'

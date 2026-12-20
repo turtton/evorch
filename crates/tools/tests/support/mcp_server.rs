@@ -62,6 +62,32 @@ fn run() -> Result<(), ()> {
     for line in file.lines() {
         let step: Value = serde_json::from_str(line).map_err(|_| ())?;
         match step["event"].as_str().ok_or(())? {
+            "reply" => {
+                // The test controls method and result. Echo the client's own
+                // ID so discovery works across fresh transport generations.
+                let mut line = String::new();
+                (&mut input)
+                    .take(64 * 1024)
+                    .read_line(&mut line)
+                    .map_err(|_| ())?;
+                let actual: Value = serde_json::from_str(&line).map_err(|_| ())?;
+                if actual["jsonrpc"] != "2.0"
+                    || actual["id"].is_null()
+                    || actual["method"] != step["method"]
+                    || (step.get("tool").is_some() && actual["params"]["name"] != step["tool"])
+                {
+                    return Err(());
+                }
+                serde_json::to_writer(
+                    &mut output,
+                    &json!({
+                        "jsonrpc": "2.0", "id": actual["id"], "result": step["result"]
+                    }),
+                )
+                .map_err(|_| ())?;
+                output.write_all(b"\n").map_err(|_| ())?;
+                output.flush().map_err(|_| ())?;
+            }
             "send" => {
                 let mut line = String::new();
                 if input.read_line(&mut line).map_err(|_| ())? == 0 {

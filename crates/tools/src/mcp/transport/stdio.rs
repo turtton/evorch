@@ -639,6 +639,17 @@ fn spawn_session(
     let permit = limiter
         .try_acquire(&server.scope.canonical_root)
         .map_err(error)?;
+    // Approval identifies a path, not the contents of a future update.
+    // Revalidate both names at launch and keep them stable through spawn.
+    #[cfg(windows)]
+    let (_directory, _image) = {
+        use windows_security::installation::{Directory, pin_executable};
+        let unavailable = |_| error(McpErrorKind::Unavailable);
+        (
+            Directory::pin(cwd).map_err(unavailable)?,
+            pin_executable(executable).map_err(unavailable)?,
+        )
+    };
     let mut command = OwnedCommand::new(executable);
     command
         .args(args.iter().map(sandbox::Secret::expose))

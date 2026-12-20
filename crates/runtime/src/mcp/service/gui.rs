@@ -39,17 +39,7 @@ fn stdio_inspection(
     let McpTransportDefinition::Stdio { command, cwd, .. } = &definition.transport else {
         return Err(McpErrorKind::Configuration);
     };
-    let cwd = cwd
-        .as_ref()
-        .map(|v| expand(v, McpValueField::Cwd))
-        .transpose()?
-        .unwrap_or_else(|| ".".into());
-    let cwd = std::fs::canonicalize(scope.canonical_root.join(cwd))
-        .map_err(|_| McpErrorKind::Unavailable)?;
-    if !cwd.is_dir() {
-        return Err(McpErrorKind::Configuration);
-    }
-    let executable = executable(&expand(command, McpValueField::Command)?, &cwd)?;
+    let (executable, cwd) = stdio_paths(&scope.canonical_root, command, cwd.as_ref())?;
     inspect_stdio(scope.clone(), revision, definition, &executable, &cwd)
 }
 fn parsed_url(definition: &McpServerDefinition) -> Result<url::Url, McpErrorKind> {
