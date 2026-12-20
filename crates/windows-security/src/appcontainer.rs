@@ -1,10 +1,12 @@
 //! Native qualification before enabling isolated agent commands.
 mod process;
+mod profile;
 mod snapshot;
 mod stage;
 mod token;
 
 use process::Suspended;
+use profile::Profile;
 use stage::Stage;
 use std::{
     fs,
@@ -15,11 +17,16 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
+use token::Package;
 use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
 
 fn fixture(parent: &Path) -> Stage {
+    fixture_with(parent, uuid::Uuid::new_v4())
+}
+
+fn fixture_with(parent: &Path, id: uuid::Uuid) -> Stage {
     crate::create_private(parent).unwrap();
-    let stage = Stage::create(parent).unwrap();
+    let stage = Stage::with_package(parent, Package::derive(id).unwrap()).unwrap();
     let path = parent.join("input.txt");
     fs::write(&path, "確認済み").unwrap();
     let source = crate::open_private(parent).unwrap();
@@ -78,13 +85,16 @@ fn ps_path(path: &Path) -> String {
     format!("'{}'", path.to_str().unwrap().replace('\'', "''"))
 }
 
-fn start(stage: &Stage, script: &str) -> (Suspended, io::PipeReader) {
-    let (input, eof) = io::pipe().unwrap();
+fn try_start(stage: &Stage, script: &str) -> io::Result<(Suspended, io::PipeReader)> {
+    let (input, eof) = io::pipe()?;
     drop(eof);
-    let (read, output) = io::pipe().unwrap();
-    let child = Suspended::create(stage, script.as_ref(), &input, &output, &output)
-        .expect("create a suspended Windows PowerShell with a verified LPAC token and Job");
-    (child, read)
+    let (read, output) = io::pipe()?;
+    let child = Suspended::create(stage, script.as_ref(), &input, &output, &output)?;
+    Ok((child, read))
+}
+fn start(stage: &Stage, script: &str) -> (Suspended, io::PipeReader) {
+    try_start(stage, script)
+        .expect("create a suspended Windows PowerShell with a verified LPAC token and Job")
 }
 
 fn session(stage: &Stage, script: &str) -> (u32, String) {
@@ -104,10 +114,17 @@ fn session(stage: &Stage, script: &str) -> (u32, String) {
 const OWNER: &str = "EVORCH_TEST_LPAC_OWNER";
 const SECRET: &str = "EVORCH_TEST_LPAC_PRIVATE";
 
-fn helper(test: &str, dir: &Path) -> Command {
+const PROFILE: &str = "EVORCH_TEST_LPAC_ID";
+fn fixture_for_helper(parent: &Path) -> Stage {
+    let id = std::env::var(PROFILE).unwrap().parse().unwrap();
+    fixture_with(parent, id)
+}
+
+fn helper(test: &str, dir: &Path, profile: &Profile) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--ignored", "--exact", test, "--nocapture"])
         .env("USERPROFILE", dir.join("profile"))
+        .env(PROFILE, profile.id.to_string())
         .env(OWNER, dir)
         .env(SECRET, "private-fixture-value");
     cmd
@@ -116,9 +133,11 @@ fn helper(test: &str, dir: &Path) -> Command {
 #[test]
 fn windows_powershell_reads_only_the_staged_fixture_and_writes_scratch() {
     let temp = tempfile::tempdir().unwrap();
-    let status = helper("appcontainer::qualify_io", temp.path())
+    let profile = Profile::new().unwrap();
+    let status = helper("appcontainer::qualify_io", temp.path(), &profile)
         .status()
         .unwrap();
+    profile.close().unwrap();
     assert!(status.success());
     assert_eq!(
         fs::read_to_string(temp.path().join("passed")).unwrap(),
@@ -133,7 +152,7 @@ fn qualify_io() {
     let root = std::env::var_os(OWNER).unwrap();
     let root = Path::new(&root);
     assert!(std::env::var_os(SECRET).is_some());
-    let stage = fixture(&root.join("one"));
+    let stage = fixture_for_helper(&root.join("one"));
     let other = fixture(&root.join("two"));
     let profile = root.join("profile");
     assert_eq!(
@@ -205,7 +224,8 @@ fn host_reachable(address: SocketAddr) -> bool {
 #[test]
 fn lpac_has_no_network_capabilities() {
     let root = tempfile::tempdir().unwrap();
-    let stage = fixture(&root.path().join("job"));
+    let profile = Profile::new().unwrap();
+    let stage = fixture_with(&root.path().join("job"), profile.id);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut targets = vec![listener.local_addr().unwrap()];
     // Use a network control only on public CI. No application data is sent.
@@ -255,6 +275,7 @@ fn lpac_has_no_network_capabilities() {
     );
     assert!(targets.iter().copied().all(host_reachable));
     drop(stage);
+    profile.close().unwrap();
     root.close().unwrap();
 }
 
@@ -263,7 +284,7 @@ fn lpac_has_no_network_capabilities() {
 fn suspended_owner() {
     let root = std::env::var_os(OWNER).unwrap();
     let root = Path::new(&root);
-    let stage = fixture(&root.join("job"));
+    let stage = fixture_for_helper(&root.join("job"));
     let (child, _read) = start(&stage, "exit 0");
     // SAFETY: this handle belongs to the current suspended launch.
     let pid = unsafe { GetProcessId(child.process.as_raw_handle()) };
@@ -276,7 +297,8 @@ fn suspended_owner() {
 #[test]
 fn parent_death_before_resume_also_terminates_child() {
     let temp = tempfile::tempdir().unwrap();
-    let mut owner = helper("appcontainer::suspended_owner", temp.path())
+    let profile = Profile::new().unwrap();
+    let mut owner = helper("appcontainer::suspended_owner", temp.path(), &profile)
         .spawn()
         .unwrap();
     let start = Instant::now();
@@ -302,6 +324,7 @@ fn parent_death_before_resume_also_terminates_child() {
     owner.kill().unwrap();
     owner.wait().unwrap();
     require_gone(&process);
+    profile.close().unwrap();
     temp.close().unwrap();
 }
 
@@ -330,7 +353,8 @@ fn require_gone(process: &OwnedHandle) {
 #[test]
 fn retiring_the_job_also_reaps_descendants() {
     let root = tempfile::tempdir().unwrap();
-    let stage = fixture(&root.path().join("job"));
+    let profile = Profile::new().unwrap();
+    let stage = fixture_with(&root.path().join("job"), profile.id);
     let script = r#"
         $ErrorActionPreference='Stop'
         $cmd=[Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME,'powershell.exe'),'-NoLogo -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30')
@@ -348,6 +372,38 @@ fn retiring_the_job_also_reaps_descendants() {
     let process = observe(pid);
     child.retire().unwrap();
     require_gone(&process);
+    drop(child);
     drop(stage);
+    profile.close().unwrap();
     root.close().unwrap();
+}
+
+#[test]
+fn same_suspended_launch_before_and_after_profile_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4();
+    let stage = fixture_with(&root.path().join("job"), id);
+    let command = "exit 0";
+    match try_start(&stage, command) {
+        Ok((child, _read)) => {
+            child.resume().unwrap();
+            let code = child.wait(Duration::from_secs(30));
+            child.retire().unwrap();
+            assert_eq!(code.unwrap(), 0);
+            eprintln!("Derived-only LPAC also ran");
+        }
+        Err(e) => {
+            eprintln!("Derived-only LPAC: {e}");
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+            assert!(e.to_string().contains("CreateProcessW"), "{e}");
+        }
+    }
+    let profile = Profile::create(id).unwrap();
+    // A collision must neither claim the existing registration nor delete it.
+    assert!(Profile::create(id).is_err());
+    let (code, output) = session(&stage, command);
+    profile.close().unwrap();
+    assert_eq!(code, 0, "{output}");
+    let again = Profile::create(id).unwrap();
+    again.close().unwrap();
 }

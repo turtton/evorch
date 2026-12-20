@@ -25,6 +25,12 @@ use windows_sys::Win32::{
     },
 };
 
+// Preserve the failing API and Win32 error without recording the script or
+// environment. An error of the same kind can arise before or after launch.
+fn at(step: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |e| io::Error::new(e.kind(), format!("{step}: {e}"))
+}
+
 fn environment(shell: &Path, temp: &Path) -> io::Result<Vec<u16>> {
     let system32 = shell
         .ancestors()
@@ -90,7 +96,7 @@ impl Suspended {
         stdout: &impl AsRawHandle,
         stderr: &impl AsRawHandle,
     ) -> io::Result<Self> {
-        let shell = system_powershell()?;
+        let shell = system_powershell().map_err(at("locate and validate PowerShell"))?;
         let mut line = command_line(
             shell.as_os_str(),
             [
@@ -100,46 +106,55 @@ impl Suspended {
                 OsStr::new("-Command"),
                 script,
             ],
-        )?;
-        let mut env = environment(&shell, &stage.scratch)?;
+        )
+        .map_err(at("quote PowerShell arguments"))?;
+        let mut env = environment(&shell, &stage.scratch).map_err(at("build environment"))?;
         let executable: Vec<_> = shell.as_os_str().encode_wide().chain([0]).collect();
         let cwd: Vec<_> = stage.cwd.as_os_str().encode_wide().chain([0]).collect();
-        let input = inheritable(stdin)?;
-        let output = inheritable(stdout)?;
-        let error = inheritable(stderr)?;
+        let input = inheritable(stdin).map_err(at("duplicate stdin"))?;
+        let output = inheritable(stdout).map_err(at("duplicate stdout"))?;
+        let error = inheritable(stderr).map_err(at("duplicate stderr"))?;
         let handles = [
             input.as_raw_handle(),
             output.as_raw_handle(),
             error.as_raw_handle(),
         ];
-        let job = job::kill_on_close()?;
+        let job = job::kill_on_close().map_err(at("create private Job"))?;
         let jobs = [job.as_raw_handle()];
         let capabilities = stage.package.capabilities();
         let policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
-        let mut attrs = Attributes::new(4)?;
+        let mut attrs = Attributes::new(4).map_err(at("initialize startup attributes"))?;
         // SAFETY: each attribute has the corresponding Win32 layout. The
         // package, handles and payloads are retained through process creation.
         unsafe {
-            attrs.update(
-                PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                jobs.as_ptr().cast(),
-                size_of_val(&jobs),
-            )?;
-            attrs.update(
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                (&raw const capabilities).cast(),
-                size_of_val(&capabilities),
-            )?;
-            attrs.update(
-                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-                (&raw const policy).cast(),
-                size_of_val(&policy),
-            )?;
-            attrs.update(
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handles.as_ptr().cast(),
-                size_of_val(&handles),
-            )?;
+            attrs
+                .update(
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                    jobs.as_ptr().cast(),
+                    size_of_val(&jobs),
+                )
+                .map_err(at("set Job list"))?;
+            attrs
+                .update(
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (&raw const capabilities).cast(),
+                    size_of_val(&capabilities),
+                )
+                .map_err(at("set security capabilities"))?;
+            attrs
+                .update(
+                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                    (&raw const policy).cast(),
+                    size_of_val(&policy),
+                )
+                .map_err(at("set LPAC policy"))?;
+            attrs
+                .update(
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handles.as_ptr().cast(),
+                    size_of_val(&handles),
+                )
+                .map_err(at("set inherited handle list"))?;
         }
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -169,7 +184,9 @@ impl Suspended {
                 &mut info,
             ) == 0
             {
-                return Err(io::Error::last_os_error());
+                return Err(at("CreateProcessW with suspended LPAC and Job")(
+                    io::Error::last_os_error(),
+                ));
             }
             drop(attrs);
             let child = Self {
@@ -183,11 +200,16 @@ impl Suspended {
                 child.job.as_raw_handle(),
                 &mut member,
             ) == 0
-                || member == 0
             {
+                return Err(at("IsProcessInJob")(io::Error::last_os_error()));
+            }
+            if member == 0 {
                 return Err(io::Error::other("child not in sandbox job"));
             }
-            stage.package.verify(&child.process)?;
+            stage
+                .package
+                .verify(&child.process)
+                .map_err(at("verify LPAC token"))?;
             Ok(child)
         }
     }

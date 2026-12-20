@@ -21,7 +21,10 @@ pub(super) struct Stage {
 
 impl Stage {
     pub fn create(parent: &Path) -> io::Result<Self> {
-        let package = Package::new()?;
+        Self::with_package(parent, Package::new()?)
+    }
+
+    pub(super) fn with_package(parent: &Path, package: Package) -> io::Result<Self> {
         let sid = package.string()?;
         let workspace = parent.join("workspace");
         let scratch = parent.join("scratch");

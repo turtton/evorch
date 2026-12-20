@@ -11,10 +11,13 @@ use windows_sys::Win32::{
 pub(super) struct Package(PSID);
 impl Package {
     pub(super) fn new() -> io::Result<Self> {
-        // No durable profile, storage, shared SID or loopback exemption.
-        let name: Vec<_> = format!("evorch.{}\0", uuid::Uuid::new_v4().simple())
-            .encode_utf16()
-            .collect();
+        Self::derive(uuid::Uuid::new_v4())
+    }
+    pub(super) fn name(id: uuid::Uuid) -> Vec<u16> {
+        format!("evorch.{}\0", id.simple()).encode_utf16().collect()
+    }
+    pub(super) fn derive(id: uuid::Uuid) -> io::Result<Self> {
+        let name = Self::name(id);
         let mut sid = null_mut();
         // SAFETY: terminated package name and valid out pointer. A successful
         // call transfers one FreeSid allocation to Package.
