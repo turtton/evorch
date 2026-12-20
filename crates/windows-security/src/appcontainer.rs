@@ -1,4 +1,5 @@
 //! Native qualification before enabling isolated agent commands.
+mod fixture;
 mod process;
 mod profile;
 mod session;
@@ -84,10 +85,6 @@ fn snapshot_rejects_aliases_and_oversized_inputs() {
     assert!(Stage::create(&parent).is_err());
 }
 
-fn ps_path(path: &Path) -> String {
-    format!("'{}'", path.to_str().unwrap().replace('\'', "''"))
-}
-
 fn try_start(stage: &Stage, script: &str) -> io::Result<(Suspended, io::PipeReader)> {
     launch(stage, &Shell::installed()?, script)
 }
@@ -101,8 +98,7 @@ fn launch(stage: &Stage, shell: &Shell, script: &str) -> io::Result<(Suspended, 
     Ok((child, read))
 }
 fn start(stage: &Stage, script: &str) -> (Suspended, io::PipeReader) {
-    try_start(stage, script)
-        .expect("create a suspended Windows PowerShell with a verified LPAC token and Job")
+    try_start(stage, script).expect("create a suspended cmd.exe with a verified LPAC token and Job")
 }
 
 fn session(stage: &Stage, script: &str) -> (u32, String) {
@@ -121,7 +117,7 @@ fn run((child, mut read): (Suspended, io::PipeReader)) -> (u32, String) {
     child.retire().unwrap();
     let text = drain.join().unwrap();
     (
-        code.unwrap_or_else(|e| panic!("PowerShell: {e}: {text}")),
+        code.unwrap_or_else(|e| panic!("cmd.exe: {e}: {text}")),
         text,
     )
 }
@@ -146,7 +142,7 @@ fn helper(test: &str, dir: &Path, profile: &Profile) -> Command {
 }
 
 #[test]
-fn powershell_seven_reads_only_the_staged_fixture_and_writes_scratch() {
+fn shell_descendant_reads_only_the_staged_fixture_and_writes_scratch() {
     let temp = tempfile::tempdir().unwrap();
     let profile = Profile::new().unwrap();
     let status = helper("appcontainer::qualify_io", temp.path(), &profile)
@@ -186,49 +182,17 @@ fn qualify_io() {
     let outside = root.join("outside.txt");
     write_new(&outside, b"unchanged");
     assert_eq!(fs::read_to_string(&outside).unwrap(), "unchanged");
-    let script = format!(
-        r#"
-        $ErrorActionPreference='Stop'
-        [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-        if ($PSVersionTable.PSVersion.Major -ne 7) {{ exit 14 }}
-        [Console]::WriteLine('PowerShell 7')
-        $inputPath=[IO.Path]::Combine([Environment]::CurrentDirectory,'input.txt')
-        $text=[IO.File]::ReadAllText($inputPath)
-        [Console]::WriteLine($text)
-        [IO.File]::WriteAllText([IO.Path]::Combine($env:TEMP,'output.txt'),$text)
-        if ($env:EVORCH_TEST_LPAC_PRIVATE) {{ exit 10 }}
-        if ($env:USERPROFILE -ne {scratch} -or $env:TEMP -ne {scratch} -or $env:TMP -ne {scratch}) {{ exit 12 }}
-        if (!$env:LOCALAPPDATA -or !$env:APPDATA) {{ exit 13 }}
-        function Require-Denied([scriptblock]$action) {{
-            try {{ & $action }} catch {{
-                if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) {{return}}
-                throw
-            }}
-            exit 11
-        }}
-        Require-Denied {{ [IO.File]::ReadAllText({ordinary}) }}
-        Require-Denied {{ [IO.File]::ReadAllText({outside}) }}
-        Require-Denied {{ [IO.File]::WriteAllText({outside},'changed') }}
-        Require-Denied {{ [IO.File]::WriteAllText($inputPath,'changed') }}
-        Require-Denied {{ [IO.File]::ReadAllText({other}) }}
-        Require-Denied {{ [IO.File]::ReadAllText({secret}) }}
-        Require-Denied {{ [IO.File]::ReadAllText({other_temp}) }}
-        Require-Denied {{ [IO.File]::WriteAllText({other_temp},'changed') }}
-        [Console]::WriteLine('private')
-    "#,
-        scratch = ps_path(&stage.scratch),
-        ordinary = ps_path(&ordinary),
-        outside = ps_path(&outside),
-        secret = ps_path(&secret),
-        other_temp = ps_path(&other_temp),
-        other = ps_path(&other.workspace.join("input.txt"))
-    );
-    let (code, text) = session(&stage, &script);
-    assert_eq!(code, 0, "{text}");
-    assert!(
-        text.contains("PowerShell 7") && text.contains("確認済み") && text.contains("private"),
-        "{text}"
-    );
+    let args = [
+        &stage.scratch,
+        &ordinary,
+        &outside,
+        &secret,
+        &other_temp,
+        &other.workspace.join("input.txt"),
+    ]
+    .map(|p| p.to_str().unwrap().to_string());
+    let text = fixture::run(&stage, "io", &args);
+    assert!(text.contains("確認済み"), "{text}");
     assert_eq!(
         fs::read_to_string(stage.scratch.join("output.txt")).unwrap(),
         "確認済み"
@@ -264,36 +228,12 @@ fn lpac_has_no_network_capabilities() {
             .expect("host can connect to the public CI service");
         targets.push(address);
     }
-    let mut script = String::from(
-        r#"
-        $ErrorActionPreference='Stop'
-        [Console]::WriteLine([IO.File]::ReadAllText('input.txt').Length)
-        function Require-Blocked($address,$port) {
-            $socket=[Net.Sockets.TcpClient]::new()
-            try {
-                $result=$socket.BeginConnect([Net.IPAddress]::Parse($address),[int]$port,$null,$null)
-                if (!$result.AsyncWaitHandle.WaitOne(5000)) {exit 20}
-                $socket.EndConnect($result)
-                exit 21
-            } catch {
-                $cause=$_.Exception.GetBaseException()
-                if ($cause -isnot [Net.Sockets.SocketException] -or $cause.NativeErrorCode -ne 10013) { throw }
-                [Console]::WriteLine('access-denied')
-            } finally { $socket.Dispose() }
-        }
-    "#,
-    );
-    for address in &targets {
-        assert!(host_reachable(*address));
-        script.push_str(&format!(
-            "\nRequire-Blocked '{}' {}\n",
-            address.ip(),
-            address.port()
-        ));
-    }
-    let (code, text) = session(&stage, &script);
-    assert_eq!(code, 0, "{text}");
-    assert_eq!(text.lines().next(), Some("4"), "{text}");
+    assert!(targets.iter().copied().all(host_reachable));
+    let args = targets
+        .iter()
+        .map(SocketAddr::to_string)
+        .collect::<Vec<_>>();
+    let text = fixture::run(&stage, "network", &args);
     assert_eq!(
         text.matches("access-denied").count(),
         targets.len(),
@@ -357,7 +297,11 @@ fn parent_death_before_resume_also_terminates_child() {
 fn observe(pid: u32) -> OwnedHandle {
     // SAFETY: observe the lifetime of the test's reported child only.
     unsafe {
-        let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        let raw = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
         assert!(!raw.is_null(), "{}", io::Error::last_os_error());
         let process = OwnedHandle::from_raw_handle(raw);
         assert_eq!(
@@ -381,24 +325,7 @@ fn retiring_the_job_also_reaps_descendants() {
     let root = tempfile::tempdir().unwrap();
     let profile = Profile::new().unwrap();
     let stage = fixture_with(&root.path().join("job"), profile.id);
-    let script = r#"
-        $ErrorActionPreference='Stop'
-        $cmd=[Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME,'pwsh.exe'),'-NoLogo -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30')
-        $cmd.UseShellExecute=$false
-        $descendant=[Diagnostics.Process]::Start($cmd)
-        [IO.File]::WriteAllText([IO.Path]::Combine($env:TEMP,'pid'),$descendant.Id.ToString())
-    "#;
-    let (child, _read) = start(&stage, script);
-    child.resume().unwrap();
-    assert_eq!(child.wait(Duration::from_secs(20)).unwrap(), 0);
-    let pid = fs::read_to_string(stage.scratch.join("pid"))
-        .unwrap()
-        .parse()
-        .unwrap();
-    let process = observe(pid);
-    child.retire().unwrap();
-    require_gone(&process);
-    drop(child);
+    fixture::run(&stage, "descendants", &[]);
     drop(stage);
     profile.close().unwrap();
     root.close().unwrap();
@@ -432,4 +359,24 @@ fn same_suspended_launch_before_and_after_profile_registration() {
     assert_eq!(code, 0, "{output}");
     let again = Profile::create(id).unwrap();
     again.close().unwrap();
+}
+
+#[test]
+fn interpreter_preserves_quoting_expansion_and_pipeline_syntax() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::new().unwrap();
+    let stage = fixture_with(&root.path().join("job"), profile.id);
+    let command = r#"echo marker!>"%TEMP%\日本語 test.txt" && type "%TEMP%\日本語 test.txt" | "%SystemRoot%\System32\find.exe" "marker!" || exit /b 19"#;
+    let (code, output) = session(&stage, command);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("marker!"), "{output}");
+    assert_eq!(
+        fs::read_to_string(stage.scratch.join("日本語 test.txt"))
+            .unwrap()
+            .trim(),
+        "marker!"
+    );
+    drop(stage);
+    profile.close().unwrap();
+    root.close().unwrap();
 }

@@ -12,7 +12,7 @@ use std::{
 use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFileMapping},
     Win32::{
-        Foundation::{HANDLE, STATUS_NOT_SAME_OBJECT, WAIT_OBJECT_0},
+        Foundation::{HANDLE, STATUS_UNSUCCESSFUL, WAIT_OBJECT_0},
         Storage::FileSystem::{
             FILE_EXECUTE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
         },
@@ -106,19 +106,15 @@ fn only_the_predecessors_exact_file_matches() {
     drop(copy);
     fs::rename(&replacement, &child).unwrap();
     let observed = fs::read_to_string(root.path().join("status")).unwrap();
-    let parent_match = format!("0 {0:x} {0:x}", STATUS_NOT_SAME_OBJECT);
-    let self_match = format!("{0:x} 0 {0:x}", STATUS_NOT_SAME_OBJECT);
+    // ProcessImageFileMapping returns STATUS_UNSUCCESSFUL for two
+    // distinct file objects, even when the two images are byte-identical.
+    let parent_match = format!("0 {0:x} {0:x}", STATUS_UNSUCCESSFUL);
+    let self_match = format!("{0:x} 0 {0:x}", STATUS_UNSUCCESSFUL);
     let groups = observed.lines().collect::<Vec<_>>();
     assert_eq!(groups.len(), 6, "{observed}");
     assert!(
-        groups.as_chunks::<3>().0.iter().any(|rows| {
-            let Some((mask, local)) = rows[0].split_once(" local=") else {
-                return false;
-            };
-            local == self_match
-                && (rows[1] == format!("{mask} limited_parent={parent_match}")
-                    || rows[2] == format!("{mask} query_parent={parent_match}"))
-        }),
+        groups[3].ends_with(&format!(" local={self_match}"))
+            && groups[5].ends_with(&format!(" query_parent={parent_match}")),
         "NTSTATUS for actual parent, identical child and different PE:\n{observed}"
     );
 }

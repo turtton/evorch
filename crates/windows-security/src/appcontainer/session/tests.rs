@@ -75,14 +75,8 @@ fn session_cancellation_never_resumes_a_suspended_child() {
 fn registered_snapshot_provides_independent_full_duplex_pipes() {
     let f = Fixture::new();
     let mut session = f.prepare(&mut || Ok(())).unwrap();
-    let script = r#"
-        $ErrorActionPreference='Stop'
-        if ([Console]::ReadLine() -ne 'ready') { exit 13 }
-        if ([IO.File]::ReadAllText([IO.Path]::Combine([Environment]::CurrentDirectory,'data.txt')) -ne 'original') { exit 14 }
-        [Console]::Out.Write('x' * 131072)
-        [Console]::Error.Write('e' * 131072)
-        [Console]::Out.Write('done')
-    "#;
+    let stage = &session.resources.as_ref().unwrap().project.stage;
+    let script = crate::appcontainer::fixture::install(stage, "duplex", &[]);
     let Pipes {
         mut input,
         output,
@@ -114,8 +108,8 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
         String::from_utf8_lossy(&err[..err.len().min(512)])
     );
     write.unwrap();
-    assert_eq!(out.len(), 131076);
-    assert!(out.ends_with(b"done"));
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains(&format!("{}done", "x".repeat(131072))));
     assert_eq!(err, vec![b'e'; 131072]);
     f.clean();
 }
@@ -124,9 +118,7 @@ fn registered_snapshot_provides_independent_full_duplex_pipes() {
 fn dropping_a_running_owner_terminates_the_job_despite_an_external_control_clone() {
     let f = Fixture::new();
     let mut session = f.prepare(&mut || Ok(())).unwrap();
-    let pipes = session
-        .start("[Threading.Thread]::Sleep(30000)".as_ref())
-        .unwrap();
+    let pipes = session.start("set /p answer=".as_ref()).unwrap();
     let leader = pipes.group.leader().unwrap();
     session.resume().unwrap();
     assert!(matches!(session.wait(Duration::ZERO),Err(e) if e.kind()==io::ErrorKind::TimedOut));

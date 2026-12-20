@@ -1,11 +1,7 @@
 //! Launch in a private Job and LPAC in the same CreateProcess call.
 //! Validate both before the first instruction. No alternate launch path.
 use super::stage::Stage;
-use crate::{
-    executable::system_directory,
-    job,
-    startup::{Attributes, command_line},
-};
+use crate::{executable::system_directory, job, startup::Attributes};
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -37,11 +33,9 @@ fn environment(temp: &Path) -> io::Result<Vec<u16>> {
     let mut block = Vec::new();
     for (key, value) in [
         ("APPDATA", temp),
+        ("ComSpec", &system32.join("cmd.exe")),
         ("LOCALAPPDATA", temp),
-        ("DOTNET_EnableDiagnostics", Path::new("0")),
         ("PATH", system32.as_path()),
-        ("POWERSHELL_TELEMETRY_OPTOUT", Path::new("1")),
-        ("POWERSHELL_UPDATECHECK", Path::new("Off")),
         ("SystemRoot", windows),
         ("TEMP", temp),
         ("TMP", temp),
@@ -100,18 +94,10 @@ impl Suspended {
         stdout: &impl AsRawHandle,
         stderr: &impl AsRawHandle,
     ) -> io::Result<Self> {
+        let mut line = shell
+            .command_line(script)
+            .map_err(at("build cmd command line"))?;
         let shell = shell.path();
-        let mut line = command_line(
-            shell.as_os_str(),
-            [
-                OsStr::new("-NoLogo"),
-                OsStr::new("-NoProfile"),
-                OsStr::new("-NonInteractive"),
-                OsStr::new("-Command"),
-                script,
-            ],
-        )
-        .map_err(at("quote PowerShell arguments"))?;
         let mut env = environment(&stage.scratch).map_err(at("build environment"))?;
         let executable: Vec<_> = shell.as_os_str().encode_wide().chain([0]).collect();
         let cwd: Vec<_> = stage.cwd.as_os_str().encode_wide().chain([0]).collect();
@@ -323,9 +309,10 @@ fn profile_variables_are_built_only_from_scratch() {
     for (name, value) in vars {
         match name {
             "PATH" | "SystemRoot" | "windir" => (),
-            "POWERSHELL_TELEMETRY_OPTOUT" => assert_eq!(value, "1"),
-            "POWERSHELL_UPDATECHECK" => assert_eq!(value, "Off"),
-            "DOTNET_EnableDiagnostics" => assert_eq!(value, "0"),
+            "ComSpec" => assert_eq!(
+                Path::new(value),
+                system_directory().unwrap().join("cmd.exe")
+            ),
             _ => {
                 assert_eq!(value, scratch.to_str().unwrap());
                 aliases.push(name);
