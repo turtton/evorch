@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-20). Nothing is implemented yet. It follows up
+Accepted (2026-12-20). Nothing is implemented yet. It follows up
 [ADR 0021](0021-bwrap-linux-sandbox.md), which left macOS and Windows implementations for later, and
 [ADR 0009](0009-platform-linux-first-gui-only.md), which planned macOS (Seatbelt) for after Linux.
 The owner has decided the guarantee level (macOS is an explicitly weaker level than Linux), loopback,

@@ -94,7 +94,7 @@ only a reviewed escalation runs such a command on the host.
   missing or does not work, a configured core does not run tools.
 - **macOS has no tool sandbox yet**, so a configured core does not run tools there. The planned macOS
   sandbox uses Seatbelt and is **an explicitly weaker guarantee level than the Linux sandbox**
-  ([ADR 0052](../adr/0052-macos-seatbelt-tool-sandbox.md), proposed). For example, it has no private
+  ([ADR 0052](../adr/0052-macos-seatbelt-tool-sandbox.md)). For example, it has no private
   loopback (local test servers need a reviewed network escalation, which comes in a later step than
   the sandbox itself), no process namespace, and no path remapping. ADR 0052 lists every gap.
 
