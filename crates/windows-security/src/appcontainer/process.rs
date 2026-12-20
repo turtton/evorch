@@ -88,6 +88,7 @@ pub(super) struct Suspended {
     pub process: OwnedHandle,
     thread: OwnedHandle,
     pub job: OwnedHandle,
+    retired: std::cell::Cell<bool>,
 }
 
 impl Suspended {
@@ -192,11 +193,20 @@ impl Suspended {
                 ));
             }
             drop(attrs);
-            let child = Self {
+            Ok(Self {
                 process: OwnedHandle::from_raw_handle(info.hProcess),
                 thread: OwnedHandle::from_raw_handle(info.hThread),
                 job,
-            };
+                retired: std::cell::Cell::new(false),
+            })
+        }
+    }
+
+    pub fn verify(&self, stage: &Stage) -> io::Result<()> {
+        // SAFETY: the child is still suspended. The owner retains both
+        // handles even if verification fails and retirement is required.
+        unsafe {
+            let child = self;
             let mut member = 0;
             if IsProcessInJob(
                 child.process.as_raw_handle(),
@@ -213,7 +223,7 @@ impl Suspended {
                 .package
                 .verify(&child.process)
                 .map_err(at("verify LPAC token"))?;
-            Ok(child)
+            Ok(())
         }
     }
 
@@ -245,6 +255,9 @@ impl Suspended {
     }
 
     pub fn retire(&self) -> io::Result<()> {
+        if self.retired.get() {
+            return Ok(());
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: the retained Job is private to this command. Test the
         // kernel count rather than inferring tree exit from the leader.
@@ -252,6 +265,7 @@ impl Suspended {
             if TerminateJobObject(self.job.as_raw_handle(), 1) == 0 {
                 return Err(io::Error::last_os_error());
             }
+            self.wait(deadline.saturating_duration_since(Instant::now()))?;
             loop {
                 let mut data = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
                 if QueryInformationJobObject(
@@ -265,6 +279,7 @@ impl Suspended {
                     return Err(io::Error::last_os_error());
                 }
                 if data.ActiveProcesses == 0 {
+                    self.retired.set(true);
                     return Ok(());
                 }
                 if Instant::now() >= deadline {
@@ -278,10 +293,14 @@ impl Suspended {
 
 impl Drop for Suspended {
     fn drop(&mut self) {
+        if self.retired.get() {
+            return;
+        }
         // Even a failed membership check must not strand a suspended child.
         // The job's final handle remains the fallback on abrupt parent death.
         // SAFETY: only the child owned by this object is affected.
         unsafe {
+            TerminateJobObject(self.job.as_raw_handle(), 1);
             if WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT {
                 TerminateProcess(self.process.as_raw_handle(), 1);
                 WaitForSingleObject(self.process.as_raw_handle(), 5000);

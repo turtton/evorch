@@ -1,6 +1,7 @@
 //! Native qualification before enabling isolated agent commands.
 mod process;
 mod profile;
+mod session;
 mod shell;
 mod snapshot;
 mod stage;
@@ -96,6 +97,7 @@ fn launch(stage: &Stage, shell: &Shell, script: &str) -> io::Result<(Suspended, 
     drop(eof);
     let (read, output) = io::pipe()?;
     let child = Suspended::create(stage, shell, script.as_ref(), &input, &output, &output)?;
+    child.verify(stage)?;
     Ok((child, read))
 }
 fn start(stage: &Stage, script: &str) -> (Suspended, io::PipeReader) {

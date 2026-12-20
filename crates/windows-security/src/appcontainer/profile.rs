@@ -91,6 +91,10 @@ impl Profile {
         }
     }
 
+    pub fn defer(mut self) {
+        self.active = false;
+    }
+
     pub fn close(mut self) -> io::Result<()> {
         self.remove()
     }

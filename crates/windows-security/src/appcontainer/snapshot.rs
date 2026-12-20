@@ -207,6 +207,10 @@ impl Project {
         }
     }
 
+    pub fn defer(mut self) {
+        self.area.id = None;
+    }
+
     pub fn close(self) -> io::Result<()> {
         let Self { stage, mut area } = self;
         drop(stage);
