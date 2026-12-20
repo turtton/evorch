@@ -1576,15 +1576,23 @@ fn inherited_descriptors_reach_the_target_at_three_and_four_only() {
     output.read_to_string(&mut text).unwrap();
     assert_eq!(text, "abend\n");
 
-    let (pty_child, master) = rt
-        .spawn_pty(&spec, process_guard::PtySize::default())
+    // The PTY's own output is not a reliable record once the slave hangs up, so the target
+    // reports through a file, as the placement test does.
+    let record = dir.path().join("pty-record");
+    let mut pty_spec = LaunchSpec::new(shell()).unwrap();
+    pty_spec.argv.extend([
+        b"-c".to_vec(),
+        format!("{{ {script}; }} > \"$1\"").into_bytes(),
+        b"sh".to_vec(),
+        record.as_os_str().as_encoded_bytes().to_vec(),
+    ]);
+    // Fresh descriptions: the pipe launch above already read the first ones to their end.
+    pty_spec.fds = vec![open("pty-first", "a"), open("pty-second", "b")];
+    let (mut pty_child, _master) = rt
+        .spawn_pty(&pty_spec, process_guard::PtySize::default())
         .unwrap();
-    let mut reader = master.try_clone_reader().unwrap();
-    let mut pty_text = String::new();
-    reader.read_to_string(&mut pty_text).unwrap();
-    let mut pty_child = pty_child;
     assert!(pty_child.wait().unwrap().success());
-    assert_eq!(pty_text.replace('\r', ""), "abend\n");
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "abend\n");
 
     let mut plain = LaunchSpec::new(shell()).unwrap();
     plain.argv.extend([
