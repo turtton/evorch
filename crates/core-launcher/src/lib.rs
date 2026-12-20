@@ -2,6 +2,8 @@
 //! client: GUI/CLI integration belongs to later PRs. The shared crash budget
 //! (`budget`) gates every cold start.
 pub mod budget;
+#[path = "handoff_diagnostics.rs"]
+pub mod diagnostics;
 #[cfg(target_os = "linux")]
 pub mod handoff;
 #[cfg(unix)]
@@ -279,32 +281,15 @@ impl Launcher {
     async fn probe(&self) -> Result<Probe, LaunchError> {
         let candidates = self.candidates()?;
         for (socket, epoch) in candidates {
-            match validate_socket(&socket) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            }
-            #[cfg(unix)]
-            let transport = match UnixTransport::connect(&socket).await {
-                Ok(t) => t,
-                Err(TransportError::Disconnected) => continue,
-                Err(e) => return Err(LaunchError::Readiness(e.to_string())),
-            };
-            #[cfg(unix)]
-            let peer_pid = transport.peer_pid();
-            #[cfg(windows)]
-            let (transport, peer_pid) = match core_instance::connect_pipe(&socket) {
-                Ok((pipe, pid)) => {
-                    let (read, write) = tokio::io::split(pipe);
-                    (
-                        workbench_client::StreamTransport::new(read, write),
-                        Some(pid),
-                    )
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(231) => {
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
+            let Some((transport, peer_pid)) =
+                open_endpoint(&socket).await.map_err(|err| match err {
+                    diagnostics::connect::ConnectError::Io(err) => LaunchError::Io(err),
+                    diagnostics::connect::ConnectError::Transport(msg) => {
+                        LaunchError::Readiness(msg)
+                    }
+                })?
+            else {
+                continue;
             };
             let client = match WorkbenchClient::connect(transport, self.client.clone()).await {
                 Ok(client) => client,
@@ -541,4 +526,42 @@ pub fn run_offline_helper(
     let mut child = command.spawn()?;
     let _job = windows_security::job::assign(&child)?;
     child.wait()
+}
+
+/// Identical endpoint validation and peer identification for cold starts
+/// and connect-only clients. Never acquires a launch guard.
+async fn open_endpoint(
+    socket: &Path,
+) -> Result<
+    Option<(impl workbench_client::Transport, Option<u32>)>,
+    diagnostics::connect::ConnectError,
+> {
+    match validate_socket(socket) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(unix)]
+    let transport = match UnixTransport::connect(socket).await {
+        Ok(t) => t,
+        Err(TransportError::Disconnected) => return Ok(None),
+        Err(e) => return Err(diagnostics::connect::ConnectError::Transport(e.to_string())),
+    };
+    #[cfg(unix)]
+    let peer_pid = transport.peer_pid();
+    #[cfg(windows)]
+    let (transport, peer_pid) = match core_instance::connect_pipe(socket) {
+        Ok((pipe, pid)) => {
+            let (read, write) = tokio::io::split(pipe);
+            (
+                workbench_client::StreamTransport::new(read, write),
+                Some(pid),
+            )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(231) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some((transport, peer_pid)))
 }

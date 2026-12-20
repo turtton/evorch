@@ -40,6 +40,14 @@ impl<'a> RestartAdmin<'a> {
         self.client.server_hello().has(Capability::SafeRestart)
     }
 
+    pub fn offers_recovery(&self) -> bool {
+        self.offers_restart()
+            || self
+                .client
+                .server_hello()
+                .has(Capability::RecoveryManagement)
+    }
+
     async fn restart_query(&self, query: RestartQuery) -> Result<RestartReply, AdminError> {
         match self
             .client

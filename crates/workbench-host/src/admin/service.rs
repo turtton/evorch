@@ -16,6 +16,7 @@ use std::{
 use storage::admin_audit::*;
 use tokio::sync::{Semaphore, oneshot};
 use workbench_authority::IngressContext;
+mod scope;
 mod stop;
 pub use stop::{CleanStopIngress, StopDelivery, StopTerminalReader};
 use workbench_protocol::{
@@ -229,6 +230,11 @@ impl AdminService {
         action: AdminAction,
     ) -> Result<(), AdminFailure> {
         self.ensure_published()?;
+        if cfg!(windows)
+            && (!context.authority().is_verified_local() || !scope::recovery_action(action))
+        {
+            return Err(unpublished());
+        }
         context.authorize().map(|_| ()).map_err(|reason| {
             self.denials.record(context, action, reason);
             failure(
@@ -260,6 +266,9 @@ impl AdminService {
         intent: AdminIntent,
     ) -> Result<AuthorizedAdminRequest, AdminFailure> {
         self.ensure_published()?;
+        if cfg!(windows) && !scope::recovery_intent(&intent) {
+            return Err(unpublished());
+        }
         if let Some(stop) = stop::intent(&intent) {
             stop::local(&context)?;
             intent.validate().map_err(|_| {
@@ -306,6 +315,9 @@ impl AdminService {
         query: AdminQuery,
     ) -> Result<AuthorizedAdminQuery, AdminFailure> {
         self.ensure_published()?;
+        if cfg!(windows) && !scope::recovery_query(&query) {
+            return Err(unpublished());
+        }
         self.authorize(&context, query.action().ok_or_else(unavailable)?)?;
         Ok(AuthorizedAdminQuery { query, context })
     }
@@ -364,12 +376,12 @@ impl AdminService {
             let _ = tx.send(Ok(AdminAccepted { receipt }));
             return Ok(rx);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         return Err(failure(
             ErrorCode::UnsupportedCapability,
-            "management effects require Linux",
+            "management effects unavailable on this platform",
         ));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let request_slot = self
                 .requests
@@ -728,7 +740,9 @@ impl AdminService {
                                 .ok_or_else(unavailable)?;
                             let row = row
                                 .filter(|r| {
-                                    r.accepted.principal.method == principal.method()
+                                    (!cfg!(windows)
+                                        || scope::recovery_operation(r.accepted.operation))
+                                        && r.accepted.principal.method == principal.method()
                                         && r.accepted.principal.subject == principal.subject()
                                 })
                                 .ok_or_else(|| {

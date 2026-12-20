@@ -3,7 +3,7 @@ mod recovery;
 mod stop;
 use core_launcher::{
     ConnectedCore,
-    handoff::diagnostics::{
+    diagnostics::{
         connect::{Attempt, ConnectTarget, attempt},
         reconnect::{
             ReconnectPolicy, Reconnected, Target, clock_now, reconnect_after_planned_restart,
@@ -140,6 +140,15 @@ impl Flow<'_> {
     }
 
     async fn dispatch(mut self, command: AdminCommand) -> u8 {
+        if !cfg!(target_os = "linux")
+            && !matches!(
+                command,
+                AdminCommand::Quarantine(_) | AdminCommand::Graphs(_)
+            )
+        {
+            self.warn("safe restart and clean stop require Linux");
+            return exit::FAILURE;
+        }
         let client = match self
             .connect(matches!(command, AdminCommand::Stop { .. }))
             .await

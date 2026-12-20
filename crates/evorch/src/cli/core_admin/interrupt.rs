@@ -5,7 +5,7 @@ use super::{
     flow::{AdminEnv, run},
 };
 use crate::cli::core_client::{client_config, exit};
-use core_launcher::handoff::diagnostics::{connect::ConnectTarget, reconnect::ReconnectPolicy};
+use core_launcher::diagnostics::{connect::ConnectTarget, reconnect::ReconnectPolicy};
 use std::io::{BufRead, IsTerminal, Write};
 use workbench_protocol::handshake::LocalSurface;
 
@@ -29,6 +29,9 @@ pub async fn run_process(parsed: Parsed) -> u8 {
         }
     };
     let mut client = client_config(&[]);
+    client
+        .optional_capabilities
+        .push(workbench_protocol::handshake::Capability::RecoveryManagement);
     client.local_surface = Some(LocalSurface::Cli);
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut out = std::io::stdout();

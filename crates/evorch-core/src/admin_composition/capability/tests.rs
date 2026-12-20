@@ -40,11 +40,11 @@ impl AdminFacade for Leaf {
 }
 
 fn offered(hello: &workbench_protocol::handshake::ServerHello) -> bool {
-    hello.capabilities.contains(&Capability::SafeRestart)
+    hello.has(Capability::SafeRestart) || hello.has(Capability::RecoveryManagement)
 }
 
 #[tokio::test]
-async fn publication_needs_the_switch_every_leaf_and_linux() {
+async fn publication_needs_the_switch_every_leaf_and_a_supported_platform() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
     let mut boot = BootstrappedHost::open(BootstrapOptions {
@@ -112,16 +112,12 @@ async fn storage_accessors_do_not_open_management() {
     assert_eq!(*inputs.storage_config(), boot.composition.storage);
     inputs.storage_writer().barrier().unwrap();
     let _shared = inputs.storage_writer().clone();
-    // No finalization handed in: the restart leaf is missing, so nothing opens.
-    #[cfg(target_os = "linux")]
+    // This host uses open(), without a CoreStartupHook. No platform may
+    // publish recovery without diagnostics for the owned graphs leaf.
+    assert!(!boot.admin.management_enabled() && !offered(&backend.hello()));
     assert!(matches!(
         crate::admin_composition::install(&inputs),
-        Publication::Blocked(installed) if !installed.restart
-    ));
-    #[cfg(not(target_os = "linux"))]
-    assert!(matches!(
-        crate::admin_composition::install(&inputs),
-        Publication::Blocked(_)
+        Publication::Blocked(installed) if !installed.owned_graphs
     ));
     assert!(!boot.admin.management_enabled());
     assert!(!offered(&backend.hello()));
@@ -165,7 +161,7 @@ async fn the_advertisement_follows_the_service_switch() {
 /// The real switch publishes exactly when every leaf is registered and the
 /// platform can run the effects; elsewhere it stays refused and unadvertised.
 #[tokio::test]
-async fn the_product_switch_publishes_only_a_complete_linux_composition() {
+async fn the_product_switch_publishes_only_a_complete_supported_composition() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
     let mut boot = BootstrappedHost::open(BootstrapOptions {
@@ -193,7 +189,14 @@ async fn the_product_switch_publishes_only_a_complete_linux_composition() {
         assert!(boot.admin.management_enabled());
         assert!(offered(&backend.hello()));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        assert_eq!(publish(&boot.admin, &backend), Publication::Published);
+        let hello = backend.hello();
+        assert!(hello.has(Capability::RecoveryManagement));
+        assert!(!hello.has(Capability::SafeRestart));
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         assert!(matches!(
             publish(&boot.admin, &backend),

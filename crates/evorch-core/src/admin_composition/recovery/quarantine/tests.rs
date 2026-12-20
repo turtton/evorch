@@ -249,10 +249,10 @@ async fn the_installed_leaf_serves_a_verified_local_client_and_refuses_web_and_a
     );
 
     // The verified local operator's confirmed discard goes through where the
-    // management effects run (Linux); elsewhere the service refuses the effect
+    // recovery effects run; elsewhere the service refuses the effect
     // and the graph stays as it was.
     let accepted = conn.call(&discard("op-discard", &item, epoch)).await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         assert!(matches!(
             accepted.result,
@@ -263,13 +263,13 @@ async fn the_installed_leaf_serves_a_verified_local_client_and_refuses_web_and_a
         assert!(after.discard_complete());
         assert!(after.revision > item.revision);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         assert_eq!(
             error_of(&accepted),
             (
                 ErrorCode::UnsupportedCapability,
-                "management effects require Linux"
+                "management effects unavailable on this platform"
             )
         );
         let after = only_item(&mut conn, "r-after").await;

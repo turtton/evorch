@@ -2,7 +2,7 @@
 //! storage, reader and the one live collector, and registered with the common
 //! admin service. Registering is not publishing: the service refuses every
 //! operation until `capability` publishes a complete composition (the switch is
-//! on, on Linux, with every leaf installed).
+//! on, on a supported platform, with every leaf installed).
 use super::super::Inputs;
 use workbench_host::bootstrap::recovery_disposal::OwnedGraphsFacade;
 

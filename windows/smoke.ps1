@@ -13,6 +13,11 @@ Push-Location $project
 try {
     & "$bin/evorch-gui.exe" --help
     if ($LASTEXITCODE) { throw 'GUI argument parsing failed' }
+    # Recovery commands are connect-only, even for a fresh configuration.
+    & "$bin/evorch.exe" core graphs list --user-config "$root/config"
+    if ($LASTEXITCODE -ne 1 -or @(Get-Process evorch-core -ErrorAction SilentlyContinue | Where-Object Path -EQ "$bin\evorch-core.exe").Count) {
+        throw 'Recovery CLI unexpectedly launched Core'
+    }
     foreach ($iteration in 1..2) {
         $start = [Diagnostics.ProcessStartInfo]::new("$bin/evorch.exe")
         $start.WorkingDirectory = $project.FullName
@@ -48,6 +53,16 @@ try {
         if ($cores.Count -ne 1) { throw 'Expected a single resident Core' }
         if ($iteration -eq 1) { $first = $cores[0].Id }
         elseif ($cores[0].Id -ne $first) { throw 'The second client did not reuse Core' }
+    }
+
+    & "$bin/evorch.exe" core stop --yes --user-config "$root/config"
+    if ($LASTEXITCODE -ne 1 -or !(Get-Process -Id $first -ErrorAction SilentlyContinue)) {
+        throw 'Unsupported clean stop must be refused without changing Core'
+    }
+
+    foreach ($group in 'graphs', 'quarantine') {
+        & "$bin/evorch.exe" core $group list --user-config "$root/config"
+        if ($LASTEXITCODE) { throw "Recovery query failed for $group" }
     }
 
     # Exercise the actual eframe entry point and wait for its first visible

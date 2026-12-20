@@ -1,13 +1,12 @@
 //! Shared management boundary. Leaves implement facades, never their own audit logger.
-// Management effects run on Linux only (`AdminService` refuses them elsewhere), so the code
-// that carries them out is unused on other platforms.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Linux offers full management. Windows shares the recovery operations.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod audit;
 mod bindings;
 mod denial;
 mod io;
 pub use io::AdminReader;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod service;
 pub use audit::{AdminAudit, AuditPort, AuditReceipt, RestartAuditBinding};
 pub use bindings::*;

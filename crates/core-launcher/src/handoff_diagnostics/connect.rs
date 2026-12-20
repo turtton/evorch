@@ -3,9 +3,9 @@
 //! binary to run. The management CLI and a restart in progress use it; the
 //! cold start stays [`crate::Launcher`]'s.
 use crate::ConnectedCore;
-use core_instance::{ConfigIdentity, validate_socket};
+use core_instance::ConfigIdentity;
 use std::{io, path::PathBuf};
-use workbench_client::{ClientConfig, ClientError, TransportError, UnixTransport, WorkbenchClient};
+use workbench_client::{ClientConfig, ClientError, TransportError, WorkbenchClient};
 use workbench_protocol::handshake::CoreState;
 
 #[derive(Debug, Clone)]
@@ -62,17 +62,9 @@ pub async fn attempt(
         candidates.push(target.standard_socket.clone());
     }
     for socket in candidates {
-        match validate_socket(&socket) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        }
-        let transport = match UnixTransport::connect(&socket).await {
-            Ok(t) => t,
-            Err(TransportError::Disconnected) => continue,
-            Err(e) => return Err(ConnectError::Transport(e.to_string())),
+        let Some((transport, peer_pid)) = crate::open_endpoint(&socket).await? else {
+            continue;
         };
-        let peer_pid = transport.peer_pid();
         let connected = match WorkbenchClient::connect(transport, client.clone()).await {
             Ok(connected) => connected,
             // Accepted and gone before the hello answer: an owner on its way out.

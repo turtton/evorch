@@ -1,6 +1,7 @@
 //! Target probing and revalidation. No runtime/storage dependency, target
 //! configuration, production request entry, or capability advertisement.
 use crate::CoreBinary;
+pub use crate::diagnostics;
 use core_instance::{
     Instance,
     handoff::{
@@ -19,8 +20,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-#[path = "handoff_diagnostics.rs"]
-pub mod diagnostics;
 mod supervisor;
 #[path = "handoff_targets.rs"]
 pub mod targets;

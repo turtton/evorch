@@ -20,6 +20,11 @@ Let evorch create its private configuration under
 junctions. GUI and CLI start or reuse the Core for that configuration.
 Exiting the client leaves the Core running.
 
+Use `evorch.exe core graphs list` and `evorch.exe core quarantine list`
+against a running Core. These commands never launch a Core. Use `show ID`
+to inspect an entry before confirming a graph release, resume or quarantine
+discard. Recovery uses the same confirmation and operation journal as Linux.
+
 Live evaluation inspection works on local drive paths when the database
 and its existing SQLite `-wal` and `-shm` files are present. The reader pins
 the files and their parent directories against replacement until it closes.
@@ -89,7 +94,7 @@ cargo build --locked --release -p evorch-renderer --lib
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
 * Linux-specific Claude Agent SDK isolation,
-  automatic update/restart and administrative operations are unavailable.
+  automatic update, safe restart and clean stop are unavailable.
 * Replaying untracked symbolic links requires Developer Mode or the
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling

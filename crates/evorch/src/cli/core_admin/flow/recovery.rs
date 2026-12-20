@@ -30,7 +30,7 @@ const SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl Flow<'_> {
     fn require_management(&mut self, admin: &RestartAdmin<'_>) -> bool {
-        if admin.offers_restart() {
+        if admin.offers_recovery() {
             return true;
         }
         self.warn("this core does not offer recovery management; nothing was sent");
@@ -126,16 +126,20 @@ impl Flow<'_> {
             ),
         };
         self.say(what);
-        let status = match admin.status().await {
-            Ok(status) => status,
-            Err(error) => return self.fail(&error),
+        let epoch = if admin.offers_restart() {
+            match admin.status().await {
+                Ok(status) => status.core_epoch,
+                Err(error) => return self.fail(&error),
+            }
+        } else {
+            client.server_hello().instance_epoch
         };
         let proof = match self.confirmed(yes, question) {
             Ok(proof) => proof,
             Err(code) => return code,
         };
         let op = operation_id();
-        let command = match dispose_graph(&view, action, op.clone(), status.core_epoch, proof) {
+        let command = match dispose_graph(&view, action, op.clone(), epoch, proof) {
             Ok(command) => command,
             Err(error) => return self.refuse(&error),
         };
