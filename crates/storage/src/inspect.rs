@@ -186,6 +186,16 @@ impl Database {
         Self::open_live_read_only_with(path, after_checks)
     }
 
+    #[cfg(not(unix))]
+    fn open_live_read_only_with(_: &Path, _: impl FnOnce()) -> Result<Self, StorageError> {
+        // The read-only VFS depends on POSIX locking and file modes. SQLite's
+        // ordinary read-only connection may create WAL side files.
+        Err(StorageError::OutOfRange(
+            "live read-only inspection requires Unix",
+        ))
+    }
+
+    #[cfg(unix)]
     fn open_live_read_only_with(
         path: &Path,
         after_checks: impl FnOnce(),

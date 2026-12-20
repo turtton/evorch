@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "evorch-windows"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+apply-patch = { path = "../crates/apply-patch" }
+storage = { path = "../crates/storage", features = ["private-history"] }
+sha2 = "0.10"
+agents = { path = "../crates/agents" }
+workbench-protocol = { path = "../crates/workbench-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+
+[dev-dependencies]
+tempfile = "3"

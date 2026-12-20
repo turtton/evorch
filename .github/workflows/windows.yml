@@ -1,0 +1,35 @@
+name: Windows preview
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - windows/**
+      - crates/agents/**
+      - crates/apply-patch/**
+      - crates/storage/**
+      - crates/config/assets/presets/**
+      - crates/evorch/src/cli/run_args.rs
+      - crates/workbench-client/**
+      - crates/workbench-protocol/**
+      - .github/workflows/windows.yml
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: cargo check --locked -p workbench-client --tests
+      - run: cargo test --locked --manifest-path windows/Cargo.toml
+      - run: cargo build --locked --release --manifest-path windows/Cargo.toml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evorch-windows-x64
+          if-no-files-found: error
+          path: |
+            windows/target/release/evorch*.exe
+            windows/README.md
+            LICENSE-*
+            NOTICE
+            THIRD_PARTY_NOTICES.md

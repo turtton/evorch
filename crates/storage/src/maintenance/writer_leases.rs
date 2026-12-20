@@ -11,6 +11,15 @@ use std::{
     time::Duration,
 };
 
+#[cfg(windows)]
+use super::windows_identity::{Identity, entry_identity, open_entry};
+#[cfg(not(windows))]
+use std::fs::{Metadata as Identity, metadata as entry_identity};
+#[cfg(not(windows))]
+fn open_entry(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
 /// Startup only: ten 10ms polls bound contention to 100ms, off the async executor.
 pub const WRITER_LEASE_WAIT: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(10);
@@ -18,7 +27,7 @@ const POLL: Duration = Duration::from_millis(10);
 #[derive(Debug, Clone)]
 pub struct DbWriterLease {
     lock: Arc<File>,
-    identity: Arc<OnceLock<fs::Metadata>>,
+    identity: Arc<OnceLock<Identity>>,
     // The writer keeps root authority through startup failure and final writer join.
     root: Option<Arc<(File, File, PathBuf)>>,
     path: PathBuf,
@@ -41,6 +50,8 @@ fn open(path: &Path) -> Result<File, StorageError> {
             .mode(0o600)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
+    #[cfg(windows)]
+    super::windows_identity::lock_options(&mut options);
     options.open(path).map_err(io)
 }
 fn wait_lock(
@@ -73,7 +84,7 @@ impl DbWriterLease {
     }
     fn from_lock(path: &Path, lock: File) -> Result<Self, StorageError> {
         let identity = Arc::new(OnceLock::new());
-        if let Ok(metadata) = fs::metadata(path) {
+        if let Ok(metadata) = entry_identity(path) {
             let _ = identity.set(metadata);
         }
         let lease = Self {
@@ -87,26 +98,30 @@ impl DbWriterLease {
     }
     pub(crate) fn bind_identity(&self, path: &Path) -> Result<(), StorageError> {
         // Never open the SQLite file ourselves: closing another FD can release its POSIX locks.
-        let _ = self.identity.set(fs::metadata(path).map_err(io)?);
+        let _ = self.identity.set(entry_identity(path).map_err(io)?);
         self.validate(path)
     }
     pub(crate) fn validate(&self, path: &Path) -> Result<(), StorageError> {
         if sibling_path(path, "")? != self.path {
             return Err(invalid("DB writer identity mismatch"));
         }
+        #[cfg(any(unix, windows))]
         if let Some(held) = self.identity.get() {
+            let current = entry_identity(path).map_err(io)?;
             #[cfg(unix)]
-            {
+            let matches = {
                 use std::os::unix::fs::MetadataExt;
-                let current = fs::metadata(path).map_err(io)?;
                 if current.nlink() != 1 {
                     return Err(invalid(
                         "hard-linked database cannot establish unique writer lock identity",
                     ));
                 }
-                if held.dev() != current.dev() || held.ino() != current.ino() {
-                    return Err(invalid("DB writer identity mismatch"));
-                }
+                held.dev() == current.dev() && held.ino() == current.ino()
+            };
+            #[cfg(windows)]
+            let matches = *held == current;
+            if !matches {
+                return Err(invalid("DB writer identity mismatch"));
             }
         }
         same_lease(&self.lock, &sibling_path(path, ".writer-lock")?)
@@ -132,7 +147,7 @@ impl WriterLeases {
             match lock.try_lock() {
                 Ok(()) => Ok(Some(Arc::new((
                     lock,
-                    File::open(root).map_err(io)?,
+                    open_entry(root).map_err(io)?,
                     root.canonicalize().map_err(io)?,
                 )))),
                 Err(fs::TryLockError::WouldBlock) => Ok(None),

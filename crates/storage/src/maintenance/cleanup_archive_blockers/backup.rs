@@ -125,6 +125,7 @@ pub(super) fn ensure_backup(
     let parent = parent_of(&target).to_path_buf();
     let size = source_meta.len();
     require_space(&parent, size.saturating_add(HEADROOM_BYTES))?;
+    #[cfg(unix)]
     let source_parent = parent_of(source);
     #[cfg(unix)]
     {

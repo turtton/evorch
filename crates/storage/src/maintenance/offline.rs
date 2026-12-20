@@ -90,6 +90,8 @@ fn root_lease_file(ownership_root: &Path) -> Result<File, StorageError> {
         fs::set_permissions(ownership_root, fs::Permissions::from_mode(0o700)).map_err(io)?;
     }
     let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    super::windows_identity::lock_options(&mut options);
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
     {
@@ -251,7 +253,16 @@ pub(super) fn same_lease(file: &File, path: &Path) -> Result<(), StorageError> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use super::windows_identity::{entry_identity, identity};
+        let io = |e: std::io::Error| StorageError::Io(e.to_string());
+        if identity(file).map_err(io)? != entry_identity(path).map_err(io)? {
+            return Err(invalid("recovery startup lease identity mismatch"));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, path);
         Err(invalid(
@@ -361,6 +372,8 @@ pub(super) fn sibling_path(path: &Path, suffix: &str) -> Result<PathBuf, Storage
 
 pub(super) fn lease_file(path: &Path) -> Result<File, StorageError> {
     let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    super::windows_identity::lock_options(&mut options);
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
     {
