@@ -142,7 +142,18 @@ impl Guard {
     }
 }
 
+fn expired(now: SystemTime, modified: SystemTime) -> bool {
+    now.duration_since(modified).is_ok_and(|age| age > TTL)
+}
+
 fn collect(base: &File, name: &str, kind: Kind, now: SystemTime) -> io::Result<()> {
+    // CreateDirectory and the first lease are separate operations. Do not
+    // acquire DELETE access while a new root is still being initialized.
+    let modified = relative::private_child_modified(base, Path::new(name), Path::new(MARKER))?;
+    if !expired(now, modified) {
+        return Ok(());
+    }
+    // Authorize from scratch after acquiring exclusive removal handles.
     let root = Removal::open(base, Path::new(name))?;
     verify_private(root.file())?;
     if !root.file().metadata()?.is_dir() {
@@ -152,9 +163,7 @@ fn collect(base: &File, name: &str, kind: Kind, now: SystemTime) -> io::Result<(
     let format: Format = serde_json::from_slice(&read(marker.file())?)?;
     if format.version != 1
         || format.kind != kind
-        || !now
-            .duration_since(marker.file().metadata()?.modified()?)
-            .is_ok_and(|age| age > TTL)
+        || !expired(now, marker.file().metadata()?.modified()?)
     {
         return Ok(());
     }
@@ -205,6 +214,23 @@ mod tests {
     use super::*;
     use crate::ScratchRoot;
     use std::fs;
+
+    #[test]
+    fn a_live_lease_allows_age_probe_but_excludes_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = tmp.path().join("config");
+        let digest = owner_digest(owner.as_os_str().as_encoded_bytes());
+        let root =
+            ScratchRoot::fixed_for_owner_in(tmp.path(), &digest[..8], &digest, &owner).unwrap();
+        root.prepare("thread").unwrap();
+        let base = relative::open_root(tmp.path()).unwrap();
+        let name = Path::new(root.parent().file_name().unwrap());
+        let modified = relative::private_child_modified(&base, name, Path::new(MARKER)).unwrap();
+        let now = modified + TTL;
+        assert!(!expired(now, modified));
+        collect(&base, name.to_str().unwrap(), Kind::Fixed, now).unwrap();
+        assert!(Removal::open(&base, name).is_err());
+    }
 
     #[test]
     fn stop_before_teardown_retains_proof_and_stop_after_proof_finishes() {

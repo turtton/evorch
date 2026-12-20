@@ -179,6 +179,35 @@ pub fn open_directory(root: &File, path: &Path) -> io::Result<File> {
     }
     Ok(dir)
 }
+/// A nonexclusive hint for maintenance scans. Do not authorize deletion
+/// from this timestamp. The directory and file can change during the probe.
+pub fn private_child_modified(
+    base: &File,
+    directory: &Path,
+    name: &Path,
+) -> io::Result<std::time::SystemTime> {
+    let shared = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let dir = open_relative(
+        base,
+        &mut component(directory)?,
+        FILE_TRAVERSE | READ_CONTROL,
+        FILE_DIRECTORY_FILE,
+        FILE_OPEN,
+        shared,
+    )?;
+    super::verify_private(&dir)?;
+    let file = open_relative(
+        &dir,
+        &mut component(name)?,
+        READ_CONTROL,
+        FILE_NON_DIRECTORY_FILE,
+        FILE_OPEN,
+        shared,
+    )?;
+    super::validate_private_file(&file)?;
+    file.metadata()?.modified()
+}
+
 pub fn open_file(root: &File, path: &Path) -> io::Result<File> {
     let parent = open_directory(root, path.parent().ok_or_else(denied)?)?;
     child(
