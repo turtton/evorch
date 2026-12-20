@@ -17,6 +17,9 @@ on:
       - crates/evorch/tests/restart_admin.rs
       - crates/evorch/tests/restart_admin/**
       - crates/evorch/tests/*_e2e.rs
+      - crates/evorch-offline/tests/inspect_e2e.rs
+      - crates/evorch-offline/tests/lane_inspect_e2e.rs
+      - crates/evorch-offline/tests/maintenance_e2e.rs
       - crates/evorch/tests/support/**
       - crates/workbench-client/tests/**
       - '!crates/workbench-client/tests/unix_socket.rs'
@@ -151,6 +154,20 @@ jobs:
               throw "Missing runtime coverage for $case"
             }
           }
+      - name: Check offline CLI inspection, leases and maintenance
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          cargo test --locked --no-fail-fast -p evorch-offline --test inspect_e2e --test lane_inspect_e2e --test maintenance_e2e | Tee-Object -Variable offline
+          if ($LASTEXITCODE) { throw 'Offline CLI tests failed' }
+          foreach ($case in 'inspecting_a_live_wal_reads_its_data_and_leaves_the_database_file_unchanged',
+                             'run_adds_the_lane_section_with_the_marker_the_runtime_serialized',
+                             'an_apply_in_progress_keeps_every_writer_out_until_it_ends',
+                             'a_killed_apply_releases_the_lease_and_leaves_the_database_as_it_was') {
+            if (-not ($offline -match "$case .* ok")) { throw "Missing offline test $case" }
+          }
+          Write-Host "Offline CLI checks including build took $($timer.ElapsedMilliseconds) ms"
   guest:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -190,13 +207,16 @@ jobs:
           name: windows-js-guest
           path: target/wasm32-wasip1/release
       - name: Build desktop binaries and test the JS worker and recovery operations
+        id: desktop
         shell: pwsh
         run: ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery
       - name: Exercise the native workbench, CLI and resident Core
+        if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
         timeout-minutes: 4
         shell: pwsh
         run: ./windows/smoke.ps1 "target/$env:PROFILE" -VerifyDatabase -TestHandoff
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ success() }}
         with:
           name: evorch-windows-x64-${{ env.PROFILE }}
           if-no-files-found: error

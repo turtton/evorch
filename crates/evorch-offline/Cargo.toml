@@ -45,6 +45,9 @@ mock-openai = { path = "../mock-openai" }
 rusqlite = { workspace = true }
 tokio = { workspace = true, features = [
   "macros",
+  "net",
+  "process",
+  "io-util",
   "rt-multi-thread",
   "test-util",
 ] }

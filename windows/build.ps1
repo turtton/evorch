@@ -32,6 +32,11 @@ if ($TestHandoff) {
 }
 cargo build @flags @handoff -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
 if ($LASTEXITCODE) { throw 'Desktop build failed' }
+# The workbench smoke test can still diagnose a fresh desktop when a
+# separate integration test fails. Never select an earlier Cargo output.
+if ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_OUTPUT) {
+    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'desktop_ready=true' -Encoding utf8
+}
 if ($TestWorker -or $TestRecovery) {
     # Use the same private installation layout as smoke.ps1. Hosted runners
     # may grant other users write access to the checkout drive.
@@ -45,45 +50,61 @@ if ($TestWorker -or $TestRecovery) {
     $install = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA "evorch-js-$([guid]::NewGuid())")
     $previousDesktop = $env:EVORCH_TEST_DESKTOP
     $previousWorker = $env:EVORCH_TEST_JS_REQUIRED
+    $failures = @()
     try {
         Copy-Item -Path $worker, $gitWorker -Destination $install.FullName
         Copy-Item -LiteralPath "target/$profileName/search" -Destination $install.FullName -Recurse
         if ($TestWorker) {
-            $test = @($tests | Where-Object { $_.target.name -eq 'windows_js' })
-            if ($test.Count -ne 1) { throw 'Expected one Windows JS test binary' }
-            $harness = Join-Path $install.FullName 'windows_js.exe'
-            Copy-Item $test[0].executable $harness
-            $env:EVORCH_TEST_JS_REQUIRED = "1"
-            $suite = & $harness --list
-            if ($LASTEXITCODE -or !($suite -match 'git::packaged_worker_reports_unstaged_changes: test') -or
-                !($suite -match 'search::packaged_search_uses_only_the_verified_images: test') -or
-                !($suite -match 'verified_worker_runs_without_host_capabilities_and_reaps_on_drop: test')) {
-                throw 'A packaged worker test is missing'
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $test = @($tests | Where-Object { $_.target.name -eq 'windows_js' })
+                if ($test.Count -ne 1) { throw 'Expected one Windows JS test binary' }
+                $harness = Join-Path $install.FullName 'windows_js.exe'
+                Copy-Item $test[0].executable $harness
+                $env:EVORCH_TEST_JS_REQUIRED = "1"
+                $suite = & $harness --list
+                if ($LASTEXITCODE -or !($suite -match 'git::packaged_worker_reports_unstaged_changes: test') -or
+                    !($suite -match 'search::packaged_search_uses_only_the_verified_images: test') -or
+                    !($suite -match 'verified_worker_runs_without_host_capabilities_and_reaps_on_drop: test')) {
+                    throw 'A packaged worker test is missing'
+                }
+                & $harness --nocapture
+                if ($LASTEXITCODE) { throw 'Windows worker tests failed' }
+            } catch {
+                $failures += $_.Exception.Message
+                Write-Warning $_.Exception.Message
+            } finally {
+                Write-Host "Worker tests took $($timer.ElapsedMilliseconds) ms"
             }
-            & $harness --nocapture
-            if ($LASTEXITCODE) { throw 'Windows worker tests failed' }
         }
         if ($TestRecovery) {
-            $test = @($tests | Where-Object { $_.target.name -eq 'quarantine_admin' })
-            if ($test.Count -ne 1) { throw 'Expected one recovery test binary' }
-            foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline') {
-                Copy-Item "target/$profileName/$name.exe" $install.FullName
-            }
-            $env:EVORCH_TEST_DESKTOP = $install.FullName
             $timer = [Diagnostics.Stopwatch]::StartNew()
-            $recovery = $test[0].executable
-            $suite = & $recovery --ignored --list
-            if ($LASTEXITCODE -or !($suite -match 'packaged_agent_reads_the_project_and_reuses_the_prompt_prefix: test') -or
-                !($suite -match 'packaged_worker_edits_source_and_verifies_the_git_patch: test')) {
-                throw 'The packaged agent integration test is missing'
+            try {
+                $test = @($tests | Where-Object { $_.target.name -eq 'quarantine_admin' })
+                if ($test.Count -ne 1) { throw 'Expected one recovery test binary' }
+                foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline') {
+                    Copy-Item "target/$profileName/$name.exe" $install.FullName
+                }
+                $env:EVORCH_TEST_DESKTOP = $install.FullName
+                $recovery = $test[0].executable
+                $suite = & $recovery --ignored --list
+                if ($LASTEXITCODE -or !($suite -match 'packaged_agent_reads_the_project_and_reuses_the_prompt_prefix: test') -or
+                    !($suite -match 'packaged_worker_edits_source_and_verifies_the_git_patch: test')) {
+                    throw 'The packaged agent integration test is missing'
+                }
+                & $recovery --include-ignored --nocapture
+                if ($LASTEXITCODE) { throw 'Windows desktop and recovery tests failed' }
+            } catch {
+                $failures += $_.Exception.Message
+                Write-Warning $_.Exception.Message
+            } finally {
+                Write-Host "Recovery tests took $($timer.ElapsedMilliseconds) ms"
             }
-            & $recovery --include-ignored --nocapture
-            if ($LASTEXITCODE) { throw 'Windows desktop and recovery tests failed' }
-            Write-Host "Packaged agent, recovery and storage scenarios passed in $($timer.ElapsedMilliseconds) ms"
         }
     } finally {
         $env:EVORCH_TEST_DESKTOP = $previousDesktop
         $env:EVORCH_TEST_JS_REQUIRED = $previousWorker
         Remove-Item -LiteralPath $install.FullName -Recurse -Force
     }
+    if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
 }
