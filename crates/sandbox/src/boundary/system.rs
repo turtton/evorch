@@ -8,7 +8,9 @@
 //! a path missing on this machine is left out. The Homebrew prefix joins them
 //! when the macOS backend is enabled (ADR 0052, step 8).
 
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// The Linux system binds, also used on platforms without a backend.
 #[cfg(not(target_os = "macos"))]
