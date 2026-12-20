@@ -53,15 +53,14 @@ concurrency:
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
+# Pull requests and manual releases build on fresh runners. Keep the
+# repository's dependency cache budget for the shared main builds in ci.yml.
 jobs:
   platform:
     runs-on: windows-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 55 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 55 || 35 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
       - run: cargo test --locked -p core-launcher -p workbench-protocol --lib --features core-instance/recovery-test-support -- handoff update_paths lifecycle::update successor
       - run: cargo test --locked -p core-launcher --test windows_successor --features core-instance/recovery-test-support
       - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p core-instance -p renderer-ipc -p workbench-client -p evorch
@@ -103,6 +102,12 @@ jobs:
             foreach ($case in @(
               'verifier_runs_the_bound_program_with_data_only_input_and_reaps_timeouts',
               'isolated_replay_reports_the_whole_clone_and_ignores_replaced_start_ref',
+              'checked_cleanup_can_remove_readonly_git_objects_but_not_aliases',
+              'isolated_status_reports_staged_unstaged_and_untracked_without_mutation',
+              'isolated_git_shell_diff_and_list_match_nearest_repository_without_writes',
+              'status_matches_git_for_unborn_packed_loose_and_detached_heads',
+              'new_literal_output_requires_the_captured_parent_and_an_absent_name',
+              'cancelled_creation_stays_invisible_until_the_single_gate',
               'source_edits_commit_atomically_and_keep_the_eighth_file_checked',
               'reconciliation_holds_all_files_and_reports_mixed_or_unreadable_results',
               'reversible_measurement_matches_git_for_both_object_formats'
@@ -204,9 +209,6 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: windows-js-guest
       - name: Build the isolated QuickJS guest
         run: |
           rustup target add wasm32-wasip1
@@ -224,15 +226,11 @@ jobs:
   windows:
     needs: guest
     runs-on: windows-latest
-    timeout-minutes: 55
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 55 || 35 }}
     env:
       PROFILE: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'debug' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          shared-key: desktop-msvc-${{ env.PROFILE }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: windows-js-guest

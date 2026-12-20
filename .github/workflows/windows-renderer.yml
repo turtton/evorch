@@ -21,6 +21,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Independent of the desktop builds. Only renderer changes require Chromium.
+# Pull requests and manual releases build on fresh runners. Keep the
+# repository's dependency cache budget for the shared main builds in ci.yml.
 jobs:
   renderer:
     runs-on: windows-latest
@@ -30,13 +32,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: . -> target/cef-build
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/cef-win64.tar.bz2
-          key: cef-win64-${{ hashFiles('windows/setup-cef.ps1') }}
       - name: Build and verify two offline CEF generations
         shell: pwsh
         run: |
