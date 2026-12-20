@@ -41,6 +41,7 @@ jobs:
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo check --locked -p workbench-client --tests
       - run: cargo test --locked -p storage --test live_read
+      - run: cargo test --locked -p tools --test windows_shell
   windows:
     runs-on: windows-latest
     timeout-minutes: 55

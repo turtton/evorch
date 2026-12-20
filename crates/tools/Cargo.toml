@@ -64,11 +64,11 @@ tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
+test-socket-dir = { path = "../test-socket-dir" }
 # Normal-exit cleanup for process-wide unit-test shell handle state.
 libc = "0.2"
 
 [dev-dependencies]
-test-socket-dir = { path = "../test-socket-dir" }
 tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
@@ -77,5 +77,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 tokio-rustls = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# Unix-domain control streams of the two test fixture binaries.
+uds_windows = "1.2"
 windows-security = { path = "../windows-security" }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }

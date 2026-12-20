@@ -1,8 +1,11 @@
 //! Deterministic external CLI double: strict upstream protocol and explicit IPC.
 use std::collections::HashSet;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use uds_windows::UnixStream;
 
 fn ready(socket: &str) -> UnixStream {
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -41,6 +44,7 @@ fn main() {
     )
     .unwrap();
     let mode = args[2].as_str();
+    #[cfg(unix)]
     if mode == "launch-policy" {
         // Report what the supervisor let the checker inherit: whether it leads
         // its own session, and where each open descriptor points.

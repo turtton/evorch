@@ -1,12 +1,15 @@
 //! Deterministic local peer. The optional Unix control stream is test-only;
 //! it makes process/read/flush/EOF synchronization independent of wall time.
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::{
     io::{self, BufRead, Read, Write},
-    os::unix::net::UnixStream,
     path::PathBuf,
     process::{Command, Stdio},
 };
+#[cfg(windows)]
+use uds_windows::UnixStream;
 fn main() {
     if run().is_err() {
         eprintln!("MCP fixture protocol mismatch");

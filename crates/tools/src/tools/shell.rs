@@ -215,7 +215,7 @@ struct ShellArgs {
     #[serde(default)]
     action: Option<String>,
     yield_ms: Option<u64>,
-    /// 実行する POSIX シェルコマンド（pipe、redirect、&&、glob をサポート）。
+    /// The platform shell script submitted for execution.
     command: String,
     /// [deprecated] command に空白区切りで追記するシェル構文。command 内への記述を推奨。
     #[serde(default)]
@@ -240,7 +240,7 @@ impl Tool for Shell {
     }
 
     fn description(&self) -> &str {
-        guidance::DESCRIPTION
+        guidance::description()
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -248,7 +248,7 @@ impl Tool for Shell {
             "type": "object",
             "properties": {
                 "action": {"type":"string", "enum":["start", "poll", "stdin", "stop"], "default":"start"},
-                "command": {"type":"string", "minLength":1, "description":"POSIX shell command. Required for start."},
+                "command": {"type":"string", "minLength":1, "description":guidance::COMMAND},
                 "args": {"type":"array", "items":{"type":"string"}, "deprecated":true, "description":"Deprecated shell fragments; put all shell syntax in command."},
                 "interactive": {"type":"boolean", "default":false, "description":"Use a PTY. With yield_ms, retain stdin for later input."},
                 "sandbox_access": {"type":"string", "enum":["isolated", "network", "unsandboxed"], "default":"isolated", "description":guidance::ACCESS_DESCRIPTION},
@@ -469,7 +469,24 @@ impl Shell {
             });
         }
         let command = build_shell_command(&args.command, &args.args);
-        let shell_args = vec!["-c".to_string(), command];
+        // Resolve the dialect before review. Approval, launch and any review
+        // of later stdin must see the same complete script, including args.
+        #[cfg(windows)]
+        let command = {
+            if args.interactive {
+                return Err(ToolError::InvalidArgs {
+                    detail: "interactive agent shell jobs are unavailable on Windows".into(),
+                });
+            }
+            if command.contains('\0') {
+                return Err(ToolError::InvalidArgs {
+                    detail: "the PowerShell command contains a NUL character".into(),
+                });
+            }
+            format!(
+                "# Windows PowerShell -NoProfile -NonInteractive\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{command}"
+            )
+        };
         let root = self
             .default_cwd
             .lock()
@@ -536,7 +553,7 @@ impl Shell {
                     .gate
                     .decide_pinned_execution(
                         ctx,
-                        &shell_args[1],
+                        &command,
                         &args.justification,
                         execution,
                         PinHost {
@@ -561,14 +578,14 @@ impl Shell {
             } else {
                 escalation
                     .gate
-                    .decide_execution(ctx, &shell_args[1], &args.justification, execution)
+                    .decide_execution(ctx, &command, &args.justification, execution)
                     .await
             };
             match decision {
                 EscalationDecision::Approve => {
                     escalated_input = Some(jobs::EscalatedInput {
                         gate: escalation.gate,
-                        command: shell_args[1].clone(),
+                        command: command.clone(),
                         justification: args.justification.clone(),
                         // A stdin continuation is reviewed with the directory it really runs in.
                         cwd: pinned
@@ -603,6 +620,10 @@ impl Shell {
             };
             (wrapped, Some(launch.env))
         } else {
+            #[cfg(unix)]
+            let (program, shell_args) = ("sh".to_string(), vec!["-c".to_string(), command]);
+            #[cfg(windows)]
+            let (program, shell_args) = crate::windows::shell_invocation(command)?;
             #[cfg_attr(
                 dylint_lib = "evorch_lints",
                 allow(
@@ -612,7 +633,7 @@ impl Shell {
             )]
             let wrapped = sandbox
                 .wrap(CommandSpec {
-                    program: "sh".to_string(),
+                    program,
                     args: shell_args,
                     cwd,
                     extra_env: self

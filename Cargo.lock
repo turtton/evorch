@@ -7292,6 +7292,7 @@ dependencies = [
  "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-rust",
+ "uds_windows",
  "url",
  "uuid",
  "windows-security",

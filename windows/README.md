@@ -56,9 +56,16 @@ cargo build --locked --release -p evorch-renderer --lib
 
 ## Current limitations
 
-* Agent commands requiring filesystem and network isolation fail closed.
-  Windows Job Objects manage helper lifetime only. The interactive local
-  terminal runs with the signed-in user's permissions.
+* Agent shell commands default to isolated mode. Isolated, network-only
+  and interactive agent commands fail closed. The sandboxed JavaScript
+  worker is unavailable. Job Objects only manage process lifetime.
+* Explicit host shell requests use Windows PowerShell without a profile.
+  They require a justification and follow the same escalation settings as
+  Linux, including separate decisions for stdin. The default is automatic
+  review. User review prompts for permission, off refuses and yolo skips
+  review. Host commands inherit the Core environment and have the user's
+  file and network access. There is no fallback from isolated to host.
+  The interactive local terminal runs with the signed-in user's permissions.
 * Opening HTML in the system default app requires NTFS zone streams.
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
