@@ -10,6 +10,8 @@ on:
       - crates/windows-security/**
       - crates/renderer-ipc/tests/inherited_channels.rs
       - crates/config/assets/**
+      - crates/runtime/skills/builtin/**
+      - .gitattributes
       - crates/gui/assets/**
       - vendor/egui*/**
       - windows/**

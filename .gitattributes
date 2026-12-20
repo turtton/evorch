@@ -1,0 +1,2 @@
+# Embedded skills have a byte-exact LF fence and form part of the prompt prefix.
+/crates/runtime/skills/builtin/** text eol=lf
