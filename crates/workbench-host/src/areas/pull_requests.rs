@@ -1430,3 +1430,32 @@ mod source_tests {
         assert!(!dropped && view.source.is_none());
     }
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_checks_every_context_selector_and_place_regardless_of_case() {
+    use runtime::pull_requests::environment::gh_context_is_shared;
+    let set = |key: &str, value: &str| [(key.to_owned(), value.to_owned())];
+    let path = set("Path", r"C:\Program Files\Git\cmd;D:\bin");
+    assert!(gh_context_is_shared(&[], &path));
+    for name in [
+        "gH_tOken",
+        "Github_Token",
+        "git_DIR",
+        "Git_Config_Parameters",
+    ] {
+        assert!(!gh_context_is_shared(&set(name, "synthetic"), &[]));
+        assert!(!gh_context_is_shared(&[], &set(name, "synthetic")));
+    }
+    for (name, value) in [
+        ("Path", r"C:\Git;;D:\bin"),
+        ("paTh", r"C:\Git;D:bin"),
+        ("Home", r"\relative"),
+        ("appDATA", "app"),
+        ("LocalAppdata", ""),
+        ("UserProfile", "C:relative"),
+    ] {
+        assert!(!gh_context_is_shared(&[], &set(name, value)));
+        assert!(!gh_context_is_shared(&set(name, r"C:\absolute"), &[]));
+    }
+}

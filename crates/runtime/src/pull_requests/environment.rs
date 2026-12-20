@@ -1,6 +1,7 @@
 //! What the pull request service needs from the rest of the harness: where a thread's
 //! checkouts are, and which thread a run belongs to.
 
+use sandbox::exec::environment::{key_eq, key_starts_with};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -103,8 +104,17 @@ const GIT_CONFIG_PREFIX: &str = "GIT_CONFIG";
 /// configuration directory. A relative or empty place means a different place from directory to
 /// directory, so the core's question (asked from another directory) may not read what the shell
 /// read. Every process has them, so for the shell only an override tells it apart from the core.
-const PLACE_VARIABLES: &[(&str, bool)] =
-    &[("PATH", true), ("HOME", false), ("XDG_CONFIG_HOME", false)];
+const PLACE_VARIABLES: &[(&str, bool)] = &[
+    ("PATH", true),
+    ("HOME", false),
+    ("XDG_CONFIG_HOME", false),
+    #[cfg(windows)]
+    ("USERPROFILE", false),
+    #[cfg(windows)]
+    ("APPDATA", false),
+    #[cfg(windows)]
+    ("LOCALAPPDATA", false),
+];
 
 /// Whether `value` (a list of places when `list`) names only absolute places.
 fn is_absolute_place(value: &str, list: bool) -> bool {
@@ -119,22 +129,23 @@ fn is_absolute_place(value: &str, list: bool) -> bool {
 /// [`GH_CONTEXT_VARIABLES`] and no `GIT_CONFIG*` is set in the core's environment (`process`) or
 /// in the variables the runtime adds to every shell (`shell_environment`), the places in `PATH`,
 /// `HOME` and `XDG_CONFIG_HOME` of the core are all absolute, and the runtime overrides none of
-/// the three for the shell.
+/// these paths for the shell. On Windows this also covers the user profile and app data paths.
 #[must_use]
 pub fn gh_context_is_shared(
     shell_environment: &[(String, String)],
     process: &[(String, String)],
 ) -> bool {
     let picks_the_context = process.iter().chain(shell_environment).any(|(name, _)| {
-        GH_CONTEXT_VARIABLES.contains(&name.as_str()) || name.starts_with(GIT_CONFIG_PREFIX)
+        GH_CONTEXT_VARIABLES.iter().any(|key| key_eq(name, key))
+            || key_starts_with(name.as_ref(), GIT_CONFIG_PREFIX)
     });
     let overridden = shell_environment
         .iter()
-        .any(|(name, _)| PLACE_VARIABLES.iter().any(|(place, _)| place == name));
+        .any(|(name, _)| PLACE_VARIABLES.iter().any(|(place, _)| key_eq(name, place)));
     let relative = process.iter().any(|(name, value)| {
         PLACE_VARIABLES
             .iter()
-            .any(|(place, list)| place == name && !is_absolute_place(value, *list))
+            .any(|(place, list)| key_eq(name, place) && !is_absolute_place(value, *list))
     });
     !picks_the_context && !overridden && !relative
 }
@@ -157,6 +168,19 @@ mod tests {
     // Then: they are the same
     #[test]
     fn a_plain_environment_shares_the_context() {
+        #[cfg(windows)]
+        let process = [
+            ("Home".to_owned(), r"C:\Users\me".to_owned()),
+            (
+                "Path".to_owned(),
+                r"C:\Program Files\Git\cmd;D:\bin".to_owned(),
+            ),
+            (
+                "AppData".to_owned(),
+                r"C:\Users\me\AppData\Roaming".to_owned(),
+            ),
+        ];
+        #[cfg(not(windows))]
         let process = [
             ("HOME".to_owned(), "/home/me".to_owned()),
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),

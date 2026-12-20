@@ -135,11 +135,7 @@ impl SnapshotStore {
     ) -> Result<Output, SnapshotError> {
         let mut command = OwnedCommand::new("git");
         // Inherited GIT_INDEX_FILE/GIT_COMMON_DIR must never redirect writes to user metadata.
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                command.env_remove(name);
-            }
-        }
+        command.remove_inherited_git_environment();
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

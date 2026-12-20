@@ -63,7 +63,7 @@ jobs:
       - run: cargo test --locked -p test-socket-dir --lib
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
-      - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::" "boundary::"
+      - run: cargo test --locked -p sandbox --features keychain --lib -- exec::environment::tests git_environment_is_removed_before_explicit_overrides scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::" "boundary::"
       - run: cargo test --locked -p storage --test live_read --test admin_audit --test owned_graphs_admin
       - name: Verify and stage static FFmpeg for the isolated video checks
         shell: pwsh
@@ -107,7 +107,7 @@ jobs:
           # and the other host checks running after earlier step failures.
           $env:EVORCH_TEST_MCP_SERVER = Join-Path $PWD 'target/debug/mcp-test-server.exe'
           $nativeMcp = 'windows_mcp_uses_the_approved_native_server_and_reaps_it'
-          $hostTests = @('--include-ignored', $nativeMcp, 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
+          $hostTests = @('--include-ignored', $nativeMcp, 'windows_checks_every_context_selector_and_place_regardless_of_case', 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
           $guiExit = 0
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             cargo test --locked --release -p gui --lib -- @gui | Tee-Object -Variable screens

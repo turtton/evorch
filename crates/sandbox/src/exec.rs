@@ -3,6 +3,7 @@
 use std::{env, ffi::OsString, path::PathBuf, process::Command, sync::Arc};
 
 use crate::error::SandboxError;
+pub mod environment;
 mod process;
 pub use process::{ProcessLaunch, ProcessSpec, VideoCommand, VideoProgram};
 
@@ -104,9 +105,7 @@ impl WrappedCommand {
             let path = self
                 .env
                 .iter()
-                .rfind(|(name, _)| {
-                    name == "PATH" || cfg!(windows) && name.eq_ignore_ascii_case("PATH")
-                })
+                .rfind(|(name, _)| environment::key_eq(name, "PATH"))
                 .map(|(_, value)| OsString::from(value))
                 .or_else(|| self.inherit_env.then(|| env::var_os("PATH")).flatten())
                 .unwrap_or_else(|| {
@@ -271,7 +270,10 @@ pub(crate) fn merge_environment(extra_env: Vec<(String, String)>) -> Vec<(String
         .filter_map(|key| env::var(key).ok().map(|value| (key.to_owned(), value)))
         .collect::<Vec<_>>();
     for (key, value) in extra_env {
-        if let Some(existing) = allowed.iter_mut().find(|(name, _)| name == &key) {
+        if let Some(existing) = allowed
+            .iter_mut()
+            .find(|(name, _)| environment::key_eq(name, &key))
+        {
             existing.1 = value;
         } else {
             allowed.push((key, value));

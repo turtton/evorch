@@ -39,11 +39,7 @@ pub struct GitError {
 
 fn clean_command(dir: &Path, program: &str) -> OwnedCommand {
     let mut command = OwnedCommand::new(program);
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
-            command.env_remove(name);
-        }
-    }
+    command.remove_inherited_git_environment();
     command
         .envs(ENV)
         .current_dir(dir)

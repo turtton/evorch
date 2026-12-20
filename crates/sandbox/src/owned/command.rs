@@ -93,6 +93,17 @@ impl OwnedCommand {
         }
         self
     }
+    /// Clear inherited Git settings before supplying the caller's explicit
+    /// overrides. A project reader, snapshot or replay must not inherit a
+    /// Git directory or index selected for an unrelated parent process.
+    pub fn remove_inherited_git_environment(&mut self) -> &mut Self {
+        for (name, _) in std::env::vars_os() {
+            if crate::exec::environment::key_starts_with(&name, "GIT_") {
+                self.env_remove(name);
+            }
+        }
+        self
+    }
     pub fn env_clear(&mut self) -> &mut Self {
         self.inherit_env = false;
         self.command.env_clear();
@@ -401,4 +412,48 @@ impl OwnedCommand {
 
 fn has_nul(value: &OsStr) -> bool {
     value.as_encoded_bytes().contains(&0)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn git_environment_is_removed_before_explicit_overrides() {
+    const STEP: &str = "EVORCH_TEST_GIT_ENV_STEP";
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "--exact",
+        "owned::command::git_environment_is_removed_before_explicit_overrides",
+        "--nocapture",
+    ];
+    let output = match std::env::var(STEP).as_deref() {
+        Ok("launch") => {
+            assert_eq!(std::env::var("GIT_INDEX_FILE").unwrap(), "stale");
+            let mut cmd = OwnedCommand::new(&exe);
+            cmd.args(args)
+                .remove_inherited_git_environment()
+                .env(STEP, "verify")
+                .env("GIT_DIR", "chosen")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd.raw().unwrap().output().unwrap()
+        }
+        Ok("verify") => {
+            assert!(std::env::var_os("GIT_INDEX_FILE").is_none());
+            assert_eq!(std::env::var("GIT_DIR").unwrap(), "chosen");
+            assert_eq!(std::env::var("GITFIXTURE").unwrap(), "preserved");
+            return;
+        }
+        _ => Command::new(exe)
+            .args(args)
+            .env(STEP, "launch")
+            .env("git_Dir", "stale")
+            .env("Git_Index_File", "stale")
+            .env("GITFIXTURE", "preserved")
+            .output()
+            .unwrap(),
+    };
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

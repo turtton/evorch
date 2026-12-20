@@ -115,11 +115,7 @@ impl GitReader {
         let deadline = self.deadline;
         let mut command = OwnedCommand::new("git");
         // Inherited GIT_DIR/GIT_INDEX_FILE must not point the read at another repository.
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                command.env_remove(name);
-            }
-        }
+        command.remove_inherited_git_environment();
         // The user's global config stays readable so its core.excludesFile still
         // hides ignored files; everything that could write, prompt, fetch or run
         // user programs is turned off.
