@@ -295,7 +295,7 @@ pub(super) fn spawn(
             OwnedHandle::from_raw_handle(info.hThread),
         )
     };
-    let group = ProcessGroup::new(Some(process.as_raw_handle()))?;
+    let group = ProcessGroup::assign(std::os::windows::io::AsHandle::as_handle(&process))?;
     Ok((Child(process), group, master))
 }
 

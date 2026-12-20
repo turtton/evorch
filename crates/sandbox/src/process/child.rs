@@ -16,7 +16,7 @@ impl GroupChild {
         #[cfg(unix)]
         let group = ProcessGroup::new(child.id());
         #[cfg(windows)]
-        let group = ProcessGroup::new(child.raw_handle())?;
+        let group = super::assign(&child)?;
         Ok(Self {
             child: Some(child),
             group,

@@ -1,4 +1,6 @@
 //! Shared process lifetime for trusted Windows helpers. Jobs do not isolate files or network.
+mod group;
+pub use group::{Pid, ProcessGroup, has_exited, wait_for_exit};
 use std::{
     io,
     os::windows::{

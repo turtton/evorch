@@ -55,3 +55,33 @@ fn terminating_launcher_stops_helper() {
         }
     }
 }
+
+#[test]
+fn shared_group_retires_every_control_clone_and_keeps_a_stable_wait_handle() {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_security::job::{Pid, ProcessGroup, has_exited};
+    let (reader, _writer) = std::io::pipe().unwrap();
+    assert!(Pid::duplicate(reader.as_handle()).is_err());
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "terminating_launcher_stops_helper"])
+        .env("EVORCH_JOB_TEST", "helper")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_foreground_policy(&mut command);
+    let mut child = command.spawn().unwrap();
+    let group = ProcessGroup::assign(child.as_handle()).unwrap();
+    let leader = group.leader().unwrap();
+    let observer = group.clone();
+    assert_eq!(leader.as_raw_nonzero().get() as u32, child.id());
+    assert!(!has_exited(leader.clone()).unwrap());
+    group.kill_and_release();
+    assert!(observer.leader().is_none());
+    // SAFETY: the child still owns this process handle.
+    assert_eq!(
+        unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) },
+        WAIT_OBJECT_0
+    );
+    assert!(!child.wait().unwrap().success());
+    assert!(has_exited(leader).unwrap());
+}
