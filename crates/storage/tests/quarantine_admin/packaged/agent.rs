@@ -106,6 +106,18 @@ fn verify_wire(
     assert!(first["messages"].to_string().contains(prompt));
     assert!(!first.to_string().contains(marker));
     let tools = first["tools"].as_array().unwrap();
+    #[cfg(windows)]
+    if expected.iter().any(|call| call.name == "shell") {
+        let shell = tools
+            .iter()
+            .find(|spec| spec["function"]["name"] == "shell")
+            .unwrap();
+        let description = shell["function"]["description"].as_str().unwrap();
+        assert!(
+            description.contains("fd -e rs | rg tests -"),
+            "{description}"
+        );
+    }
     let mut results = Vec::new();
     for (pair, call) in requests.windows(2).zip(expected) {
         assert!(
@@ -260,13 +272,27 @@ async fn packaged_agent_reads_the_project_and_reuses_the_prompt_prefix() {
         "reviewer",
         "Inspect the marker file using the isolated shell.",
         &marker,
-        &[Call {
-            id: "call-marker",
-            name: "shell",
-            args: json!({"command":command}),
-        }],
+        &[
+            Call {
+                id: "call-marker",
+                name: "shell",
+                args: json!({"command":command}),
+            },
+            #[cfg(windows)]
+            Call {
+                id: "call-search",
+                name: "shell",
+                args: json!({"command":"rg -n sentinel- marker.txt"}),
+            },
+        ],
     )
     .await;
+    #[cfg(windows)]
+    assert!(
+        results[1].contains("exit_code: 0") && results[1].contains(&format!("1:{marker}")),
+        "search result: {}",
+        results[1]
+    );
     let content = &results[0];
     assert!(
         content.contains("exit_code: 0") && content.contains(&marker),

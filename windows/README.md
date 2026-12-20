@@ -282,6 +282,16 @@ The desktop can run without this add-on.
   At most 4,096 files and 64 MiB qualify per snapshot. Hidden paths, agent
   instructions, build manifests, external directories, thread attachments
   and scratch-only roles stay protected. Use the file tools for other edits.
+* Use the bundled ripgrep and fd to search the selected project.
+  Try `rg -n TODO`, `rg --files -g *.rs` or `fd -e rs | rg tests -`.
+  If the first command is a search, setting `cwd` to a project
+  subdirectory limits the snapshot to that subtree. Use separate flags
+  and literal relative paths. Ripgrep reads ignore rules within the
+  snapshot even without a Git repository. Use `--no-ignore` to include
+  ignored files. fd skips ignore rules by default. For both programs
+  `--hidden` includes hidden entries. External helpers, pattern files,
+  link following and execution options are unavailable. The launcher checks
+  the packaged binaries against the build manifest before they run.
 * For searching, sorting and comparing files, use the system copies of
   `findstr`, `sort` and `fc`. Pass literal arguments and put double quotes
   around a whole argument containing spaces. Expansion, redirection and
@@ -295,7 +305,7 @@ The desktop can run without this add-on.
   directories and attachments cannot supply executables.
 * Pipe output from a project program, `type`, `dir`, `echo` or a supported
   utility through up to three
-  filters. Each filter can be `sort` (no options) or `findstr` (one pattern
+  filters. Each filter can be `sort` (no options), `rg PATTERN -` or `findstr` (one pattern
   and optional `/i`, `/n`, `/l`, `/v`, `/r`, `/x` switches).
   Try `type README.md | findstr /i build | sort` or `dir /b | sort`.
   All stages share a snapshot and a time limit. A pipeline reports

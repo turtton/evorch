@@ -169,10 +169,11 @@ mod isolated {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const COMMANDS: [&str; 3] = [
+    const COMMANDS: [&str; 4] = [
         "type input.txt",
         "findstr isolated input.txt",
         "type input.txt | findstr isolated | sort | findstr /i ISOLATED",
+        "fd -e txt | rg input -",
     ];
     struct Host {
         shell: Shell,
@@ -247,7 +248,7 @@ mod isolated {
             ..Default::default()
         };
         let result = js.execute_with_context(&ctx,json!({
-            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); const line=await tools.shell({command:'findstr isolated input.txt'}); if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text); const pipe=await tools.shell({command:'type input.txt | findstr isolated | sort | findstr /i ISOLATED'}); if (!pipe.ok || pipe.text.trim()!==line.text.trim()) throw new Error(pipe.text); return pipe.text.trim().toUpperCase();",
+            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); const line=await tools.shell({command:'findstr isolated input.txt'}); if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text); const pipe=await tools.shell({command:'type input.txt | findstr isolated | sort | findstr /i ISOLATED'}); if (!pipe.ok || pipe.text.trim()!==line.text.trim()) throw new Error(pipe.text); const search=await tools.shell({command:'fd -e txt | rg input -'}); if (!search.ok || !search.text.includes('input.txt')) throw new Error(search.text); return pipe.text.trim().toUpperCase();",
             "timeout_ms":30000,
         })).await.unwrap();
         assert!(
@@ -257,8 +258,9 @@ mod isolated {
         );
         let stats = ledger.child_stats();
         assert_eq!(host.calls.load(Ordering::SeqCst), COMMANDS.len());
-        assert_eq!(stats.registered, 4);
-        assert_eq!(stats.reaped, 4);
+        // The worker and one Job for each shell invocation, including pipelines.
+        assert_eq!(stats.registered, COMMANDS.len() as u64 + 1);
+        assert_eq!(stats.reaped, stats.registered);
         assert_eq!(stats.unconfirmed, 0);
     }
 }
