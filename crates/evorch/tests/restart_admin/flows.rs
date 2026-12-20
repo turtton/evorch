@@ -32,6 +32,41 @@ fn operation_reads(core: &FakeCore) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn the_last_status_before_a_lost_reply_allows_only_readback_on_the_successor() {
+    let env = env();
+    let a = core(&env, 7);
+    a.state().on_request = OnRequest::RestartBeforeReply;
+    let run = Run::new();
+    let (code, driven) = both(
+        run.drive(&env, request(true, false), &NONE, never()),
+        async {
+            a.wait_for(|s| {
+                s.seen
+                    .iter()
+                    .any(|x| matches!(x.body, RequestBody::Command(_)))
+            })
+            .await;
+            let op = the_operation(&a);
+            a.stop_admitting();
+            let b = core(&env, 8);
+            b.complete_operation(&op, AdminOutcome::Succeeded);
+            (b, op)
+        },
+    )
+    .await;
+    let (b, op) = driven.expect("the scenario completed");
+    assert_eq!(code, 0, "{}", run.err.text());
+    assert!(
+        run.err.text().contains("waiting for its successor"),
+        "{}",
+        run.err.text()
+    );
+    assert_eq!(a.restart_commands().len(), 1);
+    assert!(b.restart_commands().is_empty());
+    assert!(operation_reads(&b).contains(&op));
+}
+
+#[tokio::test]
 async fn a_lost_ack_is_read_back_by_the_same_operation_id_and_never_resent() {
     let env = env();
     let core = core(&env, 7);
@@ -137,6 +172,40 @@ async fn a_planned_restart_is_followed_to_a_new_epoch_from_a_snapshot_not_the_ol
         "{}",
         run.err.text()
     );
+}
+
+#[tokio::test]
+async fn a_successor_without_the_accepted_operation_stops_the_wait_as_unknown() {
+    let env = env();
+    let a = core(&env, 7);
+    let run = Run::new();
+    let (code, driven) = both(
+        run.drive(&env, request(true, false), &NONE, never()),
+        async {
+            a.wait_for(|s| {
+                s.seen
+                    .iter()
+                    .any(|x| matches!(x.body, RequestBody::Command(_)))
+            })
+            .await;
+            let op = the_operation(&a);
+            a.set_phase(RestartPhase::Finalizing);
+            a.wait_for(|s| s.served_status.contains(&RestartPhase::Finalizing))
+                .await;
+            a.stop_by_ref();
+            (core(&env, 8), op)
+        },
+    )
+    .await;
+    let (b, op) = driven.expect("the scenario completed");
+    assert_eq!(code, 1, "{}", run.err.text());
+    assert!(
+        run.err.text().contains("outcome is unknown"),
+        "{}",
+        run.err.text()
+    );
+    assert_eq!(operation_reads(&b), vec![op]);
+    assert!(b.restart_commands().is_empty());
 }
 
 #[tokio::test]
@@ -579,14 +648,14 @@ async fn ctrl_c_ends_the_wait_even_while_the_subscription_is_unanswered() {
     )
     .await;
     assert_eq!(code, 130, "{}", run.err.text());
-    assert!(run.err.text().contains("Nothing was cancelled or stopped"));
-    let commands = a.restart_commands();
     assert!(
-        matches!(
-            commands.as_slice(),
-            [RestartCommand::Request(RestartRequest::Planned(_,))]
-        ),
-        "{commands:?}"
+        run.err
+            .text()
+            .contains("before sending the restart request")
+    );
+    assert!(
+        a.restart_commands().is_empty(),
+        "interrupted before the command"
     );
 }
 

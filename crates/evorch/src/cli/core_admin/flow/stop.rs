@@ -2,6 +2,7 @@ use super::*;
 use workbench_protocol::namespaces::lifecycle::restart::{
     RequestCleanStop, StopFact, StopTerminal,
 };
+use workbench_protocol::wire::InstanceEpoch;
 
 const OBSERVE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 

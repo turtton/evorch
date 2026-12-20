@@ -432,6 +432,11 @@ impl LifecycleDriver {
                         let _ = request.reply.send(Err(std::io::Error::other("web control drain not owned")));
                         continue;
                     }
+                    if let Some((identity, epoch)) = request.restart
+                        && let Err(error) = backend.mark_restarting(&identity, epoch) {
+                        let _ = request.reply.send(Err(error));
+                        continue;
+                    }
                     // No change of the web listener starts once the drain has: the requests
                     // that wait are refused, and later ones too.
                     if let Some(inbox) = web_inbox.as_mut() { inbox.close(); }

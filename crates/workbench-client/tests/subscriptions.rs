@@ -770,3 +770,87 @@ async fn the_synthesized_resync_follows_the_queued_events_once() {
         assert_eq!(sub.end(), Some(SubscriptionEnd::SlowSubscriber));
     }
 }
+
+#[cfg(any(unix, windows))]
+fn restarting(id: &str, at: EventCursor) -> EventEnvelope {
+    let mut status = status();
+    status.state = workbench_protocol::handshake::CoreState::Restarting;
+    event(
+        id,
+        at,
+        UiEvent::Lifecycle(
+            workbench_protocol::namespaces::LifecycleEvent::CoreStatusChanged { status },
+        ),
+    )
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn failed_write_allows_buffered_restart_to_reach_the_reader_before_close() {
+    let (client, mut server) = connected().await;
+    let _sub = subscribe(&client, &mut server, "live", cursor(7, 0)).await;
+    server.hold_writes();
+    let query = tokio::spawn({
+        let client = client.clone();
+        async move { client.query(status_query()).await }
+    });
+    server.write_blocked().await;
+    server.refuse_writes();
+    server.open_writes();
+    tokio::task::yield_now().await;
+    assert!(!query.is_finished());
+    server.event(restarting("live", cursor(7, 1)));
+    server.close();
+    assert_eq!(
+        query.await.unwrap(),
+        Err(ClientError::Transport(TransportError::Disconnected))
+    );
+    // No attempt to consume the subscription, just like a select won by EOF.
+    let observed = client.planned_restart_evidence(None).unwrap();
+    assert_eq!(observed.predecessor_epoch, cursor(7, 0).core_epoch);
+    let mut later = observed.clone();
+    later.observed_at += std::time::Duration::from_secs(5);
+    later.restart_id = Some(RestartId::new("r1").unwrap());
+    let merged = client
+        .planned_restart_evidence(Some(later.clone()))
+        .unwrap();
+    assert_eq!(merged.observed_at, observed.observed_at);
+    assert_eq!(merged.restart_id, later.restart_id);
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn a_failed_write_cannot_wait_forever_for_a_goodbye() {
+    let (client, mut server) = connected().await;
+    let _sub = subscribe(&client, &mut server, "live", cursor(7, 0)).await;
+    server.refuse_writes();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.query(status_query()),
+    )
+    .await;
+    assert_eq!(
+        result.unwrap(),
+        Err(ClientError::Transport(TransportError::Disconnected))
+    );
+    assert!(client.planned_restart_evidence(None).is_none());
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn stale_unknown_or_retracted_restart_events_do_not_authorize_reconnect() {
+    let (client, mut server) = connected().await;
+    let _sub = subscribe(&client, &mut server, "live", cursor(7, 10)).await;
+    server.event(restarting("gone", cursor(7, 11)));
+    server.event(restarting("live", cursor(7, 10)));
+    barrier(&client, &mut server).await;
+    assert!(client.planned_restart_evidence(None).is_none());
+    server.event(restarting("live", cursor(7, 11)));
+    barrier(&client, &mut server).await;
+    assert!(client.planned_restart_evidence(None).is_some());
+    server.event(status_event("live", cursor(7, 12)));
+    server.event(restarting("live", cursor(8, 13)));
+    server.close();
+    client.closed().await;
+    assert!(client.planned_restart_evidence(None).is_none());
+}

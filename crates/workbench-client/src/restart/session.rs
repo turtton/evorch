@@ -134,7 +134,9 @@ impl<'a> RestartAdmin<'a> {
             operation_id: id.clone(),
         });
         match self.client.query(query).await {
-            Ok(QueryReply::Lifecycle(LifecycleReply::OperationStatus(receipt))) => {
+            Ok(QueryReply::Lifecycle(LifecycleReply::OperationStatus(receipt)))
+                if &receipt.operation_id == id =>
+            {
                 Ok(Some(receipt))
             }
             Ok(_) => Err(AdminError::Unexpected("operation status query")),

@@ -362,6 +362,7 @@ async fn queued_mail_during_control_drain_is_released_on_signal() {
     control
         .0
         .send(crate::lifecycle::control::Request {
+            restart: None,
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(120),
             reply,
         })
@@ -443,6 +444,7 @@ async fn paused_database_writer_allows_builder_receipt_drain_and_signal() {
             control
                 .0
                 .send(crate::lifecycle::control::Request {
+                    restart: None,
                     deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(120),
                     reply,
                 })

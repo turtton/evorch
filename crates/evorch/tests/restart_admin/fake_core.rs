@@ -95,6 +95,8 @@ pub enum OnRequest {
     Accept,
     /// Read the request and close the connection without a reply: the ACK is lost.
     DropConnection,
+    /// Emit the armed handoff notice, then EOF before replying to the command.
+    RestartBeforeReply,
     Reject(WorkbenchError),
     /// Read the request and say nothing; the connection stays open.
     Silent,
@@ -695,6 +697,7 @@ fn snapshot_page(
 enum Reaction {
     Reply(ReplyResult),
     Close,
+    Restart(Box<EventEnvelope>),
     Silent,
 }
 
@@ -1055,6 +1058,21 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
             let operation_id = command.operation_id().clone();
             match state.on_request.clone() {
                 OnRequest::DropConnection => Reaction::Close,
+                OnRequest::RestartBeforeReply => {
+                    let mut status = hello(shared).status;
+                    status.state = CoreState::Restarting;
+                    let (_, id) = state
+                        .started
+                        .iter()
+                        .find(|(c, _)| *c == conn)
+                        .expect("subscribed before send");
+                    Reaction::Restart(Box::new(EventEnvelope {
+                        subscription_id: id.clone(),
+                        cursor: cursor(shared.epoch, state.snapshot_sequence + 1),
+                        caused_by_request_id: None,
+                        event: UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { status }),
+                    }))
+                }
                 OnRequest::Silent => Reaction::Silent,
                 OnRequest::Reject(error) => Reaction::Reply(ReplyResult::Error(error)),
                 OnRequest::Accept => {
@@ -1140,6 +1158,10 @@ async fn serve(
                     let request: RequestEnvelope = decode_payload(&payload).expect("a request");
                     match react(&shared, conn, &request) {
                         Reaction::Close => return,
+                        Reaction::Restart(notice) => {
+                            write.write_all(&encode_frame(&ServerFrame::Event(notice), u32::MAX).unwrap()).await.unwrap();
+                            return;
+                        }
                         Reaction::Silent => {}
                         Reaction::Reply(result) => {
                             let frame = ServerFrame::Reply(ReplyEnvelope { request_id: request.request_id, result });

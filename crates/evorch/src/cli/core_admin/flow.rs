@@ -35,7 +35,6 @@ use workbench_protocol::{
     namespaces::lifecycle::{
         AdminId, AdminOperationState, AdminOutcome, AdminReceipt, LifecycleEvent,
     },
-    wire::InstanceEpoch,
 };
 
 use super::super::core_client::exit;
@@ -80,9 +79,19 @@ enum ReadFailed {
 }
 
 type Rebuilt = (WorkbenchClient, Subscription, Option<AdminReceipt>);
+type Readback = (WorkbenchClient, Subscription, AdminReceipt);
 
 fn operation_id() -> AdminId {
     AdminId::new(format!("cli-{}", uuid::Uuid::new_v4())).expect("a uuid is an admin id")
+}
+
+async fn management_subscription(client: &WorkbenchClient) -> Result<Subscription, ClientError> {
+    client
+        .subscribe(workbench_protocol::events::Subscribe {
+            scope: SubscriptionScope::Management,
+            after: None,
+        })
+        .await
 }
 
 fn lost(error: &AdminError) -> bool {
@@ -258,6 +267,24 @@ impl Flow<'_> {
             Ok(proof) => proof,
             Err(code) => return code,
         };
+        // The Core can finish capture and start the handoff before the first
+        // status read, even before we receive the command reply. Register
+        // before the one and only send so its last event has a destination.
+        let subscription = if no_wait {
+            None
+        } else {
+            match tokio::select! {
+                biased;
+                () = &mut self.env.interrupt => {
+                    self.warn("interrupted before sending the restart request");
+                    return exit::INTERRUPTED;
+                }
+                result = management_subscription(&client) => result,
+            } {
+                Ok(subscription) => Some(subscription),
+                Err(error) => return self.fail(&AdminError::Client(error)),
+            }
+        };
         let sent = tokio::select! {
             biased;
             () = &mut self.env.interrupt => {
@@ -267,6 +294,12 @@ impl Flow<'_> {
             sent = admin.send(request_restart(binding, proof)) => sent,
         };
         match sent {
+            Ok(receipt) if receipt.operation_id != op => {
+                self.warn(
+                    "the core replied for another operation; the restart request was not resent",
+                );
+                exit::FAILURE
+            }
             Ok(receipt) => {
                 for line in describe_receipt(&receipt) {
                     self.say(line);
@@ -275,7 +308,7 @@ impl Flow<'_> {
                     self.say("not waiting (--no-wait); follow with `evorch core restart status`");
                     return exit::SUCCESS;
                 }
-                self.follow(client, op, receipt, None).await
+                self.follow(client, op, receipt, subscription).await
             }
             Err(AdminError::Client(ClientError::Transport(TransportError::OutcomeUnknown {
                 request_id,
@@ -283,7 +316,10 @@ impl Flow<'_> {
                 self.warn(format!(
                     "the reply to request {request_id} was lost: the outcome is unknown and the request was not sent again"
                 ));
-                self.settle_unknown(op).await
+                let evidence = subscription
+                    .as_ref()
+                    .and_then(|_| client.planned_restart_evidence(None));
+                self.settle_unknown(op, evidence).await
             }
             Err(error) => {
                 let code = self.fail(&error);
@@ -421,7 +457,7 @@ impl Flow<'_> {
         &mut self,
         op: &AdminId,
         held: Option<EventCursor>,
-    ) -> Result<Rebuilt, u8> {
+    ) -> Result<Readback, u8> {
         enum Settled {
             Interrupted,
             Unreachable,
@@ -454,16 +490,7 @@ impl Flow<'_> {
                 Err(exit::FAILURE)
             }
             Settled::Session(session) => match *session {
-                Ok((client, subscription, Some(receipt))) => {
-                    Ok((client, subscription, Some(receipt)))
-                }
-                Ok((_, _, None)) => {
-                    self.warn(format!(
-                        "the core does not know operation {}: it may not have arrived. Check `evorch core restart status` before asking again",
-                        op.as_str()
-                    ));
-                    Err(exit::FAILURE)
-                }
+                Ok(value) => self.require_readback(op, value),
                 Err(error) => {
                     self.warn(format!(
                         "the core answered but the session could not be rebuilt: {error}"
@@ -474,15 +501,36 @@ impl Flow<'_> {
         }
     }
 
-    async fn settle_unknown(&mut self, op: AdminId) -> u8 {
-        match self.settle_once(&op, None).await {
-            Ok((client, subscription, Some(receipt))) => {
+    /// Never carry a predecessor's pending receipt past a reconnect. Only
+    /// an OperationStatus for the requested id can resume this wait.
+    fn require_readback(
+        &mut self,
+        op: &AdminId,
+        (client, subscription, receipt): Rebuilt,
+    ) -> Result<Readback, u8> {
+        if let Some(receipt) = receipt {
+            return Ok((client, subscription, receipt));
+        }
+        self.warn(format!(
+            "the core does not know operation {}. Its outcome is unknown and the request was not resent. Check `evorch core restart status` before asking again",
+            op.as_str()
+        ));
+        Err(exit::FAILURE)
+    }
+
+    async fn settle_unknown(&mut self, op: AdminId, evidence: Option<PlannedEvidence>) -> u8 {
+        let readback = if evidence.is_some() {
+            self.recover(evidence, &op, None).await
+        } else {
+            self.settle_once(&op, None).await
+        };
+        match readback {
+            Ok((client, subscription, receipt)) => {
                 for line in describe_receipt(&receipt) {
                     self.say(line);
                 }
                 self.follow(client, op, receipt, Some(subscription)).await
             }
-            Ok(_) => exit::FAILURE,
             Err(code) => code,
         }
     }
@@ -519,8 +567,6 @@ impl Flow<'_> {
     async fn wait_change(
         &mut self,
         subscription: &mut Subscription,
-        observer: &mut EvidenceObserver,
-        epoch: InstanceEpoch,
         cursor: &mut Option<EventCursor>,
     ) -> Waited {
         // Blockers can change without a new projected core lifecycle event.
@@ -540,13 +586,12 @@ impl Flow<'_> {
             if event.event.ends_subscription() {
                 return Waited::Resubscribe;
             }
-            match event.event {
-                UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { status }) => {
-                    observer.observe_core(&status, epoch, clock_now());
-                    return Waited::Reread;
-                }
-                UiEvent::Lifecycle(LifecycleEvent::AdminChanged { .. }) => return Waited::Reread,
-                _ => {}
+            // The shared reader tracks status and clears superseded notices.
+            if let UiEvent::Lifecycle(
+                LifecycleEvent::CoreStatusChanged { .. } | LifecycleEvent::AdminChanged { .. },
+            ) = event.event
+            {
+                return Waited::Reread;
             }
         }
     }
@@ -575,25 +620,24 @@ impl Flow<'_> {
                 None => match tokio::select! {
                     biased;
                     () = &mut self.env.interrupt => return self.interrupted(&op),
-                    started = client.subscribe(workbench_protocol::events::Subscribe {
-                        scope: SubscriptionScope::Management,
-                        after: None,
-                    }) => started,
+                    started = management_subscription(&client) => started,
                 } {
                     Ok(subscription) => subscription,
                     Err(error) => {
                         if matches!(error, ClientError::Transport(_)) {
                             match self
-                                .recover(observer.evidence().cloned(), &op, cursor, started_epoch)
+                                .recover(
+                                    client.planned_restart_evidence(observer.evidence().cloned()),
+                                    &op,
+                                    cursor,
+                                )
                                 .await
                             {
                                 Ok((new_client, sub, found)) => {
                                     client = new_client;
                                     pending = Some(sub);
                                     observer = EvidenceObserver::default();
-                                    if let Some(found) = found {
-                                        receipt = found;
-                                    }
+                                    receipt = found;
                                     continue;
                                 }
                                 Err(code) => return code,
@@ -686,10 +730,7 @@ impl Flow<'_> {
                         return exit::FAILURE;
                     }
                 }
-                match self
-                    .wait_change(&mut subscription, &mut observer, epoch, &mut cursor)
-                    .await
-                {
+                match self.wait_change(&mut subscription, &mut cursor).await {
                     Waited::Interrupted => return self.interrupted(&op),
                     Waited::Reread => {}
                     Waited::Resubscribe => break,
@@ -703,16 +744,18 @@ impl Flow<'_> {
                 continue;
             }
             match self
-                .recover(observer.evidence().cloned(), &op, cursor, started_epoch)
+                .recover(
+                    client.planned_restart_evidence(observer.evidence().cloned()),
+                    &op,
+                    cursor,
+                )
                 .await
             {
                 Ok((new_client, sub, found)) => {
                     client = new_client;
                     pending = Some(sub);
                     observer = EvidenceObserver::default();
-                    if let Some(found) = found {
-                        receipt = found;
-                    }
+                    receipt = found;
                 }
                 Err(code) => return code,
             }
@@ -727,8 +770,7 @@ impl Flow<'_> {
         evidence: Option<PlannedEvidence>,
         op: &AdminId,
         held: Option<EventCursor>,
-        _started_epoch: InstanceEpoch,
-    ) -> Result<Rebuilt, u8> {
+    ) -> Result<Readback, u8> {
         let Some(evidence) = evidence else {
             self.warn(format!(
                 "the connection to the core ended and the core had not said a restart was under way, so this is not treated as a planned restart (operation {} was not sent again)",
@@ -769,7 +811,7 @@ impl Flow<'_> {
                     evidence.predecessor_epoch.get(),
                     epoch.get()
                 ));
-                Ok(value)
+                self.require_readback(op, value)
             }
             Ok(Reconnected::Predecessor {
                 value: (_, _, found),
@@ -784,7 +826,7 @@ impl Flow<'_> {
             }
             Err(error) => {
                 self.warn(format!(
-                    "{error}; operation {} was accepted and is not resent. Read it with `evorch core restart status`",
+                    "{error}; operation {} was not resent. Read it with `evorch core restart status`",
                     op.as_str()
                 ));
                 Err(exit::FAILURE)

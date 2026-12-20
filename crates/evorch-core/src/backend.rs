@@ -27,6 +27,7 @@ pub struct HostBackend {
     connections: Arc<workbench_host::connections::ConnectionHooks>,
     hello: ServerHello,
     closing: AtomicBool,
+    restarting: std::sync::OnceLock<InstanceEpoch>,
     unix_clients: AtomicU32,
     web_enabled: AtomicBool,
     management_advertised: AtomicBool,
@@ -98,6 +99,7 @@ impl HostBackend {
             status_reader,
             connections,
             closing: AtomicBool::new(false),
+            restarting: Default::default(),
             unix_clients: AtomicU32::new(0),
             web_enabled: AtomicBool::new(false),
             management_advertised: AtomicBool::new(false),
@@ -127,6 +129,23 @@ impl HostBackend {
             },
         }
     }
+    /// A plain shutdown, a cold startup fence and a planned handoff all close
+    /// admission. Only the armed handoff can announce a successor to clients.
+    pub(crate) fn mark_restarting(&self, identity: &str, epoch: u64) -> std::io::Result<()> {
+        if self.identity() != identity || self.instance_epoch() != epoch {
+            return Err(std::io::Error::other(
+                "restart drain belongs to another core/epoch",
+            ));
+        }
+        self.restarting
+            .set(InstanceEpoch(epoch))
+            .map_err(|_| std::io::Error::other("restart drain already started"))
+    }
+
+    pub(crate) fn restarting_epoch(&self) -> Option<InstanceEpoch> {
+        self.restarting.get().copied()
+    }
+
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
         #[cfg(target_os = "linux")]

@@ -167,3 +167,28 @@ async fn safe_restart_is_offered_only_when_the_core_advertised_it() {
     // The test core advertises what is implemented, which excludes SafeRestart.
     assert!(!RestartAdmin::new(&client).offers_restart());
 }
+
+#[tokio::test]
+async fn a_success_for_another_operation_cannot_settle_this_restart() {
+    let (client, mut server) = connected().await;
+    let asked = tokio::spawn(async move {
+        RestartAdmin::new(&client)
+            .operation(&AdminId::new("ours").unwrap())
+            .await
+    });
+    let request = server.recv_request().await.unwrap();
+    server.reply(
+        &request.request_id,
+        ok(ReplyPayload::Query(QueryReply::Lifecycle(
+            LifecycleReply::OperationStatus(receipt(
+                "theirs",
+                AdminOperationState::Completed,
+                AdminOutcome::Succeeded,
+            )),
+        ))),
+    );
+    assert!(matches!(
+        asked.await.unwrap(),
+        Err(AdminError::Unexpected(_))
+    ));
+}

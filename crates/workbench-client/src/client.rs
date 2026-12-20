@@ -2,6 +2,8 @@
 //! and events, and the rules for what a lost connection means for each request.
 
 use crate::error::{ClientError, TransportError};
+#[cfg(any(unix, windows))]
+use crate::restart::reconnect::{EvidenceObserver, PlannedEvidence};
 use crate::subscription::{
     Queued, Subscription, SubscriptionEnd, SubscriptionEntry, SubscriptionGuard, SubscriptionParts,
 };
@@ -129,6 +131,8 @@ struct State {
     /// Abandoned queries still pending: the ones in `pending` marked `abandoned`.
     abandoned: VecDeque<RequestId>,
     subscriptions: HashMap<SubscriptionId, SubscriptionEntry>,
+    #[cfg(any(unix, windows))]
+    restart: EvidenceObserver,
     closed: Option<TransportError>,
     /// Numbers each registration so a stale owner of a reused id can be told apart.
     next_generation: u64,
@@ -524,7 +528,13 @@ impl Shared {
     fn handle_event(&self, event: EventEnvelope, frame_bytes: usize) {
         let id = event.subscription_id.clone();
         let mut state = self.lock();
-        let Some(entry) = state.subscriptions.get_mut(&id) else {
+        let State {
+            subscriptions,
+            #[cfg(any(unix, windows))]
+            restart,
+            ..
+        } = &mut *state;
+        let Some(entry) = subscriptions.get_mut(&id) else {
             // Raced with an unsubscribe or a subscription that already ended.
             return;
         };
@@ -538,6 +548,25 @@ impl Shared {
                 return;
             }
             CursorDecision::Deliver => {}
+        }
+        // The writer may fail, a queued event may overflow, or the UI may
+        // observe EOF before it polls this subscription. Remember only status
+        // frames accepted on this connection, after cursor and scope checks.
+        #[cfg(any(unix, windows))]
+        if event.cursor.core_epoch == self.hello.instance_epoch
+            && let workbench_protocol::events::UiEvent::Lifecycle(
+                workbench_protocol::namespaces::LifecycleEvent::CoreStatusChanged { status },
+            ) = &event.event
+        {
+            if status.state == workbench_protocol::handshake::CoreState::Restarting {
+                restart.observe_core(
+                    status,
+                    event.cursor.core_epoch,
+                    tokio::time::Instant::now().into_std(),
+                );
+            } else {
+                *restart = EvidenceObserver::default();
+            }
         }
         let ends = event.event.ends_subscription();
         let limit = self.hello.limits.subscription_queue_bytes as usize;
@@ -581,6 +610,18 @@ async fn write_loop<S: FrameSink>(
             continue;
         }
         if let Err(error) = sink.send_frame(&outgoing.frame).await {
+            // A broken write can race the reader of the last buffered events.
+            // Keep their registrations alive for at most the Core's goodbye
+            // window. Send no more frames, including the failed one.
+            #[cfg(any(unix, windows))]
+            if error == TransportError::Disconnected && !shared.lock().subscriptions.is_empty() {
+                let mut connection = shared.connection.subscribe();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    connection.wait_for(|state| matches!(state, ConnectionState::Closed(_))),
+                )
+                .await;
+            }
             shared.close(error);
             return;
         }
@@ -751,6 +792,27 @@ impl WorkbenchClient {
 
     pub fn connection_state(&self) -> ConnectionState {
         self.inner.shared.connection.borrow().clone()
+    }
+
+    /// Merge the status the reader observed (even if EOF won the consumer's
+    /// select) with management evidence. Never move the reconnect deadline
+    /// forward or carry evidence across connections to another epoch.
+    #[cfg(any(unix, windows))]
+    pub fn planned_restart_evidence(
+        &self,
+        observed: Option<PlannedEvidence>,
+    ) -> Option<PlannedEvidence> {
+        let state = self.inner.shared.lock();
+        let observed =
+            observed.filter(|e| e.predecessor_epoch == self.server_hello().instance_epoch);
+        match (observed, state.restart.evidence()) {
+            (Some(mut e), Some(status)) => {
+                e.observed_at = e.observed_at.min(status.observed_at);
+                Some(e)
+            }
+            (None, status) => status.cloned(),
+            (other, None) => other,
+        }
     }
 
     /// Follow connection state changes.

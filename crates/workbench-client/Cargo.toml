@@ -17,7 +17,7 @@ tokio = { workspace = true, features = ["sync", "rt", "io-util", "macros"] }
 
 # tokio's `net` does not build for wasm32-unknown-unknown; the desktop transport is its only user.
 [target.'cfg(any(unix, windows))'.dependencies]
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "time"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 test-socket-dir = { path = "../test-socket-dir" }

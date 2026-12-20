@@ -75,9 +75,9 @@ async fn say_goodbye(
     // Keep the handle outside the delivery deadline: dropping an await cannot
     // cancel a running synchronous operation.
     let mut notice = backend.blocking(Job::Goodbye, move |backend| {
-        ids.iter()
-            .map(|id| backend.projection.shutdown_notice(id))
-            .collect::<Vec<_>>()
+        backend
+            .projection
+            .shutdown_notices(&ids, backend.restarting_epoch())
     });
     let mut joined = false;
     let mut writer_flushed = false;

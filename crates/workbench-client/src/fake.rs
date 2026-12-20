@@ -215,6 +215,11 @@ impl FakeServer {
         self.blocked.recv().await.expect("client is alive");
     }
 
+    /// Refuse further writes while the peer still has buffered events to send.
+    pub fn refuse_writes(&mut self) {
+        self.from_client.close();
+    }
+
     /// Close the connection from the core's side.
     pub fn close(&mut self) {
         self.to_client = None;

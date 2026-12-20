@@ -1201,11 +1201,12 @@ pub async fn serve(
             .then(|| {
                 let epoch = client.server_hello().instance_epoch;
                 let now = core_launcher::handoff::diagnostics::reconnect::clock_now();
-                shared
+                let observed = shared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .features
-                    .planned_restart(epoch, now)
+                    .planned_restart(epoch, now);
+                client.planned_restart_evidence(observed)
             })
             .flatten();
         #[cfg(any(target_os = "linux", windows))]
@@ -1572,7 +1573,9 @@ fn planned_restart_seen(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -
 fn planned_restart_in(client: &WorkbenchClient, state: &Shared) -> bool {
     let epoch = client.server_hello().instance_epoch;
     let now = core_launcher::handoff::diagnostics::reconnect::clock_now();
-    state.features.planned_restart(epoch, now).is_some()
+    client
+        .planned_restart_evidence(state.features.planned_restart(epoch, now))
+        .is_some()
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

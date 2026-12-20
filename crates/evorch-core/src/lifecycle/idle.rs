@@ -156,6 +156,15 @@ async fn no_clients_and_no_work_exit_after_the_idle_grace() {
 
 #[tokio::test]
 async fn an_orderly_shutdown_says_goodbye_on_every_subscription_before_the_connection_closes() {
+    check_goodbye(false).await;
+}
+
+#[tokio::test]
+async fn only_an_armed_restart_announces_the_successor_before_goodbye() {
+    check_goodbye(true).await;
+}
+
+async fn check_goodbye(restarting: bool) {
     use workbench_client::{ClientConfig, UnixTransport, WorkbenchClient};
     use workbench_protocol::{
         events::{CloseReason, Subscribe, SubscriptionScope, UiEvent},
@@ -178,51 +187,68 @@ async fn an_orderly_shutdown_says_goodbye_on_every_subscription_before_the_conne
         }
     });
     let transport = UnixTransport::connect(&socket).await.unwrap();
-    let client = WorkbenchClient::connect(
-        transport,
-        ClientConfig::new(
-            ClientId::new("goodbye").unwrap(),
-            BuildInfo {
-                name: "test".into(),
-                version: "1".into(),
-                revision: None,
-            },
-        ),
-    )
-    .await
-    .unwrap();
+    let mut config = ClientConfig::new(
+        ClientId::new("goodbye").unwrap(),
+        BuildInfo {
+            name: "test".into(),
+            version: "1".into(),
+            revision: None,
+        },
+    );
+    config.local_surface = Some(LocalSurface::Cli);
+    let client = WorkbenchClient::connect(transport, config).await.unwrap();
     let mut subscriptions = Vec::new();
-    for _ in 0..2 {
+    for scope in [SubscriptionScope::All, SubscriptionScope::Management] {
         subscriptions.push(
             client
-                .subscribe(Subscribe {
-                    scope: SubscriptionScope::All,
-                    after: None,
-                })
+                .subscribe(Subscribe { scope, after: None })
                 .await
                 .unwrap(),
         );
+    }
+    let epoch = backend.instance_epoch();
+    assert!(backend.mark_restarting("wrong", epoch).is_err());
+    assert!(
+        backend
+            .mark_restarting(backend.identity(), epoch + 1)
+            .is_err()
+    );
+    if restarting {
+        backend.mark_restarting(backend.identity(), epoch).unwrap();
     }
     shutdown.send(true).unwrap();
     // Each subscription is told, then the stream ends: the goodbye is read
     // before the connection is gone, never instead of it.
     for subscription in &mut subscriptions {
+        let mut announced = false;
         loop {
             let event = tokio::time::timeout(Duration::from_secs(30), subscription.next())
                 .await
                 .expect("the goodbye arrives")
                 .expect("the stream does not end before the goodbye");
             if matches!(
+                &event.event,
+                UiEvent::Lifecycle(workbench_protocol::namespaces::LifecycleEvent::CoreStatusChanged {status})
+                if status.state == CoreState::Restarting
+            ) {
+                assert_eq!(event.cursor.core_epoch.get(), epoch);
+                assert!(!announced);
+                announced = true;
+            }
+            if matches!(
                 event.event,
                 UiEvent::Projection(ProjectionEvent::SubscriptionClosed {
                     reason: CloseReason::CoreShuttingDown
                 })
             ) {
+                assert_eq!(announced, restarting);
                 break;
             }
         }
     }
     serving.await.unwrap().unwrap();
+    client.closed().await;
+    assert_eq!(client.planned_restart_evidence(None).is_some(), restarting);
     host.shutdown().await.unwrap();
 }
 
