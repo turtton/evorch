@@ -95,7 +95,7 @@ pub mod maintenance;
 pub mod mcp;
 pub mod memory;
 pub mod pull_requests;
-#[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod restart;
 pub mod settings;
 pub mod workspace;
@@ -571,8 +571,8 @@ pub trait Feature: Send {
         Vec::new()
     }
 
-    #[cfg(unix)]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     /// The planned restart this feature knows the core is performing, from the
     /// core's own evidence only; `epoch` is the core the connection was to.
     fn planned_restart(
@@ -751,7 +751,7 @@ impl Default for Features {
                 Box::<artifacts::ArtifactsFeature>::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 Box::<browser::BrowserFeature>::default(),
-                #[cfg(unix)]
+                #[cfg(not(target_arch = "wasm32"))]
                 Box::<restart::RestartFeature>::default(),
             ],
         }
@@ -1003,8 +1003,8 @@ impl Features {
 
     /// The planned restart to wait for when the connection ends (see
     /// [`Feature::planned_restart`]).
-    #[cfg(unix)]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub fn planned_restart(
         &self,
         epoch: workbench_protocol::wire::InstanceEpoch,

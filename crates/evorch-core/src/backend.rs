@@ -273,14 +273,7 @@ impl HostBackend {
         let mut hello = self.hello.clone();
         hello.instance_epoch = self.projection.instance_epoch();
         if self.management_published() {
-            if cfg!(windows) {
-                hello.capabilities.push(Capability::RecoveryManagement);
-                if self.status.clean_stop_enabled() {
-                    hello.capabilities.push(Capability::CleanStop);
-                }
-            } else {
-                hello.capabilities.push(Capability::SafeRestart);
-            }
+            hello.capabilities.push(Capability::SafeRestart);
         }
         hello.status = self.transport_status(
             self.projection.cached_status(),
@@ -682,14 +675,7 @@ impl WorkbenchBackend for HostBackend {
     async fn server_hello(&self, context: &IngressContext) -> Result<ServerHello, WorkbenchError> {
         let mut hello = self.hello();
         if !context.authority().is_verified_local() {
-            hello.capabilities.retain(|c| {
-                !matches!(
-                    c,
-                    Capability::SafeRestart
-                        | Capability::RecoveryManagement
-                        | Capability::CleanStop
-                )
-            });
+            hello.capabilities.retain(|c| *c != Capability::SafeRestart);
         }
         Ok(hello)
     }

@@ -219,7 +219,7 @@ impl RestartCoordinator {
         f(state.clean_stop.as_ref())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn host_restart_gate(&self) -> runtime::quiesce::HostRestartGate {
         self.0.gate.clone()
     }
@@ -281,7 +281,7 @@ impl RestartCoordinator {
             }
             let operation = CleanStop::new(accepted, signals);
             self.0.runtime.close_clean_stop_admission();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             state.cancel_resolution();
             for producer in &self.0.producers {
                 producer.close();

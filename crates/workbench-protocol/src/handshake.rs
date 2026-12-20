@@ -179,17 +179,11 @@ pub enum Capability {
     /// Offered only by a cluster core that accepts federation peers.
     #[serde(rename = "federation.v1")]
     Federation,
-    /// Quarantine and owned graphs without a restart transaction.
-    #[serde(rename = "recovery_management.v1")]
-    RecoveryManagement,
-    /// Stop with a durable seal, without offering successor handoff.
-    #[serde(rename = "clean_stop.v1")]
-    CleanStop,
 }
 
 impl Capability {
     /// Every capability this crate can name, in canonical order.
-    pub const ALL: [Capability; 13] = [
+    pub const ALL: [Capability; 11] = [
         Self::Commands,
         Self::Queries,
         Self::SnapshotEvents,
@@ -201,8 +195,6 @@ impl Capability {
         Self::SetupAssistant,
         Self::Conversation,
         Self::Federation,
-        Self::RecoveryManagement,
-        Self::CleanStop,
     ];
 
     /// What a core serving this protocol version offers: the capabilities with an
@@ -235,8 +227,6 @@ impl Capability {
             Self::SetupAssistant => "setup_assistant.v1",
             Self::Conversation => "conversation.v1",
             Self::Federation => "federation.v1",
-            Self::RecoveryManagement => "recovery_management.v1",
-            Self::CleanStop => "clean_stop.v1",
         }
     }
 

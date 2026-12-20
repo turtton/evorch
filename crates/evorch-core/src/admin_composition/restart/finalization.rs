@@ -6,7 +6,7 @@ use crate::{
     },
     restart::{FinalizationEnvironment, RestartCoordinator, RestartId, public::FinalizationOwner},
 };
-use core_launcher::handoff::{CurrentElf, targets::CaptureCheckedTarget};
+use core_launcher::handoff::{CurrentImage, targets::CaptureCheckedTarget};
 use std::{io, sync::Arc};
 use storage::recovery::restart::{
     RestartMetadata, RestartMutation, RestartPhase, RestartTransaction,
@@ -63,7 +63,7 @@ impl ProductFinalizationOwner {
     fn prepare(
         &self,
         id: RestartId,
-        current: &CurrentElf,
+        current: &CurrentImage,
         target: &CaptureCheckedTarget,
     ) -> Result<RestartTransaction, AdminFailure> {
         current.revalidate().map_err(|_| unavailable())?;
@@ -110,7 +110,7 @@ impl FinalizationOwner for ProductFinalizationOwner {
         &self,
         core: RestartCoordinator,
         id: RestartId,
-        current: Arc<CurrentElf>,
+        current: Arc<CurrentImage>,
         target: CaptureCheckedTarget,
     ) -> AdminContinuation {
         // Claim before metadata, writer jobs or readback. A second caller cannot

@@ -1,5 +1,5 @@
 use super::*;
-use core_launcher::handoff::{CurrentElf, targets::CaptureCheckedTarget};
+use core_launcher::handoff::{CurrentImage, targets::CaptureCheckedTarget};
 use sha2::{Digest, Sha256};
 use storage::recovery::restart::RestartMetadata;
 use workbench_host::bootstrap::planned_exit::RestartTransactionGuard;
@@ -7,7 +7,7 @@ use workbench_host::bootstrap::planned_exit::RestartTransactionGuard;
 /// Consumes only the result of the reversible pre-capture child reprobe.
 /// No transaction, target or exec capability is returned to a waiter.
 pub struct FinalizationTarget {
-    current: Arc<CurrentElf>,
+    current: Arc<CurrentImage>,
     environment: Option<FinalizationEnvironment>,
     checked: CaptureCheckedTarget,
     #[cfg(test)]
@@ -16,7 +16,7 @@ pub struct FinalizationTarget {
     pub(crate) after: Option<Arc<dyn Fn(ExitStage) + Send + Sync>>,
 }
 impl FinalizationTarget {
-    pub fn new(current: Arc<CurrentElf>, checked: CaptureCheckedTarget) -> Self {
+    pub fn new(current: Arc<CurrentImage>, checked: CaptureCheckedTarget) -> Self {
         Self {
             current,
             checked,

@@ -22,6 +22,7 @@ pub(super) struct CommandPlan {
     pub(super) budget: Duration,
     preparation_timeout: Duration,
 }
+#[cfg(target_os = "linux")]
 pub(super) struct UpdatePlan {
     pub(super) argv: Vec<String>,
     pub(super) gui_suffix: PathBuf,
@@ -44,7 +45,7 @@ struct Catalog {
 /// Listing reads local config only: neither ELF hash nor probe is performed.
 pub struct LocalTargets {
     directory: PathBuf,
-    pub(super) current: Arc<core_launcher::handoff::CurrentElf>,
+    pub(super) current: Arc<core_launcher::handoff::CurrentImage>,
     requirements: Requirements,
     pub(super) limits: ProbeLimits,
     catalog: Mutex<Catalog>,
@@ -52,7 +53,7 @@ pub struct LocalTargets {
 impl LocalTargets {
     pub fn new(
         directory: PathBuf,
-        current: Arc<core_launcher::handoff::CurrentElf>,
+        current: Arc<core_launcher::handoff::CurrentImage>,
         requirements: Requirements,
         limits: ProbeLimits,
     ) -> Self {
@@ -76,6 +77,13 @@ impl LocalTargets {
     fn reload_sync(&self) -> Result<(config::RestartConfig, Revision), AdminFailure> {
         let settings =
             config::Config::load_restart_settings(&self.directory).map_err(|_| invalid())?;
+        // Until a Windows resolver can validate alternate installations,
+        // the same immutable catalog drives listing and every later check.
+        #[cfg(windows)]
+        let settings = config::RestartConfig {
+            targets: Default::default(),
+            ..settings
+        };
         let mut catalog = self.catalog.lock().unwrap();
         if catalog.settings.as_ref() != Some(&settings) {
             catalog.revision = Revision(catalog.revision.get().checked_add(1).ok_or_else(failed)?);
@@ -84,6 +92,7 @@ impl LocalTargets {
         Ok((settings, catalog.revision))
     }
     /// Every call reads the file again: a target saved after the core started is usable at once.
+    #[cfg(target_os = "linux")]
     pub(super) async fn update_targets(self: &Arc<Self>) -> Result<Vec<String>, AdminFailure> {
         let (settings, _) = self.reload().await?;
         Ok(settings
@@ -93,6 +102,7 @@ impl LocalTargets {
             .map(|(name, _)| name.clone())
             .collect())
     }
+    #[cfg(target_os = "linux")]
     pub(super) async fn update_target(
         self: &Arc<Self>,
         id: &str,
@@ -114,12 +124,15 @@ impl LocalTargets {
             _ => None,
         })
     }
+    #[cfg(target_os = "linux")]
     pub(super) fn directory(&self) -> &Path {
         &self.directory
     }
+    #[cfg(target_os = "linux")]
     pub(super) fn running_schema(&self) -> u32 {
         self.requirements.storage_schema
     }
+    #[cfg(target_os = "linux")]
     pub(super) fn platform(&self) -> &str {
         &self.requirements.platform
     }

@@ -326,6 +326,11 @@ pub fn bind_private_socket(path: &Path) -> io::Result<PipeListener> {
 }
 
 impl PipeListener {
+    /// The private name originally bound with first_pipe_instance.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub async fn accept(&mut self) -> io::Result<NamedPipeServer> {
         loop {
             let connection = self.server.connect().await;

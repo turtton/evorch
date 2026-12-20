@@ -1,6 +1,5 @@
 {
   "approvals.v1": "approvals.v1",
-  "clean_stop.v1": "clean_stop.v1",
   "commands.v1": "commands.v1",
   "committed_bodies.v1": "committed_bodies.v1",
   "conversation.v1": "conversation.v1",
@@ -8,7 +7,6 @@
   "input_receipts.v1": "input_receipts.v1",
   "queries.v1": "queries.v1",
   "questions.v1": "questions.v1",
-  "recovery_management.v1": "recovery_management.v1",
   "safe_restart.v1": "safe_restart.v1",
   "setup_assistant.v1": "setup_assistant.v1",
   "snapshot_events.v1": "snapshot_events.v1"

@@ -77,13 +77,6 @@ pub struct HostStatusProbe {
     restart_gate: crate::bootstrap::restart::HostRestartGate,
 }
 impl HostStatusProbe {
-    pub fn clean_stop_enabled(&self) -> bool {
-        self.admin
-            .lock()
-            .unwrap()
-            .upgrade()
-            .is_some_and(|admin| admin.clean_stop_enabled())
-    }
     pub fn management_enabled(&self) -> bool {
         self.admin
             .lock()

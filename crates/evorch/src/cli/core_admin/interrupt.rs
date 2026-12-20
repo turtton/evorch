@@ -29,12 +29,6 @@ pub async fn run_process(parsed: Parsed) -> u8 {
         }
     };
     let mut client = client_config(&[]);
-    client
-        .optional_capabilities
-        .push(workbench_protocol::handshake::Capability::RecoveryManagement);
-    client
-        .optional_capabilities
-        .push(workbench_protocol::handshake::Capability::CleanStop);
     client.local_surface = Some(LocalSurface::Cli);
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut out = std::io::stdout();

@@ -41,8 +41,6 @@ impl AdminFacade for Leaf {
 
 fn offered(hello: &workbench_protocol::handshake::ServerHello) -> bool {
     hello.has(Capability::SafeRestart)
-        || hello.has(Capability::RecoveryManagement)
-        || hello.has(Capability::CleanStop)
 }
 
 #[tokio::test]
@@ -185,19 +183,11 @@ async fn the_product_switch_publishes_only_a_complete_supported_composition() {
     assert!(!offered(&backend.hello()));
     boot.admin.install_owned_graphs(Arc::new(Leaf));
     assert!(boot.admin.installed_facades().all());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         assert_eq!(publish(&boot.admin, &backend), Publication::Published);
         assert!(boot.admin.management_enabled());
         assert!(offered(&backend.hello()));
-    }
-    #[cfg(windows)]
-    {
-        assert_eq!(publish(&boot.admin, &backend), Publication::Published);
-        let hello = backend.hello();
-        assert!(hello.has(Capability::RecoveryManagement));
-        assert!(!hello.has(Capability::SafeRestart));
-        assert!(!hello.has(Capability::CleanStop));
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

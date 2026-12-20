@@ -2,7 +2,7 @@
 //! the continuation BEFORE delivery, never on the host-owning loop.
 use super::product_exit::ProductExitContext;
 use crate::restart::{FinalizationEnvironment, FinalizationTarget, RestartCoordinator, RestartId};
-use core_launcher::handoff::{CurrentElf, targets::CaptureCheckedTarget};
+use core_launcher::handoff::{CurrentImage, targets::CaptureCheckedTarget};
 use std::{
     io,
     sync::{Arc, Mutex},
@@ -44,7 +44,7 @@ pub struct FinalizationPermit {
 pub(super) struct PreparedFinalization {
     id: RestartId,
     tx: RestartTransaction,
-    current: Arc<CurrentElf>,
+    current: Arc<CurrentImage>,
     checked: CaptureCheckedTarget,
     reply: oneshot::Sender<Result<(), FinalizationError>>,
 }
@@ -112,7 +112,7 @@ impl FinalizationPermit {
     pub async fn start(
         self,
         tx: RestartTransaction,
-        current: Arc<CurrentElf>,
+        current: Arc<CurrentImage>,
         checked: CaptureCheckedTarget,
     ) -> Result<AdminExecutionOutcome, FinalizationError> {
         let (reply, receipt) = oneshot::channel();

@@ -33,7 +33,7 @@ pub(super) struct ForcePhase {
 impl ForcePhase {
     pub(super) fn new(policy: PreparationPolicy) -> Self {
         Self {
-            enabled: cfg!(target_os = "linux") && policy.interrupt_on_timeout,
+            enabled: cfg!(any(target_os = "linux", windows)) && policy.interrupt_on_timeout,
             deadline: None,
         }
     }

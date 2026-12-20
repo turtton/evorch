@@ -19,7 +19,7 @@ mod find;
 mod follow_end;
 mod reminders;
 mod reread;
-#[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod restart;
 mod side_panes;
 mod tab_close;
@@ -566,7 +566,6 @@ pub fn client_config() -> ClientConfig {
             revision: None,
         },
     );
-    config.optional_capabilities.push(Capability::CleanStop);
     config.local_surface = Some(LocalSurface::Desktop);
     config.required_capabilities = vec![
         Capability::Commands,
@@ -2337,10 +2336,7 @@ impl CoreClientScreen {
             }
             pass.render_overlays(ui.ctx());
             if !minimized {
-                let available = pass.is_available(features::FeatureId::Restart)
-                    || (s.connected
-                        && !syncing_now
-                        && s.capabilities.contains(&Capability::CleanStop));
+                let available = pass.is_available(features::FeatureId::Restart);
                 let restart_busy = pass.restart_in_flight();
                 #[cfg(unix)]
                 let update_busy = s.update.busy();
@@ -3050,14 +3046,7 @@ fn apply_effect(
             shell::Effect::ThemeSettings => {}
             shell::Effect::CoreLifecycle
             | shell::Effect::Settings(features::settings::SettingsIntent::RestartCore) => {
-                let tab = if shared.capabilities.contains(&Capability::CleanStop)
-                    && !shared.capabilities.contains(&Capability::SafeRestart)
-                {
-                    clean_stop::Tab::Stop
-                } else {
-                    clean_stop::Tab::Restart
-                };
-                shared.clean_stop.open(tab);
+                shared.clean_stop.open(clean_stop::Tab::Restart);
             }
             // Model Settings is the settings feature's own overlay: no tab is created or selected.
             shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {

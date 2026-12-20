@@ -16,7 +16,6 @@ use std::{
 use storage::admin_audit::*;
 use tokio::sync::{Semaphore, oneshot};
 use workbench_authority::IngressContext;
-mod scope;
 mod stop;
 pub use stop::{CleanStopIngress, StopDelivery, StopTerminalReader};
 use workbench_protocol::{
@@ -230,9 +229,7 @@ impl AdminService {
         action: AdminAction,
     ) -> Result<(), AdminFailure> {
         self.ensure_published()?;
-        if cfg!(windows)
-            && (!context.authority().is_verified_local() || !scope::recovery_action(action))
-        {
+        if cfg!(windows) && !context.authority().is_verified_local() {
             return Err(unpublished());
         }
         context.authorize().map(|_| ()).map_err(|reason| {
@@ -267,9 +264,6 @@ impl AdminService {
     ) -> Result<AuthorizedAdminRequest, AdminFailure> {
         self.ensure_published()?;
         if let Some(stop) = stop::intent(&intent) {
-            if cfg!(windows) && !self.clean_stop_enabled() {
-                return Err(unpublished());
-            }
             stop::local(&context)?;
             intent.validate().map_err(|_| {
                 failure(
@@ -281,11 +275,6 @@ impl AdminService {
                 return Err(conflict());
             }
             return Ok(AuthorizedAdminRequest { intent, context });
-        }
-        // Only a verified clean stop reaches the dedicated stop mailbox.
-        // The remaining restart intents still require full restart support.
-        if cfg!(windows) && !scope::recovery_intent(&intent) {
-            return Err(unpublished());
         }
         self.authorize(&context, intent.action())?;
         intent.validate().map_err(|_| {
@@ -320,7 +309,7 @@ impl AdminService {
         query: AdminQuery,
     ) -> Result<AuthorizedAdminQuery, AdminFailure> {
         self.ensure_published()?;
-        if cfg!(windows) && !scope::recovery_query(&query) {
+        if cfg!(windows) && matches!(query, AdminQuery::Update(_)) {
             return Err(unpublished());
         }
         self.authorize(&context, query.action().ok_or_else(unavailable)?)?;
@@ -745,9 +734,7 @@ impl AdminService {
                                 .ok_or_else(unavailable)?;
                             let row = row
                                 .filter(|r| {
-                                    (!cfg!(windows)
-                                        || scope::recovery_operation(r.accepted.operation))
-                                        && r.accepted.principal.method == principal.method()
+                                    r.accepted.principal.method == principal.method()
                                         && r.accepted.principal.subject == principal.subject()
                                 })
                                 .ok_or_else(|| {

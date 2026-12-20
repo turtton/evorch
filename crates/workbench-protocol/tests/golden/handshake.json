@@ -12,9 +12,7 @@
         "safe_restart.v1",
         "setup_assistant.v1",
         "conversation.v1",
-        "federation.v1",
-        "recovery_management.v1",
-        "clean_stop.v1"
+        "federation.v1"
       ],
       "core": "core-abc",
       "instance_epoch": "7",

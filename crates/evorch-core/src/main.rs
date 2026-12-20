@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 use workbench_host::bootstrap::{BootstrapError, BootstrapOptions, BootstrappedHost};
 
 mod args;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod planned_entry;
 fn main() -> std::process::ExitCode {
     let result = run();
@@ -72,16 +72,8 @@ fn run() -> Result<(), BootstrapError> {
         if args.mode != args::Mode::Serve || args.launch_fd.is_some() {
             return Err("invalid planned handoff mode".into());
         }
-        #[cfg(windows)]
-        {
-            drop(inherited);
-            return Err("planned successor activation is unavailable".into());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            evorch_core::logging::init();
-            return planned_entry::run(args, mask, inherited);
-        }
+        evorch_core::logging::init();
+        return planned_entry::run(args, mask, inherited);
     }
     if args.mode == args::Mode::Help {
         args::write_read_only(
@@ -188,7 +180,7 @@ async fn serve(
     evorch_core::logging::start();
     evorch_core::malloc_trim::spawn_periodic();
     let instance = Arc::new(Instance::acquire_default(&launch)?);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let options =
         evorch_core::lifecycle::product_exit::ProductOptions::new(config_dir.clone(), web);
     // Same owner registry as the unchanged GUI (ADR 0045).
@@ -221,7 +213,7 @@ async fn serve(
     let mut lifecycle = LifecycleDriver::new(&host);
     #[cfg(any(target_os = "linux", windows))]
     lifecycle.set_shutdown_watchdog(observer)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let exit = evorch_core::lifecycle::product_exit::ProductExitContext::new(
         instance.clone(),
         mask,
@@ -229,11 +221,6 @@ async fn serve(
         lifecycle.control_drain(),
         options,
     );
-    #[cfg(windows)]
-    let exit = {
-        let _mask = mask;
-        evorch_core::lifecycle::product_exit::ProductExitContext::new(instance.clone())
-    };
     // The lifecycle loop owns the server from here on and follows a changed [web]. `--web` stays on
     // whatever the settings say; a listener that cannot start only stops a core started with it.
     let (web_access, web_inbox) = WebAccess::new(web);
@@ -247,14 +234,9 @@ async fn serve(
             return Err(e.into());
         }
     };
-    let bound = instance.bind();
-    #[cfg(windows)]
-    let bound = bound.map(tokio::sync::Mutex::new);
-    #[cfg(unix)]
-    let bound = bound.and_then(|l| {
-        l.set_nonblocking(true)?;
-        tokio::net::UnixListener::from_std(l)
-    });
+    let bound = instance
+        .bind()
+        .and_then(evorch_core::lifecycle::local_listener);
     let listener = match bound {
         Ok(l) => l,
         Err(e) => {
@@ -295,12 +277,10 @@ async fn serve(
     }
     lifecycle.attach_web(web_inbox, web_access);
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let inputs = inputs
         .with_finalization(lifecycle.finalization(), &exit)
         .with_stop(lifecycle.stop_handle());
-    #[cfg(windows)]
-    let inputs = inputs.with_stop(lifecycle.stop_handle());
     evorch_core::admin_composition::install(&inputs);
     #[cfg(any(target_os = "linux", windows))]
     backend.finish_cold_startup();

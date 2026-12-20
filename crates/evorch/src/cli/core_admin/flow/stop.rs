@@ -8,14 +8,14 @@ const OBSERVE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 impl Flow<'_> {
     pub(super) async fn stop(&mut self, client: &WorkbenchClient, yes: bool) -> u8 {
         let admin = RestartAdmin::new(client);
-        if !admin.offers_clean_stop() {
+        if !admin.offers_restart() {
             self.warn("This core does not offer clean-stop management.");
             return exit::FAILURE;
         }
         let epoch = tokio::select! {
             _ = self.env.interrupt.as_mut() => return exit::INTERRUPTED,
-            result = admin.clean_stop_epoch() => match result {
-                Ok(epoch) => epoch,
+            status = admin.status() => match status {
+                Ok(status) => status.core_epoch,
                 Err(error) => return self.fail(&error),
             },
         };
@@ -239,19 +239,6 @@ mod tests {
     }
 
     async fn run_case(terminal: bool, yes: bool, approvals: usize, end: End, expected_code: u8) {
-        for capability in [Capability::SafeRestart, Capability::CleanStop] {
-            run_with_offer(terminal, yes, approvals, end, expected_code, capability).await;
-        }
-    }
-
-    async fn run_with_offer(
-        terminal: bool,
-        yes: bool,
-        approvals: usize,
-        end: End,
-        expected_code: u8,
-        capability: Capability,
-    ) {
         let (transport, mut server) = FakeTransport::pair();
         let build = BuildInfo {
             name: "fake".into(),
@@ -260,14 +247,14 @@ mod tests {
         };
         let hello = ServerHello {
             protocol_version: ProtocolVersion::CURRENT,
-            capabilities: vec![Capability::Commands, Capability::Queries, capability],
+            capabilities: vec![
+                Capability::Commands,
+                Capability::Queries,
+                Capability::SafeRestart,
+            ],
             server_build: build.clone(),
             core: CoreIdentity::new("fake-core").unwrap(),
-            instance_epoch: if capability == Capability::CleanStop {
-                EPOCH
-            } else {
-                InstanceEpoch(33)
-            },
+            instance_epoch: InstanceEpoch(33),
             limits: WireLimits::default(),
             status: CoreStatus {
                 state: CoreState::Ready,
@@ -275,10 +262,11 @@ mod tests {
                 running: ActivityCounts::default(),
             },
         };
-        let mut config = ClientConfig::new(ClientId::new("cli").unwrap(), build);
-        config.optional_capabilities.push(Capability::CleanStop);
         let (client, _) = tokio::join!(
-            WorkbenchClient::connect(transport, config),
+            WorkbenchClient::connect(
+                transport,
+                ClientConfig::new(ClientId::new("cli").unwrap(), build)
+            ),
             server.handshake(&hello),
         );
         let client = client.unwrap();
@@ -315,34 +303,32 @@ mod tests {
             code
         };
         let scenario = async {
-            if capability == Capability::SafeRestart {
-                let status = server.recv_request().await.unwrap();
-                assert!(matches!(status.body, RequestBody::Query(_)));
-                server.reply(
-                    &status.request_id,
-                    ReplyResult::Success(ReplyPayload::Query(QueryReply::Lifecycle(
-                        LifecycleReply::Restart(RestartReply::Status(Box::new(
-                            RestartManagementStatus {
-                                core_epoch: EPOCH,
-                                audit: Default::default(),
-                                status: RestartStatus {
-                                    restart_id: None,
-                                    phase: RestartPhase::Running,
-                                    revision: 0,
-                                    blockers: vec![],
-                                    blocker_total: 0,
-                                    blocker_omitted: 0,
-                                    active_producers: 0,
-                                    cancel_reason: None,
-                                },
-                                diagnostic: None,
-                                resolving: None,
-                                refusal: None,
+            let status = server.recv_request().await.unwrap();
+            assert!(matches!(status.body, RequestBody::Query(_)));
+            server.reply(
+                &status.request_id,
+                ReplyResult::Success(ReplyPayload::Query(QueryReply::Lifecycle(
+                    LifecycleReply::Restart(RestartReply::Status(Box::new(
+                        RestartManagementStatus {
+                            core_epoch: EPOCH,
+                            audit: Default::default(),
+                            status: RestartStatus {
+                                restart_id: None,
+                                phase: RestartPhase::Running,
+                                revision: 0,
+                                blockers: vec![],
+                                blocker_total: 0,
+                                blocker_omitted: 0,
+                                active_producers: 0,
+                                cancel_reason: None,
                             },
-                        ))),
+                            diagnostic: None,
+                            resolving: None,
+                            refusal: None,
+                        },
                     ))),
-                );
-            }
+                ))),
+            );
             if !terminal && !yes {
                 assert!(server.recv_request().await.is_none(), "unconfirmed command");
                 return;

@@ -17,11 +17,7 @@ pub fn run(
     let config_dir = identity.config_dir().to_path_buf();
     let options =
         evorch_core::lifecycle::product_exit::ProductOptions::new(config_dir.clone(), args.web);
-    let state_dir = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|p| p.join(".local/state")))
-        .ok_or("cannot resolve ownership state directory")?
-        .join("evorch");
+    let ownership_root = core_instance::ownership_root()?;
     let project_root = std::env::current_dir()?;
     let (mut boot, proof) = PlannedBoot::adopt_default_entry(identity, inherited)?;
     // Physical adoption must precede opening the guard image too: never
@@ -45,7 +41,7 @@ pub fn run(
             .bootstrap(
                 BootstrapOptions {
                     config_dir,
-                    ownership_root: state_dir.join("threads"),
+                    ownership_root,
                     project_root,
                 },
                 proof,
@@ -80,8 +76,7 @@ pub fn run(
         // watchdog observes (without consuming) a pending one itself.
         observer.watch_signals();
         let signals = OperatorSignals::from_inbox(inbox)?;
-        listener.set_nonblocking(true)?;
-        let listener = tokio::net::UnixListener::from_std(listener)?;
+        let listener = evorch_core::lifecycle::local_listener(listener)?;
         host.activate_after_ready(&CoreGraphRecovery).await?;
         println!(
             "{}",

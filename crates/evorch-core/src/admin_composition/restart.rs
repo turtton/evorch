@@ -1,37 +1,30 @@
 //! Register the public adapter over the lifecycle's existing coordinator.
 use super::Inputs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod finalization;
 pub mod recipes;
 pub mod targets;
 
 pub(super) fn install(inputs: &Inputs<'_>) {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     inputs.host.admin.install_restart(std::sync::Arc::new(
         crate::restart::public::PublicRestartCoordinator,
     ));
-    #[cfg(windows)]
-    if let Some(stop) = &inputs.stop {
-        inputs
-            .host
-            .admin
-            .install_clean_stop(std::sync::Arc::new(stop.clone()));
-    }
-    #[cfg(target_os = "linux")]
-    if let Err(error) = install_linux(inputs) {
+    #[cfg(any(target_os = "linux", windows))]
+    if let Err(error) = install_supported(inputs) {
         // Registration is fail-closed. Do not publish a partly composed facade.
         tracing::warn!(%error, "restart leaf not installed");
     }
 }
-#[cfg(target_os = "linux")]
-fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::AdminFailure> {
+#[cfg(any(target_os = "linux", windows))]
+fn install_supported(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::AdminFailure> {
     use crate::restart::public::{LiveUndisposedAdmission, PublicRestartCoordinator};
     use std::sync::Arc;
     let (handle, context) = inputs
         .finalization()
         .ok_or_else(finalization::unavailable)?;
     let current = Arc::new(
-        core_launcher::handoff::CurrentElf::record().map_err(|_| finalization::unavailable())?,
+        core_launcher::handoff::CurrentImage::record().map_err(|_| finalization::unavailable())?,
     );
     let targets = targets::build(context.options().config_dir().to_path_buf(), current)
         .map_err(|_| finalization::unavailable())?;
@@ -41,6 +34,7 @@ fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::Admin
         .map_err(|_| finalization::unavailable())?;
     let core = handle.coordinator().clone();
     let epoch = inputs.host.admin.epoch();
+    #[cfg(target_os = "linux")]
     inputs
         .backend
         .install_update(Arc::new(crate::restart::public::UpdateService::new(

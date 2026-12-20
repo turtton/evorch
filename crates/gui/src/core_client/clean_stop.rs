@@ -259,9 +259,7 @@ impl Panel {
                 match self.tab {
                     Tab::Restart => {
                         if !render_restart(ui, (viewport.height() * 0.48).min(320.0)) {
-                            ui.label(if connected && available {
-                                "The connected core does not offer safe restart."
-                            } else if connected {
+                            ui.label(if connected {
                                 "The connected core does not offer safe restart or clean stop."
                             } else {
                                 "Connect to the core to use Restart or Stop."
@@ -474,13 +472,14 @@ impl Requests {
             epoch
         } else {
             let admin = RestartAdmin::new(client);
-            if !admin.offers_clean_stop() {
+            if !admin.offers_restart() {
                 return Err("This core does not expose clean-stop management.".into());
             }
             admin
-                .clean_stop_epoch()
+                .status()
                 .await
                 .map_err(|error| error.to_string())?
+                .core_epoch
         };
         self.epoch = Some(epoch);
         let request = RequestCleanStop {

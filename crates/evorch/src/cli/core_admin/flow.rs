@@ -140,13 +140,13 @@ impl Flow<'_> {
     }
 
     async fn dispatch(mut self, command: AdminCommand) -> u8 {
-        if !cfg!(target_os = "linux")
+        if !cfg!(any(target_os = "linux", windows))
             && !matches!(
                 command,
                 AdminCommand::Quarantine(_) | AdminCommand::Graphs(_) | AdminCommand::Stop { .. }
             )
         {
-            self.warn("safe restart requires Linux");
+            self.warn("safe restart requires a supported desktop Core");
             return exit::FAILURE;
         }
         let client = match self

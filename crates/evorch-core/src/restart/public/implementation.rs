@@ -10,6 +10,7 @@ mod pending;
 mod resolver;
 #[path = "shell.rs"]
 mod shell;
+#[cfg(target_os = "linux")]
 #[path = "update.rs"]
 mod update;
 use super::recipes::*;
@@ -18,7 +19,7 @@ use crate::restart::{
     PreparationFailure, PreparationPolicy, PreparationStage, resolution::ResolutionLease,
 };
 use core_launcher::handoff::{
-    CurrentElf,
+    CurrentImage,
     targets::{CaptureCheckedTarget, RestartTarget},
 };
 use local::TargetPlan;
@@ -35,6 +36,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
+#[cfg(target_os = "linux")]
 pub use update::UpdateService;
 use workbench_host::admin::*;
 use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
@@ -104,7 +106,7 @@ pub trait FinalizationOwner: Send + Sync + 'static {
         &self,
         coordinator: RestartCoordinator,
         id: RestartId,
-        current: Arc<CurrentElf>,
+        current: Arc<CurrentImage>,
         target: CaptureCheckedTarget,
     ) -> AdminContinuation;
 }
@@ -597,7 +599,6 @@ impl AdminFacade for PublicRestartCoordinator {
         connection: &'a VerifiedConnection,
     ) -> AdminIo<'a, AdminInspection> {
         Box::pin(async move {
-            supported()?;
             intent.validate().map_err(|_| invalid())?;
             if !connection.matches(connection.epoch()) {
                 return Err(conflict());
@@ -632,7 +633,6 @@ impl AdminFacade for PublicRestartCoordinator {
         admission: CommitAdmission,
         connection: &VerifiedConnection,
     ) -> Result<AdminAccepted, AdminFailure> {
-        supported()?;
         if !expected.matches(&intent)
             || intent.validate().is_err()
             || !connection.matches(admission.connection().epoch())
@@ -650,7 +650,6 @@ impl AdminFacade for PublicRestartCoordinator {
         }
     }
     fn cancel(&self, intent: &AdminIntent) -> Result<AdminOutcome, AdminFailure> {
-        supported()?;
         let LifecycleCommand::Restart(RestartCommand::Cancel(request)) = intent else {
             return Err(invalid());
         };
@@ -785,16 +784,6 @@ fn failed() -> AdminFailure {
         ErrorCode::Internal,
         "restart result unknown; do not repeat the effect",
     )
-}
-fn supported() -> Result<(), AdminFailure> {
-    if cfg!(target_os = "linux") {
-        Ok(())
-    } else {
-        Err(error(
-            ErrorCode::UnsupportedCapability,
-            "safe restart requires a supported Linux core",
-        ))
-    }
 }
 async fn cancelled(core: RestartCoordinator, id: RestartId) {
     let mut changed = core.subscribe();

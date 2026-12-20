@@ -71,7 +71,24 @@ impl OperatorSignals {
 }
 /// Shared signal/idle/restart arbitration. Client loss never cancels a restart attempt.
 pub mod control;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+pub type BoundListener = std::os::unix::net::UnixListener;
+#[cfg(windows)]
+pub type BoundListener = core_instance::PipeListener;
+
+/// The endpoint is bound and verified before ordinary clients can connect.
+pub fn local_listener(listener: BoundListener) -> std::io::Result<loop_host::LocalListener> {
+    #[cfg(unix)]
+    {
+        listener.set_nonblocking(true)?;
+        tokio::net::UnixListener::from_std(listener)
+    }
+    #[cfg(windows)]
+    {
+        Ok(tokio::sync::Mutex::new(listener))
+    }
+}
+#[cfg(any(target_os = "linux", windows))]
 pub mod finalization;
 pub(crate) mod loop_host;
 #[cfg(any(target_os = "linux", windows))]
@@ -91,9 +108,9 @@ pub struct LifecycleDriver {
     control: control::ControlDrainHandle,
     control_requests: tokio::sync::mpsc::UnboundedReceiver<control::Request>,
     pub restart: crate::restart::RestartCoordinator,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     finalization: finalization::FinalizationHandle,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     finalization_inbox: Option<finalization::FinalizationInbox>,
     #[cfg(any(target_os = "linux", windows))]
     stop: stop::StopHandle,
@@ -115,7 +132,7 @@ impl LifecycleDriver {
     pub fn new(host: &workbench_host::bootstrap::BootstrappedHost) -> Self {
         let (send, control_requests) = tokio::sync::mpsc::unbounded_channel();
         let restart = crate::restart::RestartCoordinator::new(host);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let (finalization, inbox) = finalization::channel(restart.clone());
         #[cfg(any(target_os = "linux", windows))]
         let (stop, stop_requests) = tokio::sync::mpsc::unbounded_channel();
@@ -125,9 +142,9 @@ impl LifecycleDriver {
             control: control::ControlDrainHandle(send),
             control_requests,
             restart: restart.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             finalization,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             finalization_inbox: Some(inbox),
             #[cfg(any(target_os = "linux", windows))]
             stop: stop::StopHandle(stop, restart),
@@ -164,7 +181,7 @@ impl LifecycleDriver {
     pub fn control_drain(&self) -> control::ControlDrainHandle {
         self.control.clone()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn finalization(&self) -> finalization::FinalizationHandle {
         self.finalization.clone()
     }
@@ -202,7 +219,7 @@ impl LifecycleDriver {
             LoopHost::Owned {
                 host,
                 context,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 inbox: Some(self.finalization_inbox.take().ok_or_else(|| {
                     std::io::Error::other("finalization receiver already consumed")
                 })?),
@@ -264,7 +281,7 @@ impl LifecycleDriver {
         signals: OperatorSignals,
     ) -> std::io::Result<()> {
         // Shared callers cannot retain a live but unserviced receiver.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         drop(self.finalization_inbox.take());
         #[cfg(any(target_os = "linux", windows))]
         self.validate_signals(&signals)?;
@@ -290,7 +307,7 @@ impl LifecycleDriver {
         signals: OperatorSignals,
         clock: &C,
     ) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         drop(self.finalization_inbox.take());
         self.run_loop(
             LoopHost::Shared(host),
@@ -399,14 +416,14 @@ impl LifecycleDriver {
                     let _ = request;
                 }
                 command = host.recv_finalization() => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     if let Some(command) = command
                         && !host.dispatch(command, &self.finalization, &mut signals).await {
                         initial_receipts = signals.receipts();
                         clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts, self.watchdog.as_ref());
                         break Ok(());
                     }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", windows)))]
                     let _ = command;
                 },
                 Some(request) = self.control_requests.recv() => {
@@ -581,7 +598,7 @@ impl LifecycleDriver {
         backend.close();
         let _ = shutdown.send(true);
         while clients.join_next().await.is_some() {}
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.restart.wait_for_resolution().await;
         // Connections of the servers that were replaced or stopped; the work they accepted is
         // not waited for here (only a planned restart does).

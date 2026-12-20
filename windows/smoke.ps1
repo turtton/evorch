@@ -9,6 +9,39 @@ foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline', 'evor
 }
 $env:LOCALAPPDATA = "$root/data"
 $env:RUST_BACKTRACE = '1'
+# The regular GUI logs a session-open event only after a successful handshake.
+# Observe that evidence in the same GUI process before and after the handoff.
+function Wait-WorkbenchSession([Diagnostics.Process]$Process, [decimal]$PreviousEpoch = 0) {
+    $log = "$env:LOCALAPPDATA/evorch/logs/gui-$($Process.Id).log"
+    $limit = [Diagnostics.Stopwatch]::StartNew()
+    $opened = $null
+    do {
+        if ($Process.WaitForExit(250)) { throw 'Workbench exited while connecting' }
+        if ($limit.Elapsed.TotalSeconds -gt 45) {
+            if (Test-Path -LiteralPath $log) {
+                Get-Content -LiteralPath $log -Tail 10 | ForEach-Object { Write-Host $_ }
+            }
+            throw "Missing workbench connection evidence after epoch $PreviousEpoch"
+        }
+        if (!(Test-Path -LiteralPath $log)) { continue }
+        $planned = $PreviousEpoch -eq 0
+        foreach ($line in Get-Content -LiteralPath $log) {
+            if ($line -match 'planned_restart=true\b') { $planned = $true }
+            if ($planned -and $line -match 'session-open.*\bcore_epoch=([0-9]+)\b') {
+                $epoch = [decimal]$Matches[1]
+                if ($epoch -gt 0 -and ($PreviousEpoch -eq 0 -or $epoch -eq ($PreviousEpoch + 1))) {
+                    $opened = $epoch
+                    break
+                }
+            }
+        }
+    } until ($null -ne $opened)
+    $Process.Refresh()
+    if (!$Process.Responding -or $Process.MainWindowTitle -ne $title) {
+        throw 'Workbench window is not responding'
+    }
+    return $opened
+}
 Push-Location $project
 try {
     & "$bin/evorch-gui.exe" --help
@@ -62,9 +95,13 @@ try {
         elseif ($cores[0].Id -ne $first) { throw 'The second client did not reuse Core' }
     }
 
-    & "$bin/evorch.exe" core restart status --user-config "$root/config"
-    if ($LASTEXITCODE -ne 1 -or $cores[0].HasExited) {
-        throw 'Unsupported planned restart must be refused without changing Core'
+    foreach ($query in 'status', 'targets') {
+        & "$bin/evorch.exe" core restart $query --user-config "$root/config"
+        if ($LASTEXITCODE) { throw "Restart query failed for $query" }
+    }
+    & "$bin/evorch.exe" core restart request --target unknown --yes --user-config "$root/config"
+    if (!$LASTEXITCODE -or $cores[0].HasExited) {
+        throw 'Unknown target must be refused without changing Core'
     }
 
     foreach ($group in 'graphs', 'quarantine') {
@@ -84,10 +121,37 @@ try {
             $gui.Refresh()
             if ($limit.Elapsed.TotalSeconds -gt 45) { throw 'No visible workbench window' }
         } until ($gui.MainWindowHandle -ne 0 -and $gui.MainWindowTitle -eq $title)
+        $initialEpoch = Wait-WorkbenchSession $gui
+        Write-Host "Workbench window is visible, responding and connected"
+        $previous = $cores[0]
+        $null = $previous.Handle
+        & "$bin/evorch.exe" core restart request --target current --yes --user-config "$root/config"
+        if ($LASTEXITCODE -or !$previous.WaitForExit(10000) -or $previous.ExitCode -ne 0) {
+            Get-ChildItem -Path "$env:LOCALAPPDATA/evorch/logs/core-*.log" -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 80 } |
+                Select-String 'restart_diagnostic|planned exit|planned boot' |
+                ForEach-Object { Write-Host $_.Line }
+            if ($VerifyDatabase) {
+                @'
+import pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True) as db:
+    print("Restart diagnostic", db.execute(
+        "SELECT phase, revision, failure_reason, ready_at_ms FROM restart_transactions WHERE purpose = 'planned_exec'"
+    ).fetchall())
+'@ | python -I - "$root/config/evorch-events.db"
+            }
+            throw 'Current-image restart and CLI reconnection failed'
+        }
+        $cores = @(Get-Process evorch-core | Where-Object Path -EQ "$bin\evorch-core.exe")
+        if ($cores.Count -ne 1 -or $cores[0].Id -eq $previous.Id) {
+            throw 'Expected exactly one successor Core'
+        }
+        $successorEpoch = Wait-WorkbenchSession $gui $initialEpoch
+        & "$bin/evorch.exe" core restart status --user-config "$root/config"
+        if ($LASTEXITCODE) { throw 'Successor rejected restart status query' }
+        Write-Host "Workbench reconnected across Core handoff $($previous.Id) -> $($cores[0].Id)"
         # WM_CLOSE prompts the user. Test a lost client without selecting a
         # shutdown action, then verify that the same Core survives the loss.
-        if ($gui.WaitForExit(1500) -or !$gui.Responding) { throw 'Workbench window is not responding' }
-        Write-Host "Workbench window is visible and responding"
     } finally {
         if (!$gui.HasExited) { $gui.Kill() }
         if (!$gui.WaitForExit(10000)) { throw 'GUI process did not terminate' }
@@ -145,13 +209,25 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as connection:
         SELECT phase, old_epoch, adopted_epoch, old_build, adopted_build
         FROM restart_transactions WHERE purpose = 'clean_stop' ORDER BY rowid
     """).fetchall()
+    restarts = connection.execute("""
+        SELECT phase, old_epoch, successor_epoch, adopted_epoch, old_build, successor_build,
+               adopted_build, target_identity, ready_at_ms
+        FROM restart_transactions WHERE purpose = 'planned_exec'
+    """).fetchall()
 assert len(rows) == 2, rows
 first, second = rows
 assert first[0] in ("adopted", "completed") and second[0] == "sealed", rows
 assert first[1] != first[2] and first[2] == second[1], rows
 assert first[3] == first[4] == second[3] == sys.argv[2], rows
+assert len(restarts) == 1, restarts
+restart, = restarts
+assert restart[0] in ("adopted", "completed") and restart[8] is not None, restart
+assert restart[1] == int(sys.argv[3]) and restart[2] == int(sys.argv[4]), restart
+assert restart[1] + 1 == restart[2] == restart[3] == first[1], restart
+assert restart[4] == restart[5] == restart[6] == sys.argv[2] and restart[7] == "current", restart
+print("Planned restart adopted the expected build and epoch and reached Ready")
 print("Cold boot adopted the first seal under a fresh epoch")
-'@ | python -I - "$root/config/evorch-events.db" $identity
+'@ | python -I - "$root/config/evorch-events.db" $identity $initialEpoch $successorEpoch
         if ($LASTEXITCODE) { throw 'Clean stop storage verification failed' }
     }
 } finally {

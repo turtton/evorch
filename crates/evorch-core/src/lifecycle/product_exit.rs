@@ -1,8 +1,6 @@
 //! Trusted product owners retained from entry; no second lock or signal reader.
-#[cfg(target_os = "linux")]
 use super::{OperatorSignals, control::ControlDrainHandle};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -10,12 +8,10 @@ use std::{
 };
 
 /// Allowlisted startup options, never copied from raw argv or management DTOs.
-#[cfg(target_os = "linux")]
 pub struct ProductOptions {
     config_dir: PathBuf,
     web: bool,
 }
-#[cfg(target_os = "linux")]
 impl ProductOptions {
     /// config_dir is the canonical directory obtained from ConfigIdentity.
     pub fn new(config_dir: PathBuf, web: bool) -> Self {
@@ -42,24 +38,13 @@ impl ProductOptions {
 /// environment from these references only when the owned loop accepts a command.
 pub struct ProductExitContext {
     instance: Arc<core_instance::Instance>,
-    #[cfg(target_os = "linux")]
     mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
-    #[cfg(target_os = "linux")]
     signals: OperatorSignals,
-    #[cfg(target_os = "linux")]
     control: ControlDrainHandle,
-    #[cfg(target_os = "linux")]
     options: ProductOptions,
-    #[cfg(target_os = "linux")]
     description: OnceLock<core_launcher::handoff::HandoffDescription>,
 }
 impl ProductExitContext {
-    #[cfg(windows)]
-    pub fn new(instance: Arc<core_instance::Instance>) -> Self {
-        Self { instance }
-    }
-
-    #[cfg(target_os = "linux")]
     pub fn new(
         instance: Arc<core_instance::Instance>,
         mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
@@ -76,28 +61,22 @@ impl ProductExitContext {
             description: OnceLock::new(),
         }
     }
-    #[cfg(target_os = "linux")]
     pub fn instance(&self) -> &Arc<core_instance::Instance> {
         &self.instance
     }
-    #[cfg(target_os = "linux")]
     pub fn mask(&self) -> &Arc<core_instance::handoff::BlockedShutdownSignals> {
         &self.mask
     }
-    #[cfg(target_os = "linux")]
     pub fn signals(&self) -> &OperatorSignals {
         &self.signals
     }
-    #[cfg(target_os = "linux")]
     pub fn control(&self) -> &ControlDrainHandle {
         &self.control
     }
-    #[cfg(target_os = "linux")]
     pub fn options(&self) -> &ProductOptions {
         &self.options
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn description(
         &self,
     ) -> Result<
@@ -116,7 +95,6 @@ impl ProductExitContext {
         host: &workbench_host::bootstrap::BootstrappedHost,
     ) -> Result<storage::recovery::restart::RestartMetadata, String> {
         use storage::recovery::restart::{RestartMetadata, RestartPurpose};
-        #[cfg(target_os = "linux")]
         let (old_build, handoff_version, snapshot_version, storage_version) = {
             let d = self.description().map_err(|error| error.to_string())?;
             (
@@ -126,15 +104,6 @@ impl ProductExitContext {
                 d.schema.maximum,
             )
         };
-        #[cfg(windows)]
-        let (old_build, handoff_version, snapshot_version, storage_version) = (
-            core_instance::running_build_identity().map_err(|error| error.to_string())?,
-            core_instance::HANDOFF_FORMAT_VERSION,
-            crate::restart::SNAPSHOT_FORMAT_VERSION,
-            *storage::supported_schema_versions()
-                .map_err(|error| error.to_string())?
-                .end(),
-        );
         let epoch = host
             .host
             .lock()

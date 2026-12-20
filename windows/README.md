@@ -28,6 +28,13 @@ resuming eligible work. For a planned shutdown, use Stop before signing
 out or turning off the PC. Windows may end a console session before the
 Core can finish saving.
 
+To restart the running Core without closing the workbench, use the
+**Restart** tab or run `evorch.exe core restart request --target current`
+and confirm. The CLI waits for the successor and the workbench reconnects.
+Use `evorch.exe core restart status` to check progress after disconnecting.
+Only the current executable is offered on Windows. Keep it and the matching
+helpers in place until shutdown.
+
 Use `evorch.exe core graphs list` and `evorch.exe core quarantine list`
 against a running Core. These commands never launch a Core. Use `show ID`
 to inspect an entry before confirming a graph release, resume or quarantine
@@ -101,8 +108,8 @@ cargo build --locked --release -p evorch-renderer --lib
 * Opening HTML in the system default app requires NTFS zone streams.
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
-* Linux-specific Claude Agent SDK isolation,
-  automatic update and safe restart are unavailable.
+* Claude Agent SDK isolation, automatic update and restart into a different
+  installation are unavailable.
 * Replaying untracked symbolic links requires Developer Mode or the
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling
