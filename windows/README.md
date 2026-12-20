@@ -176,16 +176,29 @@ that digest and building clients. Keep matching versions together.
 Windows refuses the `EVORCH_JS_WORKER` override. A plain Cargo build
 without the packaged guest and digest leaves `run_js` unavailable.
 
-The optional local browser pane requires a matching CEF runtime. The basic
-CI artifact omits it. To build the renderer separately on MSVC, run the
-following and place the contents of the new bundle beside the GUI. The
-packager needs the official matching CEF bootstrapc.exe and resources.
-Pass -CefDir if they are staged outside target/release.
+## Offline HTML preview
+
+Use the optional `evorch-windows-x64-renderer` archive from the **Windows
+renderer** workflow for the same commit and build profile. Extract it into
+the directory containing `evorch-gui.exe`. Keep the complete `renderer`
+subdirectory together. Its `evorch-build.json` identifies the commit and CEF
+distribution. The launcher expects `renderer\evorch-renderer.exe`. Do not
+place the renderer's graphics libraries beside the desktop executables.
+
+To build the add-on locally, use an x64 Visual Studio developer shell with
+CMake, Ninja and PowerShell 7. Run the following from the repository root.
 
 ```powershell
-cargo build --locked --release -p evorch-renderer --lib
-.\crates\evorch-renderer\package-windows.ps1 -BuildDir target/release -Destination renderer-bundle
+.\windows\renderer.ps1 -Release
 ```
+
+The script verifies the Windows CEF archive, builds the renderer DLL and
+pairs it with the matching sandboxed console bootstrap. The smoke test
+opens an offline artifact twice in separate renderer processes and checks
+page contents, blocked navigation, screenshots and profile cleanup. Copy
+the verified `target\renderer-add-on\renderer` directory to `target\release`.
+Omit `-Release` for debug builds. Choose a fresh `-Destination` for each run.
+The desktop can run without this add-on.
 
 ## Current limitations
 
@@ -254,5 +267,5 @@ cargo build --locked --release -p evorch-renderer --lib
   drive with Transactional NTFS (TxF) available. Microsoft has deprecated
   TxF. Unsupported volumes or conflicts with open editors can prevent
   an apply. The app never retries with a nontransactional write.
-* The Windows artifact is unsigned. Native CEF display, provider sign-in
+* The Windows artifact is unsigned. Live provider sign-in
   and full interactive sessions require additional verification.

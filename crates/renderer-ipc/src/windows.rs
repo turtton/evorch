@@ -3,18 +3,23 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::windows::io::{AsRawHandle, OwnedHandle},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, OwnedHandle},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 use windows_security::{
-    create_file, ensure_private, job, open_private, validate_executable, validate_library,
+    create_file, ensure_private, identity, installation, job, open_private, validate_library,
 };
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE},
-    Storage::FileSystem::{CREATE_NEW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
+    Storage::FileSystem::{
+        CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    },
     System::JobObjects::{
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
         QueryInformationJobObject, TerminateJobObject,
@@ -77,6 +82,27 @@ fn collect(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// The packaging script consumes this same list. Hold every image with
+// sharing limited to reads, including delayed graphics dependencies.
+const CEF_LIBRARIES: &str = include_str!("windows/cef-dlls.txt");
+
+fn pin_renderer(exe: &Path) -> io::Result<Vec<File>> {
+    let (bootstrap, mut pins) = installation::pin_executable(exe)?;
+    pins.push(bootstrap);
+    for name in std::iter::once("evorch-renderer.dll").chain(CEF_LIBRARIES.lines()) {
+        let path = exe.with_file_name(name);
+        let library = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        identity(&library)?;
+        validate_library(&path)?;
+        pins.push(library);
+    }
+    Ok(pins)
+}
+
 /// The profile is retained on unconfirmed launch or shutdown. The shared
 /// lease survives the GUI in the helper once it completes Hello.
 pub struct Helper {
@@ -85,15 +111,15 @@ pub struct Helper {
     profile: PathBuf,
     lease: File,
     _root: File,
+    _images: Vec<File>,
 }
 
 impl Helper {
     pub fn launch(config: &Path, stdin: Stdio, stdout: Stdio) -> io::Result<Self> {
-        let exe = std::env::current_exe()?.with_file_name("evorch-renderer.exe");
-        validate_executable(&exe)?;
-        for name in ["evorch-renderer.dll", "libcef.dll"] {
-            validate_library(&exe.with_file_name(name))?;
-        }
+        let exe = std::env::current_exe()?
+            .with_file_name("renderer")
+            .join("evorch-renderer.exe");
+        let images = pin_renderer(&exe)?;
         let root = config.canonicalize()?.join("gui-preview-profiles");
         ensure_private(&root)?;
         let root_pin = open_private(&root)?;
@@ -135,6 +161,7 @@ impl Helper {
             profile,
             lease,
             _root: root_pin,
+            _images: images,
         })
     }
 
@@ -267,6 +294,32 @@ impl ExternalPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_secondary_renderer_libraries_and_refuse_a_replaced_one() -> io::Result<()> {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join(Uuid::new_v4().to_string());
+        ensure_private(&dir)?;
+        let exe = dir.join("evorch-renderer.exe");
+        fs::write(&exe, b"inert")?;
+        for name in std::iter::once("evorch-renderer.dll").chain(CEF_LIBRARIES.lines()) {
+            fs::write(dir.join(name), b"inert")?;
+        }
+        let secondary = dir.join("vk_swiftshader.dll");
+        let pins = pin_renderer(&exe)?;
+        assert!(fs::write(&secondary, b"changed").is_err());
+        assert!(fs::remove_file(&secondary).is_err());
+        drop(pins);
+        fs::remove_file(&secondary)?;
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, b"untrusted")?;
+        fs::hard_link(&replacement, &secondary)?;
+        assert_eq!(
+            pin_renderer(&exe).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn external_page_is_private_marked_and_pinned_until_handoff() -> io::Result<()> {
