@@ -37,6 +37,11 @@ use workbench_protocol::queries::{PageRequest, Query, QueryReply};
 use workbench_protocol::views::Page;
 use workbench_protocol::wire::Revision;
 
+enum Delivery {
+    Automatic,
+    Manual,
+}
+
 struct Fixture {
     dir: test_socket_dir::SplitDir,
     storage: storage::Storage,
@@ -58,15 +63,15 @@ fn brief(objective: &str) -> event_bus::LaneBrief {
 
 impl Fixture {
     async fn new(lane_count: usize) -> Self {
-        Self::build(lane_count, false).await
+        Self::build(lane_count, false, Delivery::Automatic).await
     }
 
     /// A fixture whose runs are numbered `run-1`, `run-2`, ... as in scripted tests.
     async fn sequential() -> Self {
-        Self::build(0, true).await
+        Self::build(0, true, Delivery::Automatic).await
     }
 
-    async fn build(lane_count: usize, sequential: bool) -> Self {
+    async fn build(lane_count: usize, sequential: bool, delivery: Delivery) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("host.db"),
@@ -131,7 +136,12 @@ impl Fixture {
         )
         .unwrap();
         let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current());
-        service.bind_lane_delivery();
+        match delivery {
+            Delivery::Automatic => {
+                service.bind_lane_delivery();
+            }
+            Delivery::Manual => service.publish_lane_bindings(),
+        }
         let host = CommandHost::new(service)
             .with_lane_sidebar_path(
                 dir.path().join("sidebar.json"),
@@ -1017,7 +1027,9 @@ async fn the_lane_views_stop_showing_a_resume_notice_a_human_continuation_used_u
     use storage::lane_delivery::{
         LaneDeliveryOwner, LaneDestinationAction, LaneRecoveryFailureKind, LaneRecoveryReportTarget,
     };
-    let f = Fixture::new(1).await;
+    // This test drives every destination transition itself. The automatic
+    // startup scan could bind the live lane between the epoch read and bind.
+    let f = Fixture::build(1, false, Delivery::Manual).await;
     let lane = &f.lanes[0];
     let handle = f.storage.handle();
     let owner = LaneDeliveryOwner {
