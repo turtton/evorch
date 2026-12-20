@@ -1,5 +1,5 @@
 # Exercise the installed layout without accessing the runner's real projects or models.
-param([Parameter(Mandatory)][string]$BuildDir, [switch]$VerifyDatabase)
+param([Parameter(Mandatory)][string]$BuildDir, [switch]$VerifyDatabase, [switch]$TestHandoff)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:LOCALAPPDATA ("evorch-test-" + [guid]::NewGuid())
 $bin = New-Item -ItemType Directory -Path "$root/bin" -Force
@@ -11,6 +11,14 @@ $nextBin = New-Item -ItemType Directory -Path "$root/次の Core"
 Copy-Item "$bin/*.exe" $nextBin
 $currentCore = "$bin\evorch-core.exe"
 $nextCore = "$nextBin\evorch-core.exe"
+$installations = [ordered]@{current = $currentCore; alternate = $nextCore}
+if ($TestHandoff) {
+    $upgradeBin = New-Item -ItemType Directory -Path "$root/別のビルド"
+    Copy-Item "$bin/*.exe" $upgradeBin
+    $upgradeCore = "$upgradeBin\evorch-core.exe"
+    Copy-Item "$BuildDir/windows-handoff-test-core.exe" $upgradeCore -Force
+    $installations.Add('upgrade', $upgradeCore)
+}
 $env:LOCALAPPDATA = "$root/data"
 $env:RUST_BACKTRACE = '1'
 # The regular GUI logs a session-open event only after a successful handshake.
@@ -54,10 +62,19 @@ try {
     if ($LASTEXITCODE) { throw 'GUI argument parsing failed' }
     $description = & "$bin/evorch-core.exe" --describe-handoff | ConvertFrom-Json
     $identity = "sha256:" + (Get-FileHash "$bin/evorch-core.exe").Hash.ToLowerInvariant()
-    if ($LASTEXITCODE -or $description.build_identity -ne $identity -or
+    if ($LASTEXITCODE -or $description.version -ne 3 -or $description.build_identity -ne $identity -or
         $description.platform -ne 'windows-x86_64' -or !$description.tool_catalog -or
         $description.protocol -lt 1 -or (Test-Path "$root/config/evorch-events.db")) {
         throw 'Incorrect read-only Windows Core self-description'
+    }
+    $lastIdentity = $identity
+    if ($TestHandoff) {
+        $other = & $upgradeCore --describe-handoff | ConvertFrom-Json
+        $lastIdentity = "sha256:" + (Get-FileHash $upgradeCore).Hash.ToLowerInvariant()
+        if ($LASTEXITCODE -or $other.version -ne 3 -or $other.build_identity -ne $lastIdentity -or
+            $lastIdentity -eq $identity -or $other.tool_catalog -ne $description.tool_catalog) {
+            throw 'Expected a separately linked Core with identical tool schemas'
+        }
     }
     # Recovery commands are connect-only, even for a fresh configuration.
     & "$bin/evorch.exe" core graphs list --user-config "$root/config"
@@ -130,14 +147,16 @@ try {
         $initialEpoch = Wait-WorkbenchSession $gui
         Write-Host "Workbench window is visible, responding and connected"
         $previousEpoch = $initialEpoch
-        foreach ($target in 'current', 'alternate') {
-            if ($target -eq 'alternate') {
+        foreach ($target in $installations.Keys) {
+            $expected = $installations[$target]
+            if ($target -ne 'current') {
                 # Change the local catalog while Core and the original GUI run.
-                $quoted = ConvertTo-Json -InputObject $nextCore -Compress
-                Add-Content -LiteralPath "$root/config/config.toml" -Encoding utf8NoBOM -Value "`n[core.restart.targets.alternate]`npath = $quoted"
+                $quoted = ConvertTo-Json -InputObject $expected -Compress
+                Add-Content -LiteralPath "$root/config/config.toml" -Encoding utf8NoBOM -Value "`n[core.restart.targets.$target]`npath = $quoted"
             }
             $previous = $cores[0]
             $null = $previous.Handle
+            $duration = [Diagnostics.Stopwatch]::StartNew()
             & "$bin/evorch.exe" core restart request --target $target --yes --user-config "$root/config"
             if ($LASTEXITCODE -or !$previous.WaitForExit(10000) -or $previous.ExitCode -ne 0) {
                 Get-ChildItem -Path "$env:LOCALAPPDATA/evorch/logs/core-*.log" -ErrorAction SilentlyContinue |
@@ -155,8 +174,7 @@ with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", 
                 }
                 throw "Restart and CLI reconnection failed for $target"
             }
-            $cores = @(Get-Process evorch-core | Where-Object { $_.Path -in $currentCore, $nextCore })
-            $expected = if ($target -eq 'current') { $currentCore } else { $nextCore }
+            $cores = @(Get-Process evorch-core | Where-Object { $_.Path -in $installations.Values })
             if ($cores.Count -eq 1 -and $cores[0].Path -ne $expected) {
                 throw "Successor used an unexpected installation for $target"
             }
@@ -167,7 +185,7 @@ with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", 
             $previousEpoch = $successorEpoch
             & "$bin/evorch.exe" core restart status --user-config "$root/config"
             if ($LASTEXITCODE) { throw 'Successor rejected restart status query' }
-            Write-Host "Workbench reconnected across Core handoff $($previous.Id) -> $($cores[0].Id)"
+            Write-Host "Workbench reconnected across $target Core handoff $($previous.Id) -> $($cores[0].Id) in $($duration.ElapsedMilliseconds) ms"
         }
         # WM_CLOSE prompts the user. Test a lost client without selecting a
         # shutdown action, then verify that the same Core survives the loss.
@@ -237,21 +255,26 @@ assert len(rows) == 2, rows
 first, second = rows
 assert first[0] in ("adopted", "completed") and second[0] == "sealed", rows
 assert first[1] != first[2] and first[2] == second[1], rows
-assert first[3] == first[4] == second[3] == sys.argv[2], rows
-assert len(restarts) == 2, restarts
+initial, last = sys.argv[2], sys.argv[5]
+assert first[3] == last and first[4] == second[3] == initial, rows
+targets = [("current", initial), ("alternate", initial)]
+if last != initial:
+    targets.append(("upgrade", last))
+assert len(restarts) == len(targets), restarts
 epoch = int(sys.argv[3])
-for restart, target in zip(restarts, ("current", "alternate")):
+build = initial
+for restart, (target, successor) in zip(restarts, targets):
     assert restart[0] in ("adopted", "completed") and restart[8] is not None, restart
     assert restart[1] == epoch and epoch + 1 == restart[2] == restart[3], restart
-    assert restart[4] == restart[5] == restart[6] == sys.argv[2] and restart[7] == target, restart
-    epoch = restart[3]
+    assert restart[4] == build and restart[5] == restart[6] == successor and restart[7] == target, restart
+    epoch, build = restart[3], successor
 assert epoch == int(sys.argv[4]) == first[1], (restarts, rows)
-print("Both planned restarts adopted the expected build and epoch and reached Ready")
+print("All planned restarts adopted the expected build and epoch and reached Ready")
 print("Cold boot adopted the first seal under a fresh epoch")
-'@ | python -I - "$root/config/evorch-events.db" $identity $initialEpoch $successorEpoch
+'@ | python -I - "$root/config/evorch-events.db" $identity $initialEpoch $successorEpoch $lastIdentity
         if ($LASTEXITCODE) { throw 'Clean stop storage verification failed' }
     }
 } finally {
     Pop-Location
-    Get-Process evorch-core -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $currentCore, $nextCore } | Stop-Process -Force
+    Get-Process evorch-core -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $installations.Values } | Stop-Process -Force
 }

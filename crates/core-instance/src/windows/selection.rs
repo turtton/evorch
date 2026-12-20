@@ -1,4 +1,4 @@
-//! A fixed target is eligible only after proving the same build independently
+//! A fixed target is eligible only after measuring its build independently
 //! of its self-description. Hold both names through the irreversible transfer.
 use super::{Ticket, pin_running_image, running_build_identity, unsafe_path};
 use crate::windows::image::hash_image;
@@ -88,21 +88,24 @@ impl Image {
         })
     }
 
-    fn same_build_as(&self, mapped: &Self) -> io::Result<()> {
+    fn measure(
+        &self,
+        mapped: &Self,
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<String> {
         validate_installation(&mapped.path)?;
-        if self.stamp.length != mapped.stamp.length
-            || hash_image(&self.file)? != running_build_identity()?
-            || self.stamp != Stamp::read(&self.file)?
-        {
+        let build = hash_image(&self.file, check)?;
+        if self.stamp != Stamp::read(&self.file)? {
             return Err(unsafe_path());
         }
-        Ok(())
+        Ok(build)
     }
 }
 
 struct Selection {
     current: Image,
     alternate: Option<Image>,
+    selected_build: String,
 }
 
 /// A probe may clone this authorization but cannot change the selected file.
@@ -114,22 +117,60 @@ impl PinnedImage {
         Ok(Self(Arc::new(Selection {
             current: Image::mapped(path)?,
             alternate: None,
+            selected_build: running_build_identity()?,
         })))
     }
 
     /// Validate the original path before canonicalization can hide a junction.
     /// Hashing an alternate is blocking work for the probe owner.
     pub fn compatible(path: &Path) -> io::Result<Self> {
+        Self::same_build(path, &mut || Ok(()))
+    }
+
+    pub fn same_build(path: &Path, check: &mut dyn FnMut() -> io::Result<()>) -> io::Result<Self> {
+        let image = Self::measure(path, check)?;
+        if image.build() != running_build_identity()? {
+            return Err(unsafe_path());
+        }
+        Ok(image)
+    }
+
+    /// Only for a named installation from trusted local settings. This is
+    /// not a discovery API and must never receive a path from a client.
+    pub fn configured(
+        id: &str,
+        path: &Path,
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        if id == "current"
+            || id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(unsafe_path());
+        }
+        Self::measure(path, check)
+    }
+
+    fn measure(path: &Path, check: &mut dyn FnMut() -> io::Result<()>) -> io::Result<Self> {
+        check()?;
         let current = Image::mapped(&std::env::current_exe()?)?;
         let alternate = Image::open(path)?;
         if current.stamp.id == alternate.stamp.id {
             return Self::current(path);
         }
-        alternate.same_build_as(&current)?;
+        let selected_build = alternate.measure(&current, check)?;
         Ok(Self(Arc::new(Selection {
             current,
             alternate: Some(alternate),
+            selected_build,
         })))
+    }
+
+    pub fn build(&self) -> &str {
+        &self.0.selected_build
     }
 
     fn selected(&self) -> &Image {
@@ -217,9 +258,15 @@ pub(super) fn verify_parent_images(
     if status != 0 {
         return Err(unsafe_path());
     }
-    predecessor.same_build_as(&current)?;
+    let selected_build = predecessor.measure(&current, &mut || {
+        if ticket.record.boot_deadline.elapsed()?.as_secs() >= super::boot::BOOT_TIMEOUT_SECS {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    })?;
     Ok(PinnedImage(Arc::new(Selection {
         current,
         alternate: Some(predecessor),
+        selected_build,
     })))
 }

@@ -12,10 +12,18 @@ test = false
 bench = false
 
 [features]
+windows-handoff-test = []
 bootstrap-test-support = ["browser/startup-test-support", "core-instance/recovery-test-support", "storage/recovery-test-support", "workbench-web/test-support"]
 # Builds the fake renderer helper the owned-spawn tests start (PR 16a-2). Off by
 # default and never part of a product build; the cache gate does not need it.
 renderer-test-helper = ["dep:renderer-ipc"]
+
+[[bin]]
+name = "windows-handoff-test-core"
+path = "tests/support/windows_handoff_build.rs"
+required-features = ["windows-handoff-test"]
+test = false
+bench = false
 
 [[bin]]
 name = "evorch-renderer-test-helper"

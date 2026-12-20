@@ -31,9 +31,11 @@ rustix = { version = "1", features = ["process"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time", "rt", "net", "io-util", "macros"] }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 test-socket-dir = { path = "../test-socket-dir" }
 rustix = { version = "1", features = ["event"] }
+
+[dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "process", "test-util"] }
 

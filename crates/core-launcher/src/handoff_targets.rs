@@ -123,7 +123,13 @@ impl RestartTarget {
                 path.to_owned()
             }
         };
-        let target = HandoffTarget::probe_within(&path, output, limits, cancel).await?;
+        let source = match output {
+            Some(root) => super::Source::Resolved(root.to_owned()),
+            #[cfg(windows)]
+            None if id != "current" => super::Source::Configured(id.to_owned()),
+            None => super::Source::Direct,
+        };
+        let target = HandoffTarget::probe_within(&path, source, limits, cancel).await?;
         target.description().require(
             requirements.handoff,
             requirements.restart,

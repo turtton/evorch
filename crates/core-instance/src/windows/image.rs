@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::c_void,
     fs::File,
-    io,
+    io::{self, Read},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     ptr::null,
@@ -33,12 +33,24 @@ pub fn running_build_identity() -> io::Result<String> {
 }
 
 fn verify_and_hash(path: &Path) -> io::Result<String> {
-    hash_image(&open_mapped(path)?)
+    hash_image(&open_mapped(path)?, &mut || Ok(()))
 }
 
-pub(crate) fn hash_image(mut file: &File) -> io::Result<String> {
+pub(crate) fn hash_image(
+    mut file: &File,
+    check: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<String> {
     let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
+    let mut block = vec![0u8; 128 * 1024];
+    loop {
+        check()?;
+        let read = file.read(&mut block)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&block[..read]);
+    }
+    check()?;
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
 

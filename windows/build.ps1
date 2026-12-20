@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 # Build the interpreter first. Hash the actual executable after signing, if any.
-param([switch]$Release, [switch]$TestWorker)
+param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff)
 $ErrorActionPreference = 'Stop'
 $flags = @('--locked')
 $profileName = 'debug'
@@ -18,7 +18,12 @@ $standalone = "$destination.$([guid]::NewGuid()).tmp"
 [IO.File]::Copy($destination, $standalone)
 [IO.File]::Move($standalone, $destination, $true)
 $env:EVORCH_WINDOWS_JS_SHA256 = (Get-FileHash -Algorithm SHA256 $worker).Hash
-cargo build @flags -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
+# Link the second Core in the same build graph. No extra dependency build.
+$handoff = @()
+if ($TestHandoff) {
+    $handoff = @('--features', 'evorch-core/windows-handoff-test', '--bin', 'windows-handoff-test-core')
+}
+cargo build @flags @handoff -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
 if ($LASTEXITCODE) { throw 'Desktop build failed' }
 if ($TestWorker) {
     # Use the same private installation layout as smoke.ps1. Hosted runners

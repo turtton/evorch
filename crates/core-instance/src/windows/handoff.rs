@@ -40,6 +40,7 @@ use transfer::*;
 pub struct HandoffEntry {
     lifetime: File,
     record: HandoffRecord,
+    predecessor_build: String,
     // Keep a monitor from receipt of the immutable ticket until physical
     // adoption is protected by the shared bootstrap's monitor.
     _deadline: boot::PhysicalAdoptDeadline,
@@ -73,7 +74,10 @@ impl HandoffEntry {
         {
             return Err(unsafe_path());
         }
-        let _images = verify_parent(&parent, &ticket)?;
+        let predecessor = verify_parent(&parent, &ticket)?;
+        if predecessor.build() != ticket.predecessor_build {
+            return Err(unsafe_path());
+        }
         // SAFETY: the parent must still be alive to receive this ACK.
         // The release event is only signalled by its irrevocable exit path.
         unsafe {
@@ -99,6 +103,7 @@ impl HandoffEntry {
         Ok(Self {
             lifetime,
             record: ticket.record,
+            predecessor_build: predecessor.build().to_owned(),
             _deadline: monitor,
         })
     }
@@ -128,7 +133,8 @@ impl Instance {
             record.successor_epoch,
             record.nonce_hash,
             record.successor_build,
-        );
+        )
+        .with_predecessor(entry.predecessor_build);
         Ok((
             Self {
                 identity: config.identity().to_owned(),
@@ -162,7 +168,7 @@ impl Instance {
     ) -> io::Result<PreparedExec<'a>> {
         record.validate()?;
         if record.config_identity != self.identity
-            || record.successor_build != running_build_identity()?
+            || record.successor_build != image.build()
             || args.iter().any(|arg| {
                 let arg = arg.as_encoded_bytes();
                 arg.starts_with(b"--launch-fd")
@@ -191,6 +197,7 @@ impl Instance {
                 version: HANDOFF_FORMAT_VERSION,
                 record,
                 lifetime: windows_security::identity(&self._lifetime)?,
+                predecessor_build: running_build_identity()?,
                 predecessor_image,
                 successor_image,
                 parent_pid: std::process::id(),

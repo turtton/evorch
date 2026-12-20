@@ -174,14 +174,7 @@ impl AgentRuntime {
             .with_database(|db| db.restart_transaction(proof.restart_id()))
             .map_err(error)?
             .ok_or_else(|| error("missing adopted restart"))?;
-        if tx.metadata.restart_id != proof.restart_id()
-            || tx.metadata.config_identity != proof.config_identity()
-            || tx.metadata.planned_target().is_none_or(|t| {
-                t.successor_epoch != proof.successor_epoch()
-                    || t.successor_build != proof.successor_build()
-            })
-            || tx.adopted_epoch != Some(proof.successor_epoch())
-            || tx.ticket_nonce_hash.as_deref() != Some(proof.nonce_hash())
+        if !super::restart_transaction::matches_adoption(&tx, proof)
             || !(tx.phase == RestartPhase::Adopted
                 || completed && tx.phase == RestartPhase::Completed)
         {

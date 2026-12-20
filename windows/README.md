@@ -34,7 +34,7 @@ and confirm. The CLI waits for the successor and the workbench reconnects.
 Use `evorch.exe core restart status` to check progress after disconnecting.
 Planned restarts require single-link executables on a fixed local NTFS drive.
 
-To switch installations of the same build, keep all five matching executables
+To switch to a compatible installation, keep all five matching executables
 together in each directory. Add a fixed target to the user
 `config.toml` and run `evorch.exe core restart request --target alternate`.
 
@@ -43,9 +43,13 @@ together in each directory. Add a fixed target to the user
 path = 'C:\Apps\evorch-next\evorch-core.exe'
 ```
 
-The running Core reloads this list on request. The target must be an exact
-copy in a trusted directory. Hard links, junctions and changes of build
-are refused. Keep both installations in place until the transfer completes.
+The running Core reloads this list on request. Configure only trusted local
+installations. Selecting a target authorizes running its executable as your
+Windows user with `--describe-handoff` before the transfer. The application
+checks both installations and the build identities. It rejects hard links,
+junctions, incompatible handoff versions, protocols and storage schemas.
+Keep both installations in place until the transfer completes. A restart
+changes the resident Core. The current workbench window stays open.
 
 Use `evorch.exe core graphs list` and `evorch.exe core quarantine list`
 against a running Core. These commands never launch a Core. Use `show ID`
@@ -120,8 +124,8 @@ cargo build --locked --release -p evorch-renderer --lib
 * Opening HTML in the system default app requires NTFS zone streams.
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
-* Claude Agent SDK isolation, automatic update, command-based restart targets and
-  restart into a different build are unavailable.
+* Claude Agent SDK isolation, automatic update and command-based restart
+  targets are unavailable.
 * Replaying untracked symbolic links requires Developer Mode or the
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling

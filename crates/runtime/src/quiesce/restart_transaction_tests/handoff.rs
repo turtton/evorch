@@ -644,3 +644,41 @@ async fn corrupt_cold_learning_cohort_never_blocks_a_later_valid_cohort() {
         );
     }
 }
+
+#[tokio::test]
+async fn restart_adoption_binds_the_measured_predecessor_before_mutation_and_on_readback() {
+    use core_instance::test_support::with_predecessor;
+    let f = Fixture::new(0);
+    let before = armed(&f);
+    assert!(
+        f.runtime
+            .adopt_restart_handoff(with_predecessor(proof(), "wrong".into()))
+            .is_err()
+    );
+    assert_eq!(tx(&f).revision, before.revision);
+    assert_eq!(tx(&f).phase, RestartPhase::Armed);
+    // A fresh successor must independently validate an ambiguous write.
+    let runtime = successor(&f);
+    f._storage
+        .handle()
+        .inject_restart_write_fault(true)
+        .unwrap();
+    runtime
+        .adopt_restart_handoff(with_predecessor(proof(), "old".into()))
+        .unwrap();
+    assert_eq!(
+        runtime
+            .adopted_restart_transaction()
+            .unwrap()
+            .adopted_build
+            .as_deref(),
+        Some("new")
+    );
+    let fresh = successor(&f);
+    assert!(
+        fresh
+            .adopt_restart_handoff(with_predecessor(proof(), "wrong".into()))
+            .is_err()
+    );
+    assert!(fresh.adopted_restart_transaction().is_err());
+}

@@ -1,6 +1,6 @@
-//! Probe only a verified, pinned copy of the currently mapped executable.
+//! Probe the mapped build or a verified, locally configured installation.
 //! A job closes the whole probe tree on cancellation, timeout or dropped future.
-use super::ProbeLimits;
+use super::{ProbeLimits, Source};
 use core_instance::handoff::PinnedImage;
 use std::{future::Future, io, os::windows::io::BorrowedHandle, path::Path, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -8,16 +8,41 @@ use windows_security::job;
 
 pub(super) async fn probe(
     path: &Path,
+    source: Source,
     limits: ProbeLimits,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<(Vec<u8>, PinnedImage)> {
     let image = path.to_owned();
     let request = async {
-        let pins = tokio::task::spawn_blocking(move || PinnedImage::compatible(&image))
-            .await
-            .map_err(io::Error::other)??;
+        // Dropping the future closes this channel even during a blocking
+        // file read. Between blocks the worker also checks the original budget.
+        let (owner, lifetime) = tokio::sync::oneshot::channel::<()>();
+        let deadline = std::time::Instant::now() + limits.timeout;
+        let pins = tokio::task::spawn_blocking(move || {
+            let mut check = || {
+                if owner.is_closed() {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else if std::time::Instant::now() >= deadline {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    Ok(())
+                }
+            };
+            match source {
+                Source::Direct => PinnedImage::same_build(&image, &mut check),
+                Source::Configured(id) => PinnedImage::configured(&id, &image, &mut check),
+                Source::Resolved(_) => Err(io::ErrorKind::Unsupported.into()),
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        drop(lifetime);
+        if std::time::Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let mut command = Command::new(pins.path());
         command
+            .current_dir(pins.path().parent().ok_or(io::ErrorKind::InvalidInput)?)
             .arg("--describe-handoff")
             .kill_on_drop(true)
             .stdin(Stdio::null())

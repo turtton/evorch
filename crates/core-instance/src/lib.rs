@@ -51,6 +51,12 @@ pub const HANDOFF_FORMAT_VERSION: u32 = 2;
 #[cfg(feature = "recovery-test-support")]
 pub mod test_support {
     use super::InheritedHandoffProof;
+    pub fn with_predecessor(
+        proof: InheritedHandoffProof,
+        measured: String,
+    ) -> InheritedHandoffProof {
+        proof.with_predecessor(measured)
+    }
     pub fn inherited_handoff_proof(
         restart_id: String,
         config_identity: String,

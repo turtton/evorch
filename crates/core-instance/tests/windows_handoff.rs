@@ -56,6 +56,8 @@ mod windows {
             let (instance, proof) = Instance::adopt_handoff(&config, &root, entry).unwrap();
             assert_eq!(proof.config_identity(), config.identity());
             assert_eq!(proof.successor_epoch(), 42);
+            assert!(proof.matches_predecessor(&running_build_identity().unwrap()));
+            assert!(!proof.matches_predecessor("wrong predecessor"));
             assert_eq!(proof.nonce_hash(), "nonce");
             let instance = Arc::new(instance);
             assert!(instance.cold_boot_proof(43).is_err());
@@ -93,7 +95,7 @@ mod windows {
         let scenario = fs::read_to_string(root.join("mode")).unwrap();
         let path = std::env::current_exe().unwrap();
         let args = [root.as_os_str().to_owned(), scenario.as_str().into()];
-        let record = HandoffRecord {
+        let record = || HandoffRecord {
             restart_id: "planned".to_owned(),
             config_identity: config.identity().to_owned(),
             predecessor_epoch: 41,
@@ -114,6 +116,31 @@ mod windows {
             altered[0] ^= 1;
             fs::write(&bad, altered).unwrap();
             assert!(PinnedImage::compatible(&bad).is_err());
+            // Only the named installation path can measure a different
+            // build. Neither the raw probe nor "current" can opt into this.
+            for id in ["", "current", "../bad"] {
+                assert!(PinnedImage::configured(id, &bad, &mut || Ok(())).is_err());
+            }
+            let measured = PinnedImage::configured("configured", &bad, &mut || Ok(())).unwrap();
+            assert_ne!(measured.build(), running_build_identity().unwrap());
+            assert!(
+                instance
+                    .prepare_pinned_handoff(&signal, &measured, &args, record())
+                    .is_err()
+            );
+            let mut checks = 0;
+            let cancelled = PinnedImage::configured("configured", &copy, &mut || {
+                checks += 1;
+                if checks >= 3 {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(cancelled, Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
+            fs::rename(&copy, dir.join("unpinned.exe")).unwrap();
+            fs::rename(dir.join("unpinned.exe"), &copy).unwrap();
+            drop(measured);
             assert!(core_instance::handoff::pin_running_image(&target).is_err());
             let pins = PinnedImage::compatible(&target).unwrap();
             assert!(pins.revalidate(&copy).is_err(), "same bytes in another PE");
@@ -121,11 +148,11 @@ mod windows {
             assert!(fs::rename(&copy, &target).is_err(), "probe pins the binary");
             assert!(fs::rename(&dir, root.join("moved")).is_err());
             instance
-                .prepare_pinned_handoff(&signal, &pins, &args, record)
+                .prepare_pinned_handoff(&signal, &pins, &args, record())
                 .unwrap()
         } else {
             instance
-                .prepare_exec_handoff(&signal, &path, &args, record)
+                .prepare_exec_handoff(&signal, &path, &args, record())
                 .unwrap()
         };
         fs::write(root.join("prepared"), "waiting").unwrap();

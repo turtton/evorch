@@ -7,6 +7,8 @@ on:
       - crates/**/Cargo.toml
       - crates/**/build.rs
       - crates/**/tests/**windows*
+      - crates/evorch/tests/restart_admin.rs
+      - crates/evorch/tests/restart_admin/**
       - crates/evorch/tests/*_e2e.rs
       - crates/evorch/tests/support/**
       - crates/workbench-client/tests/**
@@ -41,9 +43,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked --no-fail-fast -p windows-security -p core-instance -p renderer-ipc -p workbench-client -p evorch
+      - run: cargo test --locked -p core-launcher --lib --features core-instance/recovery-test-support -- handoff
+      - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p windows-security -p core-instance -p renderer-ipc -p workbench-client -p evorch
       - run: cargo test --locked -p config --test settings_suite -- "core::"
-      - run: cargo test --locked -p core-instance --features recovery-test-support --test windows_handoff
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo test --locked -p sandbox --features keychain --lib -- scratch::windows::orphans owned::pty_unix::conpty
@@ -89,11 +91,11 @@ jobs:
           path: target/wasm32-wasip1/release
       - name: Build desktop binaries and exercise the isolated JS worker
         shell: pwsh
-        run: ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker
+        run: ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff
       - name: Exercise the native workbench, CLI and resident Core
         timeout-minutes: 4
         shell: pwsh
-        run: ./windows/smoke.ps1 "target/$env:PROFILE" -VerifyDatabase
+        run: ./windows/smoke.ps1 "target/$env:PROFILE" -VerifyDatabase -TestHandoff
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: evorch-windows-x64-${{ env.PROFILE }}

@@ -65,6 +65,10 @@ pub struct HandoffDescription {
     pub platform: String,
     pub tool_catalog: String,
 }
+// Windows v3 explicitly supports measuring the live predecessor of a
+// different build. An older successor would refuse it only after capture.
+const DESCRIPTION_VERSION: u32 = if cfg!(windows) { 3 } else { 2 };
+
 impl HandoffDescription {
     /// Used by a self-description entry *before* all ordinary initialization.
     pub fn for_running(
@@ -98,7 +102,7 @@ impl HandoffDescription {
         tool_catalog: String,
     ) -> io::Result<Self> {
         Ok(Self {
-            version: 2,
+            version: DESCRIPTION_VERSION,
             elf_path: std::env::current_exe()?,
             build_identity,
             handoff_format,
@@ -146,7 +150,7 @@ impl HandoffDescription {
         Ok(())
     }
     fn validate(&self) -> io::Result<()> {
-        if self.version != 2
+        if self.version != DESCRIPTION_VERSION
             || self.handoff_format == 0
             || self.restart_format == 0
             || self.snapshot_format == 0
@@ -162,12 +166,10 @@ impl HandoffDescription {
                 "invalid self-description",
             ));
         }
-        #[cfg(target_os = "linux")]
-        let actual = image_identity(&CoreBinary::explicit(&self.elf_path)?.0)?;
-        // Windows probes pin the exact PE before launch. The reply must
-        // describe that same object and the build independently verified there.
-        #[cfg(windows)]
-        let actual = running_build_identity()?;
+        Ok(())
+    }
+
+    fn require_measured_build(&self, actual: &str) -> io::Result<()> {
         if actual != self.build_identity {
             return Err(changed());
         }
@@ -311,11 +313,29 @@ fn check_containment(binary: &CoreBinary, root: Option<&Path>) -> io::Result<()>
     Ok(())
 }
 
+/// Only trusted preflight of a named local target can construct the
+/// configured variant. Preserve that source across the capture-time reprobe.
+#[derive(Clone)]
+enum Source {
+    Direct,
+    #[cfg(windows)]
+    Configured(String),
+    Resolved(PathBuf),
+}
+impl Source {
+    fn output(&self) -> Option<&Path> {
+        match self {
+            Self::Resolved(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// A probe observation, not an exec authorization. 4b must compare compatibility
 /// and re-probe at the final reversible point, then perform durable readback.
 pub struct HandoffTarget {
     requested: PathBuf,
-    output_root: Option<PathBuf>,
+    source: Source,
     binary: CoreBinary,
     #[cfg(target_os = "linux")]
     entry: Fingerprint,
@@ -334,11 +354,11 @@ impl HandoffTarget {
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
-        Self::probe_within(path, None, limits, cancel).await
+        Self::probe_within(path, Source::Direct, limits, cancel).await
     }
-    pub(super) async fn probe_within(
+    async fn probe_within(
         path: &Path,
-        output_root: Option<&Path>,
+        source: Source,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
@@ -346,7 +366,8 @@ impl HandoffTarget {
         #[cfg(target_os = "linux")]
         preflight_exec()?;
         #[cfg(windows)]
-        let (output, image) = supervisor::probe(path, limits, cancel).await?;
+        let (output, image) = supervisor::probe(path, source.clone(), limits, cancel).await?;
+        let output_root = source.output();
         let binary = CoreBinary::explicit(path)?;
         check_containment(&binary, output_root)?;
         #[cfg(target_os = "linux")]
@@ -358,12 +379,18 @@ impl HandoffTarget {
         let elf = CoreBinary::explicit(&description.elf_path)?;
         check_containment(&elf, output_root)?;
         #[cfg(target_os = "linux")]
-        let elf = Fingerprint::read(&elf)?;
+        let elf = {
+            description.require_measured_build(&image_identity(&elf.0)?)?;
+            Fingerprint::read(&elf)?
+        };
         #[cfg(windows)]
-        image.revalidate(&description.elf_path)?;
+        {
+            description.require_measured_build(image.build())?;
+            image.revalidate(&description.elf_path)?;
+        }
         let target = Self {
             requested: path.to_owned(),
-            output_root: output_root.map(Path::to_owned),
+            source,
             binary,
             #[cfg(target_os = "linux")]
             entry,
@@ -394,8 +421,7 @@ impl HandoffTarget {
         cancel: impl Future<Output = ()>,
     ) -> io::Result<()> {
         self.revalidate()?;
-        let next = Self::probe_within(&self.requested, self.output_root.as_deref(), limits, cancel)
-            .await?;
+        let next = Self::probe_within(&self.requested, self.source.clone(), limits, cancel).await?;
         if next.description != self.description {
             return Err(changed());
         }
@@ -410,8 +436,8 @@ impl HandoffTarget {
     pub fn revalidate(&self) -> io::Result<()> {
         let binary = CoreBinary::explicit(&self.requested)?;
         let elf = CoreBinary::explicit(&self.description.elf_path)?;
-        check_containment(&binary, self.output_root.as_deref())?;
-        check_containment(&elf, self.output_root.as_deref())?;
+        check_containment(&binary, self.source.output())?;
+        check_containment(&elf, self.source.output())?;
         if binary.0 != self.binary.0 {
             return Err(changed());
         }
@@ -584,4 +610,27 @@ mod tests {
         assert_eq!(ProtocolMismatch::of(&error), None);
         assert_eq!(ProtocolMismatch::of(&io::Error::other("unrelated")), None);
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn an_old_windows_descriptor_or_a_different_measurement_is_ineligible() {
+    let mut description = HandoffDescription::for_running_with_verified_identity(
+        "measured".into(),
+        1,
+        2,
+        3,
+        SchemaRange {
+            minimum: 1,
+            maximum: 2,
+        },
+        4,
+        "catalog".into(),
+    )
+    .unwrap();
+    description.validate().unwrap();
+    description.require_measured_build("measured").unwrap();
+    assert!(description.require_measured_build("other").is_err());
+    description.version = 2;
+    assert!(description.validate().is_err());
 }
