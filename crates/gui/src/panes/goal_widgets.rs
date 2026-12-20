@@ -6,7 +6,11 @@
 //! arrives as a borrowed [`GoalBandView`] whatever it was read from, the queue
 //! rows are drawn by the caller's closure, and a press comes back as a
 //! [`GoalAction`] for the owner to send.
-use crate::panes::conversation_plan::{PlanBand, band_row};
+use crate::panes::conversation_plan::{PlanBand, band_row, band_row_with};
+use crate::panes::pull_request_widgets::{
+    BarChoice, PullRequestBand, chip_cluster, description_max, drawer as drawer_in_band,
+    paint_notch, pull_request_row,
+};
 use crate::theme::widgets::{icon_button, labeled};
 use crate::theme::{icons, tokens::*};
 
@@ -100,6 +104,9 @@ pub struct BandOutput<Q> {
     pub details_wanted: f32,
     /// The plan band's open button was pressed this frame.
     pub open_plan: bool,
+    /// A control of the pull requests (a chip, the "+", a control or tab of the drawer) was
+    /// pressed this frame.
+    pub pull_request: Option<BarChoice>,
 }
 
 impl<Q> Default for BandOutput<Q> {
@@ -110,11 +117,15 @@ impl<Q> Default for BandOutput<Q> {
             details_viewport: 0.0,
             details_wanted: 0.0,
             open_plan: false,
+            pull_request: None,
         }
     }
 }
 
-/// Queued input rows, then the goal row, then the plan row, in one inset band.
+/// Queued input rows, then the goal row with its details, then the drawer of the pull
+/// request (while it is expanded), then the plan row, in one inset band. The plan row carries
+/// the chips of the pull requests at its right end; with pull requests and no plan the chips
+/// have a row of their own.
 /// Expanded goal details scroll within `details_max` so the composer below
 /// keeps its room. `id_salt` keeps the expanded state per conversation, and a
 /// frame without the goal leaves it as it was. With nothing to show the band
@@ -126,20 +137,28 @@ pub fn progress_band<Q>(
     queue: Option<impl FnOnce(&mut egui::Ui) -> Option<Q>>,
     details_max: f32,
     plan: Option<PlanBand<'_>>,
+    pull_requests: Option<PullRequestBand<'_, '_>>,
 ) -> BandOutput<Q> {
     let mut output = BandOutput::default();
     // Before the first plan there is no plan row, so it does not keep the band open.
     let plan = plan.filter(PlanBand::has_row);
-    if goal.is_none() && queue.is_none() && plan.is_none() {
+    if goal.is_none() && queue.is_none() && plan.is_none() && pull_requests.is_none() {
         return output;
     }
+    // What the band takes besides the description area, as it was last frame: the area may
+    // be as tall as the room less this.
+    let chrome_id = ui.scope_id().with("pull-request-band-chrome");
+    let chrome = ui
+        .data(|data| data.get_temp::<f32>(chrome_id))
+        .unwrap_or(0.0);
+    let mut drawn_description = None;
     let expanded_id = ui.scope_id().with(("progress-details", id_salt));
     let mut expanded = goal.and_then(|goal| {
         ui.data(|data| data.get_temp::<Expanded>(expanded_id))
             .filter(|stored| stored.goal_id == goal.goal_id)
             .map(|stored| stored.detail)
     });
-    ui.horizontal(|ui| {
+    let band = ui.horizontal(|ui| {
         ui.add_space(SP_3);
         egui::Frame::new()
             .fill(palette().SURFACE_RAISED)
@@ -155,15 +174,12 @@ pub fn progress_band<Q>(
                 ui.vertical(|ui| {
                     if let Some(queue) = queue {
                         output.queue_action = queue(ui);
-                        if goal.is_some() || plan.is_some() {
+                        if goal.is_some() || plan.is_some() || pull_requests.is_some() {
                             ui.separator();
                         }
                     }
                     if let Some(goal) = goal {
                         output.action = goal_row(ui, id_salt, goal, &mut expanded);
-                    }
-                    if let Some(plan) = plan {
-                        output.open_plan = band_row(ui, plan);
                     }
                     if let Some(detail) = expanded {
                         ui.separator();
@@ -178,9 +194,52 @@ pub fn progress_band<Q>(
                         output.details_viewport = details.inner_rect.height();
                         output.details_wanted = details.content_size.y.min(DETAILS_MAX_HEIGHT);
                     }
+                    let mut drawer = None;
+                    if let Some(prs) = pull_requests
+                        && prs.view.expanded
+                    {
+                        ui.add_space(SP_1);
+                        let max = description_max(prs.room, chrome);
+                        let out = drawer_in_band(ui, prs.view, max, &mut output.pull_request);
+                        drawn_description = Some(out.description);
+                        drawer = Some(out);
+                        // Room under the drawer for the notch that points at the chip.
+                        ui.add_space(SP_2);
+                    }
+                    let mut notch = None;
+                    if let Some(plan) = plan {
+                        output.open_plan = match pull_requests {
+                            Some(prs) => band_row_with(
+                                ui,
+                                plan,
+                                Some(&mut |ui: &mut egui::Ui, plan_end: f32| {
+                                    notch = chip_cluster(
+                                        ui,
+                                        prs.view,
+                                        &mut output.pull_request,
+                                        Some(plan_end),
+                                    );
+                                }),
+                            ),
+                            None => band_row(ui, plan),
+                        };
+                    } else if let Some(prs) = pull_requests {
+                        notch = pull_request_row(ui, prs.view, &mut output.pull_request);
+                    }
+                    if let (Some(drawer), Some(x)) = (drawer, notch) {
+                        paint_notch(ui, &drawer, x);
+                    }
                 });
             });
     });
+    if let Some(shown) = drawn_description {
+        let now = band.response.rect.height() - shown;
+        ui.data_mut(|data| data.insert_temp(chrome_id, now));
+        // The next frame's maximum is made from this: draw it at once when it moved.
+        if (now - chrome).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+    }
     if let Some(goal) = goal {
         ui.data_mut(|data| match expanded {
             Some(detail) => {
@@ -422,6 +481,7 @@ mod tests {
                     None::<fn(&mut egui::Ui) -> Option<()>>,
                     DETAILS_MAX_HEIGHT,
                     None,
+                    None,
                 );
             },
             Some("goal-1"),
@@ -442,6 +502,7 @@ mod tests {
                     Some(&state.goal),
                     None::<fn(&mut egui::Ui) -> Option<()>>,
                     DETAILS_MAX_HEIGHT,
+                    None,
                     None,
                 );
                 state.actions.extend(output.action);
@@ -567,6 +628,7 @@ mod tests {
                 Some(PlanBand {
                     summary: Some(&summary),
                 }),
+                None,
             );
             height = Some(ui.min_rect().height() - before);
         });

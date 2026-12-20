@@ -18,7 +18,7 @@ mod body;
 
 use crate::format;
 use crate::theme::icons;
-use crate::theme::text::{h3, medium, muted};
+use crate::theme::text::{h3, medium, muted, semibold};
 use crate::theme::tokens::*;
 use crate::theme::widgets::{ghost, primary_button, surface_frame};
 
@@ -682,7 +682,7 @@ pub struct HoverRow {
     pub auto: bool,
 }
 
-/// One chip of the bar's pull request switch.
+/// One chip of the pull request row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkChip {
     /// The link revision a press selects.
@@ -690,19 +690,89 @@ pub struct LinkChip {
     pub number: u64,
     /// `owner/repo#number`, the accessible name of the chip.
     pub label: String,
-    /// The glyph the chip shows after the number; `None` when the chip is only the number.
+    /// The glyph the chip shows after the number; `None` when the chip is only the number
+    /// (the pull request was not fetched yet).
     pub glyph: Option<PrGlyph>,
     /// The core made the link by itself; the chip says `auto` after the glyph.
     pub auto: Option<&'static str>,
 }
 
-/// The share of the conversation area the bar may take, expanded.
-pub const MAX_HEIGHT_SHARE: f32 = 0.4;
+/// The height the description area of the drawer has until the person drags the handle.
+pub const DESCRIPTION_DEFAULT: f32 = 120.0;
+/// The least the description area keeps, whatever is dragged.
+pub const DESCRIPTION_MIN: f32 = 64.0;
+/// What the conversation log keeps at least when the description area is at its tallest.
+pub const LOG_MIN_HEIGHT: f32 = 96.0;
+/// What an arrow key moves the description area by, and with Shift.
+pub const DESCRIPTION_STEP: f32 = 16.0;
+pub const DESCRIPTION_STEP_LARGE: f32 = 48.0;
+/// The accessible name of the handle that sets the height of the description area.
+pub const RESIZE_LABEL: &str = "Resize description";
+/// The height of the handle on the drawer's top edge, and the size of the grip in it.
+const HANDLE_HEIGHT: f32 = 10.0;
+const GRIP_SIZE: egui::Vec2 = egui::vec2(36.0, 4.0);
 
-/// The tallest the bar may be for a conversation area of `conversation_height`.
+/// Where the height the person chose for the description area is kept: in the window's
+/// memory only, one value for every thread and pull request, until the window closes.
+fn description_height_id() -> egui::Id {
+    egui::Id::unique("pull-request-description-height")
+}
+
+/// The tallest the description area may be: what the band may take (`room`, from which the
+/// question dock's share was taken already and which leaves the conversation log its least)
+/// less the rest of the band (`chrome`). It never drops under the minimum.
 #[must_use]
-pub fn max_bar_height(conversation_height: f32) -> f32 {
-    conversation_height * MAX_HEIGHT_SHARE
+pub fn description_max(room: f32, chrome: f32) -> f32 {
+    (room - chrome).max(DESCRIPTION_MIN)
+}
+
+/// `height` held between the minimum and `max`.
+#[must_use]
+pub fn clamp_description(height: f32, max: f32) -> f32 {
+    height.clamp(DESCRIPTION_MIN, max.max(DESCRIPTION_MIN))
+}
+
+/// A key on the handle of the description area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeKey {
+    Grow { large: bool },
+    Shrink { large: bool },
+    Minimum,
+    Maximum,
+}
+
+/// The height a key sets, held between the minimum and `max`.
+#[must_use]
+pub fn resized_by(height: f32, key: ResizeKey, max: f32) -> f32 {
+    let step = |large: bool| {
+        if large {
+            DESCRIPTION_STEP_LARGE
+        } else {
+            DESCRIPTION_STEP
+        }
+    };
+    let wanted = match key {
+        ResizeKey::Grow { large } => height + step(large),
+        ResizeKey::Shrink { large } => height - step(large),
+        ResizeKey::Minimum => DESCRIPTION_MIN,
+        ResizeKey::Maximum => max,
+    };
+    clamp_description(wanted, max)
+}
+
+/// What the person chose for the height of the description area, `None` until they did.
+#[must_use]
+pub fn chosen_description_height(ctx: &egui::Context) -> Option<f32> {
+    ctx.data(|data| data.get_temp::<f32>(description_height_id()))
+}
+
+fn choose_description_height(ctx: &egui::Context, height: Option<f32>) {
+    ctx.data_mut(|data| match height {
+        Some(height) => {
+            data.insert_temp(description_height_id(), height);
+        }
+        None => data.remove::<f32>(description_height_id()),
+    });
 }
 
 pub const REFRESH_LABEL: &str = "Refresh";
@@ -775,10 +845,6 @@ impl PrTab {
     }
 }
 
-/// The height of the tab's content, the same for every tab so that switching never moves
-/// the controls below it. Bounded by what the bar may take.
-pub const TAB_VIEWPORT_HEIGHT: f32 = 120.0;
-
 /// Everything the bar draws, built by its owner from what it read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarView<'a> {
@@ -791,8 +857,8 @@ pub struct BarView<'a> {
     pub body: Option<&'a str>,
     /// The selected tab of the expanded details.
     pub tab: PrTab,
-    /// The linked pull requests the bar switches between, newest first. Drawn as chips from
-    /// two on.
+    /// The linked pull requests the row switches between, newest first. Drawn as chips from
+    /// the first one on.
     pub links: Vec<LinkChip>,
     /// Whether the chips and the "+" that link another pull request are drawn (the Pull
     /// requests tab draws its own list and button).
@@ -810,8 +876,6 @@ pub struct BarView<'a> {
     pub mismatches: Vec<Mismatch>,
     pub auto_fix: Option<AutoFixControls>,
     pub expanded: bool,
-    /// Whether the caret that expands and collapses the bar is drawn.
-    pub collapsible: bool,
     /// Wall clock, nanoseconds since the Unix epoch.
     pub now_ns: i64,
     /// `false` greys out every action (another client holds the thread, or an operation runs).
@@ -835,44 +899,14 @@ pub enum BarChoice {
     LinkAnother,
 }
 
-/// Draws the bar as a bottom panel. `conversation_height` is the height of the area the bar
-/// shares with the transcript; the bar never grows past 40% of it.
-pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<BarChoice> {
-    let mut asked = None;
-    let frame = egui::Frame::new()
-        .fill(palette().SURFACE)
-        .stroke(egui::Stroke::new(1.0, palette().BORDER))
-        .corner_radius(egui::CornerRadius::same(R_LG))
-        .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_1 as i8));
-    egui::Panel::bottom(ui.scope_id().with("pull-request-bar"))
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(frame)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = SP_1;
-            let mut fixed = ui.spacing().interact_size.y + SP_1 * 4.0 + 2.0;
-            if ui.available_width() < SUMMARY_ROW_MIN_WIDTH {
-                fixed += WRAPPED_SUMMARY_EXTRA;
-            }
-            if view.switch && view.links.len() >= 2 {
-                fixed +=
-                    ui.spacing().interact_size.y + SP_1 + ui.spacing().scroll.allocated_width();
-            }
-            if view.expanded {
-                let room = (max_bar_height(conversation_height) - fixed).max(ROW_DENSE);
-                egui::ScrollArea::vertical()
-                    .id_salt("pull-request-details")
-                    .max_height(room)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        details(ui, view, room, TAB_VIEWPORT_HEIGHT, &mut asked)
-                    });
-                ui.separator();
-            }
-            link_chips(ui, view, &mut asked);
-            summary_row(ui, view, &mut asked);
-        });
-    asked
+/// What the progress band draws of the pull requests: the view, and the most height the band
+/// may take. The room is what the question dock leaves the band, less what the conversation
+/// log keeps ([`LOG_MIN_HEIGHT`]); the description area takes what the rest of the band
+/// leaves of it.
+#[derive(Debug, Clone, Copy)]
+pub struct PullRequestBand<'v, 'a> {
+    pub view: &'v BarView<'a>,
+    pub room: f32,
 }
 
 /// Draws the bar in place for the Pull requests tab: the summary, then the controls, each
@@ -885,7 +919,6 @@ pub fn bar_inline(
 ) -> Option<BarChoice> {
     let mut asked = None;
     ui.spacing_mut().item_spacing.y = SP_1;
-    link_chips(ui, view, &mut asked);
     summary_wrapped(ui, view, &mut asked);
     if view.expanded {
         ui.separator();
@@ -895,7 +928,7 @@ pub fn bar_inline(
             .id_salt("pull-request-details")
             .max_height(room)
             .auto_shrink([false, true])
-            .show(ui, |ui| details(ui, view, room, f32::INFINITY, &mut asked));
+            .show(ui, |ui| details(ui, view, room, &mut asked));
     }
     asked
 }
@@ -954,68 +987,38 @@ fn icon_action(ui: &mut Ui, enabled: bool, icon: &str, label: &str, hover: &str)
         .clicked()
 }
 
-/// The direction a row adds its controls in. A right-to-left row adds the rightmost first,
-/// so both read Auto fix, Send to agent, Reset count, Refresh, Unlink from the left.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ControlOrder {
-    RightToLeft,
-    LeftToRight,
-}
-
-fn refresh_and_unlink(
-    ui: &mut Ui,
-    view: &BarView<'_>,
-    asked: &mut Option<BarChoice>,
-    order: ControlOrder,
-) {
+/// Refresh and Unlink, after the auto fix controls.
+fn refresh_and_unlink(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
     let enabled = view.actions_enabled;
-    let unlink = |ui: &mut Ui| {
-        icon_action(
-            ui,
-            enabled,
-            icons::LINK_BREAK,
-            UNLINK_LABEL,
-            "Stop tracking this pull request for the thread",
-        )
-    };
-    let refresh = |ui: &mut Ui| {
-        icon_action(
-            ui,
-            enabled,
-            icons::ARROWS_CLOCKWISE,
-            REFRESH_LABEL,
-            "Fetch the pull request now",
-        )
-    };
-    // With one link the "+" ends the controls; from two on it ends the row of chips.
-    let plus = view.switch && view.links.len() < 2;
-    let link_another = |ui: &mut Ui| plus && link_another_button(ui, enabled);
-    let (refreshed, unlinked, linking) = match order {
-        ControlOrder::RightToLeft => {
-            let linking = link_another(ui);
-            let unlinked = unlink(ui);
-            (refresh(ui), unlinked, linking)
-        }
-        ControlOrder::LeftToRight => {
-            let refreshed = refresh(ui);
-            let unlinked = unlink(ui);
-            (refreshed, unlinked, link_another(ui))
-        }
-    };
+    let refreshed = icon_action(
+        ui,
+        enabled,
+        icons::ARROWS_CLOCKWISE,
+        REFRESH_LABEL,
+        "Fetch the pull request now",
+    );
+    let unlinked = icon_action(
+        ui,
+        enabled,
+        icons::LINK_BREAK,
+        UNLINK_LABEL,
+        "Stop tracking this pull request for the thread",
+    );
     if refreshed {
         *asked = Some(BarChoice::Refresh);
     }
     if unlinked {
         *asked = Some(BarChoice::Unlink);
     }
-    if linking {
-        *asked = Some(BarChoice::LinkAnother);
-    }
 }
 
 /// The "+" that opens the dialog linking another pull request.
 fn link_another_button(ui: &mut Ui, enabled: bool) -> bool {
-    let response = ui.add_enabled(enabled, ghost(RichText::new(icons::PLUS)));
+    let side = ROW_DENSE - SP_1;
+    let response = ui.add_enabled(
+        enabled,
+        ghost(RichText::new(icons::PLUS)).min_size(egui::vec2(side, side)),
+    );
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, LINK_ANOTHER_LABEL));
     response
@@ -1024,119 +1027,325 @@ fn link_another_button(ui: &mut Ui, enabled: bool) -> bool {
         .clicked()
 }
 
-/// The chips of the linked pull requests, from two links on: one per link, the shown one
-/// selected, and the "+" after them. A chip is the number, then the glyph it was given.
-fn link_chips(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
-    if !view.switch || view.links.len() < 2 {
-        return;
-    }
-    // One row of a fixed height, whatever the number of links or the width: the chips scroll
-    // sideways and the "+" stays after them, outside the scroll, so it is always in reach.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = SP_1;
-        let reserve = ui.spacing().interact_size.x + ui.spacing().item_spacing.x * 2.0;
-        let width = (ui.available_width() - reserve).max(ROW_DENSE);
-        egui::ScrollArea::horizontal()
-            .id_salt("pull-request-chips")
-            .max_width(width)
-            .auto_shrink([true, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = SP_1;
-                    chip_buttons(ui, view, asked);
-                });
-            });
-        if link_another_button(ui, view.actions_enabled) {
-            *asked = Some(BarChoice::LinkAnother);
-        }
-    });
+/// A chip: its height, the sizes of its text and glyph, its padding (left, right) and the
+/// width the end of the row fades over while more chips wait beyond it.
+const CHIP_HEIGHT: f32 = 24.0;
+const CHIP_TEXT: f32 = 12.5;
+const CHIP_GLYPH: f32 = 15.0;
+const CHIP_PAD: (f32, f32) = (6.0, 8.0);
+const CHIP_FADE: f32 = 18.0;
+
+/// A chip's border at rest and when it is the one shown, as a share of the way from the border
+/// colour to the muted text colour.
+const CHIP_BORDER_SHARE: f32 = 0.16;
+const CHIP_BORDER_SELECTED_SHARE: f32 = 0.6;
+
+fn chip_border(selected: bool) -> Color32 {
+    let share = if selected {
+        CHIP_BORDER_SELECTED_SHARE
+    } else {
+        CHIP_BORDER_SHARE
+    };
+    palette().BORDER.lerp_to_gamma(palette().TEXT_MUTED, share)
 }
 
-/// The chip of each link. The chip of the shown link is scrolled into view until it is
-/// seen once (the first frame does not know the width of the row yet), then left alone so the
-/// row can be scrolled by hand.
-fn chip_buttons(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
-    let scrolled_to = ui.scope_id().with("scrolled-to");
-    for chip in &view.links {
-        let selected = view.selected == Some(chip.revision);
-        let (text, color) = match chip.glyph {
-            Some(PrGlyph::Merged) => (
-                format!("#{} merged", chip.number),
-                glyph_style(PrGlyph::Merged).1,
-            ),
-            Some(PrGlyph::Closed) => (
-                format!("#{} closed", chip.number),
-                glyph_style(PrGlyph::Closed).1,
-            ),
-            Some(glyph) => {
-                let (icon, color) = glyph_style(glyph);
-                (format!("#{} {icon}", chip.number), color)
-            }
-            None => (format!("#{}", chip.number), palette().TEXT),
-        };
-        let mut label = egui::text::LayoutJob::default();
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        label.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
-        let mut name = match chip.glyph {
-            Some(glyph) => format!("{}: {}", chip.label, glyph.word()),
-            None => chip.label.clone(),
-        };
-        if let Some(word) = chip.auto {
-            label.append(
-                &icons::with_icon(icons::SPARKLE, word),
-                SP_1,
-                egui::TextFormat::simple(font, palette().INFO),
+/// One chip, laid out: its text, size, accessible name and hover.
+struct PreparedChip {
+    revision: u64,
+    glyph: Option<PrGlyph>,
+    galley: std::sync::Arc<egui::Galley>,
+    size: egui::Vec2,
+    name: String,
+    hover: String,
+}
+
+/// The words of a chip: the number, the glyph of an open pull request (a failing one says so
+/// in bold, as colour is not the only signal), the word of a merged or closed one, and the
+/// sparkle of a link the core made by itself.
+fn chip_job(ui: &Ui, chip: &LinkChip) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let style = ui.style();
+    let mut push = |text: RichText| {
+        text.append_to(&mut job, style, egui::FontSelection::Default, Align::Center);
+    };
+    let text = |text: String, color: Color32| RichText::new(text).size(CHIP_TEXT).color(color);
+    match chip.glyph {
+        None => push(text(format!("#{}", chip.number), palette().TEXT)),
+        Some(glyph @ (PrGlyph::Merged | PrGlyph::Closed)) => push(text(
+            format!("#{} {}", chip.number, glyph.word()),
+            glyph_style(glyph).1,
+        )),
+        Some(PrGlyph::Failing) => {
+            let (icon, color) = glyph_style(PrGlyph::Failing);
+            push(text(format!("#{} ", chip.number), color));
+            push(RichText::new(icon).size(CHIP_GLYPH).color(color));
+            push(
+                semibold(format!(" {}", PrGlyph::Failing.word()))
+                    .size(CHIP_TEXT)
+                    .color(color),
             );
-            name = format!("{name}, {word}");
         }
-        let response = ui.selectable_label(selected, label);
-        response
-            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
-        if selected && ui.data(|d| d.get_temp::<u64>(scrolled_to)) != Some(chip.revision) {
-            if ui.clip_rect().contains_rect(response.rect) {
-                ui.data_mut(|d| d.insert_temp(scrolled_to, chip.revision));
-            } else {
-                response.scroll_to_me(None);
-            }
+        Some(glyph) => {
+            let (icon, color) = glyph_style(glyph);
+            push(text(format!("#{} ", chip.number), palette().TEXT));
+            push(RichText::new(icon).size(CHIP_GLYPH).color(color));
         }
-        let hover = if chip.auto.is_some() {
-            format!("{name}\n{AUTO_LINK_NOTE}")
-        } else {
-            name.clone()
-        };
-        if response.on_hover_text(hover).clicked() && !selected {
-            *asked = Some(BarChoice::SelectLink(chip.revision));
-        }
+    }
+    if let Some(word) = chip.auto {
+        push(text(
+            format!(" {}", icons::with_icon(icons::SPARKLE, word)),
+            palette().INFO,
+        ));
+    }
+    job
+}
+
+fn prepare_chip(ui: &Ui, chip: &LinkChip) -> PreparedChip {
+    let galley = egui::WidgetText::from(chip_job(ui, chip)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let size = egui::vec2(CHIP_PAD.0 + galley.size().x + CHIP_PAD.1, CHIP_HEIGHT);
+    let mut name = match chip.glyph {
+        Some(glyph) => format!("{}: {}", chip.label, glyph.word()),
+        None => chip.label.clone(),
+    };
+    if let Some(word) = chip.auto {
+        name = format!("{name}, {word}");
+    }
+    let hover = if chip.auto.is_some() {
+        format!("{name}\n{AUTO_LINK_NOTE}")
+    } else {
+        name.clone()
+    };
+    PreparedChip {
+        revision: chip.revision,
+        glyph: chip.glyph,
+        galley,
+        size,
+        name,
+        hover,
     }
 }
 
-fn send_and_reset(
+/// Draws a chip and says whether it was pressed. A failing one has the error fill and border;
+/// shown, it also has a ring of two points outside.
+fn chip_button(ui: &mut Ui, chip: &PreparedChip, selected: bool) -> egui::Response {
+    let id = ui.scope_id().with(("pull-request-chip", chip.revision));
+    let (_, rect) = ui.allocate_space(chip.size);
+    let response = ui.interact(rect, id, Sense::click());
+    let colors = palette();
+    let failing = chip.glyph == Some(PrGlyph::Failing);
+    let radius = egui::CornerRadius::same((CHIP_HEIGHT / 2.0) as u8);
+    if ui.is_rect_visible(rect) {
+        let (fill, border) = if failing {
+            (colors.ERROR_SURFACE, colors.ERROR)
+        } else {
+            let fill = if response.hovered() {
+                colors.HOVER_ROW
+            } else {
+                colors.CANVAS
+            };
+            (fill, chip_border(selected))
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            radius,
+            fill,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        if failing && selected {
+            // The ring lies outside the row's own height: painted with a clip rect that leaves
+            // the row's width as it is and gives the ring its two points above and below.
+            let clip = egui::Rect::from_x_y_ranges(
+                ui.clip_rect().x_range(),
+                (rect.top() - 3.0)..=(rect.bottom() + 3.0),
+            );
+            painter.with_clip_rect(clip).rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(2.0, colors.ERROR),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let at = egui::pos2(
+            rect.left() + CHIP_PAD.0,
+            rect.center().y - chip.galley.size().y / 2.0,
+        );
+        painter.galley(at, chip.galley.clone(), colors.TEXT);
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &chip.name));
+    response
+}
+
+/// Paints the right end of `rect` fading into `fill`, to say that more chips wait beyond it.
+fn fade_right(painter: &egui::Painter, rect: egui::Rect, fill: Color32) {
+    let fade = CHIP_FADE.min(rect.width());
+    let from = rect.right() - fade;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(egui::pos2(from, rect.top()), Color32::TRANSPARENT);
+    mesh.colored_vertex(egui::pos2(rect.right(), rect.top()), fill);
+    mesh.colored_vertex(egui::pos2(rect.right(), rect.bottom()), fill);
+    mesh.colored_vertex(egui::pos2(from, rect.bottom()), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Whether the chip at `chip` is in view in the row's `viewport`: the whole chip, or, for a
+/// chip wider than the row, the row full of it. Only the whole chip would never be seen for
+/// one that is wider, and the row would be pulled back whenever it is scrolled by hand.
+fn chip_is_in_view(viewport: egui::Rect, chip: egui::Rect) -> bool {
+    let visible = chip.intersect(viewport);
+    visible.width() > 0.0
+        && visible.height() > 0.0
+        && visible.width() >= chip.width().min(viewport.width()) - 0.5
+        && visible.height() >= chip.height().min(viewport.height()) - 0.5
+}
+
+/// The chips of the thread's pull requests and the "+" that links another, in the tail of a
+/// row laid out right to left: the "+" first (at the end), then the row of chips, newest
+/// first, which is as wide as its chips up to what is left and scrolls sideways beyond
+/// that (no scroll bar, a fade at the end). Pressing the shown chip opens and closes the
+/// drawer, pressing another shows that one.
+///
+/// `plan_end` is where the row's own content ends: when given, a dotted line joins it to the
+/// chips. Returns the x the shown chip is at when it is in view, for the notch of the drawer.
+pub fn chip_cluster(
     ui: &mut Ui,
     view: &BarView<'_>,
     asked: &mut Option<BarChoice>,
-    order: ControlOrder,
-) {
+    plan_end: Option<f32>,
+) -> Option<f32> {
+    if !view.switch {
+        return None;
+    }
+    if link_another_button(ui, view.actions_enabled) {
+        *asked = Some(BarChoice::LinkAnother);
+    }
+    let chips: Vec<PreparedChip> = view
+        .links
+        .iter()
+        .map(|chip| prepare_chip(ui, chip))
+        .collect();
+    if chips.is_empty() {
+        return None;
+    }
+    let gap = SP_1;
+    let total = chips.iter().map(|chip| chip.size.x).sum::<f32>() + gap * (chips.len() - 1) as f32;
+    let width = total.min((ui.available_width() - ui.spacing().item_spacing.x).max(0.0));
+    let (_, row) = ui.allocate_space(egui::vec2(width, CHIP_HEIGHT));
+    let shown_x = std::cell::Cell::new(None);
+    let scrolled_to = egui::Id::unique("pull-request-chips-scrolled-to");
+    let scroll = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("pull-request-chips")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for chip in &chips {
+                            let selected = view.selected == Some(chip.revision);
+                            let response = chip_button(ui, chip, selected);
+                            if selected {
+                                shown_x.set(Some(response.rect));
+                                // Scrolled into view until it was seen once (the first frame
+                                // does not know the width of the row yet), then left alone so
+                                // the row can be scrolled by hand.
+                                let seen = ui.data(|d| d.get_temp::<u64>(scrolled_to));
+                                if seen != Some(chip.revision) {
+                                    if chip_is_in_view(ui.clip_rect(), response.rect) {
+                                        ui.data_mut(|d| d.insert_temp(scrolled_to, chip.revision));
+                                    } else {
+                                        response.scroll_to_me(None);
+                                    }
+                                }
+                            }
+                            let pressed = response.clone().on_hover_text(&chip.hover).clicked();
+                            if pressed {
+                                *asked = Some(if selected {
+                                    BarChoice::ToggleExpanded
+                                } else {
+                                    BarChoice::SelectLink(chip.revision)
+                                });
+                            }
+                        }
+                    })
+            },
+        )
+        .inner;
+    let viewport = scroll.inner_rect;
+    let more = scroll.state.clamped_offset().x + viewport.width() < scroll.content_size.x - 1.0;
+    if more {
+        fade_right(ui.painter(), viewport, palette().SURFACE_RAISED);
+    }
+    if let Some(from) = plan_end {
+        let failing = chips
+            .iter()
+            .any(|chip| chip.glyph == Some(PrGlyph::Failing));
+        let color = if failing {
+            palette().ERROR.gamma_multiply(0.7)
+        } else {
+            palette().TEXT_MUTED.gamma_multiply(0.6)
+        };
+        let (start, end) = (from + SP_2, row.left() - SP_1);
+        if end - start >= SP_3 {
+            let y = row.center().y;
+            ui.painter().extend(egui::Shape::dotted_line(
+                &[egui::pos2(start, y), egui::pos2(end, y)],
+                color,
+                SP_1,
+                1.0,
+            ));
+        }
+    }
+    shown_x
+        .get()
+        .filter(|chip: &egui::Rect| {
+            chip.center().x >= viewport.left() + SP_2 && chip.center().x <= viewport.right() - SP_2
+        })
+        .map(|chip| chip.center().x)
+}
+
+/// The row of a thread that links pull requests and has no plan: the pull request icon, its
+/// name, and the chips with the "+". Returns what [`chip_cluster`] does.
+pub fn pull_request_row(
+    ui: &mut Ui,
+    view: &BarView<'_>,
+    asked: &mut Option<BarChoice>,
+) -> Option<f32> {
+    let mut notch = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(CHIP_HEIGHT);
+        ui.label(RichText::new(icons::GIT_PULL_REQUEST).color(palette().TEXT_MUTED));
+        ui.label(muted("Pull requests"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            notch = chip_cluster(ui, view, asked, None);
+        });
+    });
+    notch
+}
+
+fn send_and_reset(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
     let Some(controls) = &view.auto_fix else {
         return;
     };
     let enabled = view.actions_enabled;
-    let reset = |ui: &mut Ui| {
-        controls
-            .reset
-            .as_ref()
-            .is_some_and(|reset| control_button(ui, RESET_LABEL, reset, enabled).clicked())
-    };
-    let send = |ui: &mut Ui| control_button(ui, SEND_LABEL, &controls.send, enabled).clicked();
-    let (reset, send) = match order {
-        ControlOrder::RightToLeft => {
-            let reset = reset(ui);
-            (reset, send(ui))
-        }
-        ControlOrder::LeftToRight => {
-            let send = send(ui);
-            (reset(ui), send)
-        }
-    };
+    let send = control_button(ui, SEND_LABEL, &controls.send, enabled).clicked();
+    let reset = controls
+        .reset
+        .as_ref()
+        .is_some_and(|reset| control_button(ui, RESET_LABEL, reset, enabled).clicked());
     if reset {
         *asked = Some(BarChoice::ResetCount);
     }
@@ -1168,66 +1377,27 @@ fn auto_fix_toggle(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice
 /// Narrower than this the one-row summary has no room for its facts and its controls, so they
 /// wrap (as in the Pull requests tab) instead of running over one another.
 const SUMMARY_ROW_MIN_WIDTH: f32 = 640.0;
-/// What the wrapped summary takes beyond one row, when the bar limits its height.
-const WRAPPED_SUMMARY_EXTRA: f32 = 64.0;
 
 /// The summary, then the controls, each wrapping within the width.
 fn summary_wrapped(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = SP_2;
-        summary_facts(ui, view, asked);
+        summary_facts(ui, view);
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = SP_2;
-        auto_fix_toggle(ui, view, asked);
-        send_and_reset(ui, view, asked, ControlOrder::LeftToRight);
-        refresh_and_unlink(ui, view, asked, ControlOrder::LeftToRight);
+        auto_fix_controls(ui, view, asked);
     });
 }
 
-fn summary_row(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
-    if ui.available_width() < SUMMARY_ROW_MIN_WIDTH {
-        summary_wrapped(ui, view, asked);
-        return;
-    }
-    // One row tall. `with_layout` alone fills all the height left, which a panel keeps from
-    // the last frame, so a bar that was expanded would stay as tall after collapsing.
-    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = SP_2;
-        refresh_and_unlink(ui, view, asked, ControlOrder::RightToLeft);
-        send_and_reset(ui, view, asked, ControlOrder::RightToLeft);
-        auto_fix_toggle(ui, view, asked);
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = SP_2;
-            summary_facts(ui, view, asked);
-        });
-    });
+/// Auto fix, Send to agent, Reset count, Refresh, Unlink, in that order.
+fn auto_fix_controls(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
+    auto_fix_toggle(ui, view, asked);
+    send_and_reset(ui, view, asked);
+    refresh_and_unlink(ui, view, asked);
 }
 
-fn summary_facts(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
-    if view.collapsible {
-        let caret = if view.expanded {
-            icons::CARET_DOWN
-        } else {
-            icons::CARET_UP
-        };
-        let toggle = ui.add(ghost(RichText::new(caret)));
-        toggle.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                true,
-                if view.expanded {
-                    "Collapse pull request"
-                } else {
-                    "Expand pull request"
-                },
-            )
-        });
-        if toggle.clicked() {
-            *asked = Some(BarChoice::ToggleExpanded);
-        }
-    }
+fn summary_facts(ui: &mut Ui, view: &BarView<'_>) {
     let (icon, color) = glyph_style(view.glyph);
     if let Some(number) = view.number {
         ui.label(medium(format!("#{number}")));
@@ -1287,17 +1457,11 @@ fn hover(response: egui::Response, text: &str) -> egui::Response {
         .on_disabled_hover_text(text.to_owned())
 }
 
-/// The expanded part of the bar, within `room`: what identifies the pull request and whatever
-/// needs attention, then the tab row, then the selected tab in a viewport of a fixed height.
-/// The status lines and the checkout warnings sit between the two and stay in view whichever tab
-/// is open.
-fn details(
-    ui: &mut Ui,
-    view: &BarView<'_>,
-    room: f32,
-    tab_cap: f32,
-    asked: &mut Option<BarChoice>,
-) {
+/// The expanded part of the bar in the Pull requests tab, within `room`: what identifies the
+/// pull request and whatever needs attention, then the tab row, then the selected tab in a
+/// viewport of a fixed height. The status lines and the checkout warnings sit between the two
+/// and stay in view whichever tab is open.
+fn details(ui: &mut Ui, view: &BarView<'_>, room: f32, asked: &mut Option<BarChoice>) {
     ui.spacing_mut().item_spacing.y = SP_1;
     let top = ui.cursor().top();
     let Some(facts) = &view.facts else {
@@ -1338,24 +1502,386 @@ fn details(
     }
     // What the header took is off the room; the rest is the content, the same on every tab
     // because the header is.
-    let viewport = (room - (ui.cursor().top() - top) - SP_1).clamp(ROW_DENSE * 2.0, tab_cap);
+    let viewport = (room - (ui.cursor().top() - top) - SP_1).max(ROW_DENSE * 2.0);
     tab_content(ui, view, facts, viewport);
+}
+
+fn tab_button(
+    ui: &mut Ui,
+    view: &BarView<'_>,
+    facts: &FactsRows<'_>,
+    tab: PrTab,
+    asked: &mut Option<BarChoice>,
+) {
+    let selected = view.tab == tab;
+    let mut text = RichText::new(tab.label());
+    if tab == PrTab::Checks && facts.checks.iter().any(CheckRow::failed) {
+        text = text.color(palette().ERROR_FG);
+    }
+    if ui.selectable_label(selected, text).clicked() && !selected {
+        *asked = Some(BarChoice::SelectTab(tab));
+    }
 }
 
 fn tab_row(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>, asked: &mut Option<BarChoice>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = SP_1;
         for tab in PrTab::ALL {
-            let selected = view.tab == tab;
-            let mut text = RichText::new(tab.label());
-            if tab == PrTab::Checks && facts.checks.iter().any(CheckRow::failed) {
-                text = text.color(palette().ERROR_FG);
-            }
-            if ui.selectable_label(selected, text).clicked() && !selected {
-                *asked = Some(BarChoice::SelectTab(tab));
-            }
+            tab_button(ui, view, facts, tab, asked);
         }
     });
+}
+
+/// The drawer: what the Pull requests tab's bar holds, in rows. It sits in the band above the
+/// plan row, and is drawn while the bar is expanded.
+///
+/// Its top edge is a handle that sets the height of the description area; the height is kept
+/// in the window's memory (see [`chosen_description_height`]) and held between
+/// [`DESCRIPTION_MIN`] and `max_description`. Then come the number, state, CI, statuses and
+/// the title; the repository, review and last fetch; the controls and the tabs; for a failing
+/// pull request the names of the checks that failed; the checkout warnings; and the
+/// description area, the same height whichever tab is open.
+pub fn drawer(
+    ui: &mut Ui,
+    view: &BarView<'_>,
+    max_description: f32,
+    asked: &mut Option<BarChoice>,
+) -> DrawerOut {
+    let failing = view.glyph == PrGlyph::Failing;
+    let border = if failing {
+        palette().ERROR
+    } else {
+        palette().BORDER
+    };
+    let frame = egui::Frame::new()
+        .fill(palette().SURFACE)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(R_MD))
+        .inner_margin(egui::Margin {
+            left: DRAWER_PAD_X as i8,
+            right: DRAWER_PAD_X as i8,
+            top: 0,
+            bottom: SP_1 as i8 + 2,
+        });
+    let mut description = 0.0;
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = SP_1;
+        description = drawer_body(ui, view, max_description, asked);
+    });
+    DrawerOut {
+        rect: shown.response.rect,
+        description,
+        failing,
+    }
+}
+
+/// Where the drawer was drawn and how tall its description area was.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawerOut {
+    pub rect: egui::Rect,
+    pub description: f32,
+    pub failing: bool,
+}
+
+/// The side padding of the drawer.
+const DRAWER_PAD_X: f32 = 10.0;
+/// The notch on the lower edge of the drawer: its width, and how far it reaches below.
+const NOTCH_WIDTH: f32 = 12.0;
+
+fn drawer_body(
+    ui: &mut Ui,
+    view: &BarView<'_>,
+    max_description: f32,
+    asked: &mut Option<BarChoice>,
+) -> f32 {
+    let chosen = chosen_description_height(ui.ctx()).unwrap_or(DESCRIPTION_DEFAULT);
+    let height = resize_handle(
+        ui,
+        clamp_description(chosen, max_description),
+        max_description,
+    );
+    if ui.available_width() < SUMMARY_ROW_MIN_WIDTH {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = SP_2;
+            summary_facts(ui, view);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = SP_2;
+            summary_facts(ui, view);
+        });
+    }
+    let facts = view.facts.as_ref();
+    if let Some(facts) = facts {
+        detail_line(ui, view, facts);
+    }
+    controls_and_tabs(ui, view, facts, asked);
+    let Some(facts) = facts else {
+        ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+            ui.set_min_height(height);
+            ui.label(muted(match view.failure_message {
+                Some(message) => format!("Not fetched yet: {message}"),
+                None => "Waiting for the first fetch".to_owned(),
+            }));
+        });
+        return height;
+    };
+    failure_line(ui, view, facts);
+    for mismatch in &view.mismatches {
+        ui.label(
+            RichText::new(icons::with_icon(icons::WARNING, mismatch.text()))
+                .color(palette().WARNING_FG),
+        );
+    }
+    // The room is made here (a row's own layout would leave the scroll area little height).
+    ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+        tab_content(ui, view, facts, height);
+    });
+    height
+}
+
+/// Which pull request this is, how its review stands and when it was last fetched, small and
+/// muted.
+fn detail_line(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>) {
+    let mut parts = Vec::new();
+    if let Some(label) = &view.label {
+        parts.push(label.clone());
+    }
+    parts.push(format!("Review: {}", review_word(facts.review)));
+    parts.push(view.fetched_at_ns.map_or_else(
+        || "never fetched".to_owned(),
+        |at| format!("last fetched {}", age(view.now_ns, at)),
+    ));
+    ui.add(egui::Label::new(muted(parts.join(" · "))).wrap());
+}
+
+/// The controls on the left and the tabs on the right; narrower than
+/// [`SUMMARY_ROW_MIN_WIDTH`] the tabs wrap under the controls.
+fn controls_and_tabs(
+    ui: &mut Ui,
+    view: &BarView<'_>,
+    facts: Option<&FactsRows<'_>>,
+    asked: &mut Option<BarChoice>,
+) {
+    if ui.available_width() < SUMMARY_ROW_MIN_WIDTH {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = SP_2;
+            auto_fix_controls(ui, view, asked);
+        });
+        if let Some(facts) = facts {
+            tab_row(ui, view, facts, asked);
+        }
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_2;
+        auto_fix_controls(ui, view, asked);
+        if let Some(facts) = facts {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = SP_1;
+                for tab in PrTab::ALL.into_iter().rev() {
+                    tab_button(ui, view, facts, tab, asked);
+                }
+            });
+        }
+    });
+}
+
+/// For a failing pull request, one line on a red ground: the checks that failed, and where to
+/// read more.
+fn failure_line(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>) {
+    if view.glyph != PrGlyph::Failing {
+        return;
+    }
+    let names: Vec<&str> = facts
+        .checks
+        .iter()
+        .filter(|check| check.failed())
+        .map(|check| check.name)
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let text = icons::with_icon(
+        icons::X,
+        format!(
+            "{} failed · see the Checks tab for details",
+            names.join(", ")
+        ),
+    );
+    egui::Frame::new()
+        .fill(palette().ERROR_SURFACE)
+        .corner_radius(egui::CornerRadius::same(R_SM))
+        .inner_margin(egui::Margin::symmetric(SP_2 as i8, 2))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(FONT_SMALL)
+                        .color(palette().ERROR_FG),
+                )
+                .truncate(),
+            );
+        });
+}
+
+/// The handle on the drawer's top edge, a separator that sets the height of the description
+/// area. Dragging up grows the area and follows the pointer; a double click goes back to the
+/// default; once it has focus the arrow keys move it (by 16 points, 48 with Shift), Home
+/// takes the minimum and End the maximum; assistive technology finds a splitter named
+/// [`RESIZE_LABEL`] with the height as its value. Returns the height the area has now.
+fn resize_handle(ui: &mut Ui, shown: f32, max: f32) -> f32 {
+    let ctx = ui.ctx().clone();
+    let (strip, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), HANDLE_HEIGHT),
+        Sense::hover(),
+    );
+    // Across the drawer's side padding too.
+    let rect = strip.expand2(egui::vec2(DRAWER_PAD_X, 0.0));
+    let id = egui::Id::unique("pull-request-description-handle");
+    let response = ui
+        .interact(rect, id, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    let drag_id = id.with("drag");
+    let mut height = shown;
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    if response.drag_started()
+        && let Some(pressed) = ui.input(|input| input.pointer.press_origin())
+    {
+        // Measured from where the button went down, not from where the drag was noticed.
+        ctx.data_mut(|data| data.insert_temp(drag_id, (pressed.y, shown)));
+    }
+    if response.dragged()
+        && let Some(pointer) = response.interact_pointer_pos()
+        && let Some((from, start)) = ctx.data(|data| data.get_temp::<(f32, f32)>(drag_id))
+    {
+        // The drawer grows upwards, so its top edge follows the pointer.
+        height = clamp_description(start + (from - pointer.y), max);
+    }
+    let mut key = None;
+    if response.has_focus() {
+        ctx.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..egui::EventFilter::default()
+                },
+            );
+        });
+        key = ui.input_mut(|input| {
+            let shift = egui::Modifiers::SHIFT;
+            let none = egui::Modifiers::NONE;
+            if input.consume_key(shift, egui::Key::ArrowUp) {
+                Some(ResizeKey::Grow { large: true })
+            } else if input.consume_key(shift, egui::Key::ArrowDown) {
+                Some(ResizeKey::Shrink { large: true })
+            } else if input.consume_key(none, egui::Key::ArrowUp) {
+                Some(ResizeKey::Grow { large: false })
+            } else if input.consume_key(none, egui::Key::ArrowDown) {
+                Some(ResizeKey::Shrink { large: false })
+            } else if input.consume_key(none, egui::Key::Home) {
+                Some(ResizeKey::Minimum)
+            } else if input.consume_key(none, egui::Key::End) {
+                Some(ResizeKey::Maximum)
+            } else {
+                None
+            }
+        });
+    }
+    let steps = ui.input(|input| {
+        input.num_accesskit_action_requests(id, egui::accesskit::Action::Increment) as f32
+            - input.num_accesskit_action_requests(id, egui::accesskit::Action::Decrement) as f32
+    });
+    if let Some(key) = key {
+        height = resized_by(height, key, max);
+    } else if steps != 0.0 {
+        height = clamp_description(height + steps * DESCRIPTION_STEP, max);
+    }
+    if response.double_clicked() {
+        height = clamp_description(DESCRIPTION_DEFAULT, max);
+        choose_description_height(&ctx, None);
+    } else if (height - shown).abs() > f32::EPSILON {
+        choose_description_height(&ctx, Some(height));
+    }
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Splitter, true, RESIZE_LABEL);
+        info.value = Some(f64::from(height));
+        info
+    });
+    ctx.accesskit_node_builder(id, |node| {
+        node.set_orientation(egui::accesskit::Orientation::Horizontal);
+        node.set_min_numeric_value(f64::from(DESCRIPTION_MIN));
+        node.set_max_numeric_value(f64::from(max.max(DESCRIPTION_MIN)));
+        node.set_numeric_value_step(f64::from(DESCRIPTION_STEP));
+        if height < max {
+            node.add_action(egui::accesskit::Action::Increment);
+        }
+        if DESCRIPTION_MIN < height {
+            node.add_action(egui::accesskit::Action::Decrement);
+        }
+    });
+    if ui.is_rect_visible(rect) {
+        let colors = palette();
+        let engaged = response.hovered() || response.dragged() || response.has_focus();
+        let grip = egui::Rect::from_center_size(strip.center(), GRIP_SIZE);
+        let color = if engaged {
+            colors.TEXT_MUTED
+        } else {
+            colors.TEXT_MUTED.gamma_multiply(0.5)
+        };
+        ui.painter()
+            .rect_filled(grip, egui::CornerRadius::same(2), color);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                grip.expand(3.0),
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(1.0, colors.ACCENT),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+    height
+}
+
+/// Paints the notch on the lower edge of the drawer at `x`: a diamond of the drawer's own
+/// ground that reaches [`NOTCH_WIDTH`] / 2 below the edge and breaks the border where it
+/// crosses it, pointing at the shown chip.
+pub fn paint_notch(ui: &Ui, drawer: &DrawerOut, x: f32) {
+    let half = NOTCH_WIDTH / 2.0;
+    let x = x.clamp(
+        drawer.rect.left() + R_MD as f32 + half,
+        (drawer.rect.right() - R_MD as f32 - half).max(drawer.rect.left() + R_MD as f32 + half),
+    );
+    let edge = drawer.rect.bottom() - 0.5;
+    let border = if drawer.failing {
+        palette().ERROR
+    } else {
+        palette().BORDER
+    };
+    let painter = ui.painter();
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(x - half, edge),
+            egui::pos2(x, edge - half),
+            egui::pos2(x + half, edge),
+            egui::pos2(x, edge + half),
+        ],
+        palette().SURFACE,
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(x - half, edge),
+            egui::pos2(x, edge + half),
+            egui::pos2(x + half, edge),
+        ],
+        egui::Stroke::new(1.0, border),
+    ));
 }
 
 /// Where a test finds the viewport of the tab content: its rect and the size of what it holds.

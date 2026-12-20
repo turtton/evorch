@@ -1115,7 +1115,7 @@ mod progress_band {
         ]
     }
 
-    fn reply(query: &ExecutionQuery) -> Option<ExecutionReply> {
+    pub(super) fn reply(query: &ExecutionQuery) -> Option<ExecutionReply> {
         let thread = ThreadId::new("thr-1").unwrap();
         Some(match query {
             ExecutionQuery::GetThreadExecution(_) => {

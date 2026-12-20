@@ -734,6 +734,8 @@ impl PullRequestsFeature {
             return;
         }
         if let BarChoice::SelectLink(revision) = choice {
+            // A chip pressed shows that pull request and opens its drawer.
+            entry.expanded = true;
             self.select_link(&thread, Revision(revision));
             return;
         }
@@ -971,7 +973,6 @@ impl PullRequestsFeature {
             view::BarShape {
                 expanded: entry.expanded,
                 tab: entry.tab,
-                collapsible: true,
                 switch: true,
                 actions_enabled: !self.running() && entry.error.is_none() && !loading,
                 now_ns: now_ns(),
@@ -1044,7 +1045,6 @@ impl PullRequestsFeature {
         }
         let shape = view::BarShape {
             expanded: true,
-            collapsible: false,
             switch: false,
             actions_enabled: can_write && !loading,
             now_ns: now_ns(),

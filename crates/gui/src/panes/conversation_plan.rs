@@ -229,37 +229,61 @@ fn progress_bar(
     response
 }
 
+/// What a row of the band draws at its right end, after the open button: it is given the
+/// layout of that end (right to left) and the x the row's own content ends at.
+pub type RowTail<'a> = &'a mut dyn FnMut(&mut Ui, f32);
+
+/// The progress bar of a row that shares its right side with the pull request chips, and the
+/// row width under which the bar shrinks further and gives up its percentage.
+const BAR_WIDTH_WITH_TAIL: f32 = 84.0;
+const BAR_WIDTH_NARROW: f32 = 48.0;
+const NARROW_ROW_WIDTH: f32 = 440.0;
+
 /// One row of the composer band. Returns whether the open button was pressed.
 pub fn band_row(ui: &mut Ui, band: PlanBand<'_>) -> bool {
+    band_row_with(ui, band, None)
+}
+
+/// [`band_row`] with something of the band's own at the right end, next to the open button
+/// (the pull request chips). The bar is then shorter, and at a narrow width shorter still
+/// with no percentage, to leave the chips their room.
+pub fn band_row_with(ui: &mut Ui, band: PlanBand<'_>, mut tail: Option<RowTail<'_>>) -> bool {
     if !band.has_row() {
         return false;
     }
     let progress = band.summary.map(|s| &s.progress).filter(|p| is_planned(p));
     let label = band_label(band.summary);
     let mut open = false;
+    let narrow = ui.available_width() < NARROW_ROW_WIDTH;
+    let bar_width = match (&tail, narrow) {
+        (None, _) => BAR_WIDTH,
+        (Some(_), false) => BAR_WIDTH_WITH_TAIL,
+        (Some(_), true) => BAR_WIDTH_NARROW,
+    };
+    let show_percent = tail.is_none() || !narrow;
     let row = ui.horizontal(|ui| {
         ui.set_min_height(ROW_DENSE - SP_1);
         let Some(progress) = progress else {
             // A plan whose tasks were all deleted still has history to open.
             labeled_icon(ui, icons::BROOM, palette().TEXT_MUTED, CLEARED);
-            progress_bar(ui, egui::vec2(BAR_WIDTH, BAR_HEIGHT), None);
+            progress_bar(ui, egui::vec2(bar_width, BAR_HEIGHT), None);
             ui.label(small(CLEARED, palette().TEXT_MUTED));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                open = icon_button(ui, icons::ARROW_SQUARE_OUT, OPEN_LABEL).clicked();
-            });
+            row_end(ui, &mut open, &mut tail);
             return;
         };
         status_icon(ui, overall_status(progress));
         progress_bar(
             ui,
-            egui::vec2(BAR_WIDTH, BAR_HEIGHT),
+            egui::vec2(bar_width, BAR_HEIGHT),
             Some(&progress.weighted_ppm),
         )
         .on_hover_text(&label);
-        ui.label(small(
-            format!("{}%", completed_percent(progress)),
-            palette().TEXT,
-        ));
+        if show_percent {
+            ui.label(small(
+                format!("{}%", completed_percent(progress)),
+                palette().TEXT,
+            ));
+        }
         completed_count(ui, progress);
         let leaves = &progress.leaf_counts;
         for status in [PlanTaskStatus::Blocked, PlanTaskStatus::Interrupted] {
@@ -275,13 +299,23 @@ pub fn band_row(ui: &mut Ui, band: PlanBand<'_>) -> bool {
                 );
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            open = icon_button(ui, icons::ARROW_SQUARE_OUT, OPEN_LABEL).clicked();
-        });
+        row_end(ui, &mut open, &mut tail);
     });
     row.response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
     open
+}
+
+/// The right end of a band row: the open button at the very end, and what the row was given
+/// to draw beside it.
+fn row_end(ui: &mut Ui, open: &mut bool, tail: &mut Option<RowTail<'_>>) {
+    let plan_end = ui.available_rect_before_wrap().left();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        *open = icon_button(ui, icons::ARROW_SQUARE_OUT, OPEN_LABEL).clicked();
+        if let Some(tail) = tail.as_mut() {
+            tail(ui, plan_end);
+        }
+    });
 }
 
 fn completed_count(ui: &mut Ui, progress: &PlanProgress) {

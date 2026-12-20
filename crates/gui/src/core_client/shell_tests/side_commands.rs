@@ -18,7 +18,12 @@ fn composer() -> Screen {
     screen
 }
 
-fn btw_view(operation: &OperationId, state: &str, answer: Option<&str>, settled: bool) -> BtwView {
+pub(super) fn btw_view(
+    operation: &OperationId,
+    state: &str,
+    answer: Option<&str>,
+    settled: bool,
+) -> BtwView {
     view(json!({
         "operation": {
             "operation_id": operation.as_str(),
@@ -33,7 +38,7 @@ fn btw_view(operation: &OperationId, state: &str, answer: Option<&str>, settled:
 }
 
 impl Screen {
-    fn send_text(&mut self, text: &str) {
+    pub(super) fn send_text(&mut self, text: &str) {
         self.harness.get_by_label("Message").focus();
         self.harness.run_steps(2);
         self.harness.get_by_label("Message").type_text(text);

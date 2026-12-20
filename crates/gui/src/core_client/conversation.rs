@@ -54,6 +54,7 @@ pub(super) mod compact_lane;
 mod composer;
 mod discord_approval;
 mod eval_approval;
+pub(super) mod layout_probe;
 mod mentions;
 mod new_chat;
 mod primary_action;
@@ -313,8 +314,8 @@ impl ConversationIo<'_> {
 
 /// What the areas draw into the conversation: the execution feature's goal and plan band
 /// above the composer, the lanes feature's card of a lane thread under the header, and the
-/// pull requests feature's bar above the composer. Each is drawn only for the thread it was
-/// read for.
+/// pull requests feature's chips and drawer, which live in that same band. Each is drawn only
+/// for the thread it was read for.
 pub struct Bands<'a> {
     pub band: Option<ExecutionBand<'a>>,
     pub lane: Option<(&'a ThreadId, LaneCardView<'a>)>,
@@ -530,7 +531,7 @@ pub fn show(
                         show_status(ui);
                     }
                 };
-            panel.show(ui, |ui| {
+            let composer_panel = panel.show(ui, |ui| {
                 if let Some(space) = compact_composer {
                     // Keep the panel's measured rect within its budget, even if the
                     // editor itself extends below the screen. Otherwise an overflowing
@@ -560,6 +561,8 @@ pub fn show(
                     composer_and_status(ui);
                 }
             });
+            layout_probe::reset(ui.ctx());
+            layout_probe::record(ui.ctx(), layout_probe::Slot::Composer, composer_panel.response.rect);
             // Even if none of the remaining space is visible, lay out Find and the
             // question dock. The DOM and edit sheet need to see the same fields on
             // consecutive passes; clipping them must not change their identity.
@@ -625,27 +628,25 @@ pub fn show(
                 }
             }
             let band = band.filter(|band| band.thread == &thread);
-            let band_shown = progress_shown(io, &thread, band, &queue) || btw.is_some();
-            // With questions open the band leaves them their share of the conversation
-            // (`DOCK_MAX`), and when there is not that much room it still leaves them
-            // `DOCK_MIN` and keeps at most half of what remains; what does not fit scrolls
-            // inside it. Its scroll area is there either way, so the goal's expanded state does
-            // not depend on a question being open.
+            let pull_request = pull_request.filter(|bar| bar.thread == &thread);
+            let band_shown = progress_shown(io, &thread, band, &queue, pull_request.is_some())
+                || btw.is_some();
             let remaining = ui.available_height();
-            let band_room = if questions.is_empty() {
-                remaining
-            } else {
-                let share = |part: f32| remaining - conversation_height * part;
-                share(questions::card::DOCK_MAX)
-                    .max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
-            };
+            let band_room = band_room_of(remaining, conversation_height, !questions.is_empty());
             let band_room = if lane_question_row {
                 band_room.min(remaining - TOUCH_TARGET)
             } else {
                 band_room
             };
+            // With a pull request's drawer open, the conversation log keeps its least out of
+            // the whole band (the drawer, the goal, the queue and the /btw card), after the
+            // question dock took its share; what does not fit scrolls inside the band.
+            let log_reserve =
+                log_reserve_of(pull_request.as_ref().is_some_and(|bar| bar.view.expanded));
+            let dock_share = (remaining - band_room).max(0.0);
+            let band_room = band_cap_of(band_room, log_reserve);
             if band_shown {
-                egui::Panel::bottom(composer_id.with("progress"))
+                let band_panel = egui::Panel::bottom(composer_id.with("progress"))
                     .resizable(false)
                     .max_size(band_room.max(0.0))
                     .show_separator_line(false)
@@ -661,7 +662,18 @@ pub fn show(
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                progress(ui, io, &thread, band, &queue, details_max, effects);
+                                let progress_room = ProgressRoom {
+                                    details_max,
+                                    pull_requests: pull_request_room(band_room),
+                                };
+                                progress(
+                                    ui,
+                                    io,
+                                    &thread,
+                                    (band, &queue, pull_request.as_ref()),
+                                    progress_room,
+                                    effects,
+                                );
                                 if let Some(card) = &btw
                                     && let Some(btw::BtwChoice::Close) =
                                         btw::btw_card(ui, card, io.link_base, details_max)
@@ -670,6 +682,7 @@ pub fn show(
                                 }
                             });
                     });
+                layout_probe::record(ui.ctx(), layout_probe::Slot::Band, band_panel.response.rect);
             }
             if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
                 let panel = egui::Panel::bottom(composer_id.with("legacy-questions"))
@@ -697,7 +710,8 @@ pub fn show(
                 // panel the height is the panel's own, from the last frame. The questions never
                 // take more than this, so the composer is never pushed out.
                 let limit = ui.available_height().max(0.0);
-                let room = (conversation_height * questions::card::DOCK_MAX).min(limit);
+                let room = (conversation_height * questions::card::DOCK_MAX)
+                    .min(dock_room_limit_of(limit, log_reserve, dock_share));
                 let mut panel = egui::Panel::bottom(composer_id.with("questions"))
                     .resizable(false)
                     .show_separator_line(false)
@@ -716,7 +730,7 @@ pub fn show(
                 } else {
                     room
                 };
-                panel.show(ui, |ui| {
+                let dock_panel = panel.show(ui, |ui| {
                     if compact_lane {
                         let was_open = open.questions;
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -740,17 +754,12 @@ pub fn show(
                     };
                     questions::card::dock(ui, &mut pane.questions, &view, &questions, &room, effects);
                 });
-            }
-            // The bar sits above the composer, as in the embedded workbench.
-            if let Some(bar) = pull_request.filter(|bar| bar.thread == &thread)
-                && let Some(choice) = pull_request_widgets::bar(ui, &bar.view, conversation_height)
-            {
-                effects.push(Effect::PullRequest(bar.action(choice)));
+                layout_probe::record(ui.ctx(), layout_probe::Slot::Dock, dock_panel.response.rect);
             }
             if compact_lane {
                 open.store(ui, disclosure_id);
             }
-            egui::CentralPanel::default()
+            let log_panel = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     thread_transcript(
@@ -762,6 +771,7 @@ pub fn show(
                         effects,
                     )
                 });
+            layout_probe::record(ui.ctx(), layout_probe::Slot::Log, log_panel.response.rect);
         });
     });
 }
@@ -1600,15 +1610,68 @@ fn approval_card(
     });
 }
 
-/// The queued follow-ups, the goal and the plan of `thread` in one band above
-/// the composer, as the embedded workbench draws them.
+/// With questions open the band leaves them their share of the conversation (`DOCK_MAX`),
+/// and when there is not that much room it still leaves them `DOCK_MIN` and keeps at most
+/// half of what remains; what does not fit scrolls inside it. Its scroll area is there
+/// either way, so the goal's expanded state does not depend on a question being open.
+/// `remaining` is the height left for the band, the questions and the conversation log.
+fn band_room_of(remaining: f32, conversation_height: f32, questions_open: bool) -> f32 {
+    if !questions_open {
+        return remaining;
+    }
+    let share = |part: f32| remaining - conversation_height * part;
+    share(questions::card::DOCK_MAX).max(share(questions::card::DOCK_MIN).min(remaining * 0.5))
+}
+
+/// What the conversation log keeps at least while a pull request's drawer is open.
+fn log_reserve_of(drawer_open: bool) -> f32 {
+    if drawer_open {
+        pull_request_widgets::LOG_MIN_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+/// The outer height cap of the whole band: `band_room`, what the question dock left it, less
+/// what the log keeps.
+fn band_cap_of(band_room: f32, log_reserve: f32) -> f32 {
+    (band_room - log_reserve).max(0.0)
+}
+
+/// The most the question dock takes by default of `available`, the height left after the band:
+/// it leaves the log its `log_reserve` too, but never gives up `dock_share`, the share the
+/// band left it first.
+fn dock_room_limit_of(available: f32, log_reserve: f32, dock_share: f32) -> f32 {
+    available.min((available - log_reserve).max(dock_share))
+}
+
+/// The most the pull requests' drawer may add up to in a band capped at `band_cap`: less the
+/// band's top margin. The cap already leaves the question dock its share and the log its least.
+fn pull_request_room(band_cap: f32) -> f32 {
+    (band_cap - SP_1).max(0.0)
+}
+
+/// What the band is given to fit in.
+#[derive(Clone, Copy)]
+struct ProgressRoom {
+    /// The tallest the goal's expanded details grow.
+    details_max: f32,
+    /// What the pull requests' drawer may take (see [`pull_request_room`]).
+    pull_requests: f32,
+}
+
+/// The queued follow-ups, the goal, the plan and the pull requests of `thread` in one band
+/// above the composer.
 fn progress(
     ui: &mut Ui,
     io: &ConversationIo<'_>,
     thread: &ThreadId,
-    band: Option<ExecutionBand<'_>>,
-    queue_view: &QueueView,
-    details_max: f32,
+    (band, queue_view, pull_request): (
+        Option<ExecutionBand<'_>>,
+        &QueueView,
+        Option<&PullRequestBar<'_>>,
+    ),
+    room: ProgressRoom,
     effects: &mut Vec<Effect>,
 ) {
     let cache = io.cache;
@@ -1624,29 +1687,39 @@ fn progress(
         thread.as_str(),
         goal.as_ref(),
         queue,
-        details_max,
+        room.details_max,
         band.map(|band| band.plan),
+        pull_request.map(|bar| pull_request_widgets::PullRequestBand {
+            view: &bar.view,
+            room: room.pull_requests,
+        }),
     );
     effects.extend(output.queue_action);
     effects.extend(output.action.map(Effect::Goal));
     if output.open_plan {
         effects.push(Effect::Open(CoreTab::Plan));
     }
+    if let (Some(bar), Some(choice)) = (pull_request, output.pull_request) {
+        effects.push(Effect::PullRequest(bar.action(choice)));
+    }
 }
 
-/// Whether the band has a queue row, a goal, a plan row to draw.
+/// Whether the band has a queue row, a goal, a plan row or pull requests to draw.
 fn progress_shown(
     io: &ConversationIo<'_>,
     thread: &ThreadId,
     band: Option<ExecutionBand<'_>>,
     queue_view: &QueueView,
+    pull_requests: bool,
 ) -> bool {
-    queue_visible(
-        io.cache,
-        thread,
-        queue_view,
-        &queued_receipts(io.cache, thread),
-    ) || band.is_some_and(|band| band.goal.is_some() || band.plan.has_row())
+    pull_requests
+        || queue_visible(
+            io.cache,
+            thread,
+            queue_view,
+            &queued_receipts(io.cache, thread),
+        )
+        || band.is_some_and(|band| band.goal.is_some() || band.plan.has_row())
 }
 
 fn queue_visible(
@@ -1849,6 +1922,74 @@ mod tests {
             cache.runs.insert((*id).into(), run);
         }
         cache
+    }
+
+    // Given: 700 points left for the band, the question dock and the log, of a conversation 800 high
+    // When: the band's cap and the drawer's room are made, without and with questions open
+    // Then: the dock's share (`DOCK_MAX` of the conversation) is taken first, then the log's
+    // least comes off the whole band's cap, and the drawer gets that less the band's margin;
+    // with too little room the dock keeps `DOCK_MIN`, and none of it is ever negative
+    #[test]
+    fn the_bands_cap_leaves_the_dock_its_share_first_and_the_log_its_least_after_it() {
+        let log = pull_request_widgets::LOG_MIN_HEIGHT;
+        let without = band_room_of(700.0, 800.0, false);
+        assert_eq!(without, 700.0);
+        assert_eq!(band_cap_of(without, 0.0), 700.0, "no drawer, no reserve");
+        assert_eq!(band_cap_of(without, log), 700.0 - log);
+        assert_eq!(
+            pull_request_room(band_cap_of(without, log)),
+            700.0 - log - SP_1
+        );
+
+        let dock = 800.0 * questions::card::DOCK_MAX;
+        let with = band_room_of(700.0, 800.0, true);
+        assert_eq!(with, 700.0 - dock);
+        assert_eq!(band_cap_of(with, log), 700.0 - dock - log);
+        assert_eq!(
+            pull_request_room(band_cap_of(with, log)),
+            700.0 - dock - log - SP_1
+        );
+
+        let cramped = band_room_of(300.0, 800.0, true);
+        assert_eq!(cramped, 300.0 - 800.0 * questions::card::DOCK_MIN);
+        assert_eq!(band_cap_of(cramped, log), 0.0, "never negative");
+        assert_eq!(pull_request_room(0.0), 0.0, "never negative");
+    }
+
+    // Given: conversations of every height, with and without questions, a drawer open
+    // When: the band takes its whole cap and the dock takes what it may by default
+    // Then: the log keeps its least, or all the band had left (under the least) when the dock
+    // took its share first; the dock is never left under its share
+    #[test]
+    fn the_log_and_the_dock_both_keep_what_they_are_owed_at_every_height() {
+        let log = pull_request_widgets::LOG_MIN_HEIGHT;
+        for height in (150_u16..1400).step_by(10) {
+            let conversation = f32::from(height);
+            let remaining = conversation - 90.0;
+            for questions_open in [false, true] {
+                let room = band_room_of(remaining, conversation, questions_open);
+                let share = (remaining - room).max(0.0);
+                let band = band_cap_of(room, log);
+                let available = remaining - band;
+                let dock = if questions_open {
+                    (conversation * questions::card::DOCK_MAX)
+                        .min(dock_room_limit_of(available, log, share))
+                } else {
+                    0.0
+                };
+                let log_left = remaining - band - dock;
+                assert!(
+                    log_left >= log.min(room) - 0.01,
+                    "{conversation} (questions: {questions_open}): the log keeps {log_left}"
+                );
+                if questions_open {
+                    assert!(
+                        dock >= share.min(conversation * questions::card::DOCK_MAX) - 0.01,
+                        "{conversation}: the dock keeps {dock} of {share}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
