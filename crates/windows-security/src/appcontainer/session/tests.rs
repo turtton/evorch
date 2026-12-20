@@ -533,3 +533,5 @@ fn cancelling_while_copying_a_standalone_tool_retires_the_unstarted_stage() {
     }
     local.close().unwrap();
 }
+
+mod edits;

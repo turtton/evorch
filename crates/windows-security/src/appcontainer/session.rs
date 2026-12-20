@@ -41,6 +41,13 @@ impl Resources {
     }
 }
 
+/// Proof of process retirement and the separate, still uncommitted data.
+/// Failed cleanup always discards the data.
+pub struct RetiredProject {
+    pub process: Retired,
+    pub edit: io::Result<Option<super::PendingEdit>>,
+}
+
 pub struct Session {
     resources: Option<Resources>,
     job: JobSession,
@@ -178,20 +185,34 @@ impl Session {
     }
 
     pub fn retire(mut self) -> io::Result<Retired> {
-        self.finish()
+        self.finish(false).map(|outcome| outcome.process)
     }
 
-    fn finish(&mut self) -> io::Result<Retired> {
+    /// Collect edits only after every stage exited successfully, the Job
+    /// is empty and the profile can be retired. This never writes the host.
+    pub fn retire_with_edits(mut self) -> io::Result<RetiredProject> {
+        self.finish(true)
+    }
+
+    fn finish(&mut self, collect: bool) -> io::Result<RetiredProject> {
+        let successful = collect && matches!(self.wait(Duration::ZERO), Ok(0));
         let owner = self.scratch_owner.as_ref().filter(|_| self.job.resumed());
         let proof = self.job.finish();
-        let resources = self.resources.take().ok_or_else(denied)?;
+        let mut resources = self.resources.take().ok_or_else(denied)?;
         if let Err(error) = proof {
             // Never remove resources that a still-running process may use.
             resources.defer();
             return Err(error);
         }
-        Ok(Retired {
-            cleanup: resources.close(owner),
+        let stage = &mut resources.project.stage;
+        let edit = match stage.edits.take() {
+            Some(manifest) if successful => manifest.collect(&stage.snapshot),
+            _ => Ok(None),
+        };
+        let cleanup = resources.close(owner);
+        Ok(RetiredProject {
+            edit: if cleanup.is_ok() { edit } else { Ok(None) },
+            process: Retired { cleanup },
         })
     }
 }
@@ -199,7 +220,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.resources.is_some()
-            && let Err(e) = self.finish().and_then(|retired| retired.cleanup)
+            && let Err(e) = self
+                .finish(false)
+                .and_then(|retired| retired.process.cleanup)
         {
             eprintln!("could not retire Windows sandbox: {e}");
         }

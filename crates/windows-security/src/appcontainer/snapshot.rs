@@ -1,4 +1,4 @@
-//! A bounded read-only snapshot of one previously selected project root.
+//! A bounded, privately staged snapshot of one previously selected project root.
 //! The source handles stay pinned through the membership check. The child
 //! sees only new objects with the stage ACL and no source handles.
 use super::stage::Stage;
@@ -32,8 +32,11 @@ impl Default for Limits {
 }
 
 pub(super) enum Layout<'a> {
-    Workspace(&'a Path),
-    Executable { cwd: &'a Path, image: &'a Path },
+    Workspace {
+        cwd: &'a Path,
+        image: Option<&'a Path>,
+        edit_data: bool,
+    },
     Repository(&'a Path),
 }
 
@@ -50,6 +53,9 @@ struct Area {
 }
 
 mod cleanup;
+mod edits;
+pub(super) use edits::Manifest;
+pub use edits::PendingEdit;
 
 fn excludes(pins: &[File], forbidden: Object) -> io::Result<()> {
     for pin in pins {
@@ -76,7 +82,11 @@ impl Project {
             parent,
             source,
             expected,
-            Layout::Workspace(cwd),
+            Layout::Workspace {
+                cwd,
+                image: None,
+                edit_data: false,
+            },
             limits,
             check,
             super::token::Package::new()?,
@@ -107,20 +117,14 @@ impl Project {
         }
         relative::require_unnamed_stream(source_dir)?;
         Self::build(parent, package, Some((&roots, expected)), |stage| {
-            let mut import = Import {
-                remaining: limits,
-                buffer: vec![0u8; 64 * 1024],
-                selected: None,
-            };
             let grant = super::stage::read_grant(&stage.package)?;
             let tree = relative::StagedObjects::with_acl(&grant, |objects| {
                 // A separate read-only subtree keeps imported project
                 // files out of the worker's loader directory.
                 let nested;
                 let (destination, depth, selection) = match layout {
-                    Layout::Workspace(_) => (&stage.snapshot, 0, None),
-                    Layout::Executable { cwd, image } => {
-                        (&stage.snapshot, 0, Some(cwd.join(image)))
+                    Layout::Workspace { cwd, image, .. } => {
+                        (&stage.snapshot, 0, image.map(|name| cwd.join(name)))
                     }
                     Layout::Repository(_) => {
                         nested = objects.create(&stage.snapshot, Path::new("source"), true)?;
@@ -128,25 +132,48 @@ impl Project {
                         (&nested, 1, None)
                     }
                 };
-                import.copy_dir(
-                    source_dir,
-                    destination,
-                    objects,
-                    depth,
-                    selection.as_deref(),
-                    check,
-                )
+                let mut copy = |writable: Option<&relative::StagedObjects<'_>>| {
+                    let mut import = Import {
+                        remaining: limits,
+                        buffer: vec![0u8; 64 * 1024],
+                        selected: None,
+                        objects,
+                        writable,
+                        path: PathBuf::new(),
+                        edits: writable.map(|_| Manifest::new(source, expected)),
+                    };
+                    let tree = import.copy_dir(
+                        source_dir,
+                        destination,
+                        depth,
+                        selection.as_deref(),
+                        check,
+                    )?;
+                    if selection.is_some() {
+                        stage.selected_image = Some(import.selected.ok_or_else(denied)?);
+                    }
+                    stage.edits = import.edits;
+                    Ok(tree)
+                };
+                if matches!(
+                    layout,
+                    Layout::Workspace {
+                        edit_data: true,
+                        ..
+                    }
+                ) {
+                    let grant = format!("(A;;GRGW;;;{})S:(ML;;NW;;;LW)", stage.package.string()?);
+                    relative::StagedObjects::with_acl(&grant, |edit| copy(Some(edit)))
+                } else {
+                    copy(None)
+                }
             })?;
-            if matches!(layout, Layout::Executable { .. }) {
-                stage.selected_image = Some(import.selected.ok_or_else(denied)?);
-            }
             verify(source_dir, &tree, check)?;
             relative::require_unnamed_stream(source_dir)?;
             // Reject aliases, absolute paths and short-name spellings. Do not
             // resolve the working directory again through the live host path.
             let mut entries = tree.as_slice();
-            let (Layout::Workspace(cwd) | Layout::Repository(cwd) | Layout::Executable { cwd, .. }) =
-                layout;
+            let (Layout::Workspace { cwd, .. } | Layout::Repository(cwd)) = layout;
             for part in cwd.components() {
                 let Component::Normal(name) = part else {
                     return Err(denied());
@@ -248,24 +275,32 @@ fn names(dir: &File, max: usize, check: Check<'_>) -> io::Result<Vec<OsString>> 
     Ok(names)
 }
 
-struct Import {
+struct Import<'a> {
+    objects: &'a relative::StagedObjects<'a>,
+    writable: Option<&'a relative::StagedObjects<'a>>,
+    path: PathBuf,
+    edits: Option<Manifest>,
     remaining: Limits,
     buffer: Vec<u8>,
     selected: Option<Object>,
 }
 
-impl Import {
+impl Import<'_> {
     fn copy_dir(
         &mut self,
         source: &File,
         destination: &File,
-        objects: &relative::StagedObjects<'_>,
         depth: usize,
         selected: Option<&Path>,
         check: Check<'_>,
     ) -> io::Result<Vec<Item>> {
         if depth > self.remaining.depth {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+        // A hidden or system directory makes the entire subtree immutable.
+        let inherited = self.writable;
+        if inherited.is_some() && !edits::visible(&source.metadata()?) {
+            self.writable = None;
         }
         let names = names(source, self.remaining.entries, check)?;
         self.remaining.entries -= names.len();
@@ -281,26 +316,49 @@ impl Import {
             let meta = handle.metadata()?;
             let modified = meta.modified()?;
             let bytes = meta.len();
+            if self.edits.is_some() {
+                self.path.push(path);
+            }
             let children = if meta.is_dir() {
                 if depth == self.remaining.depth {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                let dest = objects.create(destination, path, true)?;
-                Some(self.copy_dir(&handle, &dest, objects, depth + 1, tail, check)?)
+                let dest = self.objects.create(destination, path, true)?;
+                Some(self.copy_dir(&handle, &dest, depth + 1, tail, check)?)
             } else if meta.is_file() {
                 self.remaining.bytes = self
                     .remaining
                     .bytes
                     .checked_sub(bytes)
                     .ok_or(io::ErrorKind::FileTooLarge)?;
-                let mut out = objects.create(destination, path, false)?;
+                use sha2::{Digest, Sha256};
+                let writable = self.writable.filter(|_| {
+                    self.edits
+                        .as_ref()
+                        .is_some_and(|edits| edits.eligible(&self.path, &meta))
+                });
+                let mut out = writable
+                    .unwrap_or(self.objects)
+                    .create(destination, path, false)?;
+                let mut digest = writable.map(|_| Sha256::new());
                 let mut left = bytes;
                 while left > 0 {
                     check()?;
                     let chunk = left.min(self.buffer.len() as u64) as usize;
                     handle.read_exact(&mut self.buffer[..chunk])?;
                     out.write_all(&self.buffer[..chunk])?;
+                    if let Some(hash) = &mut digest {
+                        hash.update(&self.buffer[..chunk]);
+                    }
                     left -= chunk as u64;
+                }
+                if let Some(digest) = digest {
+                    self.edits.as_mut().ok_or_else(denied)?.record(
+                        self.path.clone(),
+                        (source, &handle),
+                        (destination, &out),
+                        digest.finalize().into(),
+                    )?;
                 }
                 if tail.is_some_and(|rest| rest.as_os_str().is_empty()) {
                     self.selected = Some(identity(&out)?);
@@ -309,6 +367,9 @@ impl Import {
             } else {
                 return Err(denied());
             };
+            if self.edits.is_some() {
+                self.path.pop();
+            }
             items.push(Item {
                 name,
                 handle,
@@ -317,6 +378,7 @@ impl Import {
                 children,
             });
         }
+        self.writable = inherited;
         Ok(items)
     }
 }

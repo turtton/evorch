@@ -141,6 +141,28 @@ fn replace(
     replacement: &[u8],
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Update> {
+    replace_guarded(
+        path,
+        parent,
+        id,
+        expected,
+        replacement,
+        |_| Ok(()),
+        before_commit,
+    )
+}
+
+/// Check additional source invariants on the exclusive transacted handle.
+/// Only a successful gate permits committing the already verified data.
+pub(crate) fn replace_guarded(
+    path: &Path,
+    parent: &File,
+    id: (u64, u64),
+    expected: &[u8],
+    replacement: &[u8],
+    validate: impl FnOnce(&File) -> io::Result<()>,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Update> {
     check_name(
         path.file_name()
             .and_then(|name| name.to_str())
@@ -176,6 +198,7 @@ fn replace(
     if !matches(&mut file, id, expected)? {
         return Ok(Update::Changed);
     }
+    validate(&file)?;
     file.rewind()?;
     file.write_all(replacement)?;
     file.set_len(replacement.len() as u64)?;

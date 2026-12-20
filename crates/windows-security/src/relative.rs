@@ -408,6 +408,7 @@ pub(crate) use snapshot::{StagedObjects, open_source, require_unnamed_stream};
 
 mod transaction;
 pub use transaction::local_ntfs;
+pub(crate) use transaction::replace_guarded;
 pub use transaction::{Update, replace_if_unchanged};
 mod symlink;
 pub use symlink::create_local_symlink;

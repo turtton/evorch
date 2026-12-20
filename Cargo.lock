@@ -9090,6 +9090,7 @@ dependencies = [
  "gix-odb",
  "gix-quote",
  "libc",
+ "sha2 0.10.9",
  "similar",
  "tempfile",
  "uuid",

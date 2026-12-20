@@ -16,6 +16,7 @@ pub enum MediaTool {
 pub struct Invocation {
     first: Command,
     tail: Vec<Command>,
+    edit_data: bool,
 }
 
 // Scripts and checker prompts can contain private data.
@@ -99,6 +100,7 @@ impl Invocation {
             return Ok(Self {
                 first: Command::parse(script)?,
                 tail: Vec::new(),
+                edit_data: false,
             });
         }
         let producer = producer.trim_matches([' ', '\t']);
@@ -117,7 +119,11 @@ impl Invocation {
             .into_iter()
             .map(Command::consumer)
             .collect::<io::Result<_>>()?;
-        Ok(Self { first, tail })
+        Ok(Self {
+            first,
+            tail,
+            edit_data: false,
+        })
     }
 
     /// A trusted user-configured checker receives only the fixed protocol
@@ -131,6 +137,7 @@ impl Invocation {
                 args: vec!["check".into(), "--prompt".into(), prompt.into()],
             }),
             tail: Vec::new(),
+            edit_data: false,
         }
     }
 
@@ -165,6 +172,7 @@ impl Invocation {
                 args: args.into_iter().map(Into::into).collect(),
             }),
             tail: Vec::new(),
+            edit_data: false,
         })
     }
 
@@ -179,6 +187,7 @@ impl Invocation {
                 input,
             }),
             tail: Vec::new(),
+            edit_data: false,
         }
     }
 
@@ -186,7 +195,18 @@ impl Invocation {
         Self {
             first: Command(Kind::GitDiff(path)),
             tail: Vec::new(),
+            edit_data: false,
         }
+    }
+
+    /// Enable edits to existing staged project data. The sandbox owner
+    /// supplies this only for a writable project shell. Typed helpers and
+    /// the repository view never receive the data-file grant.
+    pub fn allow_project_edits(&mut self) {
+        self.edit_data = matches!(
+            self.first.0,
+            Kind::Script(_) | Kind::WorkspaceExecutable { .. }
+        );
     }
 
     /// Explicit project binaries cannot be selected from attachment or
@@ -202,8 +222,16 @@ impl Invocation {
         match &self.first.0 {
             Kind::Standalone { .. } | Kind::Video { .. } => None,
             Kind::GitDiff(_) => Some(Layout::Repository(cwd)),
-            Kind::WorkspaceExecutable { image, .. } => Some(Layout::Executable { cwd, image }),
-            _ => Some(Layout::Workspace(cwd)),
+            Kind::WorkspaceExecutable { image, .. } => Some(Layout::Workspace {
+                cwd,
+                image: Some(image),
+                edit_data: self.edit_data,
+            }),
+            _ => Some(Layout::Workspace {
+                cwd,
+                image: None,
+                edit_data: self.edit_data,
+            }),
         }
     }
 
