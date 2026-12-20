@@ -1,5 +1,6 @@
 //! Native qualification before enabling isolated agent commands.
 mod process;
+mod snapshot;
 mod stage;
 mod token;
 

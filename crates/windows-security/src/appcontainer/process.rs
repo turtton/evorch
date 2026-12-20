@@ -103,12 +103,7 @@ impl Suspended {
         )?;
         let mut env = environment(&shell, &stage.scratch)?;
         let executable: Vec<_> = shell.as_os_str().encode_wide().chain([0]).collect();
-        let cwd: Vec<_> = stage
-            .workspace
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect();
+        let cwd: Vec<_> = stage.cwd.as_os_str().encode_wide().chain([0]).collect();
         let input = inheritable(stdin)?;
         let output = inheritable(stdout)?;
         let error = inheritable(stderr)?;

@@ -136,7 +136,11 @@ fn open_relative(
 /// Pin every directory leading to an absolute local file, including its
 /// immediate parent. Keep the handles until the path-based API is finished.
 pub fn pin_parents(path: &Path) -> io::Result<Vec<File>> {
-    let mut ancestors = path.ancestors().skip(1).collect::<Vec<_>>();
+    pin_directory(path.parent().ok_or_else(denied)?)
+}
+
+pub(crate) fn pin_directory(path: &Path) -> io::Result<Vec<File>> {
+    let mut ancestors = path.ancestors().collect::<Vec<_>>();
     let root = ancestors.pop().ok_or_else(denied)?;
     let mut guards = vec![open_root(root)?];
     while let Some(dir) = ancestors.pop() {
@@ -326,7 +330,7 @@ pub fn create_directory(dir: &File, name: &Path) -> io::Result<File> {
     child(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE, FILE_CREATE)
 }
 
-fn check_name(name: &str) -> io::Result<()> {
+pub(crate) fn check_name(name: &str) -> io::Result<()> {
     component(Path::new(name))?;
     let stem = name
         .split('.')
@@ -349,6 +353,15 @@ fn check_name(name: &str) -> io::Result<()> {
     }
     Ok(())
 }
+
+mod enumerate;
+#[cfg(test)]
+pub(crate) use enumerate::enumerate_checked;
+pub use enumerate::enumerate_from_start;
+#[cfg(test)]
+mod snapshot;
+#[cfg(test)]
+pub(crate) use snapshot::{open_source, require_unnamed_stream};
 
 mod transaction;
 #[cfg(test)]

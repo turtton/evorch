@@ -12,9 +12,10 @@ use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
 pub(super) struct Stage {
     pub workspace: PathBuf,
+    pub cwd: PathBuf,
     pub scratch: PathBuf,
     pub package: Package,
-    snapshot: File,
+    pub(super) snapshot: File,
     _pins: Vec<File>,
 }
 
@@ -42,6 +43,7 @@ impl Stage {
         let temp = relative::open_directory(dir, Path::new("scratch"))?;
         pins.push(temp);
         Ok(Self {
+            cwd: workspace.clone(),
             workspace,
             scratch,
             package,
