@@ -31,7 +31,10 @@ pub(crate) use windows_security::publish;
 /// Use the OS directory, never a project file or an executable found through
 /// PATH. The caller has already applied the shell access gate. The resulting
 /// command still goes through Sandbox::wrap and the shared owned-job path.
-pub(crate) fn shell_invocation(script: String) -> Result<(String, Vec<String>), crate::ToolError> {
+pub(crate) fn shell_invocation(
+    script: String,
+    interactive: bool,
+) -> Result<(String, Vec<String>), crate::ToolError> {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let failure = || crate::ToolError::SpawnFailed {
         command: "Windows PowerShell".into(),
@@ -47,14 +50,10 @@ pub(crate) fn shell_invocation(script: String) -> Result<(String, Vec<String>), 
     let path = Path::new(&base).join(r"WindowsPowerShell\v1.0\powershell.exe");
     windows_security::validate_executable(&path).map_err(|_| failure())?;
     let program = path.to_str().ok_or_else(failure)?.to_owned();
-    Ok((
-        program,
-        vec![
-            "-NoLogo".into(),
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-Command".into(),
-            script,
-        ],
-    ))
+    let mut args = vec!["-NoLogo".into(), "-NoProfile".into()];
+    if !interactive {
+        args.push("-NonInteractive".into());
+    }
+    args.extend(["-Command".into(), script]);
+    Ok((program, args))
 }

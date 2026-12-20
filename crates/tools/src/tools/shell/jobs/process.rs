@@ -109,6 +109,11 @@ pub(super) async fn run_pipe(
     result
 }
 
+#[cfg(windows)]
+const PTY_EOF: &[u8] = b"\x1a\r";
+#[cfg(unix)]
+const PTY_EOF: &[u8] = b"\x04";
+
 pub(super) async fn run_pty(
     wrapped: &WrappedCommand,
     job: &Arc<Job>,
@@ -145,16 +150,6 @@ pub(super) async fn run_pty(
     job.register_process(Some(JobGroup::Pty(group.clone())));
     let mut reader = master.try_clone_reader().map_err(io_failed)?;
     let writer = PtyInputWriter::new(master.take_writer().map_err(io_failed)?);
-    if job.synchronous {
-        let writer = Arc::clone(writer.shared());
-        tokio::task::spawn_blocking(move || {
-            *writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        })
-        .await
-        .map_err(io_failed)?;
-    }
     let output_job = Arc::clone(job);
     let (read_error_tx, mut read_error_rx) = tokio::sync::oneshot::channel();
     let reader_task = tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
@@ -163,7 +158,10 @@ pub(super) async fn run_pty(
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => output_job.push(0, &buffer[..count]),
+                #[cfg(unix)]
                 Err(error) if error.raw_os_error() == Some(5) => break,
+                #[cfg(windows)]
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => break,
                 Err(error) => {
                     let _ = read_error_tx.send(());
                     return Err(io_failed(error));
@@ -172,6 +170,21 @@ pub(super) async fn run_pty(
         }
         Ok(())
     });
+    if job.synchronous {
+        let writer = Arc::clone(writer.shared());
+        tokio::task::spawn_blocking(move || {
+            let mut input = writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(windows)]
+            if let Some(writer) = input.as_mut() {
+                let _ = writer.write_all(PTY_EOF);
+            }
+            *input = None;
+        })
+        .await
+        .map_err(io_failed)?;
+    }
     let mut waiting = tokio::task::spawn_blocking(move || child.wait());
     let mut writing: Option<tokio::task::JoinHandle<()>> = None;
     let timer = deadline(timeout);
@@ -205,7 +218,7 @@ pub(super) async fn run_pty(
                     let mut writer = writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let result = match writer.as_mut() {
                         Some(writer) => writer.write_all(&request.bytes).and_then(|()| {
-                            if request.close { writer.write_all(&[4])?; }
+                            if request.close { writer.write_all(PTY_EOF)?; }
                             writer.flush()
                         }).map_err(|error| error.to_string()),
                         None => Err("stdin is closed".into()),

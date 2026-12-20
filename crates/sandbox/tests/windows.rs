@@ -318,3 +318,96 @@ fn orphan_collection_requires_proof_age_and_an_idle_root() {
     assert_eq!(fs::read(outside).unwrap(), b"preserved");
     stop_scratch_cleanup().unwrap();
 }
+
+#[test]
+fn conpty_registers_before_return_and_reaps_the_tree() {
+    use sandbox::{ChildKind, SpawnLedger, owned::OwnedPtyCommand};
+    use std::{io::Read, process::Command, time::Duration};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    const CASE: &str = "conpty_registers_before_return_and_reaps_the_tree";
+    const ARG: &str = r#"space "quote" 日本語\"#;
+    let exe = std::env::current_exe().unwrap();
+    match std::env::var("EVORCH_CONPTY_CHILD").as_deref() {
+        Ok("leaf") => {
+            std::thread::sleep(Duration::from_secs(45));
+            return;
+        }
+        Ok("parent") => {
+            assert!(std::env::args().any(|arg| arg == ARG));
+            let mut child = Command::new(&exe)
+                .args(["--exact", CASE])
+                .env("EVORCH_CONPTY_CHILD", "leaf")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::fs::write("pid", child.id().to_string()).unwrap();
+            println!("READY");
+            // A disconnected output consumer must not prevent cancellation.
+            let _ = std::io::stdout().write_all(&vec![b'x'; 256 * 1024]);
+            let _ = child.wait();
+            return;
+        }
+        _ => {}
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = OwnedPtyCommand::new(&exe);
+    cmd.current_dir(tmp.path())
+        .args(["--exact", CASE, "--nocapture", "--skip", ARG])
+        .env("EVORCH_CONPTY_CHILD", "parent");
+    let ledger = SpawnLedger::new();
+    let size = portable_pty::PtySize {
+        cols: 100,
+        rows: 24,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let (mut child, master) = ledger
+        .admit()
+        .unwrap()
+        .spawn_owned_pty(ChildKind::ShellJob, None, &cmd, size)
+        .unwrap();
+    assert_eq!(ledger.child_stats().registered, 1);
+    master
+        .resize(portable_pty::PtySize { cols: 80, ..size })
+        .unwrap();
+    let mut read = master.try_clone_reader().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = vec![];
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = read.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            if bytes.windows(5).any(|w| w == b"READY") || bytes.len() > 16384 {
+                break;
+            }
+        }
+        drop(read);
+        let _ = tx.send(bytes);
+    });
+    let output = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    let pid = std::fs::read_to_string(tmp.path().join("pid"))
+        .unwrap_or_else(|e| panic!("{e} {:?}", String::from_utf8_lossy(&output)))
+        .parse()
+        .unwrap();
+    // SAFETY: keep the leaf handle through the wait to avoid PID reuse.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    assert!(!handle.is_null());
+    child.kill_and_wait().unwrap();
+    drop(master);
+    // SAFETY: the successful open above transfers one process handle.
+    unsafe {
+        let status = WaitForSingleObject(handle, 5000);
+        CloseHandle(handle);
+        assert_eq!(status, WAIT_OBJECT_0);
+    }
+    assert_eq!(ledger.child_stats().reaped, 1);
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
+}

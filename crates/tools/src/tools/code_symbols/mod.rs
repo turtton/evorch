@@ -313,12 +313,18 @@ fn open_root(scope: &FileScope, path: &Path) -> Result<Root, ToolError> {
             } else {
                 TargetKind::Other
             };
-            (kind, file.into())
+            #[cfg(unix)]
+            let file = DirectoryHandle::from(file);
+            (kind, file)
         }
     };
     match kind {
         TargetKind::Directory => Ok(Root::Directory(fd)),
-        TargetKind::File => Ok(Root::File(fd.into())),
+        TargetKind::File => {
+            #[cfg(unix)]
+            let fd = File::from(fd);
+            Ok(Root::File(fd))
+        }
         TargetKind::Other => Err(ToolError::NotAFile {
             path: shown_path(path),
         }),

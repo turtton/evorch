@@ -343,7 +343,12 @@ impl OwnedCommand {
         }
         result
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    pub(super) fn pty(&self) -> std::io::Result<(&Command, bool)> {
+        self.check_nul()?;
+        Ok((&self.command, self.inherit_env))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     pub(super) fn pty(&self) -> std::io::Result<portable_pty::CommandBuilder> {
         self.check_nul()?;
         let mut command = portable_pty::CommandBuilder::new(self.command.get_program());

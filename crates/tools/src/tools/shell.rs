@@ -473,9 +473,9 @@ impl Shell {
         // of later stdin must see the same complete script, including args.
         #[cfg(windows)]
         let command = {
-            if args.interactive {
+            if args.interactive && !matches!(args.sandbox_access, SandboxAccess::Unsandboxed) {
                 return Err(ToolError::InvalidArgs {
-                    detail: "interactive agent shell jobs are unavailable on Windows".into(),
+                    detail: "Windows PTY isolation is unavailable".into(),
                 });
             }
             if command.contains('\0') {
@@ -483,8 +483,13 @@ impl Shell {
                     detail: "the PowerShell command contains a NUL character".into(),
                 });
             }
+            let mode = if args.interactive {
+                "(interactive ConPTY)"
+            } else {
+                "-NonInteractive"
+            };
             format!(
-                "# Windows PowerShell -NoProfile -NonInteractive\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{command}"
+                "# Windows PowerShell -NoProfile {mode}\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{command}"
             )
         };
         let root = self
@@ -623,7 +628,8 @@ impl Shell {
             #[cfg(unix)]
             let (program, shell_args) = ("sh".to_string(), vec!["-c".to_string(), command]);
             #[cfg(windows)]
-            let (program, shell_args) = crate::windows::shell_invocation(command)?;
+            let (program, shell_args) =
+                crate::windows::shell_invocation(command, args.interactive)?;
             #[cfg_attr(
                 dylint_lib = "evorch_lints",
                 allow(

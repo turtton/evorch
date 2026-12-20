@@ -60,17 +60,6 @@ impl ProcessGroup {
         ))))))
     }
 
-    pub fn spawn_pty(
-        _: &dyn portable_pty::SlavePty,
-        _: portable_pty::CommandBuilder,
-    ) -> io::Result<(Box<dyn portable_pty::Child + Send + Sync>, Self)> {
-        // portable-pty does not expose the suspended launch required for job ownership.
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "owned ConPTY launches require atomic job assignment",
-        ))
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Pid, OwnedHandle)>> {
         self.0
             .lock()
