@@ -25,7 +25,8 @@ use windows_security::{
 use windows_sys::Win32::{
     Foundation::{
         ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
-        ERROR_SHARING_VIOLATION, STILL_ACTIVE,
+        ERROR_SHARING_VIOLATION, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+        SetHandleInformation,
     },
     Storage::FileSystem::{
         CREATE_NEW, FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
@@ -33,6 +34,7 @@ use windows_sys::Win32::{
         FILE_SHARE_WRITE, OPEN_ALWAYS, SECURITY_IDENTIFICATION,
     },
     System::{
+        Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         Pipes::GetNamedPipeServerProcessId,
         Threading::{
             CREATE_NO_WINDOW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -122,10 +124,34 @@ pub(super) fn probe_shared(path: &Path) -> Result<Option<File>, InstanceError> {
     }
 }
 
+/// A shell may have passed inheritable pipe handles to this client. Even when
+/// Command supplies NUL for the child's standard streams, CreateProcess can
+/// inherit the original handles as well. That keeps a capturing shell waiting
+/// for EOF until Core exits. Rust duplicates explicitly forwarded stdio itself.
+fn protect_client_pipes() -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: GetStdHandle borrows the process standard handle. Only its
+        // inheritance bit changes. It remains open and usable by the client.
+        unsafe {
+            let handle = GetStdHandle(stream);
+            if !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl LaunchGuard {
     /// Core is a resident service with otherwise unused stdin. Pass the lock as one
     /// of the child's standard handles, keeping the original non-inheritable.
     pub fn spawn(&self, mut command: Command) -> io::Result<Child> {
+        protect_client_pipes()?;
         command
             .creation_flags(CREATE_NO_WINDOW)
             .arg("--launch-fd")

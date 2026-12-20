@@ -14,15 +14,35 @@ try {
     & "$bin/evorch-gui.exe" --help
     if ($LASTEXITCODE) { throw 'GUI argument parsing failed' }
     foreach ($iteration in 1..2) {
-        $output = & "$bin/evorch.exe" reindex-threads --user-config "$root/config" --wait 2>&1
-        $output | Write-Host
-        if ($LASTEXITCODE) {
+        $start = [Diagnostics.ProcessStartInfo]::new("$bin/evorch.exe")
+        $start.WorkingDirectory = $project.FullName
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        foreach ($arg in 'reindex-threads', '--user-config', "$root/config", '--wait') {
+            $start.ArgumentList.Add($arg)
+        }
+        $client = [Diagnostics.Process]::Start($start)
+        $stdout = $client.StandardOutput.ReadToEndAsync()
+        $stderr = $client.StandardError.ReadToEndAsync()
+        if (!$client.WaitForExit(45000)) {
+            $client.Kill()
+            throw 'CLI did not exit before the Core idle deadline'
+        }
+        if (!$stdout.Wait(5000) -or !$stderr.Wait(5000)) {
+            throw 'A child retained the CLI output pipes after client exit'
+        }
+        Write-Host $stdout.Result $stderr.Result
+        if ($client.ExitCode) {
             # Resident Core has no handle into a client console. Repeat the
             # startup in the foreground to surface any bootstrap diagnostic.
             $diagnostic = Start-Process -FilePath "$bin/evorch-core.exe" -PassThru -NoNewWindow `
                 -WorkingDirectory $project.FullName -ArgumentList '--config-dir', ('"' + $root + '\config"')
             if (!$diagnostic.WaitForExit(20000)) { $diagnostic.Kill() }
             throw "Core reindex attempt $iteration failed"
+        }
+        if (($stdout.Result | ConvertFrom-Json).status -ne 'completed') {
+            throw 'Reindex did not complete'
         }
         $cores = @(Get-Process evorch-core | Where-Object Path -EQ "$bin\evorch-core.exe")
         if ($cores.Count -ne 1) { throw 'Expected a single resident Core' }
