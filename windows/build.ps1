@@ -69,7 +69,8 @@ if ($TestWorker -or $TestRecovery) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $recovery = $test[0].executable
             $suite = & $recovery --ignored --list
-            if ($LASTEXITCODE -or !($suite -match 'packaged_agent_reads_the_project_and_reuses_the_prompt_prefix: test')) {
+            if ($LASTEXITCODE -or !($suite -match 'packaged_agent_reads_the_project_and_reuses_the_prompt_prefix: test') -or
+                !($suite -match 'packaged_worker_edits_source_and_verifies_the_git_patch: test')) {
                 throw 'The packaged agent integration test is missing'
             }
             & $recovery --include-ignored --nocapture

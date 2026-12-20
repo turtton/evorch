@@ -1,4 +1,4 @@
-//! Two turns through the installed CLI, resident Core and isolated shell.
+//! Tool loops through the installed CLI, resident Core and real project tools.
 //! The mock cannot know the marker. Verify its actual second input and
 //! the Core's cache accounting independently of the final CLI answer.
 use super::*;
@@ -11,11 +11,18 @@ use std::{fs, time::SystemTime};
 use workspace_state::{ProjectId, SidebarState, TrustState};
 
 const MODEL: &str = "mock-model";
-const PROMPT: &str = "Inspect the marker file using the isolated shell.";
 const ANSWER: &str = "Packaged agent finished.";
-const CALL: &str = "call-marker";
+const FILE: &str = "src/example.rs";
+const OLD: &str = "const SIZE: usize = 7;";
+const NEW: &str = "const SIZE: usize = 9;";
 
-fn configure(desktop: &Desktop<'_>, project: &Path, endpoint: &str) {
+struct Call {
+    id: &'static str,
+    name: &'static str,
+    args: Value,
+}
+
+fn configure(desktop: &Desktop<'_>, project: &Path, endpoint: &str, role: &str) {
     let mut sidebar = SidebarState::default();
     let id = ProjectId::new("example");
     sidebar.add_project(id.clone(), "Example", project).unwrap();
@@ -27,8 +34,19 @@ fn configure(desktop: &Desktop<'_>, project: &Path, endpoint: &str) {
         serde_json::to_vec(&sidebar).unwrap(),
     )
     .unwrap();
-    // A reviewer can use the isolated shell. A worker route would also
-    // enable independent automatic learning requests after completion.
+    // Exercise only the foreground agent. The Worker quick route would
+    // otherwise start an independent lesson request after completion.
+    let settings = if role == "worker" {
+        r#"
+[self_improvement]
+enabled = true
+collect_lessons = false
+collect_diagnostics = false
+auto_on_boundaries = false
+"#
+    } else {
+        ""
+    };
     fs::write(
         desktop.config.join("config.toml"),
         format!(
@@ -39,10 +57,11 @@ base_url = "{endpoint}"
 api_key_env = "EVORCH_TEST_KEY"
 models = ["{MODEL}"]
 default_model = "{MODEL}"
-[[routing.routes.reviewer]]
+[[routing.routes.{role}]]
 profile = "local"
 [compaction]
 context_window_tokens = 1000000
+{settings}
 "#
         ),
     )
@@ -66,54 +85,60 @@ context_window_tokens = 1000000
     }
 }
 
-fn verify_wire(mock: &StreamingMockOpenAi, marker: &str, command: &str) {
+fn verify_wire(
+    mock: &StreamingMockOpenAi,
+    marker: &str,
+    prompt: &str,
+    expected: &[Call],
+) -> Vec<String> {
     let requests: Vec<_> = mock
         .recorded_requests()
         .into_iter()
         .filter(|r| r.method == "POST")
         .collect();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), expected.len() + 1);
     assert_eq!(mock.remaining_scripts(), 0);
     for request in &requests {
         assert_eq!(request.path, "/v1/chat/completions");
         assert_eq!(request.body["model"], MODEL);
     }
     let first = &requests[0].body;
-    let second = &requests[1].body;
-    assert!(
-        first["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|spec| spec["function"]["name"] == "shell")
-    );
-    assert!(first["messages"].to_string().contains(PROMPT));
+    assert!(first["messages"].to_string().contains(prompt));
     assert!(!first.to_string().contains(marker));
-    assert_append_only(CacheProtocol::OpenAi, first, second).unwrap();
-    let count = first["messages"].as_array().unwrap().len();
-    let tail = &second["messages"].as_array().unwrap()[count..];
-    let [assistant, result] = tail else {
-        panic!("expected exactly one assistant tool call and one shell result");
-    };
-    assert_eq!(assistant["role"], "assistant");
-    assert!(!assistant.to_string().contains(marker));
-    let calls = assistant["tool_calls"].as_array().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["id"], CALL);
-    assert_eq!(calls[0]["function"]["name"], "shell");
-    let args: Value =
-        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
-    assert_eq!(args, json!({"command":command}));
-    assert_eq!(result["role"], "tool");
-    assert_eq!(result["tool_call_id"], CALL);
-    let content = result["content"].as_str().unwrap();
-    assert!(
-        content.contains("exit_code: 0") && content.contains(marker),
-        "shell result: {content}"
-    );
+    let tools = first["tools"].as_array().unwrap();
+    let mut results = Vec::new();
+    for (pair, call) in requests.windows(2).zip(expected) {
+        assert!(
+            tools
+                .iter()
+                .any(|spec| spec["function"]["name"] == call.name),
+            "missing {}",
+            call.name
+        );
+        let (before, after) = (&pair[0].body, &pair[1].body);
+        assert_append_only(CacheProtocol::OpenAi, before, after).unwrap();
+        let count = before["messages"].as_array().unwrap().len();
+        let tail = &after["messages"].as_array().unwrap()[count..];
+        let [assistant, result] = tail else {
+            panic!("expected exactly one assistant tool call and one tool result");
+        };
+        assert_eq!(assistant["role"], "assistant");
+        assert!(!assistant.to_string().contains(marker));
+        let calls = assistant["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"], call.id);
+        assert_eq!(calls[0]["function"]["name"], call.name);
+        let args: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, call.args);
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], call.id);
+        results.push(result["content"].as_str().unwrap().to_owned());
+    }
+    results
 }
 
-fn verify_usage(config: &Path) {
+fn verify_usage(config: &Path, requests: usize) {
     let db = rusqlite::Connection::open_with_flags(
         config.join("evorch-events.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -124,7 +149,7 @@ fn verify_usage(config: &Path) {
         .unwrap();
     assert_eq!(
         background, 0,
-        "reviewer fixture must not start a learning job"
+        "packaged fixture must not start a learning job"
     );
     let mut stmt = db.prepare(
         "SELECT run_id, input_tokens, cache_read_tokens FROM usage_requests WHERE model=?1 AND status='ok' ORDER BY at_ns, rowid"
@@ -140,17 +165,76 @@ fn verify_usage(config: &Path) {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    let (first, second) = (&rows[0], &rows[1]);
-    assert!(!first.0.is_empty());
-    assert_eq!(first.0, second.0);
-    assert!(first.1 > 0);
-    assert_eq!(first.2, 0);
-    assert_eq!(second.2, first.1);
-    eprintln!(
-        "Packaged CLI agent verified isolated shell output and {} cached input tokens",
-        second.2
+    assert_eq!(rows.len(), requests, "{rows:?}");
+    assert!(!rows[0].0.is_empty());
+    assert!(rows[0].1 > 0);
+    assert_eq!(rows[0].2, 0);
+    for pair in rows.windows(2) {
+        assert_eq!(pair[0].0, pair[1].0);
+        assert!(pair[1].1 > pair[0].1);
+        assert_eq!(pair[1].2, pair[0].1);
+    }
+    eprintln!("Packaged CLI agent verified {requests} requests with cache usage: {rows:?}");
+}
+
+async fn run_agent(
+    desktop: &Desktop<'_>,
+    project: &Path,
+    role: &str,
+    prompt: &str,
+    marker: &str,
+    calls: &[Call],
+) -> Vec<String> {
+    let mut responses: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            ScriptedResponse::tool_call(
+                call.name,
+                MODEL,
+                0,
+                call.id,
+                call.name,
+                [call.args.to_string()],
+            )
+        })
+        .collect();
+    responses.push(ScriptedResponse::text_stream("done", MODEL, [ANSWER]));
+    let mock =
+        StreamingMockOpenAi::spawn_with_prompt_cache_models(responses, vec![MODEL.to_owned()]);
+    configure(desktop, project, &mock.base_url(), role);
+    let mut server = desktop.command("evorch-core");
+    server.env("EVORCH_TEST_KEY", "offline-test-key");
+    let core = desktop.start(server).await;
+    let output = timeout(
+        Duration::from_secs(60),
+        desktop
+            .command("evorch")
+            .args(["run", "--project"])
+            .arg(project)
+            .args(["--role", role, "--prompt", prompt, "--user-config"])
+            .arg(desktop.config)
+            .output(),
+    )
+    .await;
+    desktop.stop(core).await;
+    let output = output.expect("packaged agent run timed out").unwrap();
+    assert!(
+        output.status.success(),
+        "CLI: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), ANSWER);
+    let results = verify_wire(&mock, marker, prompt, calls);
+    verify_usage(desktop.config, calls.len() + 1);
+    results
+}
+
+fn sentinel(root: &Path) -> String {
+    let nonce = tempfile::tempdir_in(root).unwrap();
+    format!(
+        "sentinel-{}",
+        nonce.path().file_name().unwrap().to_str().unwrap()
+    )
 }
 
 #[tokio::test]
@@ -163,58 +247,142 @@ async fn packaged_agent_reads_the_project_and_reuses_the_prompt_prefix() {
         config: &config,
     };
     let project = desktop.root.join("project").canonicalize().unwrap();
-    let nonce = tempfile::tempdir_in(root.path()).unwrap();
-    let marker = format!(
-        "sentinel-{}",
-        nonce.path().file_name().unwrap().to_str().unwrap()
-    );
+    let marker = sentinel(root.path());
     fs::write(project.join("marker.txt"), &marker).unwrap();
     let command = if cfg!(windows) {
         "type marker.txt"
     } else {
         "cat marker.txt"
     };
-    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
-        vec![
-            ScriptedResponse::tool_call(
-                "check",
-                MODEL,
-                0,
-                CALL,
-                "shell",
-                [json!({"command":command}).to_string()],
-            ),
-            ScriptedResponse::text_stream("done", MODEL, [ANSWER]),
-        ],
-        vec![MODEL.to_owned()],
-    );
-    configure(&desktop, &project, &mock.base_url());
-    let mut server = desktop.command("evorch-core");
-    server.env("EVORCH_TEST_KEY", "offline-test-key");
-    let core = desktop.start(server).await;
-    let output = timeout(
-        Duration::from_secs(60),
-        desktop
-            .command("evorch")
-            .args(["run", "--project"])
-            .arg(&project)
-            .args(["--role", "reviewer", "--prompt", PROMPT, "--user-config"])
-            .arg(&config)
-            .output(),
+    let results = run_agent(
+        &desktop,
+        &project,
+        "reviewer",
+        "Inspect the marker file using the isolated shell.",
+        &marker,
+        &[Call {
+            id: "call-marker",
+            name: "shell",
+            args: json!({"command":command}),
+        }],
     )
     .await;
-    desktop.stop(core).await;
-    let output = output.expect("packaged agent run timed out").unwrap();
+    let content = &results[0];
     assert!(
-        output.status.success(),
-        "CLI: {}",
-        String::from_utf8_lossy(&output.stderr)
+        content.contains("exit_code: 0") && content.contains(&marker),
+        "shell result: {content}"
     );
-    assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), ANSWER);
-    verify_wire(&mock, &marker, command);
-    verify_usage(&config);
     assert_eq!(
         fs::read_to_string(project.join("marker.txt")).unwrap(),
         marker
     );
+}
+
+// Only synthetic input reaches host Git, before the Core starts. The
+// packaged agent has neither this PATH nor the fixture's Git environment.
+async fn track_source(project: &Path) {
+    #[cfg(windows)]
+    let git = {
+        let exe = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(r"Git\cmd\git.exe");
+        windows_security::validate_installation(&exe).unwrap();
+        exe
+    };
+    #[cfg(unix)]
+    let git = PathBuf::from("/usr/bin/git");
+    for args in [
+        &["init", "--template="][..],
+        &["config", "core.autocrlf", "false"],
+        &["config", "core.filemode", "false"],
+        &["add", "--", FILE],
+    ] {
+        let mut command = Command::new(&git);
+        command.env_clear();
+        #[cfg(windows)]
+        for key in ["SystemRoot", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let output = timeout(
+            Duration::from_secs(15),
+            command
+                .current_dir(project)
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .env("HOME", project)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", project.join("empty"))
+                .args(args)
+                .output(),
+        )
+        .await
+        .expect("fixture Git timeout")
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a packaged CLI, Core and Git backend in EVORCH_TEST_DESKTOP"]
+async fn packaged_worker_edits_source_and_verifies_the_git_patch() {
+    let (bin, root, config) = install();
+    let desktop = Desktop {
+        bin: &bin,
+        root: root.path(),
+        config: &config,
+    };
+    let project = desktop.root.join("project").canonicalize().unwrap();
+    let marker = sentinel(root.path());
+    fs::create_dir(project.join("src")).unwrap();
+    fs::write(project.join(FILE), format!("// {marker}\n{OLD}\n")).unwrap();
+    track_source(&project).await;
+    let index = project.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    let results = run_agent(
+        &desktop,
+        &project,
+        "worker",
+        "Read src/example.rs, set SIZE to 9 and inspect the Git diff.",
+        &marker,
+        &[
+            Call {
+                id: "call-read",
+                name: "read",
+                args: json!({"path":FILE}),
+            },
+            Call {
+                id: "call-edit",
+                name: "edit",
+                args: json!({"path":FILE,"old_string":OLD,"new_string":NEW}),
+            },
+            Call {
+                id: "call-diff",
+                name: "git_diff",
+                args: json!({"path":FILE}),
+            },
+        ],
+    )
+    .await;
+    let read = &results[0];
+    assert!(read.contains(&marker) && read.contains(OLD), "read: {read}");
+    for diff in &results[1..] {
+        assert!(diff.contains(&format!("-{OLD}\n+{NEW}")), "change: {diff}");
+    }
+    let patch = &results[2];
+    assert!(
+        patch.contains(&format!("diff --git a/{FILE} b/{FILE}"))
+            && patch.contains(&format!(" // {marker}")),
+        "Git patch: {patch}"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join(FILE)).unwrap(),
+        format!("// {marker}\n{NEW}\n")
+    );
+    assert_eq!(fs::read(index).unwrap(), before);
+    assert!(!project.join(".git/index.lock").exists());
 }
