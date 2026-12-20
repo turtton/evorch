@@ -10,6 +10,9 @@
 
 use std::sync::Arc;
 
+#[cfg(windows)]
+pub use crate::windows::verifier::detect_benchmark_verifier;
+
 use crate::{config::SandboxConfig, error::SandboxError, exec::Sandbox};
 
 /// Detect this platform's backend for `config`, probing it without a spawn ledger.

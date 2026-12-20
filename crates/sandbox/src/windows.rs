@@ -13,6 +13,7 @@ use windows_security::{identity, overlap, relative};
 
 mod directory;
 mod owner;
+pub(crate) mod verifier;
 pub(crate) use owner::Unconfirmed;
 pub use owner::{Child, EditOutcome, issue_cli, restart_resolver};
 
@@ -49,6 +50,7 @@ pub(crate) enum Purpose {
     Video(String),
     LanguageServer,
     Shell(Option<crate::ShellCpuPlacement>),
+    Verifier,
     Checker,
 }
 
@@ -56,7 +58,7 @@ impl Purpose {
     fn kind(&self) -> crate::ChildKind {
         match self {
             Self::GitDiff => crate::ChildKind::Other,
-            Self::Shell(_) => crate::ChildKind::ShellJob,
+            Self::Shell(_) | Self::Verifier => crate::ChildKind::ShellJob,
             Self::Checker | Self::LanguageServer | Self::Video(_) => {
                 crate::ChildKind::SandboxSession
             }
@@ -66,13 +68,14 @@ impl Purpose {
         match self {
             Self::GitDiff => "git-diff",
             Self::Shell(_) => "isolated-shell",
+            Self::Verifier => "benchmark-verifier",
             Self::Checker => "comment-checker",
             Self::Video(label) => label,
             Self::LanguageServer => "language-server",
         }
     }
     pub(crate) fn closed_stdin(&self) -> bool {
-        matches!(self, Self::Video(_) | Self::GitDiff)
+        matches!(self, Self::Video(_) | Self::GitDiff | Self::Verifier)
     }
 }
 

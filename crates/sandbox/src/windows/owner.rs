@@ -118,6 +118,13 @@ impl IsolatedProcess {
         synchronous: bool,
         supervised: bool,
     ) -> io::Result<Child> {
+        if matches!(self.purpose, super::Purpose::Verifier)
+            && (!supervised || !synchronous || deadline.is_none() || job_ledger.is_none())
+        {
+            return Err(io::Error::other(
+                "The verifier requires a supervised synchronous job with a deadline and owner",
+            ));
+        }
         let ledger = match (&self.ledger, job_ledger) {
             (Some(owner), Some(job)) if !owner.same_instance(job) => {
                 return Err(io::Error::other(

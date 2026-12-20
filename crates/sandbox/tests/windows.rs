@@ -528,3 +528,127 @@ fn conpty_registers_before_return_and_reaps_the_tree() {
     assert_eq!(ledger.child_stats().reaped, 1);
     assert_eq!(ledger.child_stats().unconfirmed, 0);
 }
+
+#[tokio::test]
+async fn verifier_admits_one_exact_request_on_its_original_ledger() {
+    use sandbox::{
+        SpawnLedger,
+        exec::{ProcessSpec, ShellLaunch, ShellSpec},
+        platform::detect_benchmark_verifier,
+    };
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+    use windows_security::appcontainer::Verifier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("verification");
+    windows_security::create_private(&root).unwrap();
+    let protected = BTreeMap::from([(PathBuf::from("verify.exe"), b"inert".to_vec())]);
+    let plan = || {
+        Verifier::bind(
+            "./verify.exe",
+            &["two words".into(), "".into()],
+            &protected,
+            protected
+                .iter()
+                .map(|(path, bytes)| (path.as_path(), Some(bytes.as_slice()))),
+        )
+        .unwrap()
+    };
+    let ledger = SpawnLedger::new();
+    let detect = || detect_benchmark_verifier(root.clone(), &ledger, plan()).unwrap();
+    let script = plan().command().to_string();
+    let request = || ShellSpec {
+        script: script.clone(),
+        cwd: Some(root.clone()),
+        extra_env: vec![],
+        interactive: false,
+    };
+    let sandbox = detect();
+    assert!(sandbox.with_network_access().is_err());
+    assert!(
+        sandbox
+            .prepare_process(ProcessSpec::GitDiff {
+                cwd: root.clone(),
+                path: None
+            })
+            .is_err()
+    );
+    for bad in [
+        ShellSpec {
+            script: format!("{script} "),
+            ..request()
+        },
+        ShellSpec {
+            script: "echo other".into(),
+            ..request()
+        },
+        ShellSpec {
+            interactive: true,
+            ..request()
+        },
+        ShellSpec {
+            cwd: None,
+            ..request()
+        },
+        ShellSpec {
+            cwd: Some(root.join("other")),
+            ..request()
+        },
+        ShellSpec {
+            extra_env: vec![("TEST".into(), "value".into())],
+            ..request()
+        },
+    ] {
+        assert!(sandbox.prepare_shell(bad).is_err());
+    }
+    assert!(sandbox.prepare_shell(request()).is_ok());
+    assert!(sandbox.prepare_shell(request()).is_err());
+
+    let launch = || {
+        let ShellLaunch::Isolated(launch) = detect().prepare_shell(request()).unwrap() else {
+            panic!("expected an isolated verifier")
+        };
+        launch
+    };
+    let (_cancel, stop) = tokio::sync::watch::channel(false);
+    let end = Some(Instant::now() + Duration::from_secs(10));
+    let other = SpawnLedger::new();
+    for (owner, deadline, synchronous) in [
+        (None, end, true),
+        (Some(&ledger), None, true),
+        (Some(&ledger), end, false),
+        (Some(&other), end, true),
+    ] {
+        assert!(
+            launch()
+                .spawn_supervised(owner, stop.clone(), deadline, synchronous)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        launch()
+            .spawn(Some(&ledger), stop.clone(), end, true)
+            .await
+            .is_err()
+    );
+    let ready = launch();
+    let sandbox = detect();
+    ledger.close_fence();
+    assert!(detect_benchmark_verifier(root.clone(), &ledger, plan()).is_err());
+    assert!(sandbox.prepare_shell(request()).is_err());
+    assert!(
+        ready
+            .spawn_supervised(Some(&ledger), stop, end, true)
+            .await
+            .is_err()
+    );
+    for owner in [&ledger, &other] {
+        assert_eq!(owner.child_stats().registered, 0);
+        assert_eq!(owner.worker_stats().spawned, 0);
+    }
+}
