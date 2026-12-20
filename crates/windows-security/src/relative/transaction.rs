@@ -195,6 +195,33 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn an_exclusive_transaction_can_recheck_the_stream_inventory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("original.txt");
+        fs::write(&path, "initial").unwrap();
+        let parent = open_root(tmp.path()).unwrap();
+        let id = identity(&File::open(&path).unwrap()).unwrap();
+        let control = replace_if_unchanged(&path, &parent, id, b"mismatch", b"no").unwrap();
+        if control == Update::Unsupported && std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return;
+        }
+        assert_eq!(control, Update::Changed);
+        let inspect = || -> io::Result<()> {
+            let tx = Transaction::begin()?;
+            let file = tx.open(&path)?;
+            crate::relative::require_unnamed_stream(&file)
+        };
+        inspect().unwrap();
+        fs::write(tmp.path().join("original.txt:extra"), "external").unwrap();
+        assert_eq!(
+            inspect().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"initial");
+        eprintln!("TxF stream inventory: clear accepted, named stream rejected");
+    }
+
+    #[test]
     fn ntfs_commits_only_reviewed_bytes_and_excludes_other_writers() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = open_root(tmp.path()).unwrap();

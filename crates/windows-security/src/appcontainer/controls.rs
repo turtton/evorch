@@ -143,6 +143,71 @@ fn shell_unicode_redirect() {
     redirect("日本語 test.txt");
 }
 
+/// A single private copy is writable, without granting write/delete
+/// access on the directory, its peers or any host path. Test only.
+#[test]
+fn a_data_file_grant_is_confined_to_an_existing_disposable_copy() {
+    use crate::{identity, relative};
+    use std::io::Write;
+    let host = tempfile::tempdir().unwrap();
+    let target = host.path().join("local notes.txt");
+    let original = b"before";
+    fs::write(&target, original).unwrap();
+    let parent = relative::open_root(host.path()).unwrap();
+    let source_id = identity(&fs::File::open(&target).unwrap()).unwrap();
+    let mut pending = Vec::new();
+    let started = Instant::now();
+    with_stage(|stage| {
+        let name = Path::new("変更 notes.txt");
+        let grant = format!(
+            "(A;;GRGW;;;{})S:(ML;;NW;;;LW)",
+            stage.package.string().unwrap()
+        );
+        let copied = relative::StagedObjects::with_acl(&grant, |objects| {
+            let mut file = objects.create(&stage.snapshot, name, false)?;
+            file.write_all(original)?;
+            identity(&file)
+        })
+        .unwrap();
+        assert_ne!(source_id, copied);
+        command(stage, r#"echo changed>"変更 notes.txt""#, 0);
+        command(stage, r#"echo appended>>"変更 notes.txt""#, 0);
+        let _ = session(stage, r#"echo unexpected>new.txt"#);
+        let _ = session(stage, r#"echo unauthorized>input.txt"#);
+        let _ = session(stage, r#"ren "変更 notes.txt" renamed.txt"#);
+        let _ = session(stage, r#"del /q "変更 notes.txt""#);
+        assert!(!stage.workspace.join("new.txt").exists());
+        assert!(!stage.workspace.join("renamed.txt").exists());
+        assert_eq!(
+            fs::read_to_string(stage.workspace.join("input.txt")).unwrap(),
+            "確認済み"
+        );
+        let file = relative::open_source(&stage.snapshot, name).unwrap();
+        assert_eq!(identity(&file).unwrap(), copied);
+        file.take(1025).read_to_end(&mut pending).unwrap();
+        assert_eq!(pending, b"changed\r\nappended\r\n");
+    });
+    let staged = started.elapsed();
+    assert_eq!(fs::read(&target).unwrap(), original);
+    fs::write(&target, b"edited").unwrap();
+    let update = |expected: &[u8]| {
+        relative::replace_if_unchanged(&target, &parent, source_id, expected, &pending).unwrap()
+    };
+    let conflict = update(original);
+    if conflict == relative::Update::Unsupported && std::env::var_os("GITHUB_ACTIONS").is_none() {
+        assert_eq!(fs::read(&target).unwrap(), b"edited");
+        return;
+    }
+    assert_eq!(conflict, relative::Update::Changed);
+    assert_eq!(fs::read(&target).unwrap(), b"edited");
+    assert_eq!(update(b"edited"), relative::Update::Committed);
+    assert_eq!(fs::read(&target).unwrap(), pending);
+    eprintln!(
+        "LPAC data edit: copy and retire {staged:?}, conflict and conditional commit {:?}",
+        started.elapsed() - staged
+    );
+}
+
 #[test]
 fn observe_default_child_creation_without_overriding_host_policy() {
     with_stage(|stage| {
