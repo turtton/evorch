@@ -31,10 +31,7 @@ pub struct BwrapSandbox {
 
 impl BwrapSandbox {
     pub fn detect(config: SandboxConfig) -> Result<Self, SandboxError> {
-        let program = locate_bwrap().ok_or_else(|| SandboxError::Unavailable {
-            detail: "bwrap 実行ファイルが見つかりません".to_owned(),
-        })?;
-        Self::detect_with_program(&program, config)
+        Self::detect_with_program(&automatic_program()?, config)
     }
 
     pub fn detect_with_program(
@@ -49,9 +46,7 @@ impl BwrapSandbox {
         config: SandboxConfig,
         ledger: &crate::SpawnLedger,
     ) -> Result<Self, SandboxError> {
-        let program = locate_bwrap().ok_or_else(|| SandboxError::Unavailable {
-            detail: "bwrap 実行ファイルが見つかりません".into(),
-        })?;
+        let program = automatic_program()?;
         probe_owned(&program, Some(ledger))?;
         Self::from_probed_program(&program, config)
     }
@@ -235,9 +230,32 @@ pub(crate) fn probe_owned(
     }
 }
 
+/// The bubblewrap that [`BwrapSandbox::detect`] and [`BwrapSandbox::detect_owned`] find on their
+/// own. See [`locate_bwrap`] for the platform rule.
+fn automatic_program() -> Result<PathBuf, SandboxError> {
+    if !cfg!(target_os = "linux") {
+        return Err(SandboxError::Unavailable {
+            detail: format!(
+                "bubblewrap is Linux-only; no bwrap is looked up or run on {} (ADR 0052)",
+                std::env::consts::OS
+            ),
+        });
+    }
+    locate_bwrap().ok_or_else(|| SandboxError::Unavailable {
+        detail: "bwrap 実行ファイルが見つかりません".to_owned(),
+    })
+}
+
 /// The first executable `bwrap` on `PATH`, else the pinned Nix store path.
 /// Nothing is spawned: a lookup helper would be an unregistered child.
+///
+/// Linux only (ADR 0052): elsewhere this finds nothing, so a `bwrap` on `PATH` is never run,
+/// whichever caller asks. A test that needs a bwrap there passes it explicitly with
+/// [`BwrapSandbox::detect_with_program`].
 pub(crate) fn locate_bwrap() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let on_path = std::env::var_os("PATH")
         .and_then(|path| locate_bwrap_on_path(&path, &std::env::current_dir().ok()?));
     if on_path.is_some() {
@@ -503,6 +521,38 @@ mod tests {
             SandboxConfig::new(PathBuf::from("/workspace")),
         );
         assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
+    }
+
+    // Given: a recording bwrap first on PATH / When: bwrap is detected automatically, with and
+    // without a ledger / Then: it ran only on Linux; elsewhere detection fails before any lookup
+    // (ADR 0052). Passing the same program explicitly still runs it on every platform.
+    #[test]
+    fn automatic_detection_runs_a_bwrap_on_path_only_on_linux() {
+        let fake = crate::fake_bwrap::FakeBwrap::run_isolated(
+            "bwrap::tests::automatic_detection_runs_a_bwrap_on_path_only_on_linux",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let ledger = crate::SpawnLedger::new();
+                let results = [
+                    BwrapSandbox::detect(SandboxConfig::new(dir.path().into())).map(drop),
+                    BwrapSandbox::detect_owned(SandboxConfig::new(dir.path().into()), &ledger)
+                        .map(drop),
+                ];
+                for result in results {
+                    if cfg!(target_os = "linux") {
+                        result.expect("the fake bwrap passes the probe");
+                    } else {
+                        assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
+                    }
+                }
+            },
+        );
+        let Some(fake) = fake else { return };
+        assert_eq!(fake.ran(), cfg!(target_os = "linux"));
+        let dir = tempfile::tempdir().unwrap();
+        BwrapSandbox::detect_with_program(&fake.program(), SandboxConfig::new(dir.path().into()))
+            .expect("an explicit program is still probed");
+        assert!(fake.ran(), "the explicit program was run");
     }
 
     // Given: 機能確認を通過する疑似 bwrap / When: 構築してコマンドを包む / Then: プログラムは検出結果を使う

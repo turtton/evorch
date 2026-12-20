@@ -12,6 +12,8 @@ pub mod credential;
 pub mod egress;
 pub mod error;
 pub mod exec;
+#[cfg(test)]
+mod fake_bwrap;
 #[cfg(unix)]
 pub mod inference;
 #[cfg(feature = "keychain")]

@@ -54,16 +54,25 @@ fn unsupported() -> SandboxError {
 mod tests {
     use super::*;
 
-    // Given: a closed ledger fence / When: the platform backend is detected / Then: detection fails
-    // and nothing was registered, on every platform.
+    // Given: a closed ledger fence and a recording bwrap first on PATH / When: the platform backend
+    // is detected with that ledger / Then: detection fails and no bwrap ran, so the probe went
+    // through the fenced ledger and not through an unowned launch, on every platform.
     #[test]
     fn a_closed_fence_starts_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = crate::SpawnLedger::new();
-        ledger.close_fence();
-        let result = detect_owned(SandboxConfig::new(dir.path().into()), &ledger);
-        assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
-        assert_eq!(ledger.child_stats().registered, 0);
+        let fake = crate::fake_bwrap::FakeBwrap::run_isolated(
+            "platform::tests::a_closed_fence_starts_nothing",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let ledger = crate::SpawnLedger::new();
+                ledger.close_fence();
+                let result = detect_owned(SandboxConfig::new(dir.path().into()), &ledger);
+                assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
+                assert_eq!(ledger.child_stats().registered, 0);
+            },
+        );
+        if let Some(fake) = fake {
+            assert!(!fake.ran(), "a probe ran despite the closed fence");
+        }
     }
 
     // Given: a platform without a backend / When: detecting, with or without a ledger / Then: it
