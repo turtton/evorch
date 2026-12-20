@@ -28,7 +28,7 @@ use std::path::{Component, Path, PathBuf};
 use rustix::fs::{AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::boundary::{BoundaryRegion, PathAccess, RegionIdentity};
+use crate::boundary::{BoundaryRegion, BoundarySnapshot, PathAccess, RegionIdentity, resolve_root};
 
 /// An ancestor the walk only passes through.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -151,17 +151,33 @@ struct ResolvedRegion {
 }
 
 impl ResolvedRegions {
-    /// Resolves each region path once.
+    /// Resolves each region path once, with the rules of [`BoundarySnapshot`]:
+    /// a pinned root keeps its captured path and counts only while it matches.
     pub fn resolve(regions: &[BoundaryRegion]) -> Self {
         Self(
             regions
                 .iter()
                 .filter_map(|region| {
                     Some(ResolvedRegion {
-                        root: region.path.canonicalize().ok()?,
+                        root: resolve_root(&region.path, region.identity)?,
                         access: region.access,
                         identity: region.identity,
                     })
+                })
+                .collect(),
+        )
+    }
+
+    /// The roots of a snapshot, which were resolved when it was taken; nothing is resolved again.
+    pub fn from_snapshot(snapshot: &BoundarySnapshot) -> Self {
+        Self(
+            snapshot
+                .regions()
+                .iter()
+                .map(|region| ResolvedRegion {
+                    root: region.root.clone(),
+                    access: region.access,
+                    identity: region.identity,
                 })
                 .collect(),
         )

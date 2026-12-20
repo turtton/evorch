@@ -7,12 +7,15 @@
 //! declaration reaches running sandboxes from their next command.
 
 mod mounts;
+mod snapshot;
+mod system;
 pub(crate) use mounts::{BoundaryMount, MountPlan};
+pub(crate) use snapshot::resolve_root;
+pub use snapshot::{BoundarySnapshot, SnapshotRegion};
+pub(crate) use system::platform_system_regions;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-
-pub(crate) const DEFAULT_RO_BINDS: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/nix"];
 
 /// Automatic cache sharing excludes credentials/config; explicit allowed directories may expose them.
 const CARGO_CACHES: [&str; 6] = [
@@ -210,11 +213,11 @@ pub struct SandboxBoundary {
 }
 
 impl SandboxBoundary {
-    /// The project root plus the default read-only system paths and build caches.
+    /// The project root plus this platform's read-only system regions and build caches.
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
             workspace_root,
-            system: DEFAULT_RO_BINDS.into_iter().map(PathBuf::from).collect(),
+            system: platform_system_regions(),
             allowed: None,
             read_only: Vec::new(),
             thread_read_only: Vec::new(),
@@ -342,24 +345,11 @@ impl SandboxBoundary {
     }
 
     /// The access this boundary grants at the canonical `path`; `None` outside it.
+    /// Like bwrap, the last mounted region covering it decides; a region whose
+    /// path does not resolve covers nothing. See [`SandboxBoundary::snapshot`].
     pub fn access(&self, path: &Path) -> Option<PathAccess> {
-        region_access(&self.regions(), path)
+        self.snapshot().access(path)
     }
-}
-
-/// The access `regions` grant at the canonical `path`. Like bwrap, the last mounted
-/// region covering it decides; a region whose path does not resolve covers nothing.
-pub fn region_access(regions: &[BoundaryRegion], path: &Path) -> Option<PathAccess> {
-    regions
-        .iter()
-        .rev()
-        .find(|region| {
-            region
-                .path
-                .canonicalize()
-                .is_ok_and(|root| path.starts_with(root))
-        })
-        .map(|region| region.access)
 }
 
 fn canonical_home(home: Option<&Path>) -> Option<PathBuf> {
@@ -420,13 +410,13 @@ mod tests {
             ["/var/tmp/scratch/t-1", "/srv/rw", "/project"]
         );
         let read_only = listed(PathAccess::ReadOnly);
+        let system = platform_system_regions();
+        assert!(!system.is_empty());
+        for path in &system {
+            let path = path.to_str().unwrap();
+            assert!(read_only.iter().any(|listed| listed == path), "{path}");
+        }
         for path in [
-            "/usr",
-            "/bin",
-            "/lib",
-            "/lib64",
-            "/etc",
-            "/nix",
             "/var/tmp/out",
             "/home/u/.cargo/registry/src",
             "/home/u/.cargo/git/checkouts",
@@ -460,7 +450,8 @@ mod tests {
         let regions = boundary.regions();
         let allowed_at = index(&regions, "/var");
         assert_eq!(regions[allowed_at].access, PathAccess::ReadWrite);
-        assert!(index(&regions, "/nix") < allowed_at);
+        let last_system = platform_system_regions().pop().unwrap();
+        assert!(index(&regions, last_system.to_str().unwrap()) < allowed_at);
         for later in ["/var/tmp/scratch/t-1", "/var/tmp/out", "/var/project"] {
             assert!(allowed_at < index(&regions, later), "{later}");
         }
