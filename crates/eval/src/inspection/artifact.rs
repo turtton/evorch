@@ -268,11 +268,6 @@ impl Dir {
         &self.path
     }
 
-    #[cfg(windows)]
-    pub(super) fn pinned_child(&self, name: &str) -> PathBuf {
-        self.join(name)
-    }
-
     /// `name` inside this directory as a path through the descriptor, so SQLite finds the side
     /// files of a database next to the file that was checked.
     #[cfg(all(unix, not(target_vendor = "apple")))]

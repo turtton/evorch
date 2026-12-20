@@ -272,8 +272,14 @@ impl EvaluationInspector {
                 open_immutable(&file, &path).map(|db| (db, OpenMode::Immutable, Some(file)))
             }
             (Writer::Gone, true, true) | (Writer::Unknown, _, true) => {
-                storage::Database::open_live_read_only(&dir.pinned_child(output::DATABASE_FILE))
-                    .map(|db| (db, OpenMode::Live, None))
+                #[cfg(unix)]
+                let live = storage::Database::open_live_read_only(
+                    &dir.pinned_child(output::DATABASE_FILE),
+                );
+                #[cfg(windows)]
+                let live =
+                    super::open_verified(&file, &path, storage::Database::open_live_read_only);
+                live.map(|db| (db, OpenMode::Live, None))
             }
             (Writer::Gone, true, false) => {
                 return Artifact::Problem(ArtifactProblem::new(

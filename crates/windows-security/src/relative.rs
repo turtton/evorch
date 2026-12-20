@@ -124,6 +124,20 @@ fn open_relative(
     Ok(file)
 }
 
+/// Pin every directory leading to an absolute local file, including its
+/// immediate parent. Keep the handles until the path-based API is finished.
+pub fn pin_parents(path: &Path) -> io::Result<Vec<File>> {
+    let mut ancestors = path.ancestors().skip(1).collect::<Vec<_>>();
+    let root = ancestors.pop().ok_or_else(denied)?;
+    let mut guards = vec![open_root(root)?];
+    while let Some(dir) = ancestors.pop() {
+        let parent = guards.last().ok_or_else(denied)?;
+        let name = dir.file_name().ok_or_else(denied)?;
+        guards.push(open_directory(parent, Path::new(name))?);
+    }
+    Ok(guards)
+}
+
 pub fn open_root(path: &Path) -> io::Result<File> {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {

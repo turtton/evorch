@@ -576,7 +576,7 @@ fn migration_leaves_old_rows_unconverted_and_backfill_fills_them_resumably() {
 
     // When: the current migrations are applied.
     crate::migrations::apply_migrations_unchecked(&conn).unwrap();
-    let database = Database { conn };
+    let database = Database::from_connection(conn);
 
     // Then: no row has been converted yet, and opening did not convert any.
     assert_eq!(database.unbackfilled_event_count().unwrap(), total);

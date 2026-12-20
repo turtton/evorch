@@ -78,7 +78,7 @@ fn closes_from_before_v118_stay_archived_and_the_migration_undoes() {
 
     apply_up_to(&db, 118).unwrap();
 
-    let database = Database { conn: db };
+    let database = Database::from_connection(db);
     let old = database.close_projection("old").unwrap().unwrap();
     assert_eq!(old.archive_at_ns, Some(42));
     assert_eq!(
@@ -284,7 +284,7 @@ fn the_probe_and_the_writer_skip_fenced_lanes_and_agree() {
         [],
     )
     .unwrap();
-    let database = Database { conn: db };
+    let database = Database::from_connection(db);
 
     assert_eq!(database.due_lane_close(19).unwrap(), None);
     assert_eq!(database.due_lane_close(20).unwrap().as_deref(), Some("ok"));

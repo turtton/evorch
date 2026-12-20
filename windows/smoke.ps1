@@ -49,6 +49,28 @@ try {
         if ($iteration -eq 1) { $first = $cores[0].Id }
         elseif ($cores[0].Id -ne $first) { throw 'The second client did not reuse Core' }
     }
+
+    # Exercise the actual eframe entry point and wait for its first visible
+    # window, including on runners with the Microsoft software DX12 adapter.
+    $title = "evorch-smoke-" + [guid]::NewGuid()
+    $gui = Start-Process -FilePath "$bin/evorch-gui.exe" -PassThru -NoNewWindow `
+        -WorkingDirectory $project.FullName -ArgumentList '--config-dir', ('"' + $root + '\config"'), '--window-title', $title
+    try {
+        $limit = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ($gui.WaitForExit(250)) { throw "GUI exited before showing a window ($($gui.ExitCode))" }
+            $gui.Refresh()
+            if ($limit.Elapsed.TotalSeconds -gt 45) { throw 'No visible workbench window' }
+        } until ($gui.MainWindowHandle -ne 0 -and $gui.MainWindowTitle -eq $title)
+        # WM_CLOSE prompts the user. Test a lost client without selecting a
+        # shutdown action, then verify that the same Core survives the loss.
+        if ($gui.WaitForExit(1500) -or !$gui.Responding) { throw 'Workbench window is not responding' }
+        Write-Host "Workbench window is visible and responding"
+    } finally {
+        if (!$gui.HasExited) { $gui.Kill() }
+        if (!$gui.WaitForExit(10000)) { throw 'GUI process did not terminate' }
+    }
+    if ($cores[0].HasExited) { throw 'Losing the GUI stopped the shared Core' }
 } finally {
     Pop-Location
     Get-Process evorch-core -ErrorAction SilentlyContinue | Where-Object Path -EQ "$bin\evorch-core.exe" | Stop-Process -Force

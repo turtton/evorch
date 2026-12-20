@@ -50,6 +50,7 @@ workbench-client = { path = "../workbench-client" }
 # the terminal and its pty, the local files, the sockets and processes of the core, and the
 # portal dialogs. The wasm32 build leaves all of it out (ADR 0045).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { workspace = true }
 renderer-ipc = { path = "../renderer-ipc" }
 mimalloc = { version = "0.1.52", default-features = false }
 tracing-subscriber = { workspace = true }
@@ -64,12 +65,10 @@ tokio = { workspace = true, features = ["time","rt-multi-thread"] }
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.17", default-features = false }
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["event", "pipe", "process", "fs"] }
 ashpd = { workspace = true }
-eframe = { workspace = true }
 # eframe is built without `winit/default` (see the workspace manifest); naming winit here keeps its
 # default features (Wayland client-side decorations, dlopen-ed libwayland).
 winit = "0.30"

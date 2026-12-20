@@ -8,7 +8,10 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
@@ -29,6 +32,16 @@ fn files(dir: &Path) -> Files {
             let meta = std::fs::metadata(&path).unwrap();
             (
                 path.file_name().unwrap().to_string_lossy().into_owned(),
+                #[cfg(windows)]
+                (
+                    std::fs::read(&path).unwrap(),
+                    meta.last_write_time() as i64,
+                    meta.creation_time() as i64,
+                    windows_security::identity(&std::fs::File::open(&path).unwrap())
+                        .unwrap()
+                        .1,
+                ),
+                #[cfg(unix)]
                 (
                     std::fs::read(&path).unwrap(),
                     meta.mtime_nsec() + meta.mtime() * 1_000_000_000,
@@ -263,16 +276,57 @@ fn a_live_read_of_a_database_whose_writer_was_killed_reads_the_commits_and_chang
     assert_same(&before, &files(dir.path()));
 }
 
+#[cfg(windows)]
+#[test]
+fn missing_shm_is_never_created_even_with_an_existing_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::start(dir.path());
+    writer.send("append");
+    writer.kill();
+    std::fs::remove_file(dir.path().join("evorch.db-shm")).unwrap();
+    let before = files(dir.path());
+    assert!(before.contains_key("evorch.db-wal"));
+    assert!(Database::open_live_read_only(&dir.path().join("evorch.db")).is_err());
+    assert_same(&before, &files(dir.path()));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_live_reader_pins_existing_side_files_until_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("試行 #1%");
+    std::fs::create_dir(&root).unwrap();
+    let mut writer = Writer::start(&root);
+    writer.send("append");
+    writer.kill();
+    let path = root.join("evorch.db");
+    let shm = root.join("evorch.db-shm");
+    let before = files(&root);
+    let reader = Database::open_live_read_only_after_checks(&path, || {
+        assert!(std::fs::remove_file(&shm).is_err());
+        assert!(std::fs::rename(&root, dir.path().join("moved")).is_err());
+    })
+    .unwrap();
+    assert!(std::fs::remove_file(&shm).is_err());
+    assert_eq!(reader.events_after(0, 1000).unwrap().events.len(), 1);
+    drop(reader);
+    assert_same(&before, &files(&root));
+    std::fs::remove_file(shm).unwrap();
+}
+
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn an_empty_wal_of_another_mode_is_refused_and_no_mode_changes() {
     // Given: a writer that is open, a database file of mode 0600, and a WAL emptied by a checkpoint
@@ -299,6 +353,7 @@ fn an_empty_wal_of_another_mode_is_refused_and_no_mode_changes() {
     writer.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn an_empty_shm_of_another_mode_is_refused_and_no_mode_changes() {
     // Given: a closed database of mode 0600 with an empty `-wal` of the same mode and an empty
@@ -326,6 +381,7 @@ fn an_empty_shm_of_another_mode_is_refused_and_no_mode_changes() {
     assert_eq!(mode(&wal), 0o600);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_wal_of_another_mode_is_refused_whatever_its_length_and_the_open_is_never_reached() {
     // Given: a writer that is open with rows in its WAL, a database of mode 0600 and a WAL of 0644.
@@ -358,6 +414,7 @@ fn a_wal_of_another_mode_is_refused_whatever_its_length_and_the_open_is_never_re
     writer.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_wal_the_writer_empties_between_the_last_check_and_the_open_keeps_its_mode_and_is_read() {
     // Given: a writer with rows in its WAL, and side files of the database's own mode (the control).
@@ -388,6 +445,7 @@ fn a_wal_the_writer_empties_between_the_last_check_and_the_open_keeps_its_mode_a
     writer.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_mode_changed_after_the_checks_is_caught_when_the_wal_is_opened() {
     // Given: side files of the database's mode that pass every check.

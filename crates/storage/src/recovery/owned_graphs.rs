@@ -29,7 +29,7 @@ impl Database {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let db = Database { conn };
+        let db = Database::from_connection(conn);
         let snapshot = db.conn.unchecked_transaction()?;
         let result = read(&db);
         drop(snapshot);

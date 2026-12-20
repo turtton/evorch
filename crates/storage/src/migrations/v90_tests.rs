@@ -56,7 +56,7 @@ fn only_live_current_closes_without_a_reason_become_pending() {
          INSERT INTO run_tombstones VALUES ('dead-root-run','dead-root-thread','dead-root-thread');",
     )
     .unwrap();
-    let db = Database { conn };
+    let db = Database::from_connection(conn);
     let before = close_projection_v90(&db.conn, "legacy").unwrap();
     let reopened = close_projection_v90(&db.conn, "reopened").unwrap();
     let projected = close_projection_v90(&db.conn, "projected").unwrap();

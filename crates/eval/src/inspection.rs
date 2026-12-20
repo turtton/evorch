@@ -721,19 +721,21 @@ fn open_immutable(
     file: &std::fs::File,
     path: &Path,
 ) -> Result<storage::Database, storage::StorageError> {
+    open_verified(file, path, storage::Database::open_read_only_immutable)
+}
+
+#[cfg(windows)]
+fn open_verified(
+    file: &std::fs::File,
+    path: &Path,
+    open: impl FnOnce(&Path) -> Result<storage::Database, storage::StorageError>,
+) -> Result<storage::Database, storage::StorageError> {
     use std::io;
     use windows_security::{identity, relative};
     let pin = || -> io::Result<_> {
         let absolute = std::path::absolute(path)?;
-        let mut ancestors = absolute.ancestors().skip(1).collect::<Vec<_>>();
+        let guards = relative::pin_parents(&absolute)?;
         let invalid = || io::Error::other("invalid evaluation database path");
-        let root = ancestors.pop().ok_or_else(invalid)?;
-        let mut guards = vec![relative::open_root(root)?];
-        while let Some(dir) = ancestors.pop() {
-            let parent = guards.last().ok_or_else(invalid)?;
-            let name = dir.file_name().ok_or_else(invalid)?;
-            guards.push(relative::open_directory(parent, Path::new(name))?);
-        }
         let name = absolute.file_name().ok_or_else(invalid)?;
         let checked = relative::open_file(guards.last().ok_or_else(invalid)?, Path::new(name))?;
         if identity(&checked)? != identity(file)? {
@@ -745,7 +747,7 @@ fn open_immutable(
     };
     let (absolute, _guards) =
         pin().map_err(|error| storage::StorageError::Io(error.to_string()))?;
-    storage::Database::open_read_only_immutable(&absolute)
+    open(&absolute)
 }
 
 fn database_failure(path: &Path, error: &storage::StorageError) -> CostUnavailable {

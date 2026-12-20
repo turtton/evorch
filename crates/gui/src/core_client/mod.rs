@@ -1835,7 +1835,7 @@ impl eframe::App for CoreClientApp {
     }
 
     /// As the window closes, before the connection is shut down.
-    fn on_exit(&mut self, #[cfg(windows)] _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         // The clipboard worker holds the window's display, which closes with it.
         self.screen.conversation.attachment_io.shutdown_clipboard();
         self.screen.save_state();

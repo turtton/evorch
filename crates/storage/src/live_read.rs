@@ -10,7 +10,8 @@
 //! the database's is not opened (SQLite would `fchmod` it if it were empty by then). The `-shm` is not opened
 //! through the VFS; `readonly_shm=1` makes SQLite open it `O_RDONLY`.
 //!
-//! What a connection opened this way may do to the files: take POSIX advisory
+//! Windows additionally pins the files against deletion (see `pin_live_files`).
+//! What a connection opened this way may do to the files: take SQLite
 //! read locks. Nothing is created, written, truncated, renamed or deleted. If
 //! the side files are gone when it opens, the open fails (`CANTOPEN`) instead
 //! of creating them. Scope: this holds while the files are written the way the runner writes them
@@ -18,6 +19,7 @@
 //! or a side file deleted and recreated at the instant of the open, is not covered.
 
 use std::ffi::{CStr, c_char, c_int};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
@@ -69,6 +71,7 @@ pub(crate) fn register() -> Result<(), c_int> {
 /// moment, so the length is not looked at: a side file that is there must have the database's mode.
 /// A side file that is not there is safe (the open fails or does not need it); a mode that cannot
 /// be read, or a database that cannot be examined, is not "the same".
+#[cfg(unix)]
 pub(crate) fn side_mode_is_safe(side: &Path, db: &Path) -> bool {
     let Ok(db) = std::fs::metadata(db) else {
         return false;
@@ -92,6 +95,7 @@ unsafe extern "C" fn open(
     let Some(base_open) = (unsafe { base.as_ref() }).and_then(|base| base.xOpen) else {
         return ffi::SQLITE_CANTOPEN;
     };
+    #[cfg(unix)]
     if flags & (ffi::SQLITE_OPEN_WAL | ffi::SQLITE_OPEN_MAIN_JOURNAL) != 0
         && !name.is_null()
         // SAFETY: SQLite passes a NUL-terminated path for a WAL or a journal.
@@ -126,4 +130,24 @@ unsafe extern "C" fn delete(
     _sync_dir: c_int,
 ) -> c_int {
     ffi::SQLITE_IOERR_DELETE
+}
+
+/// The bundled Windows VFS uses OPEN_ALWAYS for -shm even with readonly_shm=1.
+/// Open all three existing files without FILE_SHARE_DELETE and keep them and
+/// every parent pinned through sqlite3_close. Refuse links and alternate streams.
+#[cfg(windows)]
+pub(crate) fn pin_live_files(path: &Path) -> std::io::Result<Vec<std::fs::File>> {
+    use windows_security::relative;
+    let mut pins = relative::pin_parents(path)?;
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let parent = pins.last().ok_or_else(invalid)?;
+    let base = path.file_name().ok_or_else(invalid)?;
+    let open = |suffix: &str| {
+        let mut name = base.to_owned();
+        name.push(suffix);
+        relative::open_file(parent, Path::new(&name))
+    };
+    let files = [open("")?, open("-wal")?, open("-shm")?];
+    pins.extend(files);
+    Ok(pins)
 }

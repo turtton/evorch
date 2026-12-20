@@ -25,9 +25,20 @@ static LEGACY_AUTO_VACUUM_WARNED: AtomicBool = AtomicBool::new(false);
 #[derive(Debug)]
 pub struct Database {
     pub(crate) conn: Connection,
+    // Drop after conn, including when a reader returns early on an error.
+    #[cfg(windows)]
+    pub(crate) _live_files: Vec<fs::File>,
 }
 
 impl Database {
+    pub(crate) fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn,
+            #[cfg(windows)]
+            _live_files: Vec::new(),
+        }
+    }
+
     /// ファイル上のデータベースを開き、接続設定と移行を適用します。
     pub fn open(config: &StorageConfig) -> Result<Self, StorageError> {
         let conn = Connection::open(&config.db_path)?;
@@ -36,7 +47,7 @@ impl Database {
         require_current_format(&conn)?;
         pragma_init(&conn)?;
         apply_migrations(&conn)?;
-        Ok(Self { conn })
+        Ok(Self::from_connection(conn))
     }
 
     /// Opens a file as [`Database::open`] does but without the conversation format gate,
@@ -49,7 +60,7 @@ impl Database {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         pragma_init(&conn)?;
         crate::migrations::apply_migrations_unchecked(&conn)?;
-        Ok(Self { conn })
+        Ok(Self::from_connection(conn))
     }
 
     /// Run the real migration prefix without applying subsequent migrations.
@@ -68,7 +79,7 @@ impl Database {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         pragma_init(&conn)?;
         apply_migrations(&conn)?;
-        Ok(Self { conn })
+        Ok(Self::from_connection(conn))
     }
 
     /// 接続の文字列 PRAGMA 値を返します。

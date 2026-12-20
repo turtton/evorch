@@ -153,7 +153,9 @@ impl Database {
 
     /// Opens an existing WAL database that another process may be writing, without changing
     /// any file: nothing is created, written, truncated, renamed or deleted, whatever the
-    /// state of the `-wal` and `-shm` files. Only POSIX advisory read locks are taken.
+    /// state of the `-wal` and `-shm` files. SQLite read locks are taken.
+    /// Windows holds non-delete-sharing handles to the files and their ancestors
+    /// for the lifetime of this reader. Unix additionally checks modes and the uid.
     ///
     /// The `-shm` is opened `O_RDONLY`, so the connection reads the newest commit the
     /// writer has made when both side files exist. A missing `-wal` or `-shm` is an error
@@ -186,20 +188,21 @@ impl Database {
         Self::open_live_read_only_with(path, after_checks)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn open_live_read_only_with(_: &Path, _: impl FnOnce()) -> Result<Self, StorageError> {
         // The read-only VFS depends on POSIX locking and file modes. SQLite's
         // ordinary read-only connection may create WAL side files.
         Err(StorageError::OutOfRange(
-            "live read-only inspection requires Unix",
+            "live read-only inspection requires Unix or Windows",
         ))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn open_live_read_only_with(
         path: &Path,
         after_checks: impl FnOnce(),
     ) -> Result<Self, StorageError> {
+        #[cfg(unix)]
         if rustix::process::geteuid().is_root() {
             return Err(StorageError::OutOfRange(
                 "a root process cannot read a live database without changing its files",
@@ -211,6 +214,13 @@ impl Database {
                 Some("the read-only WAL file system could not be registered".into()),
             ))
         })?;
+        #[cfg(windows)]
+        let path = std::path::absolute(path)
+            .map_err(|_| StorageError::OutOfRange("invalid live database path"))?;
+        #[cfg(windows)]
+        let pins = crate::live_read::pin_live_files(&path).map_err(|_| {
+            StorageError::OutOfRange("cannot pin existing database, WAL and SHM files")
+        })?;
         let text = path
             .to_str()
             .ok_or(StorageError::OutOfRange("database path is not UTF-8"))?;
@@ -218,6 +228,7 @@ impl Database {
         // the database's mode; a side file that is there with another mode is refused before anything
         // is opened, whatever its length now (a writer can empty the WAL right after this check).
         // A side file that is not there is fine here: the open fails for it, or it is not needed.
+        #[cfg(unix)]
         for suffix in ["-wal", "-shm", "-journal"] {
             let side = std::path::PathBuf::from(format!("{text}{suffix}"));
             if !crate::live_read::side_mode_is_safe(&side, path) {
@@ -246,7 +257,13 @@ impl Database {
         )?;
         // A sort that spills would create a temporary file.
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        Self::checked(conn)
+        let db = Self::checked(conn)?;
+        #[cfg(windows)]
+        let db = Self {
+            _live_files: pins,
+            ..db
+        };
+        Ok(db)
     }
 
     /// Runs `body` in one read snapshot: every `inspect_*` call made through the database
@@ -277,7 +294,7 @@ impl Database {
                 "schema version {found} {OLDER_SCHEMA} {supported}; stop every evorch process and run the conversion command before inspecting it"
             )));
         }
-        Ok(Self { conn })
+        Ok(Self::from_connection(conn))
     }
 
     /// Up to `limit` most recent matching events in persistence order, and whether older
