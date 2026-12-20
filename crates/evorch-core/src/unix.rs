@@ -5,13 +5,16 @@ use crate::connection_log::ConnectionLog;
 use std::{collections::BTreeMap, io, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
     sync::{mpsc, watch},
     task::JoinSet,
 };
 use workbench_protocol::{envelope::*, errors::ErrorCode, framing::encode_frame, handshake::*};
 use workbench_web::WorkbenchBackend;
 mod stop;
+#[cfg(unix)]
+pub(crate) use tokio::net::UnixStream as LocalStream;
+#[cfg(windows)]
+pub(crate) use tokio::net::windows::named_pipe::NamedPipeServer as LocalStream;
 
 async fn payload(read: &mut (impl AsyncRead + Unpin), max: u32) -> io::Result<Vec<u8>> {
     let len = read.read_u32().await?;
@@ -117,7 +120,7 @@ async fn say_goodbye(
 }
 
 pub async fn connection(
-    stream: UnixStream,
+    stream: LocalStream,
     backend: Arc<HostBackend>,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
@@ -128,14 +131,22 @@ pub async fn connection(
 }
 
 async fn serve_connection(
-    stream: UnixStream,
+    stream: LocalStream,
     backend: Arc<HostBackend>,
     mut shutdown: watch::Receiver<bool>,
     log: &ConnectionLog,
 ) -> io::Result<()> {
-    let verified_peer = workbench_authority::verify_unix_peer(&stream)?;
-    let (mut read, write) = stream.into_split();
     let max_frame_bytes = backend.wire_limits().max_frame_bytes;
+    #[cfg(windows)]
+    let mut stream = stream;
+    #[cfg(windows)]
+    let first = tokio::select! { r = payload(&mut stream, max_frame_bytes) => r?, _ = shutdown.changed() => return Ok(()) };
+    let verified_peer = workbench_authority::verify_unix_peer(&stream)?;
+    #[cfg(unix)]
+    let (mut read, write) = stream.into_split();
+    #[cfg(windows)]
+    let (read, write) = tokio::io::split(stream);
+    #[cfg(unix)]
     let first = tokio::select! { r = payload(&mut read, max_frame_bytes) => r?, _ = shutdown.changed() => return Ok(()) };
     let Some((mut read, mut write)) =
         crate::renderer::route(&first, read, write, &backend, &mut shutdown).await?

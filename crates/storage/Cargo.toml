@@ -21,7 +21,6 @@ zstd = "0.13"
 event-bus = { path = "../event-bus" }
 
 [features]
-private-history = []
 # Read instrumentation for downstream regression tests; absent from product builds.
 test-support = []
 # Deterministic usage read/commit/ACK fault injection; absent from product builds.
@@ -51,4 +50,5 @@ tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+windows-security = { path = "../windows-security" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

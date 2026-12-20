@@ -52,12 +52,12 @@ pub mod signals;
 #[cfg(target_os = "linux")]
 pub use signals::OperatorSignals;
 /// Signal handles are installed before publishing readiness, in both production and workers.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub struct OperatorSignals {
     terminate: tokio::signal::unix::Signal,
     interrupt: tokio::signal::unix::Signal,
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 impl OperatorSignals {
     pub fn new() -> std::io::Result<Self> {
         Ok(Self {
@@ -67,6 +67,33 @@ impl OperatorSignals {
     }
     async fn received(&mut self) {
         tokio::select! { _ = self.terminate.recv() => (), _ = self.interrupt.recv() => () }
+    }
+}
+#[cfg(windows)]
+pub struct OperatorSignals {
+    interrupt: tokio::signal::windows::CtrlC,
+    terminate: tokio::signal::windows::CtrlBreak,
+    close: tokio::signal::windows::CtrlClose,
+    shutdown: tokio::signal::windows::CtrlShutdown,
+}
+#[cfg(windows)]
+impl OperatorSignals {
+    pub fn new() -> std::io::Result<Self> {
+        use tokio::signal::windows::*;
+        Ok(Self {
+            interrupt: ctrl_c()?,
+            terminate: ctrl_break()?,
+            close: ctrl_close()?,
+            shutdown: ctrl_shutdown()?,
+        })
+    }
+    async fn received(&mut self) {
+        tokio::select! {
+            _=self.interrupt.recv()=>(),
+            _=self.terminate.recv()=>(),
+            _=self.close.recv()=>(),
+            _=self.shutdown.recv()=>(),
+        }
     }
 }
 /// Shared signal/idle/restart arbitration. Client loss never cancels a restart attempt.
@@ -189,7 +216,7 @@ impl LifecycleDriver {
         &mut self,
         host: &mut workbench_host::bootstrap::BootstrappedHost,
         backend: std::sync::Arc<crate::backend::HostBackend>,
-        listener: tokio::net::UnixListener,
+        listener: loop_host::LocalListener,
         web: Option<workbench_web::WebServer>,
         signals: OperatorSignals,
         #[cfg(target_os = "linux")] context: &product_exit::ProductExitContext,
@@ -231,7 +258,7 @@ impl LifecycleDriver {
         &mut self,
         host: &workbench_host::bootstrap::BootstrappedHost,
         backend: std::sync::Arc<crate::backend::HostBackend>,
-        listener: tokio::net::UnixListener,
+        listener: loop_host::LocalListener,
         web_enabled: bool,
         signals: OperatorSignals,
     ) -> std::io::Result<()> {
@@ -243,7 +270,7 @@ impl LifecycleDriver {
         &mut self,
         host: &workbench_host::bootstrap::BootstrappedHost,
         backend: std::sync::Arc<crate::backend::HostBackend>,
-        listener: tokio::net::UnixListener,
+        listener: loop_host::LocalListener,
         web: Option<workbench_web::WebServer>,
         signals: OperatorSignals,
     ) -> std::io::Result<()> {
@@ -254,7 +281,7 @@ impl LifecycleDriver {
         &mut self,
         host: &workbench_host::bootstrap::BootstrappedHost,
         backend: std::sync::Arc<crate::backend::HostBackend>,
-        listener: tokio::net::UnixListener,
+        listener: loop_host::LocalListener,
         web_enabled: bool,
         web: Option<workbench_web::WebServer>,
         signals: OperatorSignals,
@@ -280,7 +307,7 @@ impl LifecycleDriver {
         &mut self,
         host: &workbench_host::bootstrap::BootstrappedHost,
         backend: std::sync::Arc<crate::backend::HostBackend>,
-        listener: tokio::net::UnixListener,
+        listener: loop_host::LocalListener,
         web_enabled: bool,
         web: Option<workbench_web::WebServer>,
         signals: OperatorSignals,

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sandbox::{BwrapConfig, BwrapSandbox, Sandbox, SandboxBoundary, SandboxError};
+use sandbox::{BwrapConfig, Sandbox, SandboxBoundary, SandboxError};
 
 use crate::policy::ExecutionPolicy;
 use crate::runtime::{SandboxFactory, WorkspaceMounts};
@@ -62,10 +62,9 @@ pub fn sandbox_boundary_for_startup(root: PathBuf) -> Result<SandboxBoundary, Sa
 }
 
 fn detect(boundary: SandboxBoundary) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    BwrapSandbox::detect(confine(
+    sandbox::production_sandbox(confine(
         BwrapConfig::from_boundary(boundary).allow_network(false),
     ))
-    .map(|detected| Arc::new(detected) as Arc<dyn Sandbox>)
 }
 
 pub(crate) struct BwrapFactory;
@@ -78,11 +77,10 @@ impl SandboxFactory for OwnedBwrapFactory {
         _: &ExecutionPolicy,
         mounts: &WorkspaceMounts,
     ) -> Result<Arc<dyn Sandbox>, SandboxError> {
-        BwrapSandbox::detect_owned(
+        sandbox::platform_owned(
             confine(BwrapConfig::from_boundary(sandbox_boundary(mounts)?)),
             &self.0,
         )
-        .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>)
     }
 }
 

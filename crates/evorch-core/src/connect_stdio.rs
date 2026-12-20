@@ -43,14 +43,23 @@ impl From<io::Error> for ConnectError {
     }
 }
 
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
+
 /// Connect to the running core of `config_dir`, or say there is none.
-pub fn connect(config_dir: &Path) -> Result<std::os::unix::net::UnixStream, ConnectError> {
+pub fn connect(config_dir: &Path) -> Result<Stream, ConnectError> {
     let identity = ConfigIdentity::new(config_dir)?;
     let socket = match identity.read_record()? {
         Some(record) => record.socket,
         None => identity.default_socket()?,
     };
-    std::os::unix::net::UnixStream::connect(&socket).map_err(|error| match error.kind() {
+    #[cfg(unix)]
+    let connection = Stream::connect(&socket);
+    #[cfg(windows)]
+    let connection = core_instance::connect_pipe(&socket).map(|(client, _)| client);
+    connection.map_err(|error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectError::NoCore,
         _ => ConnectError::Io(error),
     })
@@ -58,14 +67,21 @@ pub fn connect(config_dir: &Path) -> Result<std::os::unix::net::UnixStream, Conn
 
 /// Relay stdin/stdout to the core until either side closes or the idle limit passes.
 pub fn run(config_dir: &Path) -> Result<(), ConnectError> {
-    let stream = connect(config_dir)?;
-    stream.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let stream = {
+        let _guard = runtime.enter();
+        connect(config_dir)?
+    };
     let result = runtime.block_on(async {
-        let stream = tokio::net::UnixStream::from_std(stream)?;
-        let (read, write) = stream.into_split();
+        #[cfg(unix)]
+        let (read, write) = {
+            stream.set_nonblocking(true)?;
+            tokio::net::UnixStream::from_std(stream)?.into_split()
+        };
+        #[cfg(windows)]
+        let (read, write) = tokio::io::split(stream);
         relay(
             tokio::io::stdin(),
             tokio::io::stdout(),

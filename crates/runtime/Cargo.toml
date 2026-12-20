@@ -117,3 +117,6 @@ test-support = ["storage/test-support"]
 idle-test-support = []
 # Per-runtime, explicit IPC probes for cross-process crash tests only.
 recovery-test-support = ["core-instance/recovery-test-support", "storage/recovery-test-support"]
+
+[target.'cfg(windows)'.dependencies]
+windows-security = { path = "../windows-security" }

@@ -225,13 +225,7 @@ fn open_document_file(scope: &FileScope, path: &Path) -> Result<File, LspError> 
             Ok(opened.into_file())
         }
         None => {
-            // O_NONBLOCK keeps a FIFO from stalling the open before it is judged.
-            let flags = rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NONBLOCK;
-            let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
-                .map_err(std::io::Error::from)?;
-            let file = File::from(fd);
+            let file = crate::file_scope::open_unrestricted(path)?;
             if !file.metadata()?.is_file() {
                 return Err(LspError::Path);
             }

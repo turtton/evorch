@@ -261,7 +261,31 @@ fn statfs(path: &Path) -> Result<FsBlocks, String> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn statfs(path: &Path) -> Result<FsBlocks, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut blocks = 0;
+    let mut available_blocks = 0;
+    // SAFETY: NUL-terminated directory path, live output variables.
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut available_blocks,
+            &mut blocks,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(FsBlocks {
+        blocks,
+        available_blocks,
+        block_size: 1,
+    })
+}
+#[cfg(not(any(unix, windows)))]
 fn statfs(_: &Path) -> Result<FsBlocks, String> {
     Err("file system usage is not read on this platform".to_owned())
 }

@@ -3,20 +3,26 @@
 use std::ffi::{CStr, OsString};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use rustix::fd::OwnedFd;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
+#[cfg(unix)]
 use rustix::io::Errno;
 
 use crate::output::{MANIFEST_FILE, Manifest};
 
 pub const LOCK_FILE: &str = ".workspace.lock";
+#[cfg(unix)]
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+#[cfg(unix)]
 const REGULAR: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK)
@@ -98,6 +104,7 @@ impl From<io::Error> for Problem {
         }
     }
 }
+#[cfg(unix)]
 impl From<Errno> for Problem {
     fn from(error: Errno) -> Self {
         io::Error::from(error).into()
@@ -105,11 +112,18 @@ impl From<Errno> for Problem {
 }
 type Result<T> = std::result::Result<T, Problem>;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{Stat, os_name, remove};
+#[cfg(windows)]
+type OwnedFd = File;
 struct Dir {
     fd: OwnedFd,
     path: PathBuf,
     stat: Stat,
 }
+#[cfg(unix)]
 impl Dir {
     // Only caller-specified roots may follow links (e.g. macOS /var).
     fn root(path: &Path) -> Result<Self> {
@@ -198,7 +212,8 @@ impl Dir {
         }
         Ok(Some(File::from(fd)))
     }
-
+}
+impl Dir {
     fn manifest(&self) -> Result<Manifest> {
         const LIMIT: u64 = 16 * 1024 * 1024;
         let file = self
@@ -214,9 +229,11 @@ impl Dir {
     }
 }
 
+#[cfg(unix)]
 fn os_name(name: &CStr) -> OsString {
     OsString::from_vec(name.to_bytes().to_vec())
 }
+#[cfg(unix)]
 fn same(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
@@ -362,7 +379,7 @@ fn workspace(parent: &Dir, name: &CStr, dry_run: bool, measure: bool, report: &m
         sync_point(&path);
         let bytes = walk(&dir, dry_run, measure, 0)?;
         if !dry_run {
-            remove(parent, name, &dir.stat, AtFlags::REMOVEDIR)?;
+            remove_dir(parent, name, dir)?;
         }
         Ok(Some(bytes))
     })();
@@ -385,6 +402,14 @@ fn workspace(parent: &Dir, name: &CStr, dry_run: bool, measure: bool, report: &m
     }
 }
 
+fn remove_dir(parent: &Dir, name: &CStr, dir: Dir) -> Result<()> {
+    // A Windows open pins the directory against deletion. Close before
+    // reopening it for DELETE and comparing the file ID on that handle.
+    #[cfg(windows)]
+    drop(dir.fd);
+    remove(parent, name, &dir.stat, true)
+}
+
 fn walk(dir: &Dir, dry_run: bool, measure: bool, depth: usize) -> Result<u64> {
     if depth >= 256 {
         return Err(io::Error::other("directory nesting exceeds safe traversal depth").into());
@@ -397,25 +422,35 @@ fn walk(dir: &Dir, dry_run: bool, measure: bool, depth: usize) -> Result<u64> {
                 return Ok(0);
             };
             dir.same_device(&stat)?;
-            let kind = FileType::from_raw_mode(stat.st_mode);
-            let size = if kind == FileType::Directory {
+            #[cfg(unix)]
+            let directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+            #[cfg(windows)]
+            let directory = stat.kind == sandbox::pinned::ChildKind::Directory;
+            let size = if directory {
                 let Some(child) = dir.child(&name)? else {
                     return Ok(0);
                 };
                 let size = walk(&child, dry_run, measure, depth + 1)?;
                 if !dry_run {
-                    remove(dir, &name, &child.stat, AtFlags::REMOVEDIR)?;
+                    remove_dir(dir, &name, child)?;
                 }
                 size
             } else {
-                let size = if measure && matches!(kind, FileType::RegularFile | FileType::Symlink) {
+                #[cfg(windows)]
+                let size = if measure { stat.size } else { 0 };
+                #[cfg(unix)]
+                let size = if measure
+                    && matches!(
+                        FileType::from_raw_mode(stat.st_mode),
+                        FileType::RegularFile | FileType::Symlink
+                    ) {
                     u64::try_from(stat.st_size)
                         .map_err(|_| io::Error::other("negative logical size"))?
                 } else {
                     0
                 };
                 if !dry_run {
-                    remove(dir, &name, &stat, AtFlags::empty())?;
+                    remove(dir, &name, &stat, false)?;
                 }
                 size
             };
@@ -436,7 +471,13 @@ fn walk(dir: &Dir, dry_run: bool, measure: bool, depth: usize) -> Result<u64> {
     }
 }
 
-fn remove(parent: &Dir, name: &CStr, expected: &Stat, flags: AtFlags) -> Result<()> {
+#[cfg(unix)]
+fn remove(parent: &Dir, name: &CStr, expected: &Stat, directory: bool) -> Result<()> {
+    let flags = if directory {
+        AtFlags::REMOVEDIR
+    } else {
+        AtFlags::empty()
+    };
     let Some(current) = parent.stat(name)? else {
         return Ok(());
     };

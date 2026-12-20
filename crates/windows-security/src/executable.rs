@@ -1,0 +1,121 @@
+//! Check the installed binary and the directories used to reach it before launch.
+use super::*;
+use std::os::windows::fs::MetadataExt;
+use windows_sys::Win32::{
+    Foundation::{GENERIC_ALL, GENERIC_WRITE},
+    System::SystemServices::ACCESS_DENIED_ACE_TYPE,
+};
+
+pub fn validate_executable(path: &Path) -> io::Result<()> {
+    validate(path, "exe")
+}
+pub fn validate_library(path: &Path) -> io::Result<()> {
+    validate(path, "dll")
+}
+fn validate(path: &Path, extension: &str) -> io::Result<()> {
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+    {
+        return Err(denied());
+    }
+    // The Windows system volume and Program Files can belong to TrustedInstaller.
+    let installer: Vec<_> = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464\0"
+        .encode_utf16()
+        .collect();
+    let mut sid = null_mut();
+    // SAFETY: terminated SID string and writable output pointer. Local frees it.
+    if unsafe { ConvertStringSidToSidW(installer.as_ptr(), &mut sid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let installer = Local(sid);
+    user(|current| {
+        for (index, part) in path.ancestors().enumerate() {
+            let file = OpenOptions::new()
+                .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(part)?;
+            let meta = file.metadata()?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || (if index == 0 {
+                    !meta.is_file()
+                } else {
+                    !meta.is_dir()
+                })
+            {
+                return Err(denied());
+            }
+            let mut owner = null_mut();
+            let mut dacl = null_mut();
+            let mut descriptor = null_mut();
+            // SAFETY: file stays open and all output pointers have the required types.
+            let code = unsafe {
+                GetSecurityInfo(
+                    file.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
+                    null_mut(),
+                    &mut dacl,
+                    null_mut(),
+                    &mut descriptor,
+                )
+            };
+            if code != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            let _descriptor = Local(descriptor);
+            if owner.is_null() || dacl.is_null() {
+                return Err(denied());
+            }
+            // SAFETY: SIDs and ACEs come from the kernel's security descriptor.
+            // The descriptor and the current user's token outlive every comparison.
+            unsafe {
+                let trusted = |sid| {
+                    EqualSid(sid, current) != 0
+                        || EqualSid(sid, installer.0) != 0
+                        || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                        || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                };
+                if !trusted(owner) {
+                    return Err(denied());
+                }
+                // An ancestor may allow users to create unrelated children. Only
+                // replacement of our path component or ACL changes are relevant.
+                let mut dangerous = DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+                if index == 0 {
+                    dangerous |= GENERIC_WRITE
+                        | FILE_WRITE_DATA
+                        | FILE_APPEND_DATA
+                        | FILE_WRITE_ATTRIBUTES
+                        | FILE_WRITE_EA;
+                } else {
+                    dangerous |= FILE_DELETE_CHILD;
+                }
+                for i in 0..(*dacl).AceCount {
+                    let mut ace = null_mut();
+                    if GetAce(dacl, i.into(), &mut ace) == 0 {
+                        return Err(denied());
+                    }
+                    let header = &*ace.cast::<ACE_HEADER>();
+                    let kind = u32::from(header.AceType);
+                    if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+                        || kind == ACCESS_DENIED_ACE_TYPE
+                    {
+                        continue;
+                    }
+                    if kind != ACCESS_ALLOWED_ACE_TYPE {
+                        return Err(denied());
+                    }
+                    let trustee = checked_trustee(ace)?;
+                    let allow = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    if (*allow).Mask & dangerous != 0 && !trusted(trustee) {
+                        return Err(denied());
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}

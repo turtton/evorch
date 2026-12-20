@@ -1,0 +1,107 @@
+//! Shared process lifetime for trusted Windows helpers. Jobs do not isolate files or network.
+use std::{
+    io,
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    ptr::null,
+};
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
+};
+
+/// Start suspended so no child code can run before assignment. Call [`assign`]
+/// immediately after spawning the child, before sharing any of its pipes.
+pub fn apply_launch_policy(cmd: &mut std::process::Command) {
+    cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+}
+
+/// Keep a foreground CLI helper attached to its console while assigning the job.
+pub fn apply_foreground_policy(cmd: &mut std::process::Command) {
+    cmd.creation_flags(CREATE_SUSPENDED);
+}
+
+/// Take lifetime ownership of a newly created suspended child and start it.
+/// The final job handle closes the entire process tree. On failure the caller
+/// receives no running process and should still reap its child.
+pub fn assign(child: &impl AsRawHandle) -> io::Result<OwnedHandle> {
+    let process = child.as_raw_handle();
+    // SAFETY: the caller keeps its child alive during this synchronous call.
+    // We own only the job handle, and close it on every failure after creation.
+    unsafe {
+        let result = (|| {
+            let job = CreateJobObjectW(null(), null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = OwnedHandle::from_raw_handle(job);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&info) as u32,
+            ) == 0
+                || AssignProcessToJobObject(job.as_raw_handle(), process) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let pid = GetProcessId(process);
+            if pid == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            start(pid)?;
+
+            Ok(job)
+        })();
+        if result.is_err() && TerminateProcess(process, 1) != 0 {
+            WaitForSingleObject(process, INFINITE);
+        }
+        result
+    }
+}
+
+// Stable Rust does not expose ChildExt::main_thread_handle yet. Only resume
+// the initial thread owned by the suspended child we just assigned to the job.
+fn start(pid: u32) -> io::Result<()> {
+    // SAFETY: ToolHelp and thread handles are checked and owned. Thread identity
+    // is checked again on the opened handle before resuming it.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snapshot);
+        let mut info = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut found = Thread32First(snapshot.as_raw_handle(), &mut info);
+        while found != 0 {
+            if info.th32OwnerProcessID == pid {
+                let thread = OpenThread(
+                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
+                    0,
+                    info.th32ThreadID,
+                );
+                if thread.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let thread = OwnedHandle::from_raw_handle(thread);
+                if GetProcessIdOfThread(thread.as_raw_handle()) != pid
+                    || ResumeThread(thread.as_raw_handle()) != 1
+                {
+                    return Err(io::Error::other("could not start job child"));
+                }
+                return Ok(());
+            }
+            found = Thread32Next(snapshot.as_raw_handle(), &mut info);
+        }
+        Err(io::Error::other(
+            "main thread of suspended child unavailable",
+        ))
+    }
+}

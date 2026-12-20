@@ -635,6 +635,10 @@ fn builtin_layer() -> Result<toml::Value, ConfigError> {
 /// `$HOME/.config/evorch`。どちらも解決できない場合は `None`。
 /// ユーザ層の読み込みや既定保存先の問い合わせ時に遅延解決する。
 pub fn user_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(base).join("evorch").join("config"));
+    }
     user_config_dir_from(
         std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),

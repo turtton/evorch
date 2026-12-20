@@ -8,7 +8,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -195,7 +194,7 @@ impl ThreadScratch {
     /// Propagates [`ScratchRoot::fixed_for_owner_in`] failures.
     pub fn for_ownership_root_in(base: &Path, ownership_root: &Path) -> io::Result<Self> {
         let canonical = ownership_root.canonicalize()?;
-        let digest = hex_digest(canonical.as_os_str().as_bytes());
+        let digest = hex_digest(canonical.as_os_str().as_encoded_bytes());
         // Attachments use the complete ownership identity, not the scratch
         // parent's short hash (whose collision guard belongs only to scratch).
         Ok(Self::new(

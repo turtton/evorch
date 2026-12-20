@@ -8,16 +8,20 @@
 //! the directory they belong to. They are handed to the `ignore` crate's
 //! matcher line by line; the crate never opens a path itself here.
 
+use crate::file_scope::DirectoryHandle;
 use std::ffi::OsStr;
 use std::io::Read;
-use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+#[cfg(windows)]
+use crate::file_scope::listing::{FileType, entry_type};
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::Regex;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Dir, FileType};
 use sandbox::pinned::{Ancestor, open_child_directory, open_child_file};
 
@@ -43,7 +47,7 @@ struct Rules {
 impl Rules {
     /// Reads the rules of the directory `fd` at `path`. A missing, unreadable
     /// or linked file contributes none.
-    fn load(fd: &impl AsFd, path: &Path) -> Self {
+    fn load(fd: &DirectoryHandle, path: &Path) -> Self {
         let git = entry_type(fd, ".git");
         let has_git = git.is_some() || entry_type(fd, ".jj").is_some();
         let exclude = if git == Some(FileType::Directory) {
@@ -61,19 +65,20 @@ impl Rules {
     }
 }
 
-fn entry_type(fd: &impl AsFd, name: &str) -> Option<FileType> {
+#[cfg(unix)]
+fn entry_type(fd: &DirectoryHandle, name: &str) -> Option<FileType> {
     rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)
         .ok()
         .map(|stat| FileType::from_raw_mode(stat.st_mode))
 }
 
-fn read_git_exclude(fd: &impl AsFd) -> Option<Vec<u8>> {
+fn read_git_exclude(fd: &DirectoryHandle) -> Option<Vec<u8>> {
     let git = open_child_directory(fd, OsStr::new(".git")).ok()?;
     let info = open_child_directory(&git, OsStr::new("info")).ok()?;
     read_ignore_file(&info, "exclude")
 }
 
-fn read_ignore_file(fd: &impl AsFd, name: &str) -> Option<Vec<u8>> {
+fn read_ignore_file(fd: &DirectoryHandle, name: &str) -> Option<Vec<u8>> {
     let file = open_child_file(fd, OsStr::new(name)).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -151,7 +156,7 @@ impl Walk<'_> {
     /// directory; hits are reported as `shown/relative/path`.
     pub(super) fn run(
         &self,
-        root: OwnedFd,
+        root: DirectoryHandle,
         at: &Path,
         ancestors: &[Ancestor],
         shown: &str,
@@ -173,7 +178,7 @@ impl Walk<'_> {
 
     fn directory(
         &self,
-        fd: &OwnedFd,
+        fd: &DirectoryHandle,
         at: &Path,
         shown: &mut String,
         state: &mut State,
@@ -235,7 +240,7 @@ impl Walk<'_> {
 
     fn subdirectory(
         &self,
-        parent: &OwnedFd,
+        parent: &DirectoryHandle,
         name: &str,
         at: &Path,
         shown: &mut String,
@@ -256,7 +261,7 @@ impl Walk<'_> {
 
     fn file(
         &self,
-        parent: &OwnedFd,
+        parent: &DirectoryHandle,
         name: &str,
         shown: &str,
         state: &mut State,
@@ -298,7 +303,8 @@ struct State {
 /// The names in a directory with their types as the listing reports them.
 /// Names are bytes; one that is not UTF-8 cannot be shown and is dropped by the
 /// caller.
-fn list(fd: &OwnedFd) -> Result<Vec<(Vec<u8>, FileType)>, ScanError> {
+#[cfg(unix)]
+fn list(fd: &DirectoryHandle) -> Result<Vec<(Vec<u8>, FileType)>, ScanError> {
     let mut dir = Dir::read_from(fd).map_err(std::io::Error::from)?;
     let mut entries = Vec::new();
     while let Some(entry) = dir.read() {
@@ -315,4 +321,12 @@ fn list(fd: &OwnedFd) -> Result<Vec<(Vec<u8>, FileType)>, ScanError> {
         ));
     }
     Ok(entries)
+}
+
+#[cfg(windows)]
+fn list(fd: &DirectoryHandle) -> Result<Vec<(Vec<u8>, FileType)>, ScanError> {
+    Ok(sandbox::pinned::list_directory_names(fd)?
+        .into_iter()
+        .map(|name| (name.into_encoded_bytes(), FileType::Unknown))
+        .collect())
 }

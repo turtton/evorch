@@ -4,7 +4,10 @@
 //! configuration reaches it: either the offline loopback mock, or a dedicated profile's
 //! credential store with the official destinations (and no way to name another).
 
+const NO_ISOLATION: &str = "Claude Agent SDK requires a protected inference sandbox and egress relay, which are unavailable on Windows. Select an API provider.";
+
 mod auth;
+#[cfg(unix)]
 mod auth_store;
 mod auxiliary;
 mod billing;
@@ -20,6 +23,7 @@ mod managed;
 pub mod measure;
 mod protocol;
 mod rejection;
+#[cfg(unix)]
 mod relay_area;
 mod resident;
 mod session;

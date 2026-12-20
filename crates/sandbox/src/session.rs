@@ -67,7 +67,12 @@ mod raw {
         ) -> io::Result<Self> {
             process::apply_launch_policy(&mut command);
             let child = command.spawn()?;
+            #[cfg(unix)]
             let group = ProcessGroup::new(Some(child.id()));
+            #[cfg(windows)]
+            let group = ProcessGroup::new(Some(std::os::windows::io::AsRawHandle::as_raw_handle(
+                &child,
+            )))?;
             let entry = admission.register_pty_group(kind, label, &group);
             Ok(Self {
                 child,

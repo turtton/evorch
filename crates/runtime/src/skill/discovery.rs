@@ -73,7 +73,8 @@ pub fn default_skill_dirs_with_user_config(
     repo_root: Option<&Path>,
     user_config: Option<&Path>,
 ) -> Vec<(SkillScope, PathBuf)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     default_skill_dirs_from(repo_root, user_config, home.as_deref())
 }
 

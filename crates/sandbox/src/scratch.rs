@@ -11,14 +11,50 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 mod cleanup;
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(windows)]
+pub(crate) use windows::ensure_layout;
+#[cfg(windows)]
+use windows::{cleanup, is_private, managed, private_dir, read_marker};
+#[cfg(unix)]
 mod managed;
 pub use cleanup::{request_orphan_scratch_cleanup, resume_scratch_cleanup, stop_scratch_cleanup};
 pub(crate) use managed::Lease;
+
+#[cfg(unix)]
+pub(crate) fn base() -> PathBuf {
+    PathBuf::from("/var/tmp")
+}
+#[cfg(windows)]
+pub(crate) fn base() -> PathBuf {
+    std::env::temp_dir()
+}
+
+#[cfg(unix)]
+pub(crate) fn scope_path(base: &Path, scope: &str) -> PathBuf {
+    base.join(format!("evo-{}-{scope}", euid()))
+}
+#[cfg(windows)]
+pub(crate) fn scope_path(base: &Path, scope: &str) -> PathBuf {
+    base.join(format!("evo-user-{scope}"))
+}
+
+#[cfg(unix)]
+fn temporary(base: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(base)
+}
+#[cfg(windows)]
+use windows::temporary;
 
 const TRASH_PREFIX: &str = ".trash-";
 /// Records which ownership root a fixed parent belongs to. Dot-prefixed, so
@@ -87,7 +123,10 @@ pub struct ScratchRoot {
     /// The full identity a fixed parent's marker must hold. The parent name carries
     /// only a short prefix of it, so two identities can share a parent.
     identity: Option<String>,
+    #[cfg(unix)]
     managed: Option<managed::Format>,
+    #[cfg(windows)]
+    managed: bool,
     lease: std::sync::Mutex<Option<managed::Lease>>,
 }
 
@@ -102,16 +141,13 @@ impl ScratchRoot {
     /// Rejects a `scope` that is not a short ASCII alphanumeric name.
     pub fn fixed(scope: &str, identity: &str) -> io::Result<Self> {
         check_scope(scope)?;
-        Ok(
-            Self::at(PathBuf::from(format!("/var/tmp/evo-{}-{scope}", euid())))
-                .identified(identity),
-        )
+        Ok(Self::at(scope_path(&base(), scope)).identified(identity))
     }
 
     /// A fixed root whose directory can be reclaimed after its owner disappears.
     /// [`Self::prepare`] marks the directory, also when it already existed unmarked.
     pub fn fixed_for_owner(scope: &str, identity: &str, owner: &Path) -> io::Result<Self> {
-        Self::fixed_for_owner_in(Path::new("/var/tmp"), scope, identity, owner)
+        Self::fixed_for_owner_in(&base(), scope, identity, owner)
     }
 
     /// [`Self::fixed_for_owner`] under a caller-chosen base instead of `/var/tmp`,
@@ -123,15 +159,22 @@ impl ScratchRoot {
         owner: &Path,
     ) -> io::Result<Self> {
         check_scope(scope)?;
-        let digest = managed::owner_digest(owner.as_os_str().as_bytes());
+        let digest = managed::owner_digest(owner.as_os_str().as_encoded_bytes());
         if identity != digest || !digest.starts_with(scope) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a marked scratch root's scope and identity must derive from its owner",
             ));
         }
-        let mut root = Self::at(base.join(format!("evo-{}-{scope}", euid()))).identified(identity);
-        root.managed = Some(managed::Format::new(managed::Kind::Fixed, Some(owner)));
+        let mut root = Self::at(scope_path(base, scope)).identified(identity);
+        #[cfg(unix)]
+        {
+            root.managed = Some(managed::Format::new(managed::Kind::Fixed, Some(owner)));
+        }
+        #[cfg(windows)]
+        {
+            root.managed = true;
+        }
         Ok(root)
     }
 
@@ -146,7 +189,10 @@ impl ScratchRoot {
             parent,
             ephemeral: None,
             identity: None,
+            #[cfg(unix)]
             managed: None,
+            #[cfg(windows)]
+            managed: false,
             lease: std::sync::Mutex::default(),
         }
     }
@@ -156,22 +202,26 @@ impl ScratchRoot {
     /// # Errors
     /// Propagates directory creation failures.
     pub fn ephemeral() -> io::Result<Self> {
-        Self::ephemeral_in(Path::new("/var/tmp"))
+        Self::ephemeral_in(&base())
     }
 
     fn ephemeral_in(base: &Path) -> io::Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix(&format!("evo-{}-", euid()))
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(base)?;
+        #[cfg(unix)]
+        let directory = temporary(base, &format!("evo-{}-", euid()))?;
+        #[cfg(windows)]
+        let directory = temporary(base, "evo-user-")?;
         let lease = managed::Lease::acquire(directory.path())?;
+        #[cfg(unix)]
         managed::Format::new(managed::Kind::Ephemeral, None).write(lease.fd())?;
         let identity = cleanup::created_identity(directory.path())?;
         Ok(Self {
             parent: directory.keep(),
             ephemeral: Some(identity),
             identity: None,
+            #[cfg(unix)]
             managed: None,
+            #[cfg(windows)]
+            managed: false,
             lease: std::sync::Mutex::new(Some(lease)),
         })
     }
@@ -197,6 +247,8 @@ impl ScratchRoot {
                 "scratch directory names must be plain ASCII path components",
             ));
         }
+        #[cfg(windows)]
+        windows::component(name)?;
         Ok(self.parent.join(name))
     }
 
@@ -220,6 +272,7 @@ impl ScratchRoot {
         self.check_identity(true)?;
         // Reaching here proves the parent is this owner's: this call created or
         // initialized it, or its identity marker was already there and matched.
+        #[cfg(unix)]
         if let Some(format) = &self.managed {
             format.ensure(held.fd())?;
         }
@@ -252,6 +305,11 @@ impl ScratchRoot {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         }
+        #[cfg(windows)]
+        let trash = self
+            .parent
+            .join(format!("{TRASH_PREFIX}{}", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
         let trash = tempfile::Builder::new()
             .prefix(TRASH_PREFIX)
             .tempdir_in(&self.parent)?
@@ -259,6 +317,7 @@ impl ScratchRoot {
         match fs::rename(&dir, &trash) {
             Ok(()) => Ok(true),
             Err(error) => {
+                #[cfg(unix)]
                 let _ = fs::remove_dir(&trash);
                 if error.kind() == io::ErrorKind::NotFound {
                     Ok(false)
@@ -311,6 +370,12 @@ impl ScratchRoot {
         if !self.owned_parent()? {
             return Ok(());
         }
+        #[cfg(windows)]
+        if let Err(error) = windows::reject_reparse(&dir)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
         match dir.symlink_metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(with_path(error, &dir)),
@@ -325,6 +390,8 @@ impl ScratchRoot {
             }
             Ok(_) => {}
         }
+        #[cfg(windows)]
+        let mut pins = vec![windows_security::open_private(&dir)?];
         let mut stack = vec![(
             dir.clone(),
             fs::read_dir(&dir).map_err(|e| with_path(e, &dir))?,
@@ -339,7 +406,11 @@ impl ScratchRoot {
                     let child = entry.path();
                     // `file_type` does not follow links: a link is removed, never entered.
                     let kind = entry.file_type().map_err(|e| with_path(e, &child))?;
+                    #[cfg(windows)]
+                    windows::reject_reparse(&child)?;
                     if kind.is_dir() {
+                        #[cfg(windows)]
+                        pins.push(windows_security::open_private(&child)?);
                         let reader = fs::read_dir(&child).map_err(|e| with_path(e, &child))?;
                         stack.push((child, reader));
                     } else {
@@ -354,6 +425,8 @@ impl ScratchRoot {
                     }
                     let path = path.clone();
                     stack.pop();
+                    #[cfg(windows)]
+                    pins.pop();
                     unlink(&path, |path| fs::remove_dir(path), progress)?;
                 }
             }
@@ -420,7 +493,7 @@ impl ScratchRoot {
 impl ScratchRoot {
     fn has_visible_entries(&self) -> io::Result<bool> {
         for entry in fs::read_dir(&self.parent)? {
-            if !entry?.file_name().as_bytes().starts_with(b".") {
+            if !entry?.file_name().as_encoded_bytes().starts_with(b".") {
                 return Ok(true);
             }
         }
@@ -463,7 +536,11 @@ impl ScratchRoot {
                 // A collector-managed parent holding contents without an identity marker
                 // is older than the markers: nothing proves whose they are, so it is
                 // neither claimed nor marked, and is refused rather than used.
-                if self.managed.is_some() && self.has_visible_entries()? {
+                #[cfg(unix)]
+                let managed = self.managed.is_some();
+                #[cfg(windows)]
+                let managed = self.managed;
+                if managed && self.has_visible_entries()? {
                     // A concurrent first user writes its marker before any entry, so
                     // the entries may be its own: read the marker once more first.
                     match read_marker(&marker) {
@@ -482,7 +559,7 @@ impl ScratchRoot {
             }
             Err(error) => return Err(with_path(error, &marker)),
         }
-        let mut staged = tempfile::NamedTempFile::new_in(&self.parent)?;
+        let mut staged = crate::private_temp_file(&self.parent)?;
         io::Write::write_all(&mut staged, identity.as_bytes())?;
         match staged.persist_noclobber(&marker) {
             Ok(_) => Ok(true),
@@ -494,6 +571,7 @@ impl ScratchRoot {
     }
 }
 
+#[cfg(unix)]
 fn read_marker(path: &Path) -> io::Result<String> {
     use rustix::fs::{Mode, OFlags, open};
     let fd = open(
@@ -504,6 +582,7 @@ fn read_marker(path: &Path) -> io::Result<String> {
     read_marker_fd(fd)
 }
 
+#[cfg(unix)]
 fn read_marker_fd(fd: std::os::fd::OwnedFd) -> io::Result<String> {
     let metadata = rustix::fs::fstat(&fd)?;
     if metadata.st_uid != euid()
@@ -518,6 +597,11 @@ fn read_marker_fd(fd: std::os::fd::OwnedFd) -> io::Result<String> {
 impl Drop for ScratchRoot {
     fn drop(&mut self) {
         if let Some(expected) = self.ephemeral {
+            #[cfg(windows)]
+            self.lease
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             cleanup::service().request_exact(&self.parent, expected);
         }
     }
@@ -527,7 +611,7 @@ impl Drop for ScratchRoot {
 pub(super) struct Scratch {
     path: PathBuf,
     identity: cleanup::Identity,
-    _lease: managed::Lease,
+    _lease: Option<managed::Lease>,
     /// Declared last so the directory outlives the lease and the exact-removal request.
     #[cfg(test)]
     _base: Option<tempfile::TempDir>,
@@ -535,15 +619,13 @@ pub(super) struct Scratch {
 
 impl Scratch {
     pub(super) fn new() -> io::Result<Self> {
-        Self::new_in(Path::new("/var/tmp"))
+        Self::new_in(&base())
     }
 
     fn new_in(base: &Path) -> io::Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("evo-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(base)?;
+        let directory = temporary(base, "evo-")?;
         let lease = managed::Lease::acquire(directory.path())?;
+        #[cfg(unix)]
         managed::Format::new(managed::Kind::Standalone, None).write(lease.fd())?;
         ensure_layout(directory.path())?;
         let identity = cleanup::created_identity(directory.path())?;
@@ -551,14 +633,14 @@ impl Scratch {
         Ok(Self {
             path,
             identity,
-            _lease: lease,
+            _lease: Some(lease),
             #[cfg(test)]
             _base: None,
         })
     }
 
     /// A scratch under a temporary directory that goes away with it, instead of `/var/tmp`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn in_temporary_base() -> io::Result<Self> {
         let base = tempfile::tempdir()?;
         let mut scratch = Self::new_in(base.path())?;
@@ -573,18 +655,22 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self._lease.take();
         cleanup::service().request_exact(&self.path, self.identity);
     }
 }
 
 /// Let the orphan collector reclaim an attachments root once `owner` is gone. `directory`
 /// is an already validated private directory; an existing marker is left as it is.
+#[cfg(unix)]
 pub(crate) fn mark_attachments(directory: impl std::os::fd::AsFd, owner: &Path) -> io::Result<()> {
     managed::Format::new(managed::Kind::Attachments, Some(owner)).ensure(directory)?;
     Ok(())
 }
 
 /// Keep HOME and Cargo's lock directory on disk.
+#[cfg(unix)]
 pub(super) fn ensure_layout(dir: &Path) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
     fs::DirBuilder::new()
@@ -618,6 +704,7 @@ fn check_scope(scope: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn private_dir(path: &Path) -> io::Result<bool> {
     let created = match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => true,
@@ -631,6 +718,7 @@ fn private_dir(path: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(unix)]
 fn is_private(meta: &fs::Metadata) -> bool {
     meta.is_dir() && meta.uid() == euid() && meta.mode() & 0o077 == 0
 }
@@ -642,12 +730,13 @@ fn not_private() -> io::Error {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     /// Lets a test see the directories it created as another user's.
     static EUID_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(unix)]
 pub(crate) fn euid() -> u32 {
     #[cfg(test)]
     if let Some(uid) = EUID_OVERRIDE.with(std::cell::Cell::get) {
@@ -657,7 +746,7 @@ pub(crate) fn euid() -> u32 {
 }
 
 /// Run `f` on this thread as if the effective uid were `uid`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn as_euid<T>(uid: u32, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<u32>);
     impl Drop for Restore {
@@ -669,7 +758,7 @@ pub(crate) fn as_euid<T>(uid: u32, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

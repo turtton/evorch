@@ -1,7 +1,6 @@
 //! Explicit, restartable offline compaction. Never migrate the source implicitly.
 
 use std::{
-    fs::{File, OpenOptions},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -373,18 +372,7 @@ pub(super) fn create_backup(
 }
 
 fn backup_database(conn: &Connection, path: &Path) -> Result<(), StorageError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    drop(
-        options
-            .open(path)
-            .map_err(|error| StorageError::Io(error.to_string()))?,
-    );
+    drop(offline::create_backup(path).map_err(|error| StorageError::Io(error.to_string()))?);
     conn.execute(
         "VACUUM INTO ?1",
         [path
@@ -393,9 +381,7 @@ fn backup_database(conn: &Connection, path: &Path) -> Result<(), StorageError> {
     )?;
     let backup = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     integrity_check(&backup)?;
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| StorageError::Io(error.to_string()))?;
+    offline::sync_backup(path).map_err(|error| StorageError::Io(error.to_string()))?;
     Ok(())
 }
 

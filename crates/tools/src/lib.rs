@@ -63,3 +63,6 @@ pub use tools::{
 
 /// Side-effect-free identity of the compiled standard tools; not an effective run catalog.
 pub mod compiled_catalog;
+
+#[cfg(windows)]
+mod windows;

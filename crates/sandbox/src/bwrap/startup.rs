@@ -5,7 +5,7 @@ use std::sync::Mutex;
 pub struct PlannedBwrap {
     config: BwrapConfig,
     ledger: crate::SpawnLedger,
-    ready: Mutex<Option<Arc<BwrapSandbox>>>,
+    ready: Mutex<Option<Arc<dyn crate::Sandbox>>>,
 }
 impl PlannedBwrap {
     /// Configuration only: even a failed or accidental tool call cannot probe.
@@ -20,17 +20,14 @@ impl PlannedBwrap {
     pub fn initialize(&self) -> Result<(), SandboxError> {
         let mut ready = self.ready.lock().unwrap();
         if ready.is_none() {
-            *ready = Some(Arc::new(BwrapSandbox::detect_owned(
-                self.config.clone(),
-                &self.ledger,
-            )?));
+            *ready = Some(crate::platform_owned(self.config.clone(), &self.ledger)?);
         }
         Ok(())
     }
     pub fn ledger(&self) -> &crate::SpawnLedger {
         &self.ledger
     }
-    fn active(&self) -> Result<Arc<BwrapSandbox>, SandboxError> {
+    fn active(&self) -> Result<Arc<dyn crate::Sandbox>, SandboxError> {
         self.ready
             .lock()
             .unwrap()

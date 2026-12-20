@@ -4,7 +4,7 @@
 //! holds every exclusion, so it is exactly the image the plan names. It is published without
 //! overwriting anything and verified before the source is touched.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use super::super::invalid;
-use super::super::offline::{read_only_preview_connection, require_space};
+use super::super::offline::{create_backup, read_only_preview_connection, require_space};
+#[cfg(windows)]
+use super::super::windows_identity::{entry_identity, volume};
 use super::{hex, sha256_file};
 use crate::StorageError;
 
@@ -50,6 +52,16 @@ fn target_path(source: &Path, backup: &Path) -> Result<PathBuf, StorageError> {
         crate::db::suffixed_path(source, "-wal"),
         crate::db::suffixed_path(source, "-shm"),
     ];
+    #[cfg(windows)]
+    if name.to_string_lossy().contains(':')
+        || sidecars
+            .iter()
+            .any(|path| windows_security::overlap(path, &target).unwrap_or(true))
+    {
+        return Err(invalid(
+            "backup path aliases the database or one of its files",
+        ));
+    }
     if sidecars.contains(&target) {
         return Err(invalid("backup path is the database or one of its files"));
     }
@@ -62,7 +74,7 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
     true
 }
@@ -104,7 +116,12 @@ pub(super) fn ensure_backup(
                     return Err(invalid("backup file has other hard links"));
                 }
             }
-            if same_file(&meta, &source_meta) {
+            #[cfg(windows)]
+            let aliases =
+                entry_identity(&target).map_err(io)? == entry_identity(source).map_err(io)?;
+            #[cfg(not(windows))]
+            let aliases = same_file(&meta, &source_meta);
+            if aliases {
                 return Err(invalid("backup path is the database file"));
             }
             if sha256_file(&target)? != expected {
@@ -125,8 +142,12 @@ pub(super) fn ensure_backup(
     let parent = parent_of(&target).to_path_buf();
     let size = source_meta.len();
     require_space(&parent, size.saturating_add(HEADROOM_BYTES))?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let source_parent = parent_of(source);
+    #[cfg(windows)]
+    if volume(&parent).map_err(io)? == volume(source_parent).map_err(io)? {
+        require_space(source_parent, size.saturating_add(2 * HEADROOM_BYTES))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -143,7 +164,7 @@ pub(super) fn ensure_backup(
     let mut temporary = target.clone().into_os_string();
     temporary.push(format!(".tmp-{}-{ns}", std::process::id()));
     let temporary = PathBuf::from(temporary);
-    let result = copy_and_publish(source, expected, &temporary, &target, &parent);
+    let result = copy_and_publish(source, expected, &temporary, &target);
     let _ = fs::remove_file(&temporary);
     result?;
     Ok(Backup {
@@ -158,16 +179,8 @@ fn copy_and_publish(
     expected: &str,
     temporary: &Path,
     target: &Path,
-    parent: &Path,
 ) -> Result<(), StorageError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut out = options.open(temporary).map_err(io)?;
+    let mut out = create_backup(temporary).map_err(io)?;
     let mut input = File::open(source).map_err(io)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
@@ -190,14 +203,22 @@ fn copy_and_publish(
         return Err(invalid("backup copy does not match the source image"));
     }
     quick_check(temporary)?;
-    // A hard link fails when the name exists, so a backup is never replaced.
-    fs::hard_link(temporary, target).map_err(|error| {
-        invalid(format!(
-            "backup could not be published without overwriting ({error})"
-        ))
-    })?;
-    File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(io)?;
+    #[cfg(windows)]
+    {
+        // No replace, no copying across volumes. Windows has no directory fsync.
+        windows_security::publish(temporary, target, false).map_err(io)?;
+    }
+    #[cfg(not(windows))]
+    {
+        // A hard link fails when the name exists, so a backup is never replaced.
+        fs::hard_link(temporary, target).map_err(|error| {
+            invalid(format!(
+                "backup could not be published without overwriting ({error})"
+            ))
+        })?;
+        File::open(parent_of(target))
+            .and_then(|dir| dir.sync_all())
+            .map_err(io)?;
+    }
     Ok(())
 }

@@ -127,7 +127,7 @@ fn resolve_installed_executable(
         }
         return Ok(path);
     }
-    Ok(current_exe()?.with_file_name("evorch-renderer"))
+    Ok(current_exe()?.with_file_name(format!("evorch-renderer{}", std::env::consts::EXE_SUFFIX)))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tab {
@@ -534,6 +534,12 @@ impl Generation {
             .stdin(channels.helper_stdin)
             .stdout(channels.helper_stdout)
             .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        for name in ["SystemRoot", "WINDIR", "SystemDrive"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         // Loader paths are deployment configuration, never credentials or DISPLAY.
         for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
             if let Some(value) = std::env::var_os(name) {

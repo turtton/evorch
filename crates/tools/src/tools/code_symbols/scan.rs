@@ -5,12 +5,15 @@
 //! followed. Files are opened non-blocking and checked on the open descriptor,
 //! so a FIFO that replaced a file cannot stall the scan.
 
+use crate::file_scope::DirectoryHandle;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::path::Path;
 
+#[cfg(windows)]
+use crate::file_scope::listing::{FileType, entry_type};
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Dir, FileType};
 use sandbox::pinned;
 
@@ -29,7 +32,7 @@ pub(super) enum Listing {
 /// Directories are visited in name order and every entry counts toward
 /// `max_entries`, whether or not it is skipped, so the outcome depends only on
 /// the tree.
-pub(super) fn list_rust_files(root: &OwnedFd, max_entries: usize) -> io::Result<Listing> {
+pub(super) fn list_rust_files(root: &DirectoryHandle, max_entries: usize) -> io::Result<Listing> {
     let mut files = Vec::new();
     let mut seen = 0usize;
     let mut pending = vec![String::new()];
@@ -41,6 +44,7 @@ pub(super) fn list_rust_files(root: &OwnedFd, max_entries: usize) -> io::Result<
             )
         })?;
         let mut entries = Vec::new();
+        #[cfg(unix)]
         for entry in Dir::read_from(&directory)
             .map_err(|error| io::Error::new(error.kind(), format!("cannot list: {error}")))?
         {
@@ -62,6 +66,21 @@ pub(super) fn list_rust_files(root: &OwnedFd, max_entries: usize) -> io::Result<
                 known => known,
             };
             entries.push((name.to_vec(), kind));
+        }
+        #[cfg(windows)]
+        for name in pinned::list_directory_names_bounded(
+            &directory,
+            (max_entries - seen).saturating_add(1),
+        )? {
+            seen += 1;
+            if seen > max_entries {
+                return Ok(Listing::TooManyEntries);
+            }
+            if let Some(name) = name.to_str()
+                && let Some(kind) = entry_type(&directory, name)
+            {
+                entries.push((name.as_bytes().to_vec(), kind));
+            }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut directories = Vec::new();
@@ -92,7 +111,7 @@ pub(super) fn list_rust_files(root: &OwnedFd, max_entries: usize) -> io::Result<
 }
 
 /// Opens a file listed by [`list_rust_files`], refusing any symlink on the way.
-pub(super) fn open_listed_file(root: &OwnedFd, relative: &str) -> io::Result<File> {
+pub(super) fn open_listed_file(root: &DirectoryHandle, relative: &str) -> io::Result<File> {
     let (directory, name) = match relative.rsplit_once('/') {
         Some((directory, name)) => (open_directory(root, directory)?, name),
         None => (root.try_clone()?, relative),
@@ -100,7 +119,7 @@ pub(super) fn open_listed_file(root: &OwnedFd, relative: &str) -> io::Result<Fil
     pinned::open_child_file(&directory, OsStr::new(name))
 }
 
-fn open_directory(root: &OwnedFd, relative: &str) -> io::Result<OwnedFd> {
+fn open_directory(root: &DirectoryHandle, relative: &str) -> io::Result<DirectoryHandle> {
     let mut current = root.try_clone()?;
     for component in relative.split('/').filter(|part| !part.is_empty()) {
         current = pinned::open_child_directory(&current, OsStr::new(component))?;

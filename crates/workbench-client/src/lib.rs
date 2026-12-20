@@ -23,10 +23,10 @@ mod client;
 mod error;
 pub mod fake;
 mod frames;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod renderer;
-/// Targets without Unix sockets have no renderer connection; only the frame types the GUI names are here.
-#[cfg(not(unix))]
+/// Targets without desktop IPC have no renderer connection; only the frame types the GUI names are here.
+#[cfg(not(any(unix, windows)))]
 pub mod renderer {
     pub use crate::frames::Frame;
 

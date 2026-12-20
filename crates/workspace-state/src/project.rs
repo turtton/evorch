@@ -170,9 +170,12 @@ fn stored_identity(path: &Path) -> Result<PathBuf, ProjectError> {
     let canonical = match path.canonicalize() {
         Ok(canonical) => canonical,
         Err(_)
-            if path
-                .components()
-                .all(|part| matches!(part, Component::RootDir | Component::Normal(_))) =>
+            if path.components().all(|part| {
+                matches!(
+                    part,
+                    Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+                )
+            }) =>
         {
             path.to_path_buf()
         }
@@ -186,10 +189,18 @@ fn stored_identity(path: &Path) -> Result<PathBuf, ProjectError> {
 
 /// Granting the filesystem root or the whole home directory would remove the boundary.
 pub(crate) fn is_too_broad(path: &Path) -> bool {
-    path == Path::new("/")
-        || std::env::var_os("HOME")
-            .and_then(|home| PathBuf::from(home).canonicalize().ok())
-            .is_some_and(|home| home == path)
+    // The canonical volume root has no parent, including drive and UNC roots.
+    // Windows resolves the profile natively even when HOME is unset.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let homes = [home, std::env::home_dir()];
+    #[cfg(not(windows))]
+    let homes = [home];
+    path.parent().is_none()
+        || homes
+            .into_iter()
+            .flatten()
+            .any(|home| home.canonicalize().is_ok_and(|home| home == path))
 }
 
 pub(crate) fn canonical_directory(path: &Path) -> Result<PathBuf, ProjectError> {

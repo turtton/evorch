@@ -395,6 +395,5 @@ impl OwnedCommand {
 }
 
 fn has_nul(value: &OsStr) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    value.as_bytes().contains(&0)
+    value.as_encoded_bytes().contains(&0)
 }

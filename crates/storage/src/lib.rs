@@ -107,8 +107,6 @@ pub mod recovery;
 pub mod reminders;
 mod replay_secrets;
 pub use replay_secrets::scan_tool_input;
-#[cfg(feature = "private-history")]
-pub mod private_history;
 mod repo;
 pub use repo::run_context::run_context_redactions;
 pub mod resume_intent;

@@ -75,3 +75,7 @@ tempfile = { workspace = true }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
 tokio-rustls = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-security = { path = "../windows-security" }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

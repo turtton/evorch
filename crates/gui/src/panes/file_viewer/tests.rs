@@ -5,11 +5,12 @@ fn resolves_editor_and_file_uri_links_without_consuming_external_urls() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hello world.rs");
     std::fs::write(&path, "fn main() {}\n").unwrap();
+    let canonical = path.canonicalize().unwrap();
     for link in ["hello%20world.rs:12:3", "./hello%20world.rs#L12-L20"] {
         assert_eq!(
             resolve_file_link(link, Some(dir.path())),
             Some(FileLink {
-                path: path.clone(),
+                path: canonical.clone(),
                 line: Some(12)
             })
         );
@@ -18,7 +19,7 @@ fn resolves_editor_and_file_uri_links_without_consuming_external_urls() {
     assert_eq!(
         resolve_file_link(&format!("{uri}#L8"), None),
         Some(FileLink {
-            path: path.clone(),
+            path: canonical,
             line: Some(8)
         })
     );

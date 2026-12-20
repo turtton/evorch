@@ -101,6 +101,12 @@ pub(super) enum ChildGroup {
     Owned(crate::owned::OwnedGroup),
 }
 impl ChildGroup {
+    #[cfg(windows)]
+    fn leader(&self) -> Option<crate::process::Pid> {
+        let Self::Raw(group) = self;
+        group.leader()
+    }
+    #[cfg(unix)]
     fn leader(&self) -> Option<rustix::process::Pid> {
         match self {
             #[cfg(not(target_os = "linux"))]

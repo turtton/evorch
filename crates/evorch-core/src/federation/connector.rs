@@ -140,6 +140,8 @@ struct ClientLink {
     client: WorkbenchClient,
     /// The relay lives as long as the link; dropping it kills the process group.
     _relay: tokio::process::Child,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
 }
 
 #[async_trait]
@@ -162,11 +164,24 @@ impl FederationConnector for CommandConnector {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .process_group(0);
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        windows_security::job::apply_launch_policy(command.as_std_mut());
         let mut relay = command
             .spawn()
             .map_err(|e| LinkError::Unreachable(format!("cannot start the relay: {e}")))?;
+        #[cfg(windows)]
+        let job = {
+            let raw = relay
+                .raw_handle()
+                .ok_or_else(|| LinkError::Unreachable("relay exited".into()))?;
+            // SAFETY: relay owns the process handle throughout job assignment.
+            let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(raw) };
+            windows_security::job::assign(&process)
+                .map_err(|e| LinkError::Unreachable(format!("cannot supervise the relay: {e}")))?
+        };
         let (Some(stdout), Some(stdin)) = (relay.stdout.take(), relay.stdin.take()) else {
             return Err(LinkError::Unreachable("the relay has no stdio".into()));
         };
@@ -190,6 +205,8 @@ impl FederationConnector for CommandConnector {
         Ok(Box::new(ClientLink {
             client,
             _relay: relay,
+            #[cfg(windows)]
+            _job: job,
         }))
     }
 }

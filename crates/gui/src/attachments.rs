@@ -416,7 +416,7 @@ impl Drop for AttachmentIo {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 fn choose_files() -> Result<Vec<PathBuf>, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -448,6 +448,14 @@ fn choose_files() -> Result<Vec<PathBuf>, String> {
                 })
                 .collect()
         })
+}
+
+#[cfg(windows)]
+fn choose_files() -> Result<Vec<PathBuf>, String> {
+    Ok(rfd::FileDialog::new()
+        .set_title("Attach files")
+        .pick_files()
+        .unwrap_or_default())
 }
 
 /// A browser tab has no portal file chooser.

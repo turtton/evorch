@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::os::unix::net::UnixStream;
+use renderer_ipc::Channel;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -168,8 +168,8 @@ pub struct Connected {
 pub const GENERATION: RendererGeneration = RendererGeneration(7);
 
 pub fn connect_fake() -> Connected {
-    let (control_core, control_helper) = UnixStream::pair().unwrap();
-    let (frames_core, frames_helper) = UnixStream::pair().unwrap();
+    let (control_core, control_helper) = Channel::pair().unwrap();
+    let (frames_core, frames_helper) = Channel::pair().unwrap();
     let (fake, init) = fake_init();
     let helper = serve_in_thread(control_helper, frames_helper, ServeConfig::default(), init);
     let (client, info) =
@@ -208,12 +208,12 @@ pub fn open_tab(client: &RendererClient) {
 /// A hand-driven peer for tests that need to say something the real client or
 /// server never would.
 pub struct RawPeer {
-    pub control: UnixStream,
-    pub frames: UnixStream,
+    pub control: Channel,
+    pub frames: Channel,
 }
 
 pub fn raw_request(
-    stream: &UnixStream,
+    stream: &Channel,
     generation: RendererGeneration,
     id: u64,
     request: Request,
@@ -235,7 +235,7 @@ pub fn raw_request(
 }
 
 pub fn raw_response(
-    stream: &UnixStream,
+    stream: &Channel,
     generation: RendererGeneration,
     id: u64,
     outcome: Outcome,
@@ -256,17 +256,17 @@ pub fn raw_response(
     .unwrap();
 }
 
-pub fn read_control(stream: &UnixStream) -> Message {
+pub fn read_control(stream: &Channel) -> Message {
     read_message(stream, CONTROL_LIMITS, Vec::new(), NEVER).unwrap()
 }
 
-pub fn read_request_frame(stream: &UnixStream) -> (RequestFrame, Vec<u8>) {
+pub fn read_request_frame(stream: &Channel) -> (RequestFrame, Vec<u8>) {
     let message = read_control(stream);
     assert_eq!(message.kind, Kind::Request);
     (serde_json::from_slice(&message.meta).unwrap(), message.body)
 }
 
-pub fn read_response_frame(stream: &UnixStream) -> (ResponseFrame, Vec<u8>) {
+pub fn read_response_frame(stream: &Channel) -> (ResponseFrame, Vec<u8>) {
     let message = read_control(stream);
     assert_eq!(message.kind, Kind::Response);
     (serde_json::from_slice(&message.meta).unwrap(), message.body)
@@ -284,8 +284,8 @@ pub fn hello_ok() -> Outcome {
 /// Starts the real server on one end of two socket pairs and returns the
 /// other ends for a test to drive by hand.
 pub fn serve_raw(config: ServeConfig) -> (RawPeer, Handles, JoinHandle<ExitReason>) {
-    let (control_core, control_helper) = UnixStream::pair().unwrap();
-    let (frames_core, frames_helper) = UnixStream::pair().unwrap();
+    let (control_core, control_helper) = Channel::pair().unwrap();
+    let (frames_core, frames_helper) = Channel::pair().unwrap();
     let (fake, init) = fake_init();
     let helper = serve_in_thread(control_helper, frames_helper, config, init);
     (

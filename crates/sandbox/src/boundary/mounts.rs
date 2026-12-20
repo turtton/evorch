@@ -217,12 +217,7 @@ impl SandboxBoundary {
                 ReadOnly,
                 true,
             );
-            #[cfg(unix)]
-            {
-                mounts[first].identity = Some(directory.identity());
-            }
-            #[cfg(not(unix))]
-            let _ = first;
+            mounts[first].identity = Some(directory.identity());
         }
         mounts.extend(late);
         if !confined {

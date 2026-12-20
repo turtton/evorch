@@ -174,15 +174,10 @@ async fn serve(
     #[cfg(target_os = "linux")]
     let options =
         evorch_core::lifecycle::product_exit::ProductOptions::new(config_dir.clone(), web);
-    let state_dir = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|p| p.join(".local/state")))
-        .ok_or("cannot resolve ownership state directory")?
-        .join("evorch");
     // Same owner registry as the unchanged GUI (ADR 0045).
     let bootstrap = BootstrapOptions {
         config_dir,
-        ownership_root: state_dir.join("threads"),
+        ownership_root: core_instance::ownership_root()?,
         project_root: std::env::current_dir()?,
     };
     #[cfg(target_os = "linux")]
@@ -230,10 +225,15 @@ async fn serve(
             return Err(e.into());
         }
     };
-    let listener = match instance.bind().and_then(|l| {
+    let bound = instance.bind();
+    #[cfg(windows)]
+    let bound = bound.map(tokio::sync::Mutex::new);
+    #[cfg(unix)]
+    let bound = bound.and_then(|l| {
         l.set_nonblocking(true)?;
         tokio::net::UnixListener::from_std(l)
-    }) {
+    });
+    let listener = match bound {
         Ok(l) => l,
         Err(e) => {
             #[cfg(target_os = "linux")]

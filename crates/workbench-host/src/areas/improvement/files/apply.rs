@@ -23,18 +23,38 @@
 //! directory, outside the root, and a restart cannot tell it from an edit that never began.
 //! Where the host keeps running, the exchange is undone, or reported as unresolved when that
 //! cannot be shown.
+#[cfg(unix)]
 use std::cell::Cell;
-use std::io::{self, Read, Write};
+#[cfg(windows)]
+use std::fs::File as OwnedFd;
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, Read};
+#[cfg(windows)]
+fn read_regular(dir: &OwnedFd, name: &str) -> io::Result<Option<Seen>> {
+    let file = match windows_security::relative::open_file(dir, Path::new(name)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_BYTES).then_some(Seen { bytes }))
+}
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use sandbox::boundary::PathAccess;
 use sandbox::pinned::TargetSelection;
 
+#[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, fsync, openat, unlinkat};
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use rustix::fs::{RenameFlags, renameat_with};
-use storage::file_proposals::{FileEditRange, apply_edits, content_hash};
+#[cfg(any(unix, test))]
+use storage::file_proposals::apply_edits;
+use storage::file_proposals::{FileEditRange, content_hash};
 
 /// The most a file the host will read for an apply may hold; a proposal was only ever made
 /// from a file well under it.
@@ -60,8 +80,11 @@ pub(super) enum Written {
 
 struct Seen {
     bytes: Vec<u8>,
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
     mode: u32,
 }
 
@@ -98,6 +121,7 @@ fn open_parent(anchor: &Path, relative: &Path) -> io::Result<Option<(OwnedFd, St
 }
 
 /// Whether the directory held as `dir` is still the one `relative` of `anchor` leads to now.
+#[cfg(unix)]
 fn parent_is_in_place(dir: &OwnedFd, anchor: &Path, relative: &Path) -> io::Result<bool> {
     let Some((current, _)) = open_parent(anchor, relative)? else {
         return Ok(false);
@@ -108,6 +132,7 @@ fn parent_is_in_place(dir: &OwnedFd, anchor: &Path, relative: &Path) -> io::Resu
 
 /// The bytes of the regular file `name` of `dir`. `Ok(None)` when it is missing or is anything
 /// but a regular file (a link included).
+#[cfg(unix)]
 fn read_regular(dir: &OwnedFd, name: &str) -> io::Result<Option<Seen>> {
     let fd = match openat(
         dir,
@@ -169,6 +194,7 @@ pub(super) struct Hooks<'a> {
     pub after_exchange: Option<Box<dyn FnOnce() + 'a>>,
 }
 
+#[cfg(unix)]
 type Exchange<'a> = &'a dyn Fn(&OwnedFd, &str, &str) -> rustix::io::Result<()>;
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -176,7 +202,7 @@ fn exchange_names(dir: &OwnedFd, one: &str, other: &str) -> rustix::io::Result<(
     renameat_with(dir, one, dir, other, RenameFlags::EXCHANGE)
 }
 
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
 fn exchange_names(_: &OwnedFd, _: &str, _: &str) -> rustix::io::Result<()> {
     Err(rustix::io::Errno::NOSYS)
 }
@@ -192,6 +218,14 @@ pub(super) fn write_exact(
     edits: &[FileEditRange],
     hooks: Hooks<'_>,
 ) -> io::Result<Written> {
+    // Windows has no atomic two-name exchange. Keep the same refusal as
+    // Unix filesystems without RENAME_EXCHANGE, preserving concurrent edits.
+    #[cfg(windows)]
+    {
+        let _ = (anchor, relative, token, base_hash, after_hash, edits, hooks);
+        Ok(Written::Unsupported)
+    }
+    #[cfg(unix)]
     write_with(
         anchor,
         relative,
@@ -205,6 +239,7 @@ pub(super) fn write_exact(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(unix)]
 fn write_with(
     anchor: &Path,
     relative: &Path,
@@ -305,6 +340,7 @@ fn write_with(
 /// once more just before the exchange; one that is not where it was reviewed is not touched. The
 /// temporary name is removed only when it is shown to hold the original or our own result.
 #[allow(clippy::too_many_arguments)]
+#[cfg(unix)]
 fn switch(
     dir: &OwnedFd,
     temp: &str,

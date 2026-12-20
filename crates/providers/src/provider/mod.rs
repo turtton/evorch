@@ -17,7 +17,10 @@ pub mod claude;
 pub mod cursor;
 
 // ADR 0048: resident Claude Agent SDK backend of `anthropic-subscription`.
-#[cfg(unix)]
+// Keep the common lifecycle, cache and recovery contracts on Windows, even
+// though the Unix-only bridge cannot consume the launch and sign-in helpers.
+#[cfg(any(unix, windows))]
+#[cfg_attr(windows, allow(dead_code))]
 pub mod claude_agent_sdk;
 
 /// A run reached a terminal state: ends its Claude Agent SDK session, process

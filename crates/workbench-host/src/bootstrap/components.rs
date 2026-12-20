@@ -53,13 +53,8 @@ impl ExecutionComponents {
                 workspace.project_root().to_path_buf(),
             )
             .map_err(sandbox_error)?;
-            Ok(Arc::new(
-                sandbox::BwrapSandbox::detect_owned(
-                    sandbox::BwrapConfig::from_boundary(boundary),
-                    &ledger,
-                )
-                .map_err(sandbox_error)?,
-            ))
+            sandbox::platform_owned(sandbox::BwrapConfig::from_boundary(boundary), &ledger)
+                .map_err(sandbox_error)
         };
         #[cfg(any(test, feature = "test-support"))]
         let sandbox = match test_sandbox {

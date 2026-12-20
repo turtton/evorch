@@ -71,6 +71,14 @@ pub type BootstrapError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The shared state root is not an owner registry. Its existing private layout
 /// must exist before deriving scratch/attachment identity or acquiring leases.
+#[cfg(windows)]
+fn prepare_state_root(root: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    windows_security::ensure_private(root)
+}
+#[cfg(unix)]
 fn prepare_state_root(root: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(root)?;
@@ -135,8 +143,7 @@ fn known_projects(options: &BootstrapOptions) -> Result<KnownProjects, Bootstrap
     }
     let root = std::fs::canonicalize(&options.project_root)?;
     if !projects.entries().iter().any(|(_, p)| p == &root) {
-        use std::os::unix::ffi::OsStrExt;
-        let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
+        let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
         access.push((root.clone(), components::ProjectAccess::default()));
         projects.insert(
             &workbench_protocol::ids::ProjectId::new(format!("core-{}", &hash[..32]))?,
@@ -828,9 +835,11 @@ impl BootstrappedHost {
         let project_models = project_registry.resolver();
         let project_model_peek = project_registry.peek();
         let initial_runtime = if planned || recovery.is_some() || defer_cold {
-            use std::os::unix::ffi::OsStrExt;
             let canonical = std::fs::canonicalize(&options.config_dir)?;
-            let identity = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
+            let identity = format!(
+                "{:x}",
+                Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+            );
             composed
                 .runtime
                 .with_learning_origin(runtime::learning_jobs::current_origin(

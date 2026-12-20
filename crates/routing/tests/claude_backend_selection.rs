@@ -1,7 +1,7 @@
 //! Which client a profile builds, and what it starts (ADR 0048, K1): only an
 //! explicit `agent-sdk` backend on an `anthropic-subscription` profile can reach the
 //! bridge; everything else builds the client it always built and starts no child.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::sync::Arc;
 
@@ -26,6 +26,7 @@ fn request() -> ChatRequest {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn request_with(extra: serde_json::Value) -> ChatRequest {
     let mut body = json!({"model":"claude-test","max_tokens":1024,
         "messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
@@ -122,6 +123,7 @@ backend = {{ type = "agent-sdk" }}
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_sdk_backend_is_reachable_only_through_a_loopback_nix_store_mock() {
     let sdk = |address: &str, bundle: &str| {
@@ -161,6 +163,7 @@ backend = { type = "agent-sdk" }
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_selected_sdk_backend_starts_nothing_until_a_run_uses_it() {
     let ledger = SpawnLedger::new();
@@ -185,6 +188,7 @@ backend = { type = "agent-sdk", offline_mock = { bundle = "/nix/store/x-bridge",
     assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
 }
 
+#[cfg(target_os = "linux")]
 const ACCOUNT: &str = "acct-0123456789abcdef0123456789abcdef";
 
 // Given: the profiles that name a live launch, with and without the other launch, an
@@ -194,6 +198,7 @@ const ACCOUNT: &str = "acct-0123456789abcdef0123456789abcdef";
 // Then: exactly the one with the live launch alone, a Nix-store bundle, an absolute store and
 //       an account digest loads and builds, starting no child; nothing the file can say
 //       redirects it, and a profile that is not a subscription cannot carry it
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_live_launch_is_chosen_alone_with_a_store_and_the_account_it_is_bound_to() {
     let live = |fields: &str| {
@@ -349,6 +354,7 @@ async fn an_unset_backend_selects_the_sdk_and_refuses_without_a_launch_instead_o
 // When: they are loaded
 // Then: `sdk_live` alone selects the SDK for new runs; naming the launch twice, or on another
 //       profile type, is refused
+#[cfg(target_os = "linux")]
 #[test]
 fn sdk_live_is_the_launch_of_an_unset_backend_and_never_overrides_an_explicit_one() {
     let live = format!(
@@ -412,6 +418,7 @@ type = "anthropic"
 //       review without its schema is refused by name and never as a prompt alone, the others are
 //       refused explicitly, and in every case no process is started and nothing is sent to the
 //       service
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_sdk_side_refuses_requests_other_than_a_runs_own_inference_and_sends_nothing_to_the_service()
  {
@@ -488,6 +495,7 @@ async fn the_sdk_side_refuses_requests_other_than_a_runs_own_inference_and_sends
 //        directory and the Claude Code of the build (a managed profile), not signed in yet
 // When: a new run.s SDK side is asked for a request
 // Then: the SDK side refuses with the sign-in sentence before it starts anything
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_managed_profile_gives_new_runs_the_sdk() {
     let bundle = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect(

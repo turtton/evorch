@@ -2667,13 +2667,16 @@ mod tests {
         ));
         std::fs::remove_dir(projects.join("-work").join("s.jsonl")).unwrap();
         // A listing that fails for a reason other than absence.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let listable = std::fs::read_dir(&projects).is_ok();
-        let found = read_transcript(dir.path(), "s");
-        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if !listable {
-            assert!(matches!(found, Transcript::Unreadable(_)), "{found:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let listable = std::fs::read_dir(&projects).is_ok();
+            let found = read_transcript(dir.path(), "s");
+            std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if !listable {
+                assert!(matches!(found, Transcript::Unreadable(_)), "{found:?}");
+            }
         }
     }
 
@@ -4096,6 +4099,7 @@ mod tests {
     // When: each is asked whether it holds a record
     // Then: only the first holds none; the broken link is still the record's entry
     #[test]
+    #[cfg(unix)]
     fn a_dangling_link_is_still_the_runs_session_record() {
         let dir = tempfile::tempdir().unwrap();
         let run = RunDir(dir.path().to_owned());

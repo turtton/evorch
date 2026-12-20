@@ -668,8 +668,7 @@ impl EvaluationInspector {
         }
         artifact::sync_point("opened_database", &dir.join(output::DATABASE_FILE));
         let database = dir.join(output::DATABASE_FILE);
-        let pinned = pinned_path(&file);
-        let rows = storage::Database::open_read_only_immutable(&pinned).and_then(|opened| {
+        let rows = open_immutable(&file, &database).and_then(|opened| {
             opened.usage_requests_between_limited(i64::MIN, i64::MAX, self.limits.max_database_rows)
         });
         // Kept open until the query is done so the name stays valid; SQLite
@@ -700,14 +699,53 @@ const DATABASE_JOURNAL: &str = "evorch.db-journal";
 /// is replaced while the library resolves it; bundled SQLite resolves it
 /// itself, so this is a best effort against a user-owned root, not a guarantee
 /// against concurrent tampering.
-fn pinned_path(file: &std::fs::File) -> PathBuf {
+#[cfg(unix)]
+fn open_immutable(
+    file: &std::fs::File,
+    _path: &Path,
+) -> Result<storage::Database, storage::StorageError> {
     use std::os::fd::AsRawFd;
     let prefix = if cfg!(target_os = "linux") {
         "/proc/self/fd"
     } else {
         "/dev/fd"
     };
-    PathBuf::from(format!("{prefix}/{}", file.as_raw_fd()))
+    let pinned = PathBuf::from(format!("{prefix}/{}", file.as_raw_fd()));
+    storage::Database::open_read_only_immutable(&pinned)
+}
+
+/// SQLite opens by name. Keep every ancestor locked against rename through
+/// the open, and check that this name still denotes the file we inspected.
+#[cfg(windows)]
+fn open_immutable(
+    file: &std::fs::File,
+    path: &Path,
+) -> Result<storage::Database, storage::StorageError> {
+    use std::io;
+    use windows_security::{identity, relative};
+    let pin = || -> io::Result<_> {
+        let absolute = std::path::absolute(path)?;
+        let mut ancestors = absolute.ancestors().skip(1).collect::<Vec<_>>();
+        let invalid = || io::Error::other("invalid evaluation database path");
+        let root = ancestors.pop().ok_or_else(invalid)?;
+        let mut guards = vec![relative::open_root(root)?];
+        while let Some(dir) = ancestors.pop() {
+            let parent = guards.last().ok_or_else(invalid)?;
+            let name = dir.file_name().ok_or_else(invalid)?;
+            guards.push(relative::open_directory(parent, Path::new(name))?);
+        }
+        let name = absolute.file_name().ok_or_else(invalid)?;
+        let checked = relative::open_file(guards.last().ok_or_else(invalid)?, Path::new(name))?;
+        if identity(&checked)? != identity(file)? {
+            return Err(io::Error::other(
+                "evaluation database changed while opening",
+            ));
+        }
+        Ok((absolute, guards))
+    };
+    let (absolute, _guards) =
+        pin().map_err(|error| storage::StorageError::Io(error.to_string()))?;
+    storage::Database::open_read_only_immutable(&absolute)
 }
 
 fn database_failure(path: &Path, error: &storage::StorageError) -> CostUnavailable {

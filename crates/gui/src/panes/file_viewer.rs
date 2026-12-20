@@ -40,7 +40,8 @@ pub fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<FileLink> {
         // A final :line or :line:column is an editor location, not a URI scheme.
         let (path, location) = split_location(raw);
         line = line.or(location);
-        if path.contains(':') && url::Url::parse(path).is_ok() {
+        // url::Url treats a Windows drive letter such as C: as a scheme.
+        if !Path::new(path).is_absolute() && path.contains(':') && url::Url::parse(path).is_ok() {
             return None;
         }
         PathBuf::from(percent_decode(path)?)

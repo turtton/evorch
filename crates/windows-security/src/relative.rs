@@ -1,0 +1,250 @@
+//! Handle-relative, one-component-at-a-time opens. In particular an intermediate
+//! junction cannot redirect a caller after it has selected a project root.
+use super::{denied, identity};
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Component, Path, Prefix},
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
+            FileRenameInformation, NtCreateFile, NtSetInformationFile,
+        },
+    },
+    Win32::{
+        Foundation::{OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING},
+        Storage::FileSystem::*,
+        System::IO::IO_STATUS_BLOCK,
+    },
+};
+
+fn component(path: &Path) -> io::Result<Vec<u16>> {
+    let Some(Component::Normal(name)) = path.components().next() else {
+        return Err(denied());
+    };
+    if name != path.as_os_str() {
+        return Err(denied());
+    }
+    let units: Vec<_> = name.encode_wide().collect();
+    if units.len() > 255
+        || units.iter().any(|c| matches!(*c, 0 | 58 | 47 | 92))
+        || matches!(units.last(), Some(32 | 46))
+    {
+        return Err(denied());
+    }
+    Ok(units)
+}
+fn status(code: i32) -> io::Result<()> {
+    if code < 0 {
+        // SAFETY: pure status code translation.
+        Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(code) } as i32,
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn child(
+    directory: &File,
+    path: &Path,
+    access: u32,
+    kind: u32,
+    disposition: u32,
+) -> io::Result<File> {
+    let mut units = component(path)?;
+    let len = (units.len() * 2) as u16;
+    let name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: units.as_mut_ptr(),
+    };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: directory.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle = null_mut();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: a synchronous call with live directory, name and output storage.
+    // Only a successful call transfers ownership of a new handle.
+    let file = unsafe {
+        status(NtCreateFile(
+            &mut handle,
+            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attrs,
+            &mut iosb,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            disposition,
+            kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            null(),
+            0,
+        ))?;
+        File::from_raw_handle(handle)
+    };
+    identity(&file)?;
+    Ok(file)
+}
+
+pub fn open_root(path: &Path) -> io::Result<File> {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(denied());
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        || parts.next() != Some(Component::RootDir)
+    {
+        return Err(denied());
+    }
+    let mut root = prefix.as_os_str().to_owned();
+    root.push("\\");
+    let volume = OpenOptions::new()
+        .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root)?;
+    identity(&volume)?;
+    open_directory(&volume, parts.as_path())
+}
+pub fn open_directory(root: &File, path: &Path) -> io::Result<File> {
+    let mut dir = root.try_clone()?;
+    for part in path.components() {
+        dir = child(
+            &dir,
+            Path::new(part.as_os_str()),
+            FILE_TRAVERSE,
+            FILE_DIRECTORY_FILE,
+            FILE_OPEN,
+        )?;
+    }
+    Ok(dir)
+}
+pub fn open_file(root: &File, path: &Path) -> io::Result<File> {
+    let parent = open_directory(root, path.parent().ok_or_else(denied)?)?;
+    child(
+        &parent,
+        Path::new(path.file_name().ok_or_else(denied)?),
+        FILE_GENERIC_READ,
+        FILE_NON_DIRECTORY_FILE,
+        FILE_OPEN,
+    )
+}
+pub fn create_new(dir: &File, name: &Path) -> io::Result<File> {
+    child(
+        dir,
+        name,
+        FILE_GENERIC_WRITE,
+        FILE_NON_DIRECTORY_FILE,
+        FILE_CREATE,
+    )
+}
+pub fn rename(dir: &File, from: &Path, to: &Path) -> io::Result<()> {
+    rename_with(dir, from, to, true)
+}
+pub fn rename_with(dir: &File, from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    let source = child(dir, from, DELETE, FILE_NON_DIRECTORY_FILE, FILE_OPEN)?;
+    let name = component(to)?;
+    let bytes = name.len() * 2;
+    let len = size_of::<FILE_RENAME_INFORMATION>() + bytes;
+    let mut storage = vec![0usize; len.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: aligned zeroed storage includes the variable-length UTF-16 name.
+    // Both handles and the allocation remain live through the synchronous rename.
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).RootDirectory = dir.as_raw_handle();
+        (*info).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast(),
+            name.len(),
+        );
+        status(NtSetInformationFile(
+            source.as_raw_handle(),
+            &mut iosb,
+            info.cast(),
+            len as u32,
+            FileRenameInformation,
+        ))
+    }
+}
+pub fn remove(dir: &File, name: &Path) -> io::Result<()> {
+    let source = child(dir, name, DELETE, FILE_NON_DIRECTORY_FILE, FILE_OPEN)?;
+    delete(source)
+}
+/// Remove the selected entry only while holding the previously observed identity.
+pub fn remove_checked(
+    dir: &File,
+    name: &Path,
+    is_directory: bool,
+    expected: (u64, u64),
+) -> io::Result<()> {
+    let kind = if is_directory {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    let source = child(dir, name, DELETE, kind, FILE_OPEN)?;
+    if identity(&source)? != expected {
+        return Err(denied());
+    }
+    delete(source)
+}
+fn delete(source: File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: valid live handle, fixed-size initialized structure.
+    if unsafe {
+        SetFileInformationByHandle(
+            source.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn create_directory(dir: &File, name: &Path) -> io::Result<File> {
+    child(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE, FILE_CREATE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn relative_operations_stay_inside_the_selected_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open_root(tmp.path()).unwrap();
+        let name = Path::new("日本語.txt");
+        drop(create_new(&dir, name).unwrap());
+        assert!(create_new(&dir, name).is_err());
+        for bad in ["..", "..\\outside", "a:b", "a\\b", "a.", "C:\\test"] {
+            assert!(create_new(&dir, Path::new(bad)).is_err());
+        }
+        let target = Path::new("target");
+        rename(&dir, name, target).unwrap();
+        assert!(open_file(&dir, target).is_ok());
+        assert!(remove_checked(&dir, target, false, (0, 0)).is_err());
+        remove(&dir, target).unwrap();
+        let sub = Path::new("sub");
+        let expected = identity(&create_directory(&dir, sub).unwrap()).unwrap();
+        remove_checked(&dir, sub, true, expected).unwrap();
+        assert!(!tmp.path().join(target).exists());
+    }
+}

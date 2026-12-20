@@ -3,12 +3,14 @@
 //! ADR 0021 の方針に基づき、このモジュールは fail-closed として振る舞います。
 //! bwrap の検出に失敗した場合はその場で呼び出し元へエラーを伝播し、
 //! サンドボックスなしでの実行へのフォールバックは一切行いません。
-//! 通常の構築は常に `BwrapSandbox`、明示的に審査された例外だけが非隔離です。
+//! Unix uses bubblewrap. Windows currently refuses every sandboxed command at wrap time.
 
 use std::{path::PathBuf, sync::Arc};
 
+#[cfg(unix)]
+use crate::BwrapSandbox;
 use crate::{
-    bwrap::{BwrapConfig, BwrapSandbox},
+    bwrap::BwrapConfig,
     error::SandboxError,
     exec::{CommandSpec, Sandbox, WrappedCommand},
 };
@@ -18,7 +20,50 @@ use crate::{
 /// 検出に失敗した場合はフォールバックせず、エラーをそのまま返します
 /// (fail-closed)。
 pub fn production_sandbox(config: BwrapConfig) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    compose_with(|| BwrapSandbox::detect(config))
+    platform(config, None)
+}
+
+/// Shared production entry point when the Core owns a spawn ledger.
+pub fn platform_owned(
+    config: BwrapConfig,
+    ledger: &crate::SpawnLedger,
+) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    platform(config, Some(ledger))
+}
+
+#[cfg(unix)]
+fn platform(
+    config: BwrapConfig,
+    ledger: Option<&crate::SpawnLedger>,
+) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    compose_with(|| match ledger {
+        Some(ledger) => BwrapSandbox::detect_owned(config, ledger),
+        None => BwrapSandbox::detect(config),
+    })
+}
+
+#[cfg(windows)]
+fn platform(
+    _: BwrapConfig,
+    ledger: Option<&crate::SpawnLedger>,
+) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    let _admission =
+        crate::SpawnLedger::admit_optional(ledger).map_err(|e| SandboxError::BwrapUnavailable {
+            detail: e.to_string(),
+        })?;
+    // Keep non-command features available without granting any execution right.
+    // A Job Object bounds child lifetime only. Filesystem and network isolation
+    // must be established before this implementation can return a command.
+    struct DisabledCommands;
+    impl Sandbox for DisabledCommands {
+        fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, SandboxError> {
+            Err(SandboxError::BwrapUnavailable {
+                detail: "Windows shell isolation is unavailable. Sandboxed commands are disabled."
+                    .into(),
+            })
+        }
+    }
+    Ok(Arc::new(DisabledCommands))
 }
 
 /// ADR 0021 の承認済みエスカレーション例外として非隔離経路を構築します。
@@ -61,13 +106,14 @@ impl Sandbox for ReviewedHostSandbox {
 }
 
 /// bwrap 検出を注入できる、テスト用の非公開シームです。
+#[cfg(unix)]
 fn compose_with(
     detect: impl FnOnce() -> Result<BwrapSandbox, SandboxError>,
 ) -> Result<Arc<dyn Sandbox>, SandboxError> {
     Ok(Arc::new(detect()?))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::{
         fs,

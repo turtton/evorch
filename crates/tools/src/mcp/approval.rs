@@ -15,16 +15,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     net::IpAddr,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+};
+#[cfg(unix)]
 use tempfile::NamedTempFile;
 use url::Url;
 
@@ -285,6 +290,18 @@ impl ApprovalLedger {
         let state = states.entry(dir.clone()).or_default().clone();
         Ok(Self { dir, state })
     }
+    #[cfg(windows)]
+    fn locked_file(&self) -> Result<File, McpErrorKind> {
+        let parent = self.dir.parent().ok_or(McpErrorKind::Configuration)?;
+        fs::create_dir_all(parent)
+            .and_then(|_| windows_security::ensure_private(&self.dir))
+            .map_err(|_| McpErrorKind::Unavailable)?;
+        let file = crate::windows::private_file(&self.dir.join(".mcp-approvals.lock"), true)
+            .map_err(|_| McpErrorKind::Unavailable)?;
+        file.lock().map_err(|_| McpErrorKind::Unavailable)?;
+        Ok(file)
+    }
+    #[cfg(unix)]
     fn locked_file(&self) -> Result<File, McpErrorKind> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
@@ -317,14 +334,20 @@ impl ApprovalLedger {
         Ok(file)
     }
     fn load(&self) -> Option<Ledger> {
-        let file = match secure_options().read(true).open(self.dir.join(LEDGER_FILE)) {
+        #[cfg(unix)]
+        let opened = secure_options().read(true).open(self.dir.join(LEDGER_FILE));
+        #[cfg(windows)]
+        let opened = crate::windows::private_file(&self.dir.join(LEDGER_FILE), false);
+        let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Some(Ledger::default());
             }
             Err(_) => return None,
         };
+        #[cfg(unix)]
         let metadata = file.metadata().ok()?;
+        #[cfg(unix)]
         if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
             return None;
         }
@@ -338,7 +361,12 @@ impl ApprovalLedger {
         serde_json::from_slice(&bytes).ok()
     }
     fn save(&self, ledger: &Ledger) -> Result<(), McpErrorKind> {
+        #[cfg(windows)]
+        let mut temp =
+            crate::windows::temporary(&self.dir).map_err(|_| McpErrorKind::Unavailable)?;
+        #[cfg(unix)]
         let mut temp = NamedTempFile::new_in(&self.dir).map_err(|_| McpErrorKind::Unavailable)?;
+        #[cfg(unix)]
         temp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|_| McpErrorKind::Unavailable)?;
@@ -351,13 +379,22 @@ impl ApprovalLedger {
         temp.as_file()
             .sync_all()
             .map_err(|_| McpErrorKind::Unavailable)?;
-        temp.persist(self.dir.join(LEDGER_FILE))
-            .map_err(|_| McpErrorKind::Unavailable)?;
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| McpErrorKind::Unavailable)
+        #[cfg(windows)]
+        {
+            crate::windows::publish(temp.path(), &self.dir.join(LEDGER_FILE), true)
+                .map_err(|_| McpErrorKind::Unavailable)
+        }
+        #[cfg(unix)]
+        {
+            temp.persist(self.dir.join(LEDGER_FILE))
+                .map_err(|_| McpErrorKind::Unavailable)?;
+            File::open(&self.dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|_| McpErrorKind::Unavailable)
+        }
     }
 }
+#[cfg(unix)]
 fn secure_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options

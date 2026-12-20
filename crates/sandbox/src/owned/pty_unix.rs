@@ -4,7 +4,11 @@ use crate::{
     ledger::{Admission, ChildEntry, ChildKind},
     process::ProcessGroup,
 };
-use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
+#[cfg(windows)]
+use std::os::windows::process::ExitStatusExt;
+use std::{io, process::ExitStatus};
 
 pub struct OwnedPtyMaster(Box<dyn portable_pty::MasterPty + Send>);
 impl OwnedPtyMaster {
@@ -93,7 +97,14 @@ impl OwnedPtyChild {
     }
 }
 fn status(value: portable_pty::ExitStatus) -> ExitStatus {
-    ExitStatus::from_raw((value.exit_code() as i32) << 8)
+    #[cfg(unix)]
+    {
+        ExitStatus::from_raw((value.exit_code() as i32) << 8)
+    }
+    #[cfg(windows)]
+    {
+        ExitStatus::from_raw(value.exit_code())
+    }
 }
 impl Drop for OwnedPtyChild {
     fn drop(&mut self) {

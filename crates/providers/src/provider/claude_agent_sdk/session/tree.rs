@@ -163,7 +163,13 @@ fn read_stat(pid: u32, strict: bool) -> Result<Option<ProcStat>, String> {
     parse_stat(pid, &text).map(Some)
 }
 
+#[cfg(windows)]
+fn foreign_owner(_pid: u32) -> Result<bool, String> {
+    Err("Linux process ownership cannot be verified on this platform".into())
+}
+
 /// Whether `/proc/<pid>` belongs to another user than this process.
+#[cfg(unix)]
 fn foreign_owner(pid: u32) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
     let own = std::fs::metadata("/proc/self")
@@ -1042,11 +1048,13 @@ mod tests {
     /// pipe whose only write end the fixture holds. Dropping the fixture (also while
     /// unwinding) closes that end and ends the leader through the `Child` that owns it; no
     /// process is ever signalled by number.
+    #[cfg(unix)]
     struct Fixture {
         leader: Option<std::process::Child>,
         gate: Option<std::io::PipeWriter>,
     }
 
+    #[cfg(unix)]
     impl Fixture {
         fn start() -> (Self, u32) {
             use std::{
@@ -1090,6 +1098,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Fixture {
         fn drop(&mut self) {
             self.gate = None;
@@ -1107,6 +1116,7 @@ mod tests {
         not(target_os = "linux"),
         ignore = "the Claude Agent SDK provider runs on Linux only"
     )]
+    #[cfg(unix)]
     async fn a_fixture_that_fails_while_its_descendant_lives_leaves_nothing_behind() {
         let (fixture, descendant) = Fixture::start();
         let leader = TreeWatch::identify(&LinuxProc, fixture.leader_pid()).unwrap();
@@ -1173,6 +1183,7 @@ mod tests {
         not(target_os = "linux"),
         ignore = "the Claude Agent SDK provider runs on Linux only"
     )]
+    #[cfg(unix)]
     async fn a_real_anonymous_descendant_outlives_its_leader_and_is_reported_until_it_exits() {
         let (mut fixture, descendant) = Fixture::start();
         let leader = TreeWatch::identify(&LinuxProc, fixture.leader_pid()).unwrap();

@@ -46,8 +46,8 @@
 #      internal one at any depth. Not guaranteed: an unused [patch] or
 #      [replace] target (not in the metadata, not in any build) and a git or
 #      registry copy of an internal crate (a separate package).
-#      Because those four are exempt, core-instance must reach no other workspace
-#      crate and core-launcher only core-instance, workbench-client and
+#      Because those four are exempt, core-instance may only reach the windows-security leaf workspace
+#      crate and core-launcher only that leaf, core-instance, workbench-client and
 #      workbench-protocol (checked once the crates exist).
 #   8. test-socket-dir (short temporary directories for Unix sockets in tests)
 #      is a leaf: it reaches no workspace crate and only dev edges point at it.
@@ -58,7 +58,7 @@
 #      workspace crate other than workbench-protocol (so never the host, the
 #      web adapter, the runtime or the storage), declares only the third-party
 #      dependencies and features of its explicit list (tokio sync/net/time,
-#      rustix process, uuid v4), and only workbench-host, workbench-web and
+#      rustix process, uuid v4, Windows pipe and token APIs), and only workbench-host, workbench-web and
 #      evorch-core depend on it. The dependency direction is host, web and the
 #      core binary -> authority -> protocol.
 #  10. The authority's fake verifier is the feature `test-support`. It may be
@@ -93,9 +93,9 @@ CLIENT_EXTERNAL_ALLOW="serde thiserror tokio tracing"
 WEB_EXTERNAL_ALLOW="axum futures-core http http-body-util hyper hyper-util serde serde_json thiserror tokio tokio-util"
 # The transport authority (rule 9, 10 and 11). It may use the protocol only.
 AUTH=workbench-authority
-AUTH_EXTERNAL_ALLOW="tokio rustix uuid"
+AUTH_EXTERNAL_ALLOW="tokio rustix uuid windows-sys"
 # Features of those third-party dependencies, as a JSON object (explicit, no wildcard).
-AUTH_EXTERNAL_FEATURES='{"tokio":["sync","net","time"],"rustix":["process"],"uuid":["v4"]}'
+AUTH_EXTERNAL_FEATURES='{"tokio":["sync","net","time"],"rustix":["process"],"uuid":["v4"],"windows-sys":["Win32_Foundation","Win32_Security","Win32_System_Pipes","Win32_System_Threading"]}'
 AUTH_DEPENDENTS="workbench-host workbench-web evorch-core"
 AUTH_FAKE_FEATURE=test-support
 AUTH_PEER_FN=verify_unix_peer
@@ -122,7 +122,7 @@ CORE_CRATES="${WORKBENCH_BOUNDARY_CORE_CRATES:-agents apply-patch browser browse
 
 # Dependency ratchet for the front-end crates (rule 7).
 RATCHET_CRATES="gui evorch"
-# core-instance (a leaf) and core-launcher (client launcher over core-instance,
+# core-instance (plus the Windows ACL leaf) and core-launcher (client launcher over core-instance,
 # workbench-client and workbench-protocol) are client-side crates added by PR 04;
 # listing them here keeps the ratchet independent of which PR merges first.
 RATCHET_FREE_TARGETS="workbench-client workbench-protocol core-instance core-launcher test-socket-dir"
@@ -618,17 +618,22 @@ workspace_dependency_violations >> "$violations"
 # they reach is checked here. They are new crates: the checks apply once a crate
 # exists in the workspace and are skipped before that.
 has_member() { awk -F'\t' -v c="$1" '$1 == "W" && $2 == c { found = 1 } END { exit !found }' "$work/edges.tsv"; }
+if has_member windows-security; then
+  closure_violations windows-security "" >> "$violations"
+fi
 if has_member core-instance; then
-  closure_violations core-instance "" >> "$violations"
+  closure_violations core-instance "windows-security" >> "$violations"
 fi
 if has_member core-launcher; then
-  closure_violations core-launcher "core-instance $CLIENT $PROTOCOL $TEST_LEAF" >> "$violations"
+  closure_violations core-launcher "windows-security core-instance $CLIENT $PROTOCOL $TEST_LEAF" >> "$violations"
 fi
-# The two crates the GUI alone may use (rule 7) reach no workspace crate, so the edge from the GUI
+# Only renderer IPC may reach the leaf Windows ACL helpers, so the edge from the GUI
 # cannot carry a core, CEF or host crate with it.
 for crate in $GUI_ONLY_FREE_TARGETS $GUI_LINUX_ONLY_TARGET; do
   if has_member "$crate"; then
-    closure_violations "$crate" "" >> "$violations"
+    allowed_leaf=""
+    if [[ "$crate" == renderer-ipc ]]; then allowed_leaf="windows-security"; fi
+    closure_violations "$crate" "$allowed_leaf" >> "$violations"
   fi
 done
 

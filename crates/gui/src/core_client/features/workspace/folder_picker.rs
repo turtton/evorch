@@ -23,7 +23,7 @@ impl FolderPicker for PortalPicker {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 fn choose_folder() -> Option<PathBuf> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -50,6 +50,13 @@ fn choose_folder() -> Option<PathBuf> {
         let uri = response.uris().first()?;
         url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
     })
+}
+
+#[cfg(windows)]
+fn choose_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Select folder")
+        .pick_folder()
 }
 
 /// A browser has no portal to ask: the dialog takes the path as typed.

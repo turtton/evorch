@@ -161,6 +161,10 @@ impl ThreadStartState {
                     .path
                     .split('/')
                     .all(|part| !part.is_empty() && part != "." && part != "..");
+            // Git uses slash separators on every host. A backslash on Windows
+            // introduces a second path grammar, and ':' can select a drive or NTFS stream.
+            #[cfg(windows)]
+            let inside = inside && !entry.path.contains(['\\', ':']);
             if !inside || !paths.insert(entry.path.as_str()) {
                 return Err(crate::StorageError::Serialization(format!(
                     "invalid thread start untracked path {:?}",

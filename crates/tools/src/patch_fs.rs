@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use apply_patch::{FileContents, PatchFs, Probe, TargetRole};
 use sandbox::PathAccess;
 use sandbox::pinned::{
-    ChildKind, ResolvedRegions, TargetKind, TargetSelection, create_temp_file, read_child_link,
-    remove_child_file, rename_child, stat_child,
+    ChildKind, ResolvedRegions, TargetKind, TargetSelection, create_temp_file, remove_child_file,
+    rename_child, stat_child,
 };
 
 use crate::file_scope::{
@@ -174,7 +174,14 @@ impl PatchFs for PinnedPatchFs {
             Err(error) => return Err(error),
         };
         Ok(match stat.kind {
-            ChildKind::Symlink => Probe::Link(read_child_link(held.parent(), held.name())?),
+            #[cfg(unix)]
+            ChildKind::Symlink => Probe::Link(sandbox::pinned::read_child_link(
+                held.parent(),
+                held.name(),
+            )?),
+            // The Windows pinned walk rejects all reparse points.
+            #[cfg(windows)]
+            ChildKind::Symlink => return Err(not_approved(entry)),
             ChildKind::Directory => Probe::Directory,
             ChildKind::File => Probe::File,
             ChildKind::Other => Probe::Other,

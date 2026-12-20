@@ -235,6 +235,10 @@ pub fn save_theme_preset(path: &Path, preset: ThemePreset) -> Result<(), Setting
 /// `$HOME/.config/evorch`.
 #[must_use]
 pub fn user_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(base).join("evorch").join("config"));
+    }
     config_dir_from(
         std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
@@ -337,7 +341,8 @@ fn include_paths(config_dir: &Path, main: &toml::Table) -> Result<Vec<PathBuf>, 
             return Err(format!("unsupported include entry: {entry}"));
         }
         let path = if let Some(rest) = entry.strip_prefix("~/") {
-            let home = std::env::var_os("HOME").ok_or("include uses ~/ but HOME is not set")?;
+            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .ok_or("include uses ~/ but HOME is not set")?;
             PathBuf::from(home).join(rest)
         } else if entry.starts_with('~') {
             return Err(format!("unsupported include entry: {entry}"));

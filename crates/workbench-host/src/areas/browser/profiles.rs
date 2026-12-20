@@ -1,11 +1,14 @@
 //! Private generation profiles. Unknown launching directories are never reused.
 //! Once processes/workers are reclaimed, an atomic rename transfers ownership to
 //! the persistent .reclaim-<uuid> queue, independently of all internal markers.
-use rustix::fs::{FlockOperation, flock};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+
 use std::{
     fs::{self, File, OpenOptions},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 type Remover = fn(&Path) -> io::Result<()>;
@@ -25,6 +28,11 @@ const MAX_RECLAIMS: usize = 8;
 fn remove_tree(path: &Path) -> io::Result<()> {
     fs::remove_dir_all(path)
 }
+#[cfg(windows)]
+fn private_dir(path: &Path) -> io::Result<()> {
+    windows_security::ensure_private(path)
+}
+#[cfg(unix)]
 fn private_dir(path: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
@@ -48,13 +56,24 @@ impl Profile {
         collect_with(root, remove)?;
         let path = root.join(uuid::Uuid::new_v4().to_string());
         private_dir(&path)?;
+        #[cfg(windows)]
+        let lease = {
+            use windows_sys::Win32::Storage::FileSystem::*;
+            windows_security::create_file(
+                &path.join("owner.lock"),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                CREATE_NEW,
+            )?
+        };
+        #[cfg(unix)]
         let lease = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path.join("owner.lock"))?;
-        flock(&lease, FlockOperation::LockShared)?;
+        lease.lock_shared()?;
         fs::write(path.join("marker"), MARKER)?;
         Ok(Self {
             path,
@@ -109,7 +128,24 @@ fn quarantine(path: &mut PathBuf) -> io::Result<bool> {
                     "renderer reclamation entry already exists",
                 ));
             }
-            match fs::rename(&*path, &queued) {
+            #[cfg(windows)]
+            let transfer = {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+                };
+                let from: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+                let to: Vec<_> = queued.as_os_str().encode_wide().chain([0]).collect();
+                // SAFETY: both terminated names remain available through this call.
+                if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            };
+            #[cfg(unix)]
+            let transfer = fs::rename(&*path, &queued);
+            match transfer {
                 Ok(()) => *path = queued,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err(e),
@@ -117,6 +153,7 @@ fn quarantine(path: &mut PathBuf) -> io::Result<bool> {
         }
         // Persist the transfer BEFORE deleting marker/owner.lock. The queue
         // entry itself disappears only after the whole directory is removed.
+        #[cfg(unix)]
         File::open(root)?.sync_all()?;
         Ok(true)
     })();
@@ -135,14 +172,18 @@ fn remove_queued(path: &Path, remove: Remover) -> io::Result<()> {
         if !metadata.is_dir() {
             return Err(io::Error::other("invalid renderer reclamation record"));
         }
+        #[cfg(unix)]
         let root = path.parent().expect("reclamation root");
+        #[cfg(unix)]
         File::open(root)?.sync_all()?;
         match remove(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        File::open(root)?.sync_all()
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
+        Ok(())
     })();
     if let Err(error) = &result {
         tracing::warn!(profile = %path.display(), %error, "renderer profile deletion failed; queued for retry");
@@ -184,17 +225,18 @@ fn collect_with(root: &Path, remove: Remover) -> io::Result<()> {
         {
             continue;
         }
-        let Ok(lease) = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(path.join("owner.lock"))
-        else {
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        #[cfg(windows)]
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        let Ok(lease) = options.read(true).write(true).open(path.join("owner.lock")) else {
             continue;
         };
+        #[cfg(windows)]
+        windows_security::validate_private_file(&lease)?;
         // A helper's shared lease protects it even after abrupt core death.
-        if flock(&lease, FlockOperation::NonBlockingLockExclusive).is_ok() && quarantine(&mut path)?
-        {
+        if lease.try_lock().is_ok() && quarantine(&mut path)? {
             let _ = remove_queued(&path, remove);
         }
     }

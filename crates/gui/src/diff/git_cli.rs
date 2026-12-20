@@ -14,6 +14,12 @@ pub struct GitCliDiffSource;
 impl DiffSource for GitCliDiffSource {
     fn fetch(&self, req: &DiffRequest) -> Result<String, DiffError> {
         let mut command = Command::new("git");
+        // Automatic refresh must not flash a console in front of the desktop.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
         command
             .arg("-C")
             .arg(&req.repo_root)

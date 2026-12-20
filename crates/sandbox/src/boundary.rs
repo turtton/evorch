@@ -42,6 +42,14 @@ pub struct RegionIdentity {
 }
 
 impl RegionIdentity {
+    #[cfg(windows)]
+    pub(crate) fn matches_file(&self, file: &std::fs::File) -> std::io::Result<bool> {
+        if self.private {
+            windows_security::verify_private(file)?;
+        }
+        Ok(file.metadata()?.is_dir()
+            && (self.device, self.inode) == windows_security::identity(file)?)
+    }
     /// Whether `metadata`, taken from the opened root, is the pinned directory.
     /// A private directory must also still belong to this user with mode 0700.
     #[cfg(unix)]
@@ -120,9 +128,7 @@ pub struct CacheMount {
 pub struct ThreadReadDirectory {
     path: PathBuf,
     private: bool,
-    #[cfg(unix)]
     device: u64,
-    #[cfg(unix)]
     inode: u64,
 }
 
@@ -137,8 +143,22 @@ impl ThreadReadDirectory {
         }
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        let (device, inode) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::*;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)?;
+            windows_security::identity(&file)?
+        };
         Ok(Self {
             path,
+            #[cfg(windows)]
+            device,
+            #[cfg(windows)]
+            inode,
             private: false,
             #[cfg(unix)]
             device: metadata.dev(),
@@ -152,7 +172,6 @@ impl ThreadReadDirectory {
     }
 
     /// The identity an opened root of this directory must still have.
-    #[cfg(unix)]
     pub(crate) fn identity(&self) -> RegionIdentity {
         RegionIdentity {
             device: self.device,
@@ -177,6 +196,8 @@ impl ThreadReadDirectory {
                 ));
             }
         }
+        #[cfg(windows)]
+        let _pin = windows_security::open_private(path)?;
         let mut identity = Self::capture(path)?;
         identity.private = true;
         Ok(identity)
@@ -376,7 +397,7 @@ fn tool_home(variable: &str, default: &str) -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(default)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod home_tests;
 
 #[cfg(test)]

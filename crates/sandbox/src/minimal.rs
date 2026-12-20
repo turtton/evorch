@@ -43,6 +43,7 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Where a loader may live: files here are installed by the system or are content-addressed.
 const SYSTEM_DIRECTORIES: [&str; 5] = ["/usr", "/lib", "/lib64", "/bin", "/sbin"];
 const NIX_ROOT: &str = "/nix";
+#[cfg(unix)]
 const NIX_STORE: &str = "/nix/store";
 
 /// See the [module documentation](self).
@@ -326,6 +327,12 @@ fn discovery_argv(loader: &Path, executable: &Path) -> Vec<String> {
 /// directory and root-owned, or a Nix store path, and not writable by group or
 /// others along the whole path. Anything else (a loader inside a workspace, say) is
 /// refused before it is executed.
+#[cfg(windows)]
+fn trusted_loader(_: &Path) -> Result<PathBuf, String> {
+    Err("ELF loaders require Unix".into())
+}
+
+#[cfg(unix)]
 fn trusted_loader(interpreter: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
     let resolved = interpreter
@@ -366,6 +373,7 @@ fn trusted_loader(interpreter: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+#[cfg(unix)]
 fn refused(loader: &Path, reason: &str) -> String {
     format!(
         "{} is not a trusted loader ({reason}); refusing to run it to list libraries",
@@ -377,7 +385,7 @@ fn refused(loader: &Path, reason: &str) -> String {
 /// when it exceeds `timeout` or writes more than `cap` bytes, and returns what it
 /// wrote to stdout. A command that ends successfully and stays within both limits
 /// is the only success.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_bounded(
     command: WrappedCommand,
     timeout: Duration,
@@ -508,7 +516,7 @@ fn elf_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

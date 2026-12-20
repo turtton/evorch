@@ -95,7 +95,7 @@ pub mod maintenance;
 pub mod mcp;
 pub mod memory;
 pub mod pull_requests;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 pub mod restart;
 pub mod settings;
 pub mod workspace;
@@ -571,7 +571,7 @@ pub trait Feature: Send {
         Vec::new()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(unix)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     /// The planned restart this feature knows the core is performing, from the
     /// core's own evidence only; `epoch` is the core the connection was to.
@@ -751,7 +751,7 @@ impl Default for Features {
                 Box::<artifacts::ArtifactsFeature>::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 Box::<browser::BrowserFeature>::default(),
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(unix)]
                 Box::<restart::RestartFeature>::default(),
             ],
         }
@@ -1003,7 +1003,7 @@ impl Features {
 
     /// The planned restart to wait for when the connection ends (see
     /// [`Feature::planned_restart`]).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(unix)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn planned_restart(
         &self,
@@ -1041,7 +1041,7 @@ impl Features {
 
     /// A person asked for a page in the system's default app. The words of why not when it
     /// cannot be taken up now.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(unix)]
     pub fn request_external(
         &mut self,
         open: super::transcript::artifacts::OpenArtifact,
@@ -1058,7 +1058,7 @@ impl Features {
     }
 
     /// The next note of the default-app requests for the status line, and whether more wait.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(unix)]
     pub fn take_external_notice(&mut self) -> Option<(String, bool)> {
         self.browser_mut()?.take_external_notice()
     }
@@ -2114,6 +2114,7 @@ impl<'a> DockPass<'a> {
                 if let Some(wait) = browser.drive_inline(&mut ctx) {
                     ui.ctx().request_repaint_after(wait);
                 }
+                #[cfg(unix)]
                 browser.drive_external(&mut ctx);
             }
         }

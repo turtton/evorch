@@ -478,6 +478,7 @@ impl DatabaseSnapshot {
     const SIDECARS: [&str; 2] = ["-wal", "-journal"];
 
     fn copy(run_dir: &output::PinnedDir) -> std::io::Result<Option<Self>> {
+        #[cfg(unix)]
         use std::os::unix::fs::DirBuilderExt as _;
         let Some(mut source) = run_dir.open_regular(output::DATABASE_FILE)? else {
             return Ok(None);
@@ -486,7 +487,15 @@ impl DatabaseSnapshot {
         getrandom::fill(&mut random).map_err(|error| std::io::Error::other(error.to_string()))?;
         let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let dir = std::env::temp_dir().join(format!("evorch-report-{name}"));
+        #[cfg(unix)]
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        #[cfg(windows)]
+        {
+            if dir.try_exists()? {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            windows_security::ensure_private(&dir)?;
+        }
         let snapshot = Self { dir };
         let mut target = std::fs::File::create_new(snapshot.database())?;
         std::io::copy(&mut source, &mut target)?;

@@ -14,8 +14,8 @@ use super::diff::{self, DiffSummary};
 use super::record::ProcessState;
 use super::transcript::{self, TranscriptCursor, TranscriptLimits, TranscriptPage};
 use super::{
-    DATABASE_JOURNAL, DATABASE_SHM, DATABASE_WAL, EvaluationInspector, RUNS_DIR, open_member_dir,
-    pinned_path,
+    DATABASE_JOURNAL, DATABASE_SHM, DATABASE_WAL, EvaluationInspector, RUNS_DIR, open_immutable,
+    open_member_dir,
 };
 use crate::output::{self, Outcome};
 use crate::report::{Report, RunSummary};
@@ -269,8 +269,7 @@ impl EvaluationInspector {
         artifact::sync_point("opened_trial_database", &path);
         let opened = match (writer, wal_content, wal_there && shm_there) {
             (Writer::Gone, false, _) => {
-                storage::Database::open_read_only_immutable(&pinned_path(&file))
-                    .map(|db| (db, OpenMode::Immutable, Some(file)))
+                open_immutable(&file, &path).map(|db| (db, OpenMode::Immutable, Some(file)))
             }
             (Writer::Gone, true, true) | (Writer::Unknown, _, true) => {
                 storage::Database::open_live_read_only(&dir.pinned_child(output::DATABASE_FILE))

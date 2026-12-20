@@ -22,11 +22,45 @@
 use super::store::{ProfileNames, SaveError, revision_of};
 use crate::areas::ProjectModelsHook;
 use config::{DEFAULT_ROLE_PROFILE, is_valid_role_profile_name};
+#[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
+#[cfg(unix)]
 use rustix::io::Errno;
+#[cfg(windows)]
+use std::fs::File as OwnedFd;
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use windows_security::relative;
+#[cfg(windows)]
+type BorrowedFd<'a> = &'a OwnedFd;
+#[cfg(windows)]
+fn borrow(dir: &OwnedFd) -> BorrowedFd<'_> {
+    dir
+}
+#[cfg(unix)]
+fn borrow(dir: &OwnedFd) -> BorrowedFd<'_> {
+    dir.as_fd()
+}
+
+#[cfg(windows)]
+fn open_root(path: &Path) -> Result<OwnedFd, SaveError> {
+    relative::open_root(path).map_err(|_| unreadable())
+}
+#[cfg(windows)]
+fn open_below(parent: BorrowedFd<'_>, name: &str) -> Result<Option<OwnedFd>, SaveError> {
+    match relative::open_directory(parent, Path::new(name)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(unreadable()),
+    }
+}
+#[cfg(windows)]
+fn same_entry(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
+    matches!((windows_security::identity(a),windows_security::identity(b)),(Ok(a),Ok(b)) if a==b)
+}
 use workbench_protocol::namespaces::settings::{
     MAX_PROFILE_PROBLEM_BYTES, ProjectRoleProfileView, SettingsRevision,
 };
@@ -53,11 +87,13 @@ fn config_components() -> (Vec<String>, String) {
     (names, file)
 }
 
+#[cfg(unix)]
 fn open_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
 /// One directory below `parent`, never through a link. `None` when it does not exist.
+#[cfg(unix)]
 fn open_below(parent: BorrowedFd<'_>, name: &str) -> Result<Option<OwnedFd>, SaveError> {
     match rustix::fs::openat(parent, name, open_flags(), Mode::empty()) {
         Ok(fd) => Ok(Some(fd)),
@@ -76,6 +112,7 @@ fn open_below(parent: BorrowedFd<'_>, name: &str) -> Result<Option<OwnedFd>, Sav
 /// a link. `registered` is the path the project was registered with (registration stored it
 /// canonical): it is never resolved again, so a root, or an ancestor of it, that has become a
 /// link is refused instead of being followed to a place that was never registered.
+#[cfg(unix)]
 fn open_root(registered: &Path) -> Result<OwnedFd, SaveError> {
     use std::path::Component;
     let unreadable = || SaveError::Io("the project directory could not be read".into());
@@ -111,6 +148,7 @@ fn open_root(registered: &Path) -> Result<OwnedFd, SaveError> {
 }
 
 /// Whether two handles are the same directory.
+#[cfg(unix)]
 fn same_entry(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
     match (rustix::fs::fstat(a), rustix::fs::fstat(b)) {
         (Ok(a), Ok(b)) => a.st_dev == b.st_dev && a.st_ino == b.st_ino,
@@ -123,12 +161,12 @@ fn same_entry(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
 /// a link now, another directory, even one with the same text) is a conflict.
 fn still_there(registered: &Path, root: &OwnedFd, dir: Option<&OwnedFd>) -> Result<(), SaveError> {
     let fresh = open_root(registered).map_err(|_| SaveError::Stale)?;
-    if !same_entry(fresh.as_fd(), root.as_fd()) {
+    if !same_entry(borrow(&fresh), borrow(root)) {
         return Err(SaveError::Stale);
     }
     if let Some(held) = dir {
         match open_config_dir(&fresh) {
-            Ok(Some(now)) if same_entry(now.as_fd(), held.as_fd()) => {}
+            Ok(Some(now)) if same_entry(borrow(&now), borrow(held)) => {}
             _ => return Err(SaveError::Stale),
         }
     }
@@ -155,7 +193,7 @@ fn open_config_dir(root: &OwnedFd) -> Result<Option<OwnedFd>, SaveError> {
     let (directories, _) = config_components();
     let mut current: Option<OwnedFd> = None;
     for name in &directories {
-        let parent = current.as_ref().map_or_else(|| root.as_fd(), AsFd::as_fd);
+        let parent = borrow(current.as_ref().unwrap_or(root));
         match open_below(parent, name)? {
             Some(next) => current = Some(next),
             None => return Ok(None),
@@ -169,10 +207,17 @@ fn open_or_create_config_dir(root: &OwnedFd) -> Result<OwnedFd, SaveError> {
     let (directories, _) = config_components();
     let mut current: Option<OwnedFd> = None;
     for name in &directories {
-        let parent = current.as_ref().map_or_else(|| root.as_fd(), AsFd::as_fd);
+        let parent = borrow(current.as_ref().unwrap_or(root));
         let next = match open_below(parent, name)? {
             Some(next) => next,
             None => {
+                #[cfg(windows)]
+                match relative::create_directory(parent, Path::new(name)) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(unreadable()),
+                }
+                #[cfg(unix)]
                 match rustix::fs::mkdirat(parent, name.as_str(), Mode::from_raw_mode(0o755)) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(_) => {
@@ -199,28 +244,38 @@ fn read_file(dir: Option<BorrowedFd<'_>>, file: &str) -> Result<Option<Vec<u8>>,
     let Some(dir) = dir else {
         return Ok(None);
     };
-    let opened = rustix::fs::openat(
-        dir,
-        file,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    );
-    let fd = match opened {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(Errno::LOOP) => {
-            return Err(invalid(
-                "the project's config.toml is a link; it must be a plain file",
-            ));
-        }
+    #[cfg(windows)]
+    let handle = match relative::open_file(dir, Path::new(file)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(unreadable()),
     };
-    let status = rustix::fs::fstat(&fd).map_err(|_| unreadable())?;
-    if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile {
-        return Err(invalid("the project's config.toml is not a plain file"));
-    }
+    #[cfg(unix)]
+    let handle = {
+        let opened = rustix::fs::openat(
+            dir,
+            file,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        );
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => {
+                return Err(invalid(
+                    "the project's config.toml is a link; it must be a plain file",
+                ));
+            }
+            Err(_) => return Err(unreadable()),
+        };
+        let status = rustix::fs::fstat(&fd).map_err(|_| unreadable())?;
+        if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile {
+            return Err(invalid("the project's config.toml is not a plain file"));
+        }
+        std::fs::File::from(fd)
+    };
     let mut bytes = Vec::new();
-    std::fs::File::from(fd)
+    handle
         .take(MAX_PROJECT_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| unreadable())?;
@@ -259,7 +314,7 @@ pub(super) fn view(
     }
     let root = open_root(root).ok()?;
     let dir = open_config_dir(&root).ok()?;
-    let bytes = read_file(dir.as_ref().map(AsFd::as_fd), &config_components().1).ok()?;
+    let bytes = read_file(dir.as_ref().map(borrow), &config_components().1).ok()?;
     let revision = revision_of(bytes.as_deref().unwrap_or_default());
     let text = String::from_utf8(bytes.unwrap_or_default()).ok()?;
     let defined = |name: &str| known.names.iter().any(|known| known == name);
@@ -311,7 +366,7 @@ pub(super) fn save(
     let root = open_root(registered)?;
     let (_, file) = config_components();
     let dir = open_config_dir(&root)?;
-    let before = read_file(dir.as_ref().map(AsFd::as_fd), &file)?;
+    let before = read_file(dir.as_ref().map(borrow), &file)?;
     let current = revision_of(before.as_deref().unwrap_or_default());
     if &current != expected {
         return Err(SaveError::Stale);
@@ -385,7 +440,7 @@ fn commit(
     original: Option<&[u8]>,
     prepared: impl FnOnce(),
 ) -> Result<(), SaveError> {
-    let dir = held.as_fd();
+    let dir = borrow(held);
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temporary = format!(
         ".{file}.{}.{}.tmp",
@@ -395,6 +450,9 @@ fn commit(
     fn io<E>(_: E) -> SaveError {
         SaveError::Io("the project's configuration file could not be written".into())
     }
+    #[cfg(windows)]
+    let mut handle = relative::create_new(dir, Path::new(&temporary)).map_err(io)?;
+    #[cfg(unix)]
     let fd = rustix::fs::openat(
         dir,
         temporary.as_str(),
@@ -403,21 +461,33 @@ fn commit(
     )
     .map_err(io)?;
     let discard = |error| {
+        #[cfg(windows)]
+        let _ = relative::remove(dir, Path::new(&temporary));
+        #[cfg(unix)]
         let _ = rustix::fs::unlinkat(dir, temporary.as_str(), AtFlags::empty());
         error
     };
+    #[cfg(unix)]
     let mut handle = std::fs::File::from(fd);
-    handle
+    let written = handle
         .write_all(text.as_bytes())
-        .and_then(|()| handle.sync_all())
-        .map_err(|error| discard(io(error)))?;
+        .and_then(|()| handle.sync_all());
     drop(handle);
+    written.map_err(|error| discard(io(error)))?;
     prepared();
     still_there(registered, root, Some(held)).map_err(discard)?;
     let now = read_file(Some(dir), file).map_err(discard)?;
     if now.as_deref() != original {
         return Err(discard(SaveError::Stale));
     }
+    #[cfg(windows)]
+    let renamed = relative::rename_with(
+        dir,
+        Path::new(&temporary),
+        Path::new(file),
+        original.is_some(),
+    );
+    #[cfg(unix)]
     let renamed = match original {
         // A file that was absent is not replaced by one somebody created meanwhile.
         None => {
@@ -427,7 +497,10 @@ fn commit(
     };
     match renamed {
         Ok(()) => Ok(()),
+        #[cfg(unix)]
         Err(Errno::EXIST) => Err(discard(SaveError::Stale)),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(discard(SaveError::Stale)),
         Err(error) => Err(discard(io(error))),
     }
 }

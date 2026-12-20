@@ -78,6 +78,14 @@ mod tests {
 
     #[test]
     fn cold_boot_proof_retains_the_real_lifetime_lock() {
+        // A concurrent test's child can retain a forked launch FD until exec.
+        crate::run_isolated_test(
+            "cold_boot_proof::tests::cold_boot_proof_retains_the_real_lifetime_lock",
+            check_cold_boot_proof_lifetime,
+        );
+    }
+
+    fn check_cold_boot_proof_lifetime() {
         let temp = tempfile::tempdir().unwrap();
         let config = ConfigIdentity::new(&temp.path().join("config")).unwrap();
         let launch = LaunchGuard::acquire(&config).unwrap();

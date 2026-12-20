@@ -19,7 +19,7 @@ mod find;
 mod follow_end;
 mod reminders;
 mod reread;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 pub mod restart;
 mod side_panes;
 mod tab_close;
@@ -37,9 +37,9 @@ pub mod live_compaction;
 // The local panes are shown when the browser screen is connected (plan v3 C4).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod local;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod local_preview;
-#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[cfg(all(not(target_os = "linux"), unix))]
 #[path = "local_preview_unsupported.rs"]
 mod local_preview;
 pub mod notifications;
@@ -61,7 +61,7 @@ mod transcript;
 #[cfg(feature = "test-support")]
 pub use transcript::read_image::image_path as read_image_path;
 pub mod transcript_shell_output;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 pub mod update;
 pub mod web_shell;
 use features::{FeatureFrame, FeatureView, Navigation, Selection};
@@ -121,7 +121,7 @@ enum TranscriptCut {
 pub struct Shared {
     clean_stop: clean_stop::Panel,
     /// The Update tab and the update it runs (see `update`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(unix)]
     pub update: update::UpdateState,
     pub cache: cache::Cache,
     /// The last displayable cut, owned separately while a replacement transcript loads.
@@ -593,6 +593,11 @@ pub fn run_after_update(
     title: String,
     handoff: Option<(i32, u32)>,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    if handoff.is_some() {
+        return Err("Update handoff requires Unix".into());
+    }
+    #[cfg(unix)]
     let handoff = handoff
         .map(|(fd, pid)| update::handoff::Expect::from_fd(fd, pid))
         .transpose()
@@ -627,12 +632,6 @@ pub fn run_after_update(
                 launch: launch_progress::LaunchProgress::starting(),
                 ..Shared::default()
             }));
-            let reporting = handoff.is_some();
-            shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .update
-                .handoff = handoff;
             if let Some(browser) = shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -645,15 +644,25 @@ pub fn run_after_update(
                     std::sync::Arc::new(move || ctx.request_repaint()),
                 );
             }
-            shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .update
-                .notice = update::notice_view::NoticeState::load(&config_dir);
-            let (tx, rx) = tokio::sync::mpsc::channel(64);
-            if reporting {
-                runtime.spawn(update::handoff::drive(shared.clone()));
+            #[cfg(unix)]
+            {
+                let reporting = handoff.is_some();
+                shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .update
+                    .handoff = handoff;
+                shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .update
+                    .notice = update::notice_view::NoticeState::load(&config_dir);
+
+                if reporting {
+                    runtime.spawn(update::handoff::drive(shared.clone()));
+                }
             }
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
             let task = runtime.spawn(connection::serve(
                 launcher,
                 rx,
@@ -1128,7 +1137,7 @@ impl CoreClientScreen {
                 Err(error) => shared.status = error,
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(unix)]
         {
             let mut shared = self
                 .shared
@@ -1145,15 +1154,18 @@ impl Drop for CoreClientApp {
     fn drop(&mut self) {
         // First: nothing more is started for an update, and a core it started that has not
         // answered is ended, whatever the actor and the update task are doing.
-        let slot = self
-            .screen
-            .shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .update
-            .slot
-            .clone();
-        slot.close();
+        #[cfg(unix)]
+        {
+            let slot = self
+                .screen
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update
+                .slot
+                .clone();
+            slot.close();
+        }
         let actions = self.screen.actions.clone();
         let preview = self
             .screen
@@ -1192,7 +1204,7 @@ fn open_in_default_app(
     open: transcript::artifacts::OpenArtifact,
     window: &egui::Context,
 ) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(unix)]
     {
         let (connected, capabilities) = (shared.connected, shared.capabilities.clone());
         if let Err(why) = shared
@@ -1202,13 +1214,13 @@ fn open_in_default_app(
             shared.status = why;
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(unix))]
     let _ = (shared, open, window);
 }
 
 /// Says in the status line what became of the pages asked for in the default app: one note a
 /// pass, so each is seen, and another pass is asked for while more wait.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 fn say_external_notices(shared: &mut Shared, window: &egui::Context) {
     if let Some((note, more)) = shared.features.take_external_notice() {
         shared.status = note;
@@ -1823,7 +1835,7 @@ impl eframe::App for CoreClientApp {
     }
 
     /// As the window closes, before the connection is shut down.
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, #[cfg(windows)] _gl: Option<&eframe::glow::Context>) {
         // The clipboard worker holds the window's display, which closes with it.
         self.screen.conversation.attachment_io.shutdown_clipboard();
         self.screen.save_state();
@@ -1894,7 +1906,7 @@ impl CoreClientScreen {
             self.conversation
                 .flush_web_composer(ui.ctx(), &mut shared.drafts);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(unix)]
         if shared
             .update
             .handoff
@@ -1926,7 +1938,7 @@ impl CoreClientScreen {
         }
         let selection_at_start = (self.project.clone(), self.selected.clone());
         // Over the window even while no core is connected: it is about builds, not the core.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(unix)]
         if let Some(notice) = &mut shared.update.notice {
             notice.show_banner(ui);
         }
@@ -2326,9 +2338,9 @@ impl CoreClientScreen {
             if !minimized {
                 let available = pass.is_available(features::FeatureId::Restart);
                 let restart_busy = pass.restart_in_flight();
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(unix)]
                 let update_busy = s.update.busy();
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(not(unix))]
                 let update_busy = false;
                 s.clean_stop.show_modal(
                     ui.ctx(),
@@ -2341,7 +2353,7 @@ impl CoreClientScreen {
                     available,
                     s.projection,
                     &self.actions,
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(unix)]
                     &mut s.update,
                     |ui, max_height| {
                         pass.render_modal_section(features::FeatureId::Restart, ui, max_height)

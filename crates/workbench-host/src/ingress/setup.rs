@@ -523,7 +523,9 @@ impl<'a> Targets<'a> {
                         | "coordinator_run"
                         | "root"
                             if key != "root"
-                                || val.as_str().is_some_and(|v| !v.starts_with('/')) =>
+                                || val.as_str().is_some_and(|v| {
+                                    !v.starts_with('/') && !std::path::Path::new(v).is_absolute()
+                                }) =>
                         {
                             Some(&mut self.runs)
                         }

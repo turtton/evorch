@@ -5,9 +5,9 @@ from an Orchestrator that delegates to subagents and lanes, and shows what each 
 
 ## Getting Started
 
-For the native Windows x64 preview, see [Windows setup and limitations](windows/README.md).
+For native Windows x64 builds, see [Windows setup and limitations](windows/README.md).
 
-Requirements: x86_64 Linux with [Nix](https://nixos.org/) (flakes enabled).
+On x86_64 Linux, install [Nix](https://nixos.org/) (flakes enabled).
 
 ### 1. Start evorch
 

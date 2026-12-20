@@ -75,6 +75,7 @@
         "workbench-host",
         "workbench-protocol",
         "workbench-web",
+        "windows-security",
         "process-guard"
       ],
       "features": [

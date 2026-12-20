@@ -8,8 +8,10 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -360,7 +362,13 @@ fn local_path(base: &Path, url: &str) -> PathBuf {
             b".." => {
                 resolved.pop();
             }
+            #[cfg(unix)]
             name => resolved.push(OsStr::from_bytes(name)),
+            #[cfg(windows)]
+            name => match std::str::from_utf8(name) {
+                Ok(segment) if !segment.contains([':', '\\', '\0']) => resolved.push(segment),
+                _ => return PathBuf::new(),
+            },
         }
     }
     resolved

@@ -17,13 +17,10 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::io::BufRead;
-#[cfg(test)]
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::time::Duration;
-#[cfg(test)]
-use workbench_protocol::namespaces::execution::invocation::InvocationRole;
 
 use async_trait::async_trait;
 use workbench_client::{ClientError, WorkbenchClient};
@@ -42,8 +39,8 @@ use workbench_protocol::{
         execution::{
             ExecutionResult,
             invocation::{
-                EndInvocation, EndReason, GetInvocation, InvocationOwnership, InvocationState,
-                InvocationView, StartInvocation,
+                EndInvocation, EndReason, GetInvocation, InvocationOwnership, InvocationRole,
+                InvocationState, InvocationView, StartInvocation,
             },
         },
     },
@@ -54,9 +51,7 @@ use workbench_protocol::{
 
 use crate::cli::core_client::{self, CliError, Step, exit};
 
-#[path = "run_args.rs"]
-mod args;
-pub use args::{RunArgs, USAGE, parse_args};
+pub const USAGE: &str = "usage: evorch run --project <dir> --role <worker|orchestrator|explorer|reviewer|web_researcher|planner|advisor> --prompt <text> [--thread <id>] [--no-wait] [--user-config <dir>]";
 
 /// How long the invocation goes without being read when no event came: the
 /// events wake the command up, they are not the only way it learns the outcome.
@@ -69,6 +64,89 @@ const END_TIMEOUT: Duration = Duration::from_secs(10);
 /// be approved. A larger one is read on a screen; the terminal cannot approve it.
 const TERMINAL_INPUT_LIMIT: u64 = 256 * 1024;
 const INPUT_CHUNK: u32 = 32 * 1024;
+
+/// `evorch run`, as typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunArgs {
+    pub project_root: PathBuf,
+    pub role: InvocationRole,
+    pub prompt: String,
+    pub user_config_dir: Option<PathBuf>,
+    /// Continue this thread instead of starting a new one.
+    pub thread: Option<ThreadId>,
+    /// Do not wait for an answer: a run that needs one ends the command (exit 3).
+    pub no_wait: bool,
+}
+
+fn parse_role(text: &str) -> Option<InvocationRole> {
+    match text.to_ascii_lowercase().as_str() {
+        "orchestrator" => Some(InvocationRole::Orchestrator),
+        "explorer" => Some(InvocationRole::Explorer),
+        "worker" => Some(InvocationRole::Worker),
+        "reviewer" => Some(InvocationRole::Reviewer),
+        "web_researcher" | "webresearcher" => Some(InvocationRole::WebResearcher),
+        "planner" => Some(InvocationRole::Planner),
+        "advisor" => Some(InvocationRole::Advisor),
+        _ => None,
+    }
+}
+
+/// The command line after the program name; `run` comes first.
+///
+/// # Errors
+/// The text to print: the usage, or why an option is not accepted.
+pub fn parse_args(argv: impl Iterator<Item = String>) -> Result<RunArgs, String> {
+    let mut argv = argv;
+    if argv.next().as_deref() != Some("run") {
+        return Err(USAGE.into());
+    }
+    let (mut project, mut role, mut prompt) = (None, None, None);
+    let (mut user_config, mut thread, mut no_wait) = (None, None, false);
+    while let Some(flag) = argv.next() {
+        match flag.as_str() {
+            "--no-wait" => no_wait = true,
+            "--project" | "--role" | "--prompt" | "--user-config" | "--thread" => {
+                let value = argv.next().ok_or_else(|| USAGE.to_owned())?;
+                match flag.as_str() {
+                    "--project" => project = Some(value),
+                    "--role" => role = Some(value),
+                    "--prompt" => prompt = Some(value),
+                    "--user-config" => user_config = Some(value),
+                    _ => thread = Some(value),
+                }
+            }
+            "--db" => {
+                return Err(
+                    "--db is not accepted: the core owns the database (inspect it with `evorch inspect`)"
+                        .into(),
+                );
+            }
+            "--web-tools-enabled" | "--run-js-enabled" => {
+                return Err(format!(
+                    "{flag} is not accepted: the core owns the settings every client shares; change them in the settings"
+                ));
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let (Some(project), Some(role), Some(prompt)) = (project, role, prompt) else {
+        return Err(USAGE.into());
+    };
+    let role = parse_role(&role).ok_or_else(|| USAGE.to_owned())?;
+    let project_root = std::path::absolute(&project).map_err(|_| USAGE.to_owned())?;
+    let thread = thread
+        .map(ThreadId::new)
+        .transpose()
+        .map_err(|error| format!("--thread: {error}"))?;
+    Ok(RunArgs {
+        project_root,
+        role,
+        prompt,
+        user_config_dir: user_config.map(PathBuf::from),
+        thread,
+        no_wait,
+    })
+}
 
 /// How an invocation ended, as far as the command is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]

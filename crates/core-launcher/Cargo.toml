@@ -36,3 +36,7 @@ test-socket-dir = { path = "../test-socket-dir" }
 rustix = { version = "1", features = ["event"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "process", "test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-security = { path = "../windows-security" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_Security","Win32_Security_Authorization","Win32_Storage_FileSystem"] }

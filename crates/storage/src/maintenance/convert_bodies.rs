@@ -645,7 +645,7 @@ fn run(
         .saturating_add(analysis.events.estimated_growth_bytes);
     let basis = basis(&ro, path)?;
     let backup_directory = options.backup.as_deref().map_or(parent(path), parent);
-    let scratch_directory = space::scratch_directory();
+    let scratch_directory = space::scratch_directory()?;
     let needs = space::plan(
         &space::place(parent(path))?,
         &space::place(backup_directory)?,

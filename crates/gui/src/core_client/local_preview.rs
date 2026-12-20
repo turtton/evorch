@@ -3,12 +3,17 @@
 //! The Browser pane invalidates the scope on disconnect or selection change and
 //! discards its own textures then (or when a tab becomes unavailable).
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) mod fake;
 mod interrupt;
+#[cfg(target_os = "linux")]
 mod process;
+#[cfg(windows)]
+#[path = "local_preview/process_windows.rs"]
+mod process;
+#[cfg(target_os = "linux")]
 mod profile;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::{
@@ -240,6 +245,7 @@ impl LocalPreview {
     /// A window composed by an end-to-end test: the sealed bundle and renderer it names stand in
     /// for the installed ones. A product window uses [`Self::new`], which never reads a bundle
     /// from the environment.
+    #[cfg(target_os = "linux")]
     pub fn from_bundle(
         config_dir: PathBuf,
         wake: impl Fn() + Send + 'static,

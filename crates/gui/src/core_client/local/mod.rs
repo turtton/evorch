@@ -68,6 +68,15 @@ impl Default for LocalPanes {
 }
 
 impl LocalPanes {
+    /// Opt in to an interactive local shell when the user opens Terminal.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn desktop() -> Self {
+        Self::new(
+            Arc::new(GitCliDiffSource),
+            Some(Arc::new(crate::pty::ShellSpawner::from_env())),
+        )
+    }
+
     pub fn new(
         #[cfg(not(target_arch = "wasm32"))] diff_source: Arc<dyn DiffSource>,
         #[cfg(not(target_arch = "wasm32"))] spawner: Option<Arc<dyn TerminalSpawner>>,

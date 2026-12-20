@@ -11,10 +11,10 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
+use crate::file_scope::DirectoryHandle;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read as _;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use secret_guard::SecretRedactor;
@@ -289,7 +289,7 @@ impl Report {
 
 /// What the request names, opened and judged on its descriptor.
 enum Root {
-    Directory(OwnedFd),
+    Directory(DirectoryHandle),
     File(File),
 }
 
@@ -303,14 +303,9 @@ fn open_root(scope: &FileScope, path: &Path) -> Result<Root, ToolError> {
             (opened.kind(), opened.into_fd())
         }
         None => {
-            let flags = rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NONBLOCK;
-            let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
-                .map_err(|errno| path_error(path, &std::io::Error::from(errno)))?;
-            let metadata = File::from(fd.try_clone().map_err(io_error)?)
-                .metadata()
+            let file = crate::file_scope::open_unrestricted(path)
                 .map_err(|error| path_error(path, &error))?;
+            let metadata = file.metadata().map_err(|error| path_error(path, &error))?;
             let kind = if metadata.is_dir() {
                 TargetKind::Directory
             } else if metadata.is_file() {
@@ -318,12 +313,12 @@ fn open_root(scope: &FileScope, path: &Path) -> Result<Root, ToolError> {
             } else {
                 TargetKind::Other
             };
-            (kind, fd)
+            (kind, file.into())
         }
     };
     match kind {
         TargetKind::Directory => Ok(Root::Directory(fd)),
-        TargetKind::File => Ok(Root::File(File::from(fd))),
+        TargetKind::File => Ok(Root::File(fd.into())),
         TargetKind::Other => Err(ToolError::NotAFile {
             path: shown_path(path),
         }),

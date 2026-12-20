@@ -4,20 +4,32 @@ use super::{
     finalization::{FinalizationHandle, FinalizationInbox, PreparedFinalization},
     product_exit::ProductExitContext,
 };
+#[cfg(unix)]
+pub use tokio::net::UnixListener as LocalListener;
 use workbench_host::bootstrap::BootstrappedHost;
+#[cfg(windows)]
+pub type LocalListener = tokio::sync::Mutex<core_instance::PipeListener>;
+#[cfg(unix)]
+type Address = tokio::net::unix::SocketAddr;
+#[cfg(windows)]
+type Address = ();
 pub(super) trait Listener {
     fn accept(
         &self,
-    ) -> impl std::future::Future<
-        Output = std::io::Result<(tokio::net::UnixStream, tokio::net::unix::SocketAddr)>,
-    > + Send;
+    ) -> impl std::future::Future<Output = std::io::Result<(crate::unix::LocalStream, Address)>> + Send;
 }
+#[cfg(windows)]
+impl Listener for LocalListener {
+    async fn accept(&self) -> std::io::Result<(crate::unix::LocalStream, Address)> {
+        Ok((self.lock().await.accept().await?, ()))
+    }
+}
+#[cfg(unix)]
 impl Listener for tokio::net::UnixListener {
     fn accept(
         &self,
-    ) -> impl std::future::Future<
-        Output = std::io::Result<(tokio::net::UnixStream, tokio::net::unix::SocketAddr)>,
-    > + Send {
+    ) -> impl std::future::Future<Output = std::io::Result<(crate::unix::LocalStream, Address)>> + Send
+    {
         self.accept()
     }
 }

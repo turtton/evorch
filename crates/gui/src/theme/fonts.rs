@@ -42,7 +42,7 @@ pub fn install(ctx: &egui::Context) {
     let fonts = FONTS.get_or_init(|| {
         let cjk = resolve_cjk_font();
         if cjk.is_some() {
-            tracing::info!("installed system CJK font (fontconfig query: {FONT_QUERY})");
+            tracing::info!("installed system CJK font");
         } else {
             tracing::warn!(
                 "no system font matched fontconfig query {FONT_QUERY:?}; CJK text may show as tofu. Install Noto Sans CJK or Takao."
@@ -103,6 +103,15 @@ fn definitions(cjk: Option<Vec<u8>>) -> FontDefinitions {
     fonts
 }
 
+#[cfg(windows)]
+fn resolve_cjk_font() -> Option<Vec<u8>> {
+    let dir = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+    ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]
+        .iter()
+        .find_map(|name| std::fs::read(dir.join(name)).ok())
+}
+
+#[cfg(not(windows))]
 fn resolve_cjk_font() -> Option<Vec<u8>> {
     let output = std::process::Command::new("fc-match")
         .args(["--format=%{file}", FONT_QUERY])

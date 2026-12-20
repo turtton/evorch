@@ -9,6 +9,7 @@
 //! sandbox without network. The user's repository is only read.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -348,6 +349,43 @@ fn restore_untracked(toplevel: &Path, entry: &UntrackedEntry) -> Result<(), Prep
     {
         return Err(fail("the path leaves the repository".into()));
     }
+    restore_entry(toplevel, relative, entry, fail)
+}
+
+#[cfg(windows)]
+fn restore_entry(
+    toplevel: &Path,
+    relative: &Path,
+    entry: &UntrackedEntry,
+    fail: impl Fn(String) -> PrepareError,
+) -> Result<(), PrepareError> {
+    use std::io::Write;
+    use windows_security::relative as fs;
+    if matches!(entry.kind, UntrackedKind::Symlink) {
+        return Err(fail(
+            "cannot safely replay an untracked symbolic link on Windows".into(),
+        ));
+    }
+    let restore = || -> std::io::Result<()> {
+        let mut parent = fs::open_root(&std::path::absolute(toplevel)?)?;
+        let mut parts = relative.components();
+        let name = parts.next_back().ok_or(std::io::ErrorKind::InvalidInput)?;
+        for component in parts {
+            parent =
+                sandbox::pinned::open_or_create_child_directory(&parent, component.as_os_str())?;
+        }
+        fs::create_new(&parent, Path::new(name.as_os_str()))?.write_all(&entry.content)
+    };
+    restore().map_err(|error| fail(error.to_string()))
+}
+
+#[cfg(unix)]
+fn restore_entry(
+    toplevel: &Path,
+    relative: &Path,
+    entry: &UntrackedEntry,
+    fail: impl Fn(String) -> PrepareError,
+) -> Result<(), PrepareError> {
     let path = toplevel.join(relative);
     let mut ancestor = path.parent();
     while let Some(dir) = ancestor.filter(|dir| *dir != toplevel) {

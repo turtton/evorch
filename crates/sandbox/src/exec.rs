@@ -59,6 +59,7 @@ impl WrappedCommand {
     /// Diagnose deterministic launch failures before entering a model/tool retry
     /// loop. This does not execute a probe or disable sandboxing.
     pub fn preflight(&self) -> Result<(), SandboxError> {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let cwd = self
             .cwd
@@ -76,12 +77,22 @@ impl WrappedCommand {
                 ),
             });
         }
+        #[cfg(windows)]
+        let executable = |path: &std::path::Path| {
+            let exe = match path.extension() {
+                None => path.with_extension("exe"),
+                Some(ext) if ext.eq_ignore_ascii_case("exe") => path.to_owned(),
+                Some(_) => return false,
+            };
+            exe.is_file()
+        };
+        #[cfg(unix)]
         let executable = |path: &std::path::Path| {
             path.metadata()
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         };
         let program = std::path::Path::new(&self.program);
-        let found = if self.program.contains('/') {
+        let found = if self.program.contains(std::path::is_separator) {
             executable(&if program.is_absolute() {
                 program.to_path_buf()
             } else {
@@ -91,10 +102,14 @@ impl WrappedCommand {
             let path = self
                 .env
                 .iter()
-                .rfind(|(name, _)| name == "PATH")
+                .rfind(|(name, _)| {
+                    name == "PATH" || cfg!(windows) && name.eq_ignore_ascii_case("PATH")
+                })
                 .map(|(_, value)| OsString::from(value))
                 .or_else(|| self.inherit_env.then(|| env::var_os("PATH")).flatten())
-                .unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
+                .unwrap_or_else(|| {
+                    OsString::from(if cfg!(windows) { "" } else { "/bin:/usr/bin" })
+                });
             std::env::split_paths(&path).any(|dir| {
                 executable(&if dir.is_absolute() {
                     dir.join(program)
@@ -272,6 +287,7 @@ mod preflight_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn executable_lookup_uses_child_path_and_mode_bits() {
         use std::os::unix::fs::PermissionsExt;

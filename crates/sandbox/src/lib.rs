@@ -19,14 +19,12 @@ pub mod ledger;
 pub mod minimal;
 pub mod network;
 pub mod owned;
-#[cfg(unix)]
 pub mod pinned;
 pub mod policy;
 #[cfg(not(target_os = "linux"))]
 mod process;
 pub mod scratch;
 pub mod session;
-#[cfg(unix)]
 pub mod upload;
 
 pub use approval::{ApprovalGate, ApprovalOutcome};
@@ -36,7 +34,7 @@ pub use boundary::{
     ThreadReadDirectory, region_access,
 };
 pub use bwrap::{BwrapConfig, BwrapSandbox};
-pub use composition::production_sandbox;
+pub use composition::{platform_owned, production_sandbox};
 pub use cpu_budget::{ShellCpuBudget, ShellCpuPlacement};
 pub use credential::{
     CredentialStore, FileCredentialStore, KeyringGate, Secret, open_default, open_keychain_only,
@@ -52,3 +50,24 @@ pub use network::NetworkPolicy;
 pub use policy::{Action, ApprovalMode, ApprovalPolicy, Capabilities, PolicyDecision, resolve};
 pub use scratch::{BoundedError, BoundedRemoval, ScratchRoot};
 pub use session::SessionError;
+
+/// Stage sensitive content under the caller's private directory. Even for
+/// elevated tokens the file owner must be the current user.
+fn private_temp_file(dir: &std::path::Path) -> std::io::Result<tempfile::NamedTempFile> {
+    #[cfg(unix)]
+    {
+        tempfile::NamedTempFile::new_in(dir)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        tempfile::Builder::new().make_in(dir, |path| {
+            windows_security::create_file(
+                path,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                CREATE_NEW,
+            )
+        })
+    }
+}

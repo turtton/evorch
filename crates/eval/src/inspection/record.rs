@@ -58,8 +58,11 @@ impl ProcessExit {
     }
 
     pub(crate) fn of(status: std::process::ExitStatus) -> Self {
-        use std::os::unix::process::ExitStatusExt;
-        Self::now(status.code(), status.signal(), None)
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(windows)]
+        let signal = None;
+        Self::now(status.code(), signal, None)
     }
 
     pub fn succeeded(&self) -> bool {

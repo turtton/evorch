@@ -10,3 +10,16 @@ publish = false
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+libc = "0.2"
+uuid = { workspace = true, features = ["v4"] }
+windows-security = { path = "../windows-security" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem",
+    "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading",
+] }
+
+[[test]]
+name = "inherited_channels"
+harness = false

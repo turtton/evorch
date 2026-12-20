@@ -39,7 +39,7 @@ pub trait TerminalSpawner: Send + Sync {
     ) -> Result<PtySession, TerminalError>;
 }
 
-/// ユーザーのシェル (`$SHELL`、未設定なら `/bin/sh`) を起動する spawner です。
+/// The user’s interactive shell, hosted by the native PTY (ConPTY on Windows).
 #[derive(Debug, Clone)]
 pub struct ShellSpawner {
     program: String,
@@ -55,6 +55,12 @@ impl ShellSpawner {
     }
 
     pub fn from_env() -> Self {
+        #[cfg(windows)]
+        let program = std::env::var("COMSPEC")
+            .ok()
+            .filter(|path| Path::new(path).is_absolute())
+            .unwrap_or_else(|| "cmd.exe".to_owned());
+        #[cfg(not(windows))]
         let program = std::env::var("SHELL")
             .ok()
             .filter(|shell| !shell.trim().is_empty())
@@ -207,7 +213,42 @@ impl Drop for PtySession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[test]
+fn conpty_roundtrip_reports_shell_exit() {
+    use std::time::{Duration, Instant};
+
+    let (tx, rx) = mpsc::channel();
+    let mut session = ShellSpawner::from_env()
+        .spawn(
+            &std::env::temp_dir(),
+            24,
+            80,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+    session.resize(30, 100).unwrap();
+    session
+        .write(b"echo %TERM_PROGRAM%-ready\rexit 7\r")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut output = Vec::new();
+    loop {
+        output.extend(session.drain_output());
+        if session.exit_code().is_some()
+            && String::from_utf8_lossy(&output).contains("evorch-ready")
+        {
+            break;
+        }
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("ConPTY output and exit");
+    }
+    assert_eq!(session.exit_code(), Some(7));
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::Path;
     use std::sync::{Arc, mpsc};

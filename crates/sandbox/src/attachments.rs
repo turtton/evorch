@@ -5,18 +5,25 @@
 use std::{
     fs::File,
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-use rustix::fs::{AtFlags, Mode, OFlags, open, openat};
+#[cfg(unix)]
+pub use rustix::fs::OFlags;
+#[cfg(unix)]
+use rustix::fs::{AtFlags, Mode, open, openat};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+use crate::scratch::euid;
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+pub use windows::OFlags;
 
-use crate::{
-    ScratchRoot, ThreadReadDirectory,
-    scratch::{Lease, euid},
-};
+use crate::{ScratchRoot, ThreadReadDirectory, scratch::Lease};
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -37,6 +44,8 @@ fn component(name: &str) -> io::Result<()> {
     {
         return Err(invalid("invalid attachment store component"));
     }
+    #[cfg(windows)]
+    crate::scratch::windows::component(name)?;
     Ok(())
 }
 
@@ -48,8 +57,11 @@ pub struct PrivateDirectory {
     path: PathBuf,
     /// Keeps the root's shared lock for as long as this handle or any child of it lives.
     lease: Option<Arc<Lease>>,
+    #[cfg(windows)]
+    ancestors: Vec<Arc<File>>,
 }
 
+#[cfg(unix)]
 impl PrivateDirectory {
     fn from_file(file: File, path: PathBuf, lease: Option<Arc<Lease>>) -> io::Result<Self> {
         let meta = file.metadata()?;
@@ -199,7 +211,8 @@ impl PrivateDirectory {
         self.validate_current()?;
         Ok(names)
     }
-
+}
+impl PrivateDirectory {
     pub fn read_identity(&self) -> io::Result<ThreadReadDirectory> {
         self.validate_current()?;
         let identity = ThreadReadDirectory::capture_private(&self.path)?;
@@ -248,15 +261,19 @@ pub struct AttachmentRoot {
 
 impl AttachmentRoot {
     pub fn for_scope(scope: &Path) -> Self {
-        Self::for_scope_in(Path::new("/var/tmp"), scope)
+        Self::for_scope_in(&crate::scratch::base(), scope)
     }
 
     /// [`Self::for_scope`] under a caller-chosen base instead of `/var/tmp`.
     pub fn for_scope_in(base: &Path, scope: &Path) -> Self {
+        #[cfg(unix)]
+        let user = euid();
+        #[cfg(windows)]
+        let user = "user";
         Self {
             path: base.join(format!(
                 "evo-attachments-{}-{}",
-                euid(),
+                user,
                 digest(scope.as_os_str().as_encoded_bytes())
             )),
             owner: Some(scope.to_owned()),
@@ -281,6 +298,7 @@ impl AttachmentRoot {
         format!("t.{}", digest(thread.as_bytes()))
     }
 
+    #[cfg(unix)]
     pub fn prepare(&self) -> io::Result<PrivateDirectory> {
         let parent = self
             .path
@@ -309,6 +327,7 @@ impl AttachmentRoot {
     }
 
     /// The shared lock on this root, taken once and then revalidated against the path.
+    #[cfg(unix)]
     fn lease(&self, opened: &PrivateDirectory) -> io::Result<Arc<Lease>> {
         let mut held = self
             .lease
@@ -345,15 +364,27 @@ impl AttachmentRoot {
 
     pub fn try_lock_thread(&self, thread: &str) -> io::Result<ThreadLock> {
         let locks = self.prepare()?.directory("locks")?;
+        #[cfg(windows)]
+        let file = locks.lock_file(&Self::thread_name(thread))?;
+        #[cfg(unix)]
         let file = locks.file(&Self::thread_name(thread), OFlags::RDWR | OFlags::CREATE)?;
+        #[cfg(unix)]
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        #[cfg(windows)]
+        file.try_lock()?;
         Ok(ThreadLock::new(file, &locks))
     }
 
     pub fn lock(&self, name: &str) -> io::Result<ThreadLock> {
         let locks = self.prepare()?.directory("locks")?;
+        #[cfg(windows)]
+        let file = locks.lock_file(name)?;
+        #[cfg(unix)]
         let file = locks.file(name, OFlags::RDWR | OFlags::CREATE)?;
+        #[cfg(unix)]
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        #[cfg(windows)]
+        file.lock()?;
         Ok(ThreadLock::new(file, &locks))
     }
 
@@ -380,7 +411,7 @@ impl AttachmentRoot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{

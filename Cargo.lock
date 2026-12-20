@@ -1474,6 +1474,9 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
+ "tokio",
+ "windows-security",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1491,6 +1494,8 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "uuid",
+ "windows-security",
+ "windows-sys 0.61.2",
  "workbench-client",
  "workbench-protocol",
 ]
@@ -1760,6 +1765,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.1",
+ "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -2323,6 +2330,7 @@ dependencies = [
  "toml",
  "tools",
  "tracing",
+ "windows-security",
  "wiremock",
 ]
 
@@ -2415,6 +2423,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-security",
  "wiremock",
  "workbench-authority",
  "workbench-client",
@@ -3043,6 +3052,7 @@ dependencies = [
  "pulldown-cmark",
  "raw-window-handle",
  "renderer-ipc",
+ "rfd",
  "rustix 1.1.4",
  "serde",
  "serde_json",
@@ -5776,8 +5786,12 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 name = "renderer-ipc"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
+ "uuid",
+ "windows-security",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5857,6 +5871,29 @@ name = "resolv-conf"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
+
+[[package]]
+name = "rfd"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "percent-encoding",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "ring"
@@ -5989,6 +6026,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "windows-security",
  "wiremock",
 ]
 
@@ -6137,6 +6175,7 @@ dependencies = [
 name = "sandbox"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.13.1",
  "event-bus",
  "keyring",
  "keyring-core",
@@ -6154,6 +6193,8 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-security",
+ "windows-sys 0.61.2",
  "zbus",
  "zbus-secret-service-keyring-store",
 ]
@@ -6763,6 +6804,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "windows-security",
  "windows-sys 0.61.2",
  "zstd",
 ]
@@ -7252,6 +7294,8 @@ dependencies = [
  "tree-sitter-rust",
  "url",
  "uuid",
+ "windows-security",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8325,6 +8369,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-security"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "windows-strings"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8558,6 +8610,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
  "workbench-protocol",
 ]
 
@@ -8620,6 +8673,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-security",
+ "windows-sys 0.61.2",
  "wiremock",
  "workbench-authority",
  "workbench-host",

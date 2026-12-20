@@ -5,7 +5,7 @@ mod startup;
 use home::prepare_home_aliases;
 pub use startup::PlannedBwrap;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod home_tests;
 
 use std::{
@@ -272,6 +272,14 @@ pub(crate) fn probe(program: &Path) -> Result<(), SandboxError> {
 
 /// [`probe`] whose process is registered in `ledger`, when there is one: once
 /// the ledger's spawn fence is closed the probe does not start.
+#[cfg(windows)]
+pub(crate) fn probe_owned(_: &Path, _: Option<&crate::SpawnLedger>) -> Result<(), SandboxError> {
+    Err(SandboxError::BwrapUnavailable {
+        detail: "Bubblewrap requires Linux. Windows tool execution is disabled.".into(),
+    })
+}
+
+#[cfg(unix)]
 pub(crate) fn probe_owned(
     program: &Path,
     ledger: Option<&crate::SpawnLedger>,
@@ -310,6 +318,12 @@ pub(crate) fn probe_owned(
 
 /// The first executable `bwrap` on `PATH`, else the pinned Nix store path.
 /// Nothing is spawned: a lookup helper would be an unregistered child.
+#[cfg(windows)]
+pub(crate) fn locate_bwrap() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
 pub(crate) fn locate_bwrap() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH")
         .and_then(|path| locate_bwrap_on_path(&path, &std::env::current_dir().ok()?));
@@ -322,6 +336,7 @@ pub(crate) fn locate_bwrap() -> Option<PathBuf> {
 }
 
 // Freeze relative/empty PATH entries against the lookup cwd, not a later tool's cwd.
+#[cfg(unix)]
 fn locate_bwrap_on_path(path: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path).find_map(|directory| {
@@ -333,7 +348,7 @@ fn locate_bwrap_on_path(path: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::boundary::{DEFAULT_RO_BINDS, LivePaths, PathAccess};

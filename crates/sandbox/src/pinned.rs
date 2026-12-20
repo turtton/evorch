@@ -21,14 +21,40 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Mode, OFlags};
+#[cfg(unix)]
 use rustix::io::Errno;
 
 use crate::boundary::{BoundaryRegion, PathAccess, RegionIdentity};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+#[cfg(windows)]
+type OwnedFd = File;
+
+#[cfg(unix)]
+fn volume(path: &Path) -> io::Result<&Path> {
+    path.is_absolute()
+        .then(|| Path::new("/"))
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(windows)]
+fn volume(path: &Path) -> io::Result<&Path> {
+    path.ancestors()
+        .last()
+        .filter(|root| root.is_absolute())
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
 
 /// An ancestor the walk only passes through.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -36,17 +62,19 @@ const TRAVERSE: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 const TRAVERSE: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 /// A directory that is listed.
+#[cfg(unix)]
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 /// A file that is read. Non-blocking, so a FIFO swapped in cannot stall the open.
+#[cfg(unix)]
 const LEAF: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::NOFOLLOW)
@@ -78,7 +106,14 @@ impl OpenedTarget {
     }
 
     pub fn into_file(self) -> File {
-        File::from(self.fd)
+        #[cfg(unix)]
+        {
+            File::from(self.fd)
+        }
+        #[cfg(windows)]
+        {
+            self.fd
+        }
     }
 }
 
@@ -194,9 +229,10 @@ impl ResolvedRegions {
                 });
             }
         }
-        let relative = location.strip_prefix("/").ok()?.to_owned();
+        let root = volume(location).ok()?;
+        let relative = location.strip_prefix(root).ok()?.to_owned();
         Some(TargetSelection {
-            root: PathBuf::from("/"),
+            root: root.to_owned(),
             relative,
             access: None,
             identity: None,
@@ -209,10 +245,11 @@ impl ResolvedRegions {
     /// still the region's.
     pub fn select_entry(&self, location: &Path) -> Option<TargetSelection> {
         let selection = self.select(location)?;
-        if selection.relative.as_os_str().is_empty() && selection.root != Path::new("/") {
+        let root = volume(location).ok()?;
+        if selection.relative.as_os_str().is_empty() && selection.root != root {
             return Some(TargetSelection {
-                root: PathBuf::from("/"),
-                relative: location.strip_prefix("/").ok()?.to_owned(),
+                root: root.to_owned(),
+                relative: location.strip_prefix(root).ok()?.to_owned(),
                 access: selection.access,
                 identity: None,
             });
@@ -299,6 +336,7 @@ impl TargetSelection {
         Ok((opened, ancestors))
     }
 
+    #[cfg(unix)]
     fn open_collecting(
         &self,
         before: &mut dyn FnMut(&Path),
@@ -332,6 +370,7 @@ impl TargetSelection {
     }
 
     /// [`Self::open_pass_through`] with the observer of [`Self::open_observed`].
+    #[cfg(unix)]
     pub fn open_pass_through_observed(&self, before: &mut dyn FnMut(&Path)) -> io::Result<OwnedFd> {
         let (parent, name, mut seen) = self.walk_to_parent(before, false)?;
         let Some((parent, name)) = parent.zip(name) else {
@@ -425,14 +464,22 @@ impl TargetSelection {
         mut collect: Option<&mut Vec<Ancestor>>,
         create: bool,
     ) -> io::Result<(Option<OwnedFd>, Option<OsString>, PathBuf)> {
-        let root = plain_names(&self.root)?;
+        let base = volume(&self.root)?;
+        let root = plain_names(
+            self.root
+                .strip_prefix(base)
+                .map_err(|_| io::ErrorKind::InvalidInput)?,
+        )?;
         let relative = plain_names(&self.relative)?;
         let names: Vec<&OsStr> = root.iter().chain(&relative).copied().collect();
-        let mut seen = PathBuf::from("/");
+        let mut seen = base.to_owned();
         let Some((last, ancestors)) = names.split_last() else {
             return Ok((None, None, seen));
         };
         before(&seen);
+        #[cfg(windows)]
+        let mut current = windows_security::relative::open_root(base)?;
+        #[cfg(unix)]
         let mut current = rustix::fs::open("/", TRAVERSE, Mode::empty())
             .map_err(|error| refusal(error, &seen))?;
         let mut keep = |path: &Path, fd: &OwnedFd| -> io::Result<()> {
@@ -450,18 +497,29 @@ impl TargetSelection {
         for (index, name) in ancestors.iter().enumerate() {
             seen.push(name);
             before(&seen);
-            let opened = match rustix::fs::openat(&current, *name, TRAVERSE, Mode::empty()) {
-                Err(Errno::NOENT) if create && index >= root.len() => {
-                    // 0o777 under the umask, as `create_dir_all` makes directories.
-                    match rustix::fs::mkdirat(&current, *name, Mode::from_raw_mode(0o777)) {
-                        Ok(()) | Err(Errno::EXIST) => {}
-                        Err(error) => return Err(io::Error::from(error)),
+            #[cfg(windows)]
+            {
+                current = if create && index >= root.len() {
+                    open_or_create_child_directory(&current, name)?
+                } else {
+                    open_child_directory(&current, name)?
+                };
+            }
+            #[cfg(unix)]
+            {
+                let opened = match rustix::fs::openat(&current, *name, TRAVERSE, Mode::empty()) {
+                    Err(Errno::NOENT) if create && index >= root.len() => {
+                        // 0o777 under the umask, as `create_dir_all` makes directories.
+                        match rustix::fs::mkdirat(&current, *name, Mode::from_raw_mode(0o777)) {
+                            Ok(()) | Err(Errno::EXIST) => {}
+                            Err(error) => return Err(io::Error::from(error)),
+                        }
+                        rustix::fs::openat(&current, *name, TRAVERSE, Mode::empty())
                     }
-                    rustix::fs::openat(&current, *name, TRAVERSE, Mode::empty())
-                }
-                other => other,
-            };
-            current = opened.map_err(|error| refusal(error, &seen))?;
+                    other => other,
+                };
+                current = opened.map_err(|error| refusal(error, &seen))?;
+            }
             if index + 1 == root.len() {
                 self.check_identity(&current)?;
             }
@@ -476,7 +534,11 @@ impl TargetSelection {
         let Some(identity) = &self.identity else {
             return Ok(());
         };
-        if identity.matches(&metadata_of(fd)?) {
+        #[cfg(unix)]
+        let matches = identity.matches(&metadata_of(fd)?);
+        #[cfg(windows)]
+        let matches = identity.matches_file(fd)?;
+        if matches {
             Ok(())
         } else {
             Err(path_changed(format!(
@@ -489,6 +551,7 @@ impl TargetSelection {
 
 /// The type of the opened descriptor. A directory is reopened for listing
 /// through its parent and must be the very directory that was found.
+#[cfg(unix)]
 fn classify(fd: OwnedFd, via: Option<(&OwnedFd, &OsStr)>) -> io::Result<OpenedTarget> {
     let metadata = metadata_of(&fd)?;
     let kind = if metadata.is_file() {
@@ -517,6 +580,7 @@ fn classify(fd: OwnedFd, via: Option<(&OwnedFd, &OsStr)>) -> io::Result<OpenedTa
     })
 }
 
+#[cfg(unix)]
 fn metadata_of(fd: &OwnedFd) -> io::Result<std::fs::Metadata> {
     File::from(fd.try_clone()?).metadata()
 }
@@ -536,6 +600,7 @@ fn plain_names(path: &Path) -> io::Result<Vec<&OsStr>> {
         .collect()
 }
 
+#[cfg(unix)]
 fn refusal(error: Errno, at: &Path) -> io::Error {
     if matches!(error, Errno::LOOP | Errno::NOTDIR) {
         changed(at)
@@ -581,6 +646,7 @@ pub fn is_path_changed(error: &io::Error) -> bool {
 ///
 /// # Errors
 /// The I/O error of the open; a link is `PermissionDenied`.
+#[cfg(unix)]
 pub fn open_child_directory(parent: &impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
     rustix::fs::openat(parent, name, DIRECTORY, Mode::empty())
         .map_err(|error| refusal(error, Path::new(name)))
@@ -591,6 +657,7 @@ pub fn open_child_directory(parent: &impl AsFd, name: &OsStr) -> io::Result<Owne
 ///
 /// # Errors
 /// The I/O error of the open; a link is `PermissionDenied`.
+#[cfg(unix)]
 pub fn open_child_file(parent: &impl AsFd, name: &OsStr) -> io::Result<File> {
     rustix::fs::openat(parent, name, LEAF, Mode::empty())
         .map(File::from)
@@ -604,6 +671,7 @@ pub fn open_child_file(parent: &impl AsFd, name: &OsStr) -> io::Result<File> {
 ///
 /// # Errors
 /// The I/O error of the creation or open.
+#[cfg(unix)]
 pub fn open_or_create_child_directory(parent: &impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
     match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o755)) {
         Ok(()) | Err(Errno::EXIST) => {}
@@ -618,6 +686,7 @@ pub fn open_or_create_child_directory(parent: &impl AsFd, name: &OsStr) -> io::R
 ///
 /// # Errors
 /// The I/O error of the creation.
+#[cfg(unix)]
 pub fn create_child_file(
     parent: &impl AsFd,
     name: &OsStr,
@@ -636,6 +705,7 @@ pub fn create_child_file(
 ///
 /// # Errors
 /// The I/O error of the removal.
+#[cfg(unix)]
 pub fn remove_child_file(parent: &impl AsFd, name: &OsStr) -> io::Result<()> {
     rustix::fs::unlinkat(parent, name, AtFlags::empty()).map_err(io::Error::from)
 }
@@ -664,6 +734,7 @@ pub struct ChildStat {
 ///
 /// # Errors
 /// The I/O error of the lookup; `NotFound` for an absent name.
+#[cfg(unix)]
 pub fn stat_child(parent: &impl AsFd, name: &OsStr) -> io::Result<ChildStat> {
     let stat =
         rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
@@ -688,9 +759,12 @@ pub fn stat_child(parent: &impl AsFd, name: &OsStr) -> io::Result<ChildStat> {
 pub struct ChildMeta {
     pub kind: ChildKind,
     /// The whole `st_mode`.
+    #[cfg(unix)]
     pub mode: u32,
     pub size: u64,
+    #[cfg(unix)]
     pub uid: u32,
+    #[cfg(unix)]
     pub nlink: u64,
     pub dev: u64,
     pub ino: u64,
@@ -701,6 +775,7 @@ pub struct ChildMeta {
 }
 
 #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+#[cfg(unix)]
 fn meta_of(stat: &rustix::fs::Stat) -> ChildMeta {
     let kind = match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
         rustix::fs::FileType::RegularFile => ChildKind::File,
@@ -727,6 +802,7 @@ fn meta_of(stat: &rustix::fs::Stat) -> ChildMeta {
 ///
 /// # Errors
 /// The I/O error of the lookup; `NotFound` for an absent name.
+#[cfg(unix)]
 pub fn stat_child_meta(parent: &impl AsFd, name: &OsStr) -> io::Result<ChildMeta> {
     rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
         .map(|stat| meta_of(&stat))
@@ -737,6 +813,7 @@ pub fn stat_child_meta(parent: &impl AsFd, name: &OsStr) -> io::Result<ChildMeta
 ///
 /// # Errors
 /// The I/O error of the `fstat`.
+#[cfg(unix)]
 pub fn stat_fd_meta(fd: &impl AsFd) -> io::Result<ChildMeta> {
     rustix::fs::fstat(fd)
         .map(|stat| meta_of(&stat))
@@ -747,6 +824,7 @@ pub fn stat_fd_meta(fd: &impl AsFd) -> io::Result<ChildMeta> {
 ///
 /// # Errors
 /// The I/O error of the listing.
+#[cfg(unix)]
 pub fn list_directory_names(dir: &impl AsFd) -> io::Result<Vec<OsString>> {
     use std::os::unix::ffi::OsStringExt;
     let mut listing = rustix::fs::Dir::read_from(dir).map_err(io::Error::from)?;
@@ -777,6 +855,7 @@ pub struct PinnedDirectory {
 /// # Errors
 /// `InvalidInput` for a path that is not plain; a link or a non-directory on the way is the
 /// path-changed error ([`is_path_changed`]); otherwise the I/O error of the open.
+#[cfg(unix)]
 pub fn open_absolute_directory(path: &Path) -> io::Result<PinnedDirectory> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
@@ -818,6 +897,7 @@ pub fn open_absolute_directory(path: &Path) -> io::Result<PinnedDirectory> {
 ///
 /// # Errors
 /// The I/O error of the read; `InvalidInput` when `name` is not a link.
+#[cfg(unix)]
 pub fn read_child_link(parent: &impl AsFd, name: &OsStr) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     rustix::fs::readlinkat(parent, name, Vec::new())
@@ -831,6 +911,7 @@ pub fn read_child_link(parent: &impl AsFd, name: &OsStr) -> io::Result<PathBuf> 
 ///
 /// # Errors
 /// The I/O error of the creation.
+#[cfg(unix)]
 pub fn create_temp_file(parent: &impl AsFd) -> io::Result<(File, OsString)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -857,9 +938,10 @@ pub fn create_temp_file(parent: &impl AsFd) -> io::Result<(File, OsString)> {
 ///
 /// # Errors
 /// The I/O error of the rename.
+#[cfg(unix)]
 pub fn rename_child(parent: &impl AsFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
     rustix::fs::renameat(parent, from, parent, to).map_err(io::Error::from)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -126,3 +126,6 @@ tempfile = { workspace = true }
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "process", "io-std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-security = { path = "../windows-security" }

@@ -1,6 +1,7 @@
 //! 編集成功後に、設定済みの外部 comment-checker を sandbox 内で実行する。
 
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -158,7 +159,7 @@ impl CommentChecker {
             tracing::warn!("comment-checker disabled: cannot verify forbidden roots");
             return None;
         };
-        let program = if config.binary.contains('/') {
+        let program = if config.binary.contains(std::path::is_separator) {
             let program = executable_path(Path::new(&config.binary), &roots);
             if program.is_none() {
                 tracing::warn!(binary = %config.binary, "comment-checker explicit path is unavailable, forbidden, or not executable");
@@ -208,11 +209,25 @@ fn verified_roots(roots: &[PathBuf]) -> Option<Vec<PathBuf>> {
     Some(verified)
 }
 
+fn under_forbidden_root(path: &Path, root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.starts_with(root)
+    }
+    #[cfg(windows)]
+    {
+        // The root list includes both the supplied and canonical spelling.
+        // The deny check deliberately treats case variants as the same path.
+        path.components().count() >= root.components().count()
+            && windows_security::overlap(path, root).unwrap_or(true)
+    }
+}
+
 fn executable_path(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let normalized = normalized_absolute(path)?;
     if roots
         .iter()
-        .any(|root| path.starts_with(root) || normalized.starts_with(root))
+        .any(|root| under_forbidden_root(path, root) || under_forbidden_root(&normalized, root))
     {
         return None;
     }
@@ -220,16 +235,31 @@ fn executable_path(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     // project-controlled, even if its final symlink points back outside it.
     for ancestor in path.ancestors().skip(1) {
         let resolved = ancestor.canonicalize().ok()?;
-        if roots.iter().any(|root| resolved.starts_with(root)) {
+        if roots
+            .iter()
+            .any(|root| under_forbidden_root(&resolved, root))
+        {
             return None;
         }
     }
     let canonical = path.canonicalize().ok()?;
-    if roots.iter().any(|root| canonical.starts_with(root)) || canonical.to_str().is_none() {
+    if roots
+        .iter()
+        .any(|root| under_forbidden_root(&canonical, root))
+        || canonical.to_str().is_none()
+    {
         return None;
     }
-    let metadata = canonical.metadata().ok()?;
-    (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(canonical)
+    #[cfg(windows)]
+    {
+        windows_security::validate_executable(&canonical).ok()?;
+        Some(canonical)
+    }
+    #[cfg(unix)]
+    {
+        let metadata = canonical.metadata().ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(canonical)
+    }
 }
 
 fn resolve_in_path(
@@ -243,7 +273,16 @@ fn resolve_in_path(
     }
     std::env::split_paths(path?)
         .filter(|dir| dir.is_absolute())
-        .find_map(|dir| executable_path(&dir.join(binary), roots))
+        .find_map(|dir| {
+            let path = dir.join(binary);
+            #[cfg(windows)]
+            let path = if path.extension().is_none() {
+                path.with_extension("exe")
+            } else {
+                path
+            };
+            executable_path(&path, roots)
+        })
 }
 
 fn unavailable(reason: UnavailableReason, detail: impl ToString) -> PostEditOutcome {

@@ -28,10 +28,9 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::{
-    auth_store::{Generation, PreparedStore},
-    protocol::{AccountProof, AccountReport},
-};
+#[cfg(unix)]
+use super::auth_store::{Generation, PreparedStore};
+use super::protocol::{AccountProof, AccountReport};
 
 const RUN_ACCOUNT_FILE: &str = ".claude.json";
 
@@ -305,6 +304,7 @@ impl LiveProfile {
     ///
     /// # Errors
     /// [`AuthRefusal::Profile`] with the problem found.
+    #[cfg(unix)]
     pub(super) fn pin(&self, run_config_dir: &Path) -> Result<PreparedStore, AuthRefusal> {
         PreparedStore::open(&self.dir, run_config_dir).map_err(AuthRefusal::Profile)
     }
@@ -317,6 +317,7 @@ impl LiveProfile {
     /// # Errors
     /// [`AuthRefusal::Profile`] with the problem found; the record is untouched unless every
     /// check passed.
+    #[cfg(unix)]
     pub(super) fn begin_attempt(
         &self,
         store: &PreparedStore,

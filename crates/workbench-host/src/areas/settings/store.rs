@@ -1489,6 +1489,9 @@ fn create_temporary(
 
 /// A new directory only its owner can enter (the copy of a configuration is
 /// as private as the configuration itself).
+#[cfg(windows)]
+use windows_security::create_private as create_private_dir;
+#[cfg(unix)]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]

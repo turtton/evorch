@@ -18,7 +18,7 @@ type SessionRow = (
 
 /// セッションを作成します。
 #[cfg_attr(
-    not(any(test, feature = "private-history")),
+    not(test),
     expect(
         dead_code,
         reason = "exercised by in-crate contract tests; writer commands are the production path"

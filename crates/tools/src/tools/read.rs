@@ -232,13 +232,8 @@ fn open_source(scope: &FileScope, path: &str) -> Result<std::fs::File, ToolError
             opened.into_file()
         }
         None => {
-            // O_NONBLOCK keeps a FIFO from stalling the open before it is judged.
-            let flags = rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NONBLOCK;
-            let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
-                .map_err(|errno| not_found(std::io::Error::from(errno)))?;
-            let file = std::fs::File::from(fd);
+            let file = crate::file_scope::open_unrestricted(std::path::Path::new(path))
+                .map_err(not_found)?;
             if !file
                 .metadata()
                 .map_err(|error| io_error(path, error))?

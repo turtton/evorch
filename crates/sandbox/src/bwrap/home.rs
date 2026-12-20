@@ -63,6 +63,12 @@ pub(super) fn prepare_home_aliases(plan: &MountPlan, scratch: &Path) -> Result<(
     Ok(())
 }
 
+#[cfg(windows)]
+fn check_mount_point(_: &Path, _: &Path, _: bool, _: bool) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
 fn check_mount_point(
     root: &Path,
     relative: &Path,

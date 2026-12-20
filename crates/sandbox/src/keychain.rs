@@ -382,6 +382,7 @@ fn map_backend_error(error: Error, strict: bool) -> CredentialError {
         return unavailable(&error.to_string());
     }
     // Inspect native typed codes without formatting or retaining raw details.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Error::NoStorageAccess(cause) | Error::PlatformFailure(cause) = &error {
         #[cfg(target_os = "linux")]
         if let Some(cause) = cause.downcast_ref::<secret_service::Error>() {

@@ -4,13 +4,19 @@
 //! too large or malformed is reported as such rather than as one failure of the
 //! whole snapshot, because the writers replace these files while a reader looks.
 
+#[cfg(windows)]
+type OwnedFd = File;
+
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+#[cfg(unix)]
 use rustix::io::Errno;
 use serde::de::DeserializeOwned;
 
@@ -184,6 +190,7 @@ pub(super) fn set_sync_hook(hook: Option<SyncHook>) {
     SYNC_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
 
+#[cfg(unix)]
 fn from_errno<T>(path: &Path, errno: Errno, directory: bool) -> Artifact<T> {
     let unsafe_path = |detail: &str| {
         Artifact::Problem(ArtifactProblem::new(ProblemKind::UnsafePath, path, detail))
@@ -206,6 +213,29 @@ fn from_errno<T>(path: &Path, errno: Errno, directory: bool) -> Artifact<T> {
     }
 }
 
+#[cfg(windows)]
+fn from_errno<T>(path: &Path, error: std::io::Error, _directory: bool) -> Artifact<T> {
+    use std::io::ErrorKind;
+    if sandbox::pinned::is_path_changed(&error) {
+        return Artifact::Problem(ArtifactProblem::new(
+            ProblemKind::UnsafePath,
+            path,
+            error.to_string(),
+        ));
+    }
+    match error.kind() {
+        ErrorKind::NotFound => Artifact::Missing,
+        ErrorKind::IsADirectory | ErrorKind::NotADirectory | ErrorKind::InvalidInput => {
+            Artifact::Problem(ArtifactProblem::new(
+                ProblemKind::UnsafePath,
+                path,
+                error.to_string(),
+            ))
+        }
+        _ => Artifact::Problem(ArtifactProblem::io(path, &error)),
+    }
+}
+
 /// An open directory. Every name is resolved against this descriptor and
 /// opened without following a link, so what was checked is what is read even
 /// if the path is replaced afterwards.
@@ -218,8 +248,14 @@ pub(super) struct Dir {
 impl Dir {
     /// Open the evaluation root. The path itself is trusted and may be a link.
     pub(super) fn open_root(path: &Path) -> Artifact<Self> {
+        #[cfg(unix)]
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        match rustix::fs::open(path, flags, Mode::empty()) {
+        #[cfg(unix)]
+        let opened = rustix::fs::open(path, flags, Mode::empty());
+        #[cfg(windows)]
+        let opened =
+            std::path::absolute(path).and_then(|path| windows_security::relative::open_root(&path));
+        match opened {
             Ok(fd) => Artifact::Present(Self {
                 fd,
                 path: path.to_path_buf(),
@@ -232,9 +268,14 @@ impl Dir {
         &self.path
     }
 
+    #[cfg(windows)]
+    pub(super) fn pinned_child(&self, name: &str) -> PathBuf {
+        self.join(name)
+    }
+
     /// `name` inside this directory as a path through the descriptor, so SQLite finds the side
     /// files of a database next to the file that was checked.
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     pub(super) fn pinned_child(&self, name: &str) -> PathBuf {
         use std::os::fd::AsRawFd;
         let prefix = if cfg!(target_os = "linux") {
@@ -276,8 +317,13 @@ impl Dir {
                 ),
             ));
         }
+        #[cfg(unix)]
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match rustix::fs::openat(&self.fd, name, flags, Mode::empty()) {
+        #[cfg(unix)]
+        let opened = rustix::fs::openat(&self.fd, name, flags, Mode::empty());
+        #[cfg(windows)]
+        let opened = sandbox::pinned::open_child_directory(&self.fd, name.as_ref());
+        match opened {
             Ok(fd) => {
                 sync_point("opened_dir", &path);
                 Artifact::Present(Self { fd, path })
@@ -297,12 +343,16 @@ impl Dir {
                 format!("{} is not a plain file name", crate::safe::quoted(name)),
             ));
         }
+        #[cfg(unix)]
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let descriptor = match rustix::fs::openat(&self.fd, name, flags, Mode::empty()) {
+        #[cfg(unix)]
+        let opened = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map(File::from);
+        #[cfg(windows)]
+        let opened = sandbox::pinned::open_child_file(&self.fd, name.as_ref());
+        let file = match opened {
             Ok(descriptor) => descriptor,
             Err(errno) => return from_errno(&path, errno, false),
         };
-        let file = File::from(descriptor);
         match file.metadata() {
             Ok(meta) if meta.is_file() => Artifact::Present((file, meta.len())),
             Ok(_) => Artifact::Problem(ArtifactProblem::new(
@@ -429,6 +479,7 @@ impl Dir {
     /// Describe a file without reading it.
     pub(super) fn file_ref(&self, name: &str) -> FileRef {
         let path = self.join(name);
+        #[cfg(unix)]
         let state = if is_plain_name(name) {
             match rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
@@ -446,11 +497,35 @@ impl Dir {
         } else {
             FileState::Rejected(ProblemKind::UnsafePath)
         };
+        #[cfg(windows)]
+        let state = match self.open_regular(name) {
+            Artifact::Present((_, bytes)) => FileState::Present { bytes },
+            Artifact::Missing => FileState::Missing,
+            Artifact::Problem(problem) => FileState::Rejected(problem.kind),
+        };
         FileRef { path, state }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn names(&self, max_entries: usize) -> Artifact<(Vec<String>, bool)> {
+        match sandbox::pinned::list_directory_names_bounded(&self.fd, max_entries.saturating_add(1))
+        {
+            Ok(entries) => {
+                let more = entries.len() > max_entries;
+                let names = entries
+                    .into_iter()
+                    .take(max_entries)
+                    .filter_map(|name| name.into_string().ok())
+                    .collect();
+                Artifact::Present((names, more))
+            }
+            Err(error) => from_errno(&self.path, error, true),
+        }
     }
 
     /// Entry names that are valid UTF-8, up to `max_entries` entries looked
     /// at, and whether more entries were left.
+    #[cfg(unix)]
     pub(super) fn names(&self, max_entries: usize) -> Artifact<(Vec<String>, bool)> {
         let entries = match rustix::fs::Dir::read_from(&self.fd) {
             Ok(entries) => entries,

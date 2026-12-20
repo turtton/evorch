@@ -50,26 +50,30 @@ workbench-client = { path = "../workbench-client" }
 # the terminal and its pty, the local files, the sockets and processes of the core, and the
 # portal dialogs. The wasm32 build leaves all of it out (ADR 0045).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-arboard = "3.6"
-raw-window-handle = "0.6"
-rustix = { version = "1", features = ["event", "pipe", "process", "fs"] }
+renderer-ipc = { path = "../renderer-ipc" }
+mimalloc = { version = "0.1.52", default-features = false }
+tracing-subscriber = { workspace = true }
+core-instance = { path = "../core-instance" }
+core-launcher = { path = "../core-launcher" }
 alacritty_terminal = { workspace = true }
+arboard = "3.6"
+portable-pty = { workspace = true }
+raw-window-handle = "0.6"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["time","rt-multi-thread"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.17", default-features = false }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "pipe", "process", "fs"] }
 ashpd = { workspace = true }
 eframe = { workspace = true }
 # eframe is built without `winit/default` (see the workspace manifest); naming winit here keeps its
 # default features (Wayland client-side decorations, dlopen-ed libwayland).
 winit = "0.30"
 egui_kittest = { workspace = true }
-# evorch-gui's Rust heap; see the global allocator in src/bin/evorch-gui.rs.
-mimalloc = { version = "0.1.52", default-features = false }
-portable-pty = { workspace = true }
-tempfile = { workspace = true }
-tracing-subscriber = { workspace = true }
-# The timer `rt` hands to on the desktop.
-tokio = { workspace = true, features = ["time"] }
-core-instance = { path = "../core-instance" }
-core-launcher = { path = "../core-launcher" }
-renderer-ipc = { path = "../renderer-ipc" }
 
 # What the browser build adds: the sources of randomness and of the wall clock that a browser
 # provides, its connection and its screen.

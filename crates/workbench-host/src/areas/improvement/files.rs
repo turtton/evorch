@@ -561,7 +561,7 @@ fn location(root: &Path, target: &storage::file_proposals::FileTarget) -> String
     {
         return relative.display().to_string();
     }
-    if let Some(home) = std::env::var_os("HOME")
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         && let Ok(relative) = path.strip_prefix(Path::new(&home))
     {
         return format!("~/{}", relative.display());

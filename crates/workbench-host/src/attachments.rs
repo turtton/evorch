@@ -1,4 +1,5 @@
 //! One disk-backed attachment ingress for native and IPC clients.
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +10,7 @@ use std::{
 
 use crate::send_lock::{self, SendLockBudget, SendLockSite};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rustix::fs::{FlockOperation, OFlags, flock};
+use sandbox::attachments::OFlags;
 use sandbox::attachments::{AttachmentRoot, PrivateDirectory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,52 @@ use workbench_protocol::{
     ids::{AttachmentId, ProjectId, ThreadId},
 };
 
+#[cfg(unix)]
+fn linked(file: &File) -> std::io::Result<bool> {
+    Ok(file.metadata()?.nlink() == 1)
+}
+#[cfg(windows)]
+fn linked(file: &File) -> std::io::Result<bool> {
+    Ok(windows_security::identity(file).is_ok())
+}
+#[cfg(unix)]
+fn identity(file: &File) -> std::io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+#[cfg(windows)]
+use windows_security::identity;
+#[cfg(unix)]
+fn lock_upload(file: &File, wait: bool) -> std::io::Result<()> {
+    use rustix::fs::{FlockOperation, flock};
+    Ok(flock(
+        file,
+        if wait {
+            FlockOperation::LockExclusive
+        } else {
+            FlockOperation::NonBlockingLockExclusive
+        },
+    )?)
+}
+#[cfg(windows)]
+fn lock_upload(file: &File, wait: bool) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Storage::FileSystem::*, System::IO::OVERLAPPED};
+    // Windows range locks are mandatory. Reserve a byte beyond the upload
+    // limit so later integrity checks can read the data through another handle.
+    let mut offset = OVERLAPPED::default();
+    offset.Anonymous.Anonymous.Offset = FILE_BYTES as u32 + 1;
+    let flags = LOCKFILE_EXCLUSIVE_LOCK | if wait { 0 } else { LOCKFILE_FAIL_IMMEDIATELY };
+    // SAFETY: the staging file uses synchronous IO, offset remains live until return.
+    if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut offset) } == 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(33) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        return Err(e);
+    }
+    Ok(())
+}
 pub const FILE_BYTES: u64 = workbench_protocol::conversation::ATTACHMENT_FILE_BYTES;
 pub const CHUNK_BYTES: usize = 256 * 1024;
 pub const THREAD_PENDING_COUNT: usize = 32;
@@ -548,7 +595,7 @@ impl AttachmentService {
                 OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
             )
             .map_err(io)?;
-        flock(&file, FlockOperation::LockExclusive).map_err(|e| io(e.into()))?;
+        lock_upload(&file, true).map_err(io)?;
         if let Err(error) = write_metadata(&meta, &m) {
             let _ = staging.remove_file(&format!("{id}.part"));
             return Err(error);
@@ -582,7 +629,7 @@ impl AttachmentService {
             .lock_thread(upload.metadata.thread.as_str())
             .map_err(io)?;
         check(upload.metadata.thread.as_str())?;
-        if upload.file.metadata().map_err(io)?.nlink() != 1 {
+        if !linked(&upload.file).map_err(io)? {
             return Err(error(
                 ErrorCode::Conflict,
                 "upload was discarded; create a new draft",
@@ -652,7 +699,7 @@ impl AttachmentService {
             .lock_thread(upload.metadata.thread.as_str())
             .map_err(io)?;
         check(upload.metadata.thread.as_str())?;
-        if upload.file.metadata().map_err(io)?.nlink() != 1 {
+        if !linked(&upload.file).map_err(io)? {
             return Err(error(
                 ErrorCode::Conflict,
                 "upload was discarded; create a new draft",
@@ -860,13 +907,8 @@ impl AttachmentService {
                     .promote_to(&format!("{}.ready", reference.id), &files, name)
                     .map_err(io)?;
             }
-            let published = files
-                .file(name, OFlags::RDONLY)
-                .map_err(io)?
-                .metadata()
-                .map_err(io)?;
-            let original = source.metadata().map_err(io)?;
-            if (published.dev(), published.ino()) != (original.dev(), original.ino()) {
+            let published = files.file(name, OFlags::RDONLY).map_err(io)?;
+            if identity(&published).map_err(io)? != identity(&source).map_err(io)? {
                 return Err(error(
                     ErrorCode::Conflict,
                     "attachment changed during publication",
@@ -935,6 +977,9 @@ impl AttachmentService {
                 }
                 let creator = metadata(&meta, &format!("{id}.json"))?.creator_pid;
                 // Missing permission or a reused PID is conservative: do not reclaim.
+                #[cfg(windows)]
+                let dead = !core_instance::process_exists(creator);
+                #[cfg(unix)]
                 let dead = rustix::process::Pid::from_raw(creator as i32).is_some_and(|pid| {
                     matches!(
                         rustix::process::test_kill_process(pid),
@@ -945,13 +990,13 @@ impl AttachmentService {
                     continue;
                 }
                 let file = staging.file(&name, OFlags::RDWR).map_err(io)?;
-                match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                match lock_upload(&file, false) {
                     Ok(()) => {
                         staging.remove_file(&name).map_err(io)?;
                         meta.remove_file(&format!("{id}.json")).map_err(io)?;
                     }
-                    Err(rustix::io::Errno::WOULDBLOCK) => {}
-                    Err(e) => return Err(io(e.into())),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(io(e)),
                 }
             }
         }

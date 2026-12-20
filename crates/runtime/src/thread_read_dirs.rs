@@ -148,7 +148,8 @@ impl AgentRuntime {
             return declared;
         }
         let outputs = output_root().ok();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home =
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
         mountable_thread_read_dirs(
             &declared,
             workspace_root,
@@ -304,7 +305,8 @@ pub fn validate_thread_read_directory(
         .filter(|path| path.is_dir())
         .ok_or_else(|| format!("Draft directory does not exist: {}", dir.display()))?;
     let outputs = tools::output::output_root().ok();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     if let Some(reason) = read_directory_rejection(
         &dir,
         project,

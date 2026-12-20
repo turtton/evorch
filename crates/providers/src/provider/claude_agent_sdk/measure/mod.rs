@@ -8,13 +8,18 @@
 //! product client of the SDK backend, so what it measures is what a run would do.
 
 pub mod budget;
+#[cfg(unix)]
 pub mod driver;
 pub mod fixture;
 pub mod judge;
+#[cfg(unix)]
 pub mod plan;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod rehearsal;
+#[cfg(unix)]
 pub mod sheet;
+#[cfg(unix)]
 pub mod startfile;
 pub mod stop;
+#[cfg(unix)]
 pub mod workdir;

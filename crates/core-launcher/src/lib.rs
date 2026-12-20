@@ -12,14 +12,18 @@ pub mod update_paths;
 pub use budget::{BudgetError, CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, CrashBudget};
 
 use core_instance::{ConfigIdentity, InstanceError, LaunchGuard, validate_socket};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
-use workbench_client::{ClientConfig, ClientError, TransportError, UnixTransport, WorkbenchClient};
+#[cfg(unix)]
+use workbench_client::UnixTransport;
+use workbench_client::{ClientConfig, ClientError, TransportError, WorkbenchClient};
+
 use workbench_protocol::{
     handshake::{CoreState, RecommendedAction, RejectReason},
     ids::CoreIdentity,
@@ -71,7 +75,9 @@ pub struct CoreBinary(PathBuf);
 impl CoreBinary {
     pub fn sibling() -> io::Result<Self> {
         let current = std::env::current_exe()?;
-        Self::explicit(&current.with_file_name("evorch-core"))
+        Self::explicit(
+            &current.with_file_name(format!("evorch-core{}", std::env::consts::EXE_SUFFIX)),
+        )
     }
     pub fn explicit(path: &Path) -> io::Result<Self> {
         if !path.is_absolute() || fs::symlink_metadata(path)?.file_type().is_symlink() {
@@ -81,28 +87,33 @@ impl CoreBinary {
             ));
         }
         let path = fs::canonicalize(path)?;
-        let m = fs::metadata(&path)?;
-        let uid = rustix::process::geteuid().as_raw();
-        if !m.is_file()
-            || m.mode() & 0o111 == 0
-            || m.mode() & 0o6022 != 0
-            || (m.uid() != uid && m.uid() != 0)
+        #[cfg(windows)]
+        windows_security::validate_executable(&path)?;
+        #[cfg(unix)]
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "unsafe core executable",
-            ));
-        }
-        for parent in path.ancestors().skip(1) {
-            let m = fs::metadata(parent)?;
-            // Root-owned sticky /tmp is safe; a writable distribution directory is not.
-            if (m.uid() != uid && m.uid() != 0)
-                || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
+            let m = fs::metadata(&path)?;
+            let uid = rustix::process::geteuid().as_raw();
+            if !m.is_file()
+                || m.mode() & 0o111 == 0
+                || m.mode() & 0o6022 != 0
+                || (m.uid() != uid && m.uid() != 0)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "unsafe core executable directory",
+                    "unsafe core executable",
                 ));
+            }
+            for parent in path.ancestors().skip(1) {
+                let m = fs::metadata(parent)?;
+                // Root-owned sticky /tmp is safe; a writable distribution directory is not.
+                if (m.uid() != uid && m.uid() != 0)
+                    || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "unsafe core executable directory",
+                    ));
+                }
             }
         }
         Ok(Self(path))
@@ -273,12 +284,28 @@ impl Launcher {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             }
+            #[cfg(unix)]
             let transport = match UnixTransport::connect(&socket).await {
                 Ok(t) => t,
                 Err(TransportError::Disconnected) => continue,
                 Err(e) => return Err(LaunchError::Readiness(e.to_string())),
             };
+            #[cfg(unix)]
             let peer_pid = transport.peer_pid();
+            #[cfg(windows)]
+            let (transport, peer_pid) = match core_instance::connect_pipe(&socket) {
+                Ok((pipe, pid)) => {
+                    let (read, write) = tokio::io::split(pipe);
+                    (
+                        workbench_client::StreamTransport::new(read, write),
+                        Some(pid),
+                    )
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(231) => {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let client = match WorkbenchClient::connect(transport, self.client.clone()).await {
                 Ok(client) => client,
                 // The owner can exit after accept, before replying to hello.
@@ -342,6 +369,18 @@ impl Launcher {
     /// Sockets left by a core that died without dropping its `Instance`.
     /// Only meaningful while the launch guard is held and the lifetime lock is
     /// free: then no live owner can exist.
+    #[cfg(windows)]
+    fn stale_sockets(&self) -> Result<Vec<PathBuf>, LaunchError> {
+        // Named pipes disappear on process death. The discovery record survives
+        // only an unclean exit. Never unlink a path supplied by that record.
+        Ok(self
+            .config
+            .read_record()?
+            .map(|_| self.config.record_path())
+            .into_iter()
+            .collect())
+    }
+    #[cfg(unix)]
     fn stale_sockets(&self) -> Result<Vec<PathBuf>, LaunchError> {
         let mut candidates = vec![self.standard_socket.clone()];
         if let Some(record) = self.config.read_record()?
@@ -391,7 +430,11 @@ impl Launcher {
             .arg(self.config.config_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(if cfg!(windows) {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            });
         command
     }
     /// A core this launcher spawned exited before it was seen ready.
@@ -483,4 +526,19 @@ impl Drop for Reap {
             });
         }
     }
+}
+
+/// Execute the installed offline helper with the CLI's lifetime on Windows.
+#[cfg(windows)]
+pub fn run_offline_helper(
+    path: &std::path::Path,
+    argv: Vec<String>,
+) -> std::io::Result<std::process::ExitStatus> {
+    windows_security::validate_executable(path)?;
+    let mut command = Command::new(path);
+    command.args(argv);
+    windows_security::job::apply_foreground_policy(&mut command);
+    let mut child = command.spawn()?;
+    let _job = windows_security::job::assign(&child)?;
+    child.wait()
 }

@@ -109,9 +109,9 @@ const PLACE_VARIABLES: &[(&str, bool)] =
 /// Whether `value` (a list of places when `list`) names only absolute places.
 fn is_absolute_place(value: &str, list: bool) -> bool {
     if list {
-        value.split(':').all(|place| place.starts_with('/'))
+        std::env::split_paths(value).all(|place| place.is_absolute())
     } else {
-        value.starts_with('/')
+        std::path::Path::new(value).is_absolute()
     }
 }
 

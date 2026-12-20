@@ -15,8 +15,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "io-util", "macros"] }
 
-# tokio's `net` does not build for wasm32-unknown-unknown; the Unix socket transport is its only user.
-[target.'cfg(unix)'.dependencies]
+# tokio's `net` does not build for wasm32-unknown-unknown; the desktop transport is its only user.
+[target.'cfg(any(unix, windows))'.dependencies]
 tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(unix)'.dev-dependencies]
