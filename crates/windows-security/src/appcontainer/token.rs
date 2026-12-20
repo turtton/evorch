@@ -11,40 +11,14 @@ use windows_sys::Win32::{
 pub(super) struct Package {
     sid: PSID,
     #[cfg(test)]
-    internet: Option<InternetClient>,
-}
-
-// Only the native qualification fixture can opt into this profile.
-#[cfg(test)]
-struct InternetClient {
-    // The grant points into this stable, DWORD-aligned allocation.
-    _sid: Box<[u32]>,
-    grant: SID_AND_ATTRIBUTES,
+    grants: Option<qualification::Grants>,
 }
 
 #[cfg(test)]
-impl InternetClient {
-    fn new() -> io::Result<Self> {
-        use windows_sys::Win32::System::SystemServices::SE_GROUP_ENABLED;
-        let mut size = SECURITY_MAX_SID_SIZE;
-        let mut storage =
-            vec![0_u32; (size as usize).div_ceil(size_of::<u32>())].into_boxed_slice();
-        let sid = storage.as_mut_ptr().cast();
-        // SAFETY: sufficient aligned storage for a well-known SID.
-        if unsafe { CreateWellKnownSid(WinCapabilityInternetClientSid, null_mut(), sid, &mut size) }
-            == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            _sid: storage,
-            grant: SID_AND_ATTRIBUTES {
-                Sid: sid,
-                Attributes: SE_GROUP_ENABLED as u32,
-            },
-        })
-    }
-}
+#[path = "qualification.rs"]
+mod qualification;
+#[cfg(test)]
+pub(super) use qualification::Mode;
 
 impl Package {
     #[cfg(test)]
@@ -68,7 +42,7 @@ impl Package {
         Ok(Self {
             sid,
             #[cfg(test)]
-            internet: None,
+            grants: None,
         })
     }
 
@@ -78,21 +52,18 @@ impl Package {
     }
 
     #[cfg(test)]
-    pub(super) fn internet_client(id: uuid::Uuid) -> io::Result<Self> {
+    pub(super) fn for_qualification(id: uuid::Uuid, mode: Mode) -> io::Result<Self> {
         let mut package = Self::derive(id)?;
-        package.internet = Some(InternetClient::new()?);
+        if !matches!(mode, Mode::Offline) {
+            package.grants = Some(qualification::Grants::new(mode)?);
+        }
         Ok(package)
     }
 
     pub(super) fn capabilities(&self) -> SECURITY_CAPABILITIES {
         #[cfg(test)]
-        if let Some(internet) = &self.internet {
-            return SECURITY_CAPABILITIES {
-                AppContainerSid: self.sid,
-                Capabilities: std::ptr::from_ref(&internet.grant).cast_mut(),
-                CapabilityCount: 1,
-                ..Default::default()
-            };
+        if let Some(grants) = &self.grants {
+            return grants.capabilities(self.sid);
         }
         SECURITY_CAPABILITIES {
             AppContainerSid: self.sid,
@@ -102,26 +73,8 @@ impl Package {
 
     fn verify_capabilities(&self, token: &OwnedHandle) -> io::Result<bool> {
         #[cfg(test)]
-        if self.internet.is_some() {
-            use windows_sys::Win32::System::SystemServices::{
-                SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT, SE_GROUP_MANDATORY,
-            };
-            let info = token_information(token, TokenCapabilities, size_of::<TOKEN_GROUPS>())?;
-            // SAFETY: the queried buffer holds the header and first entry.
-            // Its SID remains owned by this buffer until the comparison.
-            unsafe {
-                let groups = &*info.as_ptr().cast::<TOKEN_GROUPS>();
-                if groups.GroupCount != 1 {
-                    return Ok(false);
-                }
-                let item = groups.Groups[0];
-                let permitted =
-                    (SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY) as u32;
-                return Ok(!item.Sid.is_null()
-                    && IsWellKnownSid(item.Sid, WinCapabilityInternetClientSid) != 0
-                    && item.Attributes & SE_GROUP_ENABLED as u32 != 0
-                    && item.Attributes & !permitted == 0);
-            }
+        if let Some(grants) = &self.grants {
+            return grants.verify(token);
         }
         let info = token_information(token, TokenCapabilities, size_of::<u32>())?;
         // SAFETY: with no grants, only the GroupCount field is required.

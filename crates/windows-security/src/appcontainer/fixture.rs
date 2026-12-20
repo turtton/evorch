@@ -188,6 +188,32 @@ fn denied<T>(result: io::Result<T>) {
     );
 }
 
+// The Winsock provider catalog is a machine-wide OS resource. Check
+// whether it can be opened. Never read values or open user registry keys.
+fn catalog_open_status() -> u32 {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
+    };
+    let name = r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\Protocol_Catalog9";
+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let mut key = std::ptr::null_mut();
+    // SAFETY: fixed terminated key name and writable output pointer.
+    // The process owns and closes exactly one handle on success.
+    unsafe {
+        let status = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            name.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        );
+        if status == 0 {
+            RegCloseKey(key);
+        }
+        status
+    }
+}
+
 #[test]
 #[ignore = "copy launched by the isolated interpreter"]
 fn child() {
@@ -288,6 +314,7 @@ fn child() {
                 denied(File::options().write(true).open("input.txt"));
                 assert_eq!(fs::read_to_string("input.txt").unwrap(), "確認済み");
                 println!("filesystem-restricted");
+                println!("catalog-open={}", catalog_open_status());
             }
             use windows_sys::Win32::Networking::WinSock::{
                 WSACleanup, WSADATA, WSASYSCALLFAILURE, WSAStartup,
@@ -316,6 +343,12 @@ fn child() {
                     let err = result.unwrap_err();
                     assert_eq!(err.raw_os_error(), Some(10013), "{address}: {err}");
                     println!("access-denied");
+                }
+                if approved {
+                    let resolved = ("github.com", 443)
+                        .to_socket_addrs()
+                        .is_ok_and(|mut addresses| addresses.any(|address| address.is_ipv4()));
+                    println!("dns-ipv4={resolved}");
                 }
                 // SAFETY: balances this fixture's own successful WSAStartup.
                 unsafe {

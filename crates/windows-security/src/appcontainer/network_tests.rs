@@ -2,6 +2,7 @@
 //! loopback exemptions, local policy changes or production network path.
 use super::*;
 use std::ffi::OsString;
+use token::Mode;
 
 fn curl_head(stage: &Stage) -> (u32, bool) {
     let image = Shell::qualification_curl().unwrap();
@@ -65,16 +66,19 @@ fn measure_internet_client_against_offline_controls_before_enabling_network_acce
     crate::create_private(&private).unwrap();
     let marker = private.join("marker");
     fs::write(&marker, "unchanged").unwrap();
-    let mut offline_denied = false;
-    let mut internet_available = false;
-    for approved in [false, true] {
+    // Microsoft, "Implementing an AppContainer", specifies that an
+    // LPAC needs registryRead even for ordinary system registry keys.
+    // Test this distinction with a fixed fixture only. This grant is
+    // broader than the Winsock catalog and is never made in production.
+    for candidate in [
+        Mode::Offline,
+        Mode::Internet,
+        Mode::Registry,
+        Mode::RegistryInternet,
+    ] {
+        let approved = candidate.internet();
         let id = uuid::Uuid::new_v4();
-        let package = if approved {
-            Package::internet_client(id)
-        } else {
-            Package::derive(id)
-        }
-        .unwrap();
+        let package = Package::for_qualification(id, candidate).unwrap();
         let profile = Profile::register(id, &package).unwrap();
         let stage = fixture_for_package(&root.path().join(id.simple().to_string()), package);
         let args = [
@@ -100,25 +104,26 @@ fn measure_internet_client_against_offline_controls_before_enabling_network_acce
         if !init {
             assert_eq!(denied, if approved { 1 } else { 2 });
         }
-        if approved {
-            internet_available = !init && connected && code == 0 && headers;
-        } else {
+        if !approved {
             assert!(!connected && code != 0 && !headers);
-            offline_denied = !init && denied == 2;
         }
+        let dns = result.contains("dns-ipv4=true");
+        let catalog = result
+            .lines()
+            .find(|s| s.starts_with("catalog-open="))
+            .unwrap();
+        let offline_denied = !approved && !init && denied == 2;
+        let approved_https = approved && !init && connected && dns && code == 0 && headers;
         let diagnostic = result
             .lines()
             .find(|line| line.starts_with("internet-unavailable"))
             .unwrap_or_default();
         eprintln!(
-            "LPAC {mode}: startup_failed={init}, denied={denied}, connected={connected}, {diagnostic}, curl={code}, headers={headers}, fixture={elapsed:?}, request={:?}",
+            "LPAC internet {candidate:?}: {catalog}, startup_failed={init}, denied={denied}, connected={connected}, {diagnostic}, dns_ipv4={dns}, curl={code}, headers={headers}, offline_denied={offline_denied}, approved_https={approved_https}, fixture={elapsed:?}, request={:?}",
             start.elapsed() - elapsed
         );
         drop(stage);
         profile.close().unwrap();
     }
     assert!(host_reachable(public));
-    eprintln!(
-        "LPAC internet qualification: offline_denied={offline_denied}, approved_https={internet_available}"
-    );
 }
