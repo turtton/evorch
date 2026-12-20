@@ -1,19 +1,28 @@
-//! A core that speaks the workbench protocol over a real Unix socket and
+//! A core that speaks the workbench protocol over a local socket or pipe and
 //! answers the restart administration. Everything it saw is kept, and tests
 //! wait on what it saw (never on time).
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
+use std::path::{Path as Endpoint, PathBuf};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer as Stream;
+#[cfg(target_os = "linux")]
+use tokio::net::{UnixListener, UnixStream as Stream};
+#[cfg(windows)]
+#[path = "windows_pipe.rs"]
+mod windows_pipe;
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     sync::{Notify, mpsc},
     task::JoinHandle,
 };
+#[cfg(windows)]
+pub use windows_pipe::Endpoint;
 use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
@@ -212,8 +221,12 @@ pub struct State {
 
 pub struct FakeCore {
     pub epoch: u64,
+    #[cfg(target_os = "linux")]
     path: PathBuf,
+    #[cfg(windows)]
+    endpoint: Endpoint,
     shared: Arc<Shared>,
+    #[cfg(target_os = "linux")]
     accept: JoinHandle<()>,
 }
 
@@ -250,21 +263,17 @@ pub fn cursor(epoch: u64, sequence: u64) -> EventCursor {
 }
 
 impl FakeCore {
-    pub fn start(path: &Path, epoch: u64, capabilities: Vec<Capability>) -> Self {
+    pub fn start(path: &Endpoint, epoch: u64, capabilities: Vec<Capability>) -> Self {
         Self::start_as(path, epoch, capabilities, "fake-core")
     }
 
     /// A core of the given identity, as a launcher that names the core it wants requires.
     pub fn start_as(
-        path: &Path,
+        path: &Endpoint,
         epoch: u64,
         capabilities: Vec<Capability>,
         identity: &str,
     ) -> Self {
-        let _ = std::fs::remove_file(path);
-        let listener = core_instance::bind_private_socket(path).expect("bind the fake core socket");
-        listener.set_nonblocking(true).unwrap();
-        let listener = UnixListener::from_std(listener).unwrap();
         let shared = Arc::new(Shared {
             epoch,
             identity: identity.to_owned(),
@@ -318,23 +327,33 @@ impl FakeCore {
             subscription_ids: Mutex::new(HashMap::new()),
             sequence: Mutex::new(1),
         });
-        let accept = tokio::spawn({
+        #[cfg(target_os = "linux")]
+        let accept = {
+            let _ = std::fs::remove_file(path);
+            let listener =
+                core_instance::bind_private_socket(path).expect("bind the fake core socket");
+            listener.set_nonblocking(true).unwrap();
+            let listener = UnixListener::from_std(listener).unwrap();
             let shared = shared.clone();
-            async move {
+            tokio::spawn(async move {
                 let mut next = 0usize;
                 while let Ok((stream, _)) = listener.accept().await {
                     next += 1;
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    let task = tokio::spawn(serve(stream, shared.clone(), next, rx));
-                    shared.connections.lock().unwrap().push((next, tx, task));
+                    register(stream, &shared, next);
                 }
-            }
-        });
+            })
+        };
+        #[cfg(windows)]
+        path.activate(shared.clone());
         Self {
             epoch,
+            #[cfg(target_os = "linux")]
             path: path.to_owned(),
-            shared,
+            #[cfg(target_os = "linux")]
             accept,
+            #[cfg(windows)]
+            endpoint: path.clone(),
+            shared,
         }
     }
 
@@ -498,11 +517,17 @@ impl FakeCore {
 
     /// Close admission before a shutdown notice, while preserving established subscriptions.
     pub fn stop_admitting(&self) {
-        let _ = std::fs::remove_file(&self.path);
-        self.accept.abort();
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::fs::remove_file(&self.path);
+            self.accept.abort();
+        }
+        #[cfg(windows)]
+        self.endpoint.deactivate(&self.shared);
     }
 
-    /// The core goes away: the socket disappears, then every connection ends.
+    /// Withdraw this generation, then close its existing sessions.
+    /// On Unix this also removes the socket from the filesystem.
     ///
     /// A real core ends its sessions first, but it removes its socket before it
     /// releases its lifetime lock (evorch-core drops the instance last), so a peer
@@ -515,8 +540,7 @@ impl FakeCore {
     /// socket left behind then reads as a crash (the launcher counts it against
     /// the budget) or is connected to and served by a core that was stopped.
     pub fn stop_by_ref(&self) {
-        let _ = std::fs::remove_file(&self.path);
-        self.accept.abort();
+        self.stop_admitting();
         for (_, _, task) in self.shared.connections.lock().unwrap().drain(..) {
             task.abort();
         }
@@ -526,8 +550,7 @@ impl FakeCore {
     /// those frames and then the end of the stream, nearly at once. The socket is
     /// removed first, as in [`Self::stop_by_ref`].
     pub fn stop_after_flush(&self) {
-        let _ = std::fs::remove_file(&self.path);
-        self.accept.abort();
+        self.stop_admitting();
         let connections: Vec<_> = self.shared.connections.lock().unwrap().drain(..).collect();
         for (_, tx, _task) in connections {
             drop(tx);
@@ -1160,13 +1183,22 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
     reaction
 }
 
+fn register(stream: Stream, shared: &Arc<Shared>, next: usize) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(serve(stream, shared.clone(), next, rx));
+    shared.connections.lock().unwrap().push((next, tx, task));
+}
+
 async fn serve(
-    stream: UnixStream,
+    stream: Stream,
     shared: Arc<Shared>,
     conn: usize,
     mut outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
+    #[cfg(target_os = "linux")]
     let (mut read, mut write) = stream.into_split();
+    #[cfg(windows)]
+    let (mut read, mut write) = tokio::io::split(stream);
     let mut decoder = FrameDecoder::new(u32::MAX);
     let mut buffer = [0u8; 4096];
     let mut accepted = false;
