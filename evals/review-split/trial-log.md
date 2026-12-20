@@ -240,3 +240,4 @@
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Project-only shell queries with the pinned Git worker (F1, F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Checked Windows replay cleanup of read-only Git objects (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
 | #1954 | Yes | 0 | 0 | 0 | unavailable | Read-only full porcelain status in the Windows Git worker (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |
+| #1954 | Yes | 0 | 0 | 0 | unavailable | Short and porcelain status from nested project directories in the same Git worker (F3). Both approved R1. Worker and reviewer costs unavailable because these Codex runs have no evorch event database. |

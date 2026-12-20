@@ -8,7 +8,7 @@ pub(super) use repository::resolve;
 pub(super) enum Operation {
     Diff(Option<String>),
     ListFiles,
-    Status { no_renames: bool },
+    Status(crate::git_status::Options),
     Measure(crate::measurement::Baseline),
 }
 impl Operation {
@@ -22,20 +22,9 @@ impl Operation {
                 args.insert(0, "--list-files".into());
                 Ok(args)
             }
-            Self::Status { no_renames } => {
+            Self::Status(options) => {
                 let mut args = repository::prepare(stage, Some("."))?;
-                if !args.get(1).is_some_and(|cwd| cwd == ".") {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "run isolated git status at the repository root",
-                    ));
-                }
-                let mode = if no_renames {
-                    "--status-no-renames"
-                } else {
-                    "--status"
-                };
-                args.insert(0, mode.into());
+                args.insert(0, options.to_string().into());
                 Ok(args)
             }
             Self::Measure(baseline) => {

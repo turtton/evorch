@@ -4,6 +4,7 @@
 pub mod appcontainer;
 #[cfg(feature = "diff-worker")]
 pub mod diff_worker;
+mod git_status;
 pub mod installation;
 pub mod job;
 pub mod measurement;

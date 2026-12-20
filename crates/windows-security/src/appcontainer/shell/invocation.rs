@@ -460,27 +460,16 @@ impl Command {
         if name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe") {
             // This is a closed set of operations. No argument from the
             // command line is forwarded to the worker or to a host Git.
+            if filter {
+                return Err(invalid());
+            }
             let operation = match rest.trim_matches([' ', '\t']) {
-                "diff" if !filter => git::Operation::Diff(None),
-                "ls-files" if !filter => git::Operation::ListFiles,
-                "status --porcelain=v1 --untracked-files=all"
-                | "status --short --untracked-files=all"
-                    if !filter =>
-                {
-                    git::Operation::Status { no_renames: false }
-                }
-                "status --porcelain=v1 --untracked-files=all --no-renames"
-                | "status --short --untracked-files=all --no-renames"
-                    if !filter =>
-                {
-                    git::Operation::Status { no_renames: true }
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "run git diff, git ls-files or git status --short --untracked-files=all as a standalone command",
-                    ));
-                }
+                "diff" => git::Operation::Diff(None),
+                "ls-files" => git::Operation::ListFiles,
+                text => git::Operation::Status(crate::git_status::Options::parse(text).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput,
+                        "run git diff, git ls-files or git status --short as a standalone command")
+                })?),
             };
             return Ok(Self(Kind::Git(operation)));
         }
@@ -611,6 +600,8 @@ mod tests {
             "git diff",
             "git ls-files",
             "git status --short --untracked-files=all",
+            "git status -s",
+            "git status --porcelain",
             "  GIT.EXE\tls-files  ",
         ] {
             let mut invocation = Invocation::parse(script.into()).unwrap();

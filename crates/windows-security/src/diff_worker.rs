@@ -93,12 +93,12 @@ fn objects(git: &Path, hash: gix_hash::Kind) -> io::Result<gix_odb::Handle> {
 enum Query<'a> {
     Diff(Option<&'a str>),
     ListFiles(&'a str),
-    Status { no_renames: bool },
+    Status(crate::git_status::Options, &'a str),
 }
 
 fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
-    let settings = repository::validate(&git, matches!(operation, Query::Status { .. }))?;
+    let settings = repository::validate(&git, matches!(operation, Query::Status(..)))?;
     let index = git.join("index");
     let entries = if index.try_exists()? {
         index::parse(&read(&index, 64 << 20)?, settings.format)?
@@ -107,8 +107,8 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     };
     let mut patch = patch::Patch::default();
     let filter = match operation {
-        Query::Status { no_renames } => {
-            return measure::status::run(root, &settings, &entries, no_renames);
+        Query::Status(options, cwd) => {
+            return measure::status::run(root, &settings, &entries, options, cwd);
         }
         Query::Diff(_) if entries.is_empty() => return Ok(Vec::new()),
         Query::Diff(path) => path,
@@ -178,11 +178,7 @@ pub fn run() -> io::Result<()> {
             .write_all(&measure::run(&root, baseline)?);
     }
     let list = first == "--list-files";
-    let status = match first.to_str() {
-        Some("--status") => Some(false),
-        Some("--status-no-renames") => Some(true),
-        _ => None,
-    };
+    let status = first.to_str().and_then(crate::git_status::Options::parse);
     let root = PathBuf::from(if list || status.is_some() {
         args.next().ok_or_else(unsupported)?
     } else {
@@ -195,11 +191,8 @@ pub fn run() -> io::Result<()> {
     if !root.is_absolute() || args.next().is_some() {
         return Err(unsupported());
     }
-    let operation = if let Some(no_renames) = status {
-        if filter.as_deref() != Some(".") {
-            return Err(unsupported());
-        }
-        Query::Status { no_renames }
+    let operation = if let Some(options) = status {
+        Query::Status(options, filter.as_deref().ok_or_else(unsupported)?)
     } else if list {
         Query::ListFiles(filter.as_deref().ok_or_else(unsupported)?)
     } else {

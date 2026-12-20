@@ -1,7 +1,54 @@
-//! Porcelain v1 at the repository root. Share replay's verified tree,
+//! Short status and porcelain v1. Share replay's verified tree,
 //! ignored-file selection and index-aware text conversion. Unlike replay,
 //! status compares two separate pairs and never stages untracked files.
 use super::*;
+use crate::git_status::{Options, Untracked};
+use std::borrow::Cow;
+
+// Sort and group root-relative paths first. Only short output is relative
+// to the shell cwd. A directory containing cwd can itself collapse.
+fn relative<'a>(cwd: &str, path: &'a str) -> Cow<'a, str> {
+    if cwd == "." {
+        return Cow::Borrowed(path);
+    }
+    let mut suffix = path;
+    let mut parents = 0;
+    for component in cwd.split('/') {
+        if parents == 0
+            && let Some(rest) = suffix.strip_prefix(component)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            suffix = rest.strip_prefix('/').unwrap_or(rest);
+        } else {
+            parents += 1;
+        }
+    }
+    if parents == 0 {
+        return Cow::Borrowed(if suffix.is_empty() { "./" } else { suffix });
+    }
+    Cow::Owned("../".repeat(parents) + suffix)
+}
+
+// Index names are sorted. A missing tracked file still keeps its parent
+// expanded, whereas an entirely untracked subtree appears just once.
+fn collapsed<'a>(entries: &[index::Entry], path: &'a str) -> Option<&'a str> {
+    for (slash, _) in path.match_indices('/') {
+        if entries
+            .binary_search_by(|e| e.path.as_str().cmp(&path[..slash]))
+            .is_ok()
+        {
+            // A directory now occupies an indexed file's path. Normal
+            // status shows the deletion. -uall also shows its contents.
+            return None;
+        }
+        let prefix = &path[..=slash];
+        let i = entries.partition_point(|e| e.path.as_str() < prefix);
+        if !entries.get(i).is_some_and(|e| e.path.starts_with(prefix)) {
+            return Some(prefix);
+        }
+    }
+    Some(path)
+}
 
 fn record(
     out: &mut patch::Patch,
@@ -22,8 +69,10 @@ pub(in crate::diff_worker) fn run(
     root: &Path,
     settings: &config::Settings,
     entries: &[index::Entry],
-    no_renames: bool,
+    options: Options,
+    cwd: &str,
 ) -> io::Result<Vec<u8>> {
+    let cwd = if options.short { cwd } else { "." };
     let mut budget = Budget(512 << 20);
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
@@ -62,7 +111,7 @@ pub(in crate::diff_worker) fn run(
             (Some(old), Some(new)) if *old != (new.mode, new.id) => 'M',
             _ => ' ',
         };
-        if added && deleted && !no_renames {
+        if added && deleted && !options.no_renames {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "possible rename, append --no-renames for separate additions and deletions",
@@ -83,13 +132,31 @@ pub(in crate::diff_worker) fn run(
             ' '
         };
         if staged != ' ' || unstaged != ' ' {
-            record(&mut output, settings, staged, unstaged, path)?;
+            record(
+                &mut output,
+                settings,
+                staged,
+                unstaged,
+                &relative(cwd, path),
+            )?;
         }
     }
+    let mut last = None;
     for path in files.keys() {
-        if !index.contains_key(path) {
-            names.check_spelling(path)?;
-            record(&mut output, settings, '?', '?', path)?;
+        if index.contains_key(path) {
+            continue;
+        }
+        names.check_spelling(path)?;
+        let name = match options.untracked {
+            Untracked::Normal => collapsed(entries, path),
+            Untracked::All => Some(path.as_str()),
+            Untracked::No => None,
+        };
+        if let Some(name) = name
+            && last != Some(name)
+        {
+            record(&mut output, settings, '?', '?', &relative(cwd, name))?;
+            last = Some(name);
         }
     }
     Ok(output.0)

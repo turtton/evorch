@@ -348,8 +348,10 @@ for diagnosis and use a new output directory.
   shows unstaged changes in the nearest project repository. The latter
   lists tracked names relative to the current directory, including paths
   deleted from the working tree. Neither command writes the index.
-* From the repository root, run `git status --short --untracked-files=all`
-  or `git status --porcelain=v1 --untracked-files=all`. Append `--no-renames`
+* Run `git status --short` (or `-s`) for names relative to the current
+  directory. Use `--porcelain` (or `--porcelain=v1`) for root-relative paths.
+  Untracked directories appear once by default. Add `-uall` for individual
+  files or `-uno` to hide untracked files. Append `--no-renames`
   for separate additions and deletions when both are staged. The worker
   checks the local branch or detached HEAD and honors project ignore files.
   It refuses settings that can change the report, including external exclude

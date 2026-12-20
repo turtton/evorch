@@ -206,7 +206,19 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
         let root = tmp.path().canonicalize().unwrap();
         let run = |args: &[&str]| git(&root, args, &[]);
         let put = |name: &str, data: &[u8]| fs::write(root.join(name), data).unwrap();
-        let status = |no_renames| query(&root, Query::Status { no_renames });
+        let status = |no_renames| {
+            query(
+                &root,
+                Query::Status(
+                    crate::git_status::Options {
+                        short: false,
+                        untracked: crate::git_status::Untracked::All,
+                        no_renames,
+                    },
+                    ".",
+                ),
+            )
+        };
         let check = |no_renames| {
             let mut args = vec!["status", "--porcelain=v1", "--untracked-files=all"];
             if no_renames {
@@ -272,6 +284,36 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
         put("keep.log", b"untracked");
         put("spaces and 子", b"changed");
         put("子 新", b"text");
+        fs::create_dir_all(root.join("new sub/a/b")).unwrap();
+        fs::create_dir(root.join("ignored only")).unwrap();
+        put("ignored only/skip.log", b"ignored");
+        put("new sub/a/b/one", b"untracked");
+        put("new sub/a/b/two", b"untracked");
+        put("new sub.txt", b"sibling");
+        fs::create_dir_all(root.join("tracked/nested")).unwrap();
+        put("tracked/staged", b"visible");
+        put("tracked/nested/one", b"untracked");
+        put("tracked/extra", b"untracked");
+        run(&["add", "tracked/staged"]);
+        for cwd in [".", "tracked", "b", "new sub", "new sub/a/b"] {
+            for args in [
+                "status -s",
+                "status --porcelain",
+                "status -uall --short",
+                "status --short -uno",
+            ] {
+                let options = crate::git_status::Options::parse(args).unwrap();
+                let mut command = vec!["-C", cwd];
+                command.extend(args.split(' '));
+                let expected = git_bytes(&root, &command, &[]);
+                let actual = query(&root, Query::Status(options, cwd)).unwrap();
+                assert_eq!(
+                    String::from_utf8(actual).unwrap(),
+                    String::from_utf8(expected).unwrap(),
+                    "{format} {cwd} {args}"
+                );
+            }
+        }
         check(false);
         run(&["config", "core.quotepath", "false"]);
         check(false);

@@ -621,8 +621,11 @@ fn isolated_status_reports_staged_unstaged_and_untracked_without_mutation() {
     status("--short", "", false);
     check("--short", " --no-renames");
     assert_eq!(fs::read(path("gone")).unwrap(), b"before\r\n");
-    let cmd = Invocation::parse("git status --short --untracked-files=all".into()).unwrap();
-    assert!(f.prepare("sub folder", cmd).is_err());
+    for format in ["--short", "--porcelain=v1"] {
+        let cmd = Invocation::parse(format!("git status {format} --no-renames")).unwrap();
+        let expected = f.git(&["-C", "sub folder", "status", format, "--no-renames"]);
+        assert_eq!(f.execute("sub folder", cmd, true), expected);
+    }
     fs::write(path(".git/HEAD"), b"ref: refs/heads/../invalid\n").unwrap();
     status("--short", " --no-renames", false);
 }
