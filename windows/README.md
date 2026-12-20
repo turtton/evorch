@@ -20,6 +20,14 @@ Let evorch create its private configuration under
 junctions. GUI and CLI start or reuse the Core for that configuration.
 Exiting the client leaves the Core running.
 
+To stop the running Core, use the **Stop** tab in the workbench or run
+`evorch.exe core stop` and confirm. Wait for seal confirmation. A lost
+connection before confirmation leaves the outcome unknown. The next
+launch checks ownership, the running executable and the saved state before
+resuming eligible work. For a planned shutdown, use Stop before signing
+out or turning off the PC. Windows may end a console session before the
+Core can finish saving.
+
 Use `evorch.exe core graphs list` and `evorch.exe core quarantine list`
 against a running Core. These commands never launch a Core. Use `show ID`
 to inspect an entry before confirming a graph release, resume or quarantine
@@ -94,7 +102,7 @@ cargo build --locked --release -p evorch-renderer --lib
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
 * Linux-specific Claude Agent SDK isolation,
-  automatic update, safe restart and clean stop are unavailable.
+  automatic update and safe restart are unavailable.
 * Replaying untracked symbolic links requires Developer Mode or the
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling

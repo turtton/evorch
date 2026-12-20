@@ -35,6 +35,7 @@ pub(super) fn deadline_of(state: u64) -> u64 {
     state >> 1
 }
 /// The kind of an armed state word.
+#[cfg(target_os = "linux")]
 pub(super) fn kind_of(state: u64) -> Kind {
     if state & 1 == 1 {
         Kind::Planned

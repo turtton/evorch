@@ -42,6 +42,9 @@ pub(super) fn intent(intent: &AdminIntent) -> Option<&RequestCleanStop> {
 }
 
 impl AdminService {
+    pub fn clean_stop_enabled(&self) -> bool {
+        self.management_enabled() && self.stop.get().is_some()
+    }
     pub fn install_clean_stop(&self, ingress: Arc<dyn CleanStopIngress>) {
         assert!(
             self.stop.set(ingress).is_ok(),

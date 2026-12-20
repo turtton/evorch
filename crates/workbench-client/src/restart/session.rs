@@ -40,6 +40,24 @@ impl<'a> RestartAdmin<'a> {
         self.client.server_hello().has(Capability::SafeRestart)
     }
 
+    pub fn offers_clean_stop(&self) -> bool {
+        self.offers_restart() || self.client.server_hello().has(Capability::CleanStop)
+    }
+
+    /// A stop-only core has no restart status endpoint. The local hello
+    /// binds the request to this connection and a stale epoch is refused.
+    pub async fn clean_stop_epoch(
+        &self,
+    ) -> Result<workbench_protocol::wire::InstanceEpoch, AdminError> {
+        if self.offers_restart() {
+            Ok(self.status().await?.core_epoch)
+        } else if self.offers_clean_stop() {
+            Ok(self.client.server_hello().instance_epoch)
+        } else {
+            Err(ClientError::UnsupportedCapability(Capability::CleanStop).into())
+        }
+    }
+
     pub fn offers_recovery(&self) -> bool {
         self.offers_restart()
             || self

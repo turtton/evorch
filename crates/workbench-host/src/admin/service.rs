@@ -266,10 +266,10 @@ impl AdminService {
         intent: AdminIntent,
     ) -> Result<AuthorizedAdminRequest, AdminFailure> {
         self.ensure_published()?;
-        if cfg!(windows) && !scope::recovery_intent(&intent) {
-            return Err(unpublished());
-        }
         if let Some(stop) = stop::intent(&intent) {
+            if cfg!(windows) && !self.clean_stop_enabled() {
+                return Err(unpublished());
+            }
             stop::local(&context)?;
             intent.validate().map_err(|_| {
                 failure(
@@ -281,6 +281,11 @@ impl AdminService {
                 return Err(conflict());
             }
             return Ok(AuthorizedAdminRequest { intent, context });
+        }
+        // Only a verified clean stop reaches the dedicated stop mailbox.
+        // The remaining restart intents still require full restart support.
+        if cfg!(windows) && !scope::recovery_intent(&intent) {
+            return Err(unpublished());
         }
         self.authorize(&context, intent.action())?;
         intent.validate().map_err(|_| {

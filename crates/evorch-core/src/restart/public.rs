@@ -1,6 +1,10 @@
 //! Public restart adapter. Capability/production installation belongs to 5a-V.
+#[cfg(any(target_os = "linux", windows))]
+mod recipes;
 #[cfg(target_os = "linux")]
 use super::{RestartCoordinator, RestartId, RestartPhase, State};
+#[cfg(any(target_os = "linux", windows))]
+pub use recipes::*;
 #[cfg(target_os = "linux")]
 #[path = "public/implementation.rs"]
 mod implementation;

@@ -2,7 +2,7 @@
 use crate::Instance;
 use std::sync::Arc;
 
-/// A Linux cold instance's live lifetime lock, actual build and boot epoch.
+/// A cold instance's live lifetime lock, actual build and boot epoch.
 /// Holding this proof keeps the instance (and its lock) alive. It confers no
 /// database or manifest authority: recovery must also validate startup leases
 /// and consume one unique, complete clean seal through the writer.
@@ -39,10 +39,10 @@ impl ColdBootProof {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl Instance {
     /// Issue before ordinary admission. The caller supplies the new core's
-    /// nonzero epoch; build identity comes from the running ELF, not storage.
+    /// nonzero epoch; build identity comes from the running image, not storage.
     /// An inherited instance cannot turn planned evidence into cold authority,
     /// and each cold instance can issue only one proof.
     pub fn cold_boot_proof(self: &Arc<Self>, epoch: u64) -> std::io::Result<ColdBootProof> {
@@ -56,7 +56,7 @@ impl Instance {
                     "cold proof requires a cold instance and a nonzero boot epoch",
                 )
             })?;
-        let build = crate::handoff::running_elf_identity()?;
+        let build = crate::running_build_identity()?;
         fresh.set(()).map_err(|()| {
             std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -96,10 +96,7 @@ mod tests {
         let proof = instance.cold_boot_proof(2).unwrap();
         assert_eq!(proof.config_identity(), config.identity());
         assert_eq!(proof.epoch(), 2);
-        assert_eq!(
-            proof.build(),
-            crate::handoff::running_elf_identity().unwrap()
-        );
+        assert_eq!(proof.build(), crate::running_build_identity().unwrap());
         assert_eq!(
             instance.cold_boot_proof(2).unwrap_err().kind(),
             std::io::ErrorKind::AlreadyExists

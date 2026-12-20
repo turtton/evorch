@@ -10,6 +10,13 @@ pub(super) fn install(inputs: &Inputs<'_>) {
     inputs.host.admin.install_restart(std::sync::Arc::new(
         crate::restart::public::PublicRestartCoordinator,
     ));
+    #[cfg(windows)]
+    if let Some(stop) = &inputs.stop {
+        inputs
+            .host
+            .admin
+            .install_clean_stop(std::sync::Arc::new(stop.clone()));
+    }
     #[cfg(target_os = "linux")]
     if let Err(error) = install_linux(inputs) {
         // Registration is fail-closed. Do not publish a partly composed facade.

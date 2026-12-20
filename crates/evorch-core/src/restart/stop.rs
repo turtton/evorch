@@ -13,7 +13,7 @@ impl StopBoundary for CoreStopBoundary {
 impl RestartCoordinator {
     fn stop_at_boundary(&self, delivery: StopDelivery<'_>) -> Result<(), RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if state.clean_stop.is_some() {
             drop(state);
             return delivery.deliver();

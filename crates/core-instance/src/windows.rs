@@ -1,6 +1,7 @@
 //! Windows primitives for the same launch election, lifetime and discovery as Unix.
 //! A zero-share CreateFile handle holds an exclusive lock through its last duplicate.
 //! The pipe namespace has no stale filesystem node to remove.
+pub(super) mod image;
 use super::{ConfigIdentity, Instance, InstanceError, LaunchGuard, unsafe_path};
 use sha2::{Digest, Sha256};
 use std::{

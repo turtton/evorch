@@ -566,6 +566,7 @@ pub fn client_config() -> ClientConfig {
             revision: None,
         },
     );
+    config.optional_capabilities.push(Capability::CleanStop);
     config.local_surface = Some(LocalSurface::Desktop);
     config.required_capabilities = vec![
         Capability::Commands,
@@ -2336,7 +2337,10 @@ impl CoreClientScreen {
             }
             pass.render_overlays(ui.ctx());
             if !minimized {
-                let available = pass.is_available(features::FeatureId::Restart);
+                let available = pass.is_available(features::FeatureId::Restart)
+                    || (s.connected
+                        && !syncing_now
+                        && s.capabilities.contains(&Capability::CleanStop));
                 let restart_busy = pass.restart_in_flight();
                 #[cfg(unix)]
                 let update_busy = s.update.busy();
@@ -3046,7 +3050,14 @@ fn apply_effect(
             shell::Effect::ThemeSettings => {}
             shell::Effect::CoreLifecycle
             | shell::Effect::Settings(features::settings::SettingsIntent::RestartCore) => {
-                shared.clean_stop.open(clean_stop::Tab::Restart);
+                let tab = if shared.capabilities.contains(&Capability::CleanStop)
+                    && !shared.capabilities.contains(&Capability::SafeRestart)
+                {
+                    clean_stop::Tab::Stop
+                } else {
+                    clean_stop::Tab::Restart
+                };
+                shared.clean_stop.open(tab);
             }
             // Model Settings is the settings feature's own overlay: no tab is created or selected.
             shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {

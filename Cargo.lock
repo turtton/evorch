@@ -2496,6 +2496,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-security",
+ "windows-sys 0.61.2",
  "wiremock",
  "workbench-authority",
  "workbench-client",

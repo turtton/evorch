@@ -1,9 +1,8 @@
 //! Shared hosts have neither an inbox nor a path to mutable finalization.
 #[cfg(target_os = "linux")]
-use super::{
-    finalization::{FinalizationHandle, FinalizationInbox, PreparedFinalization},
-    product_exit::ProductExitContext,
-};
+use super::finalization::{FinalizationHandle, FinalizationInbox, PreparedFinalization};
+#[cfg(any(target_os = "linux", windows))]
+use super::product_exit::ProductExitContext;
 #[cfg(unix)]
 pub use tokio::net::UnixListener as LocalListener;
 use workbench_host::bootstrap::BootstrappedHost;
@@ -35,10 +34,11 @@ impl Listener for tokio::net::UnixListener {
 }
 pub(crate) enum LoopHost<'a> {
     Shared(&'a BootstrappedHost),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Owned {
         host: &'a mut BootstrappedHost,
         context: &'a ProductExitContext,
+        #[cfg(target_os = "linux")]
         inbox: Option<FinalizationInbox>,
     },
 }
@@ -46,7 +46,7 @@ impl LoopHost<'_> {
     pub(super) fn get(&self) -> &BootstrappedHost {
         match self {
             Self::Shared(host) => host,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Self::Owned { host, .. } => host,
         }
     }
@@ -82,7 +82,7 @@ impl LoopHost<'_> {
             },
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn clean_stop(
         &mut self,
         coordinator: &crate::restart::RestartCoordinator,

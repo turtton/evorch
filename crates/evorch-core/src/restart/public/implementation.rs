@@ -12,6 +12,7 @@ mod resolver;
 mod shell;
 #[path = "update.rs"]
 mod update;
+use super::recipes::*;
 use super::{RestartCoordinator, RestartId};
 use crate::restart::{
     PreparationFailure, PreparationPolicy, PreparationStage, resolution::ResolutionLease,
@@ -26,13 +27,12 @@ pub use local::{LocalTargets, Requirements};
 pub(crate) use observation::compare_ledgers;
 use observation::*;
 pub(crate) use observation::{
-    RecipeSourceProof, ledger_changed, ledger_keys, ledger_refusal, ordinary_recipe_progress,
-    read_ledger_refusal,
+    RecipeSourceProof, ledger_refusal, ordinary_recipe_progress, read_ledger_refusal,
 };
 use pending::{PendingResolution, ResolutionStart};
-use runtime::{RunId, quiesce::RecoveryRecipe};
+use runtime::RunId;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex},
 };
 pub use update::UpdateService;
@@ -54,66 +54,6 @@ use workbench_protocol::{
 const CHILD_REAP_REFUSAL: &str =
     "owned child reap unconfirmed; retrying restart cannot clear this record";
 
-pub type Recipes = BTreeMap<RunId, RecoveryRecipe>;
-/// Recipes and the binding generation inspected by their source. No always-valid default.
-pub struct ObservedRecipes {
-    pub recipes: Recipes,
-    pub bindings: workbench_host::lane::BindingObservation,
-    pub ledgers: RecipeLedgers,
-}
-/// Relational identities, not last-update timestamps or mutable display data.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecipeThreadLedger {
-    pub inspected_root: Option<RunId>,
-    pub lane: Option<(String, String, u64, u64)>,
-    pub thread: Option<RecipeThreadState>,
-    pub archive: workbench_host::areas::workspace::SidebarThreadArchive,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecipeThreadState {
-    pub root: Option<String>,
-    pub project_id: Option<String>,
-    pub project_root: Option<String>,
-    pub superseded: bool,
-}
-pub type RecipeLedgers = BTreeMap<String, RecipeThreadLedger>;
-pub type RecipeLedgerKeys = BTreeMap<String, Option<RunId>>;
-#[derive(Debug)]
-pub enum LedgerVerification {
-    Current(Option<storage::ThreadLedgerObservation>),
-    Changed(RecipeLedgers),
-}
-/// The integration supplies CURRENT recipes without changing CLI ownership policy.
-/// Runtime preflight remains authoritative; this port cannot grant execution authority.
-pub trait RecipeSource: Send + Sync + 'static {
-    fn collect(&self) -> AdminIo<'_, ObservedRecipes>;
-    /// Only a new inspection may repair a missing retained binding.
-    fn collect_for_admission(&self) -> AdminIo<'_, ObservedRecipes> {
-        self.collect()
-    }
-    fn collect_for_preparation<'a>(
-        &'a self,
-        _cause: &'a mut Option<crate::restart::PreparationCause>,
-    ) -> AdminIo<'a, ObservedRecipes> {
-        self.collect()
-    }
-    fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification>;
-
-    /// Read current values, including the archive authority, for these
-    /// threads. No stamp: callers use this to detect a refusal, not to admit.
-    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
-        Box::pin(async move {
-            if keys.is_empty() {
-                Ok(RecipeLedgers::new())
-            } else {
-                Err(error(
-                    ErrorCode::StorageUnavailable,
-                    "restart ledger reader unavailable",
-                ))
-            }
-        })
-    }
-}
 /// Hold the live Q2 collector's revision/empty-set lock through the supplied memory-only
 /// transition. A read followed by an unlocked comparison is NOT an implementation.
 /// No default/empty collector exists: unavailable Q2 wiring must fail closed.

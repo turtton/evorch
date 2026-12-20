@@ -1,5 +1,6 @@
 {
   "approvals.v1": "approvals.v1",
+  "clean_stop.v1": "clean_stop.v1",
   "commands.v1": "commands.v1",
   "committed_bodies.v1": "committed_bodies.v1",
   "conversation.v1": "conversation.v1",

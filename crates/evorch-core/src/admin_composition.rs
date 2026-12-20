@@ -10,7 +10,7 @@ use workbench_host::bootstrap::BootstrappedHost;
 pub mod capability;
 mod recovery;
 mod restart;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl crate::restart::RestartCoordinator {
     /// Invoke the internal shutdown owner with this host's authoritative
     /// bindings. No management operation or protocol command is installed.
@@ -71,7 +71,7 @@ pub struct Inputs<'a> {
         crate::lifecycle::finalization::FinalizationHandle,
         &'a crate::lifecycle::product_exit::ProductExitContext,
     )>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     stop: Option<crate::lifecycle::stop::StopHandle>,
 }
 impl<'a> Inputs<'a> {
@@ -81,11 +81,11 @@ impl<'a> Inputs<'a> {
             backend,
             #[cfg(target_os = "linux")]
             finalization: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             stop: None,
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn with_stop(mut self, handle: crate::lifecycle::stop::StopHandle) -> Self {
         self.stop = Some(handle);
         self

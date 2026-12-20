@@ -628,6 +628,36 @@ pub(super) fn is_lifecycle_action(action: &Action) -> bool {
 }
 
 #[test]
+fn a_stop_only_core_opens_the_existing_stop_panel_and_sends_once() {
+    let mut screen = screen(egui::vec2(960.0, 600.0));
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .capabilities
+            .retain(|cap| *cap != Capability::SafeRestart);
+        shared.capabilities.push(Capability::CleanStop);
+    }
+    screen.settle();
+    screen.open_core_lifecycle();
+    let button = screen.harness.get_by_label("Confirm core stop");
+    assert!(!button.accesskit_node().is_disabled());
+    button.click();
+    screen.harness.run_steps(3);
+    let actions = screen.settle();
+    let lifecycle = actions
+        .iter()
+        .filter(|action| is_lifecycle_action(action))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        lifecycle.as_slice(),
+        [Action::CleanStop {
+            observation: None,
+            ..
+        }]
+    ));
+}
+
+#[test]
 fn core_lifecycle_is_modal_and_not_a_dock_tab() {
     let mut screen = screen(egui::vec2(960.0, 600.0));
     screen

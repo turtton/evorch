@@ -2,6 +2,10 @@
 //! Ownership locks are released only by close; lock files are never unlinked.
 #[cfg(target_os = "linux")]
 pub mod handoff;
+#[cfg(target_os = "linux")]
+pub use handoff::running_elf_identity as running_build_identity;
+#[cfg(windows)]
+pub use windows::image::running_build_identity;
 
 #[cfg(windows)]
 mod windows;

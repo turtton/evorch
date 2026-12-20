@@ -40,7 +40,9 @@ impl AdminFacade for Leaf {
 }
 
 fn offered(hello: &workbench_protocol::handshake::ServerHello) -> bool {
-    hello.has(Capability::SafeRestart) || hello.has(Capability::RecoveryManagement)
+    hello.has(Capability::SafeRestart)
+        || hello.has(Capability::RecoveryManagement)
+        || hello.has(Capability::CleanStop)
 }
 
 #[tokio::test]
@@ -195,6 +197,7 @@ async fn the_product_switch_publishes_only_a_complete_supported_composition() {
         let hello = backend.hello();
         assert!(hello.has(Capability::RecoveryManagement));
         assert!(!hello.has(Capability::SafeRestart));
+        assert!(!hello.has(Capability::CleanStop));
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

@@ -1,6 +1,6 @@
 //! Current recipe evidence. Only initial admission can publish a missing
 //! binding, from current sidebar authority, never from a saved recipe.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 use crate::restart::public::{
     LedgerVerification, ObservedRecipes, RecipeLedgerKeys, RecipeLedgers, RecipeSource,
     RecipeThreadLedger, RecipeThreadState, Recipes, ledger_keys,

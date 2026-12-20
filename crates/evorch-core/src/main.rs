@@ -146,7 +146,18 @@ fn run() -> Result<(), BootstrapError> {
         )
         .map_err(|failure| -> BootstrapError { failure.error.into() })?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        core_instance::running_build_identity()?;
+        evorch_core::lifecycle::shutdown_watchdog::run_with_runtime(
+            (identity.config_dir().to_path_buf(), args.web, launch),
+            |(config_dir, web, launch), runtime, observer| {
+                runtime.block_on(serve(config_dir, web, launch, observer))
+            },
+        )
+        .map_err(|failure| -> BootstrapError { failure.error.into() })?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -157,16 +168,17 @@ async fn serve(
     web: bool,
     launch: LaunchGuard,
     #[cfg(target_os = "linux")] inbox: core_instance::handoff::ShutdownInbox,
-    #[cfg(target_os = "linux")] observer: evorch_core::lifecycle::shutdown_watchdog::Observer,
+    #[cfg(any(target_os = "linux", windows))]
+    observer: evorch_core::lifecycle::shutdown_watchdog::Observer,
     #[cfg(target_os = "linux")] mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
 ) -> Result<(), BootstrapError> {
     // The runtime exists and the entry work that needs one thread is done.
     // From here the watchdog itself observes a pending signal. A signal during
     // a long boot therefore starts the 85 s shutdown budget before the stop is
     // accepted, which only shortens what is left after acceptance.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     observer.watch_signals();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let teardown = observer.clone();
     evorch_core::logging::start();
     evorch_core::malloc_trim::spawn_periodic();
@@ -180,9 +192,9 @@ async fn serve(
         ownership_root: core_instance::ownership_root()?,
         project_root: std::env::current_dir()?,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let mut host = BootstrappedHost::open_cold_product(bootstrap, &instance.identity).await?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let mut host = BootstrappedHost::open_for_core_with_identity(
         bootstrap,
         &CoreGraphRecovery,
@@ -194,7 +206,7 @@ async fn serve(
         tracing::warn!(%error, "orphan scratch collection request failed");
     }
     let backend = HostBackend::new(host.host.clone(), instance.identity.clone());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let backend = backend.with_cold_startup_fence();
     let backend = Arc::new(backend);
     #[cfg(target_os = "linux")]
@@ -202,7 +214,7 @@ async fn serve(
     #[cfg(not(target_os = "linux"))]
     let signals = OperatorSignals::new()?;
     let mut lifecycle = LifecycleDriver::new(&host);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     lifecycle.set_shutdown_watchdog(observer)?;
     #[cfg(target_os = "linux")]
     let exit = evorch_core::lifecycle::product_exit::ProductExitContext::new(
@@ -212,6 +224,8 @@ async fn serve(
         lifecycle.control_drain(),
         options,
     );
+    #[cfg(windows)]
+    let exit = evorch_core::lifecycle::product_exit::ProductExitContext::new(instance.clone());
     // The lifecycle loop owns the server from here on and follows a changed [web]. `--web` stays on
     // whatever the settings say; a listener that cannot start only stops a core started with it.
     let (web_access, web_inbox) = WebAccess::new(web);
@@ -219,7 +233,7 @@ async fn serve(
     let server = match web_access.start_at_boot(&host.config.web, &backend).await {
         Ok(s) => s,
         Err(e) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             teardown.teardown_started();
             host.shutdown().await?;
             return Err(e.into());
@@ -236,7 +250,7 @@ async fn serve(
     let listener = match bound {
         Ok(l) => l,
         Err(e) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             teardown.teardown_started();
             if let Some(s) = server {
                 s.shutdown().await?;
@@ -246,7 +260,7 @@ async fn serve(
         }
     };
     if let Err(e) = backend.publish_endpoint(instance.clone()) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         teardown.teardown_started();
         if let Some(s) = server {
             s.shutdown().await?;
@@ -254,7 +268,7 @@ async fn serve(
         host.shutdown().await?;
         return Err(e.into());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Err(error) = host
         .activate_cold_product(&CoreGraphRecovery::for_cold_product(
             instance.clone(),
@@ -262,7 +276,7 @@ async fn serve(
         ))
         .await
     {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         teardown.teardown_started();
         backend.close();
         if let Some(s) = server {
@@ -277,8 +291,10 @@ async fn serve(
     let inputs = inputs
         .with_finalization(lifecycle.finalization(), &exit)
         .with_stop(lifecycle.stop_handle());
+    #[cfg(windows)]
+    let inputs = inputs.with_stop(lifecycle.stop_handle());
     evorch_core::admin_composition::install(&inputs);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     backend.finish_cold_startup();
     drop(launch); // close only; never unlock the parent/child shared OFD
     // Explicit readiness AFTER both listeners bind. stdout is machine-readable.
@@ -293,14 +309,14 @@ async fn serve(
             listener,
             server,
             signals,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             &exit,
         )
         .await;
     host.shutdown().await?;
     drop(backend);
     drop(host); // storage leases before the lifetime lock
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     drop(exit);
     drop(instance);
     outcome?;

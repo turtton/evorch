@@ -1,5 +1,5 @@
 # Exercise the installed layout without accessing the runner's real projects or models.
-param([Parameter(Mandatory)][string]$BuildDir)
+param([Parameter(Mandatory)][string]$BuildDir, [switch]$VerifyDatabase)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:LOCALAPPDATA ("evorch-test-" + [guid]::NewGuid())
 $bin = New-Item -ItemType Directory -Path "$root/bin" -Force
@@ -55,9 +55,9 @@ try {
         elseif ($cores[0].Id -ne $first) { throw 'The second client did not reuse Core' }
     }
 
-    & "$bin/evorch.exe" core stop --yes --user-config "$root/config"
-    if ($LASTEXITCODE -ne 1 -or !(Get-Process -Id $first -ErrorAction SilentlyContinue)) {
-        throw 'Unsupported clean stop must be refused without changing Core'
+    & "$bin/evorch.exe" core restart status --user-config "$root/config"
+    if ($LASTEXITCODE -ne 1 -or $cores[0].HasExited) {
+        throw 'Unsupported planned restart must be refused without changing Core'
     }
 
     foreach ($group in 'graphs', 'quarantine') {
@@ -86,6 +86,49 @@ try {
         if (!$gui.WaitForExit(10000)) { throw 'GUI process did not terminate' }
     }
     if ($cores[0].HasExited) { throw 'Losing the GUI stopped the shared Core' }
+
+    # The stop client must observe the terminal seal, not just an accepted
+    # request. A fresh cold launch then consumes that exact durable seal.
+    foreach ($generation in 1..2) {
+        # Keep a process handle open so .NET can read the exit code even
+        # when a detached Core exits before the stop client returns.
+        $null = $cores[0].Handle
+        $response = & "$bin/evorch.exe" core stop --yes --user-config "$root/config"
+        Write-Host ($response -join "`n")
+        if ($LASTEXITCODE -or !($response -match '^Seal confirmed ')) {
+            throw "Core did not confirm the seal for generation $generation"
+        }
+        if (!$cores[0].WaitForExit(15000)) { throw 'Sealed Core did not exit' }
+        if ($cores[0].ExitCode -ne 0) {
+            throw "Sealed Core exited with code $($cores[0].ExitCode)"
+        }
+        if ($generation -eq 1) {
+            & "$bin/evorch.exe" reindex-threads --user-config "$root/config" --wait
+            if ($LASTEXITCODE) { throw 'Cold activation after clean stop failed' }
+            $cores = @(Get-Process evorch-core | Where-Object Path -EQ "$bin\evorch-core.exe")
+            if ($cores.Count -ne 1 -or $cores[0].HasExited) { throw 'Expected a new active Core' }
+        }
+    }
+    if ($VerifyDatabase) {
+        # Both processes have exited. Read an isolated CI database without
+        # sharing any connection with the product writer.
+        @'
+import pathlib, sqlite3, sys
+db = pathlib.Path(sys.argv[1]).resolve()
+with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as connection:
+    rows = connection.execute("""
+        SELECT phase, old_epoch, adopted_epoch, old_build, adopted_build
+        FROM restart_transactions WHERE purpose = 'clean_stop' ORDER BY rowid
+    """).fetchall()
+assert len(rows) == 2, rows
+first, second = rows
+assert first[0] in ("adopted", "completed") and second[0] == "sealed", rows
+assert first[1] != first[2] and first[2] == second[1], rows
+assert first[3] == first[4] == second[3] == sys.argv[2], rows
+print("Cold boot adopted the first seal under a fresh epoch")
+'@ | python -I - "$root/config/evorch-events.db" ("sha256:" + (Get-FileHash "$bin/evorch-core.exe").Hash.ToLowerInvariant())
+        if ($LASTEXITCODE) { throw 'Clean stop storage verification failed' }
+    }
 } finally {
     Pop-Location
     Get-Process evorch-core -ErrorAction SilentlyContinue | Where-Object Path -EQ "$bin\evorch-core.exe" | Stop-Process -Force

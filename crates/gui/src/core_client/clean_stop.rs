@@ -110,6 +110,7 @@ impl Panel {
     }
 
     /// An update sent the stop itself: the Stop tab follows it, from its first fact.
+    #[cfg(unix)]
     pub fn adopt_update(&mut self) {
         if matches!(self.phase, Phase::Ready | Phase::Refused(_)) {
             self.phase = Phase::Waiting;
@@ -117,6 +118,7 @@ impl Panel {
     }
 
     /// The update's stop did not happen: nothing is waiting any more.
+    #[cfg(unix)]
     pub fn update_not_stopped(&mut self) {
         self.phase = Phase::Ready;
     }
@@ -257,7 +259,9 @@ impl Panel {
                 match self.tab {
                     Tab::Restart => {
                         if !render_restart(ui, (viewport.height() * 0.48).min(320.0)) {
-                            ui.label(if connected {
+                            ui.label(if connected && available {
+                                "The connected core does not offer safe restart."
+                            } else if connected {
                                 "The connected core does not offer safe restart or clean stop."
                             } else {
                                 "Connect to the core to use Restart or Stop."
@@ -441,6 +445,7 @@ pub(super) struct Requests {
 impl Requests {
     /// The stop an Update sent on this connection is the primary of a follow-up too: its watch
     /// is shared, its reply stays with the Update, whose verdict nothing here changes.
+    #[cfg(unix)]
     pub fn adopt_primary(&mut self, watch: StopWatch, epoch: InstanceEpoch) {
         if self.primary.is_none() {
             self.primary = Some(watch);
@@ -469,14 +474,13 @@ impl Requests {
             epoch
         } else {
             let admin = RestartAdmin::new(client);
-            if !admin.offers_restart() {
+            if !admin.offers_clean_stop() {
                 return Err("This core does not expose clean-stop management.".into());
             }
             admin
-                .status()
+                .clean_stop_epoch()
                 .await
                 .map_err(|error| error.to_string())?
-                .core_epoch
         };
         self.epoch = Some(epoch);
         let request = RequestCleanStop {

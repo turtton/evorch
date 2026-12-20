@@ -2322,7 +2322,7 @@ async fn pause_for_reconnect(
 }
 
 /// What the update this window started means for the connection that just ended.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 enum UpdateOutcome {
     /// No update, or one that stopped nothing: the ordinary rules apply.
     Normal,

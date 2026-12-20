@@ -143,10 +143,10 @@ impl Flow<'_> {
         if !cfg!(target_os = "linux")
             && !matches!(
                 command,
-                AdminCommand::Quarantine(_) | AdminCommand::Graphs(_)
+                AdminCommand::Quarantine(_) | AdminCommand::Graphs(_) | AdminCommand::Stop { .. }
             )
         {
-            self.warn("safe restart and clean stop require Linux");
+            self.warn("safe restart requires Linux");
             return exit::FAILURE;
         }
         let client = match self

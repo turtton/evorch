@@ -45,11 +45,11 @@ impl IdleGrace {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod shutdown_watchdog;
 #[cfg(target_os = "linux")]
 pub mod signals;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use signals::OperatorSignals;
 /// Signal handles are installed before publishing readiness, in both production and workers.
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -69,48 +69,24 @@ impl OperatorSignals {
         tokio::select! { _ = self.terminate.recv() => (), _ = self.interrupt.recv() => () }
     }
 }
-#[cfg(windows)]
-pub struct OperatorSignals {
-    interrupt: tokio::signal::windows::CtrlC,
-    terminate: tokio::signal::windows::CtrlBreak,
-    close: tokio::signal::windows::CtrlClose,
-    shutdown: tokio::signal::windows::CtrlShutdown,
-}
-#[cfg(windows)]
-impl OperatorSignals {
-    pub fn new() -> std::io::Result<Self> {
-        use tokio::signal::windows::*;
-        Ok(Self {
-            interrupt: ctrl_c()?,
-            terminate: ctrl_break()?,
-            close: ctrl_close()?,
-            shutdown: ctrl_shutdown()?,
-        })
-    }
-    async fn received(&mut self) {
-        tokio::select! {
-            _=self.interrupt.recv()=>(),
-            _=self.terminate.recv()=>(),
-            _=self.close.recv()=>(),
-            _=self.shutdown.recv()=>(),
-        }
-    }
-}
 /// Shared signal/idle/restart arbitration. Client loss never cancels a restart attempt.
 pub mod control;
 #[cfg(target_os = "linux")]
 pub mod finalization;
 pub(crate) mod loop_host;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod product_exit;
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+#[path = "lifecycle/console.rs"]
+pub mod signals;
+#[cfg(any(target_os = "linux", windows))]
 pub mod stop;
 mod web_switch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use crate::restart::clean_stop::{CleanStop, CleanStopOrigin, CleanStopProgress};
 use loop_host::LoopHost;
 pub struct LifecycleDriver {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     watchdog: Option<shutdown_watchdog::Observer>,
     control: control::ControlDrainHandle,
     control_requests: tokio::sync::mpsc::UnboundedReceiver<control::Request>,
@@ -119,9 +95,9 @@ pub struct LifecycleDriver {
     finalization: finalization::FinalizationHandle,
     #[cfg(target_os = "linux")]
     finalization_inbox: Option<finalization::FinalizationInbox>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     stop: stop::StopHandle,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     stop_requests: tokio::sync::mpsc::UnboundedReceiver<stop::Request>,
     /// Where the settings area asks for another `[web]`, and the state it shares with the core.
     web_control: Option<(
@@ -141,10 +117,10 @@ impl LifecycleDriver {
         let restart = crate::restart::RestartCoordinator::new(host);
         #[cfg(target_os = "linux")]
         let (finalization, inbox) = finalization::channel(restart.clone());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let (stop, stop_requests) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             watchdog: None,
             control: control::ControlDrainHandle(send),
             control_requests,
@@ -153,9 +129,9 @@ impl LifecycleDriver {
             finalization,
             #[cfg(target_os = "linux")]
             finalization_inbox: Some(inbox),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             stop: stop::StopHandle(stop, restart),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             stop_requests,
             #[cfg(test)]
             drain_barrier: None,
@@ -164,7 +140,7 @@ impl LifecycleDriver {
         }
     }
     /// Optional outside product entry; product wrappers require all wiring receipts.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn set_shutdown_watchdog(
         &mut self,
         observer: shutdown_watchdog::Observer,
@@ -192,7 +168,7 @@ impl LifecycleDriver {
     pub fn finalization(&self) -> finalization::FinalizationHandle {
         self.finalization.clone()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn stop_handle(&self) -> stop::StopHandle {
         self.stop.clone()
     }
@@ -219,21 +195,22 @@ impl LifecycleDriver {
         listener: loop_host::LocalListener,
         web: Option<workbench_web::WebServer>,
         signals: OperatorSignals,
-        #[cfg(target_os = "linux")] context: &product_exit::ProductExitContext,
+        #[cfg(any(target_os = "linux", windows))] context: &product_exit::ProductExitContext,
     ) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let host =
             LoopHost::Owned {
                 host,
                 context,
+                #[cfg(target_os = "linux")]
                 inbox: Some(self.finalization_inbox.take().ok_or_else(|| {
                     std::io::Error::other("finalization receiver already consumed")
                 })?),
             };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let host = LoopHost::Shared(host);
         // The inbox guard already lives in this scope if validation fails.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.validate_signals(&signals)?;
         self.run_loop(
             host,
@@ -246,7 +223,7 @@ impl LifecycleDriver {
         )
         .await
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn validate_signals(&self, signals: &OperatorSignals) -> std::io::Result<()> {
         if let Some(observer) = &self.watchdog {
             signals.set_shutdown_watchdog(observer.clone())?;
@@ -289,7 +266,7 @@ impl LifecycleDriver {
         // Shared callers cannot retain a live but unserviced receiver.
         #[cfg(target_os = "linux")]
         drop(self.finalization_inbox.take());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.validate_signals(&signals)?;
         self.run_with_clock(
             host,
@@ -364,11 +341,11 @@ impl LifecycleDriver {
         let index_work = host.get().thread_index_work_notify();
         let adoption = host.get().runtime.input_adoption_notifier();
         let mut restart = self.restart.subscribe();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let mut clean_stop = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let mut public_acceptance = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let mut initial_receipts = 0;
         let outcome = loop {
             host.get().host.lock().unwrap().service_mut().poll();
@@ -390,18 +367,18 @@ impl LifecycleDriver {
             );
             let expired = clock.expired(deadline);
             let grace_over = clock.expired(renderer_grace);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let stop_request = self.stop_requests.recv();
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let stop_request = std::future::pending::<Option<()>>();
             tokio::select! {
                 _ = signals.received() => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     { initial_receipts = signals.receipts(); clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts, self.watchdog.as_ref()); }
                     break Ok(());
                 },
                 request = stop_request => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     if let Some(request) = request {
                         match request {
                             stop::Request::Internal(reply) => {
@@ -418,7 +395,7 @@ impl LifecycleDriver {
                         }
                         if clean_stop.is_some() { break Ok(()); }
                     }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", windows)))]
                     let _ = request;
                 }
                 command = host.recv_finalization() => {
@@ -568,13 +545,13 @@ impl LifecycleDriver {
         };
         // Every exit from the loop (signal, accepted stop, idle, accept error)
         // is a teardown, before approvals, joins or any acknowledgement wait.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(observer) = &self.watchdog {
             observer.teardown_started();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let cleaning = clean_stop.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let cleaning = false;
         let approvals = host.get().runtime.pending_approvals().len();
         if !cleaning && approvals > 0 {
@@ -589,7 +566,7 @@ impl LifecycleDriver {
             inbox.close();
         }
         drop(listener);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(operation) = clean_stop {
             if let Some(request) = public_acceptance {
                 request.accept(&operation, true);
@@ -599,7 +576,7 @@ impl LifecycleDriver {
         } else {
             self.restart.transition_to_shutdown();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         self.restart.transition_to_shutdown();
         backend.close();
         let _ = shutdown.send(true);
@@ -619,7 +596,7 @@ impl LifecycleDriver {
         outcome
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     async fn finish_clean_stop(
         &mut self,
         operation: CleanStop,
@@ -675,7 +652,7 @@ impl LifecycleDriver {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn start_signal_stop(
     host: &mut LoopHost<'_>,
     coordinator: &crate::restart::RestartCoordinator,

@@ -142,13 +142,13 @@ impl HostBackend {
     pub fn install_update(&self, service: Arc<crate::restart::public::UpdateService>) {
         let _ = self.update.set(service);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn with_cold_startup_fence(self) -> Self {
         self.closing.store(true, Ordering::SeqCst);
         self
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn finish_cold_startup(&self) {
         self.closing.store(false, Ordering::SeqCst);
     }
@@ -273,11 +273,14 @@ impl HostBackend {
         let mut hello = self.hello.clone();
         hello.instance_epoch = self.projection.instance_epoch();
         if self.management_published() {
-            hello.capabilities.push(if cfg!(windows) {
-                Capability::RecoveryManagement
+            if cfg!(windows) {
+                hello.capabilities.push(Capability::RecoveryManagement);
+                if self.status.clean_stop_enabled() {
+                    hello.capabilities.push(Capability::CleanStop);
+                }
             } else {
-                Capability::SafeRestart
-            });
+                hello.capabilities.push(Capability::SafeRestart);
+            }
         }
         hello.status = self.transport_status(
             self.projection.cached_status(),
@@ -679,9 +682,14 @@ impl WorkbenchBackend for HostBackend {
     async fn server_hello(&self, context: &IngressContext) -> Result<ServerHello, WorkbenchError> {
         let mut hello = self.hello();
         if !context.authority().is_verified_local() {
-            hello
-                .capabilities
-                .retain(|c| !matches!(c, Capability::SafeRestart | Capability::RecoveryManagement));
+            hello.capabilities.retain(|c| {
+                !matches!(
+                    c,
+                    Capability::SafeRestart
+                        | Capability::RecoveryManagement
+                        | Capability::CleanStop
+                )
+            });
         }
         Ok(hello)
     }
