@@ -25,6 +25,14 @@ fn main() {
     };
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))
         .join("evorch-sandbox-launcher");
+    // A check of the macOS adapter from another host (the Linux lint job) has
+    // no Apple toolchain. It embeds an empty image, which the launcher refuses
+    // to install, so such a build compiles but launches nothing.
+    if !env::var("HOST").is_ok_and(|host| host.contains("apple-darwin")) {
+        println!("cargo::warning=not built on macOS: the sandbox launcher is left empty");
+        std::fs::write(&output, []).expect("empty launcher image");
+        return;
+    }
     let status = Command::new(&cc)
         .args(["-arch", &arch, "-std=c11", "-O2", "-Wall", "-Wextra", "-o"])
         .arg(&output)

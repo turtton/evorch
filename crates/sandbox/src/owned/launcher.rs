@@ -183,6 +183,11 @@ fn launcher_executable() -> io::Result<&'static Path> {
 fn install(base: &Path) -> io::Result<PathBuf> {
     use sha2::Digest as _;
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    if IMAGE.is_empty() {
+        return Err(io::Error::other(
+            "this build has no launcher image (it was not built on macOS)",
+        ));
+    }
     // SAFETY: reads this process's real user id.
     let uid = unsafe { libc::getuid() };
     let directory = base.join(format!("evorch-sandbox-launcher-{uid}"));
