@@ -1171,6 +1171,8 @@ fn isolated_sparse_directory_queries_expand_only_the_index_trees() {
                 .count(),
             2
         );
+        fs::write(f.workspace.join("sub folder/ok"), b"staged\n").unwrap();
+        f.git(&["add", "sub folder/ok"]);
         // Configure a conversion command only after constructing the
         // repository. Raw metadata queries must not run it.
         f.git(&["config", "filter.lfs.clean", "touch filter-sentinel"]);
@@ -1182,6 +1184,8 @@ fn isolated_sparse_directory_queries_expand_only_the_index_trees() {
             "ls-files",
             "ls-files --stage",
             "ls-files --unmerged",
+            "diff --cached --name-status",
+            "diff --staged --name-only -- hidden",
             "show :hidden/例.txt",
             "show :other/例.txt",
             "branch --show-current",
@@ -1212,5 +1216,18 @@ fn isolated_sparse_directory_queries_expand_only_the_index_trees() {
         assert!(!f.workspace.join("hidden").exists());
         assert!(!f.workspace.join("other").exists());
         assert!(!f.workspace.join("filter-sentinel").exists());
+        // No source file can be imported through a hard link. A cached
+        // name report needs only .git, even for the selected path.
+        let ok = f.workspace.join("sub folder/ok");
+        fs::hard_link(&ok, f.temp.path().join("held")).unwrap();
+        assert_eq!(
+            f.execute(
+                "sub folder",
+                Invocation::shell("git diff --cached --name-status -- ok".into()).unwrap(),
+                true
+            ),
+            b"M\tsub folder/ok\n"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 }

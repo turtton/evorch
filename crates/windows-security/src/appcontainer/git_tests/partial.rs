@@ -18,7 +18,15 @@ fn partial_clones_only_expose_available_verified_objects() {
         // Capture the oracle before marking a pack as promised or
         // removing an object. No Git process runs after this point.
         let id = String::from_utf8(f.git(&["rev-parse", "HEAD:absent"])).unwrap();
+        f.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{},pending", id.trim()),
+        ]);
         let commands = [
+            "diff --cached --name-status",
+            "diff --staged --name-only -- pending",
             "ls-files",
             "ls-files --stage",
             "show :local",
@@ -55,6 +63,8 @@ fn partial_clones_only_expose_available_verified_objects() {
             assert_eq!(invoke(command, true), bytes, "{format} {command}");
         }
         for command in [
+            "diff --cached",
+            "diff --name-status",
             "show :absent",
             "show HEAD:absent",
             "log -1 --oneline",

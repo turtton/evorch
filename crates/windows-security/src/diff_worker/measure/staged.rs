@@ -162,6 +162,26 @@ pub(in crate::diff_worker) fn run(
         filter,
         !cached || no_renames,
     )?;
+    if source.names_from_index(presentation) {
+        // The index checksum and all tree hashes have been verified. Git
+        // compares modes and IDs here, even if a promised blob is absent.
+        // No checkout, attribute driver or working conflict can affect it.
+        if entries
+            .iter()
+            .any(|e| !matches!(e.mode, 0o100644 | 0o100755) || e.id.is_null())
+            || base.values().any(|(_, id)| id.is_null())
+        {
+            return Err(unsupported());
+        }
+        let mut output = patch::Patch::default();
+        for (path, pair) in pairs {
+            let code = if pair.conflict != 0 { 'U' } else { pair.code() };
+            if code != ' ' {
+                output.named(settings, presentation, code, path)?;
+            }
+        }
+        return Ok(output.0);
+    }
     let mut directories = Directories::default();
     let mut attributes =
         attributes::Attributes::load(root, &mut directories, entries, &store, settings)?;
@@ -172,12 +192,7 @@ pub(in crate::diff_worker) fn run(
     let (mut added, mut deleted) = (false, false);
     for (path, pair) in pairs {
         if pair.conflict != 0 {
-            if !cached {
-                return Err(unsupported());
-            }
-            directories.check_conflict(root, path)?;
-            output.named(settings, presentation, 'U', path)?;
-            continue;
+            return Err(unsupported());
         }
         if cached && pair.code() == ' ' {
             continue;

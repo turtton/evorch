@@ -18,6 +18,13 @@ const STAGED: &str = "--cached";
 const SEPARATE: &str = "--cached --no-renames";
 
 impl Source {
+    /// Both sides of a cached name comparison are stored in .git.
+    /// Patches still need the working tree's presentation rules.
+    pub(crate) fn names_from_index(self, output: Output) -> bool {
+        matches!(self, Self::Index { .. })
+            && matches!(output, Output::NameOnly | Output::NameStatus)
+    }
+
     pub(crate) fn marker(self) -> Option<&'static str> {
         match self {
             Self::Worktree => None,

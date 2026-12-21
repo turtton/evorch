@@ -351,12 +351,7 @@ impl Invocation {
                     Scope::Worktree(pin.as_ref())
                 }
                 Kind::Git(_, Some(_)) => return Err(invalid()),
-                Kind::Git(
-                    git::Operation::ListFiles(_)
-                    | git::Operation::IndexBlob(..)
-                    | git::Operation::Head(_),
-                    None,
-                ) => Scope::GitMetadata(cwd),
+                Kind::Git(operation, None) if operation.metadata_only() => Scope::GitMetadata(cwd),
                 Kind::Git(
                     git::Operation::Diff {
                         path: Some(path), ..
@@ -1004,6 +999,27 @@ mod tests {
             "git %COMMAND%",
         ] {
             assert!(Invocation::parse(script.into()).is_err(), "{script}");
+        }
+    }
+
+    #[test]
+    fn only_cached_name_reports_can_omit_the_entire_worktree_for_a_diff() {
+        let cwd = std::path::Path::new("nested");
+        for (command, metadata) in [
+            ("git diff --name-only --staged", true),
+            ("git diff --cached --name-status -- src", true),
+            ("git diff --cached", false),
+            ("git diff --name-status HEAD", false),
+            ("git diff --name-only -- src", false),
+            ("git diff --name-only", false),
+        ] {
+            let plan = Invocation::parse(command.to_owned()).unwrap();
+            let scope = plan.layout(cwd).unwrap().unwrap().scope;
+            assert_eq!(
+                matches!(scope, Scope::GitMetadata(dir) if dir == cwd),
+                metadata,
+                "{command}"
+            );
         }
     }
 

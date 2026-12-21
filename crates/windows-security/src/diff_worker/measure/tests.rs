@@ -1058,19 +1058,32 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
         let tree = ObjectId::from_hex(run(&["rev-parse", "HEAD^{tree}"]).as_bytes()).unwrap();
         let store = objects(&root.join(".git"), kind).unwrap();
         assert!(super::compare(&root, &store, tree, &mut Budget(512 << 20)).is_err());
-        let reject_names = || {
-            for source in [Source::Worktree, cached] {
-                assert!(query(&root, Query::Diff(source, None, Output::NameStatus)).is_err());
-            }
+        let check_names = || {
+            assert!(
+                query(
+                    &root,
+                    Query::Diff(Source::Worktree, None, Output::NameStatus)
+                )
+                .is_err()
+            );
+            let expected = git_bytes(
+                &root,
+                &["--no-optional-locks", "diff", "--cached", "--name-status"],
+                &[],
+            );
+            assert_eq!(
+                query(&root, Query::Diff(cached, None, Output::NameStatus)).unwrap(),
+                expected
+            );
         };
-        // Ambiguous layouts and unresolved rule files fail even when
-        // the colliding path is ignored, absent or an empty directory.
+        // Ambiguous working layouts and unresolved attributes prevent
+        // worktree comparison, but never change the cached name report.
         fs::create_dir(root.join("sub dir/2-例")).unwrap();
         assert!(status().is_err());
-        reject_names();
+        check_names();
         fs::remove_dir(root.join("sub dir/2-例")).unwrap();
         fs::create_dir(root.join("sub dir/4-例")).unwrap();
-        reject_names();
+        check_names();
         fs::remove_dir(root.join("sub dir/4-例")).unwrap();
         fs::write(root.join("blocked"), b"ignored\n").unwrap();
         for path in [
@@ -1082,7 +1095,7 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
             insert(&format!("0 {zero}\t{path}\n100644 {id} 2\t{path}\n"));
             assert!(status().is_err(), "{path}");
             if path != ".gitignore" && path != "sub dir/.gitignore" {
-                reject_names();
+                check_names();
             }
             fs::write(&index, &before).unwrap();
         }

@@ -36,8 +36,8 @@ impl Directories {
             .transpose()
     }
 
-    // A cached conflict, or one without stage 2, does not depend on
-    // working bytes. Still reject aliases and directory/file conflicts.
+    // A working diff without stage 2 needs no working bytes. Still
+    // reject aliases and directory/file conflicts in the worktree.
     fn check_conflict(&mut self, root: &Path, path: &str) -> io::Result<()> {
         if let Some(file) = self.locate(root, path)?
             && !fs::metadata(file)?.is_file()
@@ -184,7 +184,7 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
 fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::Result<Vec<u8>> {
     if coverage == Coverage::OmittedTarget {
         match operation {
-            Query::Diff(_, None, _) => (),
+            Query::Diff(source, None, output) if !source.names_from_index(output) => (),
             Query::Status(_, cwd)
                 if cwd == "."
                     || (!cwd.contains('\\')
@@ -203,6 +203,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let git = root.join(".git");
     let purpose = match operation {
         Query::Index(..) => config::Purpose::IndexOnly,
+        Query::Diff(source, _, output) if source.names_from_index(output) => config::Purpose::Head,
         Query::Diff(Source::Worktree, ..) => config::Purpose::Worktree,
         _ => config::Purpose::Comparison,
     };
@@ -211,13 +212,13 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let entries = if index.try_exists()? {
         let bytes = read(&index, 64 << 20)?;
         match operation {
-            Query::Index(..) => index::inspect(&bytes, settings.format, settings.sparse_index)?,
+            _ if matches!(purpose, config::Purpose::IndexOnly | config::Purpose::Head) => {
+                index::inspect(&bytes, settings.format, settings.sparse_index)?
+            }
             Query::Status(..)
-            | Query::Diff(
-                Source::Worktree | Source::Index { .. },
-                _,
-                Output::NameOnly | Output::NameStatus,
-            ) => index::with_conflicts(&bytes, settings.format)?,
+            | Query::Diff(Source::Worktree, _, Output::NameOnly | Output::NameStatus) => {
+                index::with_conflicts(&bytes, settings.format)?
+            }
             _ => index::parse(&bytes, settings.format)?,
         }
     } else {

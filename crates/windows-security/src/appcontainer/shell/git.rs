@@ -109,8 +109,16 @@ impl Operation {
         })
     }
 
+    pub(super) fn metadata_only(&self) -> bool {
+        match self {
+            Self::ListFiles(_) | Self::IndexBlob(..) | Self::Head(_) => true,
+            Self::Diff { source, output, .. } => source.names_from_index(*output),
+            Self::Status(_) | Self::Measure(_) => false,
+        }
+    }
+
     pub(super) fn can_omit_target(&self) -> bool {
-        matches!(self, Self::Diff { path: None, .. } | Self::Status(_))
+        !self.metadata_only() && matches!(self, Self::Diff { path: None, .. } | Self::Status(_))
     }
 
     pub(super) fn prepare(
