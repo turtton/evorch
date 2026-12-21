@@ -64,7 +64,11 @@ pub(crate) fn platform_system_regions() -> Vec<PathBuf> {
                     std::fs::read_link("/var/db/xcode_select_link").ok(),
                     real,
                 );
-                regions.extend(selected.filter(|dir| !regions.contains(dir)));
+                regions.extend(
+                    selected
+                        .map(developer_region)
+                        .filter(|dir| !regions.contains(dir)),
+                );
                 regions
             })
             .clone()
@@ -112,6 +116,17 @@ fn developer_dir(
         .filter(|path| path.is_absolute())
         .filter_map(|path| real(&path))
         .find(|path| is_developer_dir(path) && path.is_dir())
+}
+
+/// The region a developer directory needs. `xcrun` and `xcodebuild` of an
+/// Xcode bundle also read its `Contents/Info.plist` and the frameworks next to
+/// `Contents/Developer`, so a bundle's whole `Contents` is the region.
+#[cfg(target_os = "macos")]
+fn developer_region(dir: PathBuf) -> PathBuf {
+    if dir == Path::new(COMMAND_LINE_TOOLS) {
+        return dir;
+    }
+    dir.parent().map_or(dir.clone(), Path::to_path_buf)
 }
 
 /// Whether the real path `path` is the Command Line Tools or the
@@ -244,6 +259,21 @@ mod tests {
             let real = |path: &Path| path.canonicalize().ok();
             assert_eq!(developer_dir(variable, selected, real), expected);
         }
+    }
+
+    // Given: an Xcode bundle's developer directory and the Command Line Tools / When: choosing
+    // the region each needs / Then: the bundle's whole Contents, and the Command Line Tools as is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_xcode_bundle_reads_its_whole_contents() {
+        assert_eq!(
+            developer_region(PathBuf::from("/Applications/Xcode.app/Contents/Developer")),
+            PathBuf::from("/Applications/Xcode.app/Contents")
+        );
+        assert_eq!(
+            developer_region(PathBuf::from(COMMAND_LINE_TOOLS)),
+            PathBuf::from(COMMAND_LINE_TOOLS)
+        );
     }
 
     // Given: developer directories that are Data-volume aliases of an application, or volume

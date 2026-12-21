@@ -436,7 +436,13 @@ As built (step 7):
 - Workloads, run with the host's forwarded `PATH` and its own caches: git creates a repository and
   commits; Cargo builds and tests a crate, whether it is a rustup proxy (settings and toolchains through
   the private HOME's links) or a devShell's Cargo in `/nix/store`; the Command Line Tools driver
-  `/usr/bin/cc` (an `xcrun` shim) compiles, links and runs a program. A devShell puts `/nix/store` paths
+  `/usr/bin/cc` (an `xcrun` shim) compiles, links and runs a program. On the hosted runner Cargo is a
+  Homebrew rustup, so the workload boundary declares `/opt/homebrew` as a read-only allowed directory
+  until step 8 adds the Homebrew regions. Two findings from the runner, where Xcode is selected with
+  `xcode-select -s`: `xcrun` reads the link `/private/var/select/developer_dir`, which the base rules
+  now allow, and an Xcode bundle's tools read `Contents/Info.plist` and the frameworks next to
+  `Contents/Developer`, so the system region of a bundle is its whole `Contents`, not only
+  `Contents/Developer`. The Command Line Tools stay one region as before. A devShell puts `/nix/store` paths
   on `PATH`, which work. Profile links whose chain leaves `/nix/store` do not resolve inside the
   sandbox: `/run/current-system/sw/bin` (nix-darwin) goes through `/private/var/run`, and
   `/nix/var/nix/profiles/default/bin` through `/nix/var`. Neither is mounted by bwrap either, so a tool

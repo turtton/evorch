@@ -3,14 +3,20 @@
 
 use std::{fs, path::Path};
 
-use sandbox::SandboxBoundary;
+use sandbox::{LivePaths, PathAccess, SandboxBoundary};
 
 use super::{Fixture, detect, run, sandboxed_shell};
 
 /// The boundary of an ordinary run: the workspace, a scratch, and the host's
-/// own Cargo and rustup caches, linked into the private HOME.
+/// own Cargo and rustup caches, linked into the private HOME. A Homebrew prefix
+/// on this host is declared read-only until step 8 makes it a system region, so
+/// a Homebrew rustup (the hosted runner's Cargo) is reachable.
 fn ordinary(fixture: &Fixture, workspace: &Path) -> SandboxBoundary {
-    SandboxBoundary::new(workspace.to_owned()).with_scratch(fixture.dir("scratch"))
+    let boundary = SandboxBoundary::new(workspace.to_owned()).with_scratch(fixture.dir("scratch"));
+    match Path::new("/opt/homebrew").canonicalize() {
+        Ok(prefix) => boundary.with_allowed(LivePaths::new(vec![prefix]), PathAccess::ReadOnly),
+        Err(_) => boundary,
+    }
 }
 
 fn assert_runs(fixture: &Fixture, workspace: &Path, label: &str, script: &str) -> String {
@@ -70,7 +76,7 @@ fn cargo_builds_and_tests_a_crate_in_the_workspace() {
         &fixture,
         &workspace,
         "cargo",
-        r#"set -e; command -v cargo > /dev/null || { echo "PATH=$PATH"; ls -la "$HOME/.cargo/" "$HOME/.cargo/bin/" 2>&1; exit 127; }; cd "$1/probe"; cargo build --offline -q; cargo test --offline -q"#,
+        r#"set -e; cd "$1/probe"; cargo build --offline -q; cargo test --offline -q"#,
     );
 }
 
