@@ -438,8 +438,10 @@ for diagnosis and use a new output directory.
   Until the first commit this shows staged additions. After the first commit,
   use `git diff HEAD` for the combined changes to tracked files. Files
   removed from the index stay deleted even if an untracked copy remains.
-  Limit any diff to
-  one literal file or directory relative to the current directory, as in
+  To see only changed paths, add `--name-only`. For a list prefixed
+  with `A`, `D` or `M`, use `--name-status`. For example, run
+  `git diff --cached --name-status`. The names are repository-relative
+  even in a subdirectory. Limit any diff to a literal path as in
   `git diff -- src/main.rs` or `git diff --cached -- "sub folder"`. Use the
   exact name. Globs, parent traversal and pathspec magic are refused.
   Paths in the patch remain repository-relative. When the selection contains

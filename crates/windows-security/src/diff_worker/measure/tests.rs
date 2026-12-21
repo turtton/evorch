@@ -307,7 +307,7 @@ fn primary_checkout_ignores_secondary_worktree_pointers() {
     assert!(!expected.is_empty());
     let check = || {
         assert_eq!(
-            query(&root, Query::Diff(Source::Worktree, None)).unwrap(),
+            query(&root, Query::Diff(Source::Worktree, None, Output::Patch)).unwrap(),
             expected
         );
         assert_eq!(
@@ -317,14 +317,14 @@ fn primary_checkout_ignores_secondary_worktree_pointers() {
         assert_eq!(query(&root, Query::ListFiles(".")).unwrap(), b"data\n");
     };
     check();
-    assert!(query(&other, Query::Diff(Source::Worktree, None)).is_err());
+    assert!(query(&other, Query::Diff(Source::Worktree, None, Output::Patch)).is_err());
     assert!(query(&other, Query::ListFiles(".")).is_err());
     // The snapshot still describes the main checkout if the external
     // worktree vanished. A redirect at its own root remains forbidden.
     fs::rename(&other, temp.path().join("moved")).unwrap();
     check();
     fs::write(root.join(".git/commondir"), b"../outside\n").unwrap();
-    assert!(query(&root, Query::Diff(Source::Worktree, None)).is_err());
+    assert!(query(&root, Query::Diff(Source::Worktree, None, Output::Patch)).is_err());
 }
 
 #[test]
@@ -486,14 +486,22 @@ fn staged_patch_uses_only_head_and_index_even_when_working_files_differ() {
             }
             args.extend(["--", path]);
             let expected = git_bytes(root, &args, &[]);
-            let got = query(root, Query::Diff(Source::Index { no_renames }, Some(path))).unwrap();
+            let got = query(
+                root,
+                Query::Diff(Source::Index { no_renames }, Some(path), Output::Patch),
+            )
+            .unwrap();
             assert_eq!(got, expected, "{path}");
         };
         let check = || {
             let expected = git_bytes(root, &["diff", "--cached"], &[]);
             let index = root.join(".git/index");
             let before = fs::read(&index).ok();
-            let got = query(root, Query::Diff(Source::Index { no_renames: false }, None)).unwrap();
+            let got = query(
+                root,
+                Query::Diff(Source::Index { no_renames: false }, None, Output::Patch),
+            )
+            .unwrap();
             assert_eq!(
                 String::from_utf8(got).unwrap(),
                 String::from_utf8(expected).unwrap()
@@ -538,12 +546,22 @@ fn staged_patch_uses_only_head_and_index_even_when_working_files_differ() {
         put(".git/HEAD", format!("{head}\n").as_bytes());
         check();
         put("sub/.gitattributes", b"* diff=custom\n");
-        assert!(query(root, Query::Diff(Source::Index { no_renames: false }, None)).is_err());
+        assert!(
+            query(
+                root,
+                Query::Diff(Source::Index { no_renames: false }, None, Output::Patch)
+            )
+            .is_err()
+        );
         fs::remove_file(root.join("sub/.gitattributes")).unwrap();
         put("new", b"deleted\n");
         run(&["add", "new"]);
         assert!(
-            query(root, Query::Diff(Source::Index { no_renames: false }, None)).is_err(),
+            query(
+                root,
+                Query::Diff(Source::Index { no_renames: false }, None, Output::Patch)
+            )
+            .is_err(),
             "possible rename"
         );
         // A rename whose other side is excluded appears as a single
@@ -556,7 +574,13 @@ fn staged_patch_uses_only_head_and_index_even_when_working_files_differ() {
         check();
         filtered("sub", false);
         run(&["config", "diff.renames", "copies"]);
-        assert!(query(root, Query::Diff(Source::Index { no_renames: false }, None)).is_err());
+        assert!(
+            query(
+                root,
+                Query::Diff(Source::Index { no_renames: false }, None, Output::Patch)
+            )
+            .is_err()
+        );
     }
 }
 
@@ -568,7 +592,10 @@ fn head_patch_uses_index_membership_and_worktree_content() {
         let run = |args: &[&str]| git(root, args, &[]);
         let put = |path: &str, data: &[u8]| fs::write(root.join(path), data).unwrap();
         let head = |path: Option<&str>, no_renames| {
-            query(root, Query::Diff(Source::Head { no_renames }, path))
+            query(
+                root,
+                Query::Diff(Source::Head { no_renames }, path, Output::Patch),
+            )
         };
         let check = |path: Option<&str>, no_renames: bool| {
             let mut args = vec!["diff"];
@@ -657,5 +684,87 @@ fn head_patch_uses_index_membership_and_worktree_content() {
         check(None, false);
         fs::remove_file(root.join(".git/index")).unwrap();
         check(None, false);
+    }
+}
+
+#[test]
+fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
+    for format in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| git_bytes(root, args, &[]);
+        let put = |path: &str, data: &[u8]| fs::write(root.join(path), data).unwrap();
+        let check = |source, flags: &[&str]| {
+            for (option, output) in [
+                ("--name-only", Output::NameOnly),
+                ("--name-status", Output::NameStatus),
+            ] {
+                let mut args = vec!["-C", "sub dir", "diff", option];
+                args.extend(flags);
+                let expected = git(&args);
+                assert_eq!(
+                    query(root, Query::Diff(source, None, output)).unwrap(),
+                    expected,
+                    "{format} {args:?}"
+                );
+                for (path, filter) in [
+                    (".", "sub dir"),
+                    ("name 変更.txt", "sub dir/name 変更.txt"),
+                    ("absent", "sub dir/absent"),
+                ] {
+                    let mut limited = args.clone();
+                    limited.extend(["--", path]);
+                    let expected = git(&limited);
+                    assert_eq!(
+                        query(root, Query::Diff(source, Some(filter), output)).unwrap(),
+                        expected,
+                        "{format} {limited:?}"
+                    );
+                }
+            }
+        };
+        git(&[
+            "init",
+            "--template=",
+            "--initial-branch=main",
+            &format!("--object-format={format}"),
+        ]);
+        for key in ["core.autocrlf", "core.filemode"] {
+            git(&["config", key, "false"]);
+        }
+        fs::create_dir(root.join("sub dir")).unwrap();
+        put("sub dir/name 変更.txt", b"before\r\n");
+        put("bin", b"binary\0original");
+        put("mode", b"no content change\n");
+        put("removed", b"staged deletion\n");
+        put("gone", b"worktree deletion\n");
+        git(&["add", "."]);
+        check(Source::Index { no_renames: false }, &["--cached"]);
+        git(&["commit", "-qm", "base"]);
+        check(Source::Worktree, &[]);
+        put("bin", b"binary\0changed");
+        put("sub dir/name 変更.txt", b"staged\r\n");
+        put("added", b"new\n");
+        git(&["add", "."]);
+        git(&["update-index", "--chmod=+x", "mode"]);
+        git(&["update-index", "--force-remove", "removed"]);
+        fs::remove_file(root.join("gone")).unwrap();
+        put("sub dir/name 変更.txt", b"working again\r\n");
+        git(&["repack", "-ad"]);
+        for quote in ["true", "false"] {
+            git(&["config", "core.quotepath", quote]);
+            check(Source::Worktree, &[]);
+            check(
+                Source::Index { no_renames: true },
+                &["--staged", "--no-renames"],
+            );
+            check(Source::Head { no_renames: true }, &["--no-renames", "HEAD"]);
+            for source in [
+                Source::Index { no_renames: false },
+                Source::Head { no_renames: false },
+            ] {
+                assert!(query(root, Query::Diff(source, None, Output::NameStatus)).is_err());
+            }
+        }
     }
 }

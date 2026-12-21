@@ -293,6 +293,7 @@ impl Invocation {
             first: Command(Kind::Git(
                 git::Operation::Diff {
                     source: crate::git_patch::Source::Worktree,
+                    output: crate::git_patch::Output::Patch,
                     path,
                 },
                 None,
@@ -814,6 +815,11 @@ mod tests {
         for script in [
             "git diff",
             "git diff --cached",
+            "git diff --name-only",
+            "git diff --name-status HEAD",
+            "git diff HEAD --name-only -- src",
+            "git diff --cached --name-status --no-renames -- src/lib.rs",
+            "git diff --name-only --staged",
             "git diff HEAD",
             "git diff HEAD -- .",
             "git diff --no-renames HEAD -- ./src",
@@ -852,6 +858,13 @@ mod tests {
             "git branch --show-current main",
             "git branch --show-current >file",
             "echo x | git branch --show-current",
+            "git diff --name-status --name-status",
+            "git diff --cached --name-status --name-only",
+            "git diff --name-only HEAD --name-only",
+            "git diff --name-only --patch",
+            "git diff --name-status -z",
+            "git diff --name-only | sort",
+            "git diff --diff-name-only",
             "git diff --cached HEAD",
             "git diff HEAD --staged",
             "git diff HEAD --no-renames",

@@ -191,6 +191,7 @@ jobs:
               'isolated_head_queries_find_the_nearest_repository_and_match_git',
               'metadata_queries_check_each_repository_but_skip_unrelated_worktree_files',
               'linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files',
+              'diff_name_reports_follow_git_byte_order_modes_and_quoting',
               'incomplete_or_unsupported_linked_metadata_cannot_use_the_primary_checkout',
               'explicit_searches_select_only_exact_roots_and_check_each_ancestor',
               'unfiltered_diff_checks_the_index_before_omitting_unrelated_build_output',

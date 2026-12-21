@@ -43,3 +43,30 @@ impl Source {
         }
     }
 }
+
+/// A display format changes only the rendering of verified differences.
+/// Replay patches and status never accept these request markers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Output {
+    Patch,
+    NameOnly,
+    NameStatus,
+}
+
+impl Output {
+    pub(crate) fn marker(self) -> Option<&'static str> {
+        match self {
+            Self::Patch => None,
+            Self::NameOnly => Some("--diff-name-only"),
+            Self::NameStatus => Some("--diff-name-status"),
+        }
+    }
+
+    #[cfg(feature = "diff-worker")]
+    pub(crate) fn from_marker(marker: &std::ffi::OsStr) -> Self {
+        [Self::NameOnly, Self::NameStatus]
+            .into_iter()
+            .find(|o| o.marker().is_some_and(|m| marker == m))
+            .unwrap_or(Self::Patch)
+    }
+}

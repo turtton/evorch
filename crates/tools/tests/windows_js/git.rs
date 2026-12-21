@@ -252,6 +252,8 @@ async fn separate_project(primary: &Path) {
     for (cmd, expected) in [
         ("git branch --show-current", "linked"),
         ("git diff --cached", ""),
+        ("git diff --name-status", "M\t"),
+        ("git diff HEAD --name-only", "1.txt"),
         ("git status --porcelain", " M "),
     ] {
         let out = shell.execute(json!({"command":cmd})).await.unwrap();
@@ -274,6 +276,6 @@ async fn separate_project(primary: &Path) {
     let stats = ledger.child_stats();
     assert_eq!(
         (stats.registered, stats.reaped, stats.unconfirmed),
-        (4, 4, 0)
+        (6, 6, 0)
     );
 }

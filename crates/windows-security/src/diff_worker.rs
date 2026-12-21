@@ -90,7 +90,7 @@ fn objects(git: &Path, hash: gix_hash::Kind) -> io::Result<gix_odb::Handle> {
     )
 }
 
-use crate::git_patch::Source;
+use crate::git_patch::{Output, Source};
 
 fn selected(filter: Option<&str>, path: &str) -> bool {
     filter.is_none_or(|name| {
@@ -103,7 +103,7 @@ fn selected(filter: Option<&str>, path: &str) -> bool {
 }
 
 enum Query<'a> {
-    Diff(Source, Option<&'a str>),
+    Diff(Source, Option<&'a str>, Output),
     ListFiles(&'a str),
     Status(crate::git_status::Options, &'a str),
 }
@@ -164,7 +164,7 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
 fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::Result<Vec<u8>> {
     if coverage == Coverage::OmittedTarget {
         match operation {
-            Query::Diff(_, None) => (),
+            Query::Diff(_, None, _) => (),
             Query::Status(_, cwd)
                 if cwd == "."
                     || (!cwd.contains('\\')
@@ -185,7 +185,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         &git,
         matches!(
             operation,
-            Query::Status(..) | Query::Diff(Source::Index { .. } | Source::Head { .. }, _)
+            Query::Status(..) | Query::Diff(Source::Index { .. } | Source::Head { .. }, ..)
         ),
     )?;
     let index = git.join("index");
@@ -196,15 +196,17 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     };
     coverage.check(entries.iter().map(|entry| entry.path.as_str()))?;
     let mut patch = patch::Patch::default();
-    let filter = match operation {
-        Query::Diff(source @ (Source::Index { .. } | Source::Head { .. }), filter) => {
-            return measure::staged::run(root, &settings, &entries, filter, source, coverage);
+    let (filter, output) = match operation {
+        Query::Diff(source @ (Source::Index { .. } | Source::Head { .. }), filter, output) => {
+            return measure::staged::run(
+                root, &settings, &entries, filter, source, coverage, output,
+            );
         }
         Query::Status(options, cwd) => {
             return measure::status::run(root, &settings, &entries, options, cwd, coverage);
         }
-        Query::Diff(Source::Worktree, _) if entries.is_empty() => return Ok(Vec::new()),
-        Query::Diff(Source::Worktree, path) => path,
+        Query::Diff(Source::Worktree, ..) if entries.is_empty() => return Ok(Vec::new()),
+        Query::Diff(Source::Worktree, path, output) => (path, output),
         Query::ListFiles(cwd) => {
             let prefix = if cwd == "." {
                 String::new()
@@ -243,7 +245,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         };
         let after = working_version(before, new.as_mut(), &mut attributes, &entry.path)?;
         patch.change(
-            patch::Format::Display(&store, &settings),
+            patch::Format::Display(&store, &settings, output),
             &entry.path,
             Some(before),
             after,
@@ -289,9 +291,18 @@ pub fn run() -> io::Result<()> {
     } else {
         (first, Coverage::Complete)
     };
+    let output = Output::from_marker(&first);
+    let first = if output == Output::Patch {
+        first
+    } else {
+        args.next().ok_or_else(unsupported)?
+    };
     let source = Source::from_marker(&first);
     let list = first == "--list-files";
     let status = first.to_str().and_then(crate::git_status::Options::parse);
+    if output != Output::Patch && (list || status.is_some()) {
+        return Err(unsupported());
+    }
     let root = PathBuf::from(if source.marker().is_some() || list || status.is_some() {
         args.next().ok_or_else(unsupported)?
     } else {
@@ -309,7 +320,7 @@ pub fn run() -> io::Result<()> {
     } else if list {
         Query::ListFiles(filter.as_deref().ok_or_else(unsupported)?)
     } else {
-        Query::Diff(source, filter.as_deref())
+        Query::Diff(source, filter.as_deref(), output)
     };
     let output = query_snapshot(&root, operation, coverage)?;
     io::stdout().lock().write_all(&output)

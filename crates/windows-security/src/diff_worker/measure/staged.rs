@@ -123,6 +123,7 @@ pub(in crate::diff_worker) fn run(
     filter: Option<&str>,
     source: Source,
     coverage: Coverage,
+    presentation: Output,
 ) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
@@ -181,7 +182,7 @@ pub(in crate::diff_worker) fn run(
             return Err(ambiguous_rename());
         }
         output.change(
-            patch::Format::Display(&store, settings),
+            patch::Format::Display(&store, settings, presentation),
             path,
             before,
             after,

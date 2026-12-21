@@ -1,7 +1,7 @@
 //! Format Git display and reversible replay patches. Keep output private until every
 //! selected file and object has been checked.
 mod replay;
-use super::{config::Settings, repository::unsupported};
+use super::{Output, config::Settings, repository::unsupported};
 use gix_hash::{Kind, ObjectId, Prefix};
 use similar::TextDiff;
 use std::io::{self, Write};
@@ -65,7 +65,7 @@ pub(super) struct Version<'a> {
 }
 
 pub(super) enum Format<'a> {
-    Display(&'a gix_odb::Handle, &'a Settings),
+    Display(&'a gix_odb::Handle, &'a Settings, Output),
     Replay(Kind),
 }
 
@@ -80,18 +80,32 @@ impl Patch {
         if before.map(|v| (v.id, v.mode)) == after.map(|v| (v.id, v.mode)) {
             return Ok(());
         }
+        if let Format::Display(_, settings, output) = format
+            && output != Output::Patch
+        {
+            if output == Output::NameStatus {
+                let code = match (before, after) {
+                    (None, Some(_)) => 'A',
+                    (Some(_), None) => 'D',
+                    (Some(_), Some(_)) => 'M',
+                    (None, None) => unreachable!(),
+                };
+                write!(self, "{code}\t")?;
+            }
+            return writeln!(self, "{}", settings.quote(path));
+        }
         let quote = |prefix| {
             let name = format!("{prefix}/{path}");
             match format {
                 Format::Replay(_) => gix_quote::ansi_c::quote(name.as_str().into()).to_string(),
-                Format::Display(_, settings) => settings.quote(&name),
+                Format::Display(_, settings, _) => settings.quote(&name),
             }
         };
         let a = quote("a");
         let b = quote("b");
         let hash = match format {
             Format::Replay(kind) => kind,
-            Format::Display(_, settings) => settings.format,
+            Format::Display(_, settings, _) => settings.format,
         };
         let id = |side: Option<Version<'_>>| side.map_or_else(|| ObjectId::null(hash), |v| v.id);
         let old = id(before);
@@ -122,8 +136,8 @@ impl Patch {
         }
         let label = |id: ObjectId| match format {
             Format::Replay(_) => Ok(id.to_string()),
-            Format::Display(_, _) if id.is_null() => Ok("0000000".to_owned()),
-            Format::Display(store, _) => abbreviate(store, id),
+            Format::Display(..) if id.is_null() => Ok("0000000".to_owned()),
+            Format::Display(store, ..) => abbreviate(store, id),
         };
         writeln!(self, "index {}..{}{suffix}", label(old)?, label(new)?)?;
         let old = before.map_or(&[][..], |f| f.data);

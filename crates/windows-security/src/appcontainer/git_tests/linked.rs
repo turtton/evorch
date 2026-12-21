@@ -69,6 +69,8 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         f.git(&["repack", "-ad"]);
         query(sub, "git rev-parse HEAD");
         query(sub, "git diff --cached");
+        query(sub, "git diff --cached --name-only");
+        query(sub, "git diff --name-status HEAD -- 変更.txt");
         query(sub, "git diff HEAD");
         query(sub, "git diff --staged -- 変更.txt");
         query(sub, "git status --short");
@@ -76,6 +78,7 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         fs::create_dir(root.join("target")).unwrap();
         fs::hard_link(f.workspace.join("primary"), root.join("target/build")).unwrap();
         query(sub, "git diff");
+        query(sub, "git diff --name-status");
         query(sub, "git status -s");
         let detached = "separate";
         f.git(&["worktree", "add", "-q", "--detach", detached, "topic"]);

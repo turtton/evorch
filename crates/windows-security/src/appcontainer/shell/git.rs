@@ -8,6 +8,7 @@ pub(super) use repository::resolve;
 pub(super) enum Operation {
     Diff {
         source: crate::git_patch::Source,
+        output: crate::git_patch::Output,
         path: Option<String>,
     },
     ListFiles,
@@ -17,13 +18,14 @@ pub(super) enum Operation {
 }
 impl Operation {
     pub(super) fn diff(args: &[OsString]) -> io::Result<Self> {
-        use crate::git_patch::Source;
+        use crate::git_patch::{Output, Source};
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git diff [--no-renames] [--cached | HEAD] [-- literal-relative-path]",
+                "use git diff [--name-only | --name-status] [--no-renames] [--cached | HEAD] [-- literal-relative-path]",
             )
         };
+        let mut output = Output::Patch;
         let mut head = false;
         let mut cached = false;
         let mut no_renames = false;
@@ -31,6 +33,8 @@ impl Operation {
         let mut words = args.iter();
         while let Some(arg) = words.next() {
             match arg.to_str().ok_or_else(invalid)? {
+                "--name-only" if output == Output::Patch => output = Output::NameOnly,
+                "--name-status" if output == Output::Patch => output = Output::NameStatus,
                 "--cached" | "--staged" if !cached && !head => cached = true,
                 "--no-renames" if !no_renames && !head => no_renames = true,
                 "HEAD" if !cached && !head => head = true,
@@ -64,7 +68,11 @@ impl Operation {
         } else {
             Source::Worktree
         };
-        Ok(Self::Diff { source, path })
+        Ok(Self::Diff {
+            source,
+            path,
+            output,
+        })
     }
 
     pub(super) fn can_omit_target(&self) -> bool {
@@ -79,8 +87,12 @@ impl Operation {
         if target_pin.is_some() && !self.can_omit_target() {
             return Err(denied());
         }
+        let format = match &self {
+            Self::Diff { output, .. } => output.marker(),
+            _ => None,
+        };
         let (marker, path): (Option<OsString>, Option<String>) = match self {
-            Self::Diff { source, path } => (source.marker().map(OsString::from), path),
+            Self::Diff { source, path, .. } => (source.marker().map(OsString::from), path),
             Self::Head(query) => (Some(query.marker().into()), None),
             // Both reports need cwd relative to the nearest repository.
             Self::ListFiles => (Some("--list-files".into()), Some(".".into())),
@@ -106,6 +118,9 @@ impl Operation {
         }
         if let Some(marker) = marker {
             args.insert(0, marker);
+        }
+        if let Some(format) = format {
+            args.insert(0, format.into());
         }
         if target_pin.is_some() {
             args.insert(0, crate::git_patch::OMIT_TARGET.into());
