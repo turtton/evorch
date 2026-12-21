@@ -239,6 +239,10 @@ impl Drop for StdioTransport {
     }
 }
 
+#[cfg(test)]
+#[path = "stdio_tests.rs"]
+mod tests;
+
 struct Pending {
     context: CancelRequest,
     call: bool,
@@ -323,6 +327,28 @@ impl Session {
             result = tokio::time::timeout(self.write_timeout, write) => result.unwrap_or(Err(McpErrorKind::Timeout)),
         }
     }
+    async fn finish_request(
+        &self,
+        write: Result<(), McpErrorKind>,
+        response: oneshot::Receiver<Result<McpResponseEnvelope, McpErrorKind>>,
+    ) -> Result<McpResponseEnvelope, McpErrorKind> {
+        let Err(failure) = write else {
+            return response.await.unwrap_or(Err(McpErrorKind::Transport));
+        };
+        // A peer can read our request before the local flush completes. If
+        // cancellation already took the slot, stopping the writer races the
+        // cancellation reply, which only arrives after the child is reaped.
+        // A still-pending request has no such owner to wait for.
+        if self.pending().is_some() {
+            return Err(failure);
+        }
+        let reply = response.await.unwrap_or(Err(failure));
+        // Even a valid response cannot make this writer safe for another
+        // frame. Keep the same exchange deadline and retire this session.
+        self.stop.cancel();
+        reply
+    }
+
     fn abandon_probe(&self, id: &RpcId) {
         let mut pending = self.pending();
         if pending.as_ref().is_some_and(|p| &p.context.id == id)
@@ -440,8 +466,8 @@ impl McpTransport for StdioTransport {
             self.server.request_timeout
         };
         let exchange = async {
-            session.write_frame(&request, true).await?;
-            response.await.unwrap_or(Err(McpErrorKind::Transport))
+            let write = session.write_frame(&request, true).await;
+            session.finish_request(write, response).await
         };
         let result = tokio::select! {
             biased;
@@ -875,7 +901,7 @@ async fn read_stdout(
             continue;
         };
         if let Some(id) = id {
-            if id != &p.context.id {
+            if !p.context.issued || id != &p.context.id {
                 continue;
             }
             p.frames.push(frame);
