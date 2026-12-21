@@ -378,9 +378,13 @@ fn filtered_diff_keeps_the_nearest_repository_and_verified_deletions() {
         modified
     );
     assert_eq!(f.worker("", Some("src/deleted/file"), true), deleted);
+    let isolated = |cwd, cmd: &str| f.execute(cwd, Invocation::parse(cmd.into()).unwrap(), true);
+    assert_eq!(isolated("src", "git diff -- deleted/file"), deleted);
     fs::hard_link(path("elsewhere"), path("alias")).unwrap();
     assert!(f.session("", None).is_err());
     assert_eq!(f.worker("src", Some("edited"), true), modified);
+    assert_eq!(isolated("src", "git diff -- ./edited"), modified);
+    assert!(isolated("src", "git diff -- missing").is_empty());
     assert!(f.session("", Some("src/EDITED")).is_err());
     fs::write(path("src/.gitattributes"), "edited -text\n").unwrap();
     f.worker("", Some("src/edited"), false);
@@ -398,6 +402,11 @@ fn filtered_diff_keeps_the_nearest_repository_and_verified_deletions() {
     let nested = f.git(&["-C", "sub folder", "diff", "--", "elsewhere"]);
     assert!(!nested.is_empty());
     assert_eq!(f.worker("sub folder", Some("elsewhere"), true), nested);
+    assert_eq!(isolated("sub folder", "git diff -- elsewhere"), nested);
+    assert_eq!(
+        isolated("sub folder", "git diff --cached -- elsewhere"),
+        f.git(&["-C", "sub folder", "diff", "--cached", "--", "elsewhere"])
+    );
     assert!(f.session("sub folder", Some("../src/edited")).is_err());
     assert_eq!(fs::read_dir(&f.private).unwrap().count(), 0);
 }
@@ -653,6 +662,10 @@ fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
         fs::write(path("binary"), b"\0start").unwrap();
         f.git(&["add", "."]);
         check("--cached");
+        assert_eq!(
+            query("git diff --cached -- 例.txt", true),
+            f.git(&["diff", "--cached", "--", "sub folder/例.txt"])
+        );
         f.git(&["commit", "-qm", "start"]);
         f.git(&["pack-refs", "--all"]);
         fs::write(path("main"), b"staged\r\n").unwrap();
@@ -665,6 +678,30 @@ fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
         fs::write(path("added"), b"extra").unwrap();
         f.git(&["add", "added"]);
         query("git diff --cached", false);
+        assert_eq!(
+            query("git diff --staged -- .", true),
+            f.git(&["-C", "sub folder", "diff", "--staged", "--", "."])
+        );
+        assert_eq!(
+            query("git diff --cached --no-renames", true),
+            f.git(&["diff", "--cached", "--no-renames"])
+        );
+        for (script, path) in [
+            ("git diff --cached -- empty", "empty"),
+            ("git diff --staged -- added", "added"),
+            (r#"git diff --cached -- "sub folder""#, "sub folder"),
+            (
+                r#"git diff --staged -- "sub folder/例.txt""#,
+                "sub folder/例.txt",
+            ),
+        ] {
+            let expected = f.git(&["diff", "--cached", "--", path]);
+            assert!(!expected.is_empty());
+            assert_eq!(
+                f.execute("", Invocation::parse(script.into()).unwrap(), true),
+                expected
+            );
+        }
         f.git(&["update-index", "--force-remove", "added"]);
         // A late missing blob must not leak the patch for "binary".
         let unknown = "f".repeat(if format == "sha1" { 40 } else { 64 });

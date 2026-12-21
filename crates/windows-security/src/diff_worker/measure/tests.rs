@@ -220,7 +220,10 @@ fn primary_checkout_ignores_secondary_worktree_pointers() {
     let expect_status = git_bytes(&root, &["status", "-s"], &[]);
     assert!(!expected.is_empty());
     let check = || {
-        assert_eq!(query(&root, Query::Diff(None)).unwrap(), expected);
+        assert_eq!(
+            query(&root, Query::Diff(Source::Worktree, None)).unwrap(),
+            expected
+        );
         assert_eq!(
             query(&root, Query::Status(status, ".")).unwrap(),
             expect_status
@@ -228,14 +231,14 @@ fn primary_checkout_ignores_secondary_worktree_pointers() {
         assert_eq!(query(&root, Query::ListFiles(".")).unwrap(), b"data\n");
     };
     check();
-    assert!(query(&other, Query::Diff(None)).is_err());
+    assert!(query(&other, Query::Diff(Source::Worktree, None)).is_err());
     assert!(query(&other, Query::ListFiles(".")).is_err());
     // The snapshot still describes the main checkout if the external
     // worktree vanished. A redirect at its own root remains forbidden.
     fs::rename(&other, temp.path().join("moved")).unwrap();
     check();
     fs::write(root.join(".git/commondir"), b"../outside\n").unwrap();
-    assert!(query(&root, Query::Diff(None)).is_err());
+    assert!(query(&root, Query::Diff(Source::Worktree, None)).is_err());
 }
 
 #[test]
@@ -390,11 +393,21 @@ fn staged_patch_uses_only_head_and_index_even_when_working_files_differ() {
         let root = temp.path();
         let run = |args: &[&str]| git(root, args, &[]);
         let put = |path: &str, data: &[u8]| fs::write(root.join(path), data).unwrap();
+        let filtered = |path: &str, no_renames: bool| {
+            let mut args = vec!["diff", "--staged"];
+            if no_renames {
+                args.push("--no-renames");
+            }
+            args.extend(["--", path]);
+            let expected = git_bytes(root, &args, &[]);
+            let got = query(root, Query::Diff(Source::Index { no_renames }, Some(path))).unwrap();
+            assert_eq!(got, expected, "{path}");
+        };
         let check = || {
             let expected = git_bytes(root, &["diff", "--cached"], &[]);
             let index = root.join(".git/index");
             let before = fs::read(&index).ok();
-            let got = query(root, Query::Cached).unwrap();
+            let got = query(root, Query::Diff(Source::Index { no_renames: false }, None)).unwrap();
             assert_eq!(
                 String::from_utf8(got).unwrap(),
                 String::from_utf8(expected).unwrap()
@@ -420,6 +433,9 @@ fn staged_patch_uses_only_head_and_index_even_when_working_files_differ() {
         run(&["add", "."]);
         put("sub/one 子", b"working only");
         check();
+        for path in ["sub", "sub/one 子", "su", "not-there", "."] {
+            filtered(path, false);
+        }
         run(&["commit", "-qm", "start"]);
         run(&["repack", "-ad"]);
         run(&["pack-refs", "--all"]);
@@ -436,14 +452,24 @@ fn staged_patch_uses_only_head_and_index_even_when_working_files_differ() {
         put(".git/HEAD", format!("{head}\n").as_bytes());
         check();
         put("sub/.gitattributes", b"* diff=custom\n");
-        assert!(query(root, Query::Cached).is_err());
+        assert!(query(root, Query::Diff(Source::Index { no_renames: false }, None)).is_err());
         fs::remove_file(root.join("sub/.gitattributes")).unwrap();
         put("new", b"deleted\n");
         run(&["add", "new"]);
-        assert!(query(root, Query::Cached).is_err(), "possible rename");
+        assert!(
+            query(root, Query::Diff(Source::Index { no_renames: false }, None)).is_err(),
+            "possible rename"
+        );
+        // A rename whose other side is excluded appears as a single
+        // addition or deletion. An unrelated subtree stays unambiguous.
+        for path in ["new", "gone", "sub", "empty", "absent"] {
+            filtered(path, false);
+        }
+        filtered(".", true);
         fs::remove_file(root.join(".git/index")).unwrap();
         check();
+        filtered("sub", false);
         run(&["config", "diff.renames", "copies"]);
-        assert!(query(root, Query::Cached).is_err());
+        assert!(query(root, Query::Diff(Source::Index { no_renames: false }, None)).is_err());
     }
 }

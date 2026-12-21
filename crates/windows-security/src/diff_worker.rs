@@ -90,17 +90,33 @@ fn objects(git: &Path, hash: gix_hash::Kind) -> io::Result<gix_odb::Handle> {
     )
 }
 
+use crate::git_patch::Source;
+
+fn selected(filter: Option<&str>, path: &str) -> bool {
+    filter.is_none_or(|name| {
+        name == "."
+            || path == name
+            || path
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 enum Query<'a> {
-    Diff(Option<&'a str>),
-    Cached,
+    Diff(Source, Option<&'a str>),
     ListFiles(&'a str),
     Status(crate::git_status::Options, &'a str),
 }
 
 fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
-    let settings =
-        repository::validate(&git, matches!(operation, Query::Status(..) | Query::Cached))?;
+    let settings = repository::validate(
+        &git,
+        matches!(
+            operation,
+            Query::Status(..) | Query::Diff(Source::Index { .. }, _)
+        ),
+    )?;
     let index = git.join("index");
     let entries = if index.try_exists()? {
         index::parse(&read(&index, 64 << 20)?, settings.format)?
@@ -109,12 +125,14 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     };
     let mut patch = patch::Patch::default();
     let filter = match operation {
-        Query::Cached => return measure::staged::run(root, &settings, &entries),
+        Query::Diff(Source::Index { no_renames }, filter) => {
+            return measure::staged::run(root, &settings, &entries, filter, no_renames);
+        }
         Query::Status(options, cwd) => {
             return measure::status::run(root, &settings, &entries, options, cwd);
         }
-        Query::Diff(_) if entries.is_empty() => return Ok(Vec::new()),
-        Query::Diff(path) => path,
+        Query::Diff(Source::Worktree, _) if entries.is_empty() => return Ok(Vec::new()),
+        Query::Diff(Source::Worktree, path) => path,
         Query::ListFiles(cwd) => {
             let prefix = if cwd == "." {
                 String::new()
@@ -138,14 +156,7 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut remaining = 512usize << 20;
     for entry in entries {
-        if let Some(path) = filter
-            && path != "."
-            && path != entry.path
-            && !entry
-                .path
-                .strip_prefix(path)
-                .is_some_and(|s| s.starts_with('/'))
-        {
+        if !selected(filter, &entry.path) {
             continue;
         }
         let original = original(&store, entry.id, &mut buf)?;
@@ -199,10 +210,10 @@ pub fn run() -> io::Result<()> {
             .lock()
             .write_all(&measure::run(&root, baseline)?);
     }
-    let cached = first == "--cached";
+    let source = Source::from_marker(&first);
     let list = first == "--list-files";
     let status = first.to_str().and_then(crate::git_status::Options::parse);
-    let root = PathBuf::from(if cached || list || status.is_some() {
+    let root = PathBuf::from(if source.marker().is_some() || list || status.is_some() {
         args.next().ok_or_else(unsupported)?
     } else {
         first
@@ -216,15 +227,10 @@ pub fn run() -> io::Result<()> {
     }
     let operation = if let Some(options) = status {
         Query::Status(options, filter.as_deref().ok_or_else(unsupported)?)
-    } else if cached {
-        if filter.is_some() {
-            return Err(unsupported());
-        }
-        Query::Cached
     } else if list {
         Query::ListFiles(filter.as_deref().ok_or_else(unsupported)?)
     } else {
-        Query::Diff(filter.as_deref())
+        Query::Diff(source, filter.as_deref())
     };
     let output = query(&root, operation)?;
     io::stdout().lock().write_all(&output)

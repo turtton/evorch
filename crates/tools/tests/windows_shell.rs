@@ -228,6 +228,8 @@ async fn isolated_pipes(
         "git diff",
         "git diff --cached",
         "git diff --staged",
+        "git diff -- input",
+        "git diff --cached --no-renames -- input",
         "git ls-files",
         "git status --short --untracked-files=all",
     ] {

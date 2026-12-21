@@ -35,11 +35,15 @@ pub(super) fn compare<'a>(
     base: &'a tree::Base,
     entries: &'a [index::Entry],
     names: &mut index::Names<'a>,
+    filter: Option<&str>,
     no_renames: bool,
 ) -> io::Result<BTreeMap<&'a str, Pair<'a>>> {
     let mut pairs = BTreeMap::new();
     for (path, &old) in base {
         names.insert(path)?;
+        if !selected(filter, path) {
+            continue;
+        }
         pairs.insert(
             path.as_str(),
             Pair {
@@ -51,6 +55,9 @@ pub(super) fn compare<'a>(
     let mut added = false;
     for entry in entries {
         names.check_spelling(&entry.path)?;
+        if !selected(filter, &entry.path) {
+            continue;
+        }
         let pair = pairs.entry(&entry.path).or_default();
         added |= pair.previous.is_none();
         pair.entry = Some(entry);
@@ -58,7 +65,7 @@ pub(super) fn compare<'a>(
     if !no_renames && added && pairs.values().any(|pair| pair.entry.is_none()) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "possible rename, use git status --short --no-renames for separate additions and deletions",
+            "possible rename, use --no-renames for separate additions and deletions",
         ));
     }
     Ok(pairs)
@@ -105,12 +112,20 @@ pub(in crate::diff_worker) fn run(
     root: &Path,
     settings: &config::Settings,
     entries: &[index::Entry],
+    filter: Option<&str>,
+    no_renames: bool,
 ) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
     let mut budget = Budget(512 << 20);
     let base = head(&git, &store, settings.format, &mut budget)?;
-    let pairs = compare(&base, entries, &mut index::Names::default(), false)?;
+    let pairs = compare(
+        &base,
+        entries,
+        &mut index::Names::default(),
+        filter,
+        no_renames,
+    )?;
     attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
     let mut checked = HashSet::new();
     let mut output = patch::Patch::default();

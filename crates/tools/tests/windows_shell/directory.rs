@@ -30,6 +30,8 @@ pub(super) async fn selected_subtree_only(project: &Path, ledger: &SpawnLedger) 
             "git diff",
             "git diff --cached",
             "git diff --staged",
+            "git diff -- input",
+            "git diff --cached --no-renames -- input",
             "git ls-files",
             "git status --short --untracked-files=all",
         ] {

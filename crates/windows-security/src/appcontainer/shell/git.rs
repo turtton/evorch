@@ -6,19 +6,71 @@ pub use repository::NotRepository;
 pub(super) use repository::resolve;
 
 pub(super) enum Operation {
-    Diff(Option<String>),
-    Cached,
+    Diff {
+        source: crate::git_patch::Source,
+        path: Option<String>,
+    },
     ListFiles,
     Status(crate::git_status::Options),
     Measure(crate::measurement::Baseline),
 }
 impl Operation {
+    pub(super) fn diff(args: &[OsString]) -> io::Result<Self> {
+        use crate::git_patch::Source;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use git diff [--cached] [--no-renames] [-- literal-relative-path]",
+            )
+        };
+        let mut cached = false;
+        let mut no_renames = false;
+        let mut path = None;
+        let mut words = args.iter();
+        while let Some(arg) = words.next() {
+            match arg.to_str().ok_or_else(invalid)? {
+                "--cached" | "--staged" if !cached => cached = true,
+                "--no-renames" if !no_renames => no_renames = true,
+                "--" => {
+                    let name = words.next().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+                    if words.next().is_some() || name.contains(['[', ']']) {
+                        return Err(invalid());
+                    }
+                    let name = name
+                        .strip_prefix("./")
+                        .or_else(|| name.strip_prefix(r".\"))
+                        .unwrap_or(name);
+                    if name != "." {
+                        for part in name.split(['/', '\\']) {
+                            relative::check_long_name(part).map_err(|_| invalid())?;
+                            if part.eq_ignore_ascii_case(".git") {
+                                return Err(invalid());
+                            }
+                        }
+                    }
+                    path = Some(name.to_owned());
+                    break;
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        // A supported worktree comparison has no new index paths, so
+        // rename detection can only affect a staged comparison.
+        let source = if cached {
+            Source::Index { no_renames }
+        } else {
+            Source::Worktree
+        };
+        Ok(Self::Diff { source, path })
+    }
+
     pub(super) fn prepare(self, stage: &stage::Stage) -> io::Result<Vec<OsString>> {
         match self {
-            Self::Diff(path) => repository::prepare(stage, path.as_deref()),
-            Self::Cached => {
-                let mut args = repository::prepare(stage, None)?;
-                args.insert(0, "--cached".into());
+            Self::Diff { source, path } => {
+                let mut args = repository::prepare(stage, path.as_deref())?;
+                if let Some(marker) = source.marker() {
+                    args.insert(0, marker.into());
+                }
                 Ok(args)
             }
             Self::ListFiles => {

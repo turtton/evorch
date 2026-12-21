@@ -455,6 +455,24 @@ async fn packaged_worker_edits_source_and_verifies_the_git_patch() {
                 name: "shell",
                 args: json!({"command":"git diff --cached","cwd":"src"}),
             },
+            #[cfg(windows)]
+            Call {
+                id: "call-shell-file",
+                name: "shell",
+                args: json!({"command":"git diff -- example.rs","cwd":"src"}),
+            },
+            #[cfg(windows)]
+            Call {
+                id: "call-shell-staged-file",
+                name: "shell",
+                args: json!({"command":"git diff --staged --no-renames -- src/example.rs"}),
+            },
+            #[cfg(windows)]
+            Call {
+                id: "call-shell-empty",
+                name: "shell",
+                args: json!({"command":"git diff --cached -- missing"}),
+            },
         ],
     )
     .await;
@@ -480,6 +498,20 @@ async fn packaged_worker_edits_source_and_verifies_the_git_patch() {
                 && !results[5].contains(NEW),
             "{}",
             results[5]
+        );
+        for (index, fragment) in [(6, format!("-{OLD}\n+{NEW}")), (7, format!("+{OLD}"))] {
+            let selected = &results[index];
+            assert!(
+                selected.contains("exit_code: 0")
+                    && selected.contains(&format!("diff --git a/{FILE} b/{FILE}"))
+                    && selected.contains(&fragment),
+                "{selected}"
+            );
+        }
+        assert!(
+            results[8].contains("exit_code: 0") && !results[8].contains("diff --git"),
+            "{}",
+            results[8]
         );
     }
     for diff in &results[1..3] {

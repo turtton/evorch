@@ -246,7 +246,10 @@ impl Invocation {
 
     pub fn git_diff(path: Option<String>) -> Self {
         Self {
-            first: Command(Kind::Git(git::Operation::Diff(path))),
+            first: Command(Kind::Git(git::Operation::Diff {
+                source: crate::git_patch::Source::Worktree,
+                path,
+            })),
             tail: Vec::new(),
             edit_data: false,
             cargo_offline: false,
@@ -335,7 +338,9 @@ impl Invocation {
             nested: self.cargo_offline || self.requires_pipes() || self.uses_search(),
             scope: match &self.first.0 {
                 Kind::Search(..) if !cwd.as_os_str().is_empty() => Scope::Search(cwd),
-                Kind::Git(git::Operation::Diff(Some(path))) => {
+                Kind::Git(git::Operation::Diff {
+                    path: Some(path), ..
+                }) => {
                     let target = git::resolve(cwd.to_owned(), std::path::Path::new(path))?;
                     if target.as_os_str().is_empty() {
                         Scope::Full
@@ -525,11 +530,11 @@ impl Command {
             if filter {
                 return Err(invalid());
             }
-            let operation = match rest.trim_matches([' ', '\t']) {
-                "diff" => git::Operation::Diff(None),
-                "diff --staged" | "diff --cached" => git::Operation::Cached,
-                "ls-files" => git::Operation::ListFiles,
-                text => git::Operation::Status(crate::git_status::Options::parse(text).ok_or_else(|| {
+            let text = rest.trim_matches([' ', '\t']);
+            let operation = match split_name(text) {
+                ("diff", args) => git::Operation::diff(&literal_arguments(args)?)?,
+                ("ls-files", "") => git::Operation::ListFiles,
+                _ => git::Operation::Status(crate::git_status::Options::parse(text).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput,
                         "run git diff, git ls-files or git status --short as a standalone command")
                 })?),
@@ -721,6 +726,11 @@ mod tests {
             "git diff",
             "git diff --cached",
             "git diff --staged",
+            "git diff -- path",
+            "git diff --no-renames -- ./src",
+            "git diff --cached -- .",
+            r#"git diff --staged --no-renames -- "sub folder/例.txt""#,
+            r"git diff --no-renames --cached -- src\lib.rs",
             "git ls-files",
             "git status --short --untracked-files=all",
             "git status -s",
@@ -741,7 +751,25 @@ mod tests {
             "git diff --staged | sort",
             "git --cached",
             "git diff > patch",
-            "git diff -- path",
+            "git diff --",
+            r#"git diff -- """#,
+            "git diff -- one two",
+            "git diff --cached --staged",
+            "git diff --no-renames --no-renames",
+            "git diff --cached -- ../outside",
+            "git diff -- ./src/../file",
+            "git diff -- .GIT/config",
+            r"git diff -- src\GitFil~1",
+            "git diff -- src/*.rs",
+            "git diff -- path[12]",
+            "git diff -- :!excluded",
+            "git diff -- :(top)path",
+            "git diff -- path:stream",
+            "git diff -- C:/project/file",
+            "git diff -- /project/file",
+            "git diff -- %FILE%",
+            "git diff -- name | sort",
+            "git diff path",
             "git diff || echo bad",
             "git diff | sort",
             "echo x | git ls-files",

@@ -81,7 +81,7 @@ pub(in crate::diff_worker) fn run(
         attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
     let files = files::collect(root, entries, settings.ignore_case)?;
     let mut names = index::Names::default();
-    let pairs = staged::compare(&base, entries, &mut names, options.no_renames)?;
+    let pairs = staged::compare(&base, entries, &mut names, None, options.no_renames)?;
     let mut output = patch::Patch::default();
     let mut buf = Vec::new();
     for (&path, pair) in &pairs {
