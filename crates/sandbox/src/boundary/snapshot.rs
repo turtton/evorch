@@ -72,6 +72,16 @@ impl SandboxBoundary {
     }
 }
 
+#[cfg(all(test, unix))]
+impl BoundarySnapshot {
+    pub(crate) fn from_regions(regions: Vec<SnapshotRegion>) -> Self {
+        Self {
+            regions,
+            missing: Vec::new(),
+        }
+    }
+}
+
 impl BoundarySnapshot {
     /// Validates the host regions of `plan`, keeping the roots it already resolved.
     pub(crate) fn from_plan(plan: MountPlan) -> Self {

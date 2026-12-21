@@ -29,6 +29,8 @@ pub mod policy;
 #[cfg(not(target_os = "linux"))]
 mod process;
 pub mod scratch;
+#[cfg(unix)]
+pub mod seatbelt;
 pub mod session;
 pub mod upload;
 #[cfg(windows)]
