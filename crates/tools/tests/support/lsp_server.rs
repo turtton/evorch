@@ -37,6 +37,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(pid) = pid {
         std::fs::write(pid, std::process::id().to_string())?;
     }
+    #[cfg(windows)]
+    if let Some(control) = args.get(3) {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+        let mut channel = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(control)?;
+        channel.write_all(&std::process::id().to_le_bytes())?;
+        let mut ack = [0];
+        channel.read_exact(&mut ack)?;
+        assert_eq!(ack, [1]);
+        channel.write_all(&[2])?;
+    }
     let mut input = std::io::stdin().lock();
     let request = read(&mut input)?;
     assert_eq!(request["method"], "initialize");

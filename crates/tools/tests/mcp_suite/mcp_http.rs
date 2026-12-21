@@ -129,10 +129,11 @@ async fn reply(request: &mut Request, status: u16, extra: &[(&str, &str)], body:
 }
 fn permit(ips: Vec<IpAddr>) -> (tempfile::TempDir, ApprovalPermit) {
     let dir = tempfile::tempdir().unwrap();
-    let store = ApprovalLedger::at_user_config_dir(dir.path().join("user")).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = ApprovalLedger::at_user_config_dir(root.join("user")).unwrap();
     let inspection = McpApprovalInspection {
         scope: ApprovalScope {
-            canonical_root: dir.path().into(),
+            canonical_root: root,
             server_id: "fixture".into(),
         },
         source_revision: SourceRevision::from_sources(None, None),

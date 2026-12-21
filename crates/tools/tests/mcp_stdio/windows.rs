@@ -2,7 +2,6 @@
 use super::{Harness, event, within};
 use std::{
     ffi::OsString,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -10,13 +9,10 @@ use tokio::{
     io::BufReader,
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
 };
-use windows_sys::Win32::{
-    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::{
-        Pipes::GetNamedPipeClientProcessId,
-        Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-    },
-};
+use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+#[path = "../support/windows_fixture.rs"]
+mod windows_fixture;
+use windows_fixture::Process;
 
 pub(super) type Stream = NamedPipeServer;
 
@@ -73,30 +69,6 @@ pub(super) fn same_cwd(expected: &Path, actual: &str) {
     assert_eq!(id(expected), id(Path::new(actual)));
 }
 
-struct Process(OwnedHandle);
-impl Process {
-    fn capture(channel: &BufReader<Stream>, ready: &serde_json::Value) -> Self {
-        let mut pid = 0;
-        // SAFETY: the connected server is held open and the output is writable.
-        let ok =
-            unsafe { GetNamedPipeClientProcessId(channel.get_ref().as_raw_handle(), &mut pid) };
-        assert_ne!(ok, 0);
-        assert_eq!(ready["pid"], pid);
-        // SAFETY: ask only for wait access to the fixture on our control pipe.
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        assert!(!raw.is_null());
-        // SAFETY: OpenProcess returned a new handle and ownership transfers once.
-        Self(unsafe { OwnedHandle::from_raw_handle(raw) })
-    }
-
-    fn wait(&self, millis: u32) -> u32 {
-        // SAFETY: this handle has synchronization access and outlives the wait.
-        unsafe { WaitForSingleObject(self.0.as_raw_handle(), millis) }
-    }
-}
-
-/// The OS handles survive runtime teardown. Keep both control connections
-/// open too so that closing a test pipe cannot cause a false positive.
 pub(super) struct Witness {
     leader: Process,
     child: Process,
@@ -108,10 +80,16 @@ impl Witness {
     pub(super) async fn observe(h: &Harness) -> Self {
         let mut leader_pipe = h.connection(false).await;
         let started = event(&mut leader_pipe, "started").await;
-        let leader = Process::capture(&leader_pipe, &started);
+        let leader = Process::capture(
+            leader_pipe.get_ref(),
+            serde_json::from_value(started["pid"].clone()).unwrap(),
+        );
         let mut child_pipe = h.connection(true).await;
         let ready = event(&mut child_pipe, "descendant_ready").await;
-        let child = Process::capture(&child_pipe, &ready);
+        let child = Process::capture(
+            child_pipe.get_ref(),
+            serde_json::from_value(ready["pid"].clone()).unwrap(),
+        );
         let witness = Self {
             leader,
             child,
