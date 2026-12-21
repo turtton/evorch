@@ -11,9 +11,9 @@ Extract the Windows workflow artifact into a fresh directory.
 In PowerShell, change into its
 `target\debug` directory (or `target\release` for a manual build).
 Keep the six executables and the complete `search` folder together in a
-directory writable only by trusted users. Keep `shell-tools/lua` beside them
-to use Lua scripts in the isolated shell. You can remove that folder
-if you don't need Lua.
+directory writable only by trusted users. Keep `shell-tools` beside them to
+use the bundled Lua interpreter and coreutils in the isolated shell.
+You can remove either subdirectory if you don't need that program.
 
 ```powershell
 .\evorch-gui.exe
@@ -215,7 +215,9 @@ Keep the bundled executables unchanged and retain their license files.
 
 The optional `-TestWorker` check downloads Lua 5.4.8 sources from lua.org,
 checks the archive digest and builds a standalone interpreter with MSVC.
-The desktop workflow packages the tested program and its manifest.
+It also verifies the x64 MSVC release archive and multi-call executable
+for uutils coreutils 0.13.0 from GitHub. The desktop workflow packages the
+two tested programs and their manifests.
 To create the same layout from source, add `-PackageDirectory C:\Builds\evorch-new`
 to the `build.ps1 -TestWorker` command. Choose a directory that does not
 exist. This leaves locally registered tools in your build directory alone.
@@ -663,6 +665,18 @@ for diagnosis and use a new output directory.
   and network restrictions apply. Neither the host PATH nor the tool's
   original folder is available inside the job. A tool that expects a full
   desktop installation, a terminal or auxiliary data files may fail.
+* The bundled Rust implementation of coreutils runs as `@coreutils`.
+  Supply the utility name as its first argument. For example, count
+  lines with `type rows.csv | argv ["@coreutils","wc","-l"]`.
+  For simple comma-delimited data without quoted fields, this pipeline
+  lists the unique values in the first column.
+
+  ```
+  argv ["@coreutils","cat","rows.csv"] | argv ["@coreutils","cut","-d,","-f1"] | argv ["@coreutils","sort"] | argv ["@coreutils","uniq"]
+  ```
+
+  Each stage runs in the same restricted Job. Utilities that require
+  child processes or changes to project files cannot perform those actions.
 * The desktop artifact includes Lua 5.4.8 under `@lua`.
   No separate installation is needed. Save this example as `report.lua` next to `rows.csv`.
 

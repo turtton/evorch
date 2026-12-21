@@ -90,13 +90,16 @@ try {
     $package = Join-Path $dir.FullName 'new package'
     $alias = Join-Path $install 'shell-tools/lua'
     [IO.Directory]::CreateDirectory($install) | Out-Null
-    $lua = Join-Path $dir.FullName 'lua.exe'
-    [IO.File]::WriteAllText($lua, 'inert Lua')
-    & "$PSScriptRoot/install-shell-tool.ps1" -Installation $install -Name lua -Program $lua
-    $identity = Get-EvorchLuaIdentity $install
+    $identities = @{}
+    foreach ($name in 'lua', 'coreutils') {
+        $image = Join-Path $dir.FullName "$name.exe"
+        [IO.File]::WriteAllText($image, "inert $name")
+        & "$PSScriptRoot/install-shell-tool.ps1" -Installation $install -Name $name -Program $image
+        $identities[$name] = Get-EvorchToolIdentity $install $name
+    }
     $extra = Join-Path $alias 'extra.dll'
     [IO.File]::WriteAllText($extra, 'fixture')
-    Confirm-Refusal { Get-EvorchLuaIdentity $install } 'Unexpected Lua'
+    Confirm-Refusal { Get-EvorchToolIdentity $install lua } 'Unexpected Lua'
     [IO.File]::Delete($extra)
     $inputFiles = @(
         'windows/README.md', 'windows/install-shell-tool.ps1'
@@ -112,21 +115,29 @@ try {
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path)) | Out-Null
         [IO.File]::WriteAllText($path, 'fixture')
     }
-    $params = @{ ProfileName = 'debug'; Names = @('evorch'); Installation = $install; LuaIdentity = $identity }
+    $params = @{ ProfileName = 'debug'; Names = @('evorch'); Installation = $install; ToolIdentities = $identities }
     Push-Location -LiteralPath $source
     try {
         Export-EvorchDesktop @params -PackageDirectory $package
         $files = @(Get-ChildItem -LiteralPath $package -File -Recurse -Force)
-        if ($files.Count -ne 16 -or $files.Name -contains 'evorch-fixture.exe' -or $files.Name -contains 'ignored.txt' -or
-            (Get-EvorchLuaIdentity (Join-Path $package 'target/debug')) -cne $identity -or
+        if ($files.Count -ne 18 -or $files.Name -contains 'evorch-fixture.exe' -or $files.Name -contains 'ignored.txt' -or
+            (Get-EvorchToolIdentity (Join-Path $package 'target/debug') lua) -cne $identities.lua -or
+            (Get-EvorchToolIdentity (Join-Path $package 'target/debug') coreutils) -cne $identities.coreutils -or
             [IO.File]::ReadAllText((Join-Path $source 'target/debug/shell-tools/lua/tool.json')) -cne 'fixture') {
             throw 'Unexpected desktop package'
         }
         Confirm-Refusal { Export-EvorchDesktop @params -PackageDirectory $package } 'exist'
+        $program = Join-Path $install 'shell-tools/coreutils/coreutils.exe'
+        [IO.File]::Move($program, "$program.tmp")
+        Confirm-Refusal { Get-EvorchToolIdentity $install coreutils } 'Unexpected coreutils'
+        [IO.File]::Move("$program.tmp", $program)
+        $identities.coreutils = $identities.lua
+        Confirm-Refusal { Export-EvorchDesktop @params -PackageDirectory "$package-1" } 'coreutils package changed'
+        $identities.coreutils = Get-EvorchToolIdentity $install coreutils
         [IO.File]::AppendAllText((Join-Path $alias 'tool.json'), ' ')
         Confirm-Refusal { Export-EvorchDesktop @params -PackageDirectory "$package-2" } 'changed during'
         [IO.File]::AppendAllText((Join-Path $alias 'lua.exe'), 'changed')
-        Confirm-Refusal { Get-EvorchLuaIdentity $install } 'Mismatched Lua'
+        Confirm-Refusal { Get-EvorchToolIdentity $install lua } 'Mismatched Lua'
     } finally {
         Pop-Location
     }

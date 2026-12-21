@@ -1,25 +1,29 @@
 # Build-time only. The private worker test installation also contains
-# other local tools and harnesses. Only publish the two tested Lua files.
-function Get-EvorchLuaIdentity([string] $Installation) {
+# other local tools and harnesses. Publish only the known executable and manifest pairs.
+function Get-EvorchPackagedTools {
+    return 'lua', 'coreutils'
+}
+
+function Get-EvorchToolIdentity([string] $Installation, [ValidateSet('lua','coreutils')][string] $Name) {
     $tools = Get-Item -Force -LiteralPath (Join-Path $Installation 'shell-tools')
-    $lua = Get-Item -Force -LiteralPath (Join-Path $tools.FullName 'lua')
-    foreach ($folder in $tools, $lua) {
+    $alias = Get-Item -Force -LiteralPath (Join-Path $tools.FullName $Name)
+    foreach ($folder in $tools, $alias) {
         if (!$folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'Invalid Lua package directory'
+            throw "Invalid $Name package directory"
         }
     }
-    $items = @(Get-ChildItem -Force -LiteralPath $lua.FullName)
-    if ($items.Count -ne 2 -or $items.Name -cnotcontains 'lua.exe' -or $items.Name -cnotcontains 'tool.json' -or
+    $items = @(Get-ChildItem -Force -LiteralPath $alias.FullName)
+    if ($items.Count -ne 2 -or $items.Name -cnotcontains "$Name.exe" -or $items.Name -cnotcontains 'tool.json' -or
         ($items | Where-Object { $_.PSIsContainer -or $_.LinkType -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })) {
-        throw 'Unexpected Lua package contents'
+        throw "Unexpected $Name package contents"
     }
-    $path = Join-Path $lua.FullName 'tool.json'
+    $path = Join-Path $alias.FullName 'tool.json'
     $manifest = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
-    $image = (Get-FileHash -LiteralPath (Join-Path $lua.FullName 'lua.exe') -Algorithm SHA256).Hash
-    if ($manifest.version -ne 1 -or $manifest.program -cne 'lua.exe' -or
+    $image = (Get-FileHash -LiteralPath (Join-Path $alias.FullName "$Name.exe") -Algorithm SHA256).Hash
+    if ($manifest.version -ne 1 -or $manifest.program -cne "$Name.exe" -or
         $manifest.files -isnot [array] -or $manifest.files.Count -ne 1 -or
-        $manifest.files[0].name -cne 'lua.exe' -or $manifest.files[0].sha256 -ne $image) {
-        throw 'Mismatched Lua package manifest'
+        $manifest.files[0].name -cne "$Name.exe" -or $manifest.files[0].sha256 -ne $image) {
+        throw "Mismatched $Name package manifest"
     }
     return $image + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
 }
@@ -27,7 +31,7 @@ function Get-EvorchLuaIdentity([string] $Installation) {
 function Export-EvorchDesktop {
     param(
         [string] $PackageDirectory, [ValidateSet('debug','release')][string] $ProfileName,
-        [string[]] $Names, [string] $Installation, [string] $LuaIdentity
+        [string[]] $Names, [string] $Installation, [hashtable] $ToolIdentities
     )
     # Never merge with an existing tree or publish a wildcard from target.
     if (Test-Path -LiteralPath $PackageDirectory) { throw 'The package directory already exists' }
@@ -53,11 +57,15 @@ function Export-EvorchDesktop {
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
         [IO.File]::Copy($source.FullName, $target)
     }
-    [IO.Directory]::CreateDirectory((Join-Path $root 'shell-tools/lua')) | Out-Null
-    foreach ($name in 'lua.exe', 'tool.json') {
-        $path = "shell-tools/lua/$name"
-        [IO.File]::Copy((Join-Path $Installation $path), (Join-Path $root $path))
+    foreach ($tool in Get-EvorchPackagedTools) {
+        [IO.Directory]::CreateDirectory((Join-Path $root "shell-tools/$tool")) | Out-Null
+        foreach ($name in "$tool.exe", 'tool.json') {
+            $path = "shell-tools/$tool/$name"
+            [IO.File]::Copy((Join-Path $Installation $path), (Join-Path $root $path))
+        }
+        if ((Get-EvorchToolIdentity $root $tool) -cne $ToolIdentities[$tool]) {
+            throw "$tool package changed during tests"
+        }
     }
-    if ((Get-EvorchLuaIdentity $root) -cne $LuaIdentity) { throw 'Lua package changed during tests' }
     Assert-EvorchImages -BuildDir $root -Names $Names
 }

@@ -1,5 +1,7 @@
 //! Test the packaged tools with their production launchers and job ledger.
 #![cfg(windows)]
+#[path = "windows_js/coreutils.rs"]
+mod coreutils;
 #[path = "windows_js/git.rs"]
 mod git;
 #[path = "windows_js/lua.rs"]
