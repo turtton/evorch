@@ -38,7 +38,15 @@ pub(super) fn collect(
         for part in e.path.split('/') {
             crate::relative::check_long_name(part)?;
         }
-        selection.spelling.insert(&e.path)?;
+        if e.stage != 0
+            && e.path
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case(".gitignore"))
+        {
+            return Err(unsupported());
+        }
+        selection.spelling.record(&e.path, e.stage != 0)?;
     }
     selection.add_rules(&root.join(".git/info/exclude"), None)?;
     selection.add_rules(&root.join(".gitignore"), Some(root))?;
@@ -107,8 +115,8 @@ impl Selection<'_> {
             {
                 return Err(unsupported());
             }
-            self.spelling.check_spelling(&path)?;
             let kind = item.file_type()?;
+            self.spelling.check_layout(&path, Some(kind.is_dir()))?;
             let ignored = excluded || self.ignored(&path, kind.is_dir());
             if kind.is_dir() {
                 // An excluded parent can still contain tracked files.

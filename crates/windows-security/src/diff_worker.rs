@@ -195,7 +195,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let entries = if index.try_exists()? {
         let bytes = read(&index, 64 << 20)?;
         match operation {
-            Query::Index(..) => index::with_conflicts(&bytes, settings.format)?,
+            Query::Index(..) | Query::Status(..) => index::with_conflicts(&bytes, settings.format)?,
             _ => index::parse(&bytes, settings.format)?,
         }
     } else {

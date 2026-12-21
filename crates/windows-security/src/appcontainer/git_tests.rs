@@ -1009,13 +1009,15 @@ fn isolated_index_queries_read_the_requested_stage_and_never_fall_back() {
             "ls-files",
             "ls-files --unmerged",
             "ls-files -s",
+            "status -s",
+            "status --porcelain=v1 -uno",
             "show :./ok",
             "show :0:./ok",
             "show :1:./変更.txt",
             "show :2:./変更.txt",
             "show :3:./変更.txt",
         ] {
-            let mut args = vec!["-C", "sub folder"];
+            let mut args = vec!["--no-optional-locks", "-C", "sub folder"];
             args.extend(command.split_ascii_whitespace());
             let expected = f.git(&args);
             assert!(!expected.is_empty(), "{command}");

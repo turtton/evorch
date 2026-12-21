@@ -6,9 +6,16 @@ use super::*;
 pub(super) struct Pair<'a> {
     previous: Option<(u32, ObjectId)>,
     pub(super) entry: Option<&'a index::Entry>,
+    // One bit per nonzero stage (ancestor, ours, theirs). Never infer
+    // conflict state from HEAD or from the presence of a working file.
+    pub(super) conflict: u8,
 }
 
 impl Pair<'_> {
+    pub(super) fn tracked(&self) -> bool {
+        self.entry.is_some() || self.conflict != 0
+    }
+
     pub(super) fn code(&self) -> char {
         match (self.previous, self.entry) {
             (None, Some(_)) => 'A',
@@ -52,21 +59,29 @@ pub(super) fn compare<'a>(
             path.as_str(),
             Pair {
                 previous: Some(old),
-                entry: None,
+                ..Pair::default()
             },
         );
     }
     let mut added = false;
     for entry in entries {
-        names.check_spelling(&entry.path)?;
+        if entry.stage == 0 {
+            names.check_spelling(&entry.path)?;
+        } else {
+            names.insert(&entry.path)?;
+        }
         if !selected(filter, &entry.path) {
             continue;
         }
         let pair = pairs.entry(&entry.path).or_default();
+        if entry.stage != 0 {
+            pair.conflict |= 1 << (entry.stage - 1);
+            continue;
+        }
         added |= pair.previous.is_none();
         pair.entry = Some(entry);
     }
-    if !no_renames && added && pairs.values().any(|pair| pair.entry.is_none()) {
+    if !no_renames && added && pairs.values().any(|pair| !pair.tracked()) {
         return Err(ambiguous_rename());
     }
     Ok(pairs)

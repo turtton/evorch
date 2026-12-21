@@ -479,7 +479,11 @@ for diagnosis and use a new output directory.
   Untracked directories appear once by default. Add `-uall` for individual
   files or `-uno` to hide untracked files. Append `--no-renames`
   for separate additions and deletions when both are staged. The worker
-  checks the local branch or detached HEAD and honors project ignore files.
+  reports each regular-file conflict once, with the same two-letter codes
+  as Git (`DD`, `AU`, `UD`, `UA`, `DU`, `AA` and `UU`).
+  Resolve file/directory conflicts and conflicts in `.gitignore` or
+  `.gitattributes` before requesting status. The worker checks the local
+  branch or detached HEAD and honors project ignore files.
   It refuses settings that can change the report, including external exclude
   files. Run status alone without pipes or an interactive terminal.
 * The default isolated shell accepts one line of Windows `cmd.exe`

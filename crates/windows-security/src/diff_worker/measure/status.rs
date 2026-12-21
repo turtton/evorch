@@ -89,6 +89,20 @@ pub(in crate::diff_worker) fn run(
     let mut output = patch::Patch::default();
     let mut buf = Vec::new();
     for (&path, pair) in &pairs {
+        if pair.conflict != 0 {
+            let (x, y) = match pair.conflict {
+                1 => ('D', 'D'),
+                2 => ('A', 'U'),
+                3 => ('U', 'D'),
+                4 => ('U', 'A'),
+                5 => ('D', 'U'),
+                6 => ('A', 'A'),
+                7 => ('U', 'U'),
+                _ => return Err(unsupported()),
+            };
+            record(&mut output, settings, x, y, &relative(cwd, path))?;
+            continue;
+        }
         let staged = pair.code();
         let unstaged = if let Some(entry) = pair.entry {
             let old = original(&store, entry.id, &mut buf)?;
@@ -116,10 +130,7 @@ pub(in crate::diff_worker) fn run(
     }
     let mut last = None;
     for path in files.keys() {
-        if pairs
-            .get(path.as_str())
-            .is_some_and(|pair| pair.entry.is_some())
-        {
+        if pairs.get(path.as_str()).is_some_and(staged::Pair::tracked) {
             continue;
         }
         names.check_spelling(path)?;

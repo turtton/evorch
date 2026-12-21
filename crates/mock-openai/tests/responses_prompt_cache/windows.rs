@@ -259,6 +259,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("git show HEAD:./main.rs"));
         assert!(description(name).contains("git ls-files --stage"));
         assert!(description(name).contains("git ls-files --unmerged"));
+        assert!(description(name).contains("git status --short for changes and merge conflicts"));
         assert!(description(name).contains("git show :2:./main.rs"));
         assert!(description(name).contains("git log -5 --oneline"));
         assert!(description(name).contains(r#"argv ["./tool.exe","a&b"]"#));

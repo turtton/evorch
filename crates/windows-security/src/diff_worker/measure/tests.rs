@@ -962,3 +962,83 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         compare("rev-parse --verify HEAD");
     }
 }
+
+#[test]
+fn conflicts_have_one_status_per_path_and_remain_tracked() {
+    use crate::git_status::Options;
+    for format in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let run = |args: &[&str]| git(&root, args, &[]);
+        run(&[
+            "init",
+            "--template=",
+            "--initial-branch=main",
+            &format!("--object-format={format}"),
+        ]);
+        run(&["config", "core.filemode", "false"]);
+        fs::create_dir(root.join("sub dir")).unwrap();
+        fs::write(root.join("sub dir/7-例"), b"old\n").unwrap();
+        fs::write(root.join(".gitignore"), b"sub dir/[1-7]-*\nblock*\n").unwrap();
+        run(&["add", "-f", "."]);
+        run(&["commit", "-qm", "initial"]);
+        let id = run(&["rev-parse", "HEAD:sub dir/7-例"]);
+        let zero = "0".repeat(id.len());
+        let mut records = String::new();
+        for mask in 1..=7 {
+            let path = format!("sub dir/{mask}-例");
+            records += &format!("0 {zero}\t{path}\n");
+            for stage in 1..=3 {
+                if mask & (1 << (stage - 1)) != 0 {
+                    records += &format!("100644 {id} {stage}\t{path}\n");
+                }
+            }
+            if mask % 2 != 0 {
+                fs::write(root.join(&path), b"working\n").unwrap();
+            }
+        }
+        fs::write(root.join("sub dir/other"), b"untracked\n").unwrap();
+        fs::write(root.join("added"), b"added\n").unwrap();
+        run(&["add", "added"]);
+        let insert = |input: &str| git(&root, &["update-index", "--index-info"], input.as_bytes());
+        insert(&records);
+        let index = root.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        for (cwd, cmd) in [
+            (".", "status -s"),
+            ("sub dir", "status -s -uall"),
+            ("sub dir", "status --porcelain=v1 -uno"),
+        ] {
+            let options = Options::parse(cmd).unwrap();
+            let mut args = vec!["--no-optional-locks", "-C", cwd];
+            args.extend(cmd.split_ascii_whitespace());
+            let expected = git_bytes(&root, &args, &[]);
+            let actual = query(&root, Query::Status(options, cwd)).unwrap();
+            assert_eq!(actual, expected, "{format} {cmd}");
+            assert_eq!(fs::read(&index).unwrap(), before);
+        }
+        let status = || {
+            query(
+                &root,
+                Query::Status(Options::parse("status -s").unwrap(), "."),
+            )
+        };
+        // Ambiguous layouts and unresolved rule files fail even when
+        // the colliding path is ignored, absent or an empty directory.
+        fs::create_dir(root.join("sub dir/2-例")).unwrap();
+        assert!(status().is_err());
+        fs::remove_dir(root.join("sub dir/2-例")).unwrap();
+        fs::write(root.join("blocked"), b"ignored\n").unwrap();
+        for path in [
+            "blocked/child",
+            ".gitattributes",
+            ".gitignore",
+            "sub dir/.gitignore",
+        ] {
+            insert(&format!("0 {zero}\t{path}\n100644 {id} 2\t{path}\n"));
+            assert!(status().is_err(), "{path}");
+            fs::write(&index, &before).unwrap();
+        }
+        assert!(status().is_ok());
+    }
+}

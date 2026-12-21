@@ -31,6 +31,9 @@ impl Attributes {
         settings: &Settings,
     ) -> io::Result<Self> {
         let tracked = entries.iter().find(|entry| entry.path == NAME);
+        if tracked.is_some_and(|entry| entry.stage != 0) {
+            return Err(unsupported());
+        }
         let current = dirs.worktree(root, NAME)?;
         let (entry, mut data) = match (tracked, current) {
             (Some(entry), Some(bytes)) => (entry, bytes),

@@ -58,17 +58,29 @@ struct Component<'a> {
     id: usize,
     spelling: &'a str,
     directory: bool,
+    conflicted: bool,
 }
 impl<'a> Names<'a> {
     /// Compare only existing prefixes. The worktree can turn a file
     /// into a directory or remove it, but can't alias its spelling.
     pub(super) fn check_spelling(&self, path: &str) -> io::Result<()> {
+        self.check_layout(path, None)
+    }
+
+    // A resolved entry can be replaced with a directory. For a conflict
+    // this would need Git's separate directory/file conflict handling.
+    pub(super) fn check_layout(&self, path: &str, directory: Option<bool>) -> io::Result<()> {
         let mut parent = 0;
-        for part in path.split('/') {
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
             let Some(component) = self.0.get(&(parent, part.to_uppercase())) else {
                 break;
             };
-            if component.spelling != part {
+            if component.spelling != part
+                || (component.conflicted
+                    && directory
+                        .is_some_and(|dir| component.directory != (dir || parts.peek().is_some())))
+            {
                 return Err(unsupported());
             }
             parent = component.id;
@@ -76,6 +88,9 @@ impl<'a> Names<'a> {
         Ok(())
     }
     pub(super) fn insert(&mut self, path: &'a str) -> io::Result<()> {
+        self.record(path, false)
+    }
+    pub(super) fn record(&mut self, path: &'a str, conflicted: bool) -> io::Result<()> {
         let mut parent = 0;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -90,7 +105,9 @@ impl<'a> Names<'a> {
                 id,
                 spelling: part,
                 directory,
+                conflicted: false,
             });
+            component.conflicted |= conflicted;
             if component.id > 65_536
                 || component.spelling != part
                 || component.directory != directory
