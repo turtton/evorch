@@ -1,5 +1,55 @@
 //! Exact, standalone HEAD queries shared by the launcher and Git worker.
-pub(crate) const SHOW: &str = "--show-head-blob";
+const SHOW: &str = "--show-head-blob";
+
+/// A fixed number of first-parent edges. Neither the shell nor the worker
+/// accepts user-supplied ref names or arbitrary revision expressions.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Revision(u8);
+
+impl Revision {
+    pub(crate) const HEAD: Self = Self(0);
+
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::from_suffix(name.strip_prefix("HEAD")?)
+    }
+
+    fn from_suffix(suffix: &str) -> Option<Self> {
+        if suffix.is_empty() {
+            return Some(Self::HEAD);
+        }
+        let digits = suffix.strip_prefix('~')?;
+        if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits
+            .parse()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .map(Self)
+    }
+
+    fn suffix(self) -> String {
+        if self == Self::HEAD {
+            String::new()
+        } else {
+            format!("~{}", self.0)
+        }
+    }
+
+    pub(crate) fn blob_marker(self) -> String {
+        format!("{SHOW}{}", self.suffix())
+    }
+
+    #[cfg(feature = "diff-worker")]
+    pub(crate) fn from_blob_marker(marker: &str) -> Option<Self> {
+        Self::from_suffix(marker.strip_prefix(SHOW)?)
+    }
+
+    #[cfg(feature = "diff-worker")]
+    pub(crate) fn depth(self) -> u8 {
+        self.0
+    }
+}
 
 /// Exact components only, including for a worker invoked without a launcher.
 /// The operand identifies a tree entry, never a Windows path to open.
@@ -15,9 +65,9 @@ pub(crate) fn check_blob_path(path: &str) -> std::io::Result<()> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Query {
-    Commit,
+    Commit { revision: Revision, short: bool },
     Branch,
-    Blob(String),
+    Blob(Revision, String),
     Log(History),
 }
 
@@ -96,9 +146,12 @@ impl History {
 impl Query {
     pub(crate) fn marker(&self) -> String {
         match self {
-            Self::Commit => "rev-parse HEAD".into(),
+            Self::Commit { revision, short } => {
+                let flag = if *short { "--short " } else { "" };
+                format!("rev-parse {flag}HEAD{}", revision.suffix())
+            }
             Self::Branch => "branch --show-current".into(),
-            Self::Blob(_) => SHOW.into(),
+            Self::Blob(revision, _) => revision.blob_marker(),
             Self::Log(history) => format!(
                 "log -{} {}{}",
                 history.count,
@@ -116,11 +169,39 @@ impl Query {
         let mut words = text.split([' ', '\t']).filter(|s| !s.is_empty());
         match words.next()? {
             "log" => History::parse(words).map(Self::Log),
-            "rev-parse" if words.clone().eq(["HEAD"]) || words.clone().eq(["--verify", "HEAD"]) => {
-                Some(Self::Commit)
+            "rev-parse" => {
+                let (short, name) = match words.next()? {
+                    "--verify" => (false, words.next()?),
+                    "--short" => (true, words.next()?),
+                    name => (false, name),
+                };
+                let revision = Revision::parse(name)?;
+                words
+                    .next()
+                    .is_none()
+                    .then_some(Self::Commit { revision, short })
             }
             "branch" if words.eq(["--show-current"]) => Some(Self::Branch),
             _ => None,
         }
+    }
+}
+
+#[cfg(all(test, feature = "diff-worker"))]
+#[test]
+fn revision_markers_use_the_same_bounded_canonical_numbers_as_the_launcher() {
+    for depth in 0..=100 {
+        let revision = Revision(depth);
+        let marker = revision.blob_marker();
+        assert_eq!(Revision::from_blob_marker(&marker), Some(revision));
+        for short in [false, true] {
+            let query = Query::Commit { revision, short };
+            assert_eq!(Query::parse(&query.marker()), Some(query));
+        }
+    }
+    for suffix in [
+        "~", "~0", "~01", "~+1", "~~1", "~1~2", "~101", "~1000", "^2", "~1:file",
+    ] {
+        assert!(Revision::from_blob_marker(&format!("{SHOW}{suffix}")).is_none());
     }
 }

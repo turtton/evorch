@@ -1,7 +1,11 @@
 //! Keep the LPAC loader directory separate from every project file.
 mod repository;
 use super::{super::stage, *};
-use crate::{denied, git_index::Query as IndexQuery};
+use crate::{
+    denied,
+    git_head::{Query as HeadQuery, Revision},
+    git_index::Query as IndexQuery,
+};
 pub use repository::NotRepository;
 pub(super) use repository::resolve;
 
@@ -13,7 +17,7 @@ pub(super) enum Operation {
     },
     ListFiles(IndexQuery),
     IndexBlob(u8, String),
-    Head(crate::git_head::Query),
+    Head(HeadQuery),
     Status(crate::git_status::Options),
     Measure(crate::measurement::Baseline),
 }
@@ -26,27 +30,26 @@ impl Operation {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git show HEAD:path, git show :path or git show :1:path through :3:path",
+                "use git show HEAD:path, git show HEAD~1:path, git show :path or git show :1:path through :3:path",
             )
         };
         let [operand] = args else {
             return Err(invalid());
         };
         let operand = operand.to_str().ok_or_else(invalid)?;
-        let (index, path) = if let Some(path) = operand.strip_prefix("HEAD:") {
-            (None, path)
-        } else if let Some(path) = operand.strip_prefix(':') {
-            match path.as_bytes() {
-                [stage @ b'0'..=b'3', b':', ..] => (Some(stage - b'0'), &path[2..]),
-                _ => (Some(0), path),
-            }
-        } else {
-            return Err(invalid());
+        let (name, path) = operand.split_once(':').ok_or_else(invalid)?;
+        let (stage, path) = match (name, path.as_bytes()) {
+            ("", [slot @ b'0'..=b'3', b':', ..]) => (Some(slot - b'0'), &path[2..]),
+            ("", _) => (Some(0), path),
+            _ => (None, path),
         };
         crate::git_head::check_blob_path(path.strip_prefix("./").unwrap_or(path))
             .map_err(|_| invalid())?;
-        Ok(match index {
-            None => Self::Head(crate::git_head::Query::Blob(path.to_owned())),
+        Ok(match stage {
+            None => Self::Head(HeadQuery::Blob(
+                Revision::parse(name).ok_or_else(invalid)?,
+                path.to_owned(),
+            )),
             Some(stage) => Self::IndexBlob(stage, path.to_owned()),
         })
     }
@@ -142,8 +145,8 @@ impl Operation {
         };
         let (marker, path): (Option<OsString>, Option<String>) = match self {
             Self::Diff { source, path, .. } => (source.marker().map(OsString::from), path),
-            Self::Head(crate::git_head::Query::Blob(path)) => {
-                return blob_arguments(stage, &path, crate::git_head::SHOW.into());
+            Self::Head(HeadQuery::Blob(revision, path)) => {
+                return blob_arguments(stage, &path, revision.blob_marker().into());
             }
             Self::IndexBlob(slot, path) => {
                 return blob_arguments(stage, &path, IndexQuery::Blob(slot).marker().into());

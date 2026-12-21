@@ -1,8 +1,35 @@
-//! A bounded history of verified commits. No revision expressions, external
+//! A bounded history of verified commits. No external revision parsers,
 //! formatters, reflog, replacement objects, or index and worktree reads.
 use super::*;
-use crate::git_head::{Format, History};
+use crate::git_head::{Format, History, Revision};
 use std::{cmp::Reverse, collections::BinaryHeap};
+
+/// Return the verified commit and tree, without reading beyond the
+/// requested endpoint (which can itself be a shallow root).
+pub(super) fn select(
+    git: &Path,
+    store: &gix_odb::Handle,
+    first: &Tip<'_>,
+    revision: Revision,
+    budget: &mut Budget,
+) -> io::Result<(ObjectId, ObjectId)> {
+    if revision == Revision::HEAD {
+        return Ok((first.id, first.commit.tree()));
+    }
+    let mut buf = Vec::new();
+    let mut walk = Walk::start(git, store, first.id, budget, &mut buf)?;
+    let mut next = walk.next(first, true, store, budget)?;
+    for _ in 1..revision.depth() {
+        let tip = verified_commit(store, next.ok_or_else(unsupported)?, budget, &mut buf)?;
+        next = walk.next(&tip, true, store, budget)?;
+    }
+    let selected = verified_commit(store, next.ok_or_else(unsupported)?, budget, &mut buf)?;
+    Ok((selected.id, selected.commit.tree()))
+}
+
+pub(super) fn abbreviate(git: &Path, store: &gix_odb::Handle, id: ObjectId) -> io::Result<String> {
+    short_id(store, id, abbreviation_width(git, store)?)
+}
 
 pub(super) fn report(
     git: &Path,
@@ -11,18 +38,14 @@ pub(super) fn report(
     options: History,
     budget: &mut Budget,
 ) -> io::Result<Vec<u8>> {
-    if git.join("info/grafts").try_exists()? || git.join("shallow.lock").try_exists()? {
-        return Err(unsupported());
-    }
     let mut buf = Vec::new();
-    let shallow = boundaries(git, store, first.id, budget, &mut buf)?;
+    let mut walk = Walk::start(git, store, first.id, budget, &mut buf)?;
     let width = if options.format == Format::Short {
         abbreviation_width(git, store)?
     } else {
         0
     };
     let mut output = patch::Patch::default();
-    let mut walk = Walk::new(first.id, shallow);
     let mut append =
         |tip: Tip<'_>, last: bool, budget: &mut Budget| -> io::Result<Option<ObjectId>> {
             let id = tip.id;
@@ -115,14 +138,23 @@ struct Walk {
 }
 
 impl Walk {
-    fn new(head: ObjectId, shallow: HashSet<ObjectId>) -> Self {
-        Self {
-            shallow,
+    fn start(
+        git: &Path,
+        store: &gix_odb::Handle,
+        head: ObjectId,
+        budget: &mut Budget,
+        buf: &mut Vec<u8>,
+    ) -> io::Result<Self> {
+        if git.join("info/grafts").try_exists()? || git.join("shallow.lock").try_exists()? {
+            return Err(unsupported());
+        }
+        Ok(Self {
+            shallow: boundaries(git, store, head, budget, buf)?,
             edges: Budget(4096),
             seen: HashSet::from([head]),
             queue: BinaryHeap::new(),
             scratch: Vec::new(),
-        }
+        })
     }
 
     fn next(

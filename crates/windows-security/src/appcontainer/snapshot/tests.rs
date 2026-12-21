@@ -304,6 +304,8 @@ fn metadata_queries_check_each_repository_but_skip_unrelated_worktree_files() {
         "git rev-parse HEAD",
         "git log -5 --oneline",
         "git show HEAD:name",
+        "git rev-parse --short HEAD~100",
+        "git show HEAD~1:./name",
         "git ls-files",
     ] {
         let start = std::time::Instant::now();

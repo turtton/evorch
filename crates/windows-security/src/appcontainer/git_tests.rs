@@ -589,6 +589,11 @@ fn isolated_head_queries_find_the_nearest_repository_and_match_git() {
         assert_eq!(query(commit, true), id);
         assert!(query(branch, true).is_empty());
         f.git(&["commit", "--allow-empty", "-qm", "shallow tip"]);
+        assert_eq!(query("git rev-parse HEAD~1", true), id);
+        assert_eq!(
+            query("git rev-parse --short HEAD~1", true),
+            f.git(&["rev-parse", "--short", "HEAD~1"])
+        );
         let tip = f.git(&["rev-parse", "HEAD"]);
         let name = std::str::from_utf8(&id).unwrap().trim_end();
         let parent = f
@@ -598,6 +603,7 @@ fn isolated_head_queries_find_the_nearest_repository_and_match_git() {
             .join(&name[2..]);
         let shallow = f.workspace.join(".git/shallow");
         fs::write(&shallow, &tip).unwrap();
+        query("git rev-parse HEAD~1", false);
         let held = f.temp.path().join("held");
         fs::rename(&parent, &held).unwrap();
         assert_eq!(query("git log -2 --format=%H", true), tip);
@@ -975,6 +981,9 @@ fn isolated_git_show_reads_the_committed_blob_without_a_working_file() {
         query("git show HEAD:root", false);
         let root = f.workspace.join("root");
         let sub = f.workspace.join("sub folder/変更.txt");
+        fs::write(&sub, b"parent\n").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["commit", "-qm", "parent"]);
         fs::write(&root, b"raw\0\r\n\xffend").unwrap();
         fs::write(&sub, b"saved\r\nno newline").unwrap();
         fs::write(f.workspace.join("empty"), b"").unwrap();
@@ -989,6 +998,8 @@ fn isolated_git_show_reads_the_committed_blob_without_a_working_file() {
             for operand in [
                 "HEAD:root",
                 "HEAD:./変更.txt",
+                "HEAD~1:./変更.txt",
+                "HEAD~1:sub folder/変更.txt",
                 "HEAD:sub folder/変更.txt",
                 "HEAD:empty",
             ] {
@@ -1006,6 +1017,8 @@ fn isolated_git_show_reads_the_committed_blob_without_a_working_file() {
         check();
         for bad in [
             "HEAD:ROOT",
+            "HEAD~1:root",
+            "HEAD~2:./変更.txt",
             "HEAD:missing",
             "HEAD:./root",
             "HEAD:sub folder",

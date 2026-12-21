@@ -439,7 +439,13 @@ for diagnosis and use a new output directory.
 * Use `git branch --show-current` to get the local branch name, even
   before the first commit. It prints nothing for a detached HEAD.
   Use `git rev-parse HEAD` or `git rev-parse --verify HEAD` for the full
-  commit ID. Both forms require an unambiguous, verified local commit.
+  commit ID. Use `git rev-parse --short HEAD` for a unique abbreviation.
+  In these commands and `git show HEAD:path` you can replace `HEAD` with
+  `HEAD~1` for the previous commit, or follow up to 100 first-parent
+  links. For example, `git show HEAD~2:./main.rs` reads the earlier
+  version relative to the current directory. These queries verify the
+  selected local commit. They stop at shallow roots. Partial clones
+  require a full ID and do not support ancestor lookups.
 * Use `git log -5 --oneline` for recent commits, or
   `git log -1 --format=%B` for the latest commit message. Supply a count
   from 1 to 100 and one format. Other supported formats are `--format=%H`

@@ -413,7 +413,10 @@ pub fn run() -> io::Result<()> {
             .write_all(&measure::run(&root, baseline)?);
     }
     let head = first.to_str().and_then(crate::git_head::Query::parse);
-    if head.is_some() || first == crate::git_head::SHOW {
+    let blob = first
+        .to_str()
+        .and_then(crate::git_head::Revision::from_blob_marker);
+    if head.is_some() || blob.is_some() {
         let root = PathBuf::from(args.next().ok_or_else(unsupported)?);
         let query = match head {
             Some(query) => query,
@@ -423,7 +426,7 @@ pub fn run() -> io::Result<()> {
                     .and_then(|s| s.into_string().ok())
                     .ok_or_else(unsupported)?;
                 crate::git_head::check_blob_path(&path)?;
-                crate::git_head::Query::Blob(path)
+                crate::git_head::Query::Blob(blob.ok_or_else(unsupported)?, path)
             }
         };
         if !root.is_absolute() || args.next().is_some() {

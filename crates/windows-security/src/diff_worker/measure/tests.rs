@@ -66,7 +66,14 @@ fn git_bytes(repo: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
 
 #[test]
 fn head_queries_share_the_checked_commit_without_reading_index_or_tree() {
-    use crate::git_head::Query::{Branch, Commit};
+    use crate::git_head::{
+        Query::{Branch, Commit},
+        Revision,
+    };
+    let commit = || Commit {
+        revision: Revision::HEAD,
+        short: false,
+    };
 
     for format in ["sha1", "sha256"] {
         let temp = tempfile::tempdir().unwrap();
@@ -74,7 +81,7 @@ fn head_queries_share_the_checked_commit_without_reading_index_or_tree() {
         let run = |args: &[&str]| git_bytes(root, args, &[]);
         let check = || {
             assert_eq!(
-                query_head(root, Commit).unwrap(),
+                query_head(root, commit()).unwrap(),
                 run(&["rev-parse", "HEAD"])
             );
             assert_eq!(
@@ -93,7 +100,7 @@ fn head_queries_share_the_checked_commit_without_reading_index_or_tree() {
             query_head(root, Branch).unwrap(),
             run(&["branch", "--show-current"])
         );
-        assert!(query_head(root, Commit).is_err());
+        assert!(query_head(root, commit()).is_err());
         run(&["commit", "--allow-empty", "-qm", "first"]);
         check();
         run(&["pack-refs", "--all"]);
@@ -105,7 +112,7 @@ fn head_queries_share_the_checked_commit_without_reading_index_or_tree() {
         fs::write(dir.join("HEAD"), &head).unwrap();
         check();
         fs::write(dir.join("index"), b"unusable index").unwrap();
-        assert_eq!(query_head(root, Commit).unwrap(), head);
+        assert_eq!(query_head(root, commit()).unwrap(), head);
         assert_eq!(query_head(root, Branch).unwrap(), b"");
         for name in [
             "refs/HEAD",
@@ -117,7 +124,7 @@ fn head_queries_share_the_checked_commit_without_reading_index_or_tree() {
             let path = dir.join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, &head).unwrap();
-            assert!(query_head(root, Commit).is_err(), "{name}");
+            assert!(query_head(root, commit()).is_err(), "{name}");
             fs::remove_file(path).unwrap();
             if name.ends_with("/HEAD/HEAD") {
                 fs::remove_dir(dir.join("refs/remotes/HEAD")).unwrap();
@@ -125,12 +132,12 @@ fn head_queries_share_the_checked_commit_without_reading_index_or_tree() {
             let mut entry = head[..head.len() - 1].to_vec();
             writeln!(entry, " {name}").unwrap();
             fs::write(dir.join("packed-refs"), entry).unwrap();
-            assert!(query_head(root, Commit).is_err(), "packed {name}");
+            assert!(query_head(root, commit()).is_err(), "packed {name}");
             fs::remove_file(dir.join("packed-refs")).unwrap();
-            assert_eq!(query_head(root, Commit).unwrap(), head);
+            assert_eq!(query_head(root, commit()).unwrap(), head);
         }
         let broken = || {
-            assert!(query_head(root, Commit).is_err());
+            assert!(query_head(root, commit()).is_err());
             assert!(query_head(root, Branch).is_err());
         };
         fs::create_dir(dir.join("refs/replace")).unwrap();
@@ -797,7 +804,7 @@ fn git_show_checks_blob_mode_identity_ambiguity_and_size_before_output() {
     run(&["init", "--template=", "--object-format=sha1"]);
     let payload = b"original\0\r\n\xff";
     let id = git(root, &["hash-object", "-w", "--stdin"], payload);
-    let show = || query_head(root, Blob("entry".into()));
+    let show = || query_head(root, Blob(crate::git_head::Revision::HEAD, "entry".into()));
     let set = |mode: &str, id: &str| {
         run(&["update-index", "--add", "--cacheinfo", mode, id, "entry"]);
         run(&["commit", "-qm", mode]);
@@ -897,10 +904,13 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         let parent = dir.join("objects").join(&base[..2]).join(&base[2..]);
         fs::rename(&parent, root.join("removed")).unwrap();
         assert!(query("log -3 --format=%s").is_err());
+        assert!(query("rev-parse HEAD~2").is_err());
         let shallow = dir.join("shallow");
         fs::write(&shallow, format!("{mid}\n")).unwrap();
         compare("log -100 --format=%H");
+        compare("rev-parse --verify HEAD~1");
         fs::rename(root.join("removed"), &parent).unwrap();
+        assert!(query("rev-parse HEAD~2").is_err());
         compare("log -100 --oneline");
         fs::remove_file(&shallow).unwrap();
         let side = make(&[&base], "side\n");
@@ -908,6 +918,10 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         fs::write(&head, format!("{merge}\n")).unwrap();
         compare("log -1 --oneline");
         compare("log -2 --oneline");
+        compare("rev-parse --short HEAD~1");
+        compare("rev-parse HEAD~2");
+        compare("rev-parse --verify HEAD~3");
+        assert!(query("rev-parse HEAD~4").is_err());
         compare("log -10 --format=%H");
         compare("log --first-parent -n 4 --oneline");
         // The first parent is a shallow root. Its sibling still leads to base.
@@ -943,8 +957,11 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         let limit = make(&vec![base.as_str(); 4096], "exact edge limit");
         fs::write(&head, format!("{limit}\n")).unwrap();
         compare("log -2 --oneline");
+        compare("rev-parse HEAD~1");
         let invalid = dated(&[&base], "no date", "bad");
         let oversize = make(&vec![base.as_str(); 4097], "too many edges");
+        fs::write(&head, format!("{oversize}\n")).unwrap();
+        assert!(query("rev-parse HEAD~1").is_err());
         for id in [
             invalid,
             oversize,
@@ -976,6 +993,8 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         fs::create_dir_all(extra.parent().unwrap()).unwrap();
         fs::write(&extra, b"unused name").unwrap();
         compare("log -1 --oneline");
+        compare("rev-parse --short HEAD");
+        compare("rev-parse --short HEAD~2");
         assert!(
             query("log -1 --oneline")
                 .unwrap()
@@ -1005,6 +1024,7 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, format!("{tip}\n")).unwrap();
             assert!(query("log -1 --oneline").is_err());
+            assert!(query("rev-parse HEAD~1").is_err());
             fs::remove_file(path).unwrap();
         }
         run(&["config", "log.decorate", "full"]);

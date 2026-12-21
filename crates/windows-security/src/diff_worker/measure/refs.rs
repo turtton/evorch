@@ -2,7 +2,7 @@
 //! over packed values. Never resolve symbolic refs or follow an alternate.
 mod history;
 use super::*;
-use crate::git_head::Query as HeadQuery;
+use crate::git_head::{Query as HeadQuery, Revision};
 use crate::measurement::{MAX_REFS, check_ref, oid};
 
 type Refs = BTreeMap<String, String>;
@@ -114,8 +114,19 @@ struct Head<'a> {
 pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
     let settings = repository::validate(&git, config::Purpose::Head)?;
-    if matches!(query, HeadQuery::Log(_)) && (settings.partial || settings.custom_history) {
-        return Err(unsupported());
+    match &query {
+        HeadQuery::Log(_) if settings.partial || settings.custom_history => {
+            return Err(unsupported());
+        }
+        HeadQuery::Commit { revision, short }
+            if settings.partial && (*short || *revision != Revision::HEAD) =>
+        {
+            return Err(unsupported());
+        }
+        HeadQuery::Blob(revision, _) if settings.partial && *revision != Revision::HEAD => {
+            return Err(unsupported());
+        }
+        _ => {}
     }
     let hash = settings.format;
     let store = objects(&git, hash)?;
@@ -130,21 +141,30 @@ pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::R
         &mut buf,
     )?;
     let mut output = Vec::new();
+    let select = |revision, budget: &mut Budget| {
+        let tip = head.tip.as_ref().ok_or_else(unsupported)?;
+        history::select(&git, &store, tip, revision, budget)
+    };
     match query {
-        HeadQuery::Commit => writeln!(output, "{}", head.tip.ok_or_else(unsupported)?.id)?,
-        HeadQuery::Blob(path) => {
-            let tip = head.tip.ok_or_else(unsupported)?;
-            let tree = tree::flatten(
-                &store,
-                tip.commit.tree(),
-                &mut budget,
-                tree::Gitlinks::Opaque,
-            )?;
+        HeadQuery::Commit { revision, short } => {
+            let (id, _) = select(revision, &mut budget)?;
+            if short {
+                writeln!(output, "{}", history::abbreviate(&git, &store, id)?)?;
+            } else {
+                writeln!(output, "{id}")?;
+            }
+        }
+        HeadQuery::Blob(revision, path) => {
+            let (_, tree) = select(revision, &mut budget)?;
+            let tree = tree::flatten(&store, tree, &mut budget, tree::Gitlinks::Opaque)?;
             // A gitlink is never a file, even if it names a local blob.
             let Some(&(0o100644 | 0o100755, id)) = tree.get(&path) else {
                 return Err(unsupported());
             };
-            output.extend_from_slice(original(&store, id, &mut Vec::new())?);
+            let mut data = Vec::new();
+            let blob = original(&store, id, &mut data)?;
+            budget.consume(blob.len())?;
+            output.extend_from_slice(blob);
         }
         HeadQuery::Log(options) => {
             return history::report(
