@@ -22,6 +22,22 @@ fn main() {
         time::Duration,
     };
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if let [mode, directory, names @ ..] = args.as_slice()
+        && mode == "check-images"
+    {
+        use windows_security::relative::{open_file, open_root};
+        assert_eq!(names.len(), 6);
+        let root = open_root(directory.as_ref()).unwrap();
+        let mut images = std::collections::HashSet::new();
+        for name in names {
+            // Use the same single-link identity check as a handoff. The
+            // CI checkout need not itself be a trusted installation.
+            let image = open_file(&root, &PathBuf::from(format!("{name}.exe"))).unwrap();
+            assert!(image.metadata().unwrap().is_file());
+            assert!(images.insert(windows_security::identity(&image).unwrap()));
+        }
+        return;
+    }
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

@@ -2,7 +2,8 @@
 # Build the two workers first. Hash the actual executables after signing, if any.
 param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff, [switch]$TestRecovery)
 $ErrorActionPreference = 'Stop'
-$flags = @('--locked')
+. "$PSScriptRoot/build-images.ps1"
+$flags = @('--locked', '--target-dir', 'target')
 $profileName = 'debug'
 if ($Release) { $flags += '--release'; $profileName = 'release' }
 $guest = 'target/wasm32-wasip1/release/evorch-js-worker.wasm'
@@ -11,40 +12,43 @@ $env:EVORCH_JS_GUEST_WASM = (Resolve-Path $guest).Path
 & "$PSScriptRoot/install-search.ps1" -ProfileName $profileName
 # A previous build in the same PowerShell must not affect the worker image.
 $env:EVORCH_WINDOWS_GIT_SHA256 = $null
-cargo build @flags -p evorch-js-worker --bin evorch-js-worker -p windows-security --features windows-security/diff-worker --bin evorch-git-worker
+$buildDir = "target/$profileName"
+$workers = @('evorch-js-worker', 'evorch-git-worker')
+$desktop = @('evorch', 'evorch-gui', 'evorch-core', 'evorch-offline')
+$messages = cargo build @flags --message-format=json-render-diagnostics -p evorch-js-worker --bin evorch-js-worker -p windows-security --features windows-security/diff-worker --bin evorch-git-worker
 if ($LASTEXITCODE) { throw 'Worker build failed' }
-$worker = "target/$profileName/evorch-js-worker.exe"
-$gitWorker = "target/$profileName/evorch-git-worker.exe"
-# Cargo can hard-link each binary into deps. The production identity check
-# requires a single link, so replace only the top-level directory entries.
-foreach ($image in $worker, $gitWorker) {
-    $destination = (Resolve-Path $image).Path
-    $standalone = "$destination.$([guid]::NewGuid()).tmp"
-    [IO.File]::Copy($destination, $standalone)
-    [IO.File]::Move($standalone, $destination, $true)
-}
-$env:EVORCH_WINDOWS_JS_SHA256 = (Get-FileHash -Algorithm SHA256 $worker).Hash
-$env:EVORCH_WINDOWS_GIT_SHA256 = (Get-FileHash -Algorithm SHA256 $gitWorker).Hash
+Publish-EvorchImages -BuildDir $buildDir -Names $workers -Messages $messages
+$worker = "$buildDir/evorch-js-worker.exe"
+$gitWorker = "$buildDir/evorch-git-worker.exe"
+$env:EVORCH_WINDOWS_JS_SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $worker).Hash
+$env:EVORCH_WINDOWS_GIT_SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $gitWorker).Hash
 # Link the second Core in the same build graph. No extra dependency build.
 $handoff = @()
+$fixtures = @()
 if ($TestHandoff) {
+    $fixtures = @('e2e-update-gui', 'windows-handoff-test-core', 'windows-resolver-fixture')
     $handoff = @('-p', 'core-client-e2e', '--bin', 'e2e-update-gui', '--features', 'evorch-core/windows-handoff-test', '--bin', 'windows-handoff-test-core', '--bin', 'windows-resolver-fixture')
 }
-cargo build @flags @handoff -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
+$messages = cargo build @flags @handoff --message-format=json-render-diagnostics -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
 if ($LASTEXITCODE) { throw 'Desktop build failed' }
-# The workbench smoke test can still diagnose a fresh desktop when a
-# separate integration test fails. Never select an earlier Cargo output.
-if ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_OUTPUT) {
-    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'desktop_ready=true' -Encoding utf8
-}
+Publish-EvorchImages -BuildDir $buildDir -Names $desktop -Fixtures $fixtures -Messages $messages
 if ($TestWorker -or $TestRecovery) {
-    # Use the same private installation layout as smoke.ps1. Hosted runners
-    # may grant other users write access to the checkout drive.
     $targets = @()
     if ($TestWorker) { $targets += @('-p', 'tools', '--test', 'windows_js') }
     if ($TestRecovery) { $targets += @('-p', 'storage', '--test', 'quarantine_admin') }
     $artifacts = cargo test @flags @targets --no-run --message-format=json-render-diagnostics
-    if ($LASTEXITCODE) { throw 'Native integration test build failed' }
+    $integrationExit = $LASTEXITCODE
+}
+# Check the final images after Cargo has finished. Keep the smoke test
+# available if only the separate integration test build failed.
+Assert-EvorchImages -BuildDir $buildDir -Names ($workers + $desktop)
+if ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_OUTPUT) {
+    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'desktop_ready=true' -Encoding utf8
+}
+if ($TestWorker -or $TestRecovery) {
+    if ($integrationExit) { throw 'Native integration test build failed' }
+    # Use the same private installation layout as smoke.ps1. Hosted runners
+    # may grant other users write access to the checkout drive.
     $tests = @($artifacts | ForEach-Object { $_ | ConvertFrom-Json } |
         Where-Object { $_.executable -and $_.target.kind -contains 'test' })
     $install = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA "evorch-js-$([guid]::NewGuid())")

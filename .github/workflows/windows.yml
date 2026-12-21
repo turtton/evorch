@@ -368,7 +368,9 @@ jobs:
       - name: Build desktop binaries and test the JS worker and recovery operations
         id: desktop
         shell: pwsh
-        run: ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery
+        run: |
+          ./windows/test-build-images.ps1
+          ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery
       - name: Exercise the native workbench, CLI and resident Core
         if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
         timeout-minutes: 4

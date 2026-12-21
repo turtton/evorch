@@ -4,7 +4,16 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:LOCALAPPDATA ("evorch-test-" + [guid]::NewGuid())
 $bin = New-Item -ItemType Directory -Path "$root/bin" -Force
 $project = New-Item -ItemType Directory -Path "$root/テスト project"
-foreach ($name in 'evorch', 'evorch-core', 'evorch-gui', 'evorch-offline', 'evorch-js-worker', 'evorch-git-worker') {
+$products = @('evorch', 'evorch-core', 'evorch-gui', 'evorch-offline', 'evorch-js-worker', 'evorch-git-worker')
+if ($TestHandoff) {
+    $selector = New-Item -ItemType Directory -Path "$root/選択 editor"
+    $resolver = Join-Path $selector.FullName 'select build.exe'
+    Copy-Item "$BuildDir/windows-resolver-fixture.exe" $resolver
+    # The private installation copy would hide hard links in local builds.
+    & $resolver check-images (Get-Item -LiteralPath $BuildDir).FullName @products
+    if ($LASTEXITCODE) { throw 'Cargo outputs cannot be used for a native handoff' }
+}
+foreach ($name in $products) {
     Copy-Item "$BuildDir/$name.exe" $bin
 }
 Copy-Item -LiteralPath "$BuildDir/search" -Destination $bin -Recurse
@@ -22,9 +31,6 @@ if ($TestHandoff) {
     Copy-Item -LiteralPath "$bin/search" -Destination $upgradeBin -Recurse
     $upgradeCore = "$upgradeBin\evorch-core.exe"
     Copy-Item "$BuildDir/windows-handoff-test-core.exe" $upgradeCore -Force
-    $selector = New-Item -ItemType Directory -Path "$root/選択 editor"
-    $resolver = Join-Path $selector.FullName 'select build.exe'
-    Copy-Item "$BuildDir/windows-resolver-fixture.exe" $resolver
     $installations.Add('resolved', $currentCore)
     $installations.Add('upgrade', $upgradeCore)
 }

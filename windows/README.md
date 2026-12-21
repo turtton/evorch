@@ -191,10 +191,19 @@ Build Tools with Desktop development with C++ and a Windows SDK, and Git.
 ```powershell
 rustup target add wasm32-wasip1
 # Set WASI_SDK to an extracted WASI SDK 24 directory.
-cargo build --locked --release --target wasm32-wasip1 -p evorch-js-worker
+cargo build --locked --release --target-dir target --target wasm32-wasip1 -p evorch-js-worker
 .\windows\build.ps1 -TestWorker -TestRecovery
 .\windows\smoke.ps1 target/debug
 ```
+
+Run the commands from the repository root. Use the native x64 MSVC
+toolchain with no cross-compilation target configured for the desktop.
+The script writes to `target\debug` (or `target\release` with `-Release`).
+Close the workbench and stop its Core before rebuilding in place.
+The script makes independent copies of all six executables so that
+Restart and Update work even when Cargo uses hard links into `deps`.
+Run the script again after a direct Cargo build. Keep each alternate
+installation in a separate trusted directory.
 
 The build downloads the x64 ripgrep and fd archives from their upstream
 GitHub releases using curl.exe. The version and SHA-256 digests of the
