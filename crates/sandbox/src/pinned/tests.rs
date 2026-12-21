@@ -694,3 +694,81 @@ fn a_region_root_is_selected_as_an_entry_from_above() {
     assert_eq!(below.access(), Some(PathAccess::ReadWrite));
     assert_eq!(below.open_entry().unwrap().name(), "dir");
 }
+
+// Given: regions resolved while a read-only directory (ordinary, then pinned) inside a writable one
+// still had its first name / When: only the case of that name changes and a target below it is
+// selected by its new real path / Then: the read-only region is selected, not the writable parent,
+// and opening goes through the very directory it was given.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_case_only_rename_after_resolution_still_selects_the_read_only_region() {
+    for pinned in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap().join("Allowed");
+        let locked = parent.join("Locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("f"), b"x").unwrap();
+        let boundary = SandboxBoundary::new("/project".into())
+            .without_tool_caches()
+            .with_allowed(LivePaths::new(vec![parent.clone()]), PathAccess::ReadWrite);
+        let boundary = if pinned {
+            boundary.with_thread_read_directory(ThreadReadDirectory::capture(&locked).unwrap())
+        } else {
+            boundary.read_only(&locked)
+        };
+        let regions = ResolvedRegions::from_snapshot(&boundary.snapshot());
+
+        let renamed = parent.join("LOCKED");
+        std::fs::rename(&locked, &renamed).unwrap();
+        let file = renamed.join("f").canonicalize().unwrap();
+        assert!(file.starts_with(&renamed), "{file:?}");
+        for selection in [
+            regions.select(&file).unwrap(),
+            regions.select_entry(&file).unwrap(),
+        ] {
+            assert_eq!(
+                selection.access(),
+                Some(PathAccess::ReadOnly),
+                "pinned: {pinned}"
+            );
+        }
+        let mut text = String::new();
+        let opened = regions.select(&file).unwrap().open().unwrap();
+        opened.into_file().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "x");
+        assert_eq!(
+            regions.select(&renamed).unwrap().access(),
+            Some(PathAccess::ReadOnly)
+        );
+    }
+}
+
+// Given: a target selected below a writable region, with a read-only region inside it / When: the
+// read-only directory is moved in under the name the walk is about to open / Then: the open is
+// refused instead of writing inside the read-only directory through the writable selection.
+#[test]
+fn a_walk_into_a_region_with_precedence_under_another_name_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap().join("allowed");
+    let locked = parent.join("locked");
+    let other = parent.join("other");
+    for dir in [&locked, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("f"), b"x").unwrap();
+    }
+    let regions = ResolvedRegions::resolve(&[
+        region(&parent, PathAccess::ReadWrite),
+        region(&locked, PathAccess::ReadOnly),
+    ]);
+    let selection = regions.select(&other.join("f")).unwrap();
+    assert_eq!(selection.access(), Some(PathAccess::ReadWrite));
+    let error = selection
+        .open_entry_observed(&mut |path| {
+            if path == other {
+                std::fs::rename(&other, parent.join("moved")).unwrap();
+                std::fs::rename(&locked, &other).unwrap();
+            }
+        })
+        .unwrap_err();
+    assert!(is_path_changed(&error), "{error}");
+}

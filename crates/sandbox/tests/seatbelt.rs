@@ -19,6 +19,7 @@ use sandbox::{
     CommandSpec, LivePaths, PathAccess, Sandbox, SandboxBoundary, SandboxConfig, SandboxError,
     ThreadReadDirectory,
     owned::{OwnedCommand, OwnedSession},
+    pinned::ResolvedRegions,
     seatbelt::{SeatbeltSandbox, system_arg_max},
 };
 use tempfile::TempDir;
@@ -99,7 +100,19 @@ fn reads(label: &str, n: usize, allowed: bool) -> Vec<Case> {
 /// Runs every case in one sandboxed shell, with `paths` as `$1`, `$2`, ...,
 /// and fails with the list of cases whose outcome differs from the expected one.
 fn assert_cases(sandbox: &dyn Sandbox, paths: &[&Path], cases: &[Case]) {
-    let mut script = String::new();
+    assert_cases_once_started(sandbox, paths, cases, || {});
+}
+
+/// [`assert_cases`], with `between` run after the sandboxed shell started under
+/// its profile and before it runs any case: the shell waits for a line on its
+/// standard input, which is sent once `between` returns.
+fn assert_cases_once_started(
+    sandbox: &dyn Sandbox,
+    paths: &[&Path],
+    cases: &[Case],
+    between: impl FnOnce(),
+) {
+    let mut script = String::from("read _started\n");
     for (index, (_, operation, _)) in cases.iter().enumerate() {
         script.push_str(&format!(
             "if ( {operation} ) >/dev/null 2>&1; then echo {index}=1; else echo {index}=0; fi\n"
@@ -108,7 +121,7 @@ fn assert_cases(sandbox: &dyn Sandbox, paths: &[&Path], cases: &[Case]) {
     script.push_str("echo done\n");
     let mut args = vec!["-c".to_owned(), script, "sh".to_owned()];
     args.extend(paths.iter().map(|path| path.to_str().unwrap().to_owned()));
-    let output = run(sandbox
+    let mut command = sandbox
         .wrap(CommandSpec {
             program: "/bin/sh".to_owned(),
             args,
@@ -116,7 +129,14 @@ fn assert_cases(sandbox: &dyn Sandbox, paths: &[&Path], cases: &[Case]) {
             extra_env: Vec::new(),
         })
         .unwrap()
-        .to_owned_command());
+        .to_owned_command();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let session = OwnedSession::spawn(&mut command).unwrap();
+    between();
+    let output = session.output(Some(b"go\n")).unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.ends_with("done\n"),
@@ -413,11 +433,11 @@ fn stored_name(parent: &Path, name: &str) -> String {
 }
 
 // Given: a read-only directory (an ordinary one, then a pinned thread directory) inside a writable
-// allowed directory / When: its name is changed to another case, by the sandboxed process where
-// Seatbelt allows it and otherwise on the host, and later commands get fresh wraps / Then: the
-// rename really happened, the file-tool check still selects the read-only region at the new
-// spelling, and every later wrap keeps it read-only under every spelling, so the writable parent
-// never takes it over.
+// allowed directory, a shell already running under the profile compiled with its first name, and
+// file-tool regions resolved then / When: its name is changed to another case, by a sandboxed
+// process where Seatbelt allows it and otherwise on the host / Then: the rename really happened;
+// the running shell (same profile), the stale and fresh file-tool selections, and two later fresh
+// wraps all keep it read-only under every spelling, so the writable parent never takes it over.
 #[test]
 #[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
 fn a_case_only_rename_leaves_a_read_only_directory_read_only_in_later_wraps() {
@@ -440,26 +460,8 @@ fn a_case_only_rename_leaves_a_read_only_directory_read_only_in_later_wraps() {
             boundary.read_only(&locked)
         };
         let sandbox = detect(boundary.clone());
+        let before_rename = ResolvedRegions::from_snapshot(&boundary.snapshot());
         let renamed = allowed.join("LOCKED");
-        let output = run(sandbox
-            .wrap(CommandSpec {
-                program: "/bin/mv".to_owned(),
-                args: [&locked, &renamed]
-                    .map(|path| path.to_str().unwrap().to_owned())
-                    .to_vec(),
-                cwd: None,
-                extra_env: Vec::new(),
-            })
-            .unwrap()
-            .to_owned_command());
-        let by_sandbox = output.status.success();
-        if !by_sandbox {
-            fs::rename(&locked, &renamed).unwrap();
-        }
-        assert_eq!(stored_name(&allowed, "locked"), "LOCKED", "{kind}");
-        let file = renamed.join("f").canonicalize().unwrap();
-        assert_eq!(boundary.access(&file), Some(PathAccess::ReadOnly), "{kind}");
-
         let lower = allowed.join("locked");
         let spellings: [&Path; 4] = [&renamed, &locked, &lower, &upper(&locked)];
         let mut cases = Vec::new();
@@ -468,6 +470,32 @@ fn a_case_only_rename_leaves_a_read_only_directory_read_only_in_later_wraps() {
             cases.extend(writes(&label, index + 1, false));
             cases.push(case(label, format!("cat \"${{{}}}/f\"", index + 1), true));
         }
+
+        let mut by_sandbox = false;
+        assert_cases_once_started(&sandbox, &spellings, &cases, || {
+            let output = run(sandbox
+                .wrap(CommandSpec {
+                    program: "/bin/mv".to_owned(),
+                    args: [&locked, &renamed]
+                        .map(|path| path.to_str().unwrap().to_owned())
+                        .to_vec(),
+                    cwd: None,
+                    extra_env: Vec::new(),
+                })
+                .unwrap()
+                .to_owned_command());
+            by_sandbox = output.status.success();
+            if !by_sandbox {
+                fs::rename(&locked, &renamed).unwrap();
+            }
+            assert_eq!(stored_name(&allowed, "locked"), "LOCKED", "{kind}");
+        });
+
+        let file = renamed.join("f").canonicalize().unwrap();
+        assert!(file.starts_with(&renamed), "{file:?}");
+        assert_eq!(boundary.access(&file), Some(PathAccess::ReadOnly), "{kind}");
+        let stale = before_rename.select(&file).unwrap();
+        assert_eq!(stale.access(), Some(PathAccess::ReadOnly), "{kind}");
         for _fresh_wrap in 0..2 {
             assert_cases(&sandbox, &spellings, &cases);
         }

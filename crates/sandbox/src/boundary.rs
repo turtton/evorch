@@ -239,7 +239,7 @@ fn same_place(pinned: &Path, current: &Path) -> bool {
         && pinned
             .ancestors()
             .zip(current.ancestors())
-            .all(|(a, b)| entry(a).is_some() && entry(a) == entry(b))
+            .all(|(a, b)| matches!((entry(a), entry(b)), (Some(a), Some(b)) if a == b))
 }
 
 /// Read-write and read-only host paths of one run's sandbox.
