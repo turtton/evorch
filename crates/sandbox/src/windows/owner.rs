@@ -2,8 +2,8 @@
 //! package cleanup on the async executor, including cancellation and Drop.
 mod edits;
 use super::{
-    IsolatedProcess,
-    directory::{Directory, External},
+    IsolatedProcess, Workspace,
+    directory::{Directory, External, GitAccess},
 };
 use crate::{
     ScratchRoot, SpawnLedger,
@@ -25,7 +25,7 @@ use tokio::{
     sync::{Semaphore, oneshot, watch},
 };
 use windows_security::{
-    appcontainer::{PendingEdit, Session},
+    appcontainer::{PendingEdit, Preparation, Session},
     job::{Host, IssueCommand, Pipes, ProcessGroup, Retired},
 };
 
@@ -333,6 +333,39 @@ impl Request {
     }
 }
 
+/// One blocking owner retains the directory pins from admission through
+/// resume. An external cwd and a worktree metadata grant are exclusive.
+struct Prepare<'a> {
+    launch: &'a Launch,
+    workspace: &'a Workspace,
+    git_access: Option<GitAccess>,
+    external: Option<External>,
+}
+
+impl Preparation for Prepare<'_> {
+    fn check(&mut self) -> io::Result<()> {
+        self.launch.check()?;
+        if let Some(dir) = &self.external {
+            drop(dir.hold()?);
+        }
+        Ok(())
+    }
+
+    fn pin_git_common(&mut self, path: &std::path::Path) -> io::Result<super::Object> {
+        if self.external.is_some() || self.launch.permit.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let access = self
+            .git_access
+            .take()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let external = access.pin(self.workspace, path)?;
+        let id = external.id;
+        self.external = Some(external);
+        Ok(id)
+    }
+}
+
 impl Launch {
     fn check(&self) -> io::Result<()> {
         if *self.cancel.borrow()
@@ -376,27 +409,27 @@ impl Launch {
                         (Default::default(), Some(request.pin(&shell.workspace)?))
                     }
                 };
-                let (root, id) = external
-                    .as_ref()
-                    .map_or((&shell.workspace.root, shell.workspace.id), |dir| {
-                        (&dir.root, dir.id)
-                    });
+                let (root, id) = external.as_ref().map_or_else(
+                    || (shell.workspace.root.clone(), shell.workspace.id),
+                    |dir| (dir.root.clone(), dir.id),
+                );
+                let mut preparation = Prepare {
+                    launch: self,
+                    workspace: &shell.workspace,
+                    git_access: shell.git_access,
+                    external,
+                };
                 let staging = ScratchRoot::ephemeral()?;
                 let session = Session::prepare(
                     staging.parent(),
-                    root,
+                    &root,
                     id,
                     &cwd,
                     shell.command,
                     cpu,
-                    &mut || {
-                        self.check()?;
-                        if let Some(dir) = &external {
-                            drop(dir.hold()?);
-                        }
-                        Ok(())
-                    },
+                    &mut preparation,
                 )?;
+                let external = preparation.external;
                 Running::Isolated(Box::new(Isolation {
                     purpose: shell.purpose,
                     workspace: shell.workspace,

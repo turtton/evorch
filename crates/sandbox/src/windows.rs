@@ -41,6 +41,7 @@ pub struct IsolatedProcess {
     workspace: Arc<Workspace>,
     ledger: Option<SpawnLedger>,
     cwd: directory::Directory,
+    git_access: Option<directory::GitAccess>,
     command: windows_security::appcontainer::Invocation,
     interactive: bool,
 }
@@ -292,10 +293,12 @@ impl Sandbox for WindowsSandbox {
             ));
         }
         Ok(ProcessLaunch::isolated(IsolatedProcess {
-            purpose,
             workspace: workspace.clone(),
             ledger: self.ledger.clone(),
             cwd: directory::Directory::Project(directory),
+            git_access: matches!(purpose, Purpose::GitDiff)
+                .then(|| directory::GitAccess::capture(workspace)),
+            purpose,
             command,
             interactive: false,
         }))
@@ -332,6 +335,9 @@ impl Sandbox for WindowsSandbox {
             workspace: workspace.clone(),
             ledger: self.ledger.clone(),
             cwd,
+            git_access: command
+                .ordinary_git()
+                .then(|| directory::GitAccess::capture(workspace)),
             command,
             interactive: spec.interactive,
         }))

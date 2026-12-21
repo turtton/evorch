@@ -403,7 +403,11 @@ for diagnosis and use a new output directory.
   `path` is a literal file or subtree relative to that directory. A
   checkout needs a regular v2, v3 or v4 SHA-1 or SHA-256 index.
   For a linked worktree, select the folder containing both checkouts and
-  set `cwd` inside the linked worktree. Git for Windows must have written
+  set `cwd` inside the linked worktree. You can also open just the linked
+  worktree as your project and grant read access to the primary repository's
+  `.git` directory. A path in a worktree record never grants access by
+  itself. Removing the grant stops pending launches.
+  Git for Windows must have written
   matching absolute local paths in both worktree records. Core stages the
   linked checkout with its own HEAD and index and the shared object database
   and refs. It excludes the primary working files and other worktree records.

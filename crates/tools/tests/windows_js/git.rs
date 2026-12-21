@@ -1,6 +1,8 @@
 //! Keep the complete Git oracle suite in windows-security. This smaller
 //! fixture proves that the installed application can use that same worker.
-use sandbox::{SandboxConfig, SpawnLedger, platform};
+use sandbox::{
+    LivePaths, PathAccess, SandboxBoundary, SandboxConfig, SpawnLedger, exec::ProcessSpec, platform,
+};
 use serde_json::json;
 use std::{fs, path::Path, process::Command, time::Instant};
 use tools::{GitDiff, Tool, ToolError};
@@ -133,6 +135,7 @@ async fn packaged_worker_reports_unstaged_changes() {
         .content;
     assert!(diff.contains("+secondary\n"), "{diff}");
     assert!(!diff.contains("tree 日本語"));
+    separate_project(&workspace).await;
     fs::write(workspace.join("sibling.txt"), "elsewhere\r\n").unwrap();
     fs::write(sub.join("項目 1.txt"), "after\r\n").unwrap();
     fs::write(workspace.join("evorch-git-worker.exe"), "shadow").unwrap();
@@ -188,4 +191,89 @@ async fn packaged_worker_reports_unstaged_changes() {
         (count, count, 0)
     );
     check_installation();
+}
+
+// Open the secondary as the entire project. Its parent is not a grant.
+async fn separate_project(primary: &Path) {
+    let project = primary.join("tree 日本語");
+    let git = primary.join(".git").canonicalize().unwrap();
+    let paths = LivePaths::default();
+    let boundary =
+        SandboxBoundary::new(project.clone()).with_allowed(paths.clone(), PathAccess::ReadOnly);
+    let ledger = SpawnLedger::new();
+    let policy = platform::detect_owned(SandboxConfig::from_boundary(boundary), &ledger).unwrap();
+    let tool = GitDiff::new(policy.clone()).with_spawn_ledger(ledger.clone());
+    for roots in [vec![], vec![primary.join("下").canonicalize().unwrap()]] {
+        paths.set(roots);
+        let Err(ToolError::SpawnFailed { detail, .. }) = tool.execute(json!({})).await else {
+            panic!("a worktree pointer cannot grant access");
+        };
+        assert!(detail.contains("read access"), "{detail}");
+    }
+    paths.set(vec![git.clone()]);
+    let pending = policy
+        .prepare_process(ProcessSpec::GitDiff {
+            cwd: ".".into(),
+            path: None,
+        })
+        .unwrap();
+    paths.set(Vec::new());
+    paths.set(vec![git.clone()]);
+    let (_stop, cancel) = tokio::sync::watch::channel(false);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    assert!(
+        matches!(pending.spawn_until(Some(ledger.clone()), &cancel, deadline).await,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    let marker = fs::read_to_string(project.join(".git")).unwrap();
+    let admin = Path::new(marker.trim_end().strip_prefix("gitdir: ").unwrap());
+    let back = admin.join("gitdir");
+    let original = fs::read(&back).unwrap();
+    fs::write(&back, "C:/somewhere/else/.git\n").unwrap();
+    assert!(tool.execute(json!({})).await.is_err());
+    fs::write(&back, original).unwrap();
+    assert_eq!(ledger.child_stats().registered, 0);
+    let index = fs::read(admin.join("index")).unwrap();
+    let output = tool
+        .execute(json!({"cwd":"下","path":"項目 1.txt"}))
+        .await
+        .unwrap();
+    assert!(
+        output.content.contains("+secondary\n"),
+        "{}",
+        output.content
+    );
+    super::configure_shell_handles();
+    let shell = tools::tools::Shell::new(policy)
+        .with_spawn_ledger(ledger.clone())
+        .with_default_cwd(project);
+    // Grant the primary repository instead of just its metadata.
+    paths.set(vec![primary.canonicalize().unwrap()]);
+    for (cmd, expected) in [
+        ("git branch --show-current", "linked"),
+        ("git diff --cached", ""),
+        ("git status --porcelain", " M "),
+    ] {
+        let out = shell.execute(json!({"command":cmd})).await.unwrap();
+        assert!(
+            !out.is_error
+                && if expected.is_empty() {
+                    out.content == "exit_code: 0\n"
+                } else {
+                    out.content.contains(expected)
+                },
+            "{cmd}: {}",
+            out.content
+        );
+    }
+    paths.set(vec![]);
+    assert!(tool.execute(json!({})).await.is_err());
+    assert_eq!(fs::read(admin.join("index")).unwrap(), index);
+    assert!(!admin.join("index.lock").exists());
+    ledger.join_workers().await.unwrap();
+    let stats = ledger.child_stats();
+    assert_eq!(
+        (stats.registered, stats.reaped, stats.unconfirmed),
+        (4, 4, 0)
+    );
 }

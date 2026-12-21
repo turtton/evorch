@@ -81,6 +81,67 @@ impl Generation {
     }
 }
 
+/// A path in a worktree record is untrusted. Only ordinary host grants
+/// can admit it, never an attachment, an implicit home or a tool cache.
+fn ordinary_grant(workspace: &Workspace, generation: Option<&Generation>, path: &Path) -> bool {
+    let boundary = &workspace.boundary;
+    generation
+        .into_iter()
+        .flat_map(|g| g.expected.iter())
+        .chain(&boundary.read_only)
+        .chain(
+            boundary
+                .read_write
+                .iter()
+                .filter(|_| !boundary.is_scratch_only_writes()),
+        )
+        .any(|root| below(path, root).is_some())
+}
+
+#[derive(Debug)]
+pub(super) struct GitAccess(Option<Generation>);
+
+impl GitAccess {
+    pub(super) fn capture(workspace: &Workspace) -> Self {
+        Self(Generation::capture(workspace))
+    }
+
+    pub(super) fn pin(self, workspace: &Workspace, path: &Path) -> io::Result<External> {
+        if path.file_name().is_none_or(|n| n != ".git")
+            || !ordinary_grant(workspace, self.0.as_ref(), path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "This linked worktree needs read access to the primary repository's .git directory",
+            ));
+        }
+        if let Some(g) = &self.0 {
+            drop(g.hold()?);
+        }
+        // Verify fixed-drive and long-name requirements before taking a
+        // snapshot. Keep the full original path pinned during selection.
+        let selected = windows_security::installation::Directory::pin(path)?;
+        if below(path, selected.path()) != Some(Path::new("")) {
+            return Err(denied());
+        }
+        let grant = Request {
+            path: path.into(),
+            generation: self.0,
+        }
+        .pin(workspace)?;
+        if grant.region.identity.is_some() || grant.id != identity(selected.handle())? {
+            return Err(denied());
+        }
+        let boundary = &workspace.boundary;
+        for root in boundary.cargo_home.iter().chain(&boundary.rustup_home) {
+            if overlap(&grant.root, &normalized_root(root)?)? {
+                return Err(denied());
+            }
+        }
+        Ok(grant)
+    }
+}
+
 impl Directory {
     pub(super) fn shell(workspace: &Workspace, cwd: Option<&Path>) -> Result<Self, SandboxError> {
         if let Ok(relative) = workspace.relative_cwd(cwd) {
@@ -93,21 +154,11 @@ impl Directory {
         let generation = Generation::capture(workspace);
         // Cheap lexical rejection only. Selection and every filesystem
         // operation, including validation of a private root, run on the owner.
-        let allowed = generation
-            .as_ref()
-            .into_iter()
-            .flat_map(|g| g.expected.iter());
-        if !allowed
-            .chain(&boundary.read_only)
-            .chain(
-                boundary
-                    .read_write
-                    .iter()
-                    .filter(|_| !boundary.is_scratch_only_writes()),
-            )
-            .map(PathBuf::as_path)
-            .chain(boundary.thread_read_only.iter().map(|d| d.path()))
-            .any(|root| below(path, root).is_some())
+        if !ordinary_grant(workspace, generation.as_ref(), path)
+            && !boundary
+                .thread_read_only
+                .iter()
+                .any(|d| below(path, d.path()).is_some())
         {
             return Err(rejected());
         }

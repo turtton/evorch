@@ -144,11 +144,7 @@ impl Project {
             return Err(denied());
         }
         relative::require_unnamed_stream(source_dir)?;
-        // A linked root is a pinned descendant of the workspace. Exclude
-        // the entire workspace from the destination chain, including
-        // siblings of that checkout and the original .git directory.
-        let workspace_id = linked.map_or(expected, |link| link.workspace_id);
-        Self::build(parent, package, Some((&roots, workspace_id)), |stage| {
+        Self::build(parent, package, Some((&roots, expected)), linked, |stage| {
             let grant = super::stage::read_grant(&stage.package)?;
             let (tree, metadata) = relative::StagedObjects::with_acl(&grant, |objects| {
                 // A separate read-only subtree keeps imported project
@@ -259,13 +255,14 @@ impl Project {
     /// For stdin-only tools the read-only stage contains the verified
     /// executable alone. Never import files from the caller's workspace.
     pub(super) fn empty(parent: &Path, package: super::token::Package) -> io::Result<Self> {
-        Self::build(parent, package, None, |_| Ok(()))
+        Self::build(parent, package, None, None, |_| Ok(()))
     }
 
     fn build(
         parent: &Path,
         package: super::token::Package,
         source: Option<(&[File], Object)>,
+        linked: Option<&Linked>,
         populate: impl FnOnce(&mut Stage) -> io::Result<()>,
     ) -> io::Result<Self> {
         let parents = relative::pin_directory(parent)?;
@@ -277,6 +274,9 @@ impl Project {
         if let Some((roots, expected)) = source {
             excludes(roots, parent_id)?;
             excludes(&parents, expected)?;
+        }
+        if let Some(linked) = linked {
+            linked.exclude_stage(&parents, parent_id)?;
         }
         let path = parent.join(format!("isolated-{}", uuid::Uuid::new_v4().simple()));
         crate::create_private(&path)?;

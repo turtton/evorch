@@ -48,6 +48,25 @@ pub struct RetiredProject {
     pub edit: io::Result<Option<super::PendingEdit>>,
 }
 
+/// Synchronous hooks owned by the launch supervisor. Ordinary cancellation
+/// callbacks grant no access outside the supplied project.
+pub trait Preparation {
+    fn check(&mut self) -> io::Result<()>;
+
+    /// Authorize this exact common Git directory before any lookup. Keep
+    /// its full chain pinned through admission and guard revocation when
+    /// resuming the Job. The return value is the selected directory ID.
+    fn pin_git_common(&mut self, _path: &Path) -> io::Result<(u64, u64)> {
+        Err(denied())
+    }
+}
+
+impl<F: FnMut() -> io::Result<()> + ?Sized> Preparation for F {
+    fn check(&mut self) -> io::Result<()> {
+        self()
+    }
+}
+
 pub struct Session {
     resources: Option<Resources>,
     job: JobSession,
@@ -62,13 +81,13 @@ impl Session {
         cwd: &Path,
         mut command: Invocation,
         cpu: Option<crate::job::CpuQuota>,
-        check: &mut dyn FnMut() -> io::Result<()>,
+        preparation: &mut (impl Preparation + ?Sized),
     ) -> io::Result<Self> {
-        check()?;
+        preparation.check()?;
         // Determine the effective checkout before calculating literal path
         // filters and the root-only Cargo output omission proof.
         let linked = if command.git_checkout() {
-            Linked::find(source, expected, cwd, check)?
+            Linked::find(source, expected, cwd, preparation)?
         } else {
             None
         };
@@ -81,6 +100,8 @@ impl Session {
             ),
             None => (source, expected, cwd, Limits::default()),
         };
+        let check = &mut || preparation.check();
+        check()?;
         let profile = Profile::new()?;
         let mut prepare = |command: &Invocation| {
             let package = Package::derive(profile.id)?;

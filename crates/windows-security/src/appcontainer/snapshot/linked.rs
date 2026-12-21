@@ -11,13 +11,13 @@ const MAX_RECORD: u64 = 4 * 1024;
 pub(in crate::appcontainer) struct Linked {
     pub root: PathBuf,
     pub id: Object,
-    pub(super) workspace_id: Object,
+    workspace_id: Object,
     pub cwd: PathBuf,
     pub remaining: Limits,
     pub(super) marker: File,
     common: File,
     admin: File,
-    _pins: Vec<File>,
+    pins: Vec<File>,
 }
 
 fn unsupported() -> io::Error {
@@ -110,12 +110,53 @@ fn pin_path(
     Ok(parent)
 }
 
+/// Only a linked checkout selected as the project itself can reach this
+/// path. Never canonicalize or open the candidate before authorization.
+fn external_common(
+    pins: &mut Vec<File>,
+    path: &Path,
+    remaining: &mut Limits,
+    preparation: &mut (impl crate::appcontainer::Preparation + ?Sized),
+) -> io::Result<File> {
+    let depth = path.components().count();
+    if depth > remaining.depth {
+        return Err(capacity());
+    }
+    remaining.entries = remaining.entries.checked_sub(depth).ok_or_else(capacity)?;
+    preparation.check()?;
+    let expected = preparation.pin_git_common(path)?;
+    preparation.check()?;
+    let chain = relative::pin_directory(path)?;
+    let dir = chain.last().ok_or_else(denied)?;
+    if identity(dir)? != expected
+        || drive(&path.canonicalize()?)? != path
+        || !relative::local_ntfs(path, dir)?
+    {
+        return Err(denied());
+    }
+    let parent = chain.iter().rev().nth(1).ok_or_else(denied)?;
+    let file = relative::open_source(parent, Path::new(".git"))?;
+    if identity(&file)? != expected || !file.metadata()?.is_dir() {
+        return Err(denied());
+    }
+    pins.extend(chain);
+    Ok(file)
+}
+
 impl Linked {
+    /// The destination may be neither an ancestor nor a descendant of
+    /// either repository, even when the roots are on different drives.
+    pub(super) fn exclude_stage(&self, parents: &[File], id: Object) -> io::Result<()> {
+        excludes(&self.pins, id)?;
+        excludes(parents, identity(&self.common)?)?;
+        excludes(parents, self.workspace_id)
+    }
+
     pub(in crate::appcontainer) fn find(
         source: &Path,
         expected: Object,
         cwd: &Path,
-        check: Check<'_>,
+        preparation: &mut (impl crate::appcontainer::Preparation + ?Sized),
     ) -> io::Result<Option<Self>> {
         let mut remaining = Limits::default();
         if cwd.components().count() > remaining.depth {
@@ -130,7 +171,7 @@ impl Linked {
         // A directory uses the existing snapshot and worker unchanged.
         let spine = relative::pin_descendants(workspace.try_clone()?, cwd)?;
         for (prefix, dir) in cwd.ancestors().zip(spine.iter().rev()) {
-            check()?;
+            preparation.check()?;
             let marker = match relative::open_source(dir, Path::new(".git")) {
                 Ok(marker) if marker.metadata()?.is_dir() => return Ok(None),
                 Ok(marker) => marker,
@@ -148,15 +189,12 @@ impl Linked {
                 return Err(unsupported());
             }
             let canonical = drive(&source.canonicalize()?)?;
-            let relative = common_path
-                .strip_prefix(&canonical)
-                .map_err(|_| unsupported())?;
             let root = canonical.join(prefix);
             // Do not copy a primary checkout inside this secondary or stage
             // a secondary stored inside repository administration data.
             if common_path.starts_with(&root)
                 || prefix.iter().any(|n| n.eq_ignore_ascii_case(".git"))
-                || relative
+                || common_path
                     .parent()
                     .ok_or_else(unsupported)?
                     .iter()
@@ -164,13 +202,21 @@ impl Linked {
             {
                 return Err(unsupported());
             }
+            let check = &mut || preparation.check();
             let target = pin_path(&mut pins, &workspace, prefix, &mut remaining, check)?;
             let id = identity(&target)?;
             if id != identity(dir)? {
                 return Err(denied());
             }
             pins.push(target);
-            let common = pin_path(&mut pins, &workspace, relative, &mut remaining, check)?;
+            let common = if let Ok(relative) = common_path.strip_prefix(&canonical) {
+                pin_path(&mut pins, &workspace, relative, &mut remaining, check)?
+            } else if prefix.as_os_str().is_empty() {
+                external_common(&mut pins, common_path, &mut remaining, preparation)?
+            } else {
+                return Err(unsupported());
+            };
+            let check = &mut || preparation.check();
             let subdir = Path::new("worktrees").join(id_name);
             let admin = pin_path(&mut pins, &common, &subdir, &mut remaining, check)?;
             let gitdir = exact_child(&admin, OsStr::new("gitdir"), &mut remaining, check)?;
@@ -191,7 +237,7 @@ impl Linked {
                 marker,
                 common,
                 admin,
-                _pins: pins,
+                pins,
             }));
         }
         Ok(None)

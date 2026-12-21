@@ -335,6 +335,12 @@ impl Invocation {
             || self.uses_search()
     }
 
+    /// Only ordinary read-only Git queries may request a separate, explicitly
+    /// allowed common directory. Replay is always confined to its inputs.
+    pub fn ordinary_git(&self) -> bool {
+        !self.cargo_offline && self.git_checkout()
+    }
+
     // Replay measurement uses only the reconstructed standalone repository.
     pub(in crate::appcontainer) fn git_checkout(&self) -> bool {
         matches!(&self.first.0, Kind::Git(operation, _) if !matches!(operation, git::Operation::Measure(_)))

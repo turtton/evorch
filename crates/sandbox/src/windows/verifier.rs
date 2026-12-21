@@ -103,6 +103,7 @@ impl Sandbox for VerifierSandbox {
             workspace: self.workspace.clone(),
             ledger: Some(self.ledger.clone()),
             cwd: directory::Directory::Project(PathBuf::new()),
+            git_access: None,
             command: Invocation::verifier(Arc::new(plan.take().expect("matched verifier"))),
             interactive: false,
         }))
