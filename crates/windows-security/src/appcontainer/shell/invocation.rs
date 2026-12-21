@@ -99,11 +99,53 @@ fn invalid() -> io::Error {
 }
 
 impl Invocation {
+    /// Accept a JSON argv only on a direct isolated shell request.
+    /// Replay and typed verifiers keep their existing command grammar.
+    pub fn shell(script: String) -> io::Result<Self> {
+        Self::parse_command(script, true)
+    }
+
     pub fn parse(script: String) -> io::Result<Self> {
+        Self::parse_command(script, false)
+    }
+
+    fn parse_command(script: String, shell: bool) -> io::Result<Self> {
         let text = script.trim_start_matches([' ', '\t']);
         if text.is_empty()
             || text.contains(['\0', '\r', '\n'])
             || script.encode_utf16().count() > 8191
+        {
+            return Err(invalid());
+        }
+        let (name, rest) = split_name(text);
+        if name.eq_ignore_ascii_case("argv") {
+            if !shell {
+                return Err(invalid());
+            }
+            let error = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected argv followed by a JSON array of strings beginning with ./path/to/program.exe",
+                )
+            };
+            let words: Vec<String> = serde_json::from_str(rest).map_err(|_| error())?;
+            if words.is_empty() || words.len() > 257 || words.iter().any(|arg| arg.contains('\0')) {
+                return Err(error());
+            }
+            // The whole input has already been bounded. No expansion or
+            // splitting after decoding, even for empty strings and pipes.
+            // The launch checks the final, quoted UTF-16 length as well.
+            return Ok(Self {
+                first: Command::project(words.into_iter().map(OsString::from))?,
+                tail: Vec::new(),
+                edit_data: false,
+                cargo_offline: false,
+            });
+        }
+        if text
+            .get(..4)
+            .is_some_and(|part| part.eq_ignore_ascii_case("argv"))
+            && text[4..].starts_with(['[', '"', '&', '|', '<', '>'])
         {
             return Err(invalid());
         }
@@ -481,6 +523,30 @@ fn split_pipeline(text: &str) -> io::Result<(&str, Vec<&str>)> {
 }
 
 impl Command {
+    fn project(mut words: impl Iterator<Item = OsString>) -> io::Result<Self> {
+        let program = words.next().ok_or_else(invalid)?;
+        let name = program.to_str().ok_or_else(invalid)?;
+        let relative = name
+            .strip_prefix(r".\")
+            .or_else(|| name.strip_prefix("./"))
+            .ok_or_else(invalid)?;
+        let mut image = PathBuf::new();
+        for part in relative.split(['/', '\\']) {
+            crate::relative::check_name(part).map_err(|_| invalid())?;
+            image.push(part);
+        }
+        if !image
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err(invalid());
+        }
+        Ok(Self(Kind::WorkspaceExecutable {
+            image,
+            args: words.collect(),
+        }))
+    }
+
     fn consumer(consumer: &str) -> io::Result<Self> {
         let stage = Self::parse(consumer.to_owned(), true)?;
         match &stage.0 {
@@ -514,28 +580,7 @@ impl Command {
         let text = script.trim_start_matches([' ', '\t']);
         let start = text.strip_prefix('"').unwrap_or(text);
         if start.starts_with(r".\") || start.starts_with("./") {
-            let mut words = literal_arguments(text)?.into_iter();
-            let program = words.next().ok_or_else(invalid)?;
-            let name = program.to_str().ok_or_else(invalid)?;
-            let relative = name
-                .strip_prefix(r".\")
-                .or_else(|| name.strip_prefix("./"))
-                .ok_or_else(invalid)?;
-            let mut image = PathBuf::new();
-            for part in relative.split(['/', '\\']) {
-                crate::relative::check_name(part).map_err(|_| invalid())?;
-                image.push(part);
-            }
-            if !image
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-            {
-                return Err(invalid());
-            }
-            return Ok(Self(Kind::WorkspaceExecutable {
-                image,
-                args: words.collect(),
-            }));
+            return Self::project(literal_arguments(text)?.into_iter());
         }
         let (name, rest) = split_name(text);
         if name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe") {
@@ -820,6 +865,56 @@ mod tests {
             "git %COMMAND%",
         ] {
             assert!(Invocation::parse(script.into()).is_err(), "{script}");
+        }
+    }
+
+    #[test]
+    fn literal_argv_never_enters_a_command_interpreter_or_a_replay() {
+        let text =
+            r#" aRgV ["./試験/run tool.EXE","", "a & b | c", "a\"b", "trail\\", "%TEMP%", "↑\n"]"#;
+        let mut direct = Invocation::shell(text.into()).unwrap();
+        assert!(direct.requires_project());
+        assert!(direct.tail.is_empty());
+        assert!(!direct.requires_pipes());
+        let Kind::WorkspaceExecutable { image, args } = &direct.first.0 else {
+            panic!()
+        };
+        assert_eq!(image, &PathBuf::from(r"試験\run tool.EXE"));
+        assert_eq!(args, &["", "a & b | c", "a\"b", "trail\\", "%TEMP%", "↑\n"]);
+        assert!(!direct.edit_data);
+        direct.allow_project_edits();
+        assert!(direct.edit_data);
+        assert!(Invocation::parse(text.into()).is_err());
+        assert!(Invocation::replay(text.into()).is_err());
+        let mut words = vec!["./x.exe"];
+        words.resize(257, "");
+        let line = |words: &[&str]| format!("argv {}", serde_json::to_string(words).unwrap());
+        assert!(Invocation::shell(line(&words)).is_ok());
+        words.push("");
+        assert!(Invocation::shell(line(&words)).is_err());
+        for bad in [
+            "argv",
+            "argv []",
+            "argv --",
+            "argv {}",
+            "argv [false]",
+            r#"argv["./x.exe"]"#,
+            r#"argv ["./x.exe",0]"#,
+            r#"argv ["git.exe"]"#,
+            r#"argv ["../x.exe"]"#,
+            r#"argv ["./../x.exe"]"#,
+            r#"argv ["/x.exe"]"#,
+            r#"argv ["./a.exe:alt"]"#,
+            r#"argv ["./a.cmd"]"#,
+            r#"argv ["./x.exe","\u0000"]"#,
+            r#"argv ["./x.exe"] && echo hidden"#,
+            r#"argv ["./x.exe"] | sort"#,
+            r#"argv ["C:\\Windows\\system32\\cmd.exe"]"#,
+            r#"argv ["./x.exe"] ["./other.exe"]"#,
+            r#"argv ["\\server\\x.exe"]"#,
+            &line(&["./x.exe", &"🦀".repeat(4096)]),
+        ] {
+            assert!(Invocation::shell(bad.into()).is_err(), "{bad}");
         }
     }
 

@@ -293,6 +293,23 @@ fn workspace_fixture(args: &[String]) {
     if args == ["--exit"] {
         std::process::exit(19);
     }
+    if args.first().is_some_and(|word| word == "--literal-argv") {
+        assert_eq!(
+            &args[1..],
+            [
+                "",
+                "two words",
+                "文字",
+                "a\"b",
+                "tail\\",
+                "x & echo hidden>escaped | sort",
+                "%TEMP%",
+                "a\nb"
+            ]
+        );
+        println!("project-literal-ok");
+        return;
+    }
     assert_eq!(args, ["two words", "", "文字"]);
     println!("not-selected");
     println!("project-argv-ok");

@@ -212,7 +212,10 @@ fn a_data_file_grant_is_confined_to_an_existing_disposable_copy() {
 fn observe_default_child_creation_without_overriding_host_policy() {
     with_stage(|stage| {
         let output = fixture::diagnose(stage);
-        assert!(output.contains("child creation denied") || output.contains("descendant active"));
+        let denied = output.contains("child creation denied");
+        let active = output.contains("descendant active");
+        assert_ne!(denied, active);
+        eprintln!("LPAC default child creation: denied={denied}, active={active}");
     });
     with_stage(|stage| {
         let shell = Shell::installed().unwrap();

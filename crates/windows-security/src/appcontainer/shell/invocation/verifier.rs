@@ -185,6 +185,8 @@ mod tests {
         assert!(layout.nested && !layout.edit_data && layout.expected.is_some());
         for bad in [
             "verify.exe",
+            "argv",
+            r#"argv ["./日本語/run test.exe"]"#,
             "cmd",
             "sh",
             r".\run test.exe",

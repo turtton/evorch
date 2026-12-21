@@ -502,6 +502,14 @@ for diagnosis and use a new output directory.
   inside the same isolation boundary. Programs that need child processes,
   unrestricted project writes, or the host's search path will fail. External allowed
   directories and attachments cannot supply executables.
+* To pass arbitrary literal arguments to a project executable, use a single
+  isolated command such as `argv ["./bin/check.exe","a&b","","word \"two\"","tail\\"]`.
+  The first string names the executable. Up to 256 arguments follow.
+  JSON escaping only applies inside this array. The launcher uses Windows CRT
+  quoting and sends arguments directly, including pipes and percent signs,
+  without variable expansion. The tool itself determines how to interpret
+  them. The command must fit on one line of 8,191 UTF-16 units. Neither
+  pipelines nor replay and benchmark verification accept this form.
 * Pipe output from a project program, `type`, `dir`, `echo` or a supported
   utility through up to three
   filters. Each filter can be `sort` (no options), `rg PATTERN -` or `findstr` (one pattern

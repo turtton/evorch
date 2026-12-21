@@ -31,6 +31,31 @@ pub(super) async fn run_nested_project_tool(shell: &Shell, ledger: &SpawnLedger,
         "Isolated Windows project fixture and two filters through retirement: {:?}",
         began.elapsed()
     );
+    let argv = json!([
+        "./bin/check tool.exe",
+        "--project-fixture",
+        "--literal-argv",
+        "",
+        "two words",
+        "文字",
+        "a\"b",
+        "tail\\",
+        "x & echo hidden>escaped | sort",
+        "%TEMP%",
+        "a\nb"
+    ]);
+    let direct = shell
+        .execute(json!({
+            "cwd":"試験", "command":format!("argv {argv}")
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !direct.is_error && direct.content.contains("project-literal-ok"),
+        "{}",
+        direct.content
+    );
+    assert!(!direct.content.contains("hidden"));
     let nonzero = shell
         .execute(json!({
             "cwd":"試験", "command":format!("{command} --exit")
@@ -72,5 +97,5 @@ pub(super) async fn run_nested_project_tool(shell: &Shell, ledger: &SpawnLedger,
     }
     assert_eq!(fs::read(cwd.join("example.txt")).unwrap(), b"original");
     assert!(!cwd.join("escaped").exists());
-    assert_eq!(ledger.child_stats().registered, before + 4);
+    assert_eq!(ledger.child_stats().registered, before + 5);
 }

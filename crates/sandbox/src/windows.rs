@@ -192,7 +192,7 @@ fn parse_shell(
 ) -> Result<windows_security::appcontainer::Invocation, SandboxError> {
     use windows_security::appcontainer::Invocation;
     let invocation = if env.is_empty() {
-        Invocation::parse(script)
+        Invocation::shell(script)
     } else if cargo_offline(env) {
         Invocation::replay(script)
     } else {
