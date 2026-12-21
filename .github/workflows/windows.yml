@@ -23,6 +23,7 @@ on:
       - crates/tools/tests/file_tools_suite/**
       - crates/tools/tests/file_boundary.rs
       - crates/tools/tests/host_environment.rs
+      - crates/tools/tests/owned_spawn.rs
       - crates/tools/tests/support/mcp_registry.rs
       - crates/tools/tests/mcp_stdio.rs
       - crates/tools/tests/mcp_stdio/**
@@ -94,7 +95,7 @@ jobs:
       - if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary --test host_environment | Tee-Object -Variable cases
+          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary --test host_environment --test owned_spawn | Tee-Object -Variable cases
           if ($LASTEXITCODE) { throw 'Tool integration tests failed' }
           foreach ($case in @(
             'write_creates_then_replaces_entire_file_byte_exactly',
@@ -105,6 +106,9 @@ jobs:
             'a_confined_run_writes_only_in_its_scratch',
             'missing_descendants_of_regular_files_never_reach_review_or_commit',
             'reviewed_shell_inherits_environment_and_redacts_pipe_pty_and_job_output',
+            'a_git_diff_child_is_in_the_ledger_until_the_ledger_stops_and_reaps_it',
+            'a_closed_fence_starts_no_lsp_server',
+            'a_comment_checker_and_its_supervisor_are_owned_by_the_ledger',
             'grep_skips_windows_junctions',
             'grep_refuses_multiply_linked_files_by_name_and_in_a_walk'
           )) {
