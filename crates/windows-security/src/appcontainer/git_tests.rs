@@ -3,6 +3,8 @@
 use super::*;
 #[path = "git_tests/linked.rs"]
 mod linked;
+#[path = "git_tests/partial.rs"]
+mod partial;
 use std::{fs::File, path::PathBuf};
 
 struct Fixture {

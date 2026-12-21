@@ -15,6 +15,7 @@ pub(super) enum Purpose {
 pub(super) struct Settings {
     pub worktree_config: bool,
     pub sparse_index: bool,
+    pub partial: bool,
     pub format: Kind,
     pub autocrlf: bool,
     pub quote_path: bool,
@@ -28,6 +29,7 @@ impl Default for Settings {
         Self {
             worktree_config: false,
             sparse_index: false,
+            partial: false,
             format: Kind::Sha1,
             autocrlf: true,
             quote_path: true,
@@ -83,6 +85,59 @@ fn filter_entry(line: &str) -> io::Result<()> {
     }
 }
 
+// Recognize the unambiguous shape produced by clone --filter=blob:none.
+// Never retain remote addresses or refspecs. Ordinary repositories can
+// have multiple remotes, but we don't infer a partial clone from them.
+#[derive(Default)]
+struct Remotes {
+    origin: bool,
+    ambiguous: bool,
+    url: bool,
+    fetch: bool,
+    promisor: bool,
+    filter: bool,
+}
+
+impl Remotes {
+    fn section(&mut self, header: &str) {
+        // Section names are case-insensitive, remote names are not.
+        if !self.origin
+            && header
+                .trim()
+                .strip_suffix(" \"origin\"")
+                .is_some_and(|name| name.eq_ignore_ascii_case("remote"))
+        {
+            self.origin = true;
+        } else {
+            self.ambiguous = true;
+        }
+    }
+
+    fn entry(&mut self, line: &str) -> io::Result<()> {
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "url" if !self.url && !value.is_empty() => self.url = true,
+            "fetch" if !self.fetch && !value.is_empty() => self.fetch = true,
+            "promisor" if !self.promisor && value == "true" => self.promisor = true,
+            "partialclonefilter" if !self.filter && value == "blob:none" => self.filter = true,
+            "promisor" | "partialclonefilter" => return Err(unsupported()),
+            _ => self.ambiguous = true,
+        }
+        Ok(())
+    }
+
+    fn partial(&self, metadata: bool) -> io::Result<bool> {
+        if !self.promisor && !self.filter {
+            return Ok(false);
+        }
+        if !metadata || !self.origin || self.ambiguous || !self.promisor || !self.filter {
+            return Err(unsupported());
+        }
+        Ok(true)
+    }
+}
+
 impl Settings {
     pub(super) fn quote(&self, path: &str) -> String {
         if self.quote_path {
@@ -103,9 +158,11 @@ impl Settings {
             Core,
             Extensions,
             Filter,
+            Remote,
             Other,
         }
         let mut current = Section::Other;
+        let mut remotes = Remotes::default();
         let mut has_extensions = false;
         let mut version = None;
         let mut format = None;
@@ -123,6 +180,7 @@ impl Settings {
                 if !tail.trim().is_empty() && !tail.trim().starts_with(['#', ';']) {
                     return Err(unsupported());
                 }
+                let raw_header = header;
                 let header = header.to_ascii_lowercase();
                 let section = header.trim().split([' ', '\t', '.']).next().unwrap();
                 current = match section {
@@ -137,6 +195,10 @@ impl Settings {
                         Section::Extensions
                     }
                     "filter" if metadata && filter_header(&header) => Section::Filter,
+                    "remote" => {
+                        remotes.section(raw_header);
+                        Section::Remote
+                    }
                     "core" | "extensions" | "filter" | "include" | "includeif" | "" => {
                         return Err(unsupported());
                     }
@@ -146,6 +208,10 @@ impl Settings {
             }
             match current {
                 Section::Other => continue,
+                Section::Remote => {
+                    remotes.entry(line)?;
+                    continue;
+                }
                 Section::Filter => {
                     filter_entry(line)?;
                     continue;
@@ -208,7 +274,17 @@ impl Settings {
         // Require explicit, consistent metadata. Do not guess the object
         // format from an untrusted index, retry another format on failure,
         // or ignore an extension whose semantics the worker doesn't know.
+        settings.partial = remotes.partial(metadata)?;
+        if settings.partial && version != Some(1) {
+            return Err(unsupported());
+        }
         settings.format = match (version, has_extensions, format) {
+            // SHA-1 partial clones also use repository format version 1.
+            (Some(1), _, None)
+                if settings.partial && (!has_extensions || settings.worktree_config) =>
+            {
+                Kind::Sha1
+            }
             (None | Some(0), false, None) => Kind::Sha1,
             (Some(0), true, None) if settings.worktree_config => Kind::Sha1,
             (Some(1), true, Some(kind)) => kind,
@@ -283,6 +359,7 @@ mod tests {
             Settings {
                 worktree_config: false,
                 sparse_index: false,
+                partial: false,
                 format: Kind::Sha1,
                 autocrlf: false,
                 quote_path: false,
@@ -374,6 +451,51 @@ mod tests {
             assert!(
                 Settings::parse(format!("{filter}{suffix}").as_bytes(), Purpose::Head).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn partial_clones_require_one_explicit_blobless_origin() {
+        let core = "[core]\nrepositoryformatversion=1\n";
+        let remote = "[remote \"origin\"]\nurl = ../unused\nfetch = +refs/heads/*:refs/remotes/origin/*\npromisor = true\npartialclonefilter = blob:none\n";
+        let config = format!("{core}{remote}");
+        for purpose in [Purpose::Worktree, Purpose::Comparison] {
+            assert!(Settings::parse(config.as_bytes(), purpose).is_err());
+        }
+        for purpose in [Purpose::Head, Purpose::IndexOnly] {
+            let inspect = |s: &str| Settings::parse(s.as_bytes(), purpose);
+            let valid = inspect(&config).unwrap();
+            assert!(valid.partial);
+            assert_eq!(valid.format, Kind::Sha1);
+            let sha256 = format!("{config}[extensions]\nobjectformat=sha256\n");
+            assert_eq!(inspect(&sha256).unwrap().format, Kind::Sha256);
+            let sparse = format!("{config}[extensions]\nworktreeConfig=true\n");
+            assert!(inspect(&sparse).unwrap().worktree_config);
+            for bad in [
+                core.to_owned(),
+                remote.to_owned(),
+                config.replace("version=1", "version=0"),
+                config.replace("true", "false"),
+                config.replace("promisor = true", "promisor"),
+                config.replace("promisor = true", ""),
+                config.replace("partialclonefilter = blob:none", ""),
+                config.replace("blob:none", "tree:0"),
+                config.replace("blob:none", "blob:none other"),
+                config.replace("\"origin\"", "\"Origin\""),
+                config.replace("remote \"origin\"", "remote.origin"),
+                config.replace("\"origin\"", "\"other\""),
+                format!("{config}url=second"),
+                format!("{config}promisor=true"),
+                format!("{config}partialclonefilter=blob:none"),
+                format!("{config}[remote \"other\"]"),
+                format!("{config}{remote}"),
+                format!("{config}[extensions]\npartialClone=origin"),
+                format!("{config}[extensions]\n"),
+            ] {
+                assert!(inspect(&bad).is_err(), "{bad}");
+            }
+            let ordinary = "[remote \"origin\"]\nurl=..\n[remote \"upstream\"]\nurl=..\n";
+            assert!(!inspect(ordinary).unwrap().partial);
         }
     }
 
