@@ -98,7 +98,12 @@ fn reads(label: &str, n: usize, allowed: bool) -> Vec<Case> {
 /// Runs every case in one sandboxed shell, with `paths` as `$1`, `$2`, ...,
 /// and fails with the list of cases whose outcome differs from the expected one.
 fn assert_cases(sandbox: &dyn Sandbox, paths: &[&Path], cases: &[Case]) {
-    let mut script = String::new();
+    assert_cases_after(sandbox, ":", paths, cases);
+}
+
+/// [`assert_cases`] after `setup` ran in the same shell, whatever its outcome.
+fn assert_cases_after(sandbox: &dyn Sandbox, setup: &str, paths: &[&Path], cases: &[Case]) {
+    let mut script = format!("( {setup} ) >/dev/null 2>&1\n");
     for (index, (_, operation, _)) in cases.iter().enumerate() {
         script.push_str(&format!(
             "if ( {operation} ) >/dev/null 2>&1; then echo {index}=1; else echo {index}=0; fi\n"
@@ -356,21 +361,35 @@ fn case_insensitive_aliases_of_a_denied_path_stay_denied() {
     }
     paths.push(&allowed);
     let n = paths.len();
-    cases.extend([
-        case(
-            "rename locked away",
-            format!("mv \"${{{n}}}/Locked\" \"${{{n}}}/unlocked\""),
-            false,
-        ),
-        case(
-            "rename locked by case",
-            format!("mv \"${{{n}}}/Locked\" \"${{{n}}}/LOCKED\""),
-            false,
-        ),
-    ]);
+    cases.extend([case(
+        "rename locked away",
+        format!("mv \"${{{n}}}/Locked\" \"${{{n}}}/unlocked\""),
+        false,
+    )]);
     assert_cases(&sandbox, &paths, &cases);
     assert_eq!(fs::read(open.join("f")).unwrap(), b"content\nx\nx\n");
     assert!(locked.join("f").is_file() && !secret.join("new").exists());
+
+    // Seatbelt may allow renaming the read-only root to another case of its name inside its
+    // writable parent (seen on macOS 26.7.3, depending on earlier lookups): only the entry of the
+    // parent changes. The contract is that the directory stays read-only under every alias.
+    let renamed = allowed.join("LOCKED");
+    let after: Vec<&Path> = vec![
+        &locked,
+        &renamed,
+        &aliases_of_locked[1],
+        &aliases_of_locked[2],
+    ];
+    let mut cases = Vec::new();
+    for (n, alias) in after.iter().enumerate() {
+        let label = format!("after a case rename, locked as {}", alias.display());
+        cases.extend(writes(&label, n + 1, false));
+        cases.push(case(label, format!("cat \"${{{}}}/f\"", n + 1), true));
+    }
+    let setup = format!("mv \"{}\" \"{}\"", locked.display(), renamed.display());
+    assert_cases_after(&sandbox, &setup, &after, &cases);
+    assert_eq!(fs::read(locked.join("f")).unwrap(), b"content\n");
+    assert!(locked.join("del").is_file() && !locked.join("new").exists());
 }
 
 /// Directory names that would change an SBPL profile if they were spliced into its source, or
