@@ -18,6 +18,7 @@ fn prepare(root: &Path, paths: &LivePaths, ledger: &SpawnLedger) -> IsolatedProc
 
 #[tokio::test]
 async fn a_pending_edit_requires_live_setup_and_an_unchanged_host_file() {
+    let _scenario = SCENARIOS.acquire().await.unwrap();
     for action in [
         "direct",
         "unattached",
@@ -207,6 +208,7 @@ async fn publication_decision_rejects_deadlines_and_closing_and_is_final() {
 
 #[tokio::test]
 async fn a_new_output_has_the_same_authorization_and_stop_receipt_as_an_existing_edit() {
+    let _scenario = SCENARIOS.acquire().await.unwrap();
     for action in ["cancel", "revoke", "race", "commit"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new.txt");

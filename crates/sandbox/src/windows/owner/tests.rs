@@ -19,6 +19,11 @@ async fn an_unconfirmed_launch_before_registration_remains_sticky() {
     assert!(ledger.reap_all_children().await.is_err());
 }
 
+// The production owner rejects a fifth simultaneous launch. Keep separate
+// test scenarios from consuming each other's slots while a just-retired
+// worker is still joining. Within each scenario all real limits apply.
+static SCENARIOS: Semaphore = Semaphore::const_new(2);
+
 fn plan(sandbox: &dyn Sandbox) -> IsolatedProcess {
     let spec = ShellSpec {
         script: "set /p value=".into(),
@@ -34,6 +39,7 @@ fn plan(sandbox: &dyn Sandbox) -> IsolatedProcess {
 
 #[tokio::test]
 async fn cancellation_ownership_deadline_and_fence_precede_creation() {
+    let _scenario = SCENARIOS.acquire().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let ledger = SpawnLedger::new();
     let sandbox =
@@ -112,6 +118,7 @@ async fn cancellation_ownership_deadline_and_fence_precede_creation() {
 
 #[tokio::test]
 async fn abandoned_pipes_are_reaped_before_join_and_a_replacement_root_is_denied() {
+    let _scenario = SCENARIOS.acquire().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir(&project).unwrap();
@@ -147,6 +154,7 @@ async fn abandoned_pipes_are_reaped_before_join_and_a_replacement_root_is_denied
 
 #[tokio::test]
 async fn terminal_and_abandoned_starts_join_only_their_own_threads() {
+    let _scenario = SCENARIOS.acquire().await.unwrap();
     use tokio::io::AsyncReadExt;
     let dir = tempfile::tempdir().unwrap();
     let ledger = SpawnLedger::new();
@@ -208,6 +216,7 @@ async fn terminal_and_abandoned_starts_join_only_their_own_threads() {
 
 #[tokio::test]
 async fn abandoned_terminal_and_backpressured_input_do_not_prevent_retirement() {
+    let _scenario = SCENARIOS.acquire().await.unwrap();
     use std::io::{Read, Write};
     let dir = tempfile::tempdir().unwrap();
     let ledger = SpawnLedger::new();
@@ -261,6 +270,7 @@ async fn abandoned_terminal_and_backpressured_input_do_not_prevent_retirement() 
 
 #[tokio::test]
 async fn an_issue_cannot_start_after_cancellation_deadline_or_fence() {
+    let _scenario = SCENARIOS.acquire().await.unwrap();
     // All three conditions veto before even looking up the actual CLI.
     let ledger = SpawnLedger::new();
     let (stop, cancel) = watch::channel(true);

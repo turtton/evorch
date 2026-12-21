@@ -11,6 +11,7 @@ use std::{
 
 #[tokio::test]
 async fn cancellation_during_project_resolution_creates_no_process_and_reuses_the_result() {
+    let _scenario = SCENARIOS.acquire().await.unwrap();
     let run = tempfile::tempdir().unwrap();
     let clone = tempfile::tempdir().unwrap();
     let project = run.path().canonicalize().unwrap();

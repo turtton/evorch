@@ -11,6 +11,10 @@ fn git(dir: &Path, arguments: &[&str]) -> String {
     let installation = windows_security::installation::MachineGit::pin().unwrap();
     #[cfg(windows)]
     let mut command = Command::new(installation.path());
+    #[cfg(windows)]
+    let pinned = windows_security::installation::Directory::pin(dir).unwrap();
+    #[cfg(windows)]
+    let dir = pinned.dos_path().unwrap();
     #[cfg(not(windows))]
     let mut command = Command::new("git");
     #[cfg(not(windows))]
@@ -52,7 +56,15 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = test_support::files::long_tempdir().unwrap();
-        let global_config = dir.path().join("global-config");
+        #[cfg(not(windows))]
+        let parent = dir.path();
+        // Git for Windows exits 128 before discovering the checkout if
+        // GIT_CONFIG_GLOBAL contains the verbatim drive prefix.
+        #[cfg(windows)]
+        let pin = windows_security::installation::Directory::pin(dir.path()).unwrap();
+        #[cfg(windows)]
+        let parent = pin.dos_path().unwrap();
+        let global_config = parent.join("global-config");
         std::fs::write(&global_config, "").unwrap();
         Self { dir, global_config }
     }
@@ -104,6 +116,25 @@ fn missing(resolution: &CheckoutResolution) -> CheckoutMiss {
 }
 
 const ORIGIN: &str = "https://github.com/turtton/evorch.git";
+
+#[cfg(windows)]
+#[test]
+fn windows_git_reads_the_selected_checkout_with_the_isolated_config() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo("project 日本語", "feat/x", ORIGIN);
+    let output = fixture
+        .reader()
+        .run(&repo, &["rev-parse", "--show-toplevel"], SMALL_LIMIT)
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(Path::new(path.trim_end()).canonicalize().unwrap(), repo);
+}
 
 // Given: a checkout of the head branch / When: resolved / Then: its HEAD commit
 #[test]

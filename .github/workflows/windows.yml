@@ -81,10 +81,14 @@ jobs:
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo test --locked -p sandbox --features keychain --lib -- exec::environment::tests git_environment_is_removed_before_explicit_overrides scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::" "boundary::" "network::public_read::"
       - run: cargo test --locked -p storage --test live_read --test admin_audit --test owned_graphs_admin
+      # These integrations also build the server and checker fixtures for
+      # the remaining jobs. Preserve their diagnostics after another failure.
       - name: Verify and stage static FFmpeg for the isolated video checks
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: .\windows\qualify-video.ps1
-      - run: cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite
       - name: Test shell completion, waits and portable output handling
         shell: pwsh
         run: |
@@ -168,6 +172,7 @@ jobs:
             'pull_requests::environment::tests::',
             'git_read::tests::',
             'worktree_records_keep_unicode_and_whitespace_independent_of_git_quoting',
+            'windows_git_reads_the_selected_checkout_with_the_isolated_config',
             'windows_checkout_observation_holds_the_selected_path_and_rejects_unrelated_roots',
             'a_subdirectory_resolves_to_its_checkout',
             'worktrees_are_found_only_inside_the_given_directories',
