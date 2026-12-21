@@ -30,6 +30,41 @@ fn comments(content: &str) -> HashSet<String> {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // Test the reviewed operation using literal argv and an exclusively
+    // created record. Never launch a shell or an installed GitHub CLI here.
+    #[cfg(windows)]
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--record-merge-fixture")
+    {
+        assert!(args[1..].starts_with(&["pr".into(), "merge".into(), "123".into()]));
+        assert!(std::env::var_os("GH_TOKEN").is_none());
+        assert!(std::env::var_os("HTTPS_PROXY").is_none());
+        let mut file = std::fs::File::create_new("gh.called").unwrap();
+        for value in &args[1..] {
+            writeln!(file, "{value}").unwrap();
+        }
+        println!("merge executed");
+        return;
+    }
+    #[cfg(windows)]
+    if args == ["--pinned-fixture", "two words"] {
+        let allowed = ["OR_ONE", "OR_TWO"];
+        let mut names = std::env::vars_os().map(|(key, _)| key).collect::<Vec<_>>();
+        names.sort();
+        assert!(names.iter().map(|n| n.to_str().unwrap()).eq(allowed));
+        for name in allowed {
+            println!("{name}={}", std::env::var(name).unwrap());
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if args == ["--read-fixture"] {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "x");
+        return;
+    }
     // Reuse this standalone test binary in the project-executable smoke
     // test, without linking another fixture into every tools test build.
     #[cfg(windows)]
