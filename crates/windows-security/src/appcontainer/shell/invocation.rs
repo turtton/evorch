@@ -610,14 +610,15 @@ impl Command {
         }
         let (name, rest) = split_name(text);
         if name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe") {
-            // This is a closed set of operations. No argument from the
-            // command line is forwarded to the worker or to a host Git.
+            // This is a closed set of operations. Only validated data can
+            // reach the worker. A host Git is never launched.
             if filter {
                 return Err(invalid());
             }
             let text = rest.trim_matches([' ', '\t']);
             let operation = match split_name(text) {
                 ("diff", args) => git::Operation::diff(&literal_arguments(args)?)?,
+                ("show", args) => git::Operation::show(&literal_arguments(args)?)?,
                 ("ls-files", "") => git::Operation::ListFiles,
                 ("rev-parse" | "branch", _) => git::Operation::Head(
                     crate::git_head::Query::parse(text).ok_or_else(|| {
@@ -833,6 +834,9 @@ mod tests {
             "git rev-parse HEAD",
             "git branch --show-current",
             "Git.exe  rev-parse\t HEAD ",
+            "git show HEAD:src/main.rs",
+            "git show HEAD:./file",
+            r#"Git.exe show "HEAD:./sub folder/変更.txt""#,
             "git status --short --untracked-files=all",
             "git status -s",
             "git status --porcelain",
@@ -850,6 +854,30 @@ mod tests {
             "git status --short --untracked-files=all && echo unsafe",
             "git rev-parse",
             "git rev-parse HEAD~1",
+            "git show",
+            "git show HEAD",
+            "git show HEAD:",
+            "git show HEAD:./",
+            "git show HEAD:.",
+            "git show HEAD:././file",
+            "git show HEAD:../other",
+            "git show HEAD:src/../other",
+            "git show HEAD:src//file",
+            "git show HEAD:src/",
+            "git show HEAD:/file",
+            r"git show HEAD:src\file",
+            "git show HEAD:.Git/HEAD",
+            "git show HEAD:C:/file",
+            "git show HEAD:src/file:stream",
+            "git show HEAD:NUL.txt",
+            "git show HEAD:PROGRA~1/test",
+            "git show HEAD:*.rs",
+            "git show HEAD~1:path",
+            "git show head:path",
+            "git show HEAD:path --more",
+            "git show --textconv HEAD:path",
+            "git show HEAD:path | sort",
+            "git show HEAD:path >out",
             "git rev-parse --verify HEAD",
             "git rev-parse --abbrev-ref HEAD",
             "git rev-parse HEAD | sort",

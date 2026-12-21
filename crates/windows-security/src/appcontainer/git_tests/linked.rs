@@ -60,6 +60,8 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         };
         query("tree 日本語", "git branch --show-current");
         query(sub, "git ls-files");
+        query(sub, "git show HEAD:./変更.txt");
+        query(sub, "git show HEAD:deleted");
         query(sub, "git rev-parse HEAD");
         let expected = f.git(&["-C", sub, "diff", "--", "変更.txt"]);
         assert!(String::from_utf8_lossy(&expected).contains("+working"));
@@ -70,6 +72,7 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         query(sub, "git rev-parse HEAD");
         query(sub, "git diff --cached");
         query(sub, "git diff --cached --name-only");
+        query(sub, "git show HEAD:./変更.txt");
         query(sub, "git diff --name-status HEAD -- 変更.txt");
         query(sub, "git diff HEAD");
         query(sub, "git diff --staged -- 変更.txt");

@@ -433,6 +433,12 @@ for diagnosis and use a new output directory.
   Use `git rev-parse HEAD` for the full commit ID. It requires a verified
   local commit and refuses ambiguous HEAD names. Neither query takes a
   revision, a file path or other options.
+* Read a regular file from the current commit with `git show HEAD:src/main.rs`.
+  Use `git show HEAD:./main.rs` for a path relative to `cwd`, or quote an
+  operand with spaces, for example `git show "HEAD:sub folder/file.txt"`.
+  Use exact case and forward slashes. The worker verifies the tree and blob
+  before emitting the stored bytes, even for a deleted or edited file.
+  The shell displays a bounded text preview. It cannot export binary data.
 * Run `git diff` for unstaged changes in the nearest project repository.
   Use `git diff --cached` (or `--staged`) to compare HEAD with the index.
   Until the first commit this shows staged additions. After the first commit,
@@ -451,7 +457,7 @@ for diagnosis and use a new output directory.
   Use `git ls-files` to list tracked names relative to the current directory,
   including paths deleted from the working tree. Run each command alone
   without pipes or a terminal. The same pinned worker handles these commands
-  without writing the index. For `ls-files`, `branch --show-current` and
+  without writing the index. For `ls-files`, `show`, `branch --show-current` and
   `rev-parse HEAD` only the working directory path and the complete `.git`
   directories along it are staged. Unrelated build trees stay on the host.
 * Run `git status --short` (or `-s`) for names relative to the current

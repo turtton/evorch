@@ -249,13 +249,17 @@ async fn separate_project(primary: &Path) {
         .with_default_cwd(project);
     // Grant the primary repository instead of just its metadata.
     paths.set(vec![primary.canonicalize().unwrap()]);
-    for (cmd, expected) in [
+    let queries = [
         ("git branch --show-current", "linked"),
+        (r#"git show "HEAD:下/項目 1.txt""#, "initial"),
         ("git diff --cached", ""),
         ("git diff --name-status", "M\t"),
         ("git diff HEAD --name-only", "1.txt"),
         ("git status --porcelain", " M "),
-    ] {
+    ];
+    // One GitDiff above, then one worker for each shell invocation.
+    let workers = 1 + queries.len() as u64;
+    for (cmd, expected) in queries {
         let out = shell.execute(json!({"command":cmd})).await.unwrap();
         assert!(
             !out.is_error
@@ -276,6 +280,6 @@ async fn separate_project(primary: &Path) {
     let stats = ledger.child_stats();
     assert_eq!(
         (stats.registered, stats.reaped, stats.unconfirmed),
-        (6, 6, 0)
+        (workers, workers, 0)
     );
 }

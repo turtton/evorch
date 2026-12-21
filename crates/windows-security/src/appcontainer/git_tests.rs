@@ -928,3 +928,55 @@ fn a_build_directory_must_be_untracked_and_excluded_to_omit_it_from_status() {
     }
     assert_eq!(fs::read_to_string(outside).unwrap(), "private");
 }
+
+#[test]
+fn isolated_git_show_reads_the_committed_blob_without_a_working_file() {
+    if !requested() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::with_format(format);
+        let query =
+            |cmd: &str, ok| f.execute("sub folder", Invocation::shell(cmd.into()).unwrap(), ok);
+        query("git show HEAD:root", false);
+        let root = f.workspace.join("root");
+        let sub = f.workspace.join("sub folder/変更.txt");
+        fs::write(&root, b"raw\0\r\n\xffend").unwrap();
+        fs::write(&sub, b"saved\r\nno newline").unwrap();
+        fs::write(f.workspace.join("empty"), b"").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["commit", "-qm", "saved"]);
+        fs::write(&sub, b"staged\n").unwrap();
+        f.git(&["add", "."]);
+        fs::write(&sub, b"working\n").unwrap();
+        fs::remove_file(&root).unwrap();
+        fs::hard_link(&sub, f.workspace.join("unrelated")).unwrap();
+        let check = || {
+            for operand in [
+                "HEAD:root",
+                "HEAD:./変更.txt",
+                "HEAD:sub folder/変更.txt",
+                "HEAD:empty",
+            ] {
+                assert_eq!(
+                    query(&format!(r#"git show "{operand}""#), true),
+                    f.git(&["-C", "sub folder", "show", operand]),
+                    "{operand}"
+                );
+            }
+        };
+        check();
+        f.git(&["repack", "-ad"]);
+        let tip = f.git(&["rev-parse", "HEAD"]);
+        fs::write(f.workspace.join(".git/HEAD"), tip).unwrap();
+        check();
+        for bad in [
+            "HEAD:ROOT",
+            "HEAD:missing",
+            "HEAD:./root",
+            "HEAD:sub folder",
+        ] {
+            query(&format!(r#"git show "{bad}""#), false);
+        }
+    }
+}

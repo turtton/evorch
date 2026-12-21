@@ -768,3 +768,45 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
         }
     }
 }
+
+#[test]
+fn git_show_checks_blob_mode_identity_ambiguity_and_size_before_output() {
+    use crate::git_head::Query::Blob;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let run = |args: &[&str]| git(root, args, &[]);
+    run(&["init", "--template=", "--object-format=sha1"]);
+    let payload = b"original\0\r\n\xff";
+    let id = git(root, &["hash-object", "-w", "--stdin"], payload);
+    let show = || query_head(root, Blob("entry".into()));
+    let set = |mode: &str, id: &str| {
+        run(&["update-index", "--add", "--cacheinfo", mode, id, "entry"]);
+        run(&["commit", "-qm", mode]);
+    };
+    set("100755", &id);
+    assert_eq!(show().unwrap(), payload);
+    let ambiguous = root.join(".git/refs/tags/HEAD");
+    fs::write(&ambiguous, run(&["rev-parse", "HEAD"])).unwrap();
+    assert!(show().is_err());
+    fs::remove_file(ambiguous).unwrap();
+    set("120000", &id);
+    assert!(show().is_err());
+    set("160000", &run(&["rev-parse", "HEAD"]));
+    assert!(show().is_err());
+    let huge = git(
+        root,
+        &["hash-object", "-w", "--stdin"],
+        &vec![1; MAX_FILE + 1],
+    );
+    set("100644", &huge);
+    assert!(show().is_err());
+    set("100644", &id);
+    fs::write(root.join(".git/index"), b"invalid index").unwrap();
+    assert_eq!(show().unwrap(), payload);
+    let object = |id: &str| root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let other = git(root, &["hash-object", "-w", "--stdin"], b"substitute");
+    fs::rename(object(&id), root.join("original-blob")).unwrap();
+    assert!(show().is_err());
+    fs::rename(object(&other), object(&id)).unwrap();
+    assert!(show().is_err());
+}

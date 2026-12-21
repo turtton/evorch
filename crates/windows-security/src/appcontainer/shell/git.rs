@@ -17,6 +17,25 @@ pub(super) enum Operation {
     Measure(crate::measurement::Baseline),
 }
 impl Operation {
+    pub(super) fn show(args: &[OsString]) -> io::Result<Self> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use git show HEAD:path or git show HEAD:./path",
+            )
+        };
+        let [operand] = args else {
+            return Err(invalid());
+        };
+        let path = operand
+            .to_str()
+            .and_then(|s| s.strip_prefix("HEAD:"))
+            .ok_or_else(invalid)?;
+        crate::git_head::check_blob_path(path.strip_prefix("./").unwrap_or(path))
+            .map_err(|_| invalid())?;
+        Ok(Self::Head(crate::git_head::Query::Blob(path.to_owned())))
+    }
+
     pub(super) fn diff(args: &[OsString]) -> io::Result<Self> {
         use crate::git_patch::{Output, Source};
         let invalid = || {
@@ -93,6 +112,17 @@ impl Operation {
         };
         let (marker, path): (Option<OsString>, Option<String>) = match self {
             Self::Diff { source, path, .. } => (source.marker().map(OsString::from), path),
+            Self::Head(crate::git_head::Query::Blob(path)) => {
+                // Only the explicit ./ form is relative to the caller. For a
+                // root-relative name keep its bytes, including case, intact.
+                let relative = path.strip_prefix("./");
+                let mut args = repository::prepare(stage, relative)?;
+                if relative.is_none() {
+                    args.push(path.into());
+                }
+                args.insert(0, crate::git_head::SHOW.into());
+                return Ok(args);
+            }
             Self::Head(query) => (Some(query.marker().into()), None),
             // Both reports need cwd relative to the nearest repository.
             Self::ListFiles => (Some("--list-files".into()), Some(".".into())),

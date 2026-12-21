@@ -108,22 +108,24 @@ struct Head {
     tip: Option<Tip>,
 }
 
-// These commands read the same local ref and verified object as status,
-// but never need to parse the index or flatten the tree.
+// HEAD queries never need the index or working files. Only a blob lookup
+// needs the tree, with the same object and traversal bounds as status.
 pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
     let hash = repository::validate(&git, true)?.format;
     let store = objects(&git, hash)?;
-    let head = resolve(
-        &git,
-        &store,
-        hash,
-        &mut Budget(512 << 20),
-        query == HeadQuery::Commit,
-    )?;
+    let mut budget = Budget(512 << 20);
+    let head = resolve(&git, &store, hash, &mut budget, query != HeadQuery::Branch)?;
     let mut output = Vec::new();
     match query {
         HeadQuery::Commit => writeln!(output, "{}", head.tip.ok_or_else(unsupported)?.id)?,
+        HeadQuery::Blob(path) => {
+            let tip = head.tip.ok_or_else(unsupported)?;
+            // flatten accepts only regular blobs, with unique long names.
+            let tree = tree::flatten(&store, tip.tree, &mut budget)?;
+            let (_, id) = tree.get(&path).ok_or_else(unsupported)?;
+            output.extend_from_slice(original(&store, *id, &mut Vec::new())?);
+        }
         HeadQuery::Branch => {
             if let Some(branch) = head.branch {
                 writeln!(output, "{branch}")?;
