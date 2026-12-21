@@ -188,34 +188,10 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $dir -Recurse -Force
           }
-      # Resolve the suites together so Cargo shares their dev
-      # dependencies. Keep the packaged desktop on its own critical path.
-      - name: Test shared workbench screens, host services and runtime
+      - name: Test workbench host services and runtime
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          $terminal = @(
-            'conpty_roundtrip_reports_shell_exit',
-            'exited_shell_reports_status_keeps_output_and_restarts',
-            'the_terminal_runs_one_shell_per_project_and_survives_reset_layout',
-            'the_terminal_draws_its_sessions_output',
-            'a_focused_terminal_takes_the_keys_until_a_press_outside_its_grid',
-            'the_keymap_keeps_workbench_chords_out_of_a_focused_terminal',
-            'an_unfocused_terminal_leaves_the_input_alone'
-          )
-          $gui = @(
-            'core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::',
-            'theme::fonts::', 'ui_settings::tests::', 'core_client::features::workspace::',
-            'panes::file_viewer::tests::', 'panes::web_link::tests::', 'panes::markdown_render::tests::link_menu::',
-            'a_remote_image_in_markdown_has_no_loader_that_would_fetch_it',
-            'a_report_link_opens_externally_only_when_it_is_a_web_page',
-            'core_client::shell_tests::local_panes::files::',
-            'composer_input::mentions::', 'core_client::conversation::mentions::',
-            'terminal::session::', 'terminal::input::', 'terminal::emulator::',
-            'terminal::colors::', 'panes::terminal::', '--skip', 'measure_native_selector_startup'
-          ) + $terminal
-          # A missing fixture should fail its own test and leave the GUI
-          # and the other host checks running after earlier step failures.
           $env:EVORCH_TEST_MCP_SERVER = Join-Path $PWD 'target/debug/mcp-test-server.exe'
           $nativeMcp = 'windows_mcp_uses_the_approved_native_server_and_reaps_it'
           $hostTests = @('--include-ignored', $nativeMcp, 'windows_checks_every_context_selector_and_place_regardless_of_case', 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
@@ -263,37 +239,8 @@ jobs:
             'attachment_capture_uses_the_run_start_identity_and_is_read_only',
             'per_run_composition_honors_config_trust_and_policy_without_dialogs'
           )
-          $guiExit = 0
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            cargo test --locked --release -p gui --lib -- @gui | Tee-Object -Variable screens
-            $guiExit = $LASTEXITCODE
-            cargo test --locked --no-fail-fast -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @hostTests @runtimeTests | Tee-Object -Variable services
-            $lines = @($screens) + @($services)
-          } else {
-            cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
-          }
-          if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
-          foreach ($case in 'native_file_links_share_one_local_drive_path_and_location',
-                            'nonlocal_file_urls_never_reach_the_desktop_or_start_an_image_load',
-                            'a_file_uri_and_an_absolute_path_open_the_same_tab',
-                            'a_report_link_opens_externally_only_when_it_is_a_web_page',
-                            'windows_mentions_keep_native_roots_and_insert_drive_paths',
-                            'windows_file_mentions_skip_junctions_in_both_listings',
-                            'a_revoked_directory_drops_its_entries_at_once') {
-            if (-not ($lines -match "$case .* ok")) { throw "Missing workbench file test $case" }
-          }
-          foreach ($case in $terminal) {
-            if (-not ($lines -match "$case .* ok")) { throw "Missing GUI terminal test $case" }
-          }
-          if (-not ($lines -match 'a_tilde_path_is_sent_as_the_home_directory_and_shown_as_typed .* ok')) {
-            throw 'The New project dialog test did not run'
-          }
-          if (-not ($lines -match 'the_shared_parity_cases_hold_for_the_window_reader .* ok')) {
-            throw 'The GUI configuration parity test did not run'
-          }
-          if (-not ($lines -match 'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body .* ok')) {
-            throw 'The GUI data channel test did not run'
-          }
+          cargo test --locked --no-fail-fast -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @hostTests @runtimeTests | Tee-Object -Variable lines
+          if ($LASTEXITCODE) { throw 'Workbench host and runtime tests failed' }
           if (-not ($lines -match "$nativeMcp .* ok")) {
             throw 'The approved MCP stdio test did not run'
           }
@@ -314,7 +261,6 @@ jobs:
           # Match the preceding debug build so the integration tests can reuse
           # its Cargo features and dependencies. Keep all suites unfiltered.
           $packages = @('-p', 'workbench-host', '-p', 'runtime', '-p', 'evorch-offline', '-p', 'eval')
-          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { $packages += @('-p', 'gui') }
           cargo test --locked --no-fail-fast @packages --test inspect_e2e --test lane_inspect_e2e --test maintenance_e2e --test benchmark_e2e --test windows_replay --test windows_artifacts -- --include-ignored | Tee-Object -Variable offline
           if ($LASTEXITCODE) { throw 'Offline CLI tests failed' }
           foreach ($case in 'inspecting_a_live_wal_reads_its_data_and_leaves_the_database_file_unchanged',
@@ -375,6 +321,42 @@ jobs:
         timeout-minutes: 4
         shell: pwsh
         run: ./windows/smoke.ps1 "target/$env:PROFILE" -VerifyDatabase -TestHandoff
+      # Reuse desktop dependencies. New workbench tests run automatically
+      # without inheriting the host suite's --include-ignored.
+      - name: Run the complete egui workbench library suite
+        if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
+        shell: pwsh
+        run: |
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          $flags = @()
+          if ($env:PROFILE -eq 'release') { $flags += '--release' }
+          cargo test --locked @flags -p gui --lib | Tee-Object -Variable screens |
+            Where-Object { $_ -notmatch '^test .* \.\.\. ok$' }
+          if ($LASTEXITCODE) { throw 'Workbench GUI tests failed' }
+          # Keep the native controls visible even if a cfg changes.
+          foreach ($case in @(
+            'conpty_roundtrip_reports_shell_exit',
+            'exited_shell_reports_status_keeps_output_and_restarts',
+            'the_terminal_runs_one_shell_per_project_and_survives_reset_layout',
+            'the_terminal_draws_its_sessions_output',
+            'a_focused_terminal_takes_the_keys_until_a_press_outside_its_grid',
+            'the_keymap_keeps_workbench_chords_out_of_a_focused_terminal',
+            'an_unfocused_terminal_leaves_the_input_alone',
+            'native_file_links_share_one_local_drive_path_and_location',
+            'nonlocal_file_urls_never_reach_the_desktop_or_start_an_image_load',
+            'a_file_uri_and_an_absolute_path_open_the_same_tab',
+            'a_report_link_opens_externally_only_when_it_is_a_web_page',
+            'windows_mentions_keep_native_roots_and_insert_drive_paths',
+            'windows_file_mentions_skip_junctions_in_both_listings',
+            'a_revoked_directory_drops_its_entries_at_once',
+            'a_tilde_path_is_sent_as_the_home_directory_and_shown_as_typed',
+            'the_shared_parity_cases_hold_for_the_window_reader',
+            'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body'
+          )) {
+            if (-not ($screens -match "$case .* ok")) { throw "Missing workbench test $case" }
+            Write-Host "Passed $case"
+          }
+          Write-Host "Workbench GUI tests including build took $($timer.ElapsedMilliseconds) ms"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ success() }}
         with:
