@@ -439,8 +439,9 @@ As built (step 7):
   `/usr/bin/cc` (an `xcrun` shim) compiles, links and runs a program. On the hosted runner Cargo is a
   Homebrew rustup, so the workload boundary declares `/opt/homebrew` as a read-only allowed directory
   until step 8 adds the Homebrew regions. Two findings from the runner, where Xcode is selected with
-  `xcode-select -s`: `xcrun` reads the link `/private/var/select/developer_dir`, which the base rules
-  now allow, and an Xcode bundle's tools read `Contents/Info.plist` and the frameworks next to
+  `xcode-select -s`: `xcrun` reads the link `/private/var/select/developer_dir`, and the bundle's
+  tools read the accepted license version from `/Library/Preferences/com.apple.dt.Xcode.plist`; the
+  base rules now allow both literal paths. Also, an Xcode bundle's tools read `Contents/Info.plist` and the frameworks next to
   `Contents/Developer`, so the system region of a bundle is its whole `Contents`, not only
   `Contents/Developer`. The Command Line Tools stay one region as before. A devShell puts `/nix/store` paths
   on `PATH`, which work. Profile links whose chain leaves `/nix/store` do not resolve inside the
