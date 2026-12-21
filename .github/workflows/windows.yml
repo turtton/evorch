@@ -113,6 +113,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Tool integration tests failed' }
           foreach ($case in @(
             'portable_tools_are_pinned_until_the_job_retires',
+            'isolated_pipes_and_approved_host_scripts_have_distinct_authority',
             'isolated_media_uses_the_same_seekable_file_even_after_replacement',
             'write_creates_then_replaces_entire_file_byte_exactly',
             'edit_noop_reports_that_no_bytes_changed_without_rewriting_the_file',

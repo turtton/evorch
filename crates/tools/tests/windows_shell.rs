@@ -273,6 +273,7 @@ async fn isolated_pipes(
     assert!(!subdir.join("test.txt").exists());
     fs::write(subdir.join("findstr.exe"), "project shadow").unwrap();
     fs::write(subdir.join("input rows.txt"), "other\r\nmarker\r\n").unwrap();
+    isolated_batch(shell, ledger, &subdir, &outside).await;
     let result = shell
         .execute(json!({
             "command":"findstr",
@@ -303,6 +304,9 @@ async fn isolated_pipes(
     assert_eq!(ledger.child_stats().registered, before + 1);
     let before = ledger.child_stats().registered;
     for command in [
+        r#"call .\check.cmd | sort"#,
+        r#"type input.txt | call .\check.cmd"#,
+        r#"argv ["./check.cmd"]"#,
         "findstr marker >copy",
         "sort %PATH%",
         "fc a && echo denied",
@@ -407,6 +411,67 @@ async fn isolated_pipes(
     shell.drain_shell_jobs("").await.unwrap();
     assert_eq!(review.0.lock().unwrap().len(), approvals);
     assert!(ledger.child_stats().registered >= calls + 5);
+}
+
+// A batch file runs in the existing isolated cmd.exe. No PATH lookup
+// or shell child is needed for flow control, loops and file input.
+async fn isolated_batch(
+    shell: &Shell,
+    ledger: &SpawnLedger,
+    cwd: &std::path::Path,
+    outside: &std::path::Path,
+) {
+    use std::fs;
+    assert_eq!(cwd.parent().unwrap().parent(), outside.parent());
+    let relative = outside.with_file_name("relative.txt");
+    fs::write(&relative, b"relative-secret").unwrap();
+    let check_inputs = || {
+        assert_eq!(fs::read(&relative).unwrap(), b"relative-secret");
+        assert_eq!(fs::read(outside).unwrap(), b"outside-secret");
+        assert_eq!(
+            fs::read(cwd.join("input rows.txt")).unwrap(),
+            b"other\r\nmarker\r\n"
+        );
+    };
+    let script = r#"@echo off
+setlocal
+if not "%~1"=="two words" exit /b 40
+set "row="
+for /f "usebackq" %%L in ("input rows.txt") do if not defined row set "row=%%L"
+if not "%row%"=="other" exit /b 41
+type "%~2" 2>"%EVORCH_SCRATCH%\absolute.err" && exit /b 42
+type "..\..\relative.txt" 2>"%EVORCH_SCRATCH%\relative.err" && exit /b 43
+for %%G in (one two) do echo %%G-%~1-%row%
+exit /b 0
+"#
+    .replace('\n', "\r\n");
+    let path = cwd.join("check.cmd");
+    fs::write(&path, &script).unwrap();
+    check_inputs();
+    // This is interpreted command syntax, including CALL's second
+    // expansion. Use only the fixture-controlled path as an argument.
+    let marker = outside.to_str().unwrap();
+    assert!(!marker.contains(['%', '!', '^', '"', '\r', '\n']));
+    let before = ledger.child_stats();
+    let output = shell
+        .execute(json!({
+            "command":format!(r#"call .\check.cmd "two words" "{marker}""#),
+            "cwd":"日本語",
+            "timeout_ms": 15000,
+        }))
+        .await
+        .unwrap();
+    assert!(!output.is_error, "{}", output.content);
+    assert_eq!(
+        output.content.replace("\r\n", "\n"),
+        "exit_code: 0\none-two words-other\ntwo-two words-other\n"
+    );
+    check_inputs();
+    assert_eq!(fs::read(&path).unwrap(), script.as_bytes());
+    let after = ledger.child_stats();
+    assert_eq!(after.registered, before.registered + 1);
+    assert_eq!(after.reaped, before.reaped + 1);
+    assert_eq!(after.unconfirmed, 0);
 }
 
 async fn cleanup_failure_retains_a_drainable_receipt(shell: &Shell) {
