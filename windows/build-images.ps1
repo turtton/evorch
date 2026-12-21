@@ -59,3 +59,46 @@ function Assert-EvorchImages {
         }
     }
 }
+
+# Only accept the library harness reported by this Cargo invocation.
+# A previous feature set can leave more than one binary in deps.
+function Get-EvorchLibraryTest {
+    param([object[]] $Artifacts, [string] $BuildDir, [ValidateSet('gui','storage','tools')][string] $Package)
+    $library = @($Artifacts | Where-Object {
+        $_.reason -ceq 'compiler-artifact' -and $_.profile.test -eq $true -and
+        $_.target.name -ceq $Package -and $_.target.kind -ccontains 'lib' -and $_.executable
+    })
+    $manifest = (Get-Item -LiteralPath "crates/$Package/Cargo.toml" -ErrorAction Stop).FullName
+    if ($library.Count -ne 1 -or $library[0].manifest_path -ne $manifest) {
+        throw "Expected a single library test from $manifest"
+    }
+    $folder = Get-Item -LiteralPath $BuildDir -ErrorAction Stop
+    $deps = Get-Item -LiteralPath (Join-Path $folder.FullName 'deps') -ErrorAction Stop
+    $file = [IO.Path]::GetFileName($library[0].executable)
+    if ($file -cnotmatch "\A$Package-[0-9a-f]{16}\.exe\z" -or
+        $library[0].executable -ne (Join-Path $deps.FullName $file)) {
+        throw "Unexpected test image for $Package in $BuildDir"
+    }
+    $image = Get-Item -LiteralPath $library[0].executable -ErrorAction Stop
+    foreach ($item in $folder.Parent, $folder, $deps, $image) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected test image link' }
+    }
+    if ($image.PSIsContainer) { throw 'Expected a test executable' }
+    return $image.FullName
+}
+
+function Invoke-EvorchLibraryTest {
+    param([string] $Image, [ValidateSet('gui','storage','tools')][string] $Package, [string[]] $Cases = @())
+    # Match Cargo's working directory, runtime manifest variable and
+    # RUST_TEST_THREADS setting in .cargo/config.toml.
+    $previous = $env:CARGO_MANIFEST_DIR
+    Push-Location -LiteralPath "crates/$Package" -ErrorAction Stop
+    try {
+        $env:CARGO_MANIFEST_DIR = $PWD.Path
+        & $Image --test-threads 4 @Cases
+        if ($LASTEXITCODE) { throw "$Package library tests failed" }
+    } finally {
+        Pop-Location
+        $env:CARGO_MANIFEST_DIR = $previous
+    }
+}

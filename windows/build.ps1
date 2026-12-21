@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 # Build the two workers first. Hash the actual executables after signing, if any.
-param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff, [switch]$TestRecovery)
+param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff, [switch]$TestRecovery, [switch]$BuildWorkbenchTests)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/build-images.ps1"
 $flags = @('--locked', '--target-dir', 'target')
@@ -32,12 +32,17 @@ if ($TestHandoff) {
 $messages = cargo build @flags @handoff --message-format=json-render-diagnostics -p evorch -p gui -p evorch-core -p evorch-offline --bin evorch --bin evorch-gui --bin evorch-core --bin evorch-offline
 if ($LASTEXITCODE) { throw 'Desktop build failed' }
 Publish-EvorchImages -BuildDir $buildDir -Names $desktop -Fixtures $fixtures -Messages $messages
-if ($TestWorker -or $TestRecovery) {
+if ($TestWorker -or $TestRecovery -or $BuildWorkbenchTests) {
     $targets = @()
     if ($TestWorker) { $targets += @('-p', 'tools', '--test', 'windows_js') }
     if ($TestRecovery) { $targets += @('-p', 'storage', '--test', 'quarantine_admin') }
+    # Build the workbench library in the same graph to reuse more
+    # dependencies across the installed and library test suites.
+    if ($BuildWorkbenchTests) { $targets += @('-p', 'gui', '--lib') }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     $artifacts = cargo test @flags @targets --no-run --message-format=json-render-diagnostics
     $integrationExit = $LASTEXITCODE
+    Write-Host "Native test build took $($timer.ElapsedMilliseconds) ms"
 }
 # Check the final images after Cargo has finished. Keep the smoke test
 # available if only the separate integration test build failed.
@@ -45,12 +50,20 @@ Assert-EvorchImages -BuildDir $buildDir -Names ($workers + $desktop)
 if ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_OUTPUT) {
     Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'desktop_ready=true' -Encoding utf8
 }
-if ($TestWorker -or $TestRecovery) {
+if ($TestWorker -or $TestRecovery -or $BuildWorkbenchTests) {
     if ($integrationExit) { throw 'Native integration test build failed' }
     # Use the same private installation layout as smoke.ps1. Hosted runners
     # may grant other users write access to the checkout drive.
-    $tests = @($artifacts | ForEach-Object { $_ | ConvertFrom-Json } |
-        Where-Object { $_.executable -and $_.target.kind -contains 'test' })
+    $harnesses = @($artifacts | ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.executable -and $_.profile.test })
+    if ($BuildWorkbenchTests) {
+        $gui = Get-EvorchLibraryTest $harnesses $buildDir gui
+        Write-Host "Workbench test image $gui"
+        if ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_OUTPUT) {
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "workbench_test=$gui" -Encoding utf8
+        }
+    }
+    $tests = @($harnesses | Where-Object { $_.target.kind -contains 'test' })
     $install = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA "evorch-js-$([guid]::NewGuid())")
     $previousDesktop = $env:EVORCH_TEST_DESKTOP
     $previousWorker = $env:EVORCH_TEST_JS_REQUIRED
@@ -107,6 +120,33 @@ if ($TestWorker -or $TestRecovery) {
                 Write-Warning $_.Exception.Message
             } finally {
                 Write-Host "Recovery tests took $($timer.ElapsedMilliseconds) ms"
+            }
+        }
+        # --lib also built these two suites. Check the native storage
+        # boundary and the shared JavaScript result conversion with them.
+        if ($BuildWorkbenchTests) {
+            $cases = [ordered]@{}
+            if ($TestRecovery) {
+                $cases.storage = @(
+                    'inspect::open::tests::inspecting_leaves_the_locks_other_connections_hold_in_this_process_alone',
+                    'inspect::open::tests::inspection_shares_the_lease_with_writers_and_yields_to_maintenance',
+                    'maintenance::cleanup_archive_blockers::tests::backups_are_never_overwritten_or_aliased'
+                )
+            }
+            if ($TestWorker) {
+                $cases.tools = @('tools::run_js::normalize::tests::')
+            }
+            foreach ($package in $cases.Keys) {
+                try {
+                    $suite = Get-EvorchLibraryTest $harnesses $buildDir $package
+                    Invoke-EvorchLibraryTest $suite $package $cases[$package] | Tee-Object -Variable results
+                    foreach ($case in $cases[$package]) {
+                        if (!($results -match "^test $case.* \.\.\. ok$")) { throw "No passing case for $case" }
+                    }
+                } catch {
+                    $failures += $_.Exception.Message
+                    Write-Warning $_.Exception.Message
+                }
             }
         }
     } finally {

@@ -396,7 +396,7 @@ jobs:
         shell: pwsh
         run: |
           ./windows/test-build-images.ps1
-          ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery
+          ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery -BuildWorkbenchTests
       - name: Exercise the native workbench, CLI and resident Core
         if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
         timeout-minutes: 4
@@ -407,13 +407,26 @@ jobs:
       - name: Run the complete egui workbench library suite
         if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
         shell: pwsh
+        env:
+          WORKBENCH_TEST: ${{ steps.desktop.outputs.workbench_test }}
+          BUILD_OUTCOME: ${{ steps.desktop.outcome }}
         run: |
           $timer = [Diagnostics.Stopwatch]::StartNew()
-          $flags = @()
-          if ($env:PROFILE -eq 'release') { $flags += '--release' }
-          cargo test --locked @flags -p gui --lib | Tee-Object -Variable screens |
-            Where-Object { $_ -notmatch '^test .* \.\.\. ok$' }
-          if ($LASTEXITCODE) { throw 'Workbench GUI tests failed' }
+          . ./windows/build-images.ps1
+          if ($env:WORKBENCH_TEST) {
+            Invoke-EvorchLibraryTest $env:WORKBENCH_TEST gui | Tee-Object -Variable screens |
+              Where-Object { $_ -notmatch '^test .* \.\.\. ok$' }
+          } elseif ($env:BUILD_OUTCOME -eq 'failure') {
+            # Still report GUI results on combined-build failure.
+            # The earlier failure prevents artifact publication.
+            $flags = @()
+            if ($env:PROFILE -eq 'release') { $flags += '--release' }
+            cargo test --locked @flags -p gui --lib | Tee-Object -Variable screens |
+              Where-Object { $_ -notmatch '^test .* \.\.\. ok$' }
+            if ($LASTEXITCODE) { throw 'Workbench GUI tests failed' }
+          } else {
+            throw 'Missing workbench test image'
+          }
           $sync = @($screens -match '^test core_client::connection::catch_up_serve_tests::.* \.\.\. ok$')
           if ($sync.Count -lt 5) { throw 'Missing GUI catch-up scenarios over named pipes' }
           $sync
@@ -442,7 +455,7 @@ jobs:
             if (-not ($screens -match "$case .* ok")) { throw "Missing workbench test $case" }
             Write-Host "Passed $case"
           }
-          Write-Host "Workbench GUI tests including build took $($timer.ElapsedMilliseconds) ms"
+          Write-Host "Workbench GUI tests took $($timer.ElapsedMilliseconds) ms"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ success() }}
         with:

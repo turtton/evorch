@@ -61,6 +61,27 @@ try {
     }
     [IO.File]::WriteAllText($image, 'changed worker')
     Confirm-Refusal { Assert-EvorchImages @product } 'changed during'
+    $deps = New-Item -ItemType Directory -Path (Join-Path $dir.FullName 'deps')
+    $gui = Join-Path $deps.FullName 'gui-1234567890abcdef.exe'
+    [IO.File]::WriteAllText($gui, 'inert test')
+    $record = @{
+        reason = 'compiler-artifact'
+        target = @{ name = 'gui'; kind = @('lib') }
+        profile = @{ test = $true }
+        manifest_path = (Get-Item -LiteralPath 'crates/gui/Cargo.toml').FullName
+        executable = $gui
+    }
+    $harness = @{ BuildDir = $dir.FullName; Package = 'gui' }
+    if ((Get-EvorchLibraryTest @harness -Artifacts $record) -ne $gui) { throw 'Wrong GUI image' }
+    Confirm-Refusal { Get-EvorchLibraryTest @harness -Artifacts @($record, $record) } 'single library'
+    $record.profile.test = $false
+    Confirm-Refusal { Get-EvorchLibraryTest @harness -Artifacts $record } 'single library'
+    $record.profile.test = $true
+    $record.executable = Join-Path $dir.FullName (Split-Path -Leaf $gui)
+    Confirm-Refusal { Get-EvorchLibraryTest @harness -Artifacts $record } 'Unexpected test image'
+    $record.executable = $gui
+    $record.manifest_path = (Get-Item -LiteralPath 'crates/tools/Cargo.toml').FullName
+    Confirm-Refusal { Get-EvorchLibraryTest @harness -Artifacts $record } 'single library'
     Write-Host 'Standalone image and stale output controls passed'
 } finally {
     $env:EVORCH_WINDOWS_JS_SHA256 = $previous
