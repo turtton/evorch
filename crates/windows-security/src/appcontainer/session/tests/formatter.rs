@@ -13,7 +13,7 @@ fn prepare(
     assert!(invocation.requires_project());
     assert!(invocation.requires_pipes());
     Session::prepare(
-        &f.parent,
+        &f.parent.canonicalize()?,
         &f.project,
         crate::identity(&crate::relative::open_root(&f.project)?)?,
         Path::new("日本語"),
@@ -94,6 +94,10 @@ fn isolated_rustfmt_checks_the_snapshot_with_the_verified_driver() {
         let mut session = prepare(&f, &base, &mut || Ok(())).unwrap();
         let staged = start.elapsed();
         let stage = &session.resources.as_ref().unwrap().project.stage;
+        let config = stage.workspace.join("rustfmt.toml");
+        assert_eq!(fs::metadata(&config).unwrap().len(), 0);
+        assert!(fs::write(&config, "max_width = 1").is_err());
+        assert!(fs::remove_file(&config).is_err());
         for name in ["rustfmt.exe", DRIVER] {
             let path = stage.workspace.join("formatter").join(name);
             assert!(fs::write(&path, b"changed").is_err());
@@ -137,5 +141,45 @@ fn isolated_rustfmt_checks_the_snapshot_with_the_verified_driver() {
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), data);
         f.clean();
+    }
+}
+
+#[test]
+fn formatter_paths_are_readable_in_the_restricted_process() {
+    use crate::appcontainer::{process::Program, tests::fixture};
+
+    let Some(base) = installed() else { return };
+    let f = Fixture::new();
+    fs::write(f.project.join("日本語/checked.rs"), "pub fn check() {}\n").unwrap();
+    let session = prepare(&f, &base, &mut || Ok(())).unwrap();
+    let resources = session.resources.as_ref().unwrap();
+    let stage = &resources.project.stage;
+    let Program::Executable(_, args) = resources.command.first.program() else {
+        panic!("unexpected rustfmt invocation")
+    };
+    let config = args
+        .windows(2)
+        .find(|pair| pair[0] == "--config-path")
+        .unwrap();
+    let paths = [&config[1], args.last().unwrap()].map(|arg| arg.to_str().unwrap().to_owned());
+    let report = fixture::direct(stage, "formatter-inputs", &paths);
+    for line in report.lines().filter(|line| line.starts_with("formatter-")) {
+        eprintln!("{line}");
+    }
+    // The probe's extra image is outside both the snapshot and scratch.
+    let dir = stage.workspace.parent().unwrap().join("fixture bin");
+    fs::remove_file(dir.join("fixture.exe")).unwrap();
+    fs::remove_file(dir.join("params")).unwrap();
+    fs::remove_dir(dir).unwrap();
+    fs::remove_file(stage.scratch.join("fixture.pid")).unwrap();
+    session.retire().unwrap().cleanup.unwrap();
+    f.clean();
+    for what in ["config", "input"] {
+        for op in ["exists", "metadata", "canonical", "read", "read-canonical"] {
+            assert!(
+                report.contains(&format!("formatter-{what}-{op}=ok")),
+                "{what} {op}"
+            );
+        }
     }
 }

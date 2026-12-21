@@ -79,7 +79,7 @@ fn drain(mut read: io::PipeReader) -> thread::JoinHandle<String> {
     })
 }
 
-pub(super) fn direct(stage: &Stage, mode: &str, args: &[String]) -> String {
+pub(in crate::appcontainer) fn direct(stage: &Stage, mode: &str, args: &[String]) -> String {
     launch(stage, mode, args, process::Children::Restricted)
 }
 pub(super) fn diagnose(stage: &Stage) -> String {
@@ -356,6 +356,35 @@ fn child() {
             for p in args {
                 denied(File::open(p));
                 denied(File::options().write(true).open(p));
+            }
+        }
+        "formatter-inputs" => {
+            fn report<T>(name: &str, op: &str, result: io::Result<T>) -> Option<T> {
+                let status = match &result {
+                    Ok(_) => "ok".to_owned(),
+                    Err(error) => format!("{:?}", error.raw_os_error()),
+                };
+                println!("formatter-{name}-{op}={status}");
+                result.ok()
+            }
+            for name in ["config", "input"] {
+                let path = Path::new(args.next().unwrap());
+                report(
+                    name,
+                    "exists",
+                    path.try_exists().and_then(|found| {
+                        found
+                            .then_some(())
+                            .ok_or_else(|| io::ErrorKind::NotFound.into())
+                    }),
+                );
+                report(name, "metadata", path.metadata());
+                let resolved = report(name, "canonical", path.canonicalize());
+                report(name, "read", fs::read(path));
+                if let Some(resolved) = resolved {
+                    report(name, "read-canonical", fs::read(resolved));
+                }
+                assert!(File::options().write(true).open(path).is_err());
             }
         }
         "denied" => {

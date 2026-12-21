@@ -49,22 +49,33 @@ pub(super) fn pin(
     if rows.next().is_some() {
         return Err(denied());
     }
-    let image = Image::install_bundle(stage, Some("formatter"), files, check)?;
+    let mut image = Image::install_bundle(stage, Some("formatter"), files, check)?;
     // Do not search parent directories for rustfmt.toml. The empty
     // configuration is outside both the loader and the project subtree.
     let config = "rustfmt.toml";
     let grant = format!("(A;;GR;;;{})", stage.package.string()?);
-    relative::StagedObjects::with_acl(&grant, |objects| {
-        objects
-            .create(&stage.snapshot, Path::new(config), false)
-            .map(drop)
+    let name = Path::new(config);
+    let id = relative::StagedObjects::with_acl(&grant, |objects| {
+        identity(&objects.create(&stage.snapshot, name, false)?)
     })?;
+    let pin = relative::open_source(&stage.snapshot, name)?;
+    if identity(&pin)? != id || !pin.metadata()?.is_file() || pin.metadata()?.len() != 0 {
+        return Err(denied());
+    }
+    // rustfmt canonicalizes its explicit config and opens that spelling
+    // again. Do not let a TEMP short name participate in either lookup.
+    let root = installation::Directory::pin(&stage.workspace.canonicalize()?)?;
+    if identity(root.handle())? != identity(&stage.snapshot)? {
+        return Err(denied());
+    }
+    let config = root.dos_path()?.join(name);
+    image._pins.push(pin);
     let args = vec![
         "--check".into(),
         "--edition".into(),
         "2024".into(),
         "--config-path".into(),
-        stage.workspace.join(config).into_os_string(),
+        config.into_os_string(),
         "checked.rs".into(),
     ];
     Ok((image, args))
