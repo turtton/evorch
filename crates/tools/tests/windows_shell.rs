@@ -10,6 +10,8 @@ mod edits;
 mod executable;
 #[path = "windows_shell/file_paths.rs"]
 mod file_paths;
+#[path = "windows_shell/formatter.rs"]
+mod formatter;
 #[path = "windows_shell/lsp.rs"]
 mod lsp;
 #[path = "windows_shell/network.rs"]

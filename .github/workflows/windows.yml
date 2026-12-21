@@ -148,7 +148,7 @@ jobs:
           New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
           try {
             # Use the real binaries from the pinned MSVC toolchain. The
-            # isolation tests authenticate both staged files before launch.
+            # host test pins and hashes both files for the full invocation.
             $rustfmt = rustup which rustfmt
             if ($LASTEXITCODE) { throw 'Missing rustfmt component' }
             $env:EVORCH_TEST_RUSTFMT = Join-Path $dir 'formatter'
@@ -157,6 +157,10 @@ jobs:
               $name = ($row -split ' ')[0]
               Copy-Item -LiteralPath (Join-Path (Split-Path $rustfmt) $name) -Destination $env:EVORCH_TEST_RUSTFMT -ErrorAction Stop
             }
+            # Separate test process for the process-wide job directory.
+            $formatCase = 'formatter::reviewed_host_checks_formatting_with_the_pinned_toolchain'
+            cargo test --locked -p tools -p mock-openai --test windows_shell -- --ignored --exact $formatCase | Tee-Object -Variable formatted
+            if ($LASTEXITCODE -or !($formatted -match "$formatCase .* ok")) { throw 'Reviewed host formatter check failed' }
             $env:EVORCH_TEST_GIT_WORKER = Join-Path $dir 'evorch-git-worker.exe'
             Copy-Item -LiteralPath target/debug/evorch-git-worker.exe -Destination $env:EVORCH_TEST_GIT_WORKER
             $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
@@ -173,7 +177,8 @@ jobs:
               'cancelled_creation_stays_invisible_until_the_single_gate',
               'formatter_rejects_incomplete_or_changed_libraries_and_cleans_interrupted_copies',
               'formatter_paths_are_readable_in_the_restricted_process',
-              'isolated_rustfmt_checks_the_snapshot_with_the_verified_driver',
+              'isolated_head_queries_find_the_nearest_repository_and_match_git',
+              'metadata_queries_check_each_repository_but_skip_unrelated_worktree_files',
               'source_edits_commit_atomically_and_keep_the_eighth_file_checked',
               'reconciliation_holds_all_files_and_reports_mixed_or_unreadable_results',
               'reversible_measurement_matches_git_for_both_object_formats'

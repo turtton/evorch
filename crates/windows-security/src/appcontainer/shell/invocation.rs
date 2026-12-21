@@ -65,8 +65,6 @@ impl Stage {
 }
 
 enum Kind {
-    #[cfg(test)]
-    Formatter(PathBuf),
     Verifier(Arc<Verifier>),
     Script(OsString),
     Git(git::Operation),
@@ -100,16 +98,6 @@ fn invalid() -> io::Error {
 }
 
 impl Invocation {
-    #[cfg(test)]
-    pub(in crate::appcontainer) fn check_formatter(directory: PathBuf) -> Self {
-        Self {
-            first: Command(Kind::Formatter(directory)),
-            tail: Vec::new(),
-            edit_data: false,
-            cargo_offline: false,
-        }
-    }
-
     pub fn parse(script: String) -> io::Result<Self> {
         let text = script.trim_start_matches([' ', '\t']);
         if text.is_empty()
@@ -285,10 +273,6 @@ impl Invocation {
 
     // Never grant execution on project files merely to check them.
     fn data_only(&self) -> bool {
-        #[cfg(test)]
-        if matches!(self.first.0, Kind::Formatter(_)) {
-            return true;
-        }
         matches!(self.first.0, Kind::Verifier(_))
     }
 
@@ -622,11 +606,6 @@ impl Command {
             ),
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
             Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
-            #[cfg(test)]
-            Kind::Formatter(directory) => {
-                let (image, args) = super::formatter::pin(stage, &directory, workspace, check)?;
-                (image, Bound::Executable(args))
-            }
             Kind::Git(operation) => {
                 let args = operation.prepare(stage)?;
                 let image = Image::git(stage, workspace, check)?;

@@ -77,28 +77,6 @@ impl ProcessGroup {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    #[cfg(test)]
-    pub(crate) fn peak_memory(&self) -> io::Result<usize> {
-        let lock = self.lock();
-        let (_, job) = lock.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        // SAFETY: the control lock pins the handle and the buffer has the
-        // exact layout of the requested information class.
-        let ok = unsafe {
-            QueryInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of_val(&info) as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(info.PeakJobMemoryUsed)
-    }
-
     pub fn leader(&self) -> Option<Pid> {
         self.lock().as_ref().map(|(pid, _)| pid.clone())
     }
