@@ -368,7 +368,7 @@ impl OwnedCommand {
             ))
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) fn pty(&self) -> std::io::Result<portable_pty::CommandBuilder> {
         self.check_nul()?;
         self.check_no_fds()?;
@@ -420,8 +420,42 @@ impl OwnedCommand {
         self.configure(&mut command);
         Ok(command)
     }
+    /// The command that starts `program` with `leading` arguments followed by
+    /// this command's program and arguments, with this command's environment
+    /// and directory, and `terminal` (a pseudo-terminal's device) as its
+    /// standard streams: how the macOS launcher starts a PTY job.
+    #[cfg(target_os = "macos")]
+    pub(super) fn pty_through(
+        &self,
+        program: &std::path::Path,
+        leading: &[&OsStr],
+        terminal: &std::fs::File,
+    ) -> std::io::Result<Command> {
+        self.check_nul()?;
+        self.check_no_fds()?;
+        let mut command = Command::new(program);
+        command
+            .args(leading)
+            .arg(self.command.get_program())
+            .args(self.command.get_args());
+        self.configure_environment(&mut command);
+        command
+            .stdin(terminal.try_clone()?)
+            .stdout(terminal.try_clone()?)
+            .stderr(terminal.try_clone()?);
+        Ok(command)
+    }
     #[cfg(not(target_os = "linux"))]
     fn configure(&mut self, command: &mut Command) {
+        self.configure_environment(command);
+        let [input, output, error] = self
+            .stdio
+            .each_mut()
+            .map(|fd| fd.take().unwrap_or_else(Stdio::inherit));
+        command.stdin(input).stdout(output).stderr(error);
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn configure_environment(&self, command: &mut Command) {
         if !self.inherit_env {
             command.env_clear();
         }
@@ -435,11 +469,6 @@ impl OwnedCommand {
         if let Some(cwd) = self.command.get_current_dir() {
             command.current_dir(cwd);
         }
-        let [input, output, error] = self
-            .stdio
-            .each_mut()
-            .map(|fd| fd.take().unwrap_or_else(Stdio::inherit));
-        command.stdin(input).stdout(output).stderr(error);
     }
 }
 
