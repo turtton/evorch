@@ -64,7 +64,7 @@ jobs:
       - run: cargo test --locked -p core-launcher -p workbench-protocol --lib --features core-instance/recovery-test-support -- handoff update_paths lifecycle::update successor
       - run: cargo test --locked -p core-launcher --test windows_successor --features core-instance/recovery-test-support
       - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p core-instance -p renderer-ipc -p workbench-client -p evorch
-      - run: cargo test --locked -p config --test settings_suite -- "core::"
+      - run: cargo test --locked -p config --test settings_suite --test load_suite -- "core::" "auto_review_prompt::"
       - run: cargo test --locked -p test-socket-dir --lib
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
@@ -143,6 +143,8 @@ jobs:
           $hostTests = @('--include-ignored', $nativeMcp, 'windows_checks_every_context_selector_and_place_regardless_of_case', 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
           $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
           $runtimeTests = @(
+            'review_prompt::tests::',
+            'bootstrap::auto_review_prompt_tests::',
             'pull_requests::environment::tests::',
             'git_read::tests::',
             'worktree_records_keep_unicode_and_whitespace_independent_of_git_quoting',

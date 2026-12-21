@@ -5,8 +5,19 @@
 //! real path the configured path resolves to. A host can then judge the real path (not the
 //! configured one) and later detect that the configured path leads somewhere else.
 
+#[cfg(not(windows))]
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::resolve;
+#[cfg(windows)]
+pub(crate) use windows::{ReadId, read};
+
+#[cfg(not(windows))]
+pub(crate) type ReadId = (u64, u64);
 
 /// The file a load read the main user configuration from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,8 +26,7 @@ pub struct MainFileIdentity {
     pub path: PathBuf,
     /// The real path of the file whose descriptor was read.
     pub real: PathBuf,
-    dev: u64,
-    ino: u64,
+    id: ReadId,
 }
 
 /// `(device, inode)` of an opened file, where the platform provides them.
@@ -27,33 +37,44 @@ pub(crate) fn file_id(metadata: &Metadata) -> Option<(u64, u64)> {
 }
 
 /// Without device and inode numbers no identity can be recorded, so no text is put in effect.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn file_id(_metadata: &Metadata) -> Option<(u64, u64)> {
     None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn read(path: &Path, read_id: &mut Option<ReadId>) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    *read_id = file_id(&file.metadata()?);
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+#[cfg(not(windows))]
+fn resolve(path: &Path) -> Option<(PathBuf, ReadId)> {
+    let real = path.canonicalize().ok()?;
+    let id = file_id(&std::fs::metadata(&real).ok()?)?;
+    Some((real, id))
 }
 
 impl MainFileIdentity {
     /// Records `path` only if it resolves to the file with the identity `id` (taken from the
     /// descriptor that was read). Anything that cannot be confirmed records nothing.
-    pub(crate) fn bind(path: &Path, id: (u64, u64)) -> Option<Self> {
-        let real = path.canonicalize().ok()?;
-        let seen = file_id(&std::fs::metadata(&real).ok()?)?;
+    pub(crate) fn bind(path: &Path, id: ReadId) -> Option<Self> {
+        let (real, seen) = resolve(path)?;
         (seen == id).then(|| Self {
             path: path.to_path_buf(),
             real,
-            dev: id.0,
-            ino: id.1,
+            id,
         })
     }
 
     /// Whether the configured path still leads to the file that was read.
     #[must_use]
     pub fn still_holds(&self) -> bool {
-        self.path.canonicalize().is_ok_and(|real| real == self.real)
-            && std::fs::metadata(&self.real)
-                .ok()
-                .and_then(|metadata| file_id(&metadata))
-                == Some((self.dev, self.ino))
+        resolve(&self.path).is_some_and(|(real, id)| real == self.real && id == self.id)
     }
 }
 

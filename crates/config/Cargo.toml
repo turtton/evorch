@@ -19,6 +19,9 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-security = { path = "../windows-security" }
+
 [dev-dependencies]
 jsonschema = { workspace = true }
 syn = { workspace = true }

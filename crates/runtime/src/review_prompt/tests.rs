@@ -19,6 +19,8 @@ const GUIDANCE: &str = "Prefer to ask before pushing.";
 /// Loads `text` as the main user file in `dir`, the way the core does at start.
 pub(crate) fn load_text(dir: &Path, text: &str) -> Config {
     std::fs::create_dir_all(dir).unwrap();
+    #[cfg(windows)]
+    let dir = &dir.canonicalize().unwrap();
     std::fs::write(dir.join("config.toml"), text).unwrap();
     Config::load_strict(&LoadOptions {
         user_config_dir: Some(dir.to_path_buf()),
@@ -131,9 +133,10 @@ fn the_file_in_a_project_an_allowed_directory_or_a_scratch_area_is_not_applied()
     fixture.assert_applied(&config);
 
     // An allowed directory, by its registered key and by the paths it holds.
+    let elsewhere = tempfile::tempdir().unwrap();
     for (key, paths) in [
         (canonical(&region), vec![]),
-        (PathBuf::from("/unrelated-key"), vec![canonical(&region)]),
+        (canonical(&elsewhere), vec![canonical(&region)]),
     ] {
         fixture
             .runtime
@@ -319,6 +322,43 @@ fn guidance_longer_than_the_limit_is_refused_and_a_blank_one_is_not_set() {
         .apply_auto_review_prompt(&config_with_prompt(user.path(), " \n\t "));
     assert_eq!(fixture.runtime.auto_review_prompt(), None);
     assert!(fixture.not_applied().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rechecks_the_source_and_the_registered_writable_directories() {
+    let mut fixture = Fixture::new();
+    let user = test_support::files::long_tempdir().unwrap();
+    let root = canonical(&user);
+    let config = config_with_prompt(&root.join("cfg"), GUIDANCE);
+    fixture.assert_applied(&config);
+
+    let register = |fixture: &Fixture, region: PathBuf| {
+        fixture
+            .runtime
+            .shared
+            .project_trust
+            .lock()
+            .unwrap()
+            .insert(region, ProjectTrust::Approved);
+    };
+    register(&fixture, root.join("not-created"));
+    fixture.assert_applied(&config);
+    register(&fixture, PathBuf::from("drive-relative"));
+    fixture.assert_refused(&config, "unverified_region");
+    fixture.runtime.shared.project_trust.lock().unwrap().clear();
+
+    // A different spelling of the parent must still cover the file.
+    let name = root.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+    register(&fixture, PathBuf::from(name.to_ascii_uppercase()));
+    fixture.assert_refused(&config, "agent_writable");
+    fixture.runtime.shared.project_trust.lock().unwrap().clear();
+    fixture.assert_applied(&config);
+
+    let path = root.join("cfg").join("config.toml");
+    std::fs::rename(&path, path.with_extension("previous")).unwrap();
+    std::fs::write(&path, "version = 3\n").unwrap();
+    fixture.assert_refused(&config, "changed_since_read");
 }
 
 #[test]

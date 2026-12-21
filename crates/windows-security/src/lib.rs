@@ -253,6 +253,7 @@ fn object_id(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
 
 /// NTFS metadata change and content modification times, each expressed
 /// as Unix seconds and a nonnegative nanosecond fraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileTimes {
     pub changed: (i64, i64),
     pub modified: (i64, i64),

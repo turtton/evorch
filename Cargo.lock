@@ -1392,6 +1392,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "windows-security",
 ]
 
 [[package]]

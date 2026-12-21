@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::env;
 use crate::error::ConfigError;
 use crate::include;
-use crate::main_file_identity::MainFileIdentity;
+use crate::main_file_identity::{MainFileIdentity, ReadId};
 use crate::merge::deep_merge;
 use crate::migrate;
 use crate::types::Config;
@@ -994,19 +994,11 @@ struct FileSource<'a> {
 
 /// Reads a file, recording its identity from the descriptor the text comes from (fstat on the
 /// same open file) when the caller asks for it.
-fn read_disk_text(
-    path: &Path,
-    read_id: Option<&mut Option<(u64, u64)>>,
-) -> std::io::Result<String> {
-    use std::io::Read;
-    let Some(read_id) = read_id else {
-        return std::fs::read_to_string(path);
-    };
-    let mut file = std::fs::File::open(path)?;
-    *read_id = crate::main_file_identity::file_id(&file.metadata()?);
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(text)
+fn read_disk_text(path: &Path, read_id: Option<&mut Option<ReadId>>) -> std::io::Result<String> {
+    match read_id {
+        Some(id) => crate::main_file_identity::read(path, id),
+        None => std::fs::read_to_string(path),
+    }
 }
 
 /// Read a layer, preserving the migration-free contract of `file_overrides`.
@@ -1044,7 +1036,7 @@ fn read_layer_with_id(
     file_overrides: &BTreeMap<PathBuf, toml::Value>,
     source: &mut FileSource<'_>,
     included: bool,
-    read_id: Option<&mut Option<(u64, u64)>>,
+    read_id: Option<&mut Option<ReadId>>,
 ) -> Result<Option<migrate::Layer>, ConfigError> {
     if let Some(value) = file_overrides.get(path) {
         return Ok(Some(migrate::Layer::current(value.clone())));

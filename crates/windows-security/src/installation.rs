@@ -182,6 +182,30 @@ impl Directory {
         Ok(self.relative_directory(other)?.is_some())
     }
 
+    /// Deny comparison for agent-writable roots, including a lazy scratch
+    /// directory below a short TEMP spelling. Never use this to grant access.
+    pub fn in_writable_region(&self, region: &Path) -> io::Result<bool> {
+        fixed(region)?;
+        let root = region.ancestors().last().ok_or_else(denied)?;
+        let volume = relative::open_root(root)?;
+        if !relative::local_ntfs(root, &volume)? {
+            return Err(denied());
+        }
+        let suffix = region.strip_prefix(root).map_err(|_| denied())?;
+        let pins = match relative::pin_descendants(volume, suffix) {
+            Ok(pins) => pins,
+            // A missing child under an existing, verified parent cannot
+            // contain the already pinned directory. A missing drive failed above.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let long = Self::pin(&region.canonicalize()?)?;
+        if identity(pins.last().ok_or_else(denied)?)? != identity(long.handle())? {
+            return Err(denied());
+        }
+        long.contains_directory(self)
+    }
+
     /// Return the suffix below this *object* if it is in the other
     /// directory's pinned chain, including an alternate drive mapping.
     pub fn relative_directory<'a>(&self, other: &'a Self) -> io::Result<Option<&'a Path>> {
@@ -286,6 +310,22 @@ impl MachineGit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn writable_region_comparison_handles_temp_aliases_and_lazy_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = Directory::pin(&dir.path().canonicalize().unwrap()).unwrap();
+        assert!(pinned.in_writable_region(dir.path()).unwrap());
+        assert!(
+            pinned
+                .in_writable_region(dir.path().parent().unwrap())
+                .unwrap()
+        );
+        assert!(!pinned.in_writable_region(&dir.path().join("lazy")).unwrap());
+        for invalid in [r"\\peer\share", r"C:relative", r"C:\dir\..\other"] {
+            assert!(pinned.in_writable_region(Path::new(invalid)).is_err());
+        }
+    }
+
     #[test]
     fn only_unambiguous_local_paths_are_accepted() {
         for input in [

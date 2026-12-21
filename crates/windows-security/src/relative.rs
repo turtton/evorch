@@ -172,12 +172,21 @@ pub fn pin_parents(path: &Path) -> io::Result<Vec<File>> {
 /// Pin an absolute directory and each of its parents against replacement.
 /// Only local drive paths with no reparse points are accepted.
 pub fn pin_directory(path: &Path) -> io::Result<Vec<File>> {
-    let mut ancestors = path.ancestors().collect::<Vec<_>>();
-    let root = ancestors.pop().ok_or_else(denied)?;
-    let mut guards = vec![open_root(root)?];
-    while let Some(dir) = ancestors.pop() {
+    let root = path.ancestors().last().ok_or_else(denied)?;
+    pin_descendants(
+        open_root(root)?,
+        path.strip_prefix(root).map_err(|_| denied())?,
+    )
+}
+
+/// Keep the verified root and every intermediate directory alive together.
+pub(crate) fn pin_descendants(root: File, path: &Path) -> io::Result<Vec<File>> {
+    let mut guards = vec![root];
+    for part in path.components() {
         let parent = guards.last().ok_or_else(denied)?;
-        let name = dir.file_name().ok_or_else(denied)?;
+        let Component::Normal(name) = part else {
+            return Err(denied());
+        };
         guards.push(open_directory(parent, Path::new(name))?);
     }
     Ok(guards)
