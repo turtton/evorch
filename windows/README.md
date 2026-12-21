@@ -431,11 +431,17 @@ for diagnosis and use a new output directory.
   validation. Instances with a protected directory inside the project or
   with extra tool environment overrides cannot start isolated commands.
 * For a public HTTPS read, use `sandbox_access=network` and give a
-  justification. The only accepted commands are `curl https://example.org/path`
-  and `curl --head https://example.org/path`. The existing escalation policy
+  justification. Use `curl https://example.org/path`
+  or `curl --head https://example.org/path`. The existing escalation policy
   reviews the command before DNS resolution. Core makes one request in Rust.
   No network capability is granted to an executable. Use a lowercase public
-  domain and a literal path without query strings, fragments or escapes.
+  domain and a literal path without fragments or escapes. For public
+  query parameters put double quotes around the entire URL, for example
+  `curl "https://example.org/items?page=2&limit=10"`. Include a slash
+  after the hostname. Use each of `page`, `per_page`, `limit`, `offset`,
+  `sort`, `order` and `q` at most once. Use nonempty values containing
+  only ASCII letters, digits or characters from `-._~`. The URL is visible in
+  the review and sent as written. Never include secrets.
   Redirects, proxy settings, credentials, custom ports, local destinations,
   input, pipelines and terminals are unavailable. GET returns a successful
   response body up to 5 MiB without compression. HEAD returns the status

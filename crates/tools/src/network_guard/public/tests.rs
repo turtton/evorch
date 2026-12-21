@@ -123,6 +123,29 @@ async fn exactly_one_request_uses_the_reviewed_method_path_and_tls_name() -> Tes
 }
 
 #[tokio::test]
+async fn approved_query_is_sent_once_in_its_original_order_and_case() -> TestResult {
+    const TARGET: &str = "/items?q=Upper_~.1-A&sort=Z&page=2";
+    let server = FixtureServer::start(|path| {
+        assert_eq!(path, TARGET);
+        response_with_status("200 OK", &["Content-Length: 0".into()], b"")
+    })
+    .await?;
+    for (command, method) in [("curl", "GET"), ("curl --head", "HEAD")] {
+        read(
+            &server,
+            &format!(r#"{command} "https://fixture.test{TARGET}""#),
+        )
+        .await
+        .unwrap();
+        let requests = server.captured_requests();
+        assert_eq!(requests.len(), if method == "GET" { 1 } else { 2 });
+        let request = requests.last().unwrap();
+        assert!(request.starts_with(format!("{method} {TARGET} HTTP/1.1\r\n").as_bytes()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn never_follow_a_redirect_or_expose_remote_diagnostics() -> TestResult {
     let server = FixtureServer::start(|_| {
         response_with_status(
@@ -135,7 +158,7 @@ async fn never_follow_a_redirect_or_expose_remote_diagnostics() -> TestResult {
         )
     })
     .await?;
-    let result = read(&server, "curl https://fixture.test/entry")
+    let result = read(&server, r#"curl "https://fixture.test/entry?q=private""#)
         .await
         .unwrap_err();
     assert_eq!(result, Failure::Status(302));

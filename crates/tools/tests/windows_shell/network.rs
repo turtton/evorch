@@ -52,7 +52,11 @@ pub(super) async fn approval_does_not_authorize_a_process(project: &Path) {
         })
     };
     let reviewed = "curl --head https://example.org/metadata";
+    let query = r#"curl "https://example.org/items?q=Public&limit=3""#;
     for bad in [
+        "curl https://example.org/items?q=Public",
+        r#"curl "https://example.org/items?q=1&q=2""#,
+        r#"curl "https://example.org/items?q=Public" & dir"#,
         "cmd.exe",
         "curl https://127.0.0.1/",
         "curl -K file",
@@ -66,13 +70,14 @@ pub(super) async fn approval_does_not_authorize_a_process(project: &Path) {
     let result = shell.execute(call(reviewed, "reject")).await.unwrap();
     assert!(result.is_error && result.content.contains("network fixture refused"));
     assert_eq!(gate.calls.lock().unwrap().as_slice(), &[reviewed]);
-    assert!(
-        shell
-            .execute(call(reviewed, "close admission"))
-            .await
-            .is_err()
+    let result = shell.execute(call(query, "reject")).await.unwrap();
+    assert!(result.is_error && result.content.contains("network fixture refused"));
+    assert_eq!(gate.calls.lock().unwrap().as_slice(), &[reviewed, query]);
+    assert!(shell.execute(call(query, "close admission")).await.is_err());
+    assert_eq!(
+        gate.calls.lock().unwrap().as_slice(),
+        &[reviewed, query, query]
     );
-    assert_eq!(gate.calls.lock().unwrap().as_slice(), &[reviewed, reviewed]);
     ledger.join_workers().await.unwrap();
     assert_eq!(ledger.child_stats().registered, 0);
 }

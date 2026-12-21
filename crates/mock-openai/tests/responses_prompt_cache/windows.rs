@@ -121,7 +121,20 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             "shell",
             [r#"{"command":"type marker.txt"}"#],
         ),
-        ScriptedResponse::text_stream("resp-9", "m", ["Done."]),
+        ScriptedResponse::tool_call(
+            "resp-9",
+            "m",
+            0,
+            "call-9",
+            "shell",
+            [json!({
+                "command": r#"curl "https://example.org/items?page=2&limit=10""#,
+                "sandbox_access": "network",
+                "justification": "read public metadata"
+            })
+            .to_string()],
+        ),
+        ScriptedResponse::text_stream("resp-10", "m", ["Done."]),
     ]);
     let client = OpenAiClient::new(OpenAiConfig {
         base_url: server.base_url(),
@@ -136,7 +149,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         }],
     }];
     let mut previous = 0;
-    for step in 0..9 {
+    for step in 0..10 {
         match step {
             5 => paths.set(vec![extra.clone()]),
             1 | 6 => paths.set(vec![]),
@@ -149,7 +162,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert_eq!(response.usage.cache_read_tokens, previous);
         assert!(response.usage.input_tokens > previous);
         previous = response.usage.input_tokens;
-        if step == 8 {
+        if step == 9 {
             assert_eq!(response.finish_reason, FinishReason::Stop);
             break;
         }
@@ -159,7 +172,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         };
         assert_eq!(name, "shell");
         let result = shell.execute(input.clone()).await.unwrap();
-        assert_eq!(result.is_error, step == 0, "{}", result.content);
+        assert_eq!(result.is_error, matches!(step, 0 | 8), "{}", result.content);
         let expected = if step < 6 { "// old\r\n" } else { "// new\r\n" };
         assert_eq!(
             std::fs::read_to_string(project.join("example.rs")).unwrap(),
@@ -170,6 +183,8 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
                 std::fs::read(project.join("marker.txt")).unwrap(),
                 b"stable-input\r\n"
             );
+        } else if step == 8 {
+            assert!(result.content.contains("no escalation gate configured"));
         } else {
             assert!(
                 result.content.contains("stable-input-new"),
@@ -180,7 +195,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         if step == 5 {
             assert!(result.content.contains("stable-input-extra"));
         }
-        if step >= 1 {
+        if !result.is_error {
             assert!(result.content.contains("stable-input"));
         }
         let tool_result = ContentBlock::ToolResult {
@@ -197,7 +212,17 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         });
     }
     let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 10);
+    assert!(
+        requests[9].body["input"]
+            .to_string()
+            .contains("items?page=2&limit=10")
+    );
+    assert!(
+        requests[9].body["input"]
+            .to_string()
+            .contains("no escalation gate configured")
+    );
     assert!(
         !requests[6].body["input"]
             .to_string()
@@ -221,6 +246,8 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         spec["description"].as_str().unwrap()
     };
     assert!(description("shell").contains("cmd.exe"));
+    assert!(description("shell").contains(r#"curl "https://example.org/items?page=2&limit=10""#));
+    assert!(!description("run_js").contains("items?page=2&limit=10"));
     for name in ["run_js", "shell"] {
         assert!(description(name).contains("thread attachment directory"));
         assert!(description(name).contains("up to eight existing"));
