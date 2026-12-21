@@ -27,6 +27,7 @@ impl Sandbox for Interpreter {
             });
         }
         Ok(WrappedCommand {
+            fds: Default::default(),
             cwd: std::path::Path::new(&self.0)
                 .parent()
                 .map(ToOwned::to_owned),

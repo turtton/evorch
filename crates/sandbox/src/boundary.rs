@@ -9,7 +9,9 @@
 mod mounts;
 mod snapshot;
 mod system;
-pub(crate) use mounts::{BoundaryMount, MountPlan};
+#[cfg(unix)]
+pub(crate) use mounts::BoundaryMount;
+pub(crate) use mounts::MountPlan;
 pub(crate) use snapshot::resolve_root;
 pub use snapshot::{BoundarySnapshot, SnapshotRegion};
 pub(crate) use system::{SYSTEM_ROOTS_ARE_FIXED, platform_system_regions};
@@ -325,8 +327,8 @@ impl SandboxBoundary {
             read_only: Vec::new(),
             thread_read_only: Vec::new(),
             read_write: Vec::new(),
-            cargo_home: tool_home("CARGO_HOME", ".cargo"),
-            rustup_home: tool_home("RUSTUP_HOME", ".rustup"),
+            cargo_home: tool_home("CARGO_HOME", ".cargo").map(|home| declare_tool_home(&home)),
+            rustup_home: tool_home("RUSTUP_HOME", ".rustup").map(|home| declare_tool_home(&home)),
             scratch: None,
             scratch_only_writes: false,
             host_home: canonical_home(std::env::var_os("HOME").as_deref().map(Path::new)),
@@ -403,7 +405,7 @@ impl SandboxBoundary {
 
     #[must_use]
     pub fn cargo_cache(mut self, path: impl Into<PathBuf>) -> Self {
-        self.cargo_home = Some(path.into());
+        self.cargo_home = Some(declare_tool_home(&path.into()));
         self
     }
 
@@ -466,6 +468,87 @@ fn canonical_home(home: Option<&Path>) -> Option<PathBuf> {
     (home.parent().is_some() && home.is_dir()).then_some(home)
 }
 
+#[cfg(unix)]
+/// A tool home as this process first resolved it on the host: the first
+/// declaration of a path resolves it, and every later one, for every boundary,
+/// reuses that result instead of resolving again. A tool home may sit under a
+/// directory the sandbox can write, so a later resolution could follow a link
+/// the command put there.
+fn declare_tool_home(declared: &Path) -> PathBuf {
+    static RESOLVED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+    > = std::sync::LazyLock::new(Default::default);
+    RESOLVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(declared.to_owned())
+        .or_insert_with(|| resolve_declared(declared))
+        .clone()
+}
+
+// Only bubblewrap consumes host mount descriptors. Keep Windows declarations
+// as supplied for file tools. The AppContainer never mounts these caches.
+#[cfg(windows)]
+fn declare_tool_home(declared: &Path) -> PathBuf {
+    declared.to_owned()
+}
+
+/// The identity a resolved tool home is held to: kept from the first time this
+/// process saw it as a directory, and reused for every later plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolHomeAnchor {
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[cfg(unix)]
+/// What a plan may do with the caches below the resolved tool `home`: anchor
+/// them to its kept identity (`Some(Some(_))`), take them as absent while the
+/// home is absent (`Some(None)`), or leave them out (`None`) because the home is
+/// something other than a directory and has no kept identity. A home that no
+/// longer matches its kept identity is caught when the wrap opens it.
+pub(crate) fn tool_home_anchor(home: &Path) -> Option<Option<ToolHomeAnchor>> {
+    use std::os::unix::fs::MetadataExt;
+    static KEPT: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, u64)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let identity = match kept.get(home) {
+        Some(identity) => *identity,
+        None => match std::fs::symlink_metadata(home) {
+            Ok(metadata) if metadata.is_dir() => {
+                let identity = (metadata.dev(), metadata.ino());
+                kept.insert(home.to_owned(), identity);
+                identity
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            _ => return None,
+        },
+    };
+    Some(Some(ToolHomeAnchor {
+        path: home.to_owned(),
+        device: identity.0,
+        inode: identity.1,
+    }))
+}
+
+#[cfg(unix)]
+fn resolve_declared(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            Some(
+                ancestor
+                    .canonicalize()
+                    .ok()?
+                    .join(path.strip_prefix(ancestor).ok()?),
+            )
+        })
+        .unwrap_or_else(|| path.into())
+}
+
 fn tool_home(variable: &str, default: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
         .map(PathBuf::from)
@@ -491,7 +574,7 @@ mod tests {
     fn regions_list_every_mount_by_host_path_in_mount_order() {
         // Given: a boundary with every kind of region.
         let boundary = SandboxBoundary::new(PathBuf::from("/project"))
-            .cargo_cache("/home/u/.cargo")
+            .cargo_cache("/evorch-absent/u/.cargo")
             .read_only("/var/tmp/out")
             .read_write("/srv/rw")
             .with_scratch("/var/tmp/scratch/t-1");
@@ -523,15 +606,15 @@ mod tests {
         }
         for path in [
             "/var/tmp/out",
-            "/home/u/.cargo/registry/src",
-            "/home/u/.cargo/git/checkouts",
-            "/home/u/.cargo/bin",
+            "/evorch-absent/u/.cargo/registry/src",
+            "/evorch-absent/u/.cargo/git/checkouts",
+            "/evorch-absent/u/.cargo/bin",
             "/home/u/.rustup/toolchains",
         ] {
             assert!(read_only.contains(&Path::new(path)), "{path}");
         }
         assert!(!read_only.iter().any(|path| path.starts_with("/tmp/home")));
-        assert!(!read_only.contains(&Path::new("/home/u/.cargo")));
+        assert!(!read_only.contains(&Path::new("/evorch-absent/u/.cargo")));
         assert_eq!(regions.last().unwrap().path, Path::new("/project"));
     }
 

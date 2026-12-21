@@ -26,6 +26,7 @@ impl Sandbox for PowerShell {
         let mut env = environment();
         env.extend(spec.extra_env);
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: spec.program,
             cwd: spec.cwd,
             args: spec.args,

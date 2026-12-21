@@ -524,6 +524,7 @@ async fn a_host_that_rewrites_the_command_cannot_be_pinned() {
             spec: sandbox::CommandSpec,
         ) -> Result<sandbox::WrappedCommand, sandbox::SandboxError> {
             Ok(sandbox::WrappedCommand {
+                fds: Default::default(),
                 program: "bwrap".into(),
                 args: vec![spec.program],
                 cwd: spec.cwd,

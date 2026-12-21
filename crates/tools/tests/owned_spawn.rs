@@ -29,6 +29,7 @@ impl Sandbox for WaitForStop {
             vec!["--hold-shell".into()],
         );
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: program.into(),
             args,
             cwd: None,

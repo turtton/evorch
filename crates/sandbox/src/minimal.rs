@@ -43,7 +43,6 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Where a loader may live: files here are installed by the system or are content-addressed.
 const SYSTEM_DIRECTORIES: [&str; 5] = ["/usr", "/lib", "/lib64", "/bin", "/sbin"];
 const NIX_ROOT: &str = "/nix";
-#[cfg(unix)]
 const NIX_STORE: &str = "/nix/store";
 
 /// See the [module documentation](self).
@@ -200,6 +199,7 @@ impl Sandbox for MinimalSandbox {
             .chain(spec.extra_env.iter().cloned())
             .collect();
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: self.bwrap.to_string_lossy().into_owned(),
             args: self.build_argv(&spec),
             cwd: None,
@@ -220,6 +220,7 @@ fn list_libraries(
     ledger: Option<&SpawnLedger>,
 ) -> Result<Vec<PathBuf>, String> {
     let wrapped = WrappedCommand {
+        fds: Default::default(),
         program: bwrap.to_string_lossy().into_owned(),
         args: discovery_argv(loader, executable),
         cwd: None,
@@ -327,12 +328,6 @@ fn discovery_argv(loader: &Path, executable: &Path) -> Vec<String> {
 /// directory and root-owned, or a Nix store path, and not writable by group or
 /// others along the whole path. Anything else (a loader inside a workspace, say) is
 /// refused before it is executed.
-#[cfg(windows)]
-fn trusted_loader(_: &Path) -> Result<PathBuf, String> {
-    Err("ELF loaders require Unix".into())
-}
-
-#[cfg(unix)]
 fn trusted_loader(interpreter: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
     let resolved = interpreter
@@ -373,7 +368,6 @@ fn trusted_loader(interpreter: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-#[cfg(unix)]
 fn refused(loader: &Path, reason: &str) -> String {
     format!(
         "{} is not a trusted loader ({reason}); refusing to run it to list libraries",
@@ -385,7 +379,7 @@ fn refused(loader: &Path, reason: &str) -> String {
 /// when it exceeds `timeout` or writes more than `cap` bytes, and returns what it
 /// wrote to stdout. A command that ends successfully and stays within both limits
 /// is the only success.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn run_bounded(
     command: WrappedCommand,
     timeout: Duration,
@@ -516,7 +510,7 @@ fn elf_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -639,6 +633,7 @@ mod tests {
 
     fn sh(script: &str) -> WrappedCommand {
         WrappedCommand {
+            fds: Default::default(),
             program: "sh".into(),
             args: vec!["-c".into(), script.into()],
             cwd: None,

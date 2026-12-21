@@ -169,6 +169,7 @@ fn launch_spec(executable: &Path, profile: &Path) -> LaunchSpec {
         argv: vec![bytes(executable), bytes("--cache-dir"), bytes(profile)],
         env,
         cwd: bytes(profile),
+        fds: Vec::new(),
     }
 }
 

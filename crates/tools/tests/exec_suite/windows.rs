@@ -77,6 +77,7 @@ impl Sandbox for Repository {
         assert_eq!(spec.args, ["diff"]);
         assert_eq!(spec.cwd.as_deref(), Some(self.path()));
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: self.git.path().to_str().unwrap().into(),
             args: spec.args,
             env: self.env(),

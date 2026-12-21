@@ -4,12 +4,11 @@
 //! binary とする。このバイナリ内のテストは 1 件のみであり、単一 test fn 内で
 //! main process 側の消費・Direct 経路・bwrap 経路の 3 点を検証する。
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
-use sandbox::{BwrapSandbox, CommandSpec, DirectSandbox, Sandbox, SandboxConfig};
+use sandbox::{CommandSpec, DirectSandbox, Sandbox};
 use serde_json::json;
 use tools::{SearchError, SearchOptions, SearchProvider, SearchResults, Tool, WebSearch};
 
@@ -186,6 +185,15 @@ async fn provider_api_keys_stay_in_main_process_and_out_of_sandbox_child_env() {
         "main process 側には key が存在する"
     );
     assert_eq!(std::env::var("TAVILY_API_KEY").as_deref(), Ok("k"));
+
+    #[cfg(unix)]
+    check_bwrap_environment(&wrapped);
+}
+
+#[cfg(unix)]
+fn check_bwrap_environment(wrapped: &sandbox::WrappedCommand) {
+    use sandbox::{BwrapSandbox, SandboxConfig};
+    use std::path::Path;
 
     // Assert C: bwrap 固有経路への非露出。BwrapSandbox::wrap は merge_environment の
     // 後に HOME の retain / push という bwrap 固有の操作を行うため、Direct 経路だけ

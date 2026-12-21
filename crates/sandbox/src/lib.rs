@@ -3,6 +3,7 @@
 pub mod approval;
 pub mod attachments;
 pub mod boundary;
+#[cfg(unix)]
 pub mod bwrap;
 pub mod composition;
 pub mod config;
@@ -19,6 +20,7 @@ pub mod inference;
 #[cfg(feature = "keychain")]
 pub mod keychain;
 pub mod ledger;
+#[cfg(unix)]
 pub mod minimal;
 pub mod network;
 pub mod owned;
@@ -42,6 +44,7 @@ pub use boundary::{
     AllowedRegions, BoundaryRegion, BoundarySnapshot, LivePaths, PathAccess, RegionIdentity,
     SandboxBoundary, SnapshotRegion, ThreadReadDirectory,
 };
+#[cfg(unix)]
 pub use bwrap::BwrapSandbox;
 pub use composition::production_sandbox;
 pub use config::SandboxConfig;
@@ -51,10 +54,11 @@ pub use credential::{
     open_keychain_only_gated,
 };
 pub use error::{CredentialError, SandboxError};
-pub use exec::{CommandSpec, DirectSandbox, Sandbox, WrappedCommand};
+pub use exec::{CommandSpec, DirectSandbox, InheritedFds, Sandbox, WrappedCommand};
 #[cfg(feature = "keychain")]
 pub use keychain::KeyringCredentialStore;
 pub use ledger::{Admission, ChildId, ChildKind, SpawnError, SpawnLedger};
+#[cfg(unix)]
 pub use minimal::MinimalSandbox;
 pub use network::NetworkPolicy;
 pub use planned::PlannedSandbox;

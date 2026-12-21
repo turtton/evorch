@@ -594,16 +594,18 @@ impl Drop for ScratchRoot {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub(super) struct Scratch {
     path: PathBuf,
     identity: cleanup::Identity,
-    _lease: Option<managed::Lease>,
+    _lease: managed::Lease,
     /// Declared last so the directory outlives the lease and the exact-removal request.
     #[cfg(test)]
     _base: Option<tempfile::TempDir>,
 }
 
+#[cfg(unix)]
 impl Scratch {
     pub(super) fn new() -> io::Result<Self> {
         Self::new_in(&base())
@@ -622,14 +624,14 @@ impl Scratch {
         Ok(Self {
             path,
             identity,
-            _lease: Some(lease),
+            _lease: lease,
             #[cfg(test)]
             _base: None,
         })
     }
 
     /// A scratch under a temporary directory that goes away with it, instead of `/var/tmp`.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn in_temporary_base() -> io::Result<Self> {
         let base = tempfile::tempdir()?;
         let mut scratch = Self::new_in(base.path())?;
@@ -642,10 +644,9 @@ impl Scratch {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Scratch {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        self._lease.take();
         cleanup::service().request_exact(&self.path, self.identity);
     }
 }

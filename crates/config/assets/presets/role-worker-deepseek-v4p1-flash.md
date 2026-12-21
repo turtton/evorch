@@ -1,0 +1,1 @@
+When available, prefer `grep` for text searches, `read` for context around matches, and `shell` for builds, tests, or tasks without a suitable dedicated tool. Stop exploring once you have enough evidence to answer or act. For investigation or advice alone, report your findings without editing.

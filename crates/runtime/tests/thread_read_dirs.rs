@@ -4,6 +4,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +14,9 @@ use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::scratch::ThreadScratch;
 use runtime::{AgentRuntime, RunConfig, RunId, SandboxFactory, WorkspaceMounts};
-use sandbox::{BwrapSandbox, DirectSandbox, SandboxConfig};
+use sandbox::DirectSandbox;
+#[cfg(unix)]
+use sandbox::{BwrapSandbox, SandboxConfig};
 use serde_json::json;
 use support::{ScriptedModel, init_git_repo, recording_factory, text_response, tool_response};
 use tools::ToolExecutor;
@@ -774,6 +777,7 @@ async fn directories_around_or_inside_protected_paths_are_not_mounted() {
     }
 }
 
+#[cfg(unix)]
 fn child(name: &str) -> bool {
     if std::env::var_os("EVORCH_BWRAP_CHILD").is_some() {
         return true;
@@ -800,6 +804,7 @@ fn child(name: &str) -> bool {
     false
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
 fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in_bwrap() {
@@ -1026,6 +1031,7 @@ fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in
     }
 }
 
+#[cfg(unix)]
 async fn bwrap_scenario() {
     let dirs = Dirs::new();
     if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())) {
@@ -1089,6 +1095,7 @@ async fn bwrap_scenario() {
 //        Worker of another thread
 // When: their shells read and write the directory
 // Then: the declaring thread reads it but cannot write, and the other thread cannot see it
+#[cfg(unix)]
 #[test]
 #[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
 fn thread_directories_are_read_only_mounts_in_bwrap() {
@@ -1174,6 +1181,7 @@ async fn a_running_threads_file_reads_reject_symlink_and_inode_replacements() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
 fn a_running_threads_shell_rejects_symlink_and_inode_replacements() {

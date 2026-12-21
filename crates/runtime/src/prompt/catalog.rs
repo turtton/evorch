@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use agents::Role;
 
 use crate::prompt::assembly::{PromptPartKind, SystemPromptInput, assemble_system_prompt_parts};
-use crate::prompt::family::{ModelFamily, classify};
+use crate::prompt::family::{
+    ModelFamily, WORKER_DEEPSEEK_V41_FLASH_PRESET, WORKER_DEEPSEEK_V41_FLASH_SECTION, classify,
+    is_deepseek_v41_flash,
+};
 use crate::prompt::key_triggers::TriggerSource;
 use crate::prompt::model_preset::{
     FrozenBody, InitialPromptSelection, ModelPresetSource, PresetRef, Selection, Table,
@@ -120,6 +123,8 @@ impl SystemPromptCatalog {
     /// ([`SystemPromptCatalogBuilder::role_family_section`]) は `category` が
     /// `None` のときだけ付く。カテゴリ付きの run は overlay が振る舞いを決める
     /// ため、ロールの base binding (カテゴリなし) にだけ適用する。
+    /// Worker のモデル専用補足 (`role-worker-deepseek-v4p1-flash`) だけは例外で、
+    /// カテゴリの有無にかかわらず `RoleFamily` 位置に付く。
     /// モデルチェーンは `model_id` 1 つとして扱う。
     pub fn system_prompt_sections_for(
         &self,
@@ -162,12 +167,17 @@ impl SystemPromptCatalog {
                     })
             })
             .transpose()?;
-        let role_family = self.default_preset(role, category, family);
         let scoped_appendix = category.and_then(|category| {
             self.category_appendices
                 .get(&(role.name().to_lowercase(), category.to_owned()))
         });
         let appendix = scoped_appendix.or_else(|| self.appendices.get(role.name()));
+        let role_family = self.default_preset(role, category, family).or_else(|| {
+            let supplement = self.model_supplement(role, model_id)?;
+            (appendix.and_then(|part| part.preset.as_deref())
+                != Some(WORKER_DEEPSEEK_V41_FLASH_PRESET))
+            .then_some(supplement)
+        });
         let parts = assemble_system_prompt_parts(&SystemPromptInput {
             role,
             category,
@@ -210,6 +220,19 @@ impl SystemPromptCatalog {
         self.role_family_sections.get(&(
             role.name().to_lowercase(),
             family.base_section_key().to_owned(),
+        ))
+    }
+
+    /// The Worker supplement for the confirmed DeepSeek IDs. It is stored under
+    /// its own lookup key, so `default_preset` and its category-less condition
+    /// stay unchanged.
+    fn model_supplement(&self, role: Role, model_id: &str) -> Option<&AppendixPart> {
+        if role != Role::Worker || !is_deepseek_v41_flash(model_id) {
+            return None;
+        }
+        self.role_family_sections.get(&(
+            role.name().to_lowercase(),
+            WORKER_DEEPSEEK_V41_FLASH_SECTION.to_owned(),
         ))
     }
 
@@ -323,10 +346,49 @@ impl SystemPromptCatalog {
                 )));
             }
         }
+        let uses_default = |model: &str, explicit: bool| {
+            role == Role::Worker
+                && !explicit
+                && is_deepseek_v41_flash(model)
+                && families[classify(model).config_key()].preset.is_none()
+        };
+        let explicit_entry =
+            |member: &routing::ChainMember| binding.models[member.entry].preset.is_some();
+        let needs_model_default = common != Some(WORKER_DEEPSEEK_V41_FLASH_PRESET)
+            && (uses_default(
+                &selected.target.model_id,
+                selected.member.as_ref().is_some_and(explicit_entry),
+            ) || selected
+                .members
+                .iter()
+                .any(|member| uses_default(&member.target.model_id, explicit_entry(member))));
+        let model_default = if needs_model_default {
+            self.role_family_sections
+                .get(&(
+                    "worker".to_owned(),
+                    WORKER_DEEPSEEK_V41_FLASH_SECTION.to_owned(),
+                ))
+                .map(|part| {
+                    let name = WORKER_DEEPSEEK_V41_FLASH_PRESET.to_owned();
+                    bodies
+                        .entry(name.clone())
+                        .or_insert_with(|| frozen(&name, &part.text));
+                    Selection {
+                        family: "generic".to_owned(),
+                        preset: Some(PresetRef {
+                            name,
+                            source: ModelPresetSource::Default,
+                        }),
+                    }
+                })
+        } else {
+            None
+        };
         Ok(Table {
             families,
             bodies,
             members: members.into_iter().collect(),
+            model_default,
         })
     }
 }
@@ -395,7 +457,8 @@ impl SystemPromptCatalogBuilder {
 
     /// ロール × ファミリの section を登録する (任意)。
     ///
-    /// `family_key` は [`ModelFamily::base_section_key`] の値 (例: `family-gpt`)。
+    /// `family_key` は [`ModelFamily::base_section_key`] の値 (例: `family-gpt`)、
+    /// またはモデル専用補足の内部キー (`family-deepseek-v4p1-flash`)。
     /// `preset` は解決元 preset 名で、セクションの由来として返る。
     pub fn role_family_section(
         mut self,
@@ -1003,5 +1066,308 @@ mod tests {
             !prompt.contains("SCOPED-APPENDIX"),
             "category None ではスコープの本文は現れないはずです"
         );
+    }
+
+    const WORKER_SUPPLEMENT: &str = "WORKER-DEEPSEEK-SUPPLEMENT";
+
+    fn catalog_with_supplement() -> SystemPromptCatalog {
+        complete_builder()
+            .role_family_section(
+                Role::Worker,
+                crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_SECTION,
+                crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_PRESET,
+                WORKER_SUPPLEMENT,
+            )
+            .model_preset_sources(
+                [
+                    ("entry".into(), "Entry body".into()),
+                    ("family".into(), "Family body".into()),
+                ]
+                .into(),
+                ["entry".into()].into(),
+            )
+            .build()
+            .expect("完全なカタログは構築できるはずです")
+    }
+
+    #[test]
+    fn worker_deepseek_supplement_sits_once_after_the_family_for_every_category() {
+        let catalog = catalog_with_supplement();
+        for category in [None, Some("bug")] {
+            for model in [
+                "deepseek-v4.1-flash",
+                "fireworks/DEEPSEEK-V4.1-FLASH",
+                "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+            ] {
+                let sections = catalog
+                    .system_prompt_sections_for(Role::Worker, category, model)
+                    .unwrap();
+                let kinds: Vec<_> = sections.iter().map(|section| section.kind).collect();
+                let family = kinds
+                    .iter()
+                    .position(|kind| *kind == crate::prompt::PromptPartKind::ModelFamily)
+                    .unwrap();
+                assert_eq!(
+                    kinds[family + 1],
+                    crate::prompt::PromptPartKind::RoleFamily,
+                    "{model} {category:?}"
+                );
+                assert_eq!(sections[family + 1].text, WORKER_SUPPLEMENT);
+                assert_eq!(
+                    sections[family + 1].preset.as_deref(),
+                    Some(crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_PRESET)
+                );
+                let prompt = catalog
+                    .system_prompt_for(Role::Worker, category, model)
+                    .unwrap();
+                assert_eq!(prompt.matches(WORKER_SUPPLEMENT).count(), 1, "{model}");
+                assert!(prompt.contains(&format!("GENERIC-SECTION {SENTINEL}")));
+                assert!(prompt.contains(&format!("WORKER-BASELINE {SENTINEL}")));
+                if category.is_some() {
+                    assert!(prompt.contains(&format!("BUG-OVERLAY {SENTINEL}")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_deepseek_supplement_is_limited_to_the_confirmed_worker_models() {
+        let catalog = catalog_with_supplement();
+        let skipped = [
+            (Role::Reviewer, None, "deepseek-v4.1-flash"),
+            (Role::Orchestrator, None, "deepseek-v4.1-flash"),
+            (Role::Explorer, Some("bug"), "deepseek-v4.1-flash"),
+            (Role::Worker, None, "deepseek-v4-flash"),
+            (Role::Worker, None, "deepseek-v4.1-pro"),
+            (Role::Worker, None, "deepseek"),
+            (Role::Worker, None, "claude-opus-4-1"),
+            (Role::Worker, None, "gpt-6.1-sol"),
+            (Role::Worker, None, "deepseek-v4.1-flash-extra"),
+        ];
+        for (role, category, model) in skipped {
+            let prompt = catalog.system_prompt_for(role, category, model).unwrap();
+            assert!(
+                !prompt.contains(WORKER_SUPPLEMENT),
+                "{} / {category:?} / {model}",
+                role.name()
+            );
+        }
+    }
+
+    #[test]
+    fn worker_deepseek_supplement_yields_to_the_common_appendix_with_the_same_name() {
+        let catalog = complete_builder()
+            .role_family_section(
+                Role::Worker,
+                crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_SECTION,
+                crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_PRESET,
+                WORKER_SUPPLEMENT,
+            )
+            .appendix_preset(
+                Role::Worker,
+                crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_PRESET,
+                "COMMON-APPENDIX-BODY",
+            )
+            .build()
+            .unwrap();
+        let sections = catalog
+            .system_prompt_sections_for(Role::Worker, None, "deepseek-v4.1-flash")
+            .unwrap();
+        assert!(
+            sections
+                .iter()
+                .all(|section| section.kind != crate::prompt::PromptPartKind::RoleFamily)
+        );
+        let prompt = catalog
+            .system_prompt_for(Role::Worker, None, "deepseek-v4.1-flash")
+            .unwrap();
+        assert_eq!(prompt.matches("COMMON-APPENDIX-BODY").count(), 1);
+        assert!(!prompt.contains(WORKER_SUPPLEMENT));
+        let other = catalog
+            .system_prompt_for(Role::Worker, None, "claude-opus-4-1")
+            .unwrap();
+        assert_eq!(other.matches("COMMON-APPENDIX-BODY").count(), 1);
+    }
+
+    fn worker_selection(
+        catalog: &SystemPromptCatalog,
+        binding: config::types::agents::ResolvedAgentBinding,
+        target: &str,
+        chain: &[(&str, usize)],
+    ) -> (
+        crate::InitialPromptSelection,
+        crate::prompt::model_preset::Table,
+    ) {
+        let make = |entry, name: &str, model: &str| routing::ChainMember {
+            entry,
+            route: name.into(),
+            target: routing::ResolvedRoute {
+                profile: "profile".into(),
+                model_id: model.into(),
+                attributes: Default::default(),
+            },
+            reasoning_effort: None,
+        };
+        let members: Vec<_> = chain
+            .iter()
+            .map(|(model, entry)| make(*entry, "main", model))
+            .collect();
+        let member = members
+            .iter()
+            .find(|member| member.target.model_id == target)
+            .cloned();
+        let target_route = members
+            .iter()
+            .find(|member| member.target.model_id == target)
+            .map(|member| member.target.clone())
+            .unwrap_or_else(|| routing::ResolvedRoute {
+                profile: "profile".into(),
+                model_id: target.into(),
+                attributes: Default::default(),
+            });
+        let selected = crate::InitialPromptSelection {
+            target: target_route,
+            member,
+            members,
+            binding,
+        };
+        let table = catalog
+            .freeze_model_presets(Role::Worker, None, &selected)
+            .unwrap();
+        (selected, table)
+    }
+
+    #[test]
+    fn frozen_worker_default_follows_the_effective_target_and_keeps_explicit_precedence() {
+        use crate::prompt::model_preset::ModelPresetSource;
+        let catalog = catalog_with_supplement();
+        let cfg = config::Config::load_standalone_text(
+            r#"
+            [agents.worker]
+            models = [{route = "main", preset = "entry"}, {route = "backup"}]
+            "#,
+        )
+        .unwrap();
+        let binding = cfg.agents.binding_for("worker", None).unwrap();
+        let chain = [
+            ("deepseek-v4.1-flash", 0),
+            ("claude-opus-4-6", 1),
+            ("deepseek-v4p1-flash-1214-ultrafast", 1),
+        ];
+        let (selected, table) =
+            worker_selection(&catalog, binding.clone(), "deepseek-v4.1-flash", &chain);
+        let default = table.model_default.as_ref().unwrap();
+        assert_eq!(default.family, "generic");
+        let preset = default.preset.as_ref().unwrap();
+        assert_eq!(
+            preset.name,
+            crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_PRESET
+        );
+        assert_eq!(preset.source, ModelPresetSource::Default);
+        assert_eq!(table.bodies[&preset.name].text, WORKER_SUPPLEMENT);
+        assert_eq!(table.initial(&selected).preset.unwrap().name, "entry");
+        let backup = selected
+            .members
+            .iter()
+            .find(|member| member.target.model_id == "deepseek-v4p1-flash-1214-ultrafast")
+            .unwrap()
+            .target
+            .member_key();
+        let frozen_choice = table.for_target(&backup, true);
+        assert_eq!(
+            frozen_choice.preset.as_ref().unwrap().name,
+            crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_PRESET
+        );
+        let backup_entry = selected
+            .members
+            .iter()
+            .find(|member| member.target.model_id == "claude-opus-4-6")
+            .unwrap()
+            .target
+            .member_key();
+        assert!(table.for_target(&backup_entry, true).preset.is_none());
+
+        // Target on a non-confirmed model with the confirmed one later in the chain.
+        let selection = crate::InitialPromptSelection {
+            target: selected
+                .members
+                .iter()
+                .find(|member| member.target.model_id == "claude-opus-4-6")
+                .unwrap()
+                .target
+                .clone(),
+            member: selected
+                .members
+                .iter()
+                .find(|member| member.target.model_id == "claude-opus-4-6")
+                .cloned(),
+            members: selected.members.clone(),
+            binding: selected.binding.clone(),
+        };
+        let frozen = catalog
+            .freeze_model_presets(Role::Worker, None, &selection)
+            .unwrap();
+        assert!(frozen.model_default.is_some());
+        assert!(frozen.initial(&selection).preset.is_none());
+
+        // No candidate can use the default: nothing is frozen.
+        let plain = [("claude-opus-4-6", 1)];
+        let (_, table) = worker_selection(&catalog, binding.clone(), "claude-opus-4-6", &plain);
+        assert!(table.model_default.is_none());
+
+        // A family preset takes precedence over the built-in default.
+        let cfg = config::Config::load_standalone_text(
+            r#"
+            [agents.worker]
+            models = [{route = "main"}]
+            family_presets = { generic = "family" }
+            "#,
+        )
+        .unwrap();
+        let binding = cfg.agents.binding_for("worker", None).unwrap();
+        let (_, table) = worker_selection(
+            &catalog,
+            binding,
+            "deepseek-v4.1-flash",
+            &[("deepseek-v4.1-flash", 0)],
+        );
+        assert!(table.model_default.is_none());
+        assert_eq!(
+            table.families["generic"].preset.as_ref().unwrap().name,
+            "family"
+        );
+    }
+
+    #[test]
+    fn frozen_worker_default_yields_to_the_common_appendix_with_the_same_name() {
+        let catalog = complete_builder()
+            .role_family_section(
+                Role::Worker,
+                crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_SECTION,
+                crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_PRESET,
+                WORKER_SUPPLEMENT,
+            )
+            .appendix_preset(
+                Role::Worker,
+                crate::prompt::family::WORKER_DEEPSEEK_V41_FLASH_PRESET,
+                "COMMON-APPENDIX-BODY",
+            )
+            .build()
+            .unwrap();
+        let cfg = config::Config::load_standalone_text(
+            r#"
+            [agents.worker]
+            models = [{route = "main"}]
+            "#,
+        )
+        .unwrap();
+        let binding = cfg.agents.binding_for("worker", None).unwrap();
+        let (_, table) = worker_selection(
+            &catalog,
+            binding,
+            "deepseek-v4.1-flash",
+            &[("deepseek-v4.1-flash", 0)],
+        );
+        assert!(table.model_default.is_none());
     }
 }

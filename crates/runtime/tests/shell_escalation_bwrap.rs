@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 mod support;
 
 use event_bus::EventBus;

@@ -55,6 +55,7 @@ pub(super) fn wrap(spec: CommandSpec, root: Option<&Path>) -> Result<WrappedComm
     args.extend(command.split_ascii_whitespace().skip(1).map(str::to_owned));
     assert!(Path::new(PROGRAM).is_absolute());
     Ok(WrappedCommand {
+        fds: Default::default(),
         program: PROGRAM.into(),
         args,
         cwd: Some(root.to_owned()),

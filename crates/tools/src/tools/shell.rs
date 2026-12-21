@@ -661,6 +661,7 @@ impl Shell {
         } else if let Some((launch, pinned_args)) = pinned {
             // The gate fixed the program, arguments, directory and environment.
             let wrapped = WrappedCommand {
+                fds: Default::default(),
                 program: launch.program,
                 args: pinned_args,
                 cwd: Some(launch.cwd),

@@ -1,6 +1,6 @@
 #![cfg(windows)]
 use sandbox::{
-    BwrapSandbox, CredentialStore, FileCredentialStore, SandboxConfig, ScratchRoot, Secret,
+    CredentialStore, FileCredentialStore, SandboxConfig, ScratchRoot, Secret,
     attachments::{AttachmentRoot, OFlags},
     owned::{OwnedCommand, OwnedSession},
 };
@@ -29,8 +29,7 @@ fn unsupported_isolation_never_launches_a_named_program() {
     }
     assert_eq!(ledger.child_stats().registered, 0);
     ledger.close_fence();
-    assert!(sandbox::platform::detect_owned(config.clone(), &ledger).is_err());
-    assert!(BwrapSandbox::detect_with_program(std::path::Path::new("cmd.exe"), config).is_err());
+    assert!(sandbox::platform::detect_owned(config, &ledger).is_err());
 }
 
 #[tokio::test]
