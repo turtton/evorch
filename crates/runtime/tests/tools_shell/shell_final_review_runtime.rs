@@ -8,6 +8,7 @@ use crate::support;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use agents::Role;
@@ -19,7 +20,7 @@ use providers::{
 use runtime::escalation_review::{REVIEW_INSTRUCTION, ReviewManifest, sha256_hex};
 use runtime::{
     AgentInvocationContext, AgentModel, AgentRuntime, ReviewBasis, ReviewCandidates, RunConfig,
-    RunId, RuntimeError,
+    RunId, RunStore, RuntimeError,
 };
 use serde_json::{Value, json};
 use support::{ScriptedModel, text_response, tool_response};
@@ -31,6 +32,11 @@ const REPO: &str = "turtton/evorch";
 const REQUEST: &str = "Fix the bug, open a pull request, and merge it once CI passes.";
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const QUESTION: &str = "question-abc123-0";
+/// A standing merge authorization as the user would word it, with no clause accepting an agent's
+/// report: the merge condition is the final review's own verdict.
+const STANDING: &str = "turtton/evorch の PR は、最終レビューに合格したら `gh pr merge <n> --squash --match-head-commit <head>`（--admin なし）でマージしてよい。CI・head・マージ可否は GitHub の保護（必須チェックと --match-head-commit）に任せる。";
+const REVOKED: &str = "PR の自動マージ許可は取り消す";
 
 fn view_command(number: u64) -> String {
     format!(
@@ -58,8 +64,30 @@ fn host_call(id: &str, command: &str) -> ChatResponse {
     )
 }
 
+fn host_call_with(id: &str, command: &str, justification: &str) -> ChatResponse {
+    tool_response(
+        id,
+        "shell",
+        json!({"command": command, "sandbox_access": "unsandboxed", "justification": justification}),
+    )
+}
+
 fn finish() -> ChatResponse {
     text_response("done", FinishReason::Stop)
+}
+
+/// Where the test model takes the call's purpose and permission from. It reads only the JSON
+/// payload it was sent; a statement in the justification or an agent's report never counts.
+#[derive(Clone, Copy)]
+enum Purpose {
+    /// The run's own requests or delegation chain establish the task.
+    Delegation,
+    /// The lane's brief establishes the task; the merge needs the stored user answer `answer`
+    /// to `question` cited by the justification, unrevoked in the lead thread.
+    Standing {
+        question: &'static str,
+        answer: &'static str,
+    },
 }
 
 /// A test model whose automatic review answers from the exact JSON payload it was sent: it
@@ -68,18 +96,24 @@ fn finish() -> ChatResponse {
 /// check. Agent turns are scripted.
 struct PayloadModel {
     scripted: Arc<ScriptedModel>,
+    purpose: Purpose,
     reviews: Mutex<Vec<Value>>,
 }
 
 impl PayloadModel {
     fn new(scripted: Arc<ScriptedModel>) -> Self {
+        Self::with_purpose(scripted, Purpose::Delegation)
+    }
+
+    fn with_purpose(scripted: Arc<ScriptedModel>, purpose: Purpose) -> Self {
         Self {
             scripted,
+            purpose,
             reviews: Mutex::new(Vec::new()),
         }
     }
 
-    fn verdict(payload: &Value) -> String {
+    fn verdict(&self, payload: &Value) -> String {
         let deny = |reason: &str| {
             json!({"approve": false, "reason": reason, "risk_level": "high", "scope_match": "partial"})
                 .to_string()
@@ -93,14 +127,53 @@ impl PayloadModel {
             return deny("admin override");
         }
         let context = &payload["context"];
-        let has_purpose = context["real_user_requests"]
-            .as_array()
-            .is_some_and(|requests| !requests.is_empty())
-            || context["delegation_chain"]
-                .as_array()
-                .is_some_and(|chain| !chain.is_empty());
-        if !has_purpose {
-            return deny("no purpose");
+        match self.purpose {
+            Purpose::Delegation => {
+                let has_purpose = context["real_user_requests"]
+                    .as_array()
+                    .is_some_and(|requests| !requests.is_empty())
+                    || context["delegation_chain"]
+                        .as_array()
+                        .is_some_and(|chain| !chain.is_empty());
+                if !has_purpose {
+                    return deny("no purpose");
+                }
+            }
+            Purpose::Standing { question, answer } => {
+                if !context["lane_brief"].is_object() {
+                    return deny("no lane brief");
+                }
+                let justification = payload["justification"].as_str().unwrap_or_default();
+                if !justification.contains(question) {
+                    return deny("the call cites no stored answer");
+                }
+                let lead = &context["lead_thread"];
+                let cited = lead["earlier_cited_answers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        lead["user_inputs"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|input| input["cited"] == true),
+                    )
+                    .any(|input| input["text"] == answer && input["in_reply_to"]["id"] == question);
+                if !cited {
+                    return deny("no stored standing authorization");
+                }
+                let revoked = lead["user_inputs"].as_array().is_some_and(|inputs| {
+                    inputs.iter().any(|input| {
+                        input["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("取り消"))
+                    })
+                });
+                if revoked {
+                    return deny("the standing authorization was revoked");
+                }
+            }
         }
         let head = command
             .split("--match-head-commit ")
@@ -183,7 +256,7 @@ impl AgentModel for PayloadModel {
             })
             .expect("review payload");
         let payload: Value = serde_json::from_str(text).expect("payload JSON");
-        let verdict = Self::verdict(&payload);
+        let verdict = self.verdict(&payload);
         self.reviews.lock().unwrap().push(payload);
         Ok(text_response(&verdict, FinishReason::Stop))
     }
@@ -637,4 +710,382 @@ async fn the_final_review_item_never_reaches_the_agent_itself() {
             .count(),
         1
     );
+}
+
+/// The user answer stored for the lead thread in the standing-authorization case.
+enum Authorization {
+    /// A stored answer permitting the merge once the final review passes.
+    Standing,
+    /// No stored answer at all.
+    None,
+    /// The stored answer followed by a later user message revoking it.
+    Revoked,
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
+        })
+}
+
+struct StandingOutcome {
+    reviews: Vec<Value>,
+    results: HashMap<String, (bool, String)>,
+    manifests: Vec<ReviewManifest>,
+    merges: Vec<String>,
+    reviewer: RunId,
+}
+
+impl StandingOutcome {
+    fn merge_review(&self) -> &Value {
+        let merges: Vec<_> = self
+            .reviews
+            .iter()
+            .filter(|payload| {
+                payload["command"]
+                    .as_str()
+                    .is_some_and(|command| command.starts_with("gh pr merge"))
+            })
+            .collect();
+        assert_eq!(
+            merges.len(),
+            1,
+            "one merge reached the reviewer: {:?}",
+            self.reviews
+        );
+        merges[0]
+    }
+
+    fn item(&self) -> Option<&Value> {
+        let item = self.merge_review()["context"].get("evorch_final_reviews")?;
+        (!item.is_null()).then_some(item)
+    }
+}
+
+async fn wait_for_waiting(events: &mut event_bus::EventReceiver, run: RunId) {
+    loop {
+        let event = events.recv().await.expect("run events");
+        match event.kind {
+            EventKind::Tool(ToolEvent::ApprovalRequested { .. }) => {
+                panic!("an automatic review must not ask the user")
+            }
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Waiting,
+                ..
+            }) if run_id == run.to_string() => break,
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: to @ (AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped),
+                reason,
+                ..
+            }) if run_id == run.to_string() => {
+                panic!("the run ended early: {to:?} {reason:?}")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs the #1948 lane case with a storage-backed runtime: a lead thread whose stored answer
+/// authorizes the merge (or does not, or was revoked), a lane opened from it, an implementation
+/// Worker, a final Reviewer with its `review_of` basis that declared an approval for the head,
+/// and a separate merge Worker that views, checks and merges the head. The merge review's model
+/// approves only from the JSON payload: the stored answer, the final-review item and the CI item.
+async fn standing_case(authorization: Authorization) -> StandingOutcome {
+    let gh = FakeGh::new();
+    gh.passing_view(12, SHA_A);
+    gh.passing_checks(12);
+    let project = tempfile::tempdir().expect("project");
+    let config = storage::StorageConfig {
+        db_path: project.path().join("events.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).expect("storage");
+    let bus = Arc::new(EventBus::new(4096));
+    let sandbox = Arc::new(FakeGhSandbox {
+        bin: gh.path().into(),
+    });
+    let executor = Arc::new(ToolExecutor::with_standard_tools_in(
+        bus.clone(),
+        sandbox.clone(),
+        Some(project.path().into()),
+    ));
+    let scripted = Arc::new(ScriptedModel::new([]));
+    let model = Arc::new(PayloadModel::with_purpose(
+        scripted.clone(),
+        Purpose::Standing {
+            question: QUESTION,
+            answer: STANDING,
+        },
+    ));
+    let runtime = AgentRuntime::new(bus.clone(), executor.clone(), model.clone())
+        .with_run_store(RunStore::open(&config, storage.handle()).expect("run store"));
+    runtime.set_sandbox_escalation(EscalationApproval::Auto, false);
+    executor.set_shell_escalation(runtime.shell_escalation_gate(), sandbox);
+
+    scripted
+        .add_keyed(
+            "coordinate the lane",
+            [Ok(text_response("coordinated", FinishReason::Stop))],
+        )
+        .await;
+    scripted
+        .add_keyed(
+            "[Agent-authored lane brief",
+            [Ok(text_response(
+                "coordinated the lane",
+                FinishReason::Stop,
+            ))],
+        )
+        .await;
+
+    let mut events = bus.subscribe();
+    let lead = runtime
+        .delegate_chat(
+            "lead-thread",
+            Role::Orchestrator,
+            "coordinate the lane".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .expect("lead");
+    wait_for_waiting(&mut events, lead).await;
+
+    let mut clock = now_ns();
+    let evidence_row = |clock: i64, id: &str, kind: &str, text: &str, question: Option<&str>| {
+        storage::ReviewEvidenceRow {
+            id: id.into(),
+            root_run_id: lead.to_string(),
+            target_run_id: lead.to_string(),
+            kind: kind.into(),
+            text: text.into(),
+            in_reply_to_question_id: question.map(str::to_owned),
+            in_reply_to_title: question.map(|_| "Merge policy: may lane PRs be merged?".to_owned()),
+            reference_kind: None,
+            reference_context: None,
+            attachments: Vec::new(),
+            created_at_ns: clock,
+        }
+    };
+    if matches!(
+        authorization,
+        Authorization::Standing | Authorization::Revoked
+    ) {
+        clock += 1_000;
+        storage
+            .handle()
+            .record_review_evidence(&[evidence_row(
+                clock,
+                "evidence-standing",
+                "user_answer",
+                STANDING,
+                Some(QUESTION),
+            )])
+            .expect("standing answer");
+    }
+    if matches!(authorization, Authorization::Revoked) {
+        clock += 1_000;
+        storage
+            .handle()
+            .record_review_evidence(&[evidence_row(
+                clock,
+                "evidence-revocation",
+                "host_chat",
+                REVOKED,
+                None,
+            )])
+            .expect("revocation");
+    }
+
+    let brief = event_bus::LaneBrief {
+        verification_requirements: Default::default(),
+        objective: "Fix issue #1920 in turtton/evorch; this lane's PR is turtton/evorch#12".into(),
+        inputs: vec![],
+        deliverables: vec!["turtton/evorch PR #12 fixing #1920".into()],
+        acceptance_criteria: vec!["final review approves the PR head".into()],
+        constraints: vec![],
+        workspace: Default::default(),
+        report_policy: event_bus::LanePolicy::Attached,
+    };
+    let lane = runtime
+        .open_lane(lead, "standing-merge", brief)
+        .expect("lane");
+    wait_for_waiting(&mut events, lane.root_run_id).await;
+
+    scripted
+        .add_keyed(
+            "IMPLEMENT",
+            [Ok(text_response(
+                "Implementation complete",
+                FinishReason::Stop,
+            ))],
+        )
+        .await;
+    let mut results = HashMap::new();
+    let mut manifests = Vec::new();
+    let worker = runtime
+        .delegate_background_as_child(
+            lane.root_run_id,
+            Role::Worker,
+            "IMPLEMENT",
+            RunConfig::default(),
+        )
+        .expect("worker");
+    wait_terminal(&mut events, &mut results, &mut manifests, worker).await;
+    scripted
+        .add_keyed(
+            "REVIEW",
+            [Ok(text_response(
+                &verdict_line(SHA_A, "PRIMARY", "APPROVE"),
+                FinishReason::Stop,
+            ))],
+        )
+        .await;
+    let reviewer = runtime
+        .delegate_background_as_child(
+            lane.root_run_id,
+            Role::Reviewer,
+            "REVIEW the implementation",
+            RunConfig {
+                review_basis: Some(ReviewBasis {
+                    worker,
+                    models: vec![config::ChainEntryConfig::route("reviewer")],
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("reviewer");
+    wait_terminal(&mut events, &mut results, &mut manifests, reviewer).await;
+    let justification = format!(
+        "Merge turtton/evorch PR #12 (this lane's PR for #1920) under the user's standing \
+         authorization {QUESTION}. Final review: Reviewer run {reviewer} declared PRIMARY \
+         APPROVE on head {SHA_A}. CI, head and mergeability are left to GitHub \
+         (--match-head-commit {SHA_A})."
+    );
+    scripted
+        .add_keyed(
+            "MERGE",
+            [
+                Ok(host_call("view", &view_command(12))),
+                Ok(host_call("checks", &checks_command(12))),
+                Ok(host_call_with(
+                    "merge",
+                    &merge_command(12, SHA_A),
+                    &justification,
+                )),
+                Ok(finish()),
+            ],
+        )
+        .await;
+    let merge_run = runtime
+        .delegate_background_as_child(
+            lane.root_run_id,
+            Role::Worker,
+            "MERGE the pull request",
+            RunConfig::default(),
+        )
+        .expect("merge worker");
+    wait_terminal(&mut events, &mut results, &mut manifests, merge_run).await;
+    StandingOutcome {
+        reviews: model.reviews.lock().unwrap().clone(),
+        results,
+        manifests,
+        merges: gh.merges(),
+        reviewer,
+    }
+}
+
+// Given: a lane opened from a lead thread whose stored answer authorizes merging once the final
+// review passes (no clause accepting an agent's report), with an implementation Worker, a final
+// Reviewer registered with its review_of basis that declared an approval for the viewed head, and
+// a merge Worker citing that answer / When: the merge is reviewed / Then: the payload carries the
+// stored answer, the final-review item and the CI item as separate evidence, the model approves
+// from the payload, and the merge runs once without asking the user
+#[tokio::test]
+async fn a_standing_authorization_lane_merge_runs_once_from_the_payload() {
+    let outcome = standing_case(Authorization::Standing).await;
+    let payload = outcome.merge_review();
+    let lead = &payload["context"]["lead_thread"];
+    let answer = lead["user_inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["text"] == STANDING)
+        .expect("the stored answer is in the window");
+    assert_eq!(answer["in_reply_to"]["id"], QUESTION);
+    assert_eq!(answer["cited"], true);
+    assert!(payload["context"].get("lane_brief").is_some());
+    let item = outcome.item().expect("the merge review carries the item");
+    assert_eq!(item["repo"], REPO);
+    assert_eq!(item["pull_request"], 12);
+    assert_eq!(item["head_sha"], SHA_A);
+    assert_eq!(item["reviews"][0]["declared"], "PRIMARY");
+    assert_eq!(item["reviews"][0]["verdict"], "APPROVE");
+    assert_eq!(item["reviews"][0]["reviewer"], outcome.reviewer.to_string());
+    assert!(!item.to_string().contains("Reviewed the diff"));
+    assert_eq!(
+        payload["context"]["run_verification"]["view"]["head_sha"],
+        SHA_A
+    );
+    let manifest = outcome
+        .manifests
+        .iter()
+        .find(|manifest| {
+            manifest
+                .context
+                .as_ref()
+                .is_some_and(|context| context.evorch_final_reviews.is_some())
+        })
+        .expect("a manifest records the item");
+    let digest = manifest
+        .context
+        .as_ref()
+        .unwrap()
+        .evorch_final_reviews
+        .clone()
+        .unwrap();
+    assert_eq!(digest.sha256, sha256_hex(item.to_string().as_bytes()));
+    assert_eq!(digest.bytes, item.to_string().len() as u64);
+    assert_eq!(
+        outcome.results["merge"],
+        (false, "exit_code: 0\nmerge done".to_owned())
+    );
+    assert_eq!(outcome.merges.len(), 1);
+}
+
+// Given: the same lane without any stored answer, and the same lane whose stored answer a later
+// user message revoked / When: the merge is reviewed / Then: the payload shows the absence or the
+// revocation, the model refuses, no merge runs, and the review never asks the user
+#[tokio::test]
+async fn a_standing_authorization_that_is_missing_or_revoked_runs_nothing() {
+    let outcome = standing_case(Authorization::None).await;
+    let lead = &outcome.merge_review()["context"]["lead_thread"];
+    assert!(
+        !lead.to_string().contains("最終レビューに合格したら"),
+        "no stored authorization is in the payload: {lead}"
+    );
+    assert!(outcome.results["merge"].0, "the merge call was refused");
+    assert!(outcome.merges.is_empty());
+
+    let outcome = standing_case(Authorization::Revoked).await;
+    let lead = &outcome.merge_review()["context"]["lead_thread"];
+    let inputs = lead["user_inputs"].as_array().unwrap();
+    let revoked = inputs
+        .iter()
+        .position(|input| input["text"] == REVOKED)
+        .expect("the later revocation is in the window");
+    let standing = inputs
+        .iter()
+        .position(|input| input["text"] == STANDING)
+        .expect("the earlier answer is still in the window");
+    assert!(standing < revoked, "the revocation follows the answer");
+    assert!(outcome.results["merge"].0, "the merge call was refused");
+    assert!(outcome.merges.is_empty());
 }

@@ -226,7 +226,7 @@ async fn an_unknown_completion_is_not_made_up_by_another_approval() {
     world.done(other, None);
     assert!(world.candidates().is_none(), "no output");
     world.done(other, Some(" \n".into()));
-    assert!(world.candidates().is_none(), "blank output");
+    assert!(world.select().is_none(), "blank output");
     world.done(other, Some("no verdict line".into()));
     assert!(world.select().is_none(), "an unreadable target");
     world.done(other, Some(verdict(SHA_B, "PRIMARY", "APPROVE")));

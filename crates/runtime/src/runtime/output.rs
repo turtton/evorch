@@ -691,9 +691,11 @@ impl AgentRuntime {
             if sources.len() == CANDIDATE_LIMIT {
                 return None;
             }
+            // Only the bounded length is read under the lock; a blank or unreadable output
+            // fails the verdict-line parse after the lock is released.
             let (kind, generation, bytes) = with_output(entry, |_, status, output| {
                 let kind = attachment_kind(entry, status)?;
-                let output = output.filter(|body| !body.trim().is_empty())?;
+                let output = output?;
                 let generation = match status {
                     OutputStatus::Completed => entry.completion_notice.generation,
                     OutputStatus::TurnCompleted => entry

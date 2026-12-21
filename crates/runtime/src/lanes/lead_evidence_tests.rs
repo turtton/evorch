@@ -1052,11 +1052,12 @@ async fn a_later_lead_revocation_is_sent_after_the_cited_standing_answer() {
     );
 }
 
-// Given: a lane with the user's standing merge authorization (no clause accepting an agent's
-// report), an implementation Worker, a final Reviewer registered with its review_of basis that
-// declared an approval for the head, and a separate merge Worker / When: the merge Worker's
-// merge is reviewed citing that answer / Then: the payload carries the stored answer and the
-// harness's final-review item together, and the verdict is the Reviewer's own declaration
+// Given: a lane with the user's standing merge authorization (the report-acceptance wording of
+// the existing compat case), an implementation Worker, a final Reviewer registered with its
+// review_of basis that declared an approval for the head, and a separate merge Worker / When:
+// the merge Worker's merge is reviewed citing that answer / Then: the payload carries the stored
+// answer and the harness's final-review item together, and the verdict is the Reviewer's own
+// declaration
 #[tokio::test]
 async fn a_lane_merge_review_gets_the_standing_answer_and_the_final_review_item_together() {
     let mut request = brief();
