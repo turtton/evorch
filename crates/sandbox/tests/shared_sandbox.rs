@@ -396,6 +396,13 @@ fn cargo_builds_cached_dependency_offline_inside_sandbox() {
     fs::write(workspace.path().join("Cargo.toml"), "[workspace]\n[package]\nname = \"evorch-sandbox-offline-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nserde = \"1\"\n").unwrap();
     fs::create_dir(workspace.path().join("src")).unwrap();
     fs::write(workspace.path().join("src/main.rs"), "fn main() { let _: Option<serde::de::IgnoredAny> = None; println!(\"offline build ok\"); }").unwrap();
+    // The repository's lock pins the serde the host cache holds, which a fresh resolution may
+    // refuse once that version is yanked.
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+        workspace.path().join("Cargo.lock"),
+    )
+    .unwrap();
     let sandbox = platform::detect_at(workspace.path());
     let output = run(sandbox
         .wrap(CommandSpec {
