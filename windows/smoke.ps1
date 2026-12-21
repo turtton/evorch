@@ -104,6 +104,10 @@ try {
     if ($TestHandoff) {
         & $resolver check
         if ($LASTEXITCODE) { throw 'Native resolver controls failed' }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        & $resolver federation $root
+        if ($LASTEXITCODE) { throw 'Native federation relay checks failed' }
+        Write-Host "Local federation and rotation passed in $($timer.ElapsedMilliseconds) ms"
         $other = & $upgradeCore --describe-handoff | ConvertFrom-Json
         $lastIdentity = "sha256:" + (Get-FileHash $upgradeCore).Hash.ToLowerInvariant()
         if ($LASTEXITCODE -or $other.version -ne 3 -or $other.build_identity -ne $lastIdentity -or

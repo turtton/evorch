@@ -7,6 +7,10 @@ fn main() {}
 mod resolver;
 
 #[cfg(windows)]
+mod federation_stdio;
+#[cfg(windows)]
+mod windows_federation;
+#[cfg(windows)]
 mod windows_update;
 
 #[cfg(windows)]
@@ -18,31 +22,31 @@ fn main() {
         time::Duration,
     };
     let args = env::args().skip(1).collect::<Vec<_>>();
-    if args.first().is_some_and(|mode| mode == "prepare") {
+    let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(60),
-                    windows_update::check(
-                        args[1].as_ref(),
-                        args[2].as_ref(),
-                        args[3].parse().unwrap(),
-                    ),
-                )
-                .await
-                .unwrap();
-            });
+    };
+    if args.first().is_some_and(|mode| mode == "prepare") {
+        runtime().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                windows_update::check(args[1].as_ref(), args[2].as_ref(), args[3].parse().unwrap()),
+            )
+            .await
+            .unwrap();
+        });
+        return;
+    }
+    if let [mode, root] = args.as_slice()
+        && mode == "federation"
+    {
+        runtime().block_on(windows_federation::check(root.as_ref()));
         return;
     }
     if args == ["check"] {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(check());
+        runtime().block_on(check());
         return;
     }
     if args == ["sleeper"] {

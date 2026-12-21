@@ -13,6 +13,8 @@ on:
       - crates/config/tests/load_suite/explicit_include.rs
       - crates/config/tests/fixtures/include_parity.toml
       - crates/config/tests/load_suite/eval_overlay.rs
+      - crates/evorch-core/tests/federation_stdio.rs
+      - crates/evorch-core/tests/support/federation_stdio.rs
       - crates/evorch-core/tests/support/windows*.rs
       - crates/**/tests/**windows*
       - crates/**/tests/windows*/**

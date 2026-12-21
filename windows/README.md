@@ -210,6 +210,11 @@ and tests missing workers and verifiers. It verifies that a discard requires con
 that blocked operations stay blocked and that a second cold start preserves
 one discard and its audit record.
 
+When both scripts use `-TestHandoff`, the smoke test also runs the same
+federation checks as Linux through the installed `evorch-core connect-stdio`
+relay. It verifies registration, journal reads, permission refusals, relay
+shutdown and offline instance rotation. This local check needs no cluster.
+
 The packaged JavaScript worker embeds QuickJS compiled to WebAssembly. A separate
 Windows interpreter runs the guest with only standard streams, clocks and
 randomness. The guest receives no filesystem mounts, host environment or
