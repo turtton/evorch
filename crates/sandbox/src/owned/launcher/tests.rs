@@ -3,7 +3,8 @@ use std::{
     os::fd::IntoRawFd as _,
     os::unix::net::UnixStream,
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
+    sync::atomic::AtomicI32,
 };
 
 use super::*;
@@ -48,15 +49,31 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-fn shell(script: &str) -> Command {
-    let mut command = Command::new("/bin/sh");
+fn shell(script: &str) -> OwnedCommand {
+    let mut command = OwnedCommand::new("/bin/sh");
     command
         .args(["-c", script, "sh"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    crate::process::apply_launch_policy(&mut command);
     command
+}
+
+/// Starts `command` through the launcher (with `fault`), without a handshake.
+fn start(mut command: OwnedCommand, fault: Fault) -> (std::process::Child, Pending) {
+    let (mut raw, pending) = prepare_with(&mut command, fault).unwrap();
+    (raw.spawn().unwrap(), pending)
+}
+
+fn no_stop() -> Arc<AtomicBool> {
+    Arc::default()
+}
+
+/// An acknowledged launch of `script`, with nothing registered.
+fn acknowledged(script: &str) -> (std::process::Child, Control) {
+    let (child, pending) = start(shell(script), Fault::None);
+    let (control, ()) = pending.handshake(child.id(), no_stop(), || Ok(())).unwrap();
+    (child, control)
 }
 
 fn first_line(child: &mut std::process::Child) -> String {
@@ -177,7 +194,7 @@ fn cancelling_stops_the_group_and_nothing_else() {
 }
 
 /// A target that would leave `marker` behind if it ever ran.
-fn marking(marker: &Path) -> Command {
+fn marking(marker: &Path) -> OwnedCommand {
     let mut command = shell(r#"echo ran > "$1""#);
     command.arg(marker);
     command
@@ -189,10 +206,12 @@ fn marking(marker: &Path) -> Command {
 fn a_launcher_failure_before_ready_runs_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let marker = temp.path().join("ran");
-    let mut command = marking(&marker);
-    let pending = prepare_with(&mut command, true, Fault::ExitBeforeReady).unwrap();
-    let mut child = command.spawn().unwrap();
-    let error = pending.handshake(child.id(), || Ok(())).unwrap_err();
+    let (mut child, pending) = start(marking(&marker), Fault::ExitBeforeReady);
+    let failed = pending
+        .handshake(child.id(), no_stop(), || Ok(()))
+        .unwrap_err();
+    assert!(failed.registered.is_none());
+    let error = failed.error;
     assert!(error.to_string().contains("before it was ready"), "{error}");
     assert_eq!(child.wait().unwrap().code(), Some(LAUNCHER_FAILED));
     assert!(!marker.exists());
@@ -205,15 +224,13 @@ fn a_launcher_failure_before_ready_runs_nothing() {
 fn a_registration_failure_runs_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let marker = temp.path().join("ran");
-    let mut command = marking(&marker);
-    let pending = prepare(&mut command, true).unwrap();
-    let mut child = command.spawn().unwrap();
-    let error = pending
-        .handshake(child.id(), || -> io::Result<()> {
+    let (mut child, pending) = start(marking(&marker), Fault::None);
+    let failed = pending
+        .handshake(child.id(), no_stop(), || -> io::Result<()> {
             Err(io::Error::other("registration refused"))
         })
         .unwrap_err();
-    assert_eq!(error.to_string(), "registration refused");
+    assert_eq!(failed.error.to_string(), "registration refused");
     assert_eq!(child.wait().unwrap().code(), Some(LAUNCHER_FAILED));
     assert!(!marker.exists());
 }
@@ -222,10 +239,7 @@ fn a_registration_failure_runs_nothing() {
 // of the control channel closes (the owner died) / Then: the launcher kills its whole group.
 #[test]
 fn owner_loss_while_the_target_runs_kills_the_group() {
-    let mut command = shell("tail -f /dev/null & echo $!; wait");
-    let pending = prepare(&mut command, true).unwrap();
-    let mut child = command.spawn().unwrap();
-    let (control, ()) = pending.handshake(child.id(), || Ok(())).unwrap();
+    let (mut child, control) = acknowledged("tail -f /dev/null & echo $!; wait");
     let descendant: i32 = first_line(&mut child).parse().unwrap();
     assert!(control.poll().is_none());
     drop(control);
@@ -238,10 +252,7 @@ fn owner_loss_while_the_target_runs_kills_the_group() {
 // between steps 5 and 6) / Then: the launcher, still holding the group, kills it.
 #[test]
 fn owner_loss_after_the_status_kills_what_is_left() {
-    let mut command = shell("tail -f /dev/null & echo $!; exit 3");
-    let pending = prepare(&mut command, true).unwrap();
-    let mut child = command.spawn().unwrap();
-    let (control, ()) = pending.handshake(child.id(), || Ok(())).unwrap();
+    let (mut child, control) = acknowledged("tail -f /dev/null & echo $!; exit 3");
     let descendant: i32 = first_line(&mut child).parse().unwrap();
     let Outcome::Exited(status) = control.wait_blocking() else {
         panic!("no status");
@@ -261,15 +272,16 @@ fn owner_loss_after_the_status_kills_what_is_left() {
 // owner learns that the launch was lost, without a status.
 #[test]
 fn a_lost_launcher_gives_no_status() {
-    let mut command = shell("echo ready; exec tail -f /dev/null");
-    command.stdin(Stdio::null());
-    let pending = prepare(&mut command, true).unwrap();
-    let mut child = command.spawn().unwrap();
-    let (control, ()) = pending.handshake(child.id(), || Ok(())).unwrap();
+    let (mut child, control) = acknowledged("echo ready; exec tail -f /dev/null");
     assert_eq!(first_line(&mut child), "ready");
     // SAFETY: kills this test's own child, the launcher, and its group.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    assert_eq!(control.wait_blocking(), Outcome::Lost);
+    assert_eq!(
+        control.wait_blocking(),
+        Outcome::Lost {
+            stop_requested: false
+        }
+    );
     child.wait().unwrap();
 }
 
@@ -323,4 +335,148 @@ fn a_launcher_lost_without_a_stop_request_is_unconfirmed() {
     wait_until_gone(&[target]);
     let stats = ledger.child_stats();
     assert_eq!((stats.registered, stats.unconfirmed), (1, 1), "{stats:?}");
+}
+
+// Given: an owner with a `pthread_atfork` child handler that records any fork made by a process
+// that is not this owner's direct child / When: a target runs through the launcher / Then: nothing
+// is recorded: the launcher is an executed image that spawns the target without forking, so no
+// handler of the owner's image runs in the launch path below the owner's own fork.
+#[test]
+fn the_launch_path_runs_no_atfork_handler_below_the_owner_fork() {
+    static OWNER: AtomicI32 = AtomicI32::new(0);
+    static MARKER: OnceLock<std::ffi::CString> = OnceLock::new();
+    extern "C" fn record() {
+        // SAFETY: async-signal-safe calls in a forked child on a static path.
+        unsafe {
+            let Some(marker) = MARKER.get() else { return };
+            if libc::getppid() != OWNER.load(Ordering::Relaxed) {
+                let fd = libc::open(
+                    marker.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                    0o600,
+                );
+                libc::write(fd, b"x".as_ptr().cast(), 1);
+                libc::close(fd);
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("forked");
+    use std::os::unix::ffi::OsStrExt as _;
+    MARKER
+        .set(std::ffi::CString::new(marker.as_os_str().as_bytes()).unwrap())
+        .unwrap();
+    // SAFETY: reads this process's id.
+    OWNER.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+    // SAFETY: registers a handler that only makes async-signal-safe calls.
+    assert_eq!(unsafe { libc::pthread_atfork(None, None, Some(record)) }, 0);
+    let output = OwnedSession::spawn(&mut owned_shell("exit 4"))
+        .unwrap()
+        .output(None)
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert!(
+        !marker.exists(),
+        "a fork below the owner's ran its handlers"
+    );
+}
+
+// Given: a launch registered in a ledger, through a pipe session and through a Tokio child /
+// When: its program does not exist, so the launcher reports the exec error / Then: the launch
+// fails with that error, and the ledger confirms the reap of the launcher instead of leaving the
+// launch unconfirmed.
+#[tokio::test]
+async fn an_exec_failure_is_reaped_and_confirmed_in_the_ledger() {
+    let ledger = crate::SpawnLedger::new();
+    let error = OwnedSession::spawn_owned(
+        Some(&ledger),
+        crate::ChildKind::Other,
+        None,
+        &mut OwnedCommand::new("/nonexistent/program"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    let mut children = ledger.watch_children();
+    let error = ledger
+        .admit()
+        .unwrap()
+        .spawn_owned(
+            crate::ChildKind::Other,
+            None,
+            &mut OwnedCommand::new("/nonexistent/program"),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    children
+        .wait_for(|activity| activity.live == 0)
+        .await
+        .unwrap();
+    let stats = ledger.child_stats();
+    assert_eq!(
+        (stats.registered, stats.reaped, stats.unconfirmed),
+        (2, 2, 0),
+        "{stats:?}"
+    );
+}
+
+// Given: a registered Tokio child whose launcher is killed alone / When: the owner first observes
+// the exit and only then stops and waits for the child (as the MCP transport does) / Then: the
+// loss stays unconfirmed: the later stop request does not turn it into a confirmed stop.
+#[tokio::test]
+async fn a_loss_observed_before_a_stop_stays_unconfirmed() {
+    let ledger = crate::SpawnLedger::new();
+    let mut command = shell("echo $$; exec tail -f /dev/null");
+    let mut child = ledger
+        .admit()
+        .unwrap()
+        .spawn_owned(crate::ChildKind::Other, None, &mut command)
+        .unwrap();
+    let mut line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(
+        &mut tokio::io::BufReader::new(child.take_stdout().unwrap()),
+        &mut line,
+    )
+    .await
+    .unwrap();
+    let target: i32 = line.trim().parse().unwrap();
+    // SAFETY: kills the launcher alone, this test's own child.
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGKILL) };
+    child.exited().await.unwrap();
+    let error = child.kill_and_wait().await.unwrap_err();
+    assert!(error.to_string().contains("unconfirmed"), "{error}");
+    wait_until_gone(&[target]);
+    let stats = ledger.child_stats();
+    assert_eq!((stats.registered, stats.unconfirmed), (1, 1), "{stats:?}");
+}
+
+// Given: a finished pipe session and a finished Tokio child / When: the owner waits again / Then:
+// each repeated wait returns the target's status, not the launcher's.
+#[tokio::test]
+async fn a_repeated_wait_returns_the_forwarded_status() {
+    let mut session = OwnedSession::spawn(&mut owned_shell("exit 5")).unwrap();
+    assert_eq!(session.wait().unwrap().code(), Some(5));
+    assert_eq!(session.wait().unwrap().code(), Some(5));
+    assert_eq!(session.try_wait().unwrap().unwrap().code(), Some(5));
+    let mut child = OwnedChild::spawn(&mut owned_shell("exit 6")).unwrap();
+    assert_eq!(child.wait().await.unwrap().code(), Some(6));
+    assert_eq!(child.wait().await.unwrap().code(), Some(6));
+}
+
+// Given: a control channel on which only part of a status message arrives before the launcher's
+// end closes / When: the owner polls and waits / Then: the launch is lost; the partial message is
+// neither taken for a status nor waited on forever.
+#[test]
+fn a_truncated_status_is_a_loss() {
+    let (owner, mut launcher) = UnixStream::pair().unwrap();
+    owner.set_nonblocking(true).unwrap();
+    let control = Control::new(owner, no_stop());
+    launcher.write_all(&[STATUS, 0]).unwrap();
+    assert_eq!(control.poll(), None);
+    drop(launcher);
+    assert_eq!(
+        control.wait_blocking(),
+        Outcome::Lost {
+            stop_requested: false
+        }
+    );
 }

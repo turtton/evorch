@@ -135,7 +135,12 @@ impl SeatbeltSandbox {
             .into_iter()
             .chain(spec.args)
             .collect();
+        let launcher =
+            crate::owned::launcher::exec_prefix().map_err(|error| SandboxError::Unavailable {
+                detail: error.to_string(),
+            })?;
         profile.check_exec_size(
+            &launcher,
             OsStr::new(SANDBOX_EXEC),
             &command.iter().map(OsString::from).collect::<Vec<_>>(),
             &env.iter()

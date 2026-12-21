@@ -51,6 +51,9 @@ mod raw {
         /// The launcher's control channel, which carries the target's status.
         #[cfg(target_os = "macos")]
         control: crate::owned::launcher::Control,
+        /// The result once the launcher was reaped, for a repeated wait.
+        #[cfg(target_os = "macos")]
+        finished: Option<Result<ExitStatus, String>>,
     }
 
     impl StdioSession {
@@ -66,34 +69,36 @@ mod raw {
             admission: &Admission<'_>,
             kind: ChildKind,
             label: Option<&str>,
-            mut command: std::process::Command,
-            inherit_env: bool,
+            (mut command, launch): (std::process::Command, process::Launch),
         ) -> io::Result<Self> {
-            process::apply_launch_policy(&mut command);
-            #[cfg(target_os = "macos")]
-            let pending = crate::owned::launcher::prepare(&mut command, inherit_env)?;
-            #[cfg(not(target_os = "macos"))]
-            let _ = inherit_env;
             let mut child = command.spawn()?;
             let group = ProcessGroup::new(Some(child.id()));
             #[cfg(target_os = "macos")]
-            let (control, entry) = match pending.handshake(child.id(), || {
+            let (control, entry) = match launch.handshake(child.id(), group.stop_flag(), || {
                 Ok(admission.register_pty_group(kind, label, &group))
             }) {
                 Ok(launched) => launched,
-                Err(error) => {
-                    let _ = group.kill_and_reap(|| child.wait().map(Some));
-                    return Err(error);
+                Err(failed) => {
+                    let reaped = group.kill_and_reap(|| child.wait().map(Some));
+                    if let (Ok(Some(_)), Some(Some(entry))) = (reaped, failed.registered) {
+                        entry.reaped();
+                    }
+                    return Err(failed.error);
                 }
             };
             #[cfg(not(target_os = "macos"))]
-            let entry = admission.register_pty_group(kind, label, &group);
+            let entry = {
+                let () = launch;
+                admission.register_pty_group(kind, label, &group)
+            };
             Ok(Self {
                 child,
                 group,
                 entry,
                 #[cfg(target_os = "macos")]
                 control,
+                #[cfg(target_os = "macos")]
+                finished: None,
             })
         }
 
@@ -144,17 +149,21 @@ mod raw {
             })
         }
 
+        #[cfg(target_os = "macos")]
+        pub(crate) fn wait_for_status(&mut self) -> io::Result<ExitStatus> {
+            if let Some(finished) = &self.finished {
+                return finished.clone().map_err(io::Error::other);
+            }
+            let outcome = self.control.wait_blocking();
+            self.reap_launcher(outcome)
+        }
+
+        #[cfg(not(target_os = "macos"))]
         pub(crate) fn wait_for_status(&mut self) -> io::Result<ExitStatus> {
             let Some(leader) = self.group.leader() else {
                 return self.child.wait();
             };
             self.wait_for_leader(leader)
-        }
-
-        #[cfg(target_os = "macos")]
-        fn wait_for_leader(&mut self, _leader: rustix::process::Pid) -> io::Result<ExitStatus> {
-            let outcome = self.control.wait_blocking();
-            self.reap_launcher(outcome)
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -198,14 +207,19 @@ mod raw {
         }
 
         /// Kills what is left of the group, reaps the launcher and returns the
-        /// target's status (see [`crate::owned::launcher::result`]).
+        /// target's status (see [`crate::owned::launcher::result`]), kept for
+        /// a repeated wait.
         #[cfg(target_os = "macos")]
         fn reap_launcher(
             &mut self,
             outcome: crate::owned::launcher::Outcome,
         ) -> io::Result<ExitStatus> {
-            let stopped = self.group.stop_requested();
-            if outcome == crate::owned::launcher::Outcome::Lost && !stopped {
+            use crate::owned::launcher::Outcome;
+            if outcome
+                == (Outcome::Lost {
+                    stop_requested: false,
+                })
+            {
                 // Reaped below, but the ledger keeps the stop unconfirmed.
                 drop(self.entry.take());
             }
@@ -215,29 +229,37 @@ mod raw {
                 .kill_and_reap(|| child.wait().map(Some))?
                 .ok_or_else(|| io::Error::other("the launcher was not reapable"))?;
             self.note_reaped();
-            crate::owned::launcher::result(outcome, stopped, launcher)
+            let result = crate::owned::launcher::result(outcome, launcher);
+            self.finished = Some(
+                result
+                    .as_ref()
+                    .map(|status| *status)
+                    .map_err(ToString::to_string),
+            );
+            result
         }
 
         /// Polls and reaps an exited child without blocking on a running child.
         ///
         /// The exit is observed first without reaping, so what is left of the
         /// group is killed while the exited child still reserves its id.
+        #[cfg(target_os = "macos")]
+        pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            if let Some(finished) = &self.finished {
+                return finished.clone().map(Some).map_err(io::Error::other);
+            }
+            self.control
+                .poll()
+                .map(|outcome| self.reap_launcher(outcome))
+                .transpose()
+        }
+
+        #[cfg(not(target_os = "macos"))]
         pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
             let Some(leader) = self.group.leader() else {
                 return self.child.try_wait();
             };
             self.try_wait_for_leader(leader)
-        }
-
-        #[cfg(target_os = "macos")]
-        fn try_wait_for_leader(
-            &mut self,
-            _leader: rustix::process::Pid,
-        ) -> io::Result<Option<ExitStatus>> {
-            self.control
-                .poll()
-                .map(|outcome| self.reap_launcher(outcome))
-                .transpose()
         }
 
         #[cfg(not(target_os = "macos"))]

@@ -256,12 +256,9 @@ impl Admission<'_> {
         &self,
         kind: ChildKind,
         label: Option<&str>,
-        command: std::process::Command,
-        inherit_env: bool,
+        command: (std::process::Command, crate::process::Launch),
     ) -> io::Result<GroupChild> {
-        GroupChild::spawn(command, inherit_env, |group| {
-            self.register_pty_group(kind, label, group)
-        })
+        GroupChild::spawn(command, |group| self.register_pty_group(kind, label, group))
     }
 
     /// Register a group started by the private non-Linux owner backend inside

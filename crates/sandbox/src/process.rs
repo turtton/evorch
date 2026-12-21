@@ -55,6 +55,13 @@ pub(crate) fn apply_launch_policy(command: &mut Command) {
     detach_from_terminal(command);
 }
 
+/// What a started command still needs before it may run: on macOS the
+/// launcher's handshake (ADR 0052, step 5), elsewhere nothing.
+#[cfg(target_os = "macos")]
+pub(crate) type Launch = crate::owned::launcher::Pending;
+#[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+pub(crate) type Launch = ();
+
 /// The process group of a child that leads its own session, shared by everything
 /// that may stop it.
 ///
@@ -120,11 +127,11 @@ impl ProcessGroup {
         }
     }
 
-    /// Whether [`kill`](Self::kill) was called on any clone of this group.
+    /// Whether [`kill`](Self::kill) was called on any clone of this group, as
+    /// a flag a launcher's control channel reads when it is lost.
     #[cfg(target_os = "macos")]
-    pub(crate) fn stop_requested(&self) -> bool {
-        self.stop_requested
-            .load(std::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.stop_requested)
     }
 
     /// Send SIGTERM to the whole group while the leader still reserves its id.
@@ -216,42 +223,50 @@ mod legacy {
         /// The launcher's control channel, which carries the target's status.
         #[cfg(target_os = "macos")]
         control: crate::owned::launcher::Control,
+        /// The result once the launcher was reaped, for a repeated wait.
+        #[cfg(target_os = "macos")]
+        finished: Option<Result<ExitStatus, String>>,
     }
 
     impl GroupChild {
-        /// Starts `command` under the launch policy and registers its group
-        /// with `register` before anything is executed (on macOS, before the
-        /// launcher starts the target).
+        /// Starts `command`, which carries the launch policy, and registers its
+        /// group with `register` before anything is executed (on macOS, before
+        /// the launcher starts the target).
         pub(crate) fn spawn(
-            mut command: std::process::Command,
-            inherit_env: bool,
+            (command, launch): (std::process::Command, super::Launch),
             register: impl FnOnce(&ProcessGroup) -> Option<ChildEntry>,
         ) -> io::Result<Self> {
-            super::apply_launch_policy(&mut command);
-            #[cfg(target_os = "macos")]
-            let pending = crate::owned::launcher::prepare(&mut command, inherit_env)?;
-            #[cfg(not(target_os = "macos"))]
-            let _ = inherit_env;
             let child = tokio::process::Command::from(command).spawn()?;
             let group = ProcessGroup::new(child.id());
             #[cfg(target_os = "macos")]
             let (control, entry) =
-                match pending.handshake(child.id().unwrap_or_default(), || Ok(register(&group))) {
+                match launch.handshake(child.id().unwrap_or_default(), group.stop_flag(), || {
+                    Ok(register(&group))
+                }) {
                     Ok(launched) => launched,
-                    Err(error) => {
-                        // The launcher exits on its own; Tokio reaps the dropped child.
+                    Err(failed) => {
                         group.kill_and_release();
-                        return Err(error);
+                        // A registered launch leaves the ledger only once its
+                        // launcher is reaped; otherwise Tokio reaps the dropped child.
+                        if let Some(Some(entry)) = failed.registered {
+                            entry.reap_in_background(child);
+                        }
+                        return Err(failed.error);
                     }
                 };
             #[cfg(not(target_os = "macos"))]
-            let entry = register(&group);
+            let entry = {
+                let () = launch;
+                register(&group)
+            };
             Ok(Self {
                 child: Some(child),
                 group,
                 entry,
                 #[cfg(target_os = "macos")]
                 control,
+                #[cfg(target_os = "macos")]
+                finished: None,
             })
         }
 
@@ -318,15 +333,29 @@ mod legacy {
         /// happens here, before it is reaped.
         #[cfg(target_os = "macos")]
         pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+            use crate::owned::launcher::Outcome;
+            if let Some(finished) = &self.finished {
+                return finished.clone().map_err(io::Error::other);
+            }
             let outcome = self.control.wait().await;
-            let stopped = self.group.stop_requested();
             self.group.kill();
-            if outcome == crate::owned::launcher::Outcome::Lost && !stopped {
+            if outcome
+                == (Outcome::Lost {
+                    stop_requested: false,
+                })
+            {
                 // Reaped, but the ledger keeps the stop unconfirmed.
                 drop(self.entry.take());
             }
             let launcher = self.wait_for_leader().await?;
-            crate::owned::launcher::result(outcome, stopped, launcher)
+            let result = crate::owned::launcher::result(outcome, launcher);
+            self.finished = Some(
+                result
+                    .as_ref()
+                    .map(|status| *status)
+                    .map_err(ToString::to_string),
+            );
+            result
         }
 
         #[cfg(not(target_os = "macos"))]

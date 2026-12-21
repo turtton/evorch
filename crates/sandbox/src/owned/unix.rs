@@ -25,6 +25,22 @@ use std::{
     io,
     process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus},
 };
+/// The command to spawn for `command`, under the launch policy: through the
+/// launcher on macOS, directly elsewhere.
+fn launch_command(
+    command: &mut OwnedCommand,
+) -> io::Result<(std::process::Command, crate::process::Launch)> {
+    #[cfg(target_os = "macos")]
+    {
+        super::launcher::prepare(command)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut raw = command.raw()?;
+        crate::process::apply_launch_policy(&mut raw);
+        Ok((raw, ()))
+    }
+}
 #[derive(Debug)]
 pub struct OwnedChild {
     child: GroupChild,
@@ -41,7 +57,7 @@ impl OwnedChild {
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
         admission
-            .spawn_group(kind, label, command.raw()?, command.inherits_env())
+            .spawn_group(kind, label, launch_command(command)?)
             .map(|child| Self {
                 group: OwnedGroup(child.group().clone()),
                 child,
@@ -94,8 +110,7 @@ impl OwnedSession {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        let inherit_env = command.inherits_env();
-        StdioSession::spawn_command_in(admission, kind, label, command.raw()?, inherit_env).map(
+        StdioSession::spawn_command_in(admission, kind, label, launch_command(command)?).map(
             |session| Self {
                 group: OwnedGroup(session.owned_group().clone()),
                 session,

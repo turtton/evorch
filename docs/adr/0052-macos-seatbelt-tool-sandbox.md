@@ -419,18 +419,33 @@ without review.
   each transition with pipe and PTY launches, including core death during step 2 and between steps 5
   and 6.
 
-  As built (step 5): the launcher is the process the owner forks, running in the pre-exec hook of the
-  standard library's spawn and never returning from it, so there is no separate binary to locate or
-  replace. Between that fork and its exit it makes only async-signal-safe system calls on memory
-  prepared before the fork. It lists its descriptors from the kernel (`PROC_PIDLISTFDS`) and closes
-  all but its standard streams and the control channel, which also releases the owner's spawn. It
-  executes the target itself and reports either that the target was executed or the error of
-  executing it, which the owner returns as the launch error, as a direct spawn would. After the fork
-  it keeps no standard stream, so a reader of the target's output sees end-of-file when the target's
-  side is gone. Besides `SIGPIPE` it ignores the stop signals, so that a group terminate reaches the
-  target and the launcher stays to report how it ended. A launcher lost without a stop request fails
-  the wait and leaves its ledger entry unconfirmed. Every non-PTY launch of the macOS owner adapter
-  goes through it, the probe included.
+  As built (step 5): the launcher is the current executable, executed again. The owner prepares the
+  whole `execve` before it forks: the path of the running executable, a marker argument, the number
+  of the launcher's end of the control channel, then the target's program and arguments, with the
+  target's environment as the launcher's own. In the forked child only the standard library's spawn
+  runs, plus a pre-exec hook that clears close-on-exec on that one descriptor; nothing else runs
+  between that fork and the exec. Every image that links the launch path carries an initializer
+  (`__mod_init_func`) that sees the marker before `main` and becomes the launcher, so there is no
+  second binary to install, sign or locate, and the core, the CLI and the test harnesses all carry
+  the same reviewed code. A separate launcher binary would need all three, for one more file that
+  must match the core. The launcher starts the target with `posix_spawnp` (no `fork`, so no atfork
+  handler of the libraries it links runs), with its signal mask cleared and default dispositions,
+  close-on-exec for every descriptor but the standard streams, and the environment it was executed
+  with, so nothing reads or changes an environment after the owner's fork. It lists its descriptors
+  from the kernel (`PROC_PIDLISTFDS`) and closes all but its standard streams and the control channel,
+  then reports either that the target was executed or the error of executing it, which the owner
+  returns as the launch error, as a direct spawn would. After starting the target it keeps no standard
+  stream, so a reader of the target's output sees end-of-file when the target's side is gone. Besides
+  `SIGPIPE` it ignores the stop signals, so that a group terminate reaches the target and the launcher
+  stays to report how it ended. Every non-PTY launch of the macOS owner adapter goes through it, the
+  probe included, and the size check against `ARG_MAX` counts the launcher's own arguments.
+
+  The owner keeps the ledger entry of a launch until it reaped the launcher, an exec failure included,
+  so an ordinary missing program ends confirmed. A loss of the launcher is latched the first time it
+  is observed, as lost with or without a stop request, so a later stop does not turn it into a
+  confirmed one; a loss without a stop request fails the wait and leaves the entry unconfirmed. A
+  status message cut short by end-of-file is a loss. The forwarded result is kept, so a repeated wait
+  returns it.
 - **Escaped descendants.** A descendant that changes its process group (job control in a shell, or
   `setsid`) leaves the group the owner kills, and keeps the sandbox's permissions after the run ends.
   Confirming that the group stopped does not prove it is gone. ADR 0033 restores a scratch at the same
@@ -564,7 +579,8 @@ unavailable until step 8.
    the launcher, and the PTY transitions of the lifetime tests, in step 6.
 6. **PTY** confinement and the terminal tests.
 7. **HOME, TMPDIR and caches**: link projections, the overlay rejection, platform-aware model text,
-   PATH and workload tests.
+   PATH and workload tests, and the fresh scratch path and inodes for each ownership generation
+   (see Escaped descendants) with its escaped-descendant test. This must exist before step 8.
 4a. **macOS CI job** (owner decision): the hosted macOS runner job, added together with step 4 so that
    every later step runs on it.
 8. **Enable production on macOS**: the shared suite's isolated assertions, browser upload staging, the
