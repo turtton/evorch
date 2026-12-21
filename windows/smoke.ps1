@@ -1,5 +1,5 @@
 # Exercise the installed layout without accessing the runner's real projects or models.
-param([Parameter(Mandatory)][string]$BuildDir, [switch]$VerifyDatabase, [switch]$TestHandoff)
+param([Parameter(Mandatory)][string]$BuildDir, [switch]$VerifyDatabase, [switch]$TestHandoff, [switch]$TestWeb)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:LOCALAPPDATA ("evorch-test-" + [guid]::NewGuid())
 $bin = New-Item -ItemType Directory -Path "$root/bin" -Force
@@ -110,6 +110,9 @@ try {
             $lastIdentity -eq $identity -or $other.tool_catalog -ne $description.tool_catalog) {
             throw 'Expected a separately linked Core with identical tool schemas'
         }
+    }
+    if ($TestWeb) {
+        & "$PSScriptRoot/web-smoke.ps1" -Bin $bin.FullName -Root $root -Dist $env:EVORCH_WEB_DIST
     }
     # Recovery commands are connect-only, even for a fresh configuration.
     & "$bin/evorch.exe" core graphs list --user-config "$root/config"

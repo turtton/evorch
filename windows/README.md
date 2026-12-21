@@ -224,6 +224,34 @@ Keep matching versions together. Windows rejects runtime worker overrides.
 A plain Cargo build without those digests leaves `run_js`, `git_diff` and replay measurement
 unavailable.
 
+## Browser access to the workbench
+
+The Windows workflow embeds the same WebAssembly workbench as the Linux
+distribution in `evorch-core.exe`. Web access is off by default. From
+the desktop settings menu, choose **Features → Web access**, enable it
+and save. Use the local address shown there (by default
+`http://127.0.0.1:7878/`). The browser uses the running Core and its
+existing web permissions. No separate web server or CEF installation is
+required.
+
+A local Cargo build can omit the web files. To include them without WSL,
+extract the trusted `windows-web-ui-dist` artifact from the Windows workflow
+for the same revision to a new directory. Use that directory before the
+build above and keep it set through testing.
+
+```powershell
+$env:EVORCH_WEB_DIST = (Resolve-Path '.\web-ui-dist').Path
+.\windows\build.ps1 -TestWorker -TestRecovery
+.\windows\smoke.ps1 target/debug -TestWeb
+.\target\debug\evorch-core.exe --print-web-ui-digest
+```
+
+The digest should match `dist-manifest.json`. A result of `none` means
+the Core has no embedded web files. The smoke check uses its own temporary
+loopback listener and configuration, then stops the test Core.
+The installed workbench needs only the packaged binaries and search
+folder. The extracted web files are build inputs.
+
 ## Offline HTML preview
 
 Use the optional `evorch-windows-x64-renderer` archive from the **Windows

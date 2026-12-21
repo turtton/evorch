@@ -62,6 +62,9 @@ on:
       - crates/runtime/tests/support/fake_gh.rs
       - .gitattributes
       - crates/gui/assets/**
+      - crates/gui/web/**
+      - scripts/build-web-ui.sh
+      - .github/actions/apt-install/**
       - vendor/egui*/**
       - windows/**
       - Cargo.toml
@@ -292,12 +295,12 @@ jobs:
           Write-Host "Offline and replay checks including build took $($timer.ElapsedMilliseconds) ms"
   guest:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Build the isolated QuickJS guest
         run: |
-          rustup target add wasm32-wasip1
+          rustup target add wasm32-wasip1 wasm32-unknown-unknown
           curl --fail --location --retry 3 --output wasi.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-24/wasi-sdk-24.0-x86_64-linux.tar.gz
           echo 'c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5  wasi.tar.gz' | sha256sum -c -
           tar -xf wasi.tar.gz -C "$RUNNER_TEMP"
@@ -309,6 +312,30 @@ jobs:
           path: target/wasm32-wasip1/release/evorch-js-worker.wasm
           if-no-files-found: error
           retention-days: 1
+      # Use the Linux product's web build. The CLI must match Cargo.lock.
+      - uses: ./.github/actions/apt-install
+        with:
+          packages: binaryen brotli
+      - id: bindgen
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          with open("Cargo.lock", "rb") as lock:
+              version, = (p["version"] for p in tomllib.load(lock)["package"] if p["name"] == "wasm-bindgen")
+          print(f"version={version}")
+          PY
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - name: Build the shared browser workbench
+        run: scripts/build-web-ui.sh "$RUNNER_TEMP/web-ui-dist"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-web-ui-dist
+          path: ${{ runner.temp }}/web-ui-dist
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
   windows:
     needs: guest
     runs-on: windows-latest
@@ -321,6 +348,20 @@ jobs:
         with:
           name: windows-js-guest
           path: target/wasm32-wasip1/release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-web-ui-dist
+          path: ${{ runner.temp }}/web-ui-dist
+      - name: Use the same embedded workbench for every desktop build
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'web-ui-dist'
+          foreach ($name in 'index.html', 'dist-manifest.json') {
+            if (!(Test-Path -LiteralPath (Join-Path $dist $name) -PathType Leaf)) {
+              throw "Missing web UI file $name"
+            }
+          }
+          "EVORCH_WEB_DIST=$dist" >> $env:GITHUB_ENV
       - name: Build desktop binaries and test the JS worker and recovery operations
         id: desktop
         shell: pwsh
@@ -329,7 +370,7 @@ jobs:
         if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
         timeout-minutes: 4
         shell: pwsh
-        run: ./windows/smoke.ps1 "target/$env:PROFILE" -VerifyDatabase -TestHandoff
+        run: ./windows/smoke.ps1 "target/$env:PROFILE" -VerifyDatabase -TestHandoff -TestWeb
       # Reuse desktop dependencies. New workbench tests run automatically
       # without inheriting the host suite's --include-ignored.
       - name: Run the complete egui workbench library suite
