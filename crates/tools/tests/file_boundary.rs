@@ -6,7 +6,16 @@ use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
 #[cfg(windows)]
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[path = "../../test-support/src/process_state.rs"]
+mod process_state;
+#[cfg(windows)]
+#[path = "support/windows_shell.rs"]
+mod windows_shell;
 
 use event_bus::{EventBus, EventKind};
 use sandbox::{DirectSandbox, LivePaths, PathAccess, SandboxBoundary};
@@ -106,12 +115,14 @@ fn executor(layout: &Layout) -> (Arc<ToolExecutor>, Arc<EventBus>) {
 #[derive(Default)]
 struct RecordingGate {
     approve: bool,
+    shell_reviews: AtomicUsize,
     requests: Mutex<Vec<FileAccessRequest>>,
 }
 
 #[async_trait::async_trait]
 impl ShellEscalationGate for RecordingGate {
     async fn decide(&self, _: &ToolExecutionContext, _: &str, _: &str) -> EscalationDecision {
+        self.shell_reviews.fetch_add(1, Ordering::Relaxed);
         EscalationDecision::Deny {
             reason: "shell is not under test".into(),
         }
@@ -1755,9 +1766,16 @@ async fn a_search_only_ancestor_does_not_block_a_known_file() {
 /// The boundary of a Planner confined to its scratch: the project root (read-only), one
 /// allowed directory (`readonly`, read-only), the Cargo cache and the scratch.
 fn confined_executor(layout: &Layout, gate: Option<&Arc<RecordingGate>>) -> ToolExecutor {
+    process_state::directory("evorch-confined-test-", |state| {
+        tools::set_shell_job_handle_dir(state.join("handles")).unwrap();
+    });
+    #[cfg(unix)]
+    let local = DirectSandbox::new_unchecked();
+    #[cfg(windows)]
+    let local = windows_shell::PowerShell;
     let executor = ToolExecutor::with_standard_tools_in(
         Arc::new(EventBus::new(256)),
-        Arc::new(DirectSandbox::new_unchecked()),
+        Arc::new(local),
         Some(layout.project.clone()),
     );
     let boundary = SandboxBoundary::new(layout.project.clone())
@@ -1968,6 +1986,7 @@ async fn a_confined_run_refuses_every_escalation_without_a_review() {
         gate.requests.lock().unwrap().is_empty(),
         "no review was requested"
     );
+    assert_eq!(gate.shell_reviews.load(Ordering::Relaxed), 0);
     assert!(!marker.exists(), "nothing ran outside the sandbox");
     assert!(!layout.outside.join("w.txt").exists());
     assert!(!layout.scratch.join("w.txt").exists());
@@ -1992,4 +2011,7 @@ async fn a_confined_run_refuses_every_escalation_without_a_review() {
         .unwrap();
     assert!(!shell.is_error, "{}", shell.content);
     assert!(marker.exists(), "an isolated shell call still runs");
+    #[cfg(windows)]
+    assert_eq!(std::fs::read(&marker).unwrap(), b"ok");
+    assert_eq!(gate.shell_reviews.load(Ordering::Relaxed), 0);
 }
