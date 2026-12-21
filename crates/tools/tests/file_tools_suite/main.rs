@@ -11,6 +11,8 @@ mod edit_aliases;
 mod edit_tool;
 mod file_touch_observer;
 mod grep_tool;
+// This fixture starts a POSIX sh wrapper and observes its process group.
+#[cfg(unix)]
 mod post_edit;
 mod post_edit_executor;
 mod read_aliases;

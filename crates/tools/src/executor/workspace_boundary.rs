@@ -145,9 +145,17 @@ impl ToolExecutor {
         for path in &paths {
             // Avoid resolving a missing path through lexical parent traversal.
             // Absolute paths are supported only within the frozen workspace.
+            let inside = path.starts_with(root);
+            // On Windows a canonical workspace has a verbatim prefix even
+            // when the caller supplied a DOS path. Compare local spelling
+            // only here. Every resolution and handle check still follows.
+            #[cfg(windows)]
+            let inside = inside
+                || (is_file_tool(name)
+                    && sandbox::windows::local_relative_path(path, root).is_some());
             if !path.is_absolute()
                 || path.components().any(|part| part == Component::ParentDir)
-                || !path.starts_with(root)
+                || !inside
                 || !existing_ancestor_is_inside(path, root)?
                 || (is_file_tool(name)
                     && !canonical_entry_location(path).is_some_and(|entry| entry.starts_with(root)))

@@ -38,7 +38,10 @@ fn local(path: &Path) -> Option<(u8, &Path)> {
     Some((drive, rest))
 }
 
-pub(super) fn below<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+/// Compare exact components across DOS and verbatim local drive spellings.
+/// This lexical check confers no authority. Callers still have to verify
+/// the directory and opened object identities before using the result.
+pub fn below<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
     let (drive, tail) = local(path)?;
     let (volume, base) = local(root)?;
     if drive != volume {

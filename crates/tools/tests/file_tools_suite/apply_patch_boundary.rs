@@ -473,21 +473,24 @@ async fn parent_dir_components_are_refused_by_the_boundary() {
     let layout = layout();
     let (executor, _) = executor(&layout, &layout.project);
     let name = layout.project.file_name().unwrap().to_string_lossy();
+    // A Windows verbatim join would consume ".." even in the assertion.
+    #[cfg(windows)]
+    let reported = |path: &str| PathBuf::from(path);
+    #[cfg(unix)]
+    let reported = |path: &str| layout.project.join(path);
+    let absolute = format!("{}/../{name}/inside.txt", layout.project.display());
     for (body, path) in [
         (
             "*** Add File: ../escape.txt\n+x".to_owned(),
-            layout.project.join("../escape.txt"),
+            reported("../escape.txt"),
         ),
         (
             format!("*** Add File: ../{name}/inside-again.txt\n+x"),
-            layout.project.join(format!("../{name}/inside-again.txt")),
+            reported(&format!("../{name}/inside-again.txt")),
         ),
         (
-            format!(
-                "*** Update File: {}/../{name}/inside.txt\n@@\n-project\n+x",
-                layout.project.display()
-            ),
-            layout.project.join(format!("../{name}/inside.txt")),
+            format!("*** Update File: {absolute}\n@@\n-project\n+x"),
+            PathBuf::from(absolute),
         ),
     ] {
         assert_denied(&layout, &executor, &body, &path).await;

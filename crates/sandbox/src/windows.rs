@@ -14,6 +14,7 @@ use windows_security::{identity, overlap, relative};
 mod directory;
 mod owner;
 pub(crate) mod verifier;
+pub use directory::below as local_relative_path;
 pub(crate) use owner::Unconfirmed;
 pub use owner::{Child, EditOutcome, issue_cli, restart_resolver};
 

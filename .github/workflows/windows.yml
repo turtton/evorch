@@ -20,6 +20,8 @@ on:
       - crates/tools/tests/mcp_approval.rs
       - crates/tools/tests/mcp_approval/**
       - crates/tools/tests/mcp_suite/**
+      - crates/tools/tests/file_tools_suite/**
+      - crates/tools/tests/support/mcp_registry.rs
       - crates/tools/tests/mcp_stdio.rs
       - crates/tools/tests/mcp_stdio/**
       - crates/mock-openai/tests/responses_prompt_cache.rs
@@ -88,7 +90,19 @@ jobs:
         shell: pwsh
         run: .\windows\qualify-video.ps1
       - if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite
+        shell: pwsh
+        run: |
+          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite | Tee-Object -Variable cases
+          if ($LASTEXITCODE) { throw 'Tool integration tests failed' }
+          foreach ($case in @(
+            'write_creates_then_replaces_entire_file_byte_exactly',
+            'edit_noop_reports_that_no_bytes_changed_without_rewriting_the_file',
+            'patches_inside_the_boundary_are_applied',
+            'grep_skips_windows_junctions',
+            'grep_refuses_multiply_linked_files_by_name_and_in_a_walk'
+          )) {
+            if (!($cases -match "$case .* ok")) { throw "Missing file tool test $case" }
+          }
       - name: Test shell completion, waits and portable output handling
         shell: pwsh
         run: |

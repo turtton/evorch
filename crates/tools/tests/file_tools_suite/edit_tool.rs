@@ -1,5 +1,6 @@
 //! 部分置換と、新規作成・全文書き込みの誤用を検証する。
 
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 use serde_json::json;
@@ -251,7 +252,11 @@ async fn edit_noop_reports_that_no_bytes_changed_without_rewriting_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("same.txt");
     std::fs::write(&path, "same\nother\n").unwrap();
-    let inode = std::fs::metadata(&path).unwrap().ino();
+    #[cfg(unix)]
+    let identity = || std::fs::metadata(&path).unwrap().ino();
+    #[cfg(windows)]
+    let identity = || windows_security::identity(&std::fs::File::open(&path).unwrap()).unwrap();
+    let original = identity();
     for args in [
         json!({"path": path, "old_string": "same", "new_string": "same"}),
         json!({"path": path, "edits": [
@@ -262,7 +267,7 @@ async fn edit_noop_reports_that_no_bytes_changed_without_rewriting_the_file() {
         let result = Edit.execute(args).await.unwrap();
         assert_eq!(result.content, format!("No changes to {}", path.display()));
         // A rewrite would replace the file through a rename.
-        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(identity(), original);
     }
     // A no-op still has to identify one location.
     std::fs::write(&path, "same same\n").unwrap();
