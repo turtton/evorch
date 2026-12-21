@@ -448,8 +448,9 @@ fn portable_fixture(args: &[String]) {
         return;
     }
     let (slot, expected): (&str, &[u8]) = match args.first().map(String::as_str) {
-        Some("pass" | "reject") => ("tool-1", b"the other selected bytes"),
-        Some("accept") => ("tool-2", b"only the selected bytes"),
+        Some("text" | "pass" | "reject") => ("tool-1", b"the other selected bytes"),
+        Some("accept" | "after-filter") => ("tool-2", b"only the selected bytes"),
+        Some("last") => ("tool-3", b"the other selected bytes"),
         _ => ("tool", b"only the selected bytes"),
     };
     assert!(exe.ends_with(format!("workspace/{slot}/check.exe")));
@@ -470,6 +471,27 @@ fn portable_fixture(args: &[String]) {
     assert!(std::fs::File::create_new("created").is_err());
     let scratch = std::path::PathBuf::from(std::env::var_os("EVORCH_SCRATCH").unwrap());
     std::fs::write(scratch.join(slot), b"scratch").unwrap();
+    if args == ["text"] || args == ["after-filter"] || args == ["last"] {
+        let mut text = String::new();
+        std::io::stdin()
+            .take(4096)
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(
+            text.trim_end(),
+            if args == ["last"] {
+                "mixed-ok"
+            } else {
+                "original"
+            }
+        );
+        println!("mixed-ok");
+        return;
+    }
+    if args == ["start"] {
+        println!("original");
+        return;
+    }
     // More than one pipe buffer, including invalid UTF-8 and embedded NULs.
     let bytes = || [0, 255, b'|', b'\r', b'\n'].repeat(32 * 1024);
     if args == ["emit"] || args == ["fail"] {

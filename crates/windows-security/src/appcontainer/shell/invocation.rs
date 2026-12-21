@@ -121,90 +121,23 @@ impl Invocation {
         {
             return Err(invalid());
         }
-        let (name, rest) = split_name(text);
-        if name.eq_ignore_ascii_case("argv") {
-            if !shell {
-                return Err(invalid());
-            }
-            return Self::direct_pipeline(rest);
-        }
-        if text
-            .get(..4)
-            .is_some_and(|part| part.eq_ignore_ascii_case("argv"))
-            && text[4..].starts_with(['[', '"', '&', '|', '<', '>'])
-        {
-            return Err(invalid());
-        }
-        let (producer, consumers) = split_pipeline(text)?;
-        if consumers.is_empty() {
-            return Ok(Self {
-                first: Command::parse(script, false)?,
-                tail: Vec::new(),
-                edit_data: false,
-                cargo_offline: false,
-            });
-        }
-        let producer = producer.trim_matches([' ', '\t']);
-        let first = Command::parse(producer.to_owned(), false)?;
-        if matches!(first.0, Kind::Git(..)) {
-            return Err(invalid());
-        }
-        if matches!(first.0, Kind::Script(_)) {
-            let (name, args) = split_name(producer);
-            if !["echo", "type", "dir"]
-                .iter()
-                .any(|word| name.eq_ignore_ascii_case(word))
-            {
-                return Err(invalid());
-            }
-            literal_arguments(args)?;
-        }
-        Self::pipeline(first, Vec::new(), consumers)
-    }
-
-    fn direct_pipeline(rest: &str) -> io::Result<Self> {
-        let (first, mut suffix) = Command::direct(rest)?;
+        let (first, mut suffix) = Command::stage(&script, shell, false)?;
         let mut tail = Vec::new();
         while !suffix.is_empty() {
             if tail.len() + 1 >= crate::job::JobSession::MAX_PIPELINE_STAGES {
                 return Err(invalid());
             }
-            let text = suffix
-                .strip_prefix('|')
-                .ok_or_else(invalid)?
-                .trim_start_matches([' ', '\t']);
-            let (name, args) = split_name(text);
-            if !name.eq_ignore_ascii_case("argv") {
-                // Only the ordinary filters can follow a filter. The rest
-                // of this suffix is outside all of the JSON arrays.
-                if text.contains("||") {
-                    return Err(invalid());
-                }
-                let (filter, mut more) = split_pipeline(text)?;
-                more.insert(0, filter.trim_matches([' ', '\t']));
-                return Self::pipeline(first, tail, more);
-            }
-            // The first command determines the snapshot's execution and
-            // write permissions. Never mix aliases with project images.
-            if !matches!(first.0, Kind::Portable { .. }) {
-                return Err(invalid());
-            }
-            let (consumer, remaining) = Command::direct(args)?;
-            if !matches!(consumer.0, Kind::Portable { .. }) {
+            let next = suffix.strip_prefix('|').ok_or_else(invalid)?;
+            let (consumer, rest) = Command::stage(next, shell, true)?;
+            // A project executable needs a different snapshot grant.
+            // Never make executable project files visible to an alias.
+            if matches!(consumer.0, Kind::Portable { .. })
+                && matches!(first.0, Kind::WorkspaceExecutable { .. })
+            {
                 return Err(invalid());
             }
             tail.push(consumer);
-            suffix = remaining;
-        }
-        Self::pipeline(first, tail, Vec::new())
-    }
-
-    fn pipeline(first: Command, mut tail: Vec<Command>, consumers: Vec<&str>) -> io::Result<Self> {
-        if tail.len() + consumers.len() >= crate::job::JobSession::MAX_PIPELINE_STAGES {
-            return Err(invalid());
-        }
-        for consumer in consumers {
-            tail.push(Command::consumer(consumer)?);
+            suffix = rest;
         }
         Ok(Self {
             first,
@@ -335,10 +268,11 @@ impl Invocation {
     /// supplies this only for a writable project shell. Typed helpers and
     /// the repository view never receive the data-file grant.
     pub fn allow_project_edits(&mut self) {
-        self.edit_data = matches!(
-            self.first.0,
-            Kind::Script(_) | Kind::WorkspaceExecutable { .. }
-        );
+        self.edit_data = !self.data_only()
+            && matches!(
+                self.first.0,
+                Kind::Script(_) | Kind::WorkspaceExecutable { .. }
+            );
     }
 
     fn uses_search(&self) -> bool {
@@ -349,7 +283,10 @@ impl Invocation {
 
     // Never grant execution on project files merely to check them.
     fn data_only(&self) -> bool {
-        matches!(self.first.0, Kind::Verifier(_) | Kind::Portable { .. })
+        matches!(self.first.0, Kind::Verifier(_))
+            || std::iter::once(&self.first)
+                .chain(&self.tail)
+                .any(|item| matches!(item.0, Kind::Portable { .. }))
     }
 
     /// Typed project checks use ordinary pipes, never a terminal.
@@ -522,15 +459,11 @@ fn split_name(text: &str) -> (&str, &str) {
     text.split_at(text.find([' ', '\t']).unwrap_or(text.len()))
 }
 
-/// Split only unquoted pipe operators. A standalone command retains
-/// its original spelling, including escapes and conditional OR.
-fn split_pipeline(text: &str) -> io::Result<(&str, Vec<&str>)> {
-    use crate::job::JobSession;
+/// Stop at the next unquoted pipe in an ordinary command. Never scan
+/// past it because the next stage may have its own JSON quoting rules.
+fn ordinary_stage(text: &str, consumer: bool) -> io::Result<(&str, &str)> {
     let mut chars = text.char_indices().peekable();
     let mut quoted = false;
-    let mut first = None;
-    let mut tail = Vec::new();
-    let mut start = 0;
     while let Some((index, ch)) = chars.next() {
         match ch {
             '"' => quoted = !quoted,
@@ -541,36 +474,73 @@ fn split_pipeline(text: &str) -> io::Result<(&str, Vec<&str>)> {
                 if chars.next_if(|(_, next)| *next == '|').is_some() {
                     continue;
                 }
-                let part = text[start..index].trim_matches([' ', '\t']);
-                if part.is_empty() {
+                let (stage, suffix) = text.split_at(index);
+                if stage.contains("||") {
                     return Err(invalid());
                 }
-                if first.is_none() {
-                    first = Some(part);
-                } else {
-                    // Leave room for both the producer and the final stage.
-                    if tail.len() + 2 >= JobSession::MAX_PIPELINE_STAGES {
-                        return Err(invalid());
-                    }
-                    tail.push(part);
-                }
-                start = index + 1;
+                return Ok((stage.trim_matches([' ', '\t']), suffix));
             }
             _ => (),
         }
     }
-    let Some(first) = first else {
-        return Ok((text, tail));
-    };
-    let last = text[start..].trim_matches([' ', '\t']);
-    if quoted || text.contains("||") || last.is_empty() {
+    if !consumer {
+        // Keep standalone scripts verbatim, including conditional OR.
+        return Ok((text, ""));
+    }
+    if quoted || text.contains("||") {
         return Err(invalid());
     }
-    tail.push(last);
-    Ok((first, tail))
+    Ok((text.trim_matches([' ', '\t']), ""))
 }
 
 impl Command {
+    fn stage(script: &str, shell: bool, consumer: bool) -> io::Result<(Self, &str)> {
+        let text = script.trim_start_matches([' ', '\t']);
+        let (name, rest) = split_name(text);
+        if name.eq_ignore_ascii_case("argv") {
+            if !shell {
+                return Err(invalid());
+            }
+            let (cmd, suffix) = Self::direct(rest)?;
+            if consumer && !matches!(cmd.0, Kind::Portable { .. }) {
+                return Err(invalid());
+            }
+            return Ok((cmd, suffix));
+        }
+        if text
+            .get(..4)
+            .is_some_and(|part| part.eq_ignore_ascii_case("argv"))
+            && text[4..].starts_with(['[', '"', '&', '|', '<', '>'])
+        {
+            return Err(invalid());
+        }
+        let (stage, suffix) = ordinary_stage(script, consumer)?;
+        if stage.is_empty() {
+            return Err(invalid());
+        }
+        if consumer {
+            return Ok((Self::consumer(stage)?, suffix));
+        }
+        let cmd = Self::parse(stage, false)?;
+        if !suffix.is_empty() {
+            match &cmd.0 {
+                Kind::Git(..) => return Err(invalid()),
+                Kind::Script(_) => {
+                    let (name, args) = split_name(stage);
+                    if !["echo", "type", "dir"]
+                        .iter()
+                        .any(|word| name.eq_ignore_ascii_case(word))
+                    {
+                        return Err(invalid());
+                    }
+                    literal_arguments(args)?;
+                }
+                _ => (),
+            }
+        }
+        Ok((cmd, suffix))
+    }
+
     fn direct(rest: &str) -> io::Result<(Self, &str)> {
         let error = || {
             io::Error::new(
@@ -626,7 +596,7 @@ impl Command {
     }
 
     fn consumer(consumer: &str) -> io::Result<Self> {
-        let stage = Self::parse(consumer.to_owned(), true)?;
+        let stage = Self::parse(consumer, true)?;
         match &stage.0 {
             Kind::Search(Search::Ripgrep, _) => {}
             Kind::Utility {
@@ -654,7 +624,7 @@ impl Command {
         Ok(stage)
     }
 
-    fn parse(script: String, filter: bool) -> io::Result<Self> {
+    fn parse(script: &str, filter: bool) -> io::Result<Self> {
         let text = script.trim_start_matches([' ', '\t']);
         let start = text.strip_prefix('"').unwrap_or(text);
         if start.starts_with(r".\") || start.starts_with("./") {
@@ -1081,7 +1051,46 @@ mod tests {
     }
 
     #[test]
-    fn portable_chains_reject_mixed_producers_gaps_and_excess_stages() {
+    fn a_late_portable_stage_preserves_search_scope_and_prevents_project_edits() {
+        for producer in [
+            "echo item",
+            "type data",
+            "dir /b",
+            "sort",
+            "rg --files src",
+            "fd -e rs",
+            r#"argv ["@emit"]"#,
+        ] {
+            let script = format!(r#"{producer}|sort|ArGv ["@read","a\"b","||","--","\\"] | sort"#);
+            let mut plan = Invocation::shell(script.clone()).unwrap();
+            let Kind::Portable { args, .. } = &plan.tail[1].0 else {
+                panic!()
+            };
+            assert_eq!(args, &["a\"b", "||", "--", "\\"]);
+            plan.allow_project_edits();
+            assert!(plan.requires_pipes() && plan.requires_project());
+            let layout = plan.layout(std::path::Path::new("")).unwrap().unwrap();
+            assert!(layout.nested && layout.data_only && !layout.edit_data);
+            assert!(layout.image.is_none() && layout.create.is_none());
+            assert_eq!(
+                matches!(layout.scope, Scope::Search { .. }),
+                producer == "rg --files src"
+            );
+            assert!(Invocation::parse(script.clone()).is_err());
+            assert!(Invocation::replay(script).is_err());
+        }
+        for standalone in [r#"  echo "x|y"  "#, " echo a^|b ", "type f || echo no"] {
+            let plan = Invocation::shell(standalone.to_owned()).unwrap();
+            assert!(plan.tail.is_empty());
+            let Kind::Script(original) = plan.first.0 else {
+                panic!()
+            };
+            assert_eq!(original, standalone);
+        }
+    }
+
+    #[test]
+    fn portable_chains_reject_project_executables_bad_suffixes_and_excess_stages() {
         let cmd = r#"argv ["@emit"]"#;
         let four = [cmd; 4].join(" | ");
         assert!(Invocation::shell(four.clone()).is_ok());
@@ -1089,10 +1098,18 @@ mod tests {
         assert!(Invocation::shell(format!("{four} | sort")).is_err());
         for script in [
             r#"argv ["@emit"] | argv ["./read.exe"]"#,
-            r#"echo item | argv ["@read"]"#,
-            r#"sort | argv ["@read"]"#,
+            r#"git diff | argv ["@read"]"#,
+            r#".\x.exe | sort | argv ["@read"]"#,
+            r#"echo item | argv ["@read"] & echo wrong"#,
+            r#"type data | argv ["@read"] > changed"#,
+            r#"type data | sort | argv ["@read"] trailing"#,
+            r#"type data | argv ["@read","unterminated]"#,
+            r#"type data | argv["@read"]"#,
+            r#"type data | argv ["@read"] || argv ["@read"]"#,
+            r#"echo item & echo x | argv ["@read"]"#,
+            r#"echo item | sort | sort | sort | argv ["@read"]"#,
             r#"argv ["./emit.exe"] | argv ["@read"]"#,
-            r#"argv ["@emit"] | sort | argv ["@read"]"#,
+            r#"argv ["@emit"] | sort | argv ["./read.exe"]"#,
             r#"argv ["@emit"] || argv ["@read"]"#,
             r#"argv ["@emit"] | argv ["@read"] || sort"#,
             r#"argv ["@emit"] | argv ["@read"] |"#,

@@ -74,6 +74,28 @@ async fn portable_python_uses_the_pinned_standard_library() {
     eprintln!("Isolated Python pipeline took {:?}", start.elapsed());
     assert_eq!(fs::read(cwd.join("rows.csv")).unwrap(), b"1,2\n3,4\n");
 
+    // A registered consumer does not enlarge an explicit search. It
+    // receives only the listed subtree, even with an intervening filter.
+    fs::create_dir(cwd.join("data")).unwrap();
+    fs::write(cwd.join("data/selected.csv"), b"42\n").unwrap();
+    let inspect = json!([
+        "@python-test",
+        "-c",
+        "import os, sys; assert not os.path.exists('report.py'); p, = sys.stdin.read().splitlines(); assert os.path.basename(p) == 'selected.csv'; print('selected', open(p).read().strip())"
+    ]);
+    let scoped = shell
+        .execute(json!({
+            "command":format!("rg --files data | sort | argv {inspect}"),
+            "cwd":"試験","timeout_ms":30000,
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !scoped.is_error && scoped.content.contains("selected 42"),
+        "{}",
+        scoped.content
+    );
+
     let result = shell
         .execute(json!({
             "command":r#"argv ["@python-test","report.py","wait"]"#,
@@ -109,7 +131,7 @@ async fn portable_python_uses_the_pinned_standard_library() {
     let stats = ledger.child_stats();
     assert_eq!(
         (stats.registered, stats.reaped, stats.unconfirmed),
-        (2, 2, 0)
+        (3, 3, 0)
     );
     for path in data {
         fs::File::options().write(true).open(path).unwrap();

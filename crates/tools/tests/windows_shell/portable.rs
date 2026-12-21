@@ -170,7 +170,7 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     terminal["interactive"] = json!(true);
     assert!(shell.execute(terminal).await.is_err());
     for invalid in [
-        format!("{emit} | sort | {pass}"),
+        format!("{emit} | sort | cmd | {pass}"),
         format!(r#"{emit} | argv ["./check.exe"]"#),
     ] {
         assert!(matches!(
@@ -178,6 +178,22 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
             Err(tools::ToolError::SandboxUnavailable { .. })
         ));
     }
+    let mixed = r#"type data.txt | argv ["@reader","--portable-fixture","text"]"#;
+    let interleaved = r#"argv ["@fixture","--portable-fixture","start"] | sort | argv ["@fixture","--portable-fixture","after-filter"] | argv ["@reader","--portable-fixture","last"]"#;
+    let original = fs::read(&other_dll).unwrap();
+    fs::write(&other_dll, b"tampered").unwrap();
+    refused(
+        shell
+            .execute(json!({"command":interleaved,"cwd":"試験"}))
+            .await,
+    );
+    fs::write(&other_dll, original).unwrap();
+    assert!(
+        shell
+            .execute(json!({"command":mixed,"cwd":"試験","interactive":true}))
+            .await
+            .is_err()
+    );
     let blocked = sandbox::SandboxBoundary::new(project.clone()).with_scratch(short_path(&folder));
     let policy = platform::detect_owned(SandboxConfig::from_boundary(blocked), &ledger).unwrap();
     let protected = Shell::new(policy)
@@ -231,6 +247,18 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
         fs::remove_file(&stream).unwrap();
     }
     assert_eq!(ledger.child_stats().registered, 1);
+    for command in [mixed, interleaved] {
+        let output = shell
+            .execute(json!({"command":command,"cwd":"試験"}))
+            .await
+            .unwrap();
+        assert!(
+            !output.is_error && output.content.contains("mixed-ok"),
+            "{}",
+            output.content
+        );
+        assert_eq!(fs::read(cwd.join("data.txt")).unwrap(), b"original");
+    }
     let result = resources().await.unwrap();
     assert!(
         !result.is_error && result.content.contains("resources-read-only"),
@@ -300,7 +328,7 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     let stats = ledger.child_stats();
     assert_eq!(
         (stats.registered, stats.reaped, stats.unconfirmed),
-        (6, 6, 0)
+        (8, 8, 0)
     );
     for path in [&other_dll, &other_record, &other_program] {
         fs::remove_file(path).unwrap();

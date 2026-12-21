@@ -606,8 +606,12 @@ for diagnosis and use a new output directory.
   can see each other's files there. Each registered program has its own
   loader directory. All copies together must fit in 256 MiB, including
   repeated aliases. Core verifies every copy before starting the first
-  program. Use registered programs consecutively at the beginning of the
-  pipeline. Only the filters below can follow them.
+  program. Registered tools can also read from builtins and filters.
+  For example, run `type data.json | argv ["@jq",".name"]` or
+  `rg --files src | sort | argv ["@python","-c","import sys; print(len(sys.stdin.readlines()))"]`.
+  The first search still limits the entire snapshot. A script outside
+  `src` would be unavailable in the second example. Registered tools and
+  project executables cannot share a pipeline.
 * Pipe output from a project program, registered tool, `type`, `dir`, `echo`
   or a supported utility through up to three
   filters. Each filter can be `sort` (no options), `rg PATTERN -` or `findstr` (one pattern
