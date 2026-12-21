@@ -31,18 +31,34 @@ pub(crate) mod publication_tests;
 
 const NOTE_PREFIX: &str = "Temporary files (evorch): ";
 
+/// The thread scratch note. Its wording is fixed per platform: on macOS the
+/// Seatbelt sandbox cannot remap paths (ADR 0052), so the shell's `~` is
+/// `$TMPDIR/home`, `/tmp` cannot be written, and a new owner moves the
+/// directory to a new path.
 pub(crate) fn scratch_note(dir: &Path) -> String {
-    format!(
-        "{NOTE_PREFIX}$TMPDIR is {}. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. `/tmp` and `~` point to different places in the shell and in the file tools, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. The directory is emptied when evorch restarts or another process takes over the thread.",
-        dir.display()
-    )
+    if cfg!(target_os = "macos") {
+        format!(
+            "{NOTE_PREFIX}$TMPDIR is {}. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. In the sandboxed shell `~` is $TMPDIR/home and `/tmp` cannot be written, while the file tools see the real `~` and `/tmp`, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. When evorch restarts or another process takes over the thread, the directory moves to a new path, the files kept are copied there, and you are told the new path.",
+            dir.display()
+        )
+    } else {
+        format!(
+            "{NOTE_PREFIX}$TMPDIR is {}. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. `/tmp` and `~` point to different places in the shell and in the file tools, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. The directory is emptied when evorch restarts or another process takes over the thread.",
+            dir.display()
+        )
+    }
 }
 
 /// The note of a Planner that has its own scratch (see [`crate::RunConfig::planner_scratch`]).
 /// It states the whole boundary once; nothing else tells the run about it.
 pub(crate) fn dedicated_scratch_note(dir: &Path) -> String {
+    let tmp = if cfg!(target_os = "macos") {
+        "`/tmp` in the shell cannot be written"
+    } else {
+        "`/tmp` in the shell is the same directory"
+    };
     format!(
-        "{NOTE_PREFIX}$TMPDIR is {}, this run's own scratch. The shell and the file tools see it at the same absolute path, and `/tmp` in the shell is the same directory. It is the only place you can create files or run programs: the project root (with its `.git`), the allowed directories and the shared caches are read-only, and no other run's scratch is visible. The shell always stays sandboxed: a `sandbox_access` other than isolated, and a file tool's `unsandboxed` (reads included), are refused without review, so nothing outside the sandbox boundary can be read. Files here are not kept when evorch restarts or another process takes over, so do not rely on them across sessions.",
+        "{NOTE_PREFIX}$TMPDIR is {}, this run's own scratch. The shell and the file tools see it at the same absolute path, and {tmp}. It is the only place you can create files or run programs: the project root (with its `.git`), the allowed directories and the shared caches are read-only, and no other run's scratch is visible. The shell always stays sandboxed: a `sandbox_access` other than isolated, and a file tool's `unsandboxed` (reads included), are refused without review, so nothing outside the sandbox boundary can be read. Files here are not kept when evorch restarts or another process takes over, so do not rely on them across sessions.",
         dir.display()
     )
 }
@@ -262,6 +278,11 @@ impl ThreadScratch {
         self.dir(&ScratchKey::Thread(thread_id.into()))
     }
 
+    /// The directory of the unbound root run `run`, whether or not it exists yet.
+    pub fn run_dir(&self, run: RunId) -> PathBuf {
+        self.dir(&ScratchKey::Run(run))
+    }
+
     pub(crate) fn dir(&self, key: &ScratchKey) -> PathBuf {
         let name = key.name();
         self.root
@@ -343,11 +364,7 @@ impl ThreadScratch {
     /// # Errors
     /// Fails when the path cannot be examined (a loop, a permission error, ...).
     pub fn thread_dir_exists(&self, thread_id: &str) -> io::Result<bool> {
-        match self.thread_dir(thread_id).symlink_metadata() {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+        self.root.exists(&thread_dir_name(thread_id))
     }
 
     /// Delete directories nobody can still be using: discarded trees, threads
@@ -819,30 +836,30 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let scratch = ThreadScratch::at(base.path().join("scratch"));
         let thread = scratch.thread_dir("thread-1");
-        assert_eq!(thread, base.path().join("scratch/thread-1"));
+        let name = |dir: &Path| {
+            ScratchRoot::name_of_entry(dir.file_name().unwrap().to_str().unwrap()).to_owned()
+        };
+        assert_eq!(thread.parent().unwrap(), base.path().join("scratch"));
+        assert_eq!(name(&thread), "thread-1");
         assert_eq!(
             ThreadScratch::at(base.path().join("scratch")).thread_dir("thread-1"),
             thread
         );
         assert_ne!(scratch.thread_dir("thread-2"), thread);
         assert_eq!(
-            scratch.dir(&ScratchKey::Run(RunId::new(7))),
-            base.path().join("scratch/r.run-7")
+            name(&scratch.dir(&ScratchKey::Run(RunId::new(7)))),
+            "r.run-7"
         );
         // Plain ids are used as they are, so an id shaped like a run or digest name
         // must still land on a name no other key can produce.
         let names = ["run-7", "r-run-7", "t-thread-1", "r.run-7", "t.abc"]
-            .map(|id| scratch.thread_dir(id).file_name().unwrap().to_owned());
+            .map(|id| std::ffi::OsString::from(name(&scratch.thread_dir(id))));
         assert_eq!(names[..3], ["run-7", "r-run-7", "t-thread-1"]);
         for name in &names[3..] {
             assert!(name.to_str().unwrap().starts_with("t."), "{name:?}");
         }
-        let run_name = scratch.dir(&ScratchKey::Run(RunId::new(7)));
-        assert!(
-            names
-                .iter()
-                .all(|name| run_name.file_name() != Some(name.as_os_str()))
-        );
+        let run_name = name(&scratch.dir(&ScratchKey::Run(RunId::new(7))));
+        assert!(names.iter().all(|other| *other != *run_name));
         for hostile in ["../escape", "a/b", "", &"x".repeat(200)] {
             let dir = scratch.thread_dir(hostile);
             assert_eq!(dir.parent(), Some(scratch.parent()), "{hostile:?}");

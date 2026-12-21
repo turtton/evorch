@@ -683,9 +683,13 @@ async fn ledger_after_failed_launches(fault: Fault) -> (u64, u64, u64) {
 }
 
 /// Yields to the runtime, whose process driver reaps the children that failed launches dropped,
-/// until this test process has no child left, running or a zombie.
+/// until this test process has no child left, running or a zombie. A child still left after
+/// `TURNS` turns of the runtime, or a `waitid` failure other than having no child, fails the test
+/// with what was found instead of hanging.
 async fn until_no_child_is_left() {
-    loop {
+    const TURNS: usize = 1_000_000;
+    let mut left = None;
+    for _ in 0..TURNS {
         // SAFETY: `waitid` writes only into `info`; `WNOWAIT` leaves any exited child unreaped.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let found = unsafe {
@@ -696,10 +700,22 @@ async fn until_no_child_is_left() {
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
         };
-        if found == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        if found == -1 {
+            let error = io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ECHILD),
+                "waitid failed: {error}"
+            );
             return;
         }
+        // A zero pid: no child has exited yet.
+        left = Some(info.si_pid);
         tokio::task::yield_now().await;
+    }
+    match left {
+        Some(0) => panic!("a child is still running after {TURNS} turns"),
+        pid => panic!("child {pid:?} exited but was not reaped after {TURNS} turns"),
     }
 }
 

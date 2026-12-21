@@ -1506,14 +1506,14 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p sandbox
-          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^pinned::/) | test(/^owned::launcher::/) | test(/thread_identity_tests/)'
+          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^pinned::/) | test(/^owned::launcher::/) | test(/^scratch::/) | test(/thread_identity_tests/)'
           --success-output immediate --no-tests fail
       # Its own step, so a missing or empty ignored suite fails on its own.
       - name: Seatbelt cases with real profiles (the ignored suite)
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p sandbox --run-ignored only
-          -E 'binary(=seatbelt) | test(/^seatbelt::/)'
+          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^scratch::generation::/)'
           --success-output immediate --no-tests fail
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):

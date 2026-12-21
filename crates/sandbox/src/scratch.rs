@@ -16,6 +16,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod cleanup;
+#[cfg(target_os = "macos")]
+mod generation;
 mod managed;
 pub use cleanup::{request_orphan_scratch_cleanup, resume_scratch_cleanup, stop_scratch_cleanup};
 pub(crate) use managed::Lease;
@@ -182,22 +184,55 @@ impl ScratchRoot {
 
     /// The directory for `name`, whether or not it exists.
     ///
+    /// On macOS the path carries this process's ownership generation of `name`
+    /// (ADR 0052): the first call reserves one newer than any on disk, and
+    /// [`Self::prepare`] keeps it unless a later owner took over meanwhile.
+    ///
     /// # Errors
     /// Rejects names that are not one plain, visible path component.
     pub fn dir(&self, name: &str) -> io::Result<PathBuf> {
-        if name.is_empty()
-            || name.len() > 128
-            || name.starts_with('.')
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "scratch directory names must be plain ASCII path components",
-            ));
-        }
+        check_name(name)?;
+        #[cfg(target_os = "macos")]
+        return generation::current(&self.parent, name);
+        #[cfg(not(target_os = "macos"))]
         Ok(self.parent.join(name))
+    }
+
+    /// The scratch name a directory entry of the parent holds: the entry itself,
+    /// or on macOS the entry without its ownership generation.
+    pub fn name_of_entry(entry: &str) -> &str {
+        #[cfg(target_os = "macos")]
+        return generation::base(entry);
+        #[cfg(not(target_os = "macos"))]
+        entry
+    }
+
+    /// Every directory entry that holds `name`: the one path elsewhere, and on
+    /// macOS each generation on disk. A listed path need not exist.
+    fn entries(&self, name: &str) -> io::Result<Vec<PathBuf>> {
+        check_name(name)?;
+        #[cfg(target_os = "macos")]
+        return Ok(generation::existing(&self.parent, name)?
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect());
+        #[cfg(not(target_os = "macos"))]
+        Ok(vec![self.parent.join(name)])
+    }
+
+    /// Whether a directory of `name` exists, without following a link.
+    ///
+    /// # Errors
+    /// Fails when the path cannot be examined (a loop, a permission error, ...).
+    pub fn exists(&self, name: &str) -> io::Result<bool> {
+        for entry in self.entries(name)? {
+            match entry.symlink_metadata() {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
     }
 
     /// Create `name`'s directory, with the private HOME layout sandboxes mount.
@@ -205,7 +240,7 @@ impl ScratchRoot {
     /// # Errors
     /// Fails when the parent is not a private directory owned by the current user.
     pub fn prepare(&self, name: &str) -> io::Result<PathBuf> {
-        let dir = self.dir(name)?;
+        check_name(name)?;
         // Serialize first creation and hold the shared directory-FD lock for this value's life.
         let mut lease = self
             .lease
@@ -223,9 +258,42 @@ impl ScratchRoot {
         if let Some(format) = &self.managed {
             format.ensure(held.fd())?;
         }
+        #[cfg(target_os = "macos")]
+        let (dir, detached) = self.take_generation(name)?;
+        #[cfg(not(target_os = "macos"))]
+        let (dir, detached) = (self.parent.join(name), false);
         private_dir(&dir)?;
         ensure_layout(&dir)?;
+        drop(lease);
+        // The collector takes the lease itself.
+        if detached {
+            self.wake_cleanup();
+        }
         Ok(dir)
+    }
+
+    /// This process's generation of `name`, cloned from an earlier owner's when
+    /// it is taken now; the earlier generations are detached for deletion.
+    /// Returns the directory and whether an earlier generation was detached.
+    #[cfg(target_os = "macos")]
+    fn take_generation(&self, name: &str) -> io::Result<(PathBuf, bool)> {
+        let stage = self.parent.join(format!(
+            ".stage-{}-{}",
+            std::process::id(),
+            generation::entry(name, 0)
+        ));
+        let taken = match generation::take(&self.parent, name, &stage) {
+            Ok(taken) => taken,
+            Err(error) => {
+                let _ = self.detach(&stage);
+                return Err(error);
+            }
+        };
+        let mut detached = false;
+        for earlier in &taken.earlier {
+            detached |= self.detach(earlier)?;
+        }
+        Ok((taken.dir, detached))
     }
 
     /// Free `name`'s path now and delete its contents in the background.
@@ -243,10 +311,20 @@ impl ScratchRoot {
 
     /// Detach only; the caller must call purge_trash after releasing its gates.
     pub fn discard_deferred(&self, name: &str) -> io::Result<bool> {
-        let dir = self.dir(name)?;
+        let entries = self.entries(name)?;
         if !self.owned_parent()? {
             return Ok(false);
         }
+        let mut removed = false;
+        for entry in entries {
+            removed |= self.detach(&entry)?;
+        }
+        Ok(removed)
+    }
+
+    /// Moves the entry `dir` of the parent into a trash name, freeing its path.
+    /// Returns whether it existed.
+    fn detach(&self, dir: &Path) -> io::Result<bool> {
         match dir.symlink_metadata() {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -256,7 +334,7 @@ impl ScratchRoot {
             .prefix(TRASH_PREFIX)
             .tempdir_in(&self.parent)?
             .keep();
-        match fs::rename(&dir, &trash) {
+        match fs::rename(dir, &trash) {
             Ok(()) => Ok(true),
             Err(error) => {
                 let _ = fs::remove_dir(&trash);
@@ -307,16 +385,31 @@ impl ScratchRoot {
         max_entries: usize,
         progress: &mut BoundedRemoval,
     ) -> io::Result<()> {
-        let dir = self.dir(name)?;
+        let entries = self.entries(name)?;
         if !self.owned_parent()? {
             return Ok(());
         }
+        for dir in entries {
+            self.remove_entry_bounded(dir, max_entries, progress)?;
+            if !progress.complete {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_entry_bounded(
+        &self,
+        dir: PathBuf,
+        max_entries: usize,
+        progress: &mut BoundedRemoval,
+    ) -> io::Result<()> {
         match dir.symlink_metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(with_path(error, &dir)),
             // A link or file where the directory belongs: remove that entry itself.
             Ok(meta) if !meta.is_dir() => {
-                if max_entries == 0 {
+                if progress.removed_entries >= max_entries {
                     progress.complete = false;
                     return Ok(());
                 }
@@ -369,11 +462,16 @@ impl ScratchRoot {
         if !self.owned_parent()? {
             return Ok(Vec::new());
         }
-        Ok(fs::read_dir(&self.parent)?
+        let mut names: Vec<String> = fs::read_dir(&self.parent)?
             .filter_map(Result::ok)
             .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| !name.starts_with(TRASH_PREFIX) && self.dir(name).is_ok())
-            .collect())
+            .filter(|entry| !entry.starts_with(TRASH_PREFIX))
+            .map(|entry| Self::name_of_entry(&entry).to_owned())
+            .filter(|name| check_name(name).is_ok())
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     /// Queue deletion of trees discarded by processes that exited before deleting them.
@@ -601,6 +699,23 @@ pub(super) fn ensure_layout(dir: &Path) -> io::Result<()> {
             Err(e) => return Err(e.into()),
         }
         fd = openat(&fd, name, flags, Mode::empty())?;
+    }
+    Ok(())
+}
+
+/// Accepts only a name that is one plain, visible path component.
+fn check_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "scratch directory names must be plain ASCII path components",
+        ));
     }
     Ok(())
 }

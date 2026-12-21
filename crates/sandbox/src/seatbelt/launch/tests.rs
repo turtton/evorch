@@ -122,7 +122,8 @@ fn detected(root: &Path) -> (SeatbeltSandbox, PathBuf) {
 fn a_nested_probe_fails_closed_and_names_nesting() {
     let dir = tempfile::tempdir().unwrap();
     let (sandbox, _workspace) = detected(&dir.path().canonicalize().unwrap());
-    let outer = SeatbeltProfile::compile_launch(&sandbox.snapshot()).unwrap();
+    let outer =
+        SeatbeltProfile::compile_launch(&sandbox.prepare_wrap(&mut |_| {}).unwrap().0).unwrap();
     let probe = SeatbeltProfile::compile_launch(&probe_snapshot()).unwrap();
     let mut command = crate::owned::OwnedCommand::new(SANDBOX_EXEC);
     command
@@ -158,7 +159,12 @@ fn a_non_utf8_parameter_is_refused_by_the_wrap_and_carried_exactly_by_the_profil
     let lossy = root.join("bad\u{fffd}");
     std::fs::create_dir(&lossy).unwrap();
     let raw = root.join(OsStr::from_bytes(b"bad\xff"));
-    let mut regions = sandbox.snapshot().regions().to_vec();
+    let mut regions = sandbox
+        .prepare_wrap(&mut |_| {})
+        .unwrap()
+        .0
+        .regions()
+        .to_vec();
     regions.push(SnapshotRegion {
         root: raw,
         access: PathAccess::ReadWrite,
@@ -172,7 +178,7 @@ fn a_non_utf8_parameter_is_refused_by_the_wrap_and_carried_exactly_by_the_profil
         extra_env: Vec::new(),
     };
     assert!(matches!(
-        sandbox.wrap_snapshot(&snapshot, spec),
+        sandbox.wrap_snapshot(&snapshot, &[], spec),
         Err(SandboxError::InvalidSpec { detail }) if detail.contains("UTF-8")
     ));
 

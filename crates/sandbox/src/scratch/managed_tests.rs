@@ -546,18 +546,12 @@ fn orphan_scratch_existing_unmarked_fixed_root_is_adopted_and_then_collected() {
     assert!(parent.join(MARKER).is_file());
     modified(&parent.join(MARKER), old());
     collect(temp.path(), now());
-    assert!(
-        parent.join("thread/file").exists(),
-        "a user holds the lease"
-    );
+    assert!(dir.join("file").exists(), "a user holds the lease");
 
     drop(root);
     fs::create_dir(&owner).unwrap();
     collect(temp.path(), now());
-    assert!(
-        parent.join("thread/file").exists(),
-        "the owner still exists"
-    );
+    assert!(dir.join("file").exists(), "the owner still exists");
     fs::remove_dir(&owner).unwrap();
     collect(temp.path(), now());
     assert!(!parent.exists());
