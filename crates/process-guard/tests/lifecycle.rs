@@ -1428,6 +1428,8 @@ fn slow_chunk_peer_cannot_extend_absolute_handshake_deadline() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("clock.c");
     let library = temp.path().join("clock.so");
+    let payload = b"x";
+    let chunk_bytes = wire::frame(wire::Kind::LaunchChunk, payload).unwrap().len();
     // A standalone raw-helper fixture only: no product fault switch and no
     // change to the production env_clear launch. Each consumed chunk advances
     // a frozen monotonic clock by one second and emits an event. No sleep or
@@ -1443,6 +1445,7 @@ fn slow_chunk_peer_cannot_extend_absolute_handshake_deadline() {
 #include <sys/socket.h>
 #include <errno.h>
 static long ticks;
+static size_t pending;
 static int note=-1;
 __attribute__((constructor)) static void init(void) {
     const char *s=getenv("GUARD_FIXTURE_CLOCK_FD"); if(s) note=atoi(s);
@@ -1458,7 +1461,14 @@ int clock_gettime(clockid_t id,struct timespec *out) {
 static void consumed(int fd,ssize_t count) {
     int save=errno,kind=0; socklen_t len=sizeof(kind);
     if(note>=0 && count>0 && !getsockopt(fd,SOL_SOCKET,SO_TYPE,&kind,&len) && kind==SOCK_STREAM) {
-        ++ticks; if(write(note,"R",1)!=1) _exit(120);
+        // The decoder can read a header separately from its payload.
+        // Advance once per complete fixed-size chunk, independent of
+        // how many stream reads were needed to receive it.
+        pending += (size_t)count;
+        while(pending >= CHUNK_BYTES) {
+            pending -= CHUNK_BYTES;
+            ++ticks; if(write(note,"R",1)!=1) _exit(120);
+        }
     }
     errno=save;
 }
@@ -1482,6 +1492,7 @@ ssize_t recvmsg(int fd,struct msghdr *msg,int flags) {
     .unwrap();
     assert!(
         Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+            .arg(format!("-DCHUNK_BYTES={chunk_bytes}"))
             .args(["-shared", "-fPIC", "-o"])
             .arg(&library)
             .arg(&source)
@@ -1529,7 +1540,7 @@ ssize_t recvmsg(int fd,struct msghdr *msg,int flags) {
     );
     let mut consumed = 0;
     for _ in 0..8 {
-        if wire::send(&mut socket, wire::Kind::LaunchChunk, b"x", None).is_err() {
+        if wire::send(&mut socket, wire::Kind::LaunchChunk, payload, None).is_err() {
             break;
         }
         let mut event = [0];
