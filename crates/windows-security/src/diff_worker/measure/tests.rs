@@ -502,6 +502,12 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
         check(true);
         let config = fs::read_to_string(root.join(".git/config")).unwrap();
         let plain = status(true).unwrap();
+        put(
+            ".git/config",
+            format!("{config}\n[branch \"team/作業\"]\nremote=origin\nmerge=refs/heads/other\n")
+                .as_bytes(),
+        );
+        check(true);
         for header in ["[branch \"main\"]", "[BrAnCh.main]"] {
             put(
                 ".git/config",

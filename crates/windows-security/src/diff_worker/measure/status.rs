@@ -88,7 +88,7 @@ pub(in crate::diff_worker) fn run(
     let mut output = patch::Patch::default();
     if options.branch {
         match head.branch {
-            Some(_) if settings.branch_config => return Err(unsupported()),
+            Some(ref name) if !settings.branches.unconfigured(name) => return Err(unsupported()),
             Some(name) if head.base.is_none() => writeln!(output, "## No commits yet on {name}")?,
             Some(name) => writeln!(output, "## {name}")?,
             None => writeln!(output, "## HEAD (no branch)")?,

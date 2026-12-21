@@ -223,6 +223,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let git = root.join(".git");
     let purpose = match operation {
         Query::Index(..) => config::Purpose::IndexOnly,
+        Query::Status(options, _) if options.branch => config::Purpose::BranchStatus,
         Query::Diff(source, _, output) if source.metadata_names(output) => config::Purpose::Head,
         // The internal link marker is never a patch or a worktree request.
         Query::Diff(Source::IndexIgnoringSubmodules { .. }, ..) => return Err(unsupported()),

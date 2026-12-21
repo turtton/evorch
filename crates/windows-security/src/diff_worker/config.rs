@@ -1,12 +1,14 @@
 //! Import only the built-in representations that affect worktree content
 //! and pathname quoting. Never pass repository-provided strings to Git.
+use crate::measurement::{MAX_REFS, check_ref};
 use gix_hash::Kind;
-use std::io;
+use std::{collections::BTreeSet, io};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
     Worktree,
     Comparison,
+    BranchStatus,
     IndexOnly,
     Head,
 }
@@ -27,7 +29,7 @@ pub(super) struct Settings {
     pub quote_path: bool,
     pub ignore_case: bool,
     pub custom_history: bool,
-    pub branch_config: bool,
+    pub branches: Branches,
 }
 
 impl Default for Settings {
@@ -42,7 +44,7 @@ impl Default for Settings {
             quote_path: true,
             ignore_case: false,
             custom_history: false,
-            branch_config: false,
+            branches: Branches::default(),
         }
     }
 }
@@ -146,6 +148,37 @@ impl Remotes {
     }
 }
 
+// Only a branch header needs this inventory. A checkout can have many
+// configured branches unrelated to the current one. Preserve case here,
+// even on a case-insensitive volume.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Branches {
+    names: BTreeSet<String>,
+    ambiguous: bool,
+}
+
+impl Branches {
+    fn section(&mut self, header: &str) {
+        if self.ambiguous {
+            return;
+        }
+        let name = header.trim().split_once(" \"").and_then(|(key, value)| {
+            key.eq_ignore_ascii_case("branch")
+                .then_some(value)?
+                .strip_suffix('"')
+        });
+        self.ambiguous = !name.is_some_and(|name| {
+            self.names.len() < MAX_REFS
+                && check_ref(&format!("refs/heads/{name}")).is_ok()
+                && self.names.insert(name.to_owned())
+        });
+    }
+
+    pub(super) fn unconfigured(&self, name: &str) -> bool {
+        !self.ambiguous && !self.names.contains(name)
+    }
+}
+
 impl Settings {
     pub(super) fn quote(&self, path: &str) -> String {
         if self.quote_path {
@@ -159,7 +192,10 @@ impl Settings {
     /// we understand. Includes, line continuations and external content
     /// filters could give the same staged bytes a different meaning.
     pub(super) fn parse(input: &[u8], purpose: Purpose) -> io::Result<Self> {
-        let status = matches!(purpose, Purpose::Comparison | Purpose::Head);
+        let status = matches!(
+            purpose,
+            Purpose::Comparison | Purpose::BranchStatus | Purpose::Head
+        );
         let metadata = purpose.metadata_only();
         let mut settings = Self::default();
         enum Section {
@@ -194,10 +230,8 @@ impl Settings {
                 current = match section {
                     "core" if header.trim() == "core" => Section::Core,
                     "status" | "color" | "diff" if status => return Err(unsupported()),
-                    "branch" => {
-                        // A branch may have an upstream. Do not print an
-                        // incomplete branch report or interpret fetch rules.
-                        settings.branch_config = true;
+                    _ if purpose == Purpose::BranchStatus && section.starts_with("branch") => {
+                        settings.branches.section(raw_header);
                         Section::Other
                     }
                     "log" | "i18n" | "pretty" | "notes" | "format" | "gpg" => {
@@ -359,6 +393,7 @@ mod tests {
             "[diff]\nrenames=copies",
         ] {
             assert!(Settings::parse(config.as_bytes(), Purpose::Comparison).is_err());
+            assert!(Settings::parse(config.as_bytes(), Purpose::BranchStatus).is_err());
             assert!(parse(config.as_bytes()).is_ok());
         }
     }
@@ -379,7 +414,7 @@ mod tests {
                 quote_path: false,
                 ignore_case: true,
                 custom_history: false,
-                branch_config: false,
+                branches: Branches::default(),
             }
         );
         assert!(parse(b"[core]\nautocrlf = input").unwrap().autocrlf);
@@ -439,7 +474,11 @@ mod tests {
     #[test]
     fn filter_commands_are_inert_for_raw_metadata_and_never_for_comparisons() {
         let filter = "[filter \"lfs\"]\nclean = git-lfs clean -- %f\nsmudge = git-lfs smudge -- %f\nprocess = git-lfs filter-process\nrequired = true\n";
-        for purpose in [Purpose::Worktree, Purpose::Comparison] {
+        for purpose in [
+            Purpose::Worktree,
+            Purpose::Comparison,
+            Purpose::BranchStatus,
+        ] {
             assert!(Settings::parse(filter.as_bytes(), purpose).is_err());
         }
         for purpose in [Purpose::IndexOnly, Purpose::Head] {
@@ -481,7 +520,11 @@ mod tests {
         let core = "[core]\nrepositoryformatversion=1\n";
         let remote = "[remote \"origin\"]\nurl = ../unused\nfetch = +refs/heads/*:refs/remotes/origin/*\npromisor = true\npartialclonefilter = blob:none\n";
         let config = format!("{core}{remote}");
-        for purpose in [Purpose::Worktree, Purpose::Comparison] {
+        for purpose in [
+            Purpose::Worktree,
+            Purpose::Comparison,
+            Purpose::BranchStatus,
+        ] {
             assert!(Settings::parse(config.as_bytes(), purpose).is_err());
         }
         for purpose in [Purpose::Head, Purpose::IndexOnly] {
@@ -558,5 +601,42 @@ mod tests {
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_branch_status_tracks_unambiguous_local_branch_sections() {
+        let branch = |text: &str| {
+            Settings::parse(text.as_bytes(), Purpose::BranchStatus)
+                .unwrap()
+                .branches
+        };
+        let config = "[BrAnCh \"作業/Test\"]\nremote=origin\nmerge=refs/heads/main\n";
+        let settings = branch(config);
+        assert!(settings.unconfigured("作業/test"));
+        assert!(!settings.unconfigured("作業/Test"));
+        for bad in [
+            "[branch.other]",
+            "[branch \"../main\"]",
+            "[branch \"other\\t\"]",
+            "[branch \"main\"] # [other]",
+            "[branch \"作業/Test\"]",
+        ] {
+            let input = format!("{config}{bad}\n");
+            assert!(!branch(&input).unconfigured("new"));
+            assert_eq!(
+                Settings::parse(input.as_bytes(), Purpose::Comparison)
+                    .unwrap()
+                    .branches,
+                Branches::default()
+            );
+        }
+        use std::fmt::Write;
+        let mut text = String::new();
+        for n in 0..MAX_REFS {
+            writeln!(&mut text, "[branch \"b{n}\"]").unwrap();
+        }
+        assert!(branch(&text).unconfigured("new"));
+        text.push_str("[branch \"one-more\"]");
+        assert!(!branch(&text).unconfigured("new"));
     }
 }
