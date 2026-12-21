@@ -52,15 +52,6 @@ impl BoundaryMount {
             PathAccess::ReadWrite => "--bind-fd",
         }
     }
-
-    pub fn flag(&self) -> &'static str {
-        match (self.access, self.optional) {
-            (PathAccess::ReadOnly, true) => "--ro-bind-try",
-            (PathAccess::ReadOnly, false) => "--ro-bind",
-            (PathAccess::ReadWrite, true) => "--bind-try",
-            (PathAccess::ReadWrite, false) => "--bind",
-        }
-    }
 }
 
 pub(crate) struct MountPlan {

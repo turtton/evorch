@@ -710,11 +710,12 @@ jobs:
         run: |
           scripts/guard-cargo.sh run -p core-instance --features recovery-test-support --locked --no-tests fail
           scripts/guard-cargo.sh run -p core-launcher --test handoff --test preflight_regression --features handoff-test-support,core-instance/recovery-test-support --locked --no-tests fail
-      # The pinned bwrap source regression needs a bubblewrap that binds descriptors
-      # (--bind-fd), which the apt bubblewrap may lack, and the user namespaces
-      # allowed above. It runs against the flake's bubblewrap, first on PATH, and
-      # fails instead of skipping when that bubblewrap cannot run it. In the
-      # storage-tools group, which has neither, the same test skips.
+      # The pinned bwrap source regressions (the integration test and the race tests
+      # in the library) need a bubblewrap that binds descriptors (--bind-fd), which
+      # the apt bubblewrap may lack, and the user namespaces allowed above. They run
+      # against the flake's bubblewrap, first on PATH, and fail instead of skipping
+      # when that bubblewrap cannot run them. In the storage-tools group, which has
+      # neither, the same tests skip.
       - name: Pinned bwrap sources against the flake's bubblewrap
         if: matrix.group == 'support'
         env:
@@ -724,6 +725,7 @@ jobs:
           bwrap_dir="$(nix build --inputs-from . nixpkgs#bubblewrap --no-link --print-out-paths)/bin"
           "$bwrap_dir/bwrap" --help | grep -q -- '--ro-bind-fd'
           PATH="$bwrap_dir:$PATH" scripts/guard-cargo.sh run -p sandbox --test bwrap_pinned_sources --locked --no-tests fail
+          PATH="$bwrap_dir:$PATH" scripts/guard-cargo.sh run -p sandbox --lib --locked --no-tests fail bwrap::race_tests
       - name: Remaining tests
         env:
           CARGO_TARGET_DIR: target/ci-shared

@@ -5,6 +5,8 @@ use home::prepare_home_aliases;
 
 #[cfg(test)]
 mod home_tests;
+#[cfg(test)]
+mod race_tests;
 
 use std::{
     path::{Path, PathBuf},
@@ -27,9 +29,6 @@ pub struct BwrapSandbox {
     config: SandboxConfig,
     scratch: PathBuf,
     _owned_scratch: Option<Arc<crate::scratch::Scratch>>,
-    /// Why this bubblewrap cannot bind a descriptor, when its probe showed so.
-    /// Only Linux probes; elsewhere no launch passes descriptors at all.
-    fd_binds_refused: Option<String>,
 }
 
 impl BwrapSandbox {
@@ -41,8 +40,8 @@ impl BwrapSandbox {
         program: &Path,
         config: SandboxConfig,
     ) -> Result<Self, SandboxError> {
-        let fd_binds_refused = probe_with_fd_binds(program, None)?;
-        Self::from_probed_program(program, config, fd_binds_refused)
+        probe_with_fd_binds(program, None)?;
+        Self::from_probed_program(program, config)
     }
 
     pub fn detect_owned(
@@ -50,15 +49,11 @@ impl BwrapSandbox {
         ledger: &crate::SpawnLedger,
     ) -> Result<Self, SandboxError> {
         let program = automatic_program()?;
-        let fd_binds_refused = probe_with_fd_binds(&program, Some(ledger))?;
-        Self::from_probed_program(&program, config, fd_binds_refused)
+        probe_with_fd_binds(&program, Some(ledger))?;
+        Self::from_probed_program(&program, config)
     }
 
-    fn from_probed_program(
-        program: &Path,
-        config: SandboxConfig,
-        fd_binds_refused: Option<String>,
-    ) -> Result<Self, SandboxError> {
+    fn from_probed_program(program: &Path, config: SandboxConfig) -> Result<Self, SandboxError> {
         let unavailable = |error: std::io::Error| SandboxError::Unavailable {
             detail: format!("/var/tmp の作業領域を作成できません: {error}"),
         };
@@ -77,12 +72,11 @@ impl BwrapSandbox {
             config,
             scratch,
             _owned_scratch: owned,
-            fd_binds_refused,
         })
     }
 
     /// Inspect arguments; `wrap` additionally prepares and validates HOME aliases.
-    /// A pinned source appears as `--bind-fd`/`--ro-bind-fd` with the slot its
+    /// Every source appears as `--bind-fd`/`--ro-bind-fd` with the slot its
     /// descriptor would take; the descriptors themselves are not kept.
     pub fn build_argv(&self, spec: &CommandSpec) -> Result<Vec<String>, SandboxError> {
         let plan = self
@@ -97,122 +91,75 @@ impl BwrapSandbox {
         spec: &CommandSpec,
         mounts: &[BoundaryMount],
     ) -> Result<(Vec<String>, InheritedFds), SandboxError> {
-        self.argv_with_pins(spec, mounts, &mut pin_source)
+        self.argv_with_pins(spec, mounts, &mut |_| {})
     }
 
     /// The arguments, and the descriptors they name as 3, 4, ... in order.
     ///
-    /// A source the plan already resolved (a fixed root) is not given to
-    /// bubblewrap by pathname, which it would resolve again: `pin` opens it
-    /// without following any link, once per source, and every mount of that
-    /// source binds the same descriptor, each mount in a slot of its own. A
-    /// source replaced by a link after it was pinned therefore redirects none
-    /// of its mounts.
+    /// Every source is decided once, in a [`SourceTree`], and bound only from
+    /// its descriptor: bubblewrap never gets a pathname, which it would resolve
+    /// again. A source the plan fixed is the real path it found, so a link
+    /// anywhere on its way fails it. Any other source is a declared path that
+    /// may pass through a link (`/bin` is `usr/bin` on many systems); the tree
+    /// follows such a link once and keeps where it led, like every other path.
     ///
-    /// A mount inside one bound from a descriptor, whose source is the matching
-    /// path inside that source, is opened through that descriptor too: the
-    /// command sees that path through the descriptor, so this mount covers the
-    /// same file even after the outer source was renamed away and replaced.
-    /// When the path does not exist there, nothing is left to cover and the
-    /// mount is omitted.
+    /// A source that cannot be pinned fails the wrap, except where leaving it
+    /// out only withholds access:
+    /// - An absent automatic cache source is left out, with every mount of its
+    ///   family. A restriction under it is not exempt: it is pinned on its own
+    ///   and fails the wrap when it is absent too.
+    /// - An absent optional source that is not a restriction is left out.
     ///
-    /// An automatic cache whose source does not exist is omitted together with
-    /// its projections. Any other source that cannot be opened is left out
-    /// where that only withholds access; where it is a read-only mount over a
-    /// writable one, leaving it out would widen access, and wrapping fails.
+    /// A restriction is a read-only mount inside an earlier writable one other
+    /// than the scratch, which the command may write anyway. Leaving a
+    /// restriction out would leave its destination writable, so it is never
+    /// left out. `opened` sees each path of the tree right after it is opened.
     fn argv_with_pins(
         &self,
         spec: &CommandSpec,
         mounts: &[BoundaryMount],
-        pin: &mut dyn FnMut(&Path) -> std::io::Result<std::os::fd::OwnedFd>,
+        opened: &mut dyn FnMut(&Path),
     ) -> Result<(Vec<String>, InheritedFds), SandboxError> {
         use crate::boundary::PathAccess;
-        struct Emitted<'a> {
-            mount: &'a BoundaryMount,
-            fd: Option<Arc<std::os::fd::OwnedFd>>,
-        }
         let mut args = vec!["--die-with-parent".to_owned()];
         let mut fds = Vec::new();
-        let mut pinned = std::collections::HashMap::new();
-        let mut emitted = Vec::<Emitted>::new();
+        let mut tree = SourceTree::new(opened);
         if self.config.isolate_processes {
             args.push("--unshare-pid".to_owned());
         }
         let boundary = &self.config.boundary;
-        for mount in mounts {
+        for (index, mount) in mounts.iter().enumerate() {
             let restricts = mount.access == PathAccess::ReadOnly
-                && emitted.iter().any(|e| {
-                    e.mount.access == PathAccess::ReadWrite
-                        && mount.sandbox.starts_with(&e.mount.sandbox)
+                && mounts[..index].iter().any(|earlier| {
+                    earlier.access == PathAccess::ReadWrite
+                        && earlier.host != self.scratch
+                        && mount.sandbox.starts_with(&earlier.sandbox)
                 });
-            let refuse = |error: &dyn std::fmt::Display| {
-                Err(SandboxError::InvalidSpec {
-                    detail: format!(
-                        "cannot pin {} to bind it read-only at {}: {error}",
-                        mount.host.display(),
-                        mount.sandbox.display()
-                    ),
-                })
+            let fd = match tree.pin(&mount.host, !mount.fixed_root) {
+                Ok(fd) => fd,
+                Err(PinError { kind, .. })
+                    if kind == std::io::ErrorKind::NotFound
+                        && (mount.cache || (mount.optional && !restricts)) =>
+                {
+                    continue;
+                }
+                Err(PinError { message, .. }) => {
+                    return Err(SandboxError::InvalidSpec {
+                        detail: format!(
+                            "cannot pin {} to bind it at {}: {message}",
+                            mount.host.display(),
+                            mount.sandbox.display()
+                        ),
+                    });
+                }
             };
-            let beneath = emitted
-                .iter()
-                .rev()
-                .find(|e| mount.sandbox.starts_with(&e.mount.sandbox))
-                .and_then(|e| {
-                    let parent = e.fd.as_ref()?;
-                    let relative = mount.sandbox.strip_prefix(&e.mount.sandbox).ok()?;
-                    (!relative.as_os_str().is_empty() && mount.host == e.mount.host.join(relative))
-                        .then(|| (Arc::clone(parent), relative.to_owned()))
-                });
-            let fd = if let Some((parent, relative)) = beneath {
-                match pin_beneath(&parent, &relative) {
-                    Ok(fd) => Some(Arc::new(fd)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) if restricts => return refuse(&error),
-                    Err(_) => continue,
-                }
-            } else if mount.cache && !mount.host.exists() {
-                continue;
-            } else if mount.fixed_root {
-                let fd = pinned
-                    .entry(mount.host.as_path())
-                    .or_insert_with(|| pin(&mount.host).map(Arc::new).map_err(|e| e.to_string()))
-                    .clone();
-                match fd {
-                    Ok(fd) => Some(fd),
-                    Err(error) if restricts => return refuse(&error),
-                    Err(_) => continue,
-                }
-            } else {
-                None
-            };
-            match &fd {
-                Some(fd) => {
-                    if let Some(error) = &self.fd_binds_refused {
-                        return Err(SandboxError::Unavailable {
-                            detail: format!(
-                                "{} cannot bind a descriptor (--bind-fd/--ro-bind-fd), which {} needs; \
-                                 use a newer bubblewrap, such as the one the flake pins ({error})",
-                                self.program.display(),
-                                mount.host.display()
-                            ),
-                        });
-                    }
-                    let slot = 3 + fds.len();
-                    fds.push(Arc::clone(fd));
-                    args.extend([
-                        mount.fd_flag().to_owned(),
-                        slot.to_string(),
-                        mount.sandbox.to_string_lossy().into_owned(),
-                    ]);
-                }
-                None => args.extend([
-                    mount.flag().to_owned(),
-                    mount.host.to_string_lossy().into_owned(),
-                    mount.sandbox.to_string_lossy().into_owned(),
-                ]),
-            }
-            emitted.push(Emitted { mount, fd });
+            let slot = 3 + fds.len();
+            fds.push(fd);
+            args.extend([
+                mount.fd_flag().to_owned(),
+                slot.to_string(),
+                mount.sandbox.to_string_lossy().into_owned(),
+            ]);
         }
         args.extend(["--dev".to_owned(), "/dev".to_owned()]);
         args.extend(["--proc".to_owned(), "/proc".to_owned()]);
@@ -231,64 +178,195 @@ impl BwrapSandbox {
     }
 }
 
-/// Opens `path` from `/` one component at a time without following a link,
-/// so the descriptor names the source the plan chose or nothing. A final
-/// component that is a link is refused as well.
-fn pin_source(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
-    let relative = path
-        .strip_prefix("/")
-        .map_err(|_| std::io::Error::other("bind source is not a plain absolute path"))?;
-    let root = rustix::fs::open("/", pin_flags().0, rustix::fs::Mode::empty())?;
-    pin_beneath(&root, relative)
+/// Why a path could not be pinned. Kept as the kind and text of the first
+/// failure, so every later use of that path reports the same decision.
+#[derive(Debug, Clone)]
+struct PinError {
+    kind: std::io::ErrorKind,
+    message: String,
 }
 
-/// The open flags of a directory on the way and of the last component.
-fn pin_flags() -> (rustix::fs::OFlags, rustix::fs::OFlags) {
+impl PinError {
+    fn new(kind: std::io::ErrorKind, message: &str) -> Self {
+        Self {
+            kind,
+            message: message.to_owned(),
+        }
+    }
+}
+
+impl From<rustix::io::Errno> for PinError {
+    fn from(error: rustix::io::Errno) -> Self {
+        let error = std::io::Error::from(error);
+        Self {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+}
+
+/// What a path of the tree turned out to be when it was first opened.
+#[derive(Clone)]
+enum Node {
+    Fd(Arc<std::os::fd::OwnedFd>),
+    /// A link, kept as its target, which is never read again.
+    Link(PathBuf),
+}
+
+/// The paths one wrap binds, each opened once: from `/`, one component at a
+/// time, through the descriptor of the component before it, never through a
+/// link. A path is looked up by name only on its first use; every later use,
+/// as a source or as the way to a deeper path, takes that first result. So the
+/// wrap binds one tree whatever is renamed, removed or restored while it is
+/// built, and a child is always the child of the very parent bound beside it.
+struct SourceTree<'a> {
+    paths: std::collections::HashMap<PathBuf, Result<Node, PinError>>,
+    opened: &'a mut dyn FnMut(&Path),
+}
+
+impl<'a> SourceTree<'a> {
+    fn new(opened: &'a mut dyn FnMut(&Path)) -> Self {
+        Self {
+            paths: std::collections::HashMap::new(),
+            opened,
+        }
+    }
+
+    /// The descriptor of the absolute `path`, or why it has none. With
+    /// `follow`, a link on the way is followed to its target once it is in the
+    /// tree; without it, a link anywhere on the way fails the path.
+    fn pin(&mut self, path: &Path, follow: bool) -> Result<Arc<std::os::fd::OwnedFd>, PinError> {
+        use std::path::Component;
+        let plain = || {
+            PinError::new(
+                std::io::ErrorKind::InvalidInput,
+                "bind source is not a plain absolute path",
+            )
+        };
+        let mut pending: Vec<_> = path
+            .components()
+            .rev()
+            .map(|c| c.as_os_str().to_owned())
+            .collect();
+        if pending.pop().as_deref() != Some(std::ffi::OsStr::new("/")) {
+            return Err(plain());
+        }
+        let mut current = PathBuf::from("/");
+        let mut node = self.node(&current, None)?;
+        let mut links = 0;
+        while let Some(name) = pending.pop() {
+            match Path::new(&name).components().next() {
+                Some(Component::Normal(_)) => {
+                    let Node::Fd(parent) = node.clone() else {
+                        unreachable!("a link is replaced by its target before it is entered");
+                    };
+                    current.push(&name);
+                    node = self.node(&current, Some((&parent, &name)))?;
+                }
+                // Only a link's target goes up; the way back is already in the tree.
+                Some(Component::ParentDir) if follow => {
+                    current.pop();
+                    node = self.node(&current, None)?;
+                    continue;
+                }
+                Some(Component::CurDir) if follow => continue,
+                _ => return Err(plain()),
+            }
+            if let Node::Link(target) = &node {
+                links += 1;
+                if !follow || links > 40 {
+                    return Err(PinError::new(
+                        std::io::ErrorKind::Other,
+                        "bind source is a link",
+                    ));
+                }
+                current.pop();
+                if target.is_absolute() {
+                    current = PathBuf::from("/");
+                }
+                pending.extend(
+                    target
+                        .components()
+                        .filter(|c| !matches!(c, Component::RootDir))
+                        .rev()
+                        .map(|c| c.as_os_str().to_owned()),
+                );
+                node = self.node(&current, None)?;
+            }
+        }
+        match node {
+            Node::Fd(fd) => Ok(fd),
+            Node::Link(_) => unreachable!("a final link was followed or refused"),
+        }
+    }
+
+    /// The node of `path`, opened as `name` in `parent` on its first use. A path
+    /// reached again without a parent (`/`, or the place a link left) is
+    /// already in the tree, except `/` on the first call.
+    fn node(
+        &mut self,
+        path: &Path,
+        child: Option<(&std::os::fd::OwnedFd, &std::ffi::OsStr)>,
+    ) -> Result<Node, PinError> {
+        if let Some(known) = self.paths.get(path) {
+            return known.clone();
+        }
+        let node = match child {
+            Some((parent, name)) => open_child(parent, name),
+            None if path == Path::new("/") => open_root()
+                .map(|root| Node::Fd(Arc::new(root)))
+                .map_err(|error| PinError::new(error.kind(), &error.to_string())),
+            None => Err(PinError::new(
+                std::io::ErrorKind::Other,
+                "a parent left the tree while it was built",
+            )),
+        };
+        self.paths.insert(path.to_owned(), node.clone());
+        (self.opened)(path);
+        node
+    }
+}
+
+/// How the tree opens each component: without following a link, and on Linux
+/// without any access to the file itself (`O_PATH`), which binding does not need.
+fn pin_flags() -> rustix::fs::OFlags {
     use rustix::fs::OFlags;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    return (
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-    );
+    return OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    return (
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-    );
+    return OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
 }
 
-/// Opens `relative` below the directory `base` the way [`pin_source`] opens a
-/// path below `/`: plain components only, no link followed, a final link refused.
-fn pin_beneath(
-    base: &std::os::fd::OwnedFd,
-    relative: &Path,
-) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::path::Component;
-    let (directory, leaf) = pin_flags();
-    let names = relative
-        .components()
-        .map(|component| match component {
-            Component::Normal(name) => Ok(name),
-            _ => Err(std::io::Error::other(
-                "bind source is not a plain absolute path",
-            )),
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let mut current = base.try_clone()?;
-    for (index, name) in names.iter().enumerate() {
-        let flags = if index + 1 == names.len() {
-            leaf
-        } else {
-            directory
-        };
-        current = rustix::fs::openat(&current, *name, flags, rustix::fs::Mode::empty())?;
+fn open_root() -> std::io::Result<std::os::fd::OwnedFd> {
+    Ok(rustix::fs::open(
+        "/",
+        pin_flags(),
+        rustix::fs::Mode::empty(),
+    )?)
+}
+
+/// Opens `name` in the directory `parent`. A link is read instead (Linux opens
+/// the link itself, other systems refuse it), and a parent that is not a
+/// directory fails the open itself.
+fn open_child(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<Node, PinError> {
+    use std::os::unix::ffi::OsStringExt;
+    let link = || {
+        let target = rustix::fs::readlinkat(parent, name, Vec::new())?;
+        Ok(Node::Link(PathBuf::from(std::ffi::OsString::from_vec(
+            target.into_bytes(),
+        ))))
+    };
+    match rustix::fs::openat(parent, name, pin_flags(), rustix::fs::Mode::empty()) {
+        Ok(child)
+            if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&child)?.st_mode)
+                == rustix::fs::FileType::Symlink =>
+        {
+            link()
+        }
+        Ok(child) => Ok(Node::Fd(Arc::new(child))),
+        Err(rustix::io::Errno::LOOP) => link(),
+        Err(error) => Err(error.into()),
     }
-    if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&current)?.st_mode)
-        == rustix::fs::FileType::Symlink
-    {
-        return Err(std::io::Error::other("bind source is a link"));
-    }
-    Ok(current)
 }
 
 impl Sandbox for BwrapSandbox {
@@ -406,33 +484,29 @@ pub(crate) fn probe_owned(
     }
 }
 
-/// Probes `program` with a descriptor bind (`--ro-bind-fd`) first, so a capable
-/// bubblewrap costs one launch. When that fails, the plain probe decides
-/// whether the sandbox is usable at all; if it is, the result keeps the
-/// descriptor probe's error, and a mount that needs a descriptor refuses to
-/// wrap with it instead of falling back to a pathname.
-///
-/// Only Linux passes descriptors to a launch, so elsewhere only the plain probe runs.
+/// Probes `program` with a descriptor bind (`--ro-bind-fd`): every mount of a
+/// wrap is bound from a descriptor, so a bubblewrap that cannot do that is
+/// unavailable. Only Linux passes descriptors to a launch, so elsewhere the
+/// plain probe runs.
 fn probe_with_fd_binds(
     program: &Path,
     ledger: Option<&crate::SpawnLedger>,
-) -> Result<Option<String>, SandboxError> {
+) -> Result<(), SandboxError> {
     if !cfg!(target_os = "linux") {
-        probe_owned(program, ledger)?;
-        return Ok(None);
+        return probe_owned(program, ledger);
     }
-    match probe_fd_binds(program, ledger) {
-        Ok(()) => Ok(None),
-        Err(fd_error) => {
-            probe_owned(program, ledger)?;
-            Ok(Some(fd_error))
-        }
-    }
+    probe_fd_binds(program, ledger).map_err(|error| SandboxError::Unavailable {
+        detail: format!(
+            "{} cannot bind a descriptor (--bind-fd/--ro-bind-fd), which every sandboxed \
+             command needs; use a newer bubblewrap, such as the one the flake pins ({error})",
+            program.display()
+        ),
+    })
 }
 
 /// The plain probe's features plus `/` bound from a descriptor opened like a pinned source.
 fn probe_fd_binds(program: &Path, ledger: Option<&crate::SpawnLedger>) -> Result<(), String> {
-    let root = pin_source(Path::new("/")).map_err(|error| error.to_string())?;
+    let root = open_root().map_err(|error| error.to_string())?;
     let mut command = crate::owned::OwnedCommand::new(program);
     command
         .args([
@@ -550,15 +624,25 @@ mod tests {
             config,
             scratch: owned.path().to_path_buf(),
             _owned_scratch: Some(owned),
-            fd_binds_refused: None,
         }
     }
 
-    pub(super) fn is_mount(flag: &str) -> bool {
-        matches!(
-            flag,
-            "--bind" | "--bind-try" | "--ro-bind" | "--ro-bind-try" | "--bind-fd" | "--ro-bind-fd"
-        )
+    /// A temporary directory by its real path, which is how a descriptor names it.
+    pub(super) fn real_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        (dir, path)
+    }
+
+    /// `relative` below `root`, created as a directory.
+    pub(super) fn made(root: &Path, relative: &str) -> PathBuf {
+        let path = root.join(relative);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    pub(super) fn text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
     }
 
     /// The path a pinned source descriptor names now.
@@ -577,30 +661,23 @@ mod tests {
         }
     }
 
-    /// Every mount of `args` as (flag, source, destination). A descriptor mount
-    /// is shown with its pathname flag and the path its descriptor names.
+    /// Every mount of `args` as (flag, source, destination): the flag without
+    /// its `-fd`, and the path its descriptor names now.
     pub(super) fn mounts(args: &[String], fds: &InheritedFds) -> Vec<[String; 3]> {
         let mut found = Vec::new();
         let mut index = 0;
         while index + 2 < args.len() {
             let window = &args[index..index + 3];
-            if !is_mount(&window[0]) {
+            let Some(flag) = window[0].strip_suffix("-fd") else {
                 index += 1;
                 continue;
-            }
-            let mount = match window[0].strip_suffix("-fd") {
-                Some(flag) => {
-                    let slot: usize = window[1].parse().unwrap();
-                    let source = fd_path(&fds.0[slot - 3]);
-                    [
-                        flag.to_owned(),
-                        source.to_string_lossy().into_owned(),
-                        window[2].clone(),
-                    ]
-                }
-                None => [window[0].clone(), window[1].clone(), window[2].clone()],
             };
-            found.push(mount);
+            let slot: usize = window[1].parse().unwrap();
+            found.push([
+                flag.to_owned(),
+                text(&fd_path(&fds.0[slot - 3])),
+                window[2].clone(),
+            ]);
             index += 3;
         }
         found
@@ -616,6 +693,12 @@ mod tests {
         mounts(&args, &fds)
     }
 
+    fn has(mounts: &[[String; 3]], flag: &str, source: &Path, destination: &Path) -> bool {
+        mounts
+            .iter()
+            .any(|m| m[0] == flag && m[1] == text(source) && m[2] == text(destination))
+    }
+
     pub(super) fn spec(cwd: Option<PathBuf>) -> CommandSpec {
         CommandSpec {
             program: "sh".to_owned(),
@@ -625,34 +708,36 @@ mod tests {
         }
     }
 
-    // Given: 既定構成 / When: 引数を構築 / Then: 読取 bind・作業領域・一時 HOME・ネットワーク拒否が含まれる
+    // Given: 既定構成 / When: 引数を構築 / Then: 読取 bind・作業領域・一時 HOME・ネットワーク拒否が含まれ、
+    // どの mount も記述子から bind される
     #[test]
     fn default_argv_contains_isolation() {
-        let sandbox = sandbox(SandboxConfig::new(PathBuf::from("/workspace")));
-        let scratch = sandbox.scratch.to_string_lossy().into_owned();
+        let (_dir, workspace) = real_dir();
+        let sandbox = sandbox(SandboxConfig::new(workspace.clone()));
+        let scratch = sandbox.scratch.canonicalize().unwrap();
         let argv = sandbox.build_argv(&spec(None)).unwrap();
+        let mounted = planned_mounts(&sandbox, &spec(None));
+        assert!(has(&mounted, "--bind", &workspace, &workspace));
+        assert!(has(&mounted, "--bind", &scratch, Path::new("/tmp")));
         assert!(
-            argv.windows(3)
-                .any(|args| args == ["--bind", "/workspace", "/workspace"])
-        );
-        assert!(
-            argv.windows(3)
-                .any(|args| args[0] == "--bind" && args[1] == scratch && args[2] == "/tmp")
-        );
-        assert!(
-            argv.windows(3)
-                .any(|args| args[0] == "--bind" && args[1] == scratch && args[2] == args[1])
+            mounted.iter().any(|m| m[0] == "--bind"
+                && m[1] == text(&scratch)
+                && m[2] == text(&sandbox.scratch))
         );
         assert!(!argv.iter().any(|arg| arg == "--tmpfs"));
+        assert!(!argv.iter().any(|arg| matches!(
+            arg.as_str(),
+            "--bind" | "--ro-bind" | "--bind-try" | "--ro-bind-try"
+        )));
         assert!(argv.contains(&"--unshare-net".to_owned()));
-        let mounted = planned_mounts(&sandbox, &spec(None));
         for path in platform_system_regions() {
-            let path = path.to_str().unwrap();
+            let Ok(real) = path.canonicalize() else {
+                continue;
+            };
             assert!(
-                mounted
-                    .iter()
-                    .any(|m| m[0].starts_with("--ro-bind") && m[1] == path && m[2] == path),
-                "{path}"
+                has(&mounted, "--ro-bind", &real, &path),
+                "{}",
+                path.display()
             );
         }
     }
@@ -660,7 +745,8 @@ mod tests {
     // Given: ネットワーク許可構成 / When: 引数を構築 / Then: ネットワーク分離を指定しない
     #[test]
     fn allow_network_omits_unshare() {
-        let argv = sandbox(SandboxConfig::new(PathBuf::from("/workspace")).allow_network(true))
+        let (_dir, workspace) = real_dir();
+        let argv = sandbox(SandboxConfig::new(workspace).allow_network(true))
             .build_argv(&spec(None))
             .unwrap();
         assert!(!argv.contains(&"--unshare-net".to_owned()));
@@ -668,12 +754,12 @@ mod tests {
 
     #[test]
     fn private_processes_are_opt_in_and_preserved_with_network_access() {
-        let rustup = tempfile::tempdir().unwrap();
-        let toolchains = rustup.path().join("toolchains");
-        std::fs::create_dir(&toolchains).unwrap();
-        std::fs::write(rustup.path().join("settings.toml"), "private settings").unwrap();
-        let mut config = SandboxConfig::new(PathBuf::from("/workspace"));
-        config.boundary.rustup_home = Some(rustup.path().to_path_buf());
+        let (_dir, root) = real_dir();
+        let rustup = made(&root, "rustup");
+        let toolchains = made(&rustup, "toolchains");
+        std::fs::write(rustup.join("settings.toml"), "private settings").unwrap();
+        let mut config = SandboxConfig::new(made(&root, "workspace"));
+        config.boundary.rustup_home = Some(rustup.clone());
         let default = sandbox(config.clone());
         let mut command = spec(None);
         command.extra_env = vec![(
@@ -700,16 +786,12 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--unshare-pid")
         );
-        let toolchains = toolchains.to_string_lossy().into_owned();
-        assert!(
-            !default
-                .build_argv(&command)
-                .unwrap()
-                .windows(3)
-                .any(|args| {
-                    args[0] == "--ro-bind" && args[1] == toolchains && args[2] == toolchains
-                })
-        );
+        assert!(!has(
+            &planned_mounts(&default, &command),
+            "--ro-bind",
+            &toolchains,
+            &toolchains
+        ));
         let isolated = sandbox(config.isolate_processes());
         for boundary in [
             isolated.wrap(command.clone()).unwrap(),
@@ -720,16 +802,10 @@ mod tests {
                 .unwrap(),
         ] {
             assert!(boundary.args.iter().any(|arg| arg == "--unshare-pid"));
-            assert!(boundary.args.windows(3).any(|args| {
-                args[0] == "--ro-bind" && args[1] == toolchains && args[2] == toolchains
-            }));
-            for forbidden in [
-                rustup.path().to_path_buf(),
-                rustup.path().join("settings.toml"),
-            ] {
-                assert!(!boundary.args.windows(3).any(|args| {
-                    args[0] == "--ro-bind" && args[2] == forbidden.to_string_lossy()
-                }));
+            let mounted = mounts(&boundary.args, &boundary.fds);
+            assert!(has(&mounted, "--ro-bind", &toolchains, &toolchains));
+            for forbidden in [rustup.clone(), rustup.join("settings.toml")] {
+                assert!(!mounted.iter().any(|m| m[2] == text(&forbidden)));
             }
             assert!(path(&boundary).starts_with(
                 "/preferred/bin:/run/current-system/sw/bin:/tmp/home/.cargo/bin:/usr/bin:/bin"
@@ -739,12 +815,14 @@ mod tests {
 
     #[test]
     fn network_only_variant_preserves_every_other_boundary() {
+        let (_dir, root) = real_dir();
+        let workspace = made(&root, "workspace");
         let sandbox = sandbox(
-            SandboxConfig::new(PathBuf::from("/workspace"))
-                .ro_bind("/opt/readonly")
-                .rw_bind("/opt/writable"),
+            SandboxConfig::new(workspace.clone())
+                .ro_bind(made(&root, "readonly"))
+                .rw_bind(made(&root, "writable")),
         );
-        let command = spec(Some(PathBuf::from("/workspace/sub")));
+        let command = spec(Some(workspace.join("sub")));
         let original = sandbox.wrap(command.clone()).expect("isolated wrap");
         let network = sandbox
             .with_network_access()
@@ -757,9 +835,14 @@ mod tests {
             network.args,
             original
                 .args
-                .into_iter()
-                .filter(|arg| arg != "--unshare-net")
+                .iter()
+                .filter(|arg| *arg != "--unshare-net")
+                .cloned()
                 .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            mounts(&network.args, &network.fds),
+            mounts(&original.args, &original.fds)
         );
         assert_eq!(network.program, original.program);
         assert_eq!(network.env, original.env);
@@ -768,59 +851,71 @@ mod tests {
     // Given: 個別作業ディレクトリ / When: 引数を構築 / Then: 指定ディレクトリへ移動する
     #[test]
     fn spec_cwd_overrides_workspace() {
-        let argv = sandbox(SandboxConfig::new(PathBuf::from("/workspace")))
-            .build_argv(&spec(Some(PathBuf::from("/workspace/sub"))))
+        let (_dir, workspace) = real_dir();
+        let argv = sandbox(SandboxConfig::new(workspace.clone()))
+            .build_argv(&spec(Some(workspace.join("sub"))))
             .unwrap();
         assert!(
             argv.windows(2)
-                .any(|args| args == ["--chdir", "/workspace/sub"])
+                .any(|args| args[0] == "--chdir" && args[1] == text(&workspace.join("sub")))
         );
     }
 
-    // Given: 追加の読み取り bind / When: 引数を構築 / Then: 追加パスが含まれる
+    // Given: 追加の読み取り bind / When: 引数を構築 / Then: 追加パスが読み取り専用で含まれる
     #[test]
     fn extra_ro_bind_is_included() {
-        let argv = sandbox(SandboxConfig::new(PathBuf::from("/workspace")).ro_bind("/opt/data"))
-            .build_argv(&spec(None))
-            .unwrap();
-        assert!(
-            argv.windows(3)
-                .any(|args| args == ["--ro-bind-try", "/opt/data", "/opt/data"])
-        );
+        let (_dir, root) = real_dir();
+        let data = made(&root, "data");
+        let sandbox = sandbox(SandboxConfig::new(made(&root, "workspace")).ro_bind(&data));
+        assert!(has(
+            &planned_mounts(&sandbox, &spec(None)),
+            "--ro-bind",
+            &data,
+            &data
+        ));
     }
 
-    // Given: 追加の読み書き bind / When: 引数を構築 / Then: 必須 bind として追加パスが含まれる
+    // Given: 追加の読み書き bind / When: 引数を構築 / Then: 追加パスが読み書きで含まれ、無ければ包めない
     #[test]
     fn rw_bind_appends_bind_flag() {
-        let argv =
-            sandbox(SandboxConfig::new(PathBuf::from("/workspace")).rw_bind("/repo/.git/objects"))
-                .build_argv(&spec(None))
-                .unwrap();
-        assert!(
-            argv.windows(3)
-                .any(|args| args == ["--bind", "/repo/.git/objects", "/repo/.git/objects"])
-        );
+        let (_dir, root) = real_dir();
+        let objects = made(&root, "repo/.git/objects");
+        let config = SandboxConfig::new(made(&root, "workspace")).rw_bind(&objects);
+        let sandbox = sandbox(config);
+        assert!(has(
+            &planned_mounts(&sandbox, &spec(None)),
+            "--bind",
+            &objects,
+            &objects
+        ));
+        std::fs::remove_dir(&objects).unwrap();
+        assert!(matches!(
+            sandbox.build_argv(&spec(None)),
+            Err(SandboxError::InvalidSpec { .. })
+        ));
     }
 
     // Given: 読取親 bind と読み書き子 bind / When: 引数を構築 / Then: 子 bind が親 bind を後から上書きする
     #[test]
     fn rw_binds_ordered_after_ro_binds() {
-        let argv = sandbox(
-            SandboxConfig::new(PathBuf::from("/workspace"))
-                .ro_bind("/repo/.git")
-                .rw_bind("/repo/.git/objects"),
-        )
-        .build_argv(&spec(None))
-        .unwrap();
-        let ro_bind_index = argv
-            .windows(3)
-            .position(|args| args == ["--ro-bind-try", "/repo/.git", "/repo/.git"])
-            .expect("読み取り親 bind が含まれるはずです");
-        let rw_bind_index = argv
-            .windows(3)
-            .position(|args| args == ["--bind", "/repo/.git/objects", "/repo/.git/objects"])
-            .expect("読み書き子 bind が含まれるはずです");
-        assert!(ro_bind_index < rw_bind_index);
+        let (_dir, root) = real_dir();
+        let git = made(&root, "repo/.git");
+        let objects = made(&root, "repo/.git/objects");
+        let mounted = planned_mounts(
+            &sandbox(
+                SandboxConfig::new(made(&root, "workspace"))
+                    .ro_bind(&git)
+                    .rw_bind(&objects),
+            ),
+            &spec(None),
+        );
+        let position = |flag: &str, path: &Path| {
+            mounted
+                .iter()
+                .position(|m| m[0] == flag && m[1] == text(path) && m[2] == text(path))
+                .unwrap()
+        };
+        assert!(position("--ro-bind", &git) < position("--bind", &objects));
     }
 
     // Given: 存在しない bwrap / When: 機能確認 / Then: 利用不可として閉じる
@@ -869,15 +964,15 @@ mod tests {
     #[test]
     fn wrap_uses_detected_program() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("テンポラリディレクトリを作成できるはずです");
-        let script = dir.path().join("fake-bwrap");
+        let (_dir, root) = real_dir();
+        let script = root.join("fake-bwrap");
         std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("疑似 bwrap を作成できるはずです");
         // fs::write はハンドルを閉じてから返るため、後続の実行で ETXTBSY にならない。
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("疑似 bwrap に実行権限を設定できるはずです");
         let sandbox = BwrapSandbox::detect_with_program(
             &script,
-            SandboxConfig::new(PathBuf::from("/workspace")),
+            SandboxConfig::new(made(&root, "workspace")),
         )
         .expect("サンドボックスを構築できるはずです");
         let wrapped = sandbox.wrap(spec(None)).expect("コマンドを包めるはずです");
@@ -889,50 +984,47 @@ mod tests {
     }
 
     // Given: a boundary with every region kind / When: building bwrap argv from it /
-    // Then: every region is mounted and every host-path mount is a listed region
+    // Then: every region that exists is mounted, from its real path, and every mount is a region
     #[test]
     fn bwrap_mounts_exactly_the_boundary_regions() {
-        let cache = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(cache.path().join("registry/src")).unwrap();
-        std::fs::create_dir_all(cache.path().join("bin")).unwrap();
-        let scratch = tempfile::tempdir().unwrap();
-        let mut boundary = SandboxBoundary::new(PathBuf::from("/workspace"))
-            .cargo_cache(cache.path())
-            .read_only("/opt/readonly")
-            .read_write("/opt/writable")
-            .with_scratch(scratch.path());
+        let (_dir, root) = real_dir();
+        let cache = made(&root, "cargo");
+        made(&cache, "registry/src");
+        made(&cache, "bin");
+        let scratch = made(&root, "scratch");
+        let mut boundary = SandboxBoundary::new(made(&root, "workspace"))
+            .cargo_cache(&cache)
+            .read_only(made(&root, "readonly"))
+            .read_write(made(&root, "writable"))
+            .with_scratch(&scratch);
         boundary.rustup_home = None;
         let config = SandboxConfig::from_boundary(boundary);
-        let regions = config.boundary().regions();
+        let regions: Vec<_> = config
+            .boundary()
+            .regions()
+            .into_iter()
+            .filter_map(|region| Some((region.path.canonicalize().ok()?, region.access)))
+            .collect();
         let sandbox = BwrapSandbox {
             program: PathBuf::from("bwrap"),
-            scratch: scratch.path().to_path_buf(),
+            scratch: scratch.clone(),
             _owned_scratch: None,
-            fd_binds_refused: None,
             config,
         };
-        let argv = sandbox.build_argv(&spec(None)).unwrap();
-        let mounts = planned_mounts(&sandbox, &spec(None))
-            .into_iter()
-            .map(|[flag, source, destination]| (flag, source, destination))
-            .collect::<Vec<_>>();
-        for region in &regions {
-            let host = region.path.to_string_lossy();
-            let mounted = mounts.iter().any(|(flag, source, _)| {
-                *source == host
-                    && match region.access {
-                        crate::PathAccess::ReadWrite => flag.starts_with("--bind"),
-                        crate::PathAccess::ReadOnly => flag.starts_with("--ro-bind"),
+        let mounts = planned_mounts(&sandbox, &spec(None));
+        for (path, access) in &regions {
+            let mounted = mounts.iter().any(|[flag, source, _]| {
+                *source == text(path)
+                    && match access {
+                        crate::PathAccess::ReadWrite => flag == "--bind",
+                        crate::PathAccess::ReadOnly => flag == "--ro-bind",
                     }
             });
-            let missing_cache = !region.path.exists() && region.path.starts_with(cache.path());
-            assert!(mounted || missing_cache, "{host} is not mounted: {argv:?}");
+            assert!(mounted, "{} is not mounted: {mounts:?}", path.display());
         }
-        for (_, source, _) in &mounts {
+        for [_, source, _] in &mounts {
             assert!(
-                regions
-                    .iter()
-                    .any(|region| region.path == Path::new(source)),
+                regions.iter().any(|(path, _)| text(path) == *source),
                 "{source} is mounted but not in the boundary"
             );
         }
@@ -943,29 +1035,24 @@ mod tests {
     // shell sees only the boundary regions that file tools also check
     #[test]
     fn read_only_sibling_does_not_mount_the_shared_parent() {
-        let config =
-            SandboxConfig::new(PathBuf::from("/srv/repos/project")).ro_bind("/srv/repos/other");
+        let (_dir, root) = real_dir();
+        let repos = made(&root, "repos");
+        let other = made(&repos, "other");
+        let config = SandboxConfig::new(made(&repos, "project")).ro_bind(&other);
         let regions = config.boundary().regions();
-        let argv = sandbox(config).build_argv(&spec(None)).unwrap();
+        let mounted = planned_mounts(&sandbox(config), &spec(None));
 
         assert!(
-            !argv.iter().any(|arg| arg == "/srv/repos"),
-            "parent of a read-only region was mounted: {argv:?}"
+            !mounted.iter().any(|m| m[1] == text(&repos)),
+            "parent of a read-only region was mounted: {mounted:?}"
         );
-        assert!(
-            argv.windows(3)
-                .any(|args| args == ["--ro-bind-try", "/srv/repos/other", "/srv/repos/other"])
-        );
-        for args in argv
-            .windows(3)
-            .filter(|args| matches!(args[0].as_str(), "--ro-bind" | "--ro-bind-try"))
-        {
+        assert!(has(&mounted, "--ro-bind", &other, &other));
+        for [_, source, _] in mounted.iter().filter(|m| m[0] == "--ro-bind") {
             assert!(
                 regions
                     .iter()
-                    .any(|region| region.path == Path::new(&args[1])),
-                "{} is mounted but not in the boundary",
-                args[1]
+                    .any(|region| region.path.canonicalize().ok() == Some(PathBuf::from(source))),
+                "{source} is mounted but not in the boundary"
             );
         }
     }
@@ -974,39 +1061,37 @@ mod tests {
     // path and at /tmp, TMPDIR names the host path, and HOME and caches stay under /tmp/home
     #[test]
     fn configured_scratch_is_shared_by_host_path_and_tmp() {
-        let scratch = tempfile::tempdir().unwrap();
-        let path = scratch.path().join("thread");
-        let cache = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(cache.path().join("registry/src")).unwrap();
-        let mut config = SandboxConfig::new(PathBuf::from("/workspace"))
-            .cargo_cache(cache.path())
+        let (_dir, root) = real_dir();
+        let path = root.join("scratch/thread");
+        let cache = made(&root, "cargo");
+        made(&cache, "registry/src");
+        let mut config = SandboxConfig::new(made(&root, "workspace"))
+            .cargo_cache(&cache)
             .scratch_dir(&path);
         config.boundary.rustup_home = None;
         let sandbox = BwrapSandbox {
             program: PathBuf::from("bwrap"),
             scratch: path.clone(),
             _owned_scratch: None,
-            fd_binds_refused: None,
             config,
         };
         let wrapped = sandbox.wrap(spec(None)).unwrap();
         assert!(path.join("home/.cargo").is_dir());
-        let host = path.to_string_lossy().into_owned();
-        let tmp = wrapped
-            .args
-            .windows(3)
-            .position(|args| args == ["--bind", host.as_str(), "/tmp"])
-            .unwrap();
-        let same = wrapped
-            .args
-            .windows(3)
-            .position(|args| args == ["--bind", host.as_str(), host.as_str()])
-            .unwrap();
-        let cache_mount = wrapped
-            .args
-            .windows(3)
-            .position(|args| args[0] == "--ro-bind" && args[2] == "/tmp/home/.cargo/registry/src")
-            .unwrap();
+        let host = text(&path);
+        let mounted = mounts(&wrapped.args, &wrapped.fds);
+        let position = |flag: &str, source: &str, destination: &str| {
+            mounted
+                .iter()
+                .position(|m| m[0] == flag && m[1] == source && m[2] == destination)
+                .unwrap()
+        };
+        let tmp = position("--bind", &host, "/tmp");
+        let same = position("--bind", &host, &host);
+        let cache_mount = position(
+            "--ro-bind",
+            &text(&cache.join("registry/src")),
+            "/tmp/home/.cargo/registry/src",
+        );
         assert!(tmp < cache_mount && same < cache_mount);
         for (key, value) in [
             ("TMPDIR", host.as_str()),
@@ -1032,7 +1117,8 @@ mod tests {
     // Given: bubblewrap 方式 / When: コマンドを包む / Then: HOME は隔離先へ固定される
     #[test]
     fn wrapped_environment_overrides_home() {
-        let wrapped = sandbox(SandboxConfig::new(PathBuf::from("/workspace")))
+        let (_dir, workspace) = real_dir();
+        let wrapped = sandbox(SandboxConfig::new(workspace))
             .wrap(spec(None))
             .expect("コマンドを包めるはずです");
         assert!(
@@ -1045,9 +1131,10 @@ mod tests {
     // Given: 出力先を明示したコマンド / When: コマンドを包む / Then: scratch で上書きしない
     #[test]
     fn explicit_output_dir_is_kept() {
+        let (_dir, workspace) = real_dir();
         let mut command = spec(None);
         command.extra_env = vec![("EVORCH_OUTPUT_DIR".into(), "/workspace/out".into())];
-        let wrapped = sandbox(SandboxConfig::new(PathBuf::from("/workspace")))
+        let wrapped = sandbox(SandboxConfig::new(workspace))
             .wrap(command)
             .expect("コマンドを包めるはずです");
         let outputs: Vec<_> = wrapped
@@ -1064,13 +1151,14 @@ mod tests {
     // Then: the forced values win once each, and the other extra variables pass through
     #[test]
     fn forced_variables_win_over_extra_environment() {
+        let (_dir, workspace) = real_dir();
         let mut command = spec(None);
         command.extra_env = ["HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME"]
             .into_iter()
             .map(|key| (key.to_owned(), "/host".to_owned()))
             .chain([("CARGO_NET_OFFLINE".to_owned(), "true".to_owned())])
             .collect();
-        let sandbox = sandbox(SandboxConfig::new(PathBuf::from("/workspace")));
+        let sandbox = sandbox(SandboxConfig::new(workspace));
         let scratch = sandbox.scratch.to_string_lossy().into_owned();
 
         let wrapped = sandbox.wrap(command).expect("コマンドを包めるはずです");
@@ -1097,35 +1185,31 @@ mod tests {
     // Then: each command mounts the list current at that moment, with the run's access
     #[test]
     fn allowed_directories_follow_the_live_list_between_commands() {
-        let allowed = LivePaths::new(vec![PathBuf::from("/srv/first")]);
+        let (_dir, root) = real_dir();
+        let workspace = made(&root, "workspace");
+        let (first, second) = (made(&root, "first"), made(&root, "second"));
+        let allowed = LivePaths::new(vec![first.clone()]);
         let read_only = sandbox(SandboxConfig::from_boundary(
-            SandboxBoundary::new(PathBuf::from("/workspace"))
+            SandboxBoundary::new(workspace.clone())
                 .with_allowed(allowed.clone(), PathAccess::ReadOnly),
         ));
         let writable = sandbox(SandboxConfig::from_boundary(
-            SandboxBoundary::new(PathBuf::from("/workspace"))
-                .with_allowed(allowed.clone(), PathAccess::ReadWrite),
+            SandboxBoundary::new(workspace).with_allowed(allowed.clone(), PathAccess::ReadWrite),
         ));
-        let mounted = |sandbox: &BwrapSandbox, flag: &str, path: &str| {
-            sandbox
-                .build_argv(&spec(None))
-                .unwrap()
-                .windows(3)
-                .any(|args| args == [flag, path, path])
+        let mounted = |sandbox: &BwrapSandbox, flag: &str, path: &Path| {
+            has(&planned_mounts(sandbox, &spec(None)), flag, path, path)
         };
-        assert!(mounted(&read_only, "--ro-bind-try", "/srv/first"));
-        assert!(mounted(&writable, "--bind-try", "/srv/first"));
+        assert!(mounted(&read_only, "--ro-bind", &first));
+        assert!(mounted(&writable, "--bind", &first));
 
-        allowed.set(vec![PathBuf::from("/srv/second")]);
+        allowed.set(vec![second.clone()]);
 
-        for (sandbox, flag) in [(&read_only, "--ro-bind-try"), (&writable, "--bind-try")] {
-            assert!(mounted(sandbox, flag, "/srv/second"));
+        for (sandbox, flag) in [(&read_only, "--ro-bind"), (&writable, "--bind")] {
+            assert!(mounted(sandbox, flag, &second));
             assert!(
-                !sandbox
-                    .build_argv(&spec(None))
-                    .unwrap()
+                !planned_mounts(sandbox, &spec(None))
                     .iter()
-                    .any(|arg| arg == "/srv/first")
+                    .any(|m| m[1] == text(&first))
             );
         }
         let networked = read_only
@@ -1133,12 +1217,12 @@ mod tests {
             .unwrap()
             .wrap(spec(None))
             .unwrap();
-        assert!(
-            networked
-                .args
-                .windows(3)
-                .any(|args| args == ["--ro-bind-try", "/srv/second", "/srv/second"])
-        );
+        assert!(has(
+            &mounts(&networked.args, &networked.fds),
+            "--ro-bind",
+            &second,
+            &second
+        ));
     }
 
     // Given: a boundary with every region kind, including an allowed parent directory
@@ -1147,33 +1231,37 @@ mod tests {
     // directories, and the scratch, output, caches and project root come after them
     #[test]
     fn argv_mounts_host_paths_in_region_order() {
-        let cache = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(cache.path().join("registry/src")).unwrap();
-        let scratch = tempfile::tempdir().unwrap();
-        let mut boundary = SandboxBoundary::new(PathBuf::from("/var/project"))
+        let (_dir, root) = real_dir();
+        let cache = made(&root, "cargo");
+        made(&cache, "registry/src");
+        let scratch = made(&root, "scratch");
+        let var = made(&root, "var");
+        let notes = made(&root, "tmp/notes");
+        let out = made(&root, "var/tmp/out");
+        let writable = made(&root, "opt/writable");
+        let project = made(&root, "var/project");
+        let mut boundary = SandboxBoundary::new(project.clone())
             .with_allowed(
-                LivePaths::new(vec![PathBuf::from("/var"), PathBuf::from("/tmp/notes")]),
+                LivePaths::new(vec![var.clone(), notes.clone()]),
                 PathAccess::ReadOnly,
             )
-            .cargo_cache(cache.path())
-            .read_only("/var/tmp/out")
-            .read_write("/opt/writable")
-            .with_scratch(scratch.path());
+            .cargo_cache(&cache)
+            .read_only(&out)
+            .read_write(&writable)
+            .with_scratch(&scratch);
         boundary.rustup_home = None;
         let regions = boundary
             .regions()
             .into_iter()
-            .filter(|region| region.path.exists() || !region.path.starts_with(cache.path()))
-            .map(|region| region.path.to_string_lossy().into_owned())
+            .filter_map(|region| region.path.canonicalize().ok())
+            .map(|path| text(&path))
             .collect::<Vec<_>>();
         let sandbox = BwrapSandbox {
             program: PathBuf::from("bwrap"),
-            scratch: scratch.path().to_path_buf(),
+            scratch: scratch.clone(),
             _owned_scratch: None,
-            fd_binds_refused: None,
             config: SandboxConfig::from_boundary(boundary),
         };
-        let argv = sandbox.build_argv(&spec(None)).unwrap();
         let mounts = planned_mounts(&sandbox, &spec(None));
         let host_paths = mounts
             .iter()
@@ -1181,79 +1269,47 @@ mod tests {
             .map(|args| args[1].clone())
             .collect::<Vec<_>>();
         assert_eq!(host_paths, regions);
-        let position = |destination: &str| {
+        let position = |destination: &Path| {
             mounts
                 .iter()
-                .position(|args| args[2] == destination)
-                .unwrap_or_else(|| panic!("{destination} is not mounted: {argv:?}"))
+                .position(|args| args[2] == text(destination))
+                .unwrap_or_else(|| panic!("{} is not mounted: {mounts:?}", destination.display()))
         };
-        let scratch = scratch.path().to_string_lossy().into_owned();
-        assert!(position("/tmp") < position("/tmp/notes"));
-        for later in [
-            scratch.as_str(),
-            "/var/tmp/out",
-            "/opt/writable",
-            "/var/project",
-        ] {
-            assert!(position("/var") < position(later), "{later}");
+        assert!(position(Path::new("/tmp")) < position(&notes));
+        for later in [&scratch, &out, &writable, &project] {
+            assert!(position(&var) < position(later), "{}", later.display());
         }
     }
 
-    // Given: a Cargo cache inside a writable allowed HOME subtree, so the plan classifies its
-    // source writable / When: the source is swapped for a link to a directory outside, after the
-    // descriptors were opened, and then the same plan is opened again / Then: the bind is made from
-    // a descriptor of the original source, never by pathname, and after the swap the source is left
-    // out instead of following the link.
-    #[test]
-    fn a_writable_cache_source_is_pinned_and_a_swap_cannot_redirect_it() {
-        use std::os::unix::fs::MetadataExt;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let home = root.join("home");
-        let shared = home.join("shared");
-        let outside = root.join("outside");
-        let cargo = shared.join("cargo");
-        let source = cargo.join("registry/src");
-        for dir in [&source, &outside] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let mut boundary = SandboxBoundary::new(root.join("project"))
-            .cargo_cache(&cargo)
-            .with_allowed(LivePaths::new(vec![shared.clone()]), PathAccess::ReadWrite);
-        boundary.host_home = Some(home.clone());
-        boundary.rustup_home = None;
-        let sandbox = sandbox(SandboxConfig::from_boundary(boundary));
-        let plan = sandbox
-            .config
-            .boundary
-            .mount_plan(Some(&sandbox.scratch), false);
-        let destination = "/tmp/home/.cargo/registry/src";
+    /// The device and inode `fd` names.
+    pub(super) fn identity(fd: &std::os::fd::OwnedFd) -> (u64, u64) {
+        let stat = rustix::fs::fstat(fd).unwrap();
+        (stat.st_dev as u64, stat.st_ino as u64)
+    }
 
-        let (args, fds) = sandbox.argv_for_mounts(&spec(None), &plan.mounts).unwrap();
+    /// The device and inode of `path` now.
+    pub(super) fn identity_of(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// The descriptor bound at `destination` by `flag` (without `-fd`).
+    pub(super) fn bound<'a>(
+        args: &[String],
+        fds: &'a InheritedFds,
+        flag: &str,
+        destination: &Path,
+    ) -> &'a std::os::fd::OwnedFd {
+        let flag = format!("{flag}-fd");
         let at = args
             .windows(3)
-            .position(|a| a[0] == "--bind-fd" && a[2] == destination)
-            .expect("the writable cache is bound from a descriptor");
-        let pinned = &fds.0[args[at + 1].parse::<usize>().unwrap() - 3];
-        assert!(!args.iter().any(|arg| Path::new(arg) == source));
-
-        let moved = root.join("moved");
-        std::fs::rename(&source, &moved).unwrap();
-        std::os::unix::fs::symlink(&outside, &source).unwrap();
-
-        let stat = rustix::fs::fstat(pinned).unwrap();
-        let original = std::fs::metadata(&moved).unwrap();
-        assert_eq!(
-            (stat.st_dev as u64, stat.st_ino as u64),
-            (original.dev(), original.ino())
-        );
-        let (args, fds) = sandbox.argv_for_mounts(&spec(None), &plan.mounts).unwrap();
-        assert!(!args.windows(3).any(|a| a[2] == destination), "{args:?}");
-        assert!(fds.0.iter().all(|fd| fd_path(fd) != outside));
-        assert!(!args.iter().any(|arg| Path::new(arg).starts_with(&outside)));
+            .position(|a| a[0] == flag && a[2] == text(destination))
+            .unwrap_or_else(|| panic!("no {flag} at {}: {args:?}", destination.display()));
+        &fds.0[args[at + 1].parse::<usize>().unwrap() - 3]
     }
 
-    fn fixed(host: &Path, destination: &str, access: PathAccess) -> BoundaryMount {
+    pub(super) fn fixed(host: &Path, destination: &Path, access: PathAccess) -> BoundaryMount {
         BoundaryMount {
             host: host.into(),
             sandbox: destination.into(),
@@ -1267,11 +1323,63 @@ mod tests {
         }
     }
 
-    fn scratch_mount(scratch: &Path) -> BoundaryMount {
+    pub(super) fn declared(host: &Path, destination: &Path, access: PathAccess) -> BoundaryMount {
         BoundaryMount {
             fixed_root: false,
-            ..fixed(scratch, "/tmp", PathAccess::ReadWrite)
+            ..fixed(host, destination, access)
         }
+    }
+
+    pub(super) fn cache(host: &Path, destination: &Path, access: PathAccess) -> BoundaryMount {
+        BoundaryMount {
+            cache: true,
+            ..fixed(host, destination, access)
+        }
+    }
+
+    pub(super) fn scratch_mount(sandbox: &BwrapSandbox) -> BoundaryMount {
+        declared(&sandbox.scratch, Path::new("/tmp"), PathAccess::ReadWrite)
+    }
+
+    // Given: a Cargo cache inside a writable allowed HOME subtree, so the plan classifies its
+    // source writable / When: the source is swapped for a link to a directory outside, after the
+    // descriptors were opened, and then the same plan is wrapped again / Then: the bind is made
+    // from a descriptor of the original source, and the later wrap fails instead of following or
+    // dropping the replaced source.
+    #[test]
+    fn a_writable_cache_source_is_pinned_and_a_swap_cannot_redirect_it() {
+        let (_dir, root) = real_dir();
+        let home = root.join("home");
+        let shared = home.join("shared");
+        let outside = made(&root, "outside");
+        let cargo = shared.join("cargo");
+        let source = made(&cargo, "registry/src");
+        let mut boundary = SandboxBoundary::new(made(&root, "project"))
+            .cargo_cache(&cargo)
+            .with_allowed(LivePaths::new(vec![shared.clone()]), PathAccess::ReadWrite);
+        boundary.host_home = Some(home.clone());
+        boundary.rustup_home = None;
+        let sandbox = sandbox(SandboxConfig::from_boundary(boundary));
+        let plan = sandbox
+            .config
+            .boundary
+            .mount_plan(Some(&sandbox.scratch), false);
+        let destination = Path::new("/tmp/home/.cargo/registry/src");
+
+        let (args, fds) = sandbox.argv_for_mounts(&spec(None), &plan.mounts).unwrap();
+        let pinned = bound(&args, &fds, "--bind", destination);
+        assert!(!args.iter().any(|arg| Path::new(arg) == source));
+
+        let moved = root.join("moved");
+        std::fs::rename(&source, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+
+        assert_eq!(identity(pinned), identity_of(&moved));
+        let error = sandbox
+            .argv_for_mounts(&spec(None), &plan.mounts)
+            .unwrap_err();
+        assert!(matches!(error, SandboxError::InvalidSpec { .. }), "{error}");
+        assert!(error.to_string().contains("link"), "{error}");
     }
 
     // Given: a source mounted writable and then read-only at the same destination over the
@@ -1280,219 +1388,167 @@ mod tests {
     // from a slot of its own; nothing follows the link.
     #[test]
     fn a_source_is_pinned_once_so_a_swap_between_its_mounts_redirects_neither() {
-        use std::os::unix::fs::MetadataExt;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let (source, outside, moved, scratch) = (
-            root.join("cargo/registry/src"),
-            root.join("outside"),
-            root.join("moved"),
-            root.join("scratch"),
-        );
-        for dir in [&source, &outside, &scratch] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let destination = "/tmp/home/.cargo/registry/src";
+        let (_dir, root) = real_dir();
+        let source = made(&root, "cargo/registry/src");
+        let outside = made(&root, "outside");
+        let moved = root.join("moved");
+        let destination = Path::new("/tmp/home/.cargo/registry/src");
+        let sandbox = sandbox(SandboxConfig::new(made(&root, "project")));
         let mounts = [
-            scratch_mount(&scratch),
+            scratch_mount(&sandbox),
             fixed(&source, destination, PathAccess::ReadWrite),
             fixed(&source, destination, PathAccess::ReadOnly),
         ];
-        let sandbox = sandbox(SandboxConfig::new(root.join("project")));
         let mut opened = 0;
         let (args, fds) = sandbox
             .argv_with_pins(&spec(None), &mounts, &mut |path| {
-                opened += 1;
-                let fd = pin_source(path)?;
-                std::fs::rename(&source, &moved).unwrap();
-                std::os::unix::fs::symlink(&outside, &source).unwrap();
-                Ok(fd)
+                if path == source {
+                    opened += 1;
+                    std::fs::rename(&source, &moved).unwrap();
+                    std::os::unix::fs::symlink(&outside, &source).unwrap();
+                }
             })
             .unwrap();
 
         assert_eq!(opened, 1);
-        let binds: Vec<_> = args.windows(3).filter(|a| a[2] == destination).collect();
+        let binds: Vec<_> = args
+            .windows(3)
+            .filter(|a| a[2] == text(destination))
+            .collect();
         assert_eq!(
             binds.iter().map(|a| a[0].as_str()).collect::<Vec<_>>(),
             ["--bind-fd", "--ro-bind-fd"]
         );
         assert_ne!(binds[0][1], binds[1][1]);
-        let original = std::fs::metadata(&moved).unwrap();
         for bind in binds {
-            let stat = rustix::fs::fstat(&*fds.0[bind[1].parse::<usize>().unwrap() - 3]).unwrap();
-            assert_eq!(
-                (stat.st_dev as u64, stat.st_ino as u64),
-                (original.dev(), original.ino())
-            );
+            let fd = &fds.0[bind[1].parse::<usize>().unwrap() - 3];
+            assert_eq!(identity(fd), identity_of(&moved));
         }
     }
 
-    // Given: sources that cannot be pinned / When: wrapping / Then: a read-only mount over a
-    // writable one fails the wrap, since leaving it out would leave the destination writable;
-    // a read-only mount over nothing writable and a writable mount are left out.
+    // Given: sources that cannot be pinned / When: wrapping each plan / Then: a restriction (a
+    // read-only mount inside an earlier writable one other than the scratch) fails the wrap,
+    // whether it is absent or replaced by a link, and so does any source that is not absent but
+    // cannot be pinned; only an absent cache and an absent optional grant are left out.
     #[test]
-    fn an_unpinnable_restriction_fails_the_wrap_and_an_unpinnable_grant_is_left_out() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let scratch = root.join("scratch");
-        std::fs::create_dir_all(&scratch).unwrap();
+    fn only_absent_caches_and_absent_grants_are_left_out() {
+        let (_dir, root) = real_dir();
+        let open = made(&root, "open");
         let gone = root.join("gone");
-        let sandbox = sandbox(SandboxConfig::new(root.join("project")));
-        let refuse = &mut |_: &Path| Err(std::io::Error::other("replaced"));
+        let linked = root.join("linked");
+        std::os::unix::fs::symlink(&open, &linked).unwrap();
+        let sandbox = sandbox(SandboxConfig::new(made(&root, "project")));
+        let (w, inside) = (Path::new("/w"), Path::new("/w/locked"));
+        let wrap =
+            |mounts: &[BoundaryMount]| sandbox.argv_with_pins(&spec(None), mounts, &mut |_| {});
+        let refused = |mounts: &[BoundaryMount], what: &Path| {
+            let error = wrap(mounts).unwrap_err();
+            assert!(matches!(error, SandboxError::InvalidSpec { .. }), "{error}");
+            assert!(
+                error.to_string().contains(&*what.to_string_lossy()),
+                "{error}"
+            );
+        };
+        let writable = fixed(&open, w, PathAccess::ReadWrite);
 
-        let restriction = [
-            scratch_mount(&scratch),
-            fixed(&gone, "/tmp/home/.cargo", PathAccess::ReadOnly),
-        ];
-        let error = sandbox
-            .argv_with_pins(&spec(None), &restriction, refuse)
-            .unwrap_err();
-        assert!(matches!(error, SandboxError::InvalidSpec { .. }), "{error}");
-        assert!(error.to_string().contains("/tmp/home/.cargo"), "{error}");
-
-        let grants = [
-            fixed(&gone, "/opt/tool", PathAccess::ReadOnly),
-            scratch_mount(&scratch),
-            fixed(&gone, "/tmp/home/shared", PathAccess::ReadWrite),
-        ];
-        let (args, fds) = sandbox
-            .argv_with_pins(&spec(None), &grants, refuse)
-            .unwrap();
-        assert!(fds.0.is_empty());
-        assert!(
-            !args
-                .iter()
-                .any(|arg| arg == "/opt/tool" || arg == "/tmp/home/shared")
+        for restriction in [
+            declared(&gone, inside, PathAccess::ReadOnly),
+            fixed(&linked, inside, PathAccess::ReadOnly),
+        ] {
+            refused(&[writable.clone(), restriction], inside);
+        }
+        refused(
+            &[
+                writable.clone(),
+                cache(&linked, inside, PathAccess::ReadOnly),
+            ],
+            inside,
         );
+        refused(
+            &[BoundaryMount {
+                optional: false,
+                ..declared(&gone, Path::new("/required"), PathAccess::ReadWrite)
+            }],
+            Path::new("/required"),
+        );
+
+        let (args, fds) = wrap(&[
+            scratch_mount(&sandbox),
+            declared(&gone, Path::new("/tmp/home/data"), PathAccess::ReadOnly),
+            declared(&gone, Path::new("/grant"), PathAccess::ReadWrite),
+            writable.clone(),
+            cache(&gone, inside, PathAccess::ReadOnly),
+        ])
+        .unwrap();
+        let destinations: Vec<_> = mounts(&args, &fds)
+            .into_iter()
+            .map(|m| m[2].clone())
+            .collect();
+        assert_eq!(destinations, ["/tmp", "/w"]);
     }
 
-    // Given: a writable source pinned at a destination and a read-only child mounted by pathname
+    // Given: a writable source pinned at a destination and a read-only child declared by path
     // inside it / When: the source is renamed away and replaced by an empty directory right after
     // it is pinned / Then: the child is still bound read-only, from the original source's child,
     // so it does not turn writable through the pinned parent.
     #[test]
     fn a_child_inside_a_pinned_source_is_opened_through_that_source() {
-        use std::os::unix::fs::MetadataExt;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let (source, moved, scratch) = (
-            root.join("cargo/registry/src"),
-            root.join("moved"),
-            root.join("scratch"),
-        );
-        let locked = source.join("locked");
-        for dir in [&locked, &scratch] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let destination = "/tmp/home/.cargo/registry/src";
-        let child = BoundaryMount {
-            fixed_root: false,
-            ..fixed(
-                &locked,
-                "/tmp/home/.cargo/registry/src/locked",
-                PathAccess::ReadOnly,
-            )
-        };
+        let (_dir, root) = real_dir();
+        let source = made(&root, "cargo/registry/src");
+        let locked = made(&source, "locked");
+        let moved = root.join("moved");
+        let destination = Path::new("/tmp/home/.cargo/registry/src");
+        let sandbox = sandbox(SandboxConfig::new(made(&root, "project")));
         let mounts = [
-            scratch_mount(&scratch),
+            scratch_mount(&sandbox),
             fixed(&source, destination, PathAccess::ReadWrite),
-            child,
+            declared(&locked, &destination.join("locked"), PathAccess::ReadOnly),
         ];
-        let sandbox = sandbox(SandboxConfig::new(root.join("project")));
         let (args, fds) = sandbox
             .argv_with_pins(&spec(None), &mounts, &mut |path| {
-                let fd = pin_source(path)?;
-                std::fs::rename(&source, &moved).unwrap();
-                std::fs::create_dir(&source).unwrap();
-                Ok(fd)
+                if path == source {
+                    std::fs::rename(&source, &moved).unwrap();
+                    std::fs::create_dir(&source).unwrap();
+                }
             })
             .unwrap();
 
-        let bind = args
-            .windows(3)
-            .find(|a| a[2] == "/tmp/home/.cargo/registry/src/locked")
-            .expect("the child is still bound");
-        assert_eq!(bind[0], "--ro-bind-fd", "{args:?}");
-        let stat = rustix::fs::fstat(&*fds.0[bind[1].parse::<usize>().unwrap() - 3]).unwrap();
-        let original = std::fs::metadata(moved.join("locked")).unwrap();
-        assert_eq!(
-            (stat.st_dev as u64, stat.st_ino as u64),
-            (original.dev(), original.ino())
-        );
+        let child = bound(&args, &fds, "--ro-bind", &destination.join("locked"));
+        assert_eq!(identity(child), identity_of(&moved.join("locked")));
     }
 
-    // Given: a read-only custom CARGO_HOME inside an allowed HOME subtree, with one cache present
-    // and the others absent / When: wrapping / Then: the absent caches and their projections are
-    // omitted together and the wrap succeeds, while the present cache is still bound read-only.
+    // Given: declared sources reached through links, one relative with `..` and one absolute /
+    // When: wrapping them, and the same paths as fixed sources / Then: a declared source follows
+    // each link once inside the tree, and a fixed source refuses the link.
     #[test]
-    fn absent_cache_families_are_omitted_instead_of_failing_the_wrap() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let home = root.join("home");
-        let shared = home.join("shared");
-        let cargo = shared.join("cargo");
-        std::fs::create_dir_all(cargo.join("registry/src")).unwrap();
-        let mut boundary = SandboxBoundary::new(root.join("project"))
-            .cargo_cache(&cargo)
-            .with_allowed(LivePaths::new(vec![shared.clone()]), PathAccess::ReadOnly);
-        boundary.host_home = Some(home.clone());
-        boundary.rustup_home = None;
-        let sandbox = sandbox(SandboxConfig::from_boundary(boundary));
-        let plan = sandbox
-            .config
-            .boundary
-            .mount_plan(Some(&sandbox.scratch), false);
-        assert!(
-            plan.mounts
-                .iter()
-                .any(|m| m.sandbox == Path::new("/tmp/home/.cargo/git/checkouts")),
-            "the plan holds the absent cache"
-        );
-
-        let (args, _) = sandbox.argv_for_mounts(&spec(None), &plan.mounts).unwrap();
-        assert!(
-            !args.iter().any(|arg| arg.contains("git/checkouts")),
-            "{args:?}"
-        );
-        assert!(
-            args.windows(3)
-                .any(|a| a[0] == "--ro-bind-fd" && a[2] == "/tmp/home/.cargo/registry/src"),
-            "{args:?}"
-        );
-    }
-
-    // Given: a bubblewrap whose probe could not bind a descriptor / When: wrapping a plan with
-    // and without a pinned source / Then: the first fails as unavailable instead of falling back to
-    // a pathname, and the second wraps.
-    #[test]
-    fn a_bubblewrap_without_descriptor_binds_refuses_only_plans_that_need_them() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let source = root.join("cache");
-        std::fs::create_dir_all(&source).unwrap();
-        let mut sandbox = sandbox(SandboxConfig::new(root.join("project")));
-        sandbox.fd_binds_refused = Some("probe failed".into());
-
-        let error = sandbox
-            .argv_with_pins(
-                &spec(None),
-                &[fixed(&source, "/cache", PathAccess::ReadOnly)],
-                &mut pin_source,
-            )
-            .unwrap_err();
-        assert!(matches!(error, SandboxError::Unavailable { .. }), "{error}");
-        assert!(error.to_string().contains("--bind-fd"), "{error}");
-        let plain = BoundaryMount {
-            fixed_root: false,
-            ..fixed(&source, "/cache", PathAccess::ReadOnly)
-        };
-        let (args, _) = sandbox
-            .argv_with_pins(&spec(None), &[plain], &mut pin_source)
-            .unwrap();
-        assert!(
-            args.windows(3)
-                .any(|a| a[0] == "--ro-bind-try" && a[2] == "/cache")
-        );
+    fn declared_sources_follow_links_in_the_tree_and_fixed_sources_refuse_them() {
+        let (_dir, root) = real_dir();
+        let target = made(&root, "usr/bin");
+        let relative = root.join("bin");
+        std::os::unix::fs::symlink("usr/../usr/bin", &relative).unwrap();
+        let absolute = root.join("absolute");
+        std::os::unix::fs::symlink(&target, &absolute).unwrap();
+        let sandbox = sandbox(SandboxConfig::new(made(&root, "project")));
+        for link in [&relative, &absolute] {
+            let (args, fds) = sandbox
+                .argv_with_pins(
+                    &spec(None),
+                    &[declared(link, Path::new("/bin"), PathAccess::ReadOnly)],
+                    &mut |_| {},
+                )
+                .unwrap();
+            let fd = bound(&args, &fds, "--ro-bind", Path::new("/bin"));
+            assert_eq!(identity(fd), identity_of(&target));
+            assert!(
+                sandbox
+                    .argv_with_pins(
+                        &spec(None),
+                        &[fixed(link, Path::new("/bin"), PathAccess::ReadOnly)],
+                        &mut |_| {},
+                    )
+                    .is_err()
+            );
+        }
     }
 
     #[test]
