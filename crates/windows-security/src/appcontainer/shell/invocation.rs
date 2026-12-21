@@ -122,13 +122,17 @@ impl Invocation {
             return Err(invalid());
         }
         let (first, mut suffix) = Command::stage(&script, shell, false)?;
+        // Git snapshots can include separately authorized common metadata.
+        // Every consumer, even after another filter, must be a fixed stdin
+        // filter. Keep caller-registered programs off that snapshot.
+        let allow_argv = shell && !matches!(first.0, Kind::Git(..));
         let mut tail = Vec::new();
         while !suffix.is_empty() {
             if tail.len() + 1 >= crate::job::JobSession::MAX_PIPELINE_STAGES {
                 return Err(invalid());
             }
             let next = suffix.strip_prefix('|').ok_or_else(invalid)?;
-            let (consumer, rest) = Command::stage(next, shell, true)?;
+            let (consumer, rest) = Command::stage(next, allow_argv, true)?;
             // A project executable needs a different snapshot grant.
             // Never make executable project files visible to an alias.
             if matches!(consumer.0, Kind::Portable { .. })
@@ -519,7 +523,8 @@ impl Command {
         let cmd = Self::parse(stage, false)?;
         if !suffix.is_empty() {
             match &cmd.0 {
-                Kind::Git(..) => return Err(invalid()),
+                // Replay and verifier parsing keep the standalone grammar.
+                Kind::Git(..) if !shell => return Err(invalid()),
                 Kind::Script(_) => {
                     let (name, args) = split_name(stage);
                     if !["echo", "type", "dir"]
@@ -645,7 +650,7 @@ impl Command {
                 ),
                 _ => git::Operation::Status(crate::git_status::Options::parse(text).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput,
-                        "run git diff, git ls-files or git status --short as a standalone command")
+                        "use git diff, git ls-files or git status --short")
                 })?),
             };
             return Ok(Self(Kind::Git(operation, None)));
@@ -1048,6 +1053,73 @@ mod tests {
             "git %COMMAND%",
         ] {
             assert!(Invocation::parse(script.into()).is_err(), "{script}");
+        }
+    }
+
+    #[test]
+    fn shell_git_filters_preserve_the_producers_read_only_grant() {
+        use std::path::Path;
+        let cwd = Path::new("nested");
+        for producer in [
+            "git ls-files",
+            "git show :2:./file",
+            "git log -1 --format=%s",
+            "git.exe rev-parse HEAD",
+            "git diff --cached --name-only",
+            "git diff HEAD~1 HEAD --name-status",
+            "git status --short",
+            "git diff HEAD",
+            "git diff -- src",
+        ] {
+            let text = format!("{producer} | rg src - | findstr /i line | sort");
+            assert!(Invocation::parse(text.clone()).is_err());
+            assert!(Invocation::replay(text.clone()).is_err());
+            let mut plan = Invocation::shell(text).unwrap();
+            plan.allow_project_edits();
+            assert_eq!(plan.tail.len(), 3);
+            assert!(plan.ordinary_git() && plan.requires_project() && plan.requires_pipes());
+            let layout = plan.layout(cwd).unwrap().unwrap();
+            assert!(!layout.edit_data && layout.image.is_none() && layout.create.is_none());
+            match producer {
+                "git diff -- src" => assert!(matches!(layout.scope, Scope::Git {cwd: base, target}
+                    if base == cwd && target == cwd.join("src"))),
+                "git diff HEAD" | "git status --short" => {
+                    assert!(matches!(layout.scope, Scope::Worktree(None)));
+                }
+                _ => assert!(
+                    matches!(layout.scope, Scope::GitMetadata(dir) if dir == cwd),
+                    "{producer}"
+                ),
+            }
+        }
+        for tail in [
+            r#"argv ["@local-rg","HEAD",".git/config"]"#,
+            r#"argv ["./tool.exe"]"#,
+            r".\tool.exe",
+            "git log -1 --oneline",
+            "type input.txt",
+            "findstr pattern input.txt",
+            "findstr /f:list pattern",
+            "sort input.txt",
+            "rg src",
+            "rg src - input.txt",
+            "rg --files -",
+            "fd src -",
+            "sort >log",
+            "sort && type input.txt",
+        ] {
+            for prefix in ["", "sort | ", "rg src - | sort | "] {
+                let text = format!("git ls-files | {prefix}{tail}");
+                assert!(Invocation::shell(text.clone()).is_err(), "{text}");
+            }
+        }
+        for text in [
+            "git status --short | sort | sort | sort | sort",
+            "git commit | sort",
+            "git diff || type input.txt | sort",
+            "type input.txt | git ls-files",
+        ] {
+            assert!(Invocation::shell(text.into()).is_err(), "{text}");
         }
     }
 

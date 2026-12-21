@@ -9,7 +9,7 @@ use tools::{GitDiff, Tool, ToolError};
 
 const CASE: &str = "git::packaged_worker_reports_unstaged_changes";
 
-fn seed(workspace: &Path) {
+fn git_commands(workspace: &Path, commands: &[&[&str]]) {
     // Only Git for Windows and fixture-controlled input, before any
     // untrusted metadata or executables have been placed in the project.
     let git = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
@@ -18,24 +18,7 @@ fn seed(workspace: &Path) {
     let pinned =
         windows_security::installation::Directory::pin(&workspace.canonicalize().unwrap()).unwrap();
     let workspace = pinned.dos_path().unwrap();
-    for args in [
-        &["init", "--template="][..],
-        &["config", "core.autocrlf", "true"],
-        &["config", "core.filemode", "false"],
-        &["add", "--", "sibling.txt", "下"],
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-q",
-            "-m",
-            "initial",
-        ],
-        &["worktree", "add", "-q", "-b", "linked", "tree 日本語"],
-        &["add", "--", "staged.txt"],
-    ] {
+    for &args in commands {
         let mut cmd = Command::new(&git);
         for (key, _) in std::env::vars_os() {
             if key
@@ -60,6 +43,41 @@ fn seed(workspace: &Path) {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+pub(super) fn track_input(workspace: &Path) {
+    git_commands(
+        workspace,
+        &[
+            &["init", "--template="],
+            &["config", "core.filemode", "false"],
+            &["add", "--", "input.txt", "other.txt"],
+        ],
+    );
+}
+
+fn seed(workspace: &Path) {
+    git_commands(
+        workspace,
+        &[
+            &["init", "--template="],
+            &["config", "core.autocrlf", "true"],
+            &["config", "core.filemode", "false"],
+            &["add", "--", "sibling.txt", "下"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ],
+            &["worktree", "add", "-q", "-b", "linked", "tree 日本語"],
+            &["add", "--", "staged.txt"],
+        ],
+    );
 }
 
 fn check_installation() {
@@ -244,6 +262,7 @@ async fn separate_project(primary: &Path) {
         output.content
     );
     super::configure_shell_handles();
+    let sibling = project.join("sibling.txt");
     let shell = tools::tools::Shell::new(policy)
         .with_spawn_ledger(ledger.clone())
         .with_default_cwd(project);
@@ -259,7 +278,7 @@ async fn separate_project(primary: &Path) {
         ("git diff HEAD --name-only", "1.txt"),
         ("git status --porcelain", " M "),
     ];
-    // One GitDiff above, then one worker for each shell invocation.
+    // A whole pipeline, including a failed stage, shares one ledger entry.
     let workers = 1 + queries.len() as u64;
     for (cmd, expected) in queries {
         let out = shell.execute(json!({"command":cmd})).await.unwrap();
@@ -274,7 +293,83 @@ async fn separate_project(primary: &Path) {
             out.content
         );
     }
+    let pipelines = [
+        // Exercise metadata, working files and every fixed stdin filter.
+        (
+            "git ls-files | rg sibling - | findstr sibling | sort",
+            0,
+            "sibling.txt",
+        ),
+        ("git diff HEAD | rg secondary -", 0, "+secondary"),
+        ("git log -1 --format=%s | findstr initial", 0, "initial"),
+        // No match and an unsuccessful producer both survive a successful sort.
+        ("git ls-files | rg absent - | sort", 1, ""),
+        ("git show HEAD:missing.txt | sort", 1, "Error:"),
+        // A filter may exit before reading stdin. If both fail, Git comes first.
+        (
+            r#"git show HEAD:missing.txt | rg "[" -"#,
+            1,
+            "regex parse error",
+        ),
+    ];
+    let workers = workers + pipelines.len() as u64;
+    for (cmd, code, expected) in pipelines {
+        let out = shell
+            .execute(json!({"command":cmd,"timeout_ms":15000}))
+            .await
+            .unwrap();
+        let lines = out.content.replace("\r\n", "\n");
+        let status = format!("exit_code: {code}\n");
+        assert_eq!(out.is_error, code != 0, "{cmd}: {lines}");
+        assert!(lines.starts_with(&status), "{cmd}: {lines}");
+        if code == 0 || expected.is_empty() {
+            assert_eq!(lines[status.len()..].trim_end(), expected, "{cmd}");
+        } else {
+            assert!(lines.contains(expected), "{cmd}: {lines}");
+        }
+    }
+    // A bad filter does not drain stdin. A writer with more than a pipe
+    // buffer must finish too. The writer can fail first on the closed pipe.
+    let data = b"secondary and a long value\r\n".repeat(18000);
+    fs::write(&sibling, &data).unwrap();
+    let out = shell
+        .execute(json!({
+            "command":r#"git diff -- sibling.txt | rg "[" -"#, "timeout_ms":15000,
+        }))
+        .await
+        .unwrap();
+    let code = out.content.lines().next();
+    assert!(
+        out.is_error
+            && matches!(code, Some("exit_code: 1" | "exit_code: 2"))
+            && out.content.contains("regex parse error")
+            && !out.content.contains("timed out"),
+        "{}",
+        out.content
+    );
+    assert_eq!(fs::read(&sibling).unwrap(), data);
+    let workers = workers + 1;
+    for command in [
+        r#"git ls-files | rg sibling - | argv ["@local-rg","HEAD",".git/config"]"#,
+        "git ls-files | findstr sibling other.txt",
+    ] {
+        assert!(shell.execute(json!({"command":command})).await.is_err());
+    }
+    let command = "git ls-files | sort";
+    assert!(
+        shell
+            .execute(json!({"command":command,"interactive":true}))
+            .await
+            .is_err()
+    );
+    assert!(
+        shell
+            .execute(json!({"command":command,"cwd":primary}))
+            .await
+            .is_err()
+    );
     paths.set(vec![]);
+    assert!(shell.execute(json!({"command":command})).await.is_err());
     assert!(tool.execute(json!({})).await.is_err());
     assert_eq!(fs::read(admin.join("index")).unwrap(), index);
     assert!(!admin.join("index.lock").exists());

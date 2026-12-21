@@ -175,6 +175,7 @@ fn only_ordinary_git_queries_can_use_a_second_directory_and_never_request_edits(
     for (script, offline, eligible) in [
         ("git diff", false, true),
         ("git status --short", false, true),
+        ("git ls-files | rg src - | sort", false, true),
         ("git branch --show-current", true, false),
         ("type notes.txt", false, false),
         ("argv [\"./tool.exe\"]", false, false),

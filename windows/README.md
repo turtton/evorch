@@ -501,8 +501,14 @@ for diagnosis and use a new output directory.
   Read a staged file with `git show :src/main.rs` or `git show :0:./main.rs`.
   During a merge, use `git show :1:src/main.rs` for the common ancestor,
   `:2:` for our side and `:3:` for their side. Missing stages return an error.
-* Run Git commands individually without pipes or a terminal. The pinned
-  worker reads the private snapshot and never writes the index or fetches
+* Run Git without a terminal. In `shell` and `tools.shell` you can pipe
+  Git output to up to three stdin filters, for example
+  `git ls-files | rg src - | sort` or `git log -20 --oneline | findstr /i setup`.
+  Only `rg` with an explicit `-` input, `findstr` with a pattern and `sort`
+  without arguments are allowed after Git. All stages share the same
+  read-only snapshot and 512 MiB Job limit. Registered tools and project
+  executables cannot join this pipeline. Replay still requires a standalone
+  Git query. The pinned worker never writes the index or fetches
   objects. For `ls-files`, `log`, `show`, `branch --show-current`,
   `rev-parse HEAD` and cached name lists, Core copies the path to the
   working directory and repository metadata along that path. Unrelated
@@ -549,7 +555,7 @@ for diagnosis and use a new output directory.
   `.gitattributes` before requesting status. The worker checks the local
   branch or detached HEAD and honors project ignore files.
   It refuses settings that can change the report, including external exclude
-  files. Run status alone without pipes or an interactive terminal.
+  files.
 * The default isolated shell accepts one line of Windows `cmd.exe`
   builtins, including `type` and `set`. The commands `dir` and `dir /b`
   list files and directories by name without querying the volume root.
@@ -670,8 +676,8 @@ for diagnosis and use a new output directory.
   The first search still limits the entire snapshot. A script outside
   `src` would be unavailable in the second example. Registered tools and
   project executables cannot share a pipeline.
-* Pipe output from a project program, registered tool, `type`, `dir`, `echo`
-  or a supported utility through up to three
+* Pipe output from a Git query, project program, registered tool, `type`,
+  `dir`, `echo` or a supported utility through up to three
   filters. Each filter can be `sort` (no options), `rg PATTERN -` or `findstr` (one pattern
   and optional `/i`, `/n`, `/l`, `/v`, `/r`, `/x` switches).
   Try `type README.md | findstr /i build | sort` or `dir /b | sort`.

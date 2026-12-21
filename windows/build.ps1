@@ -145,7 +145,10 @@ if ($TestWorker -or $TestRecovery -or $BuildWorkbenchTests) {
                 )
             }
             if ($TestWorker) {
-                $cases.tools = @('tools::run_js::normalize::tests::')
+                $cases.tools = @(
+                    'tools::run_js::normalize::tests::',
+                    'tools::run_js::description::tests::'
+                )
             }
             foreach ($package in $cases.Keys) {
                 try {

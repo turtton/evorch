@@ -145,7 +145,8 @@ mod tests {
             SHELL_HINT.contains("run_js")
                 && text.contains("dir /b")
                 && text.contains("fd -e rs | rg tests -")
-                && !text.contains("git ls-files")
+                && text.contains("git ls-files | rg src - | sort")
+                && !text.contains("git ls-files -z")
         );
         #[cfg(unix)]
         assert!(SHELL_HINT.contains("cat > script.py <<EOF"));

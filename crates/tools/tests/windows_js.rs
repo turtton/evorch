@@ -173,11 +173,12 @@ mod isolated {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const COMMANDS: [&str; 4] = [
+    const COMMANDS: [&str; 5] = [
         "type input.txt",
         "findstr isolated input.txt",
         "type input.txt | findstr isolated | sort | findstr /i ISOLATED",
         "fd -e txt | rg input -",
+        "git ls-files | rg input - | sort",
     ];
     struct Host {
         shell: Shell,
@@ -232,6 +233,8 @@ mod isolated {
         let project = root.path().join("project");
         std::fs::create_dir(&project).unwrap();
         std::fs::write(project.join("input.txt"), "isolated-result\r\n").unwrap();
+        std::fs::write(project.join("other.txt"), "omitted\r\n").unwrap();
+        super::git::track_input(&project);
         let ledger = SpawnLedger::new();
         let policy =
             sandbox::platform::detect_owned(sandbox::SandboxConfig::new(project.clone()), &ledger)
@@ -252,7 +255,19 @@ mod isolated {
             ..Default::default()
         };
         let result = js.execute_with_context(&ctx,json!({
-            "code":"const v=await tools.shell({command:'type input.txt'}); if (!v.ok) throw new Error(v.text); const line=await tools.shell({command:'findstr isolated input.txt'}); if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text); const pipe=await tools.shell({command:'type input.txt | findstr isolated | sort | findstr /i ISOLATED'}); if (!pipe.ok || pipe.text.trim()!==line.text.trim()) throw new Error(pipe.text); const search=await tools.shell({command:'fd -e txt | rg input -'}); if (!search.ok || !search.text.includes('input.txt')) throw new Error(search.text); return pipe.text.trim().toUpperCase();",
+            "code": r#"
+                const v=await tools.shell({command:'type input.txt'});
+                if (!v.ok) throw new Error(v.text);
+                const line=await tools.shell({command:'findstr isolated input.txt'});
+                if (!line.ok || v.text.trim()!==line.text.trim()) throw new Error(line.text);
+                const pipe=await tools.shell({command:'type input.txt | findstr isolated | sort | findstr /i ISOLATED'});
+                if (!pipe.ok || pipe.text.trim()!==line.text.trim()) throw new Error(pipe.text);
+                const search=await tools.shell({command:'fd -e txt | rg input -'});
+                if (!search.ok || !search.text.includes('input.txt')) throw new Error(search.text);
+                const tracked=await tools.shell({command:'git ls-files | rg input - | sort'});
+                if (!tracked.ok || !tracked.text.includes('input.txt') || tracked.text.includes('other.txt')) throw new Error(tracked.text);
+                return pipe.text.trim().toUpperCase();
+            "#,
             "timeout_ms":30000,
         })).await.unwrap();
         assert!(
