@@ -537,3 +537,30 @@ fn cancelling_while_copying_a_standalone_tool_retires_the_unstarted_stage() {
 mod edits;
 mod formatter;
 mod verifier;
+
+#[test]
+fn the_build_output_retry_keeps_its_directory_and_obeys_cancellation() {
+    let f = Fixture::new();
+    let target = f.project.join("target");
+    fs::create_dir(&target).unwrap();
+    let outside = f._dir.path().join("unrelated");
+    fs::write(&outside, b"private").unwrap();
+    fs::hard_link(&outside, target.join("artifact")).unwrap();
+    let mut copied = false;
+    let mut between = false;
+    let result = f.prepare("git diff", &mut || {
+        if fs::read_dir(&f.parent)?.next().is_some() {
+            copied = true;
+        } else if copied {
+            // The failed stage has been retired. Its target pin must still
+            // deny replacement even before the next stage is created.
+            assert!(fs::rename(&target, f.project.join("replacement")).is_err());
+            between = true;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    });
+    assert!(between && matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+    fs::rename(target, f.project.join("replacement")).unwrap();
+    f.clean();
+}

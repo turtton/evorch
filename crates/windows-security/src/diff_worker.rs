@@ -104,6 +104,7 @@ fn selected(filter: Option<&str>, path: &str) -> bool {
 
 enum Query<'a> {
     Diff(Source, Option<&'a str>),
+    OmittedTarget,
     ListFiles(&'a str),
     Status(crate::git_status::Options, &'a str),
 }
@@ -152,6 +153,27 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
         }
         Query::Status(options, cwd) => {
             return measure::status::run(root, &settings, &entries, options, cwd);
+        }
+        Query::OmittedTarget => {
+            // Trust only the final private index. A tracked cache must never
+            // turn into a set of deletions because of a staging failure.
+            if entries.iter().any(|entry| {
+                entry
+                    .path
+                    .split('/')
+                    .next()
+                    .is_some_and(|part| part.eq_ignore_ascii_case("target"))
+            }) || fs::read_dir(root.join("target"))?.next().is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the target directory could not be copied and may contain tracked files",
+                ));
+            }
+            if entries.is_empty() {
+                return Ok(Vec::new());
+            }
+            None
         }
         Query::Diff(Source::Worktree, _) if entries.is_empty() => return Ok(Vec::new()),
         Query::Diff(Source::Worktree, path) => path,
@@ -228,6 +250,15 @@ pub fn run() -> io::Result<()> {
         }
         let output = measure::query_head(&root, query)?;
         return io::stdout().lock().write_all(&output);
+    }
+    if first == crate::git_patch::OMIT_TARGET {
+        let root = PathBuf::from(args.next().ok_or_else(unsupported)?);
+        if !root.is_absolute() || args.next().is_some() {
+            return Err(unsupported());
+        }
+        return io::stdout()
+            .lock()
+            .write_all(&query(&root, Query::OmittedTarget)?);
     }
     let source = Source::from_marker(&first);
     let list = first == "--list-files";

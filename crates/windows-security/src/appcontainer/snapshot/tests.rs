@@ -566,3 +566,68 @@ fn explicit_searches_select_only_exact_roots_and_check_each_ancestor() {
     assert!(f.command(cmd, "", all, &mut || Ok(())).is_err());
     f.clean();
 }
+
+#[test]
+fn only_target_capacity_errors_offer_a_smaller_unstaged_snapshot() {
+    use crate::appcontainer::{Invocation, token::Package};
+    let f = Fixture::new();
+    let target = f.root.join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("output"), [0; 4096]).unwrap();
+    // Three root entries plus one in "sub folder", ten ordinary bytes.
+    let limits = Limits {
+        entries: 4,
+        bytes: 10,
+        depth: 3,
+    };
+    for limits in [
+        limits,
+        Limits {
+            entries: 5,
+            ..limits
+        },
+    ] {
+        let original = f
+            .command("git diff", "", limits, &mut || Ok(()))
+            .err()
+            .unwrap();
+        assert_eq!(original.kind(), io::ErrorKind::FileTooLarge);
+        let failed = original.downcast::<BuildOutput>().unwrap();
+        f.clean();
+        let mut cmd = Invocation::git_diff(None);
+        cmd.omit_target(failed.pin).unwrap();
+        let project = Project::for_package(
+            &f.parent,
+            &f.root,
+            f.id,
+            cmd.layout(Path::new("")).unwrap().unwrap(),
+            limits,
+            &mut || Ok(()),
+            Package::new().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_dir(project.stage.cwd.join("target"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(fs::read(project.stage.cwd.join("data")).unwrap(), b"file");
+        project.close().unwrap();
+        f.clean();
+    }
+    for limits in [
+        Limits {
+            entries: 3,
+            ..limits
+        },
+        Limits { bytes: 9, ..limits },
+    ] {
+        let failure = f
+            .command("git diff", "", limits, &mut || Ok(()))
+            .err()
+            .unwrap();
+        assert!(failure.downcast::<BuildOutput>().is_err());
+        f.clean();
+    }
+}

@@ -772,3 +772,75 @@ fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
         }
     }
 }
+
+#[test]
+fn unfiltered_diff_checks_the_index_before_omitting_unrelated_build_output() {
+    if !requested() {
+        return;
+    }
+    let f = Fixture::new();
+    let target = f.workspace.join("target");
+    fs::create_dir(&target).unwrap();
+    let tracked = target.join("versioned.txt");
+    let text = f.workspace.join("sub folder/changed.txt");
+    fs::write(&text, b"before\n").unwrap();
+    fs::write(&tracked, b"tracked\n").unwrap();
+    fs::write(f.workspace.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+    f.git(&["add", "."]);
+    fs::write(&text, b"after\r\n").unwrap();
+    fs::write(&tracked, b"also edited\r\n").unwrap();
+    let normal = f.git(&["diff"]);
+    assert!(String::from_utf8_lossy(&normal).contains("also edited"));
+    assert_eq!(f.worker("", None, true), normal);
+
+    fs::remove_file(&tracked).unwrap();
+    let deleted = f.git(&["diff"]);
+    assert!(String::from_utf8_lossy(&deleted).contains("-tracked"));
+    assert_eq!(f.worker("", None, true), deleted);
+    let data = f.temp.path().join("unrelated");
+    fs::write(&data, "not project data").unwrap();
+    let alias = target.join("object.lib");
+    fs::hard_link(&data, &alias).unwrap();
+    // An omitted tracked deletion must not produce even the unrelated patch.
+    f.worker("", None, false);
+    f.git(&["update-index", "--force-remove", "target/versioned.txt"]);
+    let expected = f.git(&["diff"]);
+    assert!(String::from_utf8_lossy(&expected).contains("+after\n"));
+    assert_eq!(f.worker("", None, true), expected);
+    assert_eq!(
+        f.execute(
+            "sub folder",
+            Invocation::parse("git diff".into()).unwrap(),
+            true
+        ),
+        expected
+    );
+    for script in [
+        "git status -s",
+        "git diff --cached",
+        "git diff HEAD",
+        "git diff -- target",
+    ] {
+        assert!(
+            f.prepare("", Invocation::parse(script.into()).unwrap())
+                .is_err(),
+            "{script}"
+        );
+    }
+    assert!(f.session("target", None).is_err());
+
+    fs::write(
+        f.workspace.join("sub folder/.gitattributes"),
+        "* diff=custom\n",
+    )
+    .unwrap();
+    f.worker("", None, false);
+    fs::remove_file(f.workspace.join("sub folder/.gitattributes")).unwrap();
+    fs::hard_link(&data, f.workspace.join("other")).unwrap();
+    assert!(f.session("", None).is_err());
+    fs::remove_file(f.workspace.join("other")).unwrap();
+    f.git(&["-C", "sub folder", "init", "--template="]);
+    assert!(f.session("sub folder", None).is_err());
+    assert_eq!(fs::read_to_string(&data).unwrap(), "not project data");
+    assert_eq!(fs::read_dir(&f.private).unwrap().count(), 0);
+}

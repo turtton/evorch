@@ -225,11 +225,26 @@ pub fn verify_owner(handle: &impl AsRawHandle) -> io::Result<()> {
     verify(handle, SE_KERNEL_OBJECT, false, None)
 }
 
+// Keep hard links distinct from an ACL, reparse or identity error. Importers
+// may omit an unrelated build tree, but can never read the linked file.
+#[derive(Debug)]
+struct MultipleLinks;
+impl std::fmt::Display for MultipleLinks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("expected a file with exactly one link")
+    }
+}
+impl std::error::Error for MultipleLinks {}
+
 /// Return volume and file index for a regular object, refusing reparse points and hard-linked files.
 pub fn identity(file: &File) -> io::Result<(u64, u64)> {
     let info = file_information(file)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1 {
-        return Err(denied());
+        return Err(if info.nNumberOfLinks > 1 {
+            io::Error::new(io::ErrorKind::PermissionDenied, MultipleLinks)
+        } else {
+            denied()
+        });
     }
     Ok(object_id(&info))
 }

@@ -8,6 +8,10 @@ pub(crate) enum Source {
     Head { no_renames: bool },
 }
 
+/// Internal request. The staged root contains an empty target directory.
+/// The worker must prove that no index entry could have been omitted.
+pub(crate) const OMIT_TARGET: &str = "--worktree-with-empty-target";
+
 const HEAD: &str = "--diff-head";
 const HEAD_SEPARATE: &str = "--diff-head --no-renames";
 const STAGED: &str = "--cached";

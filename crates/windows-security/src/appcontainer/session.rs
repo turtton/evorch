@@ -60,24 +60,37 @@ impl Session {
         source: &Path,
         expected: (u64, u64),
         cwd: &Path,
-        command: Invocation,
+        mut command: Invocation,
         cpu: Option<crate::job::CpuQuota>,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         check()?;
         let profile = Profile::new()?;
-        let package = Package::derive(profile.id)?;
-        let mut project = match command.layout(cwd)? {
-            None => Project::empty(parent, package)?,
-            Some(layout) => Project::for_package(
-                parent,
-                source,
-                expected,
-                layout,
-                Limits::default(),
-                check,
-                package,
-            )?,
+        let mut prepare = |command: &Invocation| {
+            let package = Package::derive(profile.id)?;
+            match command.layout(cwd)? {
+                None => Project::empty(parent, package),
+                Some(layout) => Project::for_package(
+                    parent,
+                    source,
+                    expected,
+                    layout,
+                    Limits::default(),
+                    check,
+                    package,
+                ),
+            }
+        };
+        let mut project = match prepare(&command) {
+            Ok(project) => project,
+            Err(error) => {
+                // No process has started. A tagged copy failure retains the
+                // original target handle after retirement of the first stage.
+                // The second attempt uses the original deadline and profile.
+                let output = error.downcast::<super::snapshot::BuildOutput>()?;
+                command.omit_target(output.pin)?;
+                prepare(&command)?
+            }
         };
         project.stage.cpu = cpu;
         let command = command.pin(&mut project.stage, expected, check)?;

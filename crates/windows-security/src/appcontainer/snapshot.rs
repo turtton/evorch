@@ -169,6 +169,14 @@ impl Project {
                             &layout.scope,
                             check,
                         )?;
+                        #[cfg(test)]
+                        if matches!(layout.scope, Scope::Worktree(_)) {
+                            eprintln!(
+                                "Unstaged diff snapshot copied {} bytes and charged {} entries",
+                                limits.bytes - import.remaining.bytes,
+                                limits.entries - import.remaining.entries
+                            );
+                        }
                         if layout
                             .expected
                             .is_some_and(|tree| tree.len() != import.verified)
@@ -281,6 +289,38 @@ impl Project {
     }
 }
 
+// This error is produced only while copying the exact root target
+// directory. Project::build preserves the type only after successful cleanup.
+#[derive(Debug)]
+pub(super) struct BuildOutput {
+    pub pin: File,
+    source: io::Error,
+}
+
+impl std::fmt::Display for BuildOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not stage target ({})", self.source)
+    }
+}
+impl std::error::Error for BuildOutput {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug)]
+struct Capacity;
+impl std::fmt::Display for Capacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot entry or byte limit exceeded")
+    }
+}
+impl std::error::Error for Capacity {}
+
+fn capacity() -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, Capacity)
+}
+
 struct Item {
     name: OsString,
     handle: File,
@@ -296,7 +336,7 @@ fn names(dir: &File, max: usize, check: Check<'_>) -> io::Result<Vec<OsString>> 
     }
     let mut names = relative::enumerate_checked(&cursor, max.saturating_add(1), check)?;
     if names.len() > max {
-        return Err(io::ErrorKind::FileTooLarge.into());
+        return Err(capacity());
     }
     names.sort_unstable();
     Ok(names)
@@ -372,13 +412,37 @@ impl Import<'_> {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 let dest = self.objects.create(destination, path, true)?;
-                Some(self.copy_dir(&handle, &dest, depth + 1, tail, &scope.child(&name)?, check)?)
+                let child = scope.child(&name)?;
+                match self.copy_dir(&handle, &dest, depth + 1, tail, &child, check) {
+                    Ok(children) => Some(children),
+                    Err(source)
+                        if matches!(scope, Scope::Worktree(None))
+                            && name == "target"
+                            && source.get_ref().is_some_and(|e| {
+                                e.is::<Capacity>() || e.is::<crate::MultipleLinks>()
+                            }) =>
+                    {
+                        #[cfg(test)]
+                        eprintln!(
+                            "Build output stopped the first snapshot with {} bytes and {} entries left",
+                            self.remaining.bytes, self.remaining.entries
+                        );
+                        return Err(io::Error::new(
+                            source.kind(),
+                            BuildOutput {
+                                pin: handle,
+                                source,
+                            },
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
             } else if meta.is_file() {
                 self.remaining.bytes = self
                     .remaining
                     .bytes
                     .checked_sub(bytes)
-                    .ok_or(io::ErrorKind::FileTooLarge)?;
+                    .ok_or_else(capacity)?;
                 use sha2::{Digest, Sha256};
                 let writable = self.writable.filter(|_| {
                     self.edits

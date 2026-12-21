@@ -369,6 +369,12 @@ for diagnosis and use a new output directory.
   Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
   Git for Windows line endings unless the repository sets `core.autocrlf`.
   Each object or working file and the entire patch must fit in 16 MiB.
+  If hard links or the entry or byte limit inside the project's root
+  `target` directory prevent an unfiltered unstaged diff, Core can rebuild
+  the snapshot once before launch, retaining the empty directory. The Git
+  worker then checks the entire index and refuses to produce a patch if
+  `target` or any of its contents are tracked. This applies to `git_diff`
+  and plain `git diff` in the root repository, with `cwd` outside `target`.
 * Use `git branch --show-current` to get the local branch name, even
   before the first commit. It prints nothing for a detached HEAD.
   Use `git rev-parse HEAD` for the full commit ID. It requires a verified

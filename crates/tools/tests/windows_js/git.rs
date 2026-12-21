@@ -112,6 +112,13 @@ async fn packaged_worker_reports_unstaged_changes() {
     fs::write(workspace.join("sibling.txt"), "elsewhere\r\n").unwrap();
     fs::write(sub.join("項目 1.txt"), "after\r\n").unwrap();
     fs::write(workspace.join("evorch-git-worker.exe"), "shadow").unwrap();
+    // The two unfiltered requests must still register just one process
+    // each, even if a Cargo build leaves hard links under target.
+    let target = workspace.join("target");
+    fs::create_dir(&target).unwrap();
+    let built = root.path().join("artifact");
+    fs::write(&built, "not a source file").unwrap();
+    fs::hard_link(&built, target.join("artifact")).unwrap();
     let git = workspace.join(".git");
     let index = fs::read(git.join("index")).unwrap();
     let start = Instant::now();

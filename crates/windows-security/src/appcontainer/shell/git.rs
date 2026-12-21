@@ -10,6 +10,9 @@ pub(super) enum Operation {
         source: crate::git_patch::Source,
         path: Option<String>,
     },
+    // Never parsed from a shell command. Retain the original directory
+    // through reconstruction of the snapshot and verification of its root.
+    OmittedTarget(File),
     ListFiles,
     Head(crate::git_head::Query),
     Status(crate::git_status::Options),
@@ -74,6 +77,14 @@ impl Operation {
                 if let Some(marker) = source.marker() {
                     args.insert(0, marker.into());
                 }
+                Ok(args)
+            }
+            Self::OmittedTarget(_pin) => {
+                let mut args = repository::prepare(stage, None)?;
+                if args.as_slice() != [stage.workspace.join("source").into_os_string()] {
+                    return Err(denied());
+                }
+                args.insert(0, crate::git_patch::OMIT_TARGET.into());
                 Ok(args)
             }
             Self::Head(query) => {

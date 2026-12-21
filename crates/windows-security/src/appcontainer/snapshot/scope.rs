@@ -8,6 +8,10 @@ pub(in crate::appcontainer) use search::SearchRoots;
 
 pub(in crate::appcontainer) enum Scope<'a> {
     Full,
+    /// The root of an unfiltered unstaged diff. Only its second, prelaunch
+    /// attempt can have a pin. Its children are normally full snapshots.
+    Worktree(Option<&'a File>),
+    EmptyTarget,
     Search {
         cwd: &'a Path,
         roots: &'a SearchRoots,
@@ -63,10 +67,37 @@ impl Scope<'_> {
         remaining: &mut usize,
         check: Check<'_>,
     ) -> io::Result<Vec<OsString>> {
-        let listing = names(dir, *remaining, check)?;
+        if matches!(self, Self::EmptyTarget) {
+            check()?;
+            return Ok(Vec::new());
+        }
+        let mut listing = names(dir, *remaining, check)?;
         *remaining -= listing.len();
         let (cwd, attributes, target) = match self {
             Self::Full => return Ok(listing),
+            Self::EmptyTarget => unreachable!(),
+            Self::Worktree(pin) => {
+                // Finish every other entry first, including the entire
+                // repository. Copy and verification use identical ordering.
+                if let Ok(index) =
+                    listing.binary_search_by(|n| n.as_os_str().cmp(OsStr::new("target")))
+                {
+                    if let Some(pin) = pin {
+                        let target = relative::open_source(dir, Path::new("target"))?;
+                        if identity(&target)? != identity(pin)?
+                            || !target.metadata()?.is_dir()
+                            || !optional(dir, &listing, OsStr::new("target"))?
+                        {
+                            return Err(denied());
+                        }
+                    }
+                    let last = listing.len() - 1;
+                    listing[index..=last].rotate_left(1);
+                } else if pin.is_some() {
+                    return Err(denied());
+                }
+                return Ok(listing);
+            }
             Self::Search { cwd, roots, whole } => {
                 return Self::select_operands(listing, cwd, roots, *whole, check);
             }
@@ -99,7 +130,9 @@ impl Scope<'_> {
     pub(super) fn child(&self, name: &OsStr) -> io::Result<Scope<'_>> {
         let part = Path::new(name);
         match self {
-            Self::Full => Ok(Scope::Full),
+            Self::Worktree(Some(_)) if name == "target" => Ok(Scope::EmptyTarget),
+            Self::Full | Self::Worktree(_) => Ok(Scope::Full),
+            Self::EmptyTarget => Err(denied()),
             Self::Search { cwd, roots, whole } => search::child(cwd, roots, *whole, name),
             Self::GitMetadata(cwd) => {
                 if name == ".git" {

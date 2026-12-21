@@ -322,6 +322,14 @@ impl Invocation {
             nested: self.cargo_offline || self.requires_pipes() || self.uses_search(),
             scope: match &self.first.0 {
                 Kind::Search(_, args) => Scope::search(cwd, &args.roots),
+                Kind::Git(git::Operation::Diff {
+                    source: crate::git_patch::Source::Worktree,
+                    path: None,
+                }) if !inside_target(cwd) => Scope::Worktree(None),
+                Kind::Git(git::Operation::OmittedTarget(pin)) if !inside_target(cwd) => {
+                    Scope::Worktree(Some(pin))
+                }
+                Kind::Git(git::Operation::OmittedTarget(_)) => return Err(invalid()),
                 Kind::Git(git::Operation::ListFiles | git::Operation::Head(_)) => {
                     Scope::GitMetadata(cwd)
                 }
@@ -338,6 +346,20 @@ impl Invocation {
                 _ => Scope::Full,
             },
         }))
+    }
+
+    pub(in crate::appcontainer) fn omit_target(&mut self, pin: File) -> io::Result<()> {
+        if !matches!(
+            self.first.0,
+            Kind::Git(git::Operation::Diff {
+                source: crate::git_patch::Source::Worktree,
+                path: None
+            })
+        ) {
+            return Err(invalid());
+        }
+        self.first = Command(Kind::Git(git::Operation::OmittedTarget(pin)));
+        Ok(())
     }
 
     pub(in crate::appcontainer) fn pin(
@@ -361,6 +383,12 @@ impl Invocation {
                 .collect::<io::Result<_>>()?,
         })
     }
+}
+
+fn inside_target(cwd: &std::path::Path) -> bool {
+    cwd.iter()
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("target"))
 }
 
 // Infer only an unconditional, literal echo redirection. This recognizes
