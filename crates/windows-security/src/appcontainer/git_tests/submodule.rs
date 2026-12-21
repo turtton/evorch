@@ -64,6 +64,12 @@ fn cached_name_reports_ignore_only_paired_submodule_pointers_when_requested() {
             fs::hard_link(&outside, root.join(path).join("unrelated")).unwrap();
         }
         assert_eq!(invoke(command, true), expected);
+        assert_eq!(
+            invoke("show HEAD:./例", true),
+            f.git(&["show", "HEAD:sub folder/例"])
+        );
+        invoke("show HEAD:lib", false);
+        invoke("show HEAD:lib/unrelated", false);
         assert_eq!(fs::read(&outside).unwrap(), b"unchanged");
         assert_eq!(fs::read(&index).unwrap(), before);
         // A filter must never hide an unsupported transition elsewhere.
@@ -74,6 +80,10 @@ fn cached_name_reports_ignore_only_paired_submodule_pointers_when_requested() {
         invoke(&scoped, false);
         stage("lib", "100644", blob.trim());
         invoke(&scoped, false);
+        stage("lib", "160000", blob.trim());
+        f.git(&["commit", "-qm", "gitlink points at real blob"]);
+        invoke("show HEAD:lib", false);
+        assert_eq!(invoke("show HEAD:./例", true), b"staged\n");
         assert!(!root.join(".git/index.lock").exists());
     }
 }

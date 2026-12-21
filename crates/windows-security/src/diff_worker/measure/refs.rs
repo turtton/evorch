@@ -134,15 +134,17 @@ pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::R
         HeadQuery::Commit => writeln!(output, "{}", head.tip.ok_or_else(unsupported)?.id)?,
         HeadQuery::Blob(path) => {
             let tip = head.tip.ok_or_else(unsupported)?;
-            // flatten accepts only regular blobs, with unique long names.
             let tree = tree::flatten(
                 &store,
                 tip.commit.tree(),
                 &mut budget,
-                tree::Gitlinks::Reject,
+                tree::Gitlinks::Opaque,
             )?;
-            let (_, id) = tree.get(&path).ok_or_else(unsupported)?;
-            output.extend_from_slice(original(&store, *id, &mut Vec::new())?);
+            // A gitlink is never a file, even if it names a local blob.
+            let Some(&(0o100644 | 0o100755, id)) = tree.get(&path) else {
+                return Err(unsupported());
+            };
+            output.extend_from_slice(original(&store, id, &mut Vec::new())?);
         }
         HeadQuery::Log(options) => {
             return history::report(
