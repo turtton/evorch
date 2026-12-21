@@ -313,6 +313,17 @@ never lends that region's access to the new name.
    the PTY is allocated before the profile is compiled and its device is passed as a parameter; the
    current order in `shell.rs` (wrap, then `OwnedPtyChild::spawn_in`) is changed for that.
 
+   As built (step 6): reading, writing and resizing the inherited terminal need no rule. Setting its
+   modes and the job-control ioctls (`TIOCSPGRP` and the like) do: without a rule, an interactive
+   shell starts with "no job control" and `stty` cannot set modes. Two base rules cover the
+   terminal, with no parameter and no change to the order in `shell.rs`:
+   `file-read* file-write-data file-ioctl` on `/dev/tty`, and `file-ioctl` alone on
+   `^/dev/ttys[0-9]+$`. The second grants no open, and an ioctl needs a descriptor, so another
+   terminal stays closed to the job, as the terminal test proves with a terminal that the owner can
+   open. A job that is handed a descriptor of another terminal could use ioctls on it; nothing in
+   evorch hands one out. Job control lets a shell job move to its own process group, which is the
+   escaped-descendant case below and is handled there.
+
 ### Loopback (owner decision)
 
 Linux allows loopback in every mode, but in the isolated sandbox it is private (see
@@ -432,7 +443,13 @@ without review.
   - the file is a regular file of the user that no one else can write;
   - its bytes are this build's image, read from the same open file.
 
-  A copy that fails is replaced by a rename; a directory that fails fails the launch. Nothing is installed beside the core, and the core, the CLI and the test harnesses all
+  A copy that fails is replaced by a rename; a directory that fails fails the launch. A link that
+  already exists at the installation directory, or at one of its ancestors, is followed once:
+  installing resolves the directory to its canonical path, runs the ancestor checks on that path,
+  and from then on launches and verifies the launcher only by its canonical path, so the no-link
+  check holds for every launch. The wrap's region check compares that canonical path, so a link
+  into a writable region is refused like a launcher inside one. Only the user can place such a
+  link, as a sandboxed command cannot write the cache directory. Nothing is installed beside the core, and the core, the CLI and the test harnesses all
   carry the same reviewed program. A re-exec of the current executable was tried first and dropped:
   the kernel validates the whole image on every exec, at about a millisecond per megabyte, which
   added up to half a second to every launch from a debug test binary and timed out the runtime
@@ -468,6 +485,18 @@ without review.
   reported, and waits until it has exited. Until the exit is reported the pid cannot belong to another
   process. After the stop the target may still be a zombie until launchd reaps it, because its parent
   (the launcher) died with the group.
+
+  As built (step 6): PTY launches go through the same launcher and the same owner, the pipe session
+  of the synchronous adapter. The owner opens the pair, reopens the terminal by name without making it
+  its own controlling terminal, and hands it to the launcher as its three standard streams. After the
+  adapter's `setsid`, a pre-exec hook makes the terminal the launcher's controlling terminal
+  (`TIOCSCTTY`). The target inherits it in the launcher's session and group. The owner then closes its
+  copies of the terminal. XNU keeps the controlling terminal referenced by the session, so a reader
+  of the master gets end-of-file (`EIO`) only once the launcher, the session leader, is reaped. A
+  reader therefore runs alongside the wait, as the shell tool's PTY path already did. The PTY lifetime
+  tests cover the same transitions as the pipe launches: a failed launch before the acknowledgement,
+  an exec error, owner loss before and after the status, a lost launcher, a forwarded signal, and
+  cancellation or drop, each with the ledger counts.
 - **Escaped descendants.** A descendant that changes its process group (job control in a shell, or
   `setsid`) leaves the group the owner kills, and keeps the sandbox's permissions after the run ends.
   Confirming that the group stopped does not prove it is gone. ADR 0033 restores a scratch at the same

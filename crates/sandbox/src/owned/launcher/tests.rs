@@ -649,7 +649,8 @@ fn a_target_that_left_the_group_is_stopped_with_it() {
 }
 
 /// Launches `/usr/bin/true` with `fault` through both adapters, registered in a fresh ledger;
-/// returns the ledger's (registered, reaped, unconfirmed) once nothing is live.
+/// returns the ledger's (registered, reaped, unconfirmed) once nothing is live and both launchers
+/// are reaped.
 async fn ledger_after_failed_launches(fault: Fault) -> (u64, u64, u64) {
     let ledger = crate::SpawnLedger::new();
     let mut children = ledger.watch_children();
@@ -676,8 +677,30 @@ async fn ledger_after_failed_launches(fault: Fault) -> (u64, u64, u64) {
         .wait_for(|activity| activity.live == 0)
         .await
         .unwrap();
+    until_no_child_is_left().await;
     let stats = ledger.child_stats();
     (stats.registered, stats.reaped, stats.unconfirmed)
+}
+
+/// Yields to the runtime, whose process driver reaps the children that failed launches dropped,
+/// until this test process has no child left, running or a zombie.
+async fn until_no_child_is_left() {
+    loop {
+        // SAFETY: `waitid` writes only into `info`; `WNOWAIT` leaves any exited child unreaped.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let found = unsafe {
+            libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if found == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 // Given: a launcher that exits after the acknowledgement without an execution report / When: the
@@ -701,3 +724,5 @@ async fn a_truncated_exec_report_stays_unconfirmed_after_the_reap() {
         (2, 0, 2)
     );
 }
+
+mod pty;
