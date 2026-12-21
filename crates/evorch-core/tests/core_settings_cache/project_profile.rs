@@ -705,6 +705,9 @@ async fn restore_after_selecting(project: &str, profile: &str, pin_kept: bool) {
         )
         .await;
     let mut usage = w.usage(1).await;
+    // usage() also keeps diagnostics. Mark the end of the first request
+    // here instead of assuming exactly two events per later request.
+    let restored_start = usage.len();
     w.stop(run).await;
     w.select(project, Some(profile)).await;
     let side = if pin_kept { Side::First } else { Side::Second };
@@ -719,9 +722,29 @@ async fn restore_after_selecting(project: &str, profile: &str, pin_kept: bool) {
         )
         .await;
     usage.extend(w.usage(1).await);
+    // Exercise an unrelated diagnostic between completions deterministically.
+    // It must not displace a completion or hide a CacheRegression diagnostic.
+    w.core
+        .runtime
+        .event_bus()
+        .emit(event_bus::Event::new(event_bus::EventKind::Diagnostic(
+            event_bus::DiagnosticEvent {
+                source: "project_profile_test".into(),
+                severity: event_bus::DiagnosticSeverity::Info,
+                code: "BetweenRestoredTurns".into(),
+                detail: "Continuing the restored conversation".into(),
+                run_id: Some(restored.to_string()),
+                thread_id: Some(thread.clone()),
+                call_id: None,
+            },
+        )));
     w.carry_on(restored, "a normal turn after the restore", side)
         .await;
     usage.extend(w.usage(1).await);
+    assert!(usage[restored_start..].iter().any(|e| matches!(
+        &e.kind,
+        event_bus::EventKind::Diagnostic(d) if d.code == "BetweenRestoredTurns"
+    )));
     let marks = boundaries(&usage);
     assert_eq!(marks.len(), 3, "{usage:?}");
     let role_chain = |mark: &Option<Vec<CacheBoundary>>| {
@@ -762,7 +785,8 @@ async fn restore_after_selecting(project: &str, profile: &str, pin_kept: bool) {
             role_chain(&marks[1]),
             "the switch is the first restored request: {marks:?}"
         );
-        cache::assert_usage_reuse(&usage[usage.len() - 4..], 2);
+        cache::assert_usage_reuse(&usage[..restored_start], 1);
+        cache::assert_usage_reuse(&usage[restored_start..], 2);
     }
     w.finish(&[restored]).await;
 }
