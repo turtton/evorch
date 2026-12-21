@@ -206,6 +206,7 @@ jobs:
           $gui = @(
             'core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::',
             'theme::fonts::', 'ui_settings::tests::', 'core_client::features::workspace::',
+            'composer_input::mentions::', 'core_client::conversation::mentions::',
             'terminal::session::', 'terminal::input::', 'terminal::emulator::',
             'terminal::colors::', 'panes::terminal::', '--skip', 'measure_native_selector_startup'
           ) + $terminal
@@ -268,6 +269,11 @@ jobs:
             cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
           }
           if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
+          foreach ($case in 'windows_mentions_keep_native_roots_and_insert_drive_paths',
+                            'windows_file_mentions_skip_junctions_in_both_listings',
+                            'a_revoked_directory_drops_its_entries_at_once') {
+            if (-not ($lines -match "$case .* ok")) { throw "Missing file mention test $case" }
+          }
           foreach ($case in $terminal) {
             if (-not ($lines -match "$case .* ok")) { throw "Missing GUI terminal test $case" }
           }
