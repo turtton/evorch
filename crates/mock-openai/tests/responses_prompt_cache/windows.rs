@@ -257,7 +257,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("--name-only"));
         assert!(description(name).contains("--name-status"));
         assert!(description(name).contains("git show HEAD:./main.rs"));
-        assert!(description(name).contains("git log --first-parent -5 --oneline"));
+        assert!(description(name).contains("git log -5 --oneline"));
         assert!(description(name).contains(r#"argv ["./tool.exe","a&b"]"#));
         assert!(
             description(name).contains(r#"argv ["@lua","script.lua"] | findstr /i total | sort"#)

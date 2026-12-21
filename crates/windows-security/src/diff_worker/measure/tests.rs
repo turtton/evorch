@@ -837,24 +837,30 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         };
         assert!(query("log -1 --oneline").is_err());
         let tree = git(root, &["mktree"], &[]);
-        let make = |parents: &[&str], message: &str| {
+        let dated = |parents: &[&str], message: &str, date: &str| {
             let mut text = format!("tree {tree}\n");
             for parent in parents {
                 text.push_str(&format!("parent {parent}\n"));
             }
-            for key in ["author", "committer"] {
-                text.push_str(&format!(
-                    "{key} Test <example@example.org> 1577836800 +0000\n"
-                ));
-            }
-            text.push('\n');
+            text.push_str("author Test <example@example.org> 1577836800 +0000\n");
+            text.push_str(&format!(
+                "committer Test <example@example.org> {date} -0800\n\n"
+            ));
             text.push_str(message);
             git(
                 root,
-                &["hash-object", "-t", "commit", "-w", "--stdin"],
+                &[
+                    "hash-object",
+                    "-t",
+                    "commit",
+                    "-w",
+                    "--literally",
+                    "--stdin",
+                ],
                 text.as_bytes(),
             )
         };
+        let make = |parents: &[&str], message: &str| dated(parents, message, "1577836800");
         let base = make(&[], "");
         let mid = make(&[&base], "  \n subject \t\nsecond \r\n\nbody\n");
         let tip = make(&[&mid], "日本語\n\nwithout final newline");
@@ -877,11 +883,46 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         let merge = make(&[&tip, &side], "merge\n");
         fs::write(&head, format!("{merge}\n")).unwrap();
         compare("log -1 --oneline");
-        assert!(query("log -2 --oneline").is_err());
+        compare("log -2 --oneline");
+        compare("log -10 --format=%H");
         compare("log --first-parent -n 4 --oneline");
+        // Two merge directions, a skewed clock, a newer second parent and
+        // an octopus merge. Both routes must visit a shared ancestor once.
+        let reverse = make(&[&side, &tip], "other direction");
+        let newer = dated(&[&reverse], "newer", "1577836820");
+        let skew = dated(&[&newer], "skew", "1577836700");
+        let octopus = make(&[&skew, &newer, &merge, &side], "octopus");
+        let cross = make(&[&reverse, &merge], "cross");
+        for id in [&octopus, &cross] {
+            fs::write(&head, format!("{id}\n")).unwrap();
+            for script in [
+                "log -100 --format=%H",
+                "log -4 --oneline",
+                "log -3 --format=%B",
+                "log -100 --format=oneline",
+                "log -100 --first-parent --format=%s",
+            ] {
+                compare(script);
+            }
+        }
+        let limit = make(&vec![base.as_str(); 4096], "exact edge limit");
+        fs::write(&head, format!("{limit}\n")).unwrap();
+        compare("log -2 --oneline");
+        let invalid = dated(&[&base], "no date", "bad");
+        let oversize = make(&vec![base.as_str(); 4097], "too many edges");
+        for id in [
+            invalid,
+            oversize,
+            make(&[&tip, &"1".repeat(base.len())], "missing parent"),
+        ] {
+            fs::write(&head, format!("{id}\n")).unwrap();
+            assert!(query("log -2 --oneline").is_err());
+        }
+        fs::write(&head, format!("{octopus}\n")).unwrap();
         run(&["pack-refs", "--all"]);
         run(&["repack", "-ad"]);
         compare("log --first-parent --max-count=100 --format=%s");
+        compare("log --max-count=100 --format=%s");
         fs::write(dir.join("HEAD"), format!("{merge}\n")).unwrap();
         compare("log --first-parent -n5 --oneline");
         // Abbreviation considers the whole object inventory. The commit is

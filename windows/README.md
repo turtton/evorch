@@ -432,12 +432,14 @@ for diagnosis and use a new output directory.
   before the first commit. It prints nothing for a detached HEAD.
   Use `git rev-parse HEAD` or `git rev-parse --verify HEAD` for the full
   commit ID. Both forms require an unambiguous, verified local commit.
-* Use `git log --first-parent -5 --oneline` for recent commits, or
+* Use `git log -5 --oneline` for recent commits, or
   `git log -1 --format=%B` for the latest commit message. Supply a count
   from 1 to 100 and one format. Other supported formats are `--format=%H`
   (full ID), `--format=%s` (subject) and `--format=oneline` (both).
-  Add `--first-parent` to walk past a merge. Shallow histories, replacement
-  refs, grafts, custom log settings and non-UTF-8 messages are refused.
+  Add `--first-parent` to follow only the first parent of each merge.
+  A walk can follow up to 4,096 parent links. Shallow histories,
+  replacement refs, grafts, custom log settings and non-UTF-8 messages
+  are refused.
 * Read a regular file from the current commit with `git show HEAD:src/main.rs`.
   Use `git show HEAD:./main.rs` for a path relative to `cwd`, or quote an
   operand with spaces, for example `git show "HEAD:sub folder/file.txt"`.
