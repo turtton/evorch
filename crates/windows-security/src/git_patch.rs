@@ -3,7 +3,7 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Source {
-    Worktree,
+    Worktree { no_renames: bool },
     Index { no_renames: bool },
     IndexIgnoringSubmodules { no_renames: bool },
     Head { no_renames: bool },
@@ -13,6 +13,7 @@ pub(crate) enum Source {
 /// The worker must prove that no index entry could have been omitted.
 pub(crate) const OMIT_TARGET: &str = "--worktree-with-empty-target";
 
+const WORKTREE_SEPARATE: &str = "--no-renames";
 const HEAD: &str = "--diff-head";
 const HEAD_SEPARATE: &str = "--diff-head --no-renames";
 const STAGED: &str = "--cached";
@@ -32,7 +33,8 @@ impl Source {
 
     pub(crate) fn marker(self) -> Option<&'static str> {
         match self {
-            Self::Worktree => None,
+            Self::Worktree { no_renames: false } => None,
+            Self::Worktree { no_renames: true } => Some(WORKTREE_SEPARATE),
             Self::Head { no_renames: false } => Some(HEAD),
             Self::Head { no_renames: true } => Some(HEAD_SEPARATE),
             Self::Index { no_renames: false } => Some(STAGED),
@@ -57,7 +59,9 @@ impl Source {
         } else if marker == SEPARATE {
             Self::Index { no_renames: true }
         } else {
-            Self::Worktree
+            Self::Worktree {
+                no_renames: marker == WORKTREE_SEPARATE,
+            }
         }
     }
 }

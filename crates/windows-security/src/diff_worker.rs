@@ -38,13 +38,14 @@ impl Directories {
 
     // A working diff without stage 2 needs no working bytes. Still
     // reject aliases and directory/file conflicts in the worktree.
-    fn check_conflict(&mut self, root: &Path, path: &str) -> io::Result<()> {
-        if let Some(file) = self.locate(root, path)?
-            && !fs::metadata(file)?.is_file()
-        {
+    fn conflict_present(&mut self, root: &Path, path: &str) -> io::Result<bool> {
+        let Some(file) = self.locate(root, path)? else {
+            return Ok(false);
+        };
+        if !fs::metadata(file)?.is_file() {
             return Err(unsupported());
         }
-        Ok(())
+        Ok(true)
     }
 
     fn locate(&mut self, root: &Path, path: &str) -> io::Result<Option<PathBuf>> {
@@ -225,7 +226,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         Query::Diff(source, _, output) if source.names_from_index(output) => config::Purpose::Head,
         // The internal link marker is never a patch or a worktree request.
         Query::Diff(Source::IndexIgnoringSubmodules { .. }, ..) => return Err(unsupported()),
-        Query::Diff(Source::Worktree, ..) => config::Purpose::Worktree,
+        Query::Diff(Source::Worktree { .. }, ..) => config::Purpose::Worktree,
         _ => config::Purpose::Comparison,
     };
     let settings = repository::validate(&git, purpose)?;
@@ -237,7 +238,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
                 index::inspect(&bytes, settings.format, settings.sparse_index)?
             }
             Query::Status(..)
-            | Query::Diff(Source::Worktree, _, Output::NameOnly | Output::NameStatus) => {
+            | Query::Diff(Source::Worktree { .. }, _, Output::NameOnly | Output::NameStatus) => {
                 index::with_conflicts(&bytes, settings.format)?
             }
             _ => index::parse(&bytes, settings.format)?,
@@ -251,7 +252,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         // inside a collapsed directory even when the directory changed.
         // Do not silently report a clean file or change path semantics.
         if let Query::Diff(source, Some(path), _) = operation
-            && source != Source::Worktree
+            && !matches!(source, Source::Worktree { .. })
             && entries
                 .iter()
                 .any(|e| e.sparse_directory() && path.starts_with(&e.path))
@@ -278,7 +279,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     }
     coverage.check(entries.iter().map(|entry| entry.path.as_str()))?;
     let mut patch = patch::Patch::default();
-    let (filter, output) = match operation {
+    let (filter, output, no_renames) = match operation {
         Query::Diff(
             source @ (Source::Index { .. }
             | Source::IndexIgnoringSubmodules { .. }
@@ -293,8 +294,8 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         Query::Status(options, cwd) => {
             return measure::status::run(root, &settings, &entries, options, cwd, coverage);
         }
-        Query::Diff(Source::Worktree, ..) if entries.is_empty() => return Ok(Vec::new()),
-        Query::Diff(Source::Worktree, path, output) => (path, output),
+        Query::Diff(Source::Worktree { .. }, ..) if entries.is_empty() => return Ok(Vec::new()),
+        Query::Diff(Source::Worktree { no_renames }, path, output) => (path, output, no_renames),
         Query::Index(IndexQuery::Blob(stage), path) => {
             crate::git_head::check_blob_path(path)?;
             let position = entries
@@ -344,6 +345,8 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         attributes::Attributes::load(root, &mut directories, &entries, &store, &settings)?;
     let mut buf = Vec::new();
     let mut remaining = 512usize << 20;
+    let mut deleted = false;
+    let mut present_conflict = false;
     for group in entries.chunk_by(|a, b| a.path == b.path) {
         let first = &group[0];
         if first.skip_worktree || !selected(filter, &first.path) {
@@ -356,13 +359,15 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
             // compares our side with the working file if our side exists.
             patch.named(&settings, output, 'U', &first.path)?;
             let Some(ours) = group.iter().find(|e| e.stage == 2) else {
-                directories.check_conflict(root, &first.path)?;
+                present_conflict |= directories.conflict_present(root, &first.path)?;
                 continue;
             };
             ours
         };
         let original = original(&store, entry.id, &mut buf)?;
         let mut new = directories.worktree(root, &entry.path)?;
+        deleted |= new.is_none();
+        present_conflict |= first.stage != 0 && new.is_some();
         remaining = remaining
             .checked_sub(original.len() + new.as_ref().map_or(0, Vec::len))
             .ok_or(io::ErrorKind::FileTooLarge)?;
@@ -378,6 +383,12 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
             Some(before),
             after,
         )?;
+    }
+    // An unmerged path with working bytes can be the destination of
+    // a rename, even when it has no stage 2. Git can collapse a deletion
+    // into that record (e.g. U100). Never emit an unpaired approximation.
+    if !no_renames && deleted && present_conflict {
+        return Err(measure::staged::ambiguous_rename());
     }
     Ok(patch.0)
 }

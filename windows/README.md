@@ -467,6 +467,9 @@ for diagnosis and use a new output directory.
   full checkout, cached lists report
   each unmerged file once. Unstaged lists repeat its name if the working
   file differs from stage 2 or has been deleted since that stage.
+  A deletion and a different conflict with working content can look
+  like a rename to Git. Use `git diff --name-status --no-renames`
+  or `git diff --name-only --no-renames` to list them separately.
   Resolve conflicts before requesting a patch or comparing with `HEAD`.
   The names are repository-relative
   even in a subdirectory. Limit any diff to a literal path as in

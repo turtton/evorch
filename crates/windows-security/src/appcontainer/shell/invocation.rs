@@ -241,7 +241,7 @@ impl Invocation {
         Self {
             first: Command(Kind::Git(
                 git::Operation::Diff {
-                    source: crate::git_patch::Source::Worktree,
+                    source: crate::git_patch::Source::Worktree { no_renames: false },
                     output: crate::git_patch::Output::Patch,
                     path,
                 },

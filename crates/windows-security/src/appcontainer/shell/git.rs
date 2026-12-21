@@ -107,7 +107,7 @@ impl Operation {
         } else if cached {
             Source::Index { no_renames }
         } else {
-            Source::Worktree
+            Source::Worktree { no_renames }
         };
         Ok(Self::Diff {
             source,

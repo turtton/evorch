@@ -1047,6 +1047,8 @@ fn isolated_index_queries_read_the_requested_stage_and_never_fall_back() {
             "status --porcelain=v1 -uno",
             "diff --name-only",
             "diff --name-status -- 変更.txt",
+            "diff --no-renames --name-status",
+            "diff --name-only --no-renames -- 変更.txt",
             "diff --staged --name-only",
             "diff --cached --name-status -- .",
             "show :./ok",
@@ -1077,6 +1079,16 @@ fn isolated_index_queries_read_the_requested_stage_and_never_fall_back() {
         }
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::read(&file).unwrap(), b"working bytes");
+        fs::remove_file(f.workspace.join("sub folder/ok")).unwrap();
+        query("git diff --name-only", false);
+        for flag in ["--name-only", "--name-status"] {
+            let expected = f.git(&["--no-optional-locks", "diff", flag, "--no-renames"]);
+            assert_eq!(
+                query(&format!("git diff {flag} --no-renames"), true),
+                expected
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
         assert!(!f.workspace.join(".git/index.lock").exists());
     }
 }

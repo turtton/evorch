@@ -307,7 +307,11 @@ fn primary_checkout_ignores_secondary_worktree_pointers() {
     assert!(!expected.is_empty());
     let check = || {
         assert_eq!(
-            query(&root, Query::Diff(Source::Worktree, None, Output::Patch)).unwrap(),
+            query(
+                &root,
+                Query::Diff(Source::Worktree { no_renames: false }, None, Output::Patch)
+            )
+            .unwrap(),
             expected
         );
         assert_eq!(
@@ -320,14 +324,26 @@ fn primary_checkout_ignores_secondary_worktree_pointers() {
         );
     };
     check();
-    assert!(query(&other, Query::Diff(Source::Worktree, None, Output::Patch)).is_err());
+    assert!(
+        query(
+            &other,
+            Query::Diff(Source::Worktree { no_renames: false }, None, Output::Patch)
+        )
+        .is_err()
+    );
     assert!(query(&other, Query::Index(IndexQuery::Names, ".")).is_err());
     // The snapshot still describes the main checkout if the external
     // worktree vanished. A redirect at its own root remains forbidden.
     fs::rename(&other, temp.path().join("moved")).unwrap();
     check();
     fs::write(root.join(".git/commondir"), b"../outside\n").unwrap();
-    assert!(query(&root, Query::Diff(Source::Worktree, None, Output::Patch)).is_err());
+    assert!(
+        query(
+            &root,
+            Query::Diff(Source::Worktree { no_renames: false }, None, Output::Patch)
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -744,7 +760,7 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
         git(&["add", "."]);
         check(Source::Index { no_renames: false }, &["--cached"]);
         git(&["commit", "-qm", "base"]);
-        check(Source::Worktree, &[]);
+        check(Source::Worktree { no_renames: false }, &[]);
         put("bin", b"binary\0changed");
         put("sub dir/name 変更.txt", b"staged\r\n");
         put("added", b"new\n");
@@ -756,7 +772,7 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
         git(&["repack", "-ad"]);
         for quote in ["true", "false"] {
             git(&["config", "core.quotepath", quote]);
-            check(Source::Worktree, &[]);
+            check(Source::Worktree { no_renames: false }, &[]);
             check(
                 Source::Index { no_renames: true },
                 &["--staged", "--no-renames"],
@@ -1063,7 +1079,9 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
         run(&["config", "core.autocrlf", "true"]);
         let cached = Source::Index { no_renames: false };
         let head = Source::Head { no_renames: false };
-        for source in [Source::Worktree, cached] {
+        let work = Source::Worktree { no_renames: false };
+        let separate = Source::Worktree { no_renames: true };
+        for source in [separate, cached] {
             for (flag, output) in [
                 ("--name-only", Output::NameOnly),
                 ("--name-status", Output::NameStatus),
@@ -1077,6 +1095,20 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
                 ];
                 if source == cached {
                     args.push("--cached");
+                } else {
+                    let paired = git_bytes(&root, &args, &[]);
+                    let err = query(&root, Query::Diff(work, None, output)).unwrap_err();
+                    assert!(err.to_string().contains("--no-renames"));
+                    for path in ["sub dir/2-例", "sub dir/3-例", "sub dir/1-例"] {
+                        let mut filtered = args.clone();
+                        filtered.extend(["--", path]);
+                        assert_eq!(
+                            query(&root, Query::Diff(work, Some(path), output)).unwrap(),
+                            git_bytes(&root, &filtered, &[])
+                        );
+                    }
+                    args.push("--no-renames");
+                    assert_ne!(paired, git_bytes(&root, &args, &[]));
                 }
                 let expected = git_bytes(&root, &args, &[]);
                 let actual = query(&root, Query::Diff(source, None, output)).unwrap();
@@ -1093,13 +1125,7 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
         let store = objects(&root.join(".git"), kind).unwrap();
         assert!(super::compare(&root, &store, tree, &mut Budget(512 << 20)).is_err());
         let check_names = || {
-            assert!(
-                query(
-                    &root,
-                    Query::Diff(Source::Worktree, None, Output::NameStatus)
-                )
-                .is_err()
-            );
+            assert!(query(&root, Query::Diff(separate, None, Output::NameStatus)).is_err());
             let expected = git_bytes(
                 &root,
                 &["--no-optional-locks", "diff", "--cached", "--name-status"],
@@ -1110,6 +1136,41 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
                 expected
             );
         };
+        // A regular deletion can pair with a present conflict even
+        // if the conflict has no entry for the user's side.
+        let plain = "pair/plain";
+        let theirs = "pair/theirs";
+        insert(&format!("100644 {id}\t{plain}\n100644 {id} 3\t{theirs}\n"));
+        fs::create_dir(root.join("pair")).unwrap();
+        fs::write(root.join(theirs), b"old\r\n").unwrap();
+        for (flag, output) in [
+            ("--name-status", Output::NameStatus),
+            ("--name-only", Output::NameOnly),
+        ] {
+            assert!(
+                query(&root, Query::Diff(work, Some("pair"), output))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--no-renames")
+            );
+            let expected = git_bytes(
+                &root,
+                &[
+                    "--no-optional-locks",
+                    "diff",
+                    flag,
+                    "--no-renames",
+                    "--",
+                    "pair",
+                ],
+                &[],
+            );
+            assert_eq!(
+                query(&root, Query::Diff(separate, Some("pair"), output)).unwrap(),
+                expected
+            );
+        }
+        fs::write(&index, &before).unwrap();
         // Ambiguous working layouts and unresolved attributes prevent
         // worktree comparison, but never change the cached name report.
         fs::create_dir(root.join("sub dir/2-例")).unwrap();

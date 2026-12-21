@@ -88,7 +88,7 @@ pub(super) fn compare<'a>(
     Ok(pairs)
 }
 
-fn ambiguous_rename() -> io::Error {
+pub(in crate::diff_worker) fn ambiguous_rename() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         "possible rename, use --no-renames for separate additions and deletions",
@@ -193,7 +193,7 @@ pub(in crate::diff_worker) fn run(
             false,
             no_renames,
         ),
-        Source::Worktree => return Err(unsupported()),
+        Source::Worktree { .. } => return Err(unsupported()),
     };
     if source.names_from_index(presentation) {
         check_cached_names(&base, entries, links)?;
