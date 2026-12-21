@@ -204,7 +204,7 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
 fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::Result<Vec<u8>> {
     if coverage == Coverage::OmittedTarget {
         match operation {
-            Query::Diff(source, None, output) if !source.names_from_index(output) => (),
+            Query::Diff(source, None, output) if !source.metadata_names(output) => (),
             Query::Status(_, cwd)
                 if cwd == "."
                     || (!cwd.contains('\\')
@@ -223,13 +223,19 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let git = root.join(".git");
     let purpose = match operation {
         Query::Index(..) => config::Purpose::IndexOnly,
-        Query::Diff(source, _, output) if source.names_from_index(output) => config::Purpose::Head,
+        Query::Diff(source, _, output) if source.metadata_names(output) => config::Purpose::Head,
         // The internal link marker is never a patch or a worktree request.
         Query::Diff(Source::IndexIgnoringSubmodules { .. }, ..) => return Err(unsupported()),
         Query::Diff(Source::Worktree { .. }, ..) => config::Purpose::Worktree,
         _ => config::Purpose::Comparison,
     };
     let settings = repository::validate(&git, purpose)?;
+    if let Query::Diff(source @ Source::Commits { .. }, filter, output) = operation
+        && source.metadata_names(output)
+    {
+        // Tree-to-tree names never depend on the checkout or its index.
+        return measure::staged::run(root, &settings, &[], filter, source, coverage, output);
+    }
     let index = git.join("index");
     let entries = if index.try_exists()? {
         let bytes = read(&index, 64 << 20)?;
@@ -283,7 +289,8 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         Query::Diff(
             source @ (Source::Index { .. }
             | Source::IndexIgnoringSubmodules { .. }
-            | Source::Head { .. }),
+            | Source::Head { .. }
+            | Source::Commits { .. }),
             filter,
             output,
         ) => {

@@ -70,6 +70,7 @@ fn partial_clones_only_expose_available_verified_objects() {
             "show HEAD~1:local",
             "rev-parse --short HEAD",
             "rev-parse HEAD~1",
+            "diff --name-only HEAD~1 HEAD",
             "log -1 --oneline",
             "status --short",
             "diff",

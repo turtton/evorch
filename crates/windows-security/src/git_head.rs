@@ -51,6 +51,12 @@ impl Revision {
     }
 }
 
+impl std::fmt::Display for Revision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HEAD{}", self.suffix())
+    }
+}
+
 /// Exact components only, including for a worker invoked without a launcher.
 /// The operand identifies a tree entry, never a Windows path to open.
 pub(crate) fn check_blob_path(path: &str) -> std::io::Result<()> {
@@ -148,7 +154,7 @@ impl Query {
         match self {
             Self::Commit { revision, short } => {
                 let flag = if *short { "--short " } else { "" };
-                format!("rev-parse {flag}HEAD{}", revision.suffix())
+                format!("rev-parse {flag}{revision}")
             }
             Self::Branch => "branch --show-current".into(),
             Self::Blob(revision, _) => revision.blob_marker(),

@@ -75,6 +75,8 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         query(sub, "git rev-parse HEAD");
         query(sub, "git diff --cached");
         query(sub, "git diff --cached --name-only");
+        query(sub, "git diff HEAD~1 HEAD -- 変更.txt");
+        query(sub, "git diff --name-status HEAD~1 HEAD");
         query(sub, "git show HEAD:./変更.txt");
         query(sub, "git diff --name-status HEAD -- 変更.txt");
         query(sub, "git diff HEAD");
@@ -97,6 +99,11 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         let linked = f.git(&["-C", sub, "rev-parse", "HEAD"]);
         fs::write(&shallow, &linked).unwrap();
         query(sub, "git log -2 --oneline");
+        f.execute(
+            sub,
+            Invocation::shell("git diff --name-only HEAD~1 HEAD".into()).unwrap(),
+            false,
+        );
         assert_eq!(fs::read(&shallow).unwrap(), linked);
         fs::write(&shallow, b"bad boundary\n").unwrap();
         f.execute(

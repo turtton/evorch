@@ -1,5 +1,5 @@
-//! Git's first comparison is always HEAD to index. Keep that pair
-//! independent from the status of any file currently on disk.
+//! Compare a committed tree to the index, working tree or another commit.
+//! Only the working comparison may use edited content as an endpoint.
 use super::*;
 
 #[derive(Default)]
@@ -183,34 +183,60 @@ pub(in crate::diff_worker) fn run(
     } else {
         tree::Gitlinks::Reject
     };
-    let head = head(&git, &store, settings.format, &mut budget, coverage, links)?;
-    let (base, cached, no_renames) = match source {
+    let mut names = index::Names::default();
+    let actual_index = entries;
+    let committed;
+    let (base, entries, cached, no_renames) = match source {
+        Source::Commits { base, no_renames } => {
+            if settings.partial || base == crate::git_head::Revision::HEAD {
+                return Err(unsupported());
+            }
+            let ids = refs::comparison_trees(&git, &store, settings.format, &mut budget, base)?;
+            let (before, after) = tree::pair(&store, ids, &mut budget)?;
+            coverage.check(before.keys().chain(after.keys()).map(String::as_str))?;
+            // The newer tree has exactly one resolved version of each file.
+            // Compare through the same path ordering and rename checks as
+            // an index diff. Reject file/directory transitions and aliases
+            // across endpoints, even outside a selected subtree.
+            committed = after
+                .into_iter()
+                .map(|(path, (mode, id))| index::Entry {
+                    path,
+                    mode,
+                    id,
+                    stage: 0,
+                    skip_worktree: false,
+                })
+                .collect::<Vec<_>>();
+            for entry in &committed {
+                names.insert(&entry.path)?;
+            }
+            check_cached_names(&before, &committed, links)?;
+            (before, committed.as_slice(), true, no_renames)
+        }
         Source::Index { no_renames } | Source::IndexIgnoringSubmodules { no_renames } => {
-            (head.unwrap_or_default(), true, no_renames)
+            let base = head(&git, &store, settings.format, &mut budget, coverage, links)?
+                .unwrap_or_default();
+            if source.metadata_names(presentation) {
+                check_cached_names(&base, entries, links)?;
+            }
+            (base, entries, true, no_renames)
         }
         Source::Head { no_renames } => (
-            head.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HEAD has no commit"))?,
+            head(&git, &store, settings.format, &mut budget, coverage, links)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HEAD has no commit"))?,
+            entries,
             false,
             no_renames,
         ),
         Source::Worktree { .. } => return Err(unsupported()),
     };
-    if source.names_from_index(presentation) {
-        check_cached_names(&base, entries, links)?;
-    }
     // With HEAD, only the effective working versions determine ambiguous
     // pairs. An indexed addition may have disappeared in the meantime.
-    let pairs = compare(
-        &base,
-        entries,
-        &mut index::Names::default(),
-        filter,
-        !cached || no_renames,
-    )?;
-    if source.names_from_index(presentation) {
-        // The index checksum and all tree hashes have been verified. Git
-        // compares modes and IDs here, even if a promised blob is absent.
-        // No checkout, attribute driver or working conflict can affect it.
+    let pairs = compare(&base, entries, &mut names, filter, !cached || no_renames)?;
+    if source.metadata_names(presentation) {
+        // Compare verified modes and IDs without loading the blobs.
+        // No checkout, attribute driver or working conflict can affect this.
         let mut output = patch::Patch::default();
         for (path, pair) in pairs {
             if pair.entry.is_some_and(|entry| entry.mode == 0o160000) {
@@ -224,8 +250,10 @@ pub(in crate::diff_worker) fn run(
         return Ok(output.0);
     }
     let mut directories = Directories::default();
+    // Attribute selection depends on the actual checkout even when
+    // the patch compares two immutable trees.
     let mut attributes =
-        attributes::Attributes::load(root, &mut directories, entries, &store, settings)?;
+        attributes::Attributes::load(root, &mut directories, actual_index, &store, settings)?;
     let mut checked = HashSet::new();
     let mut output = patch::Patch::default();
     let mut old = Vec::new();

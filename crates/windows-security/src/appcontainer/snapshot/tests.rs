@@ -305,6 +305,7 @@ fn metadata_queries_check_each_repository_but_skip_unrelated_worktree_files() {
         "git log -5 --oneline",
         "git show HEAD:name",
         "git rev-parse --short HEAD~100",
+        "git diff --name-only HEAD~1 HEAD",
         "git show HEAD~1:./name",
         "git ls-files",
     ] {
@@ -346,6 +347,7 @@ fn metadata_queries_check_each_repository_but_skip_unrelated_worktree_files() {
         ("git status -s", cwd, Limits::default()),
         ("git diff --cached", cwd, Limits::default()),
         ("git diff HEAD", cwd, Limits::default()),
+        ("git diff HEAD~1 HEAD", cwd, Limits::default()),
     ] {
         assert!(
             f.command(command, selected, bounds, &mut || Ok(()))

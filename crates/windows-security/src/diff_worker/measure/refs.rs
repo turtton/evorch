@@ -184,6 +184,22 @@ pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::R
     Ok(output)
 }
 
+/// Resolve both endpoints against one checked HEAD in the same snapshot.
+pub(super) fn comparison_trees(
+    git: &Path,
+    store: &gix_odb::Handle,
+    hash: Kind,
+    budget: &mut Budget,
+    base: Revision,
+) -> io::Result<(ObjectId, ObjectId)> {
+    let mut buf = Vec::new();
+    let tip = resolve(git, store, hash, budget, true, &mut buf)?
+        .tip
+        .ok_or_else(unsupported)?;
+    let (_, before) = history::select(git, store, &tip, base, budget)?;
+    Ok((before, tip.commit.tree()))
+}
+
 pub(super) fn head_tree(
     git: &Path,
     store: &gix_odb::Handle,

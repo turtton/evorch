@@ -792,6 +792,71 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
                 assert!(query(root, Query::Diff(source, None, Output::NameStatus)).is_err());
             }
         }
+
+        // Compare two immutable trees even when the index and the working
+        // files have both moved on. No rename inference across add/delete.
+        git(&["commit", "-qm", "second"]);
+        let base = crate::git_head::Revision::parse("HEAD~1").unwrap();
+        let source = Source::Commits {
+            base,
+            no_renames: true,
+        };
+        let flags = ["--no-renames", "HEAD~1", "HEAD"];
+        let diff = |output, filter| query(root, Query::Diff(source, filter, output));
+        put("bin", b"staged again");
+        git(&["add", "-A"]);
+        put("sub dir/name 変更.txt", b"working\n");
+        let index = root.join(".git/index");
+        let saved = fs::read(&index).unwrap();
+        for packed in [false, true] {
+            if packed {
+                git(&["repack", "-ad"]);
+            }
+            check(source, &flags);
+            assert_eq!(
+                diff(Output::Patch, None).unwrap(),
+                git(&["diff", "--no-renames", "HEAD~1", "HEAD"])
+            );
+            assert_eq!(
+                diff(Output::Patch, Some("sub dir")).unwrap(),
+                git(&["diff", "--no-renames", "HEAD~1", "HEAD", "--", "sub dir"])
+            );
+            assert!(
+                query(
+                    root,
+                    Query::Diff(
+                        Source::Commits {
+                            base,
+                            no_renames: false
+                        },
+                        None,
+                        Output::NameStatus
+                    )
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(fs::read(&index).unwrap(), saved);
+        put("sub dir/.gitattributes", b"* diff=custom\n");
+        assert!(diff(Output::Patch, None).is_err());
+        fs::remove_file(root.join("sub dir/.gitattributes")).unwrap();
+        let expected = diff(Output::NameOnly, None).unwrap();
+        put(".git/index", b"unusable");
+        assert_eq!(diff(Output::NameOnly, None).unwrap(), expected);
+        assert!(diff(Output::Patch, None).is_err());
+        put(".git/index", &saved);
+
+        // Do not reduce a file/directory transition to unrelated changes.
+        let id = String::from_utf8(git(&["rev-parse", "HEAD:mode"])).unwrap();
+        git(&["update-index", "--force-remove", "mode"]);
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{},mode/file", id.trim()),
+        ]);
+        git(&["commit", "-qm", "file becomes directory"]);
+        assert!(diff(Output::NameOnly, Some("bin")).is_err());
     }
 }
 
@@ -922,6 +987,25 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         compare("rev-parse HEAD~2");
         compare("rev-parse --verify HEAD~3");
         assert!(query("rev-parse HEAD~4").is_err());
+        let compare_trees = |n| {
+            let base = crate::git_head::Revision::parse(&format!("HEAD~{n}")).unwrap();
+            super::super::query(
+                root,
+                super::super::Query::Diff(
+                    Source::Commits {
+                        base,
+                        no_renames: false,
+                    },
+                    None,
+                    Output::NameOnly,
+                ),
+            )
+        };
+        assert_eq!(
+            compare_trees(3).unwrap(),
+            git_bytes(root, &["diff", "--name-only", "HEAD~3", "HEAD"], &[])
+        );
+        assert!(compare_trees(4).is_err());
         compare("log -10 --format=%H");
         compare("log --first-parent -n 4 --oneline");
         // The first parent is a shallow root. Its sibling still leads to base.
@@ -930,7 +1014,10 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
             format!("{tip}\r\n{side}\r\n"),
             merge.clone(),
         ] {
+            let at_head = data == merge;
             fs::write(&shallow, data).unwrap();
+            assert_eq!(compare_trees(1).is_err(), at_head);
+            assert!(compare_trees(2).is_err());
             compare("log -100 --format=%H");
             compare("log --first-parent -n 4 --oneline");
         }
@@ -1229,6 +1316,10 @@ fn repeated_sparse_trees_share_one_traversal_and_path_budget() {
     let id = object(&["write-tree"]);
     let blob = object(&["rev-parse", ":a"]);
     let store = objects(&root.join(".git"), Kind::Sha1).unwrap();
+    let size = b"100644 a\0".len() + 20;
+    assert!(tree::pair(&store, (id, id), &mut Budget(size * 2 - 1)).is_err());
+    let (left, right) = tree::pair(&store, (id, id), &mut Budget(size * 2)).unwrap();
+    assert_eq!(left, right);
     let dir = |path: String, id| index::Entry {
         path,
         mode: 0o040000,

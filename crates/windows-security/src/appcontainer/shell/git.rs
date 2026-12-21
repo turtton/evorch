@@ -59,11 +59,12 @@ impl Operation {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git diff [--name-only | --name-status] [--no-renames] [--cached | HEAD] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
+                "use git diff [--name-only | --name-status] [--no-renames] [--cached | HEAD | HEAD~N HEAD] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
             )
         };
         let mut output = Output::Patch;
         let mut head = false;
+        let mut base = None;
         let mut cached = false;
         let mut no_renames = false;
         let mut ignore_submodules = false;
@@ -77,6 +78,13 @@ impl Operation {
                 "--no-renames" if !no_renames && !head => no_renames = true,
                 "--ignore-submodules=all" if !ignore_submodules => ignore_submodules = true,
                 "HEAD" if !cached && !head => head = true,
+                name if !cached && !head && name.starts_with("HEAD~") => {
+                    base = Some(Revision::parse(name).ok_or_else(invalid)?);
+                    if words.next().and_then(|s| s.to_str()) != Some("HEAD") {
+                        return Err(invalid());
+                    }
+                    head = true;
+                }
                 "--" => {
                     let name = words.next().and_then(|s| s.to_str()).ok_or_else(invalid)?;
                     if words.next().is_some() || name.contains(['[', ']']) {
@@ -105,6 +113,8 @@ impl Operation {
                 return Err(invalid());
             }
             Source::IndexIgnoringSubmodules { no_renames }
+        } else if let Some(base) = base {
+            Source::Commits { base, no_renames }
         } else if head {
             Source::Head { no_renames }
         } else if cached {
@@ -122,7 +132,7 @@ impl Operation {
     pub(super) fn metadata_only(&self) -> bool {
         match self {
             Self::ListFiles(_) | Self::IndexBlob(..) | Self::Head(_) => true,
-            Self::Diff { source, output, .. } => source.names_from_index(*output),
+            Self::Diff { source, output, .. } => source.metadata_names(*output),
             Self::Status(_) | Self::Measure(_) => false,
         }
     }

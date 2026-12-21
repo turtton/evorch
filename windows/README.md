@@ -467,6 +467,12 @@ for diagnosis and use a new output directory.
   Until the first commit this shows staged additions. After the first commit,
   use `git diff HEAD` for the combined changes to tracked files. Files
   removed from the index stay deleted even if an untracked copy remains.
+  Use `git diff HEAD~1 HEAD` to compare the most recent commit with
+  its first parent. The first revision can go back up to 100 first-parent
+  links. The two-commit form excludes working and staged changes.
+  Its name reports do not parse the copied index. Both trees
+  must fit the shared traversal limits. File-to-directory changes between
+  the commits, submodules and partial clones are unsupported.
   To see only changed paths, add `--name-only`. For a list prefixed
   with `A`, `D`, `M` or `U`, use `--name-status`. For example, run
   `git diff --cached --name-status`. During a regular-file merge in a

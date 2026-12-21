@@ -21,10 +21,32 @@ pub(super) fn flatten(
         store,
         vec![(String::new(), start, 0)],
         budget,
-        Budget(MAX_ENTRIES),
-        Budget(32 << 20),
+        &mut Budget(MAX_ENTRIES),
+        &mut Budget(32 << 20),
         links,
     )
+}
+
+/// Both endpoints share the entry, path and object limits. Each tree
+/// must independently satisfy the path, mode and alias checks.
+pub(super) fn pair(
+    store: &gix_odb::Handle,
+    trees: (ObjectId, ObjectId),
+    budget: &mut Budget,
+) -> io::Result<(Base, Base)> {
+    let mut remaining = Budget(MAX_ENTRIES);
+    let mut paths = Budget(32 << 20);
+    let mut read = |id| {
+        flatten_roots(
+            store,
+            vec![(String::new(), id, 0)],
+            budget,
+            &mut remaining,
+            &mut paths,
+            Gitlinks::Reject,
+        )
+    };
+    Ok((read(trees.0)?, read(trees.1)?))
 }
 
 // Expand only the trees actually named by the verified index. Never
@@ -56,8 +78,8 @@ pub(super) fn expand_with_limits(
         store,
         roots,
         &mut Budget(512 << 20),
-        remaining,
-        paths,
+        &mut remaining,
+        &mut paths,
         Gitlinks::Opaque,
     )?;
     entries.retain(|e| !e.sparse_directory());
@@ -84,8 +106,8 @@ fn flatten_roots(
     store: &gix_odb::Handle,
     mut pending: Vec<(String, ObjectId, usize)>,
     budget: &mut Budget,
-    mut remaining: Budget,
-    mut path_bytes: Budget,
+    remaining: &mut Budget,
+    path_bytes: &mut Budget,
     links: Gitlinks,
 ) -> io::Result<Base> {
     let mut base = Base::new();
