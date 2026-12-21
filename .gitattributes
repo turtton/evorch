@@ -3,3 +3,7 @@
 
 # The issue reporter compares the exact Markdown submitted to GitHub.
 /crates/issue-report/fixtures/*.md text eol=lf
+
+# The runtime, storage and egui compare the exact Discord hand-off text.
+/crates/runtime/tests/fixtures/discord_notices/candidate.txt text eol=lf
+/crates/storage/tests/fixtures/discord_reply_input.txt text eol=lf

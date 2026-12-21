@@ -304,7 +304,9 @@ fn isolated_diff_obeys_tracked_lf_rules_with_or_without_autocrlf() {
     if !requested() {
         return;
     }
-    const RULES: &str = "# selected data\n/crates/runtime/skills/builtin/** text eol=lf\n/crates/issue-report/fixtures/*.md text eol=lf\n";
+    // Seed LF bytes even when Windows checked out the rules file as CRLF.
+    // This test changes autocrlf after staging it.
+    let rules = include_str!("../../../../.gitattributes").replace("\r\n", "\n");
     let fixture = Fixture::new();
     let path = |name: &str| fixture.workspace.join(name);
     let names = [
@@ -314,9 +316,13 @@ fn isolated_diff_obeys_tracked_lf_rules_with_or_without_autocrlf() {
         "crates/issue-report/fixtures/alternate.MD",
         "crates/issue-report/fixtures/nested/a.md",
         "crates/issue-report/fixtures/data.txt",
+        "crates/runtime/tests/fixtures/discord_notices/candidate.txt",
+        "crates/runtime/tests/fixtures/discord_notices/sibling.txt",
+        "crates/storage/tests/fixtures/discord_reply_input.txt",
+        "crates/storage/tests/fixtures/other.txt",
     ];
     let attributes = path(".gitattributes");
-    fs::write(&attributes, RULES).unwrap();
+    fs::write(&attributes, &rules).unwrap();
     for name in names {
         let target = path(name);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -341,11 +347,11 @@ fn isolated_diff_obeys_tracked_lf_rules_with_or_without_autocrlf() {
     }
     // A path filter cannot hide modified, missing or unsupported attributes.
     let selected = Some(names[0]);
-    fs::write(&attributes, format!("{RULES}# changed\n")).unwrap();
+    fs::write(&attributes, format!("{rules}# changed\n")).unwrap();
     fixture.worker("", selected, false);
     fs::remove_file(&attributes).unwrap();
     fixture.worker("", selected, false);
-    fs::write(&attributes, RULES).unwrap();
+    fs::write(&attributes, &rules).unwrap();
     fs::write(path("crates/.gitattributes"), "*.md filter=unavailable\n").unwrap();
     fixture.worker("", selected, false);
     fs::remove_file(path("crates/.gitattributes")).unwrap();
