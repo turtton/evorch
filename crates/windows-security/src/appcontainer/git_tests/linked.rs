@@ -93,9 +93,17 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         query(detached, "git rev-parse --verify HEAD");
         query(detached, "git log --first-parent -2 --format=%s");
         assert_eq!(primary, f.git(&["rev-parse", "HEAD"]));
-        fs::write(primary_metadata.join("shallow"), &primary).unwrap();
-        let log = Invocation::shell("git log -2 --oneline".into()).unwrap();
-        f.execute(sub, log, false);
+        let shallow = primary_metadata.join("shallow");
+        let linked = f.git(&["-C", sub, "rev-parse", "HEAD"]);
+        fs::write(&shallow, &linked).unwrap();
+        query(sub, "git log -2 --oneline");
+        assert_eq!(fs::read(&shallow).unwrap(), linked);
+        fs::write(&shallow, b"bad boundary\n").unwrap();
+        f.execute(
+            sub,
+            Invocation::shell("git log -2 --oneline".into()).unwrap(),
+            false,
+        );
     }
 }
 
@@ -129,6 +137,8 @@ fn incomplete_or_unsupported_linked_metadata_cannot_use_the_primary_checkout() {
     let query = || f.prepare(linked, Invocation::shell("git ls-files".into()).unwrap());
     for lock in [
         admin.join("index.lock"),
+        admin.join("shallow.lock"),
+        common.join("shallow.lock"),
         common.join("config.worktree"),
         admin.join("config.worktree"),
     ] {

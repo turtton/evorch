@@ -11,22 +11,23 @@ pub(super) fn report(
     options: History,
     budget: &mut Budget,
 ) -> io::Result<Vec<u8>> {
-    if git.join("shallow").try_exists()? || git.join("info/grafts").try_exists()? {
+    if git.join("info/grafts").try_exists()? || git.join("shallow.lock").try_exists()? {
         return Err(unsupported());
     }
+    let mut buf = Vec::new();
+    let shallow = boundaries(git, store, first.id, budget, &mut buf)?;
     let width = if options.format == Format::Short {
         abbreviation_width(git, store)?
     } else {
         0
     };
     let mut output = patch::Patch::default();
-    let mut buf = Vec::new();
-    let mut walk = Walk::new(first.id);
+    let mut walk = Walk::new(first.id, shallow);
     let mut append =
         |tip: Tip<'_>, last: bool, budget: &mut Budget| -> io::Result<Option<ObjectId>> {
             let id = tip.id;
-            let commit = tip.commit;
-            timestamp(&commit)?;
+            let commit = &tip.commit;
+            timestamp(commit)?;
             if commit.encoding.is_some_and(|name| {
                 !name.eq_ignore_ascii_case(b"utf-8") && !name.eq_ignore_ascii_case(b"utf8")
             }) || commit.message.contains(&0)
@@ -50,7 +51,7 @@ pub(super) fn report(
             if last {
                 return Ok(None);
             }
-            walk.next(&commit, options.first_parent, store, budget)
+            walk.next(&tip, options.first_parent, store, budget)
         };
     let mut parent = append(first, options.count == 1, budget)?;
     for step in 1..options.count {
@@ -64,6 +65,43 @@ pub(super) fn report(
     Ok(output.0)
 }
 
+/// Git records local roots even when their parents are still present.
+/// Validate the entire list before looking up any additional objects.
+fn boundaries(
+    git: &Path,
+    store: &gix_odb::Handle,
+    head: ObjectId,
+    budget: &mut Budget,
+    buf: &mut Vec<u8>,
+) -> io::Result<HashSet<ObjectId>> {
+    let mut ids = HashSet::new();
+    let path = git.join("shallow");
+    if !path.try_exists()? {
+        return Ok(ids);
+    }
+    let width = head.kind().len_in_hex();
+    let data = read(&path, (MAX_REFS * (width + 2)) as u64)?;
+    let text = std::str::from_utf8(&data).map_err(|_| unsupported())?;
+    if text.is_empty() {
+        return Err(unsupported());
+    }
+    for line in text.lines() {
+        if ids.len() == MAX_REFS || !oid(line, width) {
+            return Err(unsupported());
+        }
+        let id = ObjectId::from_hex(line.as_bytes()).map_err(|_| unsupported())?;
+        if id.is_null() || !ids.insert(id) {
+            return Err(unsupported());
+        }
+    }
+    for &id in &ids {
+        if id != head {
+            verified_commit(store, id, budget, buf)?;
+        }
+    }
+    Ok(ids)
+}
+
 // Git's default date walk visits the newest *discovered* commit. Equal
 // timestamps keep discovery order, including the order of a merge's parents.
 // Track only keys in the queue. Every object read, even for a queued parent
@@ -71,13 +109,15 @@ pub(super) fn report(
 struct Walk {
     edges: Budget,
     seen: HashSet<ObjectId>,
+    shallow: HashSet<ObjectId>,
     queue: BinaryHeap<(u64, Reverse<usize>, ObjectId)>,
     scratch: Vec<u8>,
 }
 
 impl Walk {
-    fn new(head: ObjectId) -> Self {
+    fn new(head: ObjectId, shallow: HashSet<ObjectId>) -> Self {
         Self {
+            shallow,
             edges: Budget(4096),
             seen: HashSet::from([head]),
             queue: BinaryHeap::new(),
@@ -87,11 +127,16 @@ impl Walk {
 
     fn next(
         &mut self,
-        commit: &gix_object::CommitRef<'_>,
+        tip: &Tip<'_>,
         first_parent: bool,
         store: &gix_odb::Handle,
         budget: &mut Budget,
     ) -> io::Result<Option<ObjectId>> {
+        // Reaching a shallow root stops this arm of a merge only.
+        if self.shallow.contains(&tip.id) {
+            return Ok(self.queue.pop().map(|(_, _, id)| id));
+        }
+        let commit = &tip.commit;
         self.edges.consume(commit.parents.len())?;
         let count = if first_parent {
             1

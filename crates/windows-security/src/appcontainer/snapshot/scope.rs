@@ -100,6 +100,9 @@ impl Scope<'_> {
         let (cwd, attributes, target) = match self {
             Self::Full => return Ok(listing),
             Self::GitDirectory => {
+                if optional(dir, &listing, OsStr::new("shallow.lock"))? {
+                    return Err(denied());
+                }
                 if optional(dir, &listing, OsStr::new("modules"))? {
                     check()?;
                     let modules = relative::open_source(dir, Path::new("modules"))?;
@@ -184,6 +187,7 @@ impl Scope<'_> {
             "config.worktree",
             "config.lock",
             "packed-refs.lock",
+            "shallow.lock",
         ] {
             if has(name)? {
                 return Err(denied());

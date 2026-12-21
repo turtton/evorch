@@ -588,6 +588,34 @@ fn isolated_head_queries_find_the_nearest_repository_and_match_git() {
         fs::write(f.workspace.join(".git/HEAD"), &id).unwrap();
         assert_eq!(query(commit, true), id);
         assert!(query(branch, true).is_empty());
+        f.git(&["commit", "--allow-empty", "-qm", "shallow tip"]);
+        let tip = f.git(&["rev-parse", "HEAD"]);
+        let name = std::str::from_utf8(&id).unwrap().trim_end();
+        let parent = f
+            .workspace
+            .join(".git/objects")
+            .join(&name[..2])
+            .join(&name[2..]);
+        let shallow = f.workspace.join(".git/shallow");
+        fs::write(&shallow, &tip).unwrap();
+        let held = f.temp.path().join("held");
+        fs::rename(&parent, &held).unwrap();
+        assert_eq!(query("git log -2 --format=%H", true), tip);
+        assert_eq!(fs::read(&shallow).unwrap(), tip);
+        assert!(!parent.exists());
+        let lock = f.workspace.join(".git/shallow.lock");
+        fs::write(&lock, b"").unwrap();
+        assert!(
+            f.prepare(
+                "sub folder",
+                Invocation::shell("git log -2 --oneline".into()).unwrap()
+            )
+            .is_err()
+        );
+        fs::remove_file(lock).unwrap();
+        fs::remove_file(shallow).unwrap();
+        query("git log -2 --format=%H", false);
+        fs::rename(held, &parent).unwrap();
         f.git(&[
             "-C",
             "sub folder",

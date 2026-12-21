@@ -881,7 +881,12 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         let parent = dir.join("objects").join(&base[..2]).join(&base[2..]);
         fs::rename(&parent, root.join("removed")).unwrap();
         assert!(query("log -3 --format=%s").is_err());
+        let shallow = dir.join("shallow");
+        fs::write(&shallow, format!("{mid}\n")).unwrap();
+        compare("log -100 --format=%H");
         fs::rename(root.join("removed"), &parent).unwrap();
+        compare("log -100 --oneline");
+        fs::remove_file(&shallow).unwrap();
         let side = make(&[&base], "side\n");
         let merge = make(&[&tip, &side], "merge\n");
         fs::write(&head, format!("{merge}\n")).unwrap();
@@ -889,6 +894,17 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         compare("log -2 --oneline");
         compare("log -10 --format=%H");
         compare("log --first-parent -n 4 --oneline");
+        // The first parent is a shallow root. Its sibling still leads to base.
+        for data in [
+            format!("{tip}\n"),
+            format!("{tip}\r\n{side}\r\n"),
+            merge.clone(),
+        ] {
+            fs::write(&shallow, data).unwrap();
+            compare("log -100 --format=%H");
+            compare("log --first-parent -n 4 --oneline");
+        }
+        fs::remove_file(&shallow).unwrap();
         // Two merge directions, a skewed clock, a newer second parent and
         // an octopus merge. Both routes must visit a shared ancestor once.
         let reverse = make(&[&side, &tip], "other direction");
@@ -950,7 +966,25 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
                 .starts_with(&merge.as_bytes()[..8])
         );
         fs::remove_file(extra).unwrap();
-        for file in ["shallow", "info/grafts"] {
+        fs::write(&shallow, format!("{mid}\n{side}\n")).unwrap();
+        compare("log -100 --format=%s");
+        compare("log --first-parent -100 --oneline");
+        for data in [
+            String::new(),
+            format!("{merge}\n\n"),
+            format!("{tip}\n{tip}\n"),
+            format!("{merge}\n{tree}\n"),
+            format!("{tip} extra\n"),
+            "1".repeat(tip.len()),
+            "0".repeat(tip.len()),
+            "1".repeat(tip.len() - 1),
+            format!("{tip}\r\n").repeat(4097),
+        ] {
+            fs::write(&shallow, data).unwrap();
+            assert!(query("log -1 --oneline").is_err());
+        }
+        fs::remove_file(shallow).unwrap();
+        for file in ["shallow.lock", "info/grafts"] {
             let path = dir.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, format!("{tip}\n")).unwrap();
