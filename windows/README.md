@@ -614,11 +614,12 @@ for diagnosis and use a new output directory.
   PowerShell 7 to register a fresh alias in the directory containing Core.
 
   ```powershell
-  .\windows\install-shell-tool.ps1 -Installation .\target\debug -Name lua -Program C:\Tools\lua.exe -Library C:\Tools\lua54.dll
+  .\windows\install-shell-tool.ps1 -Installation .\target\debug -Name lua -Program C:\Tools\lua.exe
   ```
 
   Then run `argv ["@lua","script.lua","an argument"]` with the desired
-  project `cwd`. Omit `-Library` for a standalone program. The script
+  project `cwd`. For an interpreter that needs a matching DLL, also
+  pass `-Library C:\Tools\lua54.dll` during registration. The installer
   copies the specified local files without running them. It records their
   SHA-256 hashes in `shell-tools\lua\tool.json`. To replace a registered
   tool, use a new alias or move the old directory out first. Keep this
@@ -632,10 +633,12 @@ for diagnosis and use a new output directory.
   and network restrictions apply. Neither the host PATH nor the tool's
   original folder is available inside the job. A tool that expects a full
   desktop installation, a terminal or auxiliary data files may fail.
-* To run Python scripts in isolation, extract a verified
-  [Windows embeddable package (64-bit)](https://www.python.org/downloads/windows/).
-  The following example uses CPython 3.14.11. From the evorch archive root
-  in PowerShell 7, register the interpreter and its matching standard library.
+* **Python compatibility is unconfirmed.** The Windows runner denied
+  access when the isolated process tried to load the CPython 3.14.11
+  DLL. The following steps reproduce the registration for testing.
+  Extract a verified [Windows embeddable package (64-bit)](https://www.python.org/downloads/windows/).
+  From the evorch archive root in PowerShell 7, register the interpreter
+  and its matching standard library.
 
   ```powershell
   $py = 'C:\Tools\python-3.14.11-embed-amd64'
@@ -644,7 +647,7 @@ for diagnosis and use a new output directory.
   .\windows\install-shell-tool.ps1 -Installation .\target\debug -Name python -Program "$py\python.exe" -Library $dlls -PythonZip "$py\python314.zip"
   ```
 
-  Run `argv ["@python","report.py","data.csv"]` from the directory
+  Test `argv ["@python","report.py","data.csv"]` from the directory
   containing the script, or `argv ["@python","-c","print(6 * 7)"]`.
   The installer generates a new `python314._pth` containing only the ZIP
   name and a newline. The ZIP and path file are both pinned and read-only.
@@ -663,7 +666,7 @@ for diagnosis and use a new output directory.
   repeated aliases. Core verifies every copy before starting the first
   program. Registered tools can also read from builtins and filters.
   For example, run `type data.json | argv ["@jq",".name"]` or
-  `rg --files src | sort | argv ["@python","-c","import sys; print(len(sys.stdin.readlines()))"]`.
+  `rg --files src | sort | argv ["@lua","-e","for name in io.lines() do print(name) end"]`.
   The first search still limits the entire snapshot. A script outside
   `src` would be unavailable in the second example. Registered tools and
   project executables cannot share a pipeline.

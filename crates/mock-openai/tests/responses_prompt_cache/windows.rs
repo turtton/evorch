@@ -253,7 +253,14 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("up to eight existing"));
         assert!(description(name).contains("build.rs"));
         assert!(description(name).contains("git diff --cached"));
-        assert!(description(name).contains("git diff HEAD"));
+        assert!(description(name).contains("git diff HEAD for both"));
+        assert!(description(name).contains("HEAD~N follows 1 to 100 first-parent links"));
+        assert!(description(name).contains("stopping at shallow roots"));
+        assert!(description(name).contains("git rev-parse --short HEAD~1"));
+        assert!(description(name).contains("git show HEAD~1:./main.rs"));
+        assert!(description(name).contains("working files via git diff HEAD~1,"));
+        assert!(description(name).contains("index via git diff --cached HEAD~1"));
+        assert!(description(name).contains("latest commit via git diff HEAD~1 HEAD"));
         assert!(description(name).contains("--name-only"));
         assert!(description(name).contains("--name-status"));
         assert!(description(name).contains("During conflicts use these lists without HEAD"));
@@ -270,7 +277,8 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("git show :2:./main.rs"));
         assert!(description(name).contains("git log -5 --oneline"));
         assert!(description(name).contains(r#"argv ["./tool.exe","a&b"]"#));
-        assert!(description(name).contains(r#"argv ["@python","report.py"]"#));
+        assert!(description(name).contains("With compatible tools registered locally"));
+        assert!(!description(name).contains("@python"));
         assert!(
             description(name).contains(r#"argv ["@lua","script.lua"] | findstr /i total | sort"#)
         );
