@@ -16,7 +16,6 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 tools = { path = "../tools" }
 
-[target.'cfg(unix)'.dependencies]
 # Removes the per-process state directory at exit (atexit).
 libc = "0.2"
 

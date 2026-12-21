@@ -154,6 +154,7 @@ impl Fixture {
     }
 
     fn with_bin(reason: Option<&str>, bin: Option<&Path>) -> Self {
+        super::isolate_shell_state();
         let default = Arc::new(ProbeSandbox(Mutex::default(), bin.map(Path::to_path_buf)));
         let unsandboxed = Arc::new(ProbeSandbox(Mutex::default(), bin.map(Path::to_path_buf)));
         let gate = Arc::new(Gate {
@@ -363,6 +364,7 @@ async fn escalation_review_receives_resolved_working_directory() {
 // Network requests use the separate reviewed sandbox and never enter the host path.
 #[tokio::test]
 async fn network_only_request_keeps_the_host_path_unused() {
+    super::isolate_shell_state();
     let isolated = Arc::new(ProbeSandbox::default());
     let network = Arc::new(ProbeSandbox::default());
     let host = Arc::new(ProbeSandbox::default());
@@ -394,6 +396,7 @@ async fn network_only_request_keeps_the_host_path_unused() {
 
 #[tokio::test]
 async fn network_only_denial_and_invalid_scope_never_spawn() {
+    super::isolate_shell_state();
     let isolated = Arc::new(ProbeSandbox::default());
     let network = Arc::new(ProbeSandbox::default());
     let host = Arc::new(ProbeSandbox::default());
@@ -503,6 +506,7 @@ fn pinned_executor(gate: Arc<PinningGate>) -> ToolExecutor {
 }
 
 async fn run_shell(executor: &ToolExecutor, args: Value) -> ToolResult {
+    super::isolate_shell_state();
     executor
         .execute(
             &ToolExecutionContext {

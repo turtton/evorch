@@ -242,9 +242,9 @@ fn failed_atomic_save_does_not_issue_or_reset_a_number() {
     assert_eq!(allocator(&root).allocate().unwrap(), 1);
 }
 
-#[cfg(unix)]
 #[test]
 fn default_test_state_is_shared_and_removed_on_normal_exit() {
+    const MARKER: &str = "shell-handle-state=";
     const CHILD: &str = "EVORCH_TEST_STATE_EXIT_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let first = HandleAllocator::default();
@@ -253,6 +253,10 @@ fn default_test_state_is_shared_and_removed_on_normal_exit() {
         let number = first.allocate().unwrap();
         assert_eq!(second.allocate().unwrap(), number + 1);
         assert!(set_shell_job_handle_dir(first.root().unwrap()).is_err());
+        println!(
+            "{MARKER}{}",
+            first.root().unwrap().parent().unwrap().display()
+        );
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -260,9 +264,12 @@ fn default_test_state_is_shared_and_removed_on_normal_exit() {
         .args([
             "--exact",
             "shell_handles::tests::default_test_state_is_shared_and_removed_on_normal_exit",
+            "--nocapture",
         ])
         .env(CHILD, "1")
         .env("TMPDIR", directory.path())
+        .env("TMP", directory.path())
+        .env("TEMP", directory.path())
         .output()
         .unwrap();
     assert!(
@@ -270,6 +277,16 @@ fn default_test_state_is_shared_and_removed_on_normal_exit() {
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let state = stdout
+        .lines()
+        .find_map(|line| line.split_once(MARKER).map(|(_, path)| path))
+        .expect("child must report its actual state directory");
+    assert!(Path::new(state).is_absolute());
+    assert!(
+        !Path::new(state).try_exists().unwrap(),
+        "child state remains"
     );
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }

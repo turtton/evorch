@@ -63,11 +63,9 @@ tracing = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 
-[target.'cfg(unix)'.dev-dependencies]
+[dev-dependencies]
 # Normal-exit cleanup for process-wide unit-test shell handle state.
 libc = "0.2"
-
-[dev-dependencies]
 test-socket-dir = { path = "../test-socket-dir" }
 tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }

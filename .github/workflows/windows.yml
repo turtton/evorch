@@ -24,6 +24,8 @@ on:
       - crates/tools/tests/file_boundary.rs
       - crates/tools/tests/host_environment.rs
       - crates/tools/tests/owned_spawn.rs
+      - crates/tools/tests/shell_handle_dir.rs
+      - crates/tools/tests/exec_suite/**
       - crates/tools/tests/support/mcp_registry.rs
       - crates/tools/tests/mcp_stdio.rs
       - crates/tools/tests/mcp_stdio/**
@@ -82,6 +84,7 @@ jobs:
       - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p core-instance -p renderer-ipc -p workbench-client -p evorch
       - run: cargo test --locked -p config --test settings_suite --test load_suite -- "core::" "auto_review_prompt::" "eval_overlay::"
       - run: cargo test --locked -p test-socket-dir --lib
+      - run: cargo test --locked -p test-support --lib state_directory_is_removed_when_the_process_exits
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
       - run: cargo test --locked -p sandbox --features keychain --lib -- exec::environment::tests git_environment_is_removed_before_explicit_overrides scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::" "boundary::" "network::public_read::"
@@ -95,7 +98,7 @@ jobs:
       - if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary --test host_environment --test owned_spawn | Tee-Object -Variable cases
+          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary --test host_environment --test owned_spawn --test shell_handle_dir | Tee-Object -Variable cases
           if ($LASTEXITCODE) { throw 'Tool integration tests failed' }
           foreach ($case in @(
             'write_creates_then_replaces_entire_file_byte_exactly',
@@ -119,7 +122,7 @@ jobs:
         run: |
           $receipt = 'final_edit_receipt_precedes_late_stop_or_drain_failure'
           $scoped = 'scoped_file_tools_publish_the_selected_entry'
-          cargo test --locked -p tools --lib -- $receipt $scoped a_patch_creates_missing_parents_and_new_files_through_the_boundary "tools::git_diff::" "workspace_boundary::apply_patch_tests::" "network_guard::public::" "shell::jobs::wait_tests::" "mcp::transport::stdio::tests::" bounded_capture_retains_tail_and_counts_discarded_bytes checker_passes_replacement_provenance_to_its_returned_warning | Tee-Object -Variable cases
+          cargo test --locked -p tools --lib -- $receipt $scoped a_patch_creates_missing_parents_and_new_files_through_the_boundary "tools::git_diff::" "workspace_boundary::apply_patch_tests::" "network_guard::public::" "shell::jobs::wait_tests::" "mcp::transport::stdio::tests::" default_test_state_is_shared_and_removed_on_normal_exit bounded_capture_retains_tail_and_counts_discarded_bytes checker_passes_replacement_provenance_to_its_returned_warning | Tee-Object -Variable cases
           if ($LASTEXITCODE -or !($cases -match "$receipt .* ok") -or !($cases -match "$scoped .* ok")) {
             throw 'Tool receipt and output tests did not pass'
           }

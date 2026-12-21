@@ -11,7 +11,7 @@ pub mod product_artifact;
 pub mod product_exec;
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+mod process_state;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Point a product fixture away from the developer's user manager even when
@@ -31,10 +31,6 @@ pub fn absent_user_bus(runtime_dir: impl AsRef<Path>) -> String {
     address
 }
 
-/// This process's private state. Statics are never dropped, so the directory
-/// is removed by [`remove_state`] when the process exits instead.
-static STATE: OnceLock<tempfile::TempDir> = OnceLock::new();
-
 /// Returns this process's private state directory, creating it on first use.
 ///
 /// The first call writes a fresh, empty models.dev cache so catalog loads
@@ -47,41 +43,21 @@ static STATE: OnceLock<tempfile::TempDir> = OnceLock::new();
 /// Panics when the directory cannot be prepared or shell job handles were
 /// already allocated in the user's configuration directory.
 pub fn isolated_state_dir() -> &'static Path {
-    STATE
-        .get_or_init(|| {
-            let state = tempfile::Builder::new()
-                .prefix("evorch-test-state-")
-                .tempdir()
-                .expect("create isolated test state directory");
-            let catalog = state.path().join("models-dev");
-            std::fs::create_dir_all(&catalog).expect("create isolated catalog directory");
-            let fetched_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            std::fs::write(
-                catalog.join("models-dev.json"),
-                format!("{{\"fetched_at\":{fetched_at},\"api\":{{}}}}"),
-            )
-            .expect("write isolated catalog cache");
-            tools::set_shell_job_handle_dir(state.path().join("shell-job-handles"))
-                .expect("isolate shell job handle state before its first use");
-            // Every test process (one per test under nextest) would otherwise
-            // leave a directory behind. A failed registration only leaks it.
-            // SAFETY: `remove_state` is a plain function that never unwinds
-            // and only touches `STATE`, which outlives every exit handler.
-            #[cfg(unix)]
-            let _ = unsafe { libc::atexit(remove_state) };
-            state
-        })
-        .path()
-}
-
-#[cfg(unix)]
-extern "C" fn remove_state() {
-    if let Some(state) = STATE.get() {
-        let _ = std::fs::remove_dir_all(state.path());
-    }
+    process_state::directory("evorch-test-state-", |state| {
+        let catalog = state.join("models-dev");
+        std::fs::create_dir_all(&catalog).expect("create isolated catalog directory");
+        let fetched_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        std::fs::write(
+            catalog.join("models-dev.json"),
+            format!("{{\"fetched_at\":{fetched_at},\"api\":{{}}}}"),
+        )
+        .expect("write isolated catalog cache");
+        tools::set_shell_job_handle_dir(state.join("shell-job-handles"))
+            .expect("isolate shell job handle state before its first use");
+    })
 }
 
 /// Returns a models.dev cache directory holding a fresh, empty catalog.
@@ -123,7 +99,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn state_directory_is_removed_when_the_process_exits() {
         const CHILD: &str = "TEST_SUPPORT_STATE_EXIT_CHILD";
@@ -147,7 +122,7 @@ mod tests {
         assert!(output.status.success(), "{stdout}");
         let state = stdout
             .lines()
-            .find_map(|line| line.strip_prefix(MARKER))
+            .find_map(|line| line.split_once(MARKER).map(|(_, path)| path))
             .unwrap_or_else(|| panic!("child did not report its state: {stdout}"));
         assert!(!std::path::Path::new(state).exists(), "{state} remains");
     }

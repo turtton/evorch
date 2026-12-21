@@ -96,7 +96,8 @@ impl HandleAllocator {
         }
         #[cfg(test)]
         {
-            Ok(test_state::root())
+            Ok(process_state::directory("evorch-tools-test-state-", |_| {})
+                .join("shell-job-handles"))
         }
         #[cfg(not(test))]
         config::user_config_dir()
@@ -281,38 +282,8 @@ fn publish(_from: &Path, _to: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod test_state {
-    use super::*;
-
-    // Allocators rebuilt in this process must keep sharing their counter.
-    // Statics do not run Drop; like test-support's isolated state, remove it
-    // at normal process exit instead. test-support itself depends on tools.
-    static STATE: OnceLock<tempfile::TempDir> = OnceLock::new();
-
-    pub(super) fn root() -> PathBuf {
-        STATE
-            .get_or_init(|| {
-                let state = tempfile::Builder::new()
-                    .prefix("evorch-tools-test-state-")
-                    .tempdir()
-                    .expect("test shell handle directory");
-                // SAFETY: remove_state never unwinds and only reads STATE,
-                // whose storage remains valid throughout process teardown.
-                #[cfg(unix)]
-                assert_eq!(unsafe { libc::atexit(remove_state) }, 0);
-                state
-            })
-            .path()
-            .join("shell-job-handles")
-    }
-
-    #[cfg(unix)]
-    extern "C" fn remove_state() {
-        if let Some(state) = STATE.get() {
-            let _ = std::fs::remove_dir_all(state.path());
-        }
-    }
-}
+#[path = "../../test-support/src/process_state.rs"]
+mod process_state;
 
 #[cfg(test)]
 mod tests;

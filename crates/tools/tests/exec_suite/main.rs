@@ -14,3 +14,12 @@ mod shell_escalation;
 mod shell_extra_env;
 mod tool_specs;
 mod two_layer;
+
+#[path = "../../../test-support/src/process_state.rs"]
+mod process_state;
+
+fn isolate_shell_state() {
+    process_state::directory("evorch-executor-test-", |state| {
+        tools::set_shell_job_handle_dir(state.join("handles")).unwrap();
+    });
+}

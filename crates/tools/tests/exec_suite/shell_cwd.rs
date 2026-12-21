@@ -6,6 +6,7 @@ use tools::{Shell, Tool};
 
 #[tokio::test]
 async fn default_cwd_is_used_when_argument_is_absent() {
+    super::isolate_shell_state();
     // Given: a configured project directory, distinct from the process cwd.
     let directory = tempfile::tempdir().expect("project directory");
     let shell = Shell::new(Arc::new(DirectSandbox::new_unchecked()))
@@ -21,6 +22,7 @@ async fn default_cwd_is_used_when_argument_is_absent() {
 
 #[tokio::test]
 async fn argument_cwd_overrides_default() {
+    super::isolate_shell_state();
     // Given: different default and explicit directories.
     let default = tempfile::tempdir().expect("default");
     let explicit = tempfile::tempdir().expect("explicit");
@@ -40,6 +42,7 @@ async fn argument_cwd_overrides_default() {
 
 #[tokio::test]
 async fn process_cwd_is_preserved_without_default() {
+    super::isolate_shell_state();
     // Given: the legacy constructor.
     let shell = Shell::new(Arc::new(DirectSandbox::new_unchecked()));
     let cwd = std::env::current_dir().expect("process cwd");
@@ -51,6 +54,7 @@ async fn process_cwd_is_preserved_without_default() {
 
 #[tokio::test]
 async fn pty_uses_default_cwd_when_argument_is_absent() {
+    super::isolate_shell_state();
     // Given: a project directory for an actual PTY execution.
     let directory = tempfile::tempdir().expect("project directory");
     let shell = Shell::new(Arc::new(DirectSandbox::new_unchecked()))
@@ -78,6 +82,7 @@ async fn pty_uses_default_cwd_when_argument_is_absent() {
 
 #[tokio::test]
 async fn standard_executor_injects_project_cwd() {
+    super::isolate_shell_state();
     // Given: an executor constructed for a project directory.
     let directory = tempfile::tempdir().expect("project");
     let executor = tools::ToolExecutor::with_standard_tools_in(

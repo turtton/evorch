@@ -23,6 +23,7 @@ fn workspace_dir() -> tempfile::TempDir {
 #[tokio::test]
 #[ignore = "bwrap 実行環境が必要"]
 async fn production_executor_runs_shell_inside_bwrap() {
+    super::isolate_shell_state();
     let workspace = workspace_dir();
     let bus = Arc::new(EventBus::new(16));
     let executor = ToolExecutor::with_production_sandbox(
@@ -79,6 +80,7 @@ impl Sandbox for ShellBoundarySandbox {
 }
 
 async fn assert_shell_listing(command: &'static str) {
+    super::isolate_shell_state();
     // Given: standard tool registration and a real bwrap workspace with a hidden file.
     let workspace = workspace_dir();
     std::fs::write(workspace.path().join(".shell-listing-marker"), "marker")
@@ -135,6 +137,7 @@ async fn shell_runs_listing_when_command_contains_arguments() {
 #[tokio::test]
 #[ignore = "bwrap 実行環境が必要"]
 async fn output_artifact_and_scratch_survive_between_calls() {
+    super::isolate_shell_state();
     let workspace =
         tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
             .unwrap();

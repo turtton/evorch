@@ -23,6 +23,7 @@ use tools::{
 /// 受信者は `execute` より先に登録するため、実行中に発行された全イベントを
 /// 順序どおり受け取れる。
 fn setup_executor() -> (Arc<EventBus>, ToolExecutor, EventReceiver) {
+    super::isolate_shell_state();
     let bus = Arc::new(EventBus::new(16));
     let receiver = bus.subscribe();
     let executor = ToolExecutor::with_standard_tools(

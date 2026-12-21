@@ -26,6 +26,7 @@ impl Sandbox for RecordingSandbox {
 }
 
 fn set_approval(executor: &mut ToolExecutor, bus: Arc<EventBus>) -> tokio::task::JoinHandle<()> {
+    super::isolate_shell_state();
     executor
         .set_policy(ApprovalPolicy::standard(ApprovalMode::OnRequest))
         .set_approval_gate(ApprovalGate::new(Arc::clone(&bus), Duration::from_secs(1)));
