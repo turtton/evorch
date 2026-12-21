@@ -333,6 +333,9 @@ jobs:
           cargo test --locked @flags -p gui --lib | Tee-Object -Variable screens |
             Where-Object { $_ -notmatch '^test .* \.\.\. ok$' }
           if ($LASTEXITCODE) { throw 'Workbench GUI tests failed' }
+          $sync = @($screens -match '^test core_client::connection::catch_up_serve_tests::.* \.\.\. ok$')
+          if ($sync.Count -lt 5) { throw 'Missing GUI catch-up scenarios over named pipes' }
+          $sync
           # Keep the native controls visible even if a cfg changes.
           foreach ($case in @(
             'conpty_roundtrip_reports_shell_exit',
