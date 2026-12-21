@@ -131,6 +131,21 @@ pub struct TargetSelection {
     relative: PathBuf,
     access: Option<PathAccess>,
     identity: Option<RegionIdentity>,
+    /// The directories of the regions that take precedence over this one. A walk
+    /// from the root down that reaches one of them under another name is refused.
+    shadowing: Vec<Entry>,
+}
+
+/// A directory as the file system knows it: device and inode.
+type Entry = (u64, u64);
+
+/// The directory at `path` itself (a link is not followed), if there is one.
+fn entry_of(path: &Path) -> Option<Entry> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// The regions of one call, each resolved to its canonical root once.
@@ -148,6 +163,8 @@ struct ResolvedRegion {
     root: PathBuf,
     access: PathAccess,
     identity: Option<RegionIdentity>,
+    /// The directory found at `root` when the regions were resolved.
+    entry: Option<Entry>,
 }
 
 impl ResolvedRegions {
@@ -158,8 +175,10 @@ impl ResolvedRegions {
             regions
                 .iter()
                 .filter_map(|region| {
+                    let root = resolve_root(&region.path, region.identity, region.fixed_root)?;
                     Some(ResolvedRegion {
-                        root: resolve_root(&region.path, region.identity, region.fixed_root)?,
+                        entry: entry_of(&root),
+                        root,
                         access: region.access,
                         identity: region.identity,
                     })
@@ -178,6 +197,7 @@ impl ResolvedRegions {
                     root: region.root.clone(),
                     access: region.access,
                     identity: region.identity,
+                    entry: entry_of(&region.root),
                 })
                 .collect(),
         )
@@ -190,33 +210,54 @@ impl ResolvedRegions {
             root: root.to_owned(),
             access,
             identity: None,
+            entry: None,
         }])
     }
 
     /// The selection of the canonical `location`: below the last region that
     /// covers it, or below `/` with no access when none does. `None` for a
     /// location that is not absolute.
+    ///
+    /// Regions are chosen by name only. A location that passes through the
+    /// directory of a region with precedence under another name (moved,
+    /// relinked or respelled since the regions were resolved) gets no access
+    /// at all: an identity match may only take access away, never let a path
+    /// borrow the access of a region it is not declared under. Opening such a
+    /// selection refuses that directory as well.
     pub fn select(&self, location: &Path) -> Option<TargetSelection> {
         if !location.is_absolute() {
             return None;
         }
-        for region in self.0.iter().rev() {
-            if let Ok(relative) = location.strip_prefix(&region.root) {
-                return Some(TargetSelection {
-                    relative: relative.to_owned(),
-                    root: region.root.clone(),
-                    access: Some(region.access),
-                    identity: region.identity,
-                });
-            }
+        let by_name = self
+            .0
+            .iter()
+            .rposition(|region| location.starts_with(&region.root));
+        let later = by_name.map_or(0, |index| index + 1);
+        let shadowing: Vec<Entry> = self.0[later..]
+            .iter()
+            .filter_map(|region| region.entry)
+            .collect();
+        let refused = !shadowing.is_empty()
+            && location
+                .ancestors()
+                .filter_map(entry_of)
+                .any(|entry| shadowing.contains(&entry));
+        match by_name {
+            Some(index) if !refused => Some(TargetSelection {
+                root: self.0[index].root.clone(),
+                relative: location.strip_prefix(&self.0[index].root).ok()?.to_owned(),
+                access: Some(self.0[index].access),
+                identity: self.0[index].identity,
+                shadowing,
+            }),
+            _ => Some(TargetSelection {
+                root: PathBuf::from("/"),
+                relative: location.strip_prefix("/").ok()?.to_owned(),
+                access: None,
+                identity: None,
+                shadowing: self.0.iter().filter_map(|region| region.entry).collect(),
+            }),
         }
-        let relative = location.strip_prefix("/").ok()?.to_owned();
-        Some(TargetSelection {
-            root: PathBuf::from("/"),
-            relative,
-            access: None,
-            identity: None,
-        })
     }
 
     /// [`Self::select`] for a location whose own directory entry is looked at
@@ -231,6 +272,7 @@ impl ResolvedRegions {
                 relative: location.strip_prefix("/").ok()?.to_owned(),
                 access: selection.access,
                 identity: None,
+                shadowing: selection.shadowing,
             });
         }
         Some(selection)
@@ -263,6 +305,7 @@ impl TargetSelection {
             relative,
             access: Some(access),
             identity: None,
+            shadowing: Vec::new(),
         })
     }
 
@@ -334,6 +377,7 @@ impl TargetSelection {
         if self.relative.as_os_str().is_empty() {
             self.check_identity(&fd)?;
         }
+        self.check_not_shadowed(&fd, &seen)?;
         classify(fd, Some((&parent, &name)))
     }
 
@@ -362,6 +406,7 @@ impl TargetSelection {
         if self.relative.as_os_str().is_empty() {
             self.check_identity(&fd)?;
         }
+        self.check_not_shadowed(&fd, &seen)?;
         Ok(fd)
     }
 
@@ -482,10 +527,29 @@ impl TargetSelection {
                 self.check_identity(&current)?;
             }
             if index + 1 >= root.len() {
+                self.check_not_shadowed(&current, &seen)?;
                 keep(&seen, &current)?;
             }
         }
         Ok((Some(current), Some((*last).to_owned()), seen))
+    }
+
+    /// Refuses a directory from the region root down to the target that is the
+    /// directory of a region with precedence, reached under another name since
+    /// the selection was made.
+    fn check_not_shadowed(&self, fd: &OwnedFd, path: &Path) -> io::Result<()> {
+        if self.shadowing.is_empty() {
+            return Ok(());
+        }
+        use std::os::unix::fs::MetadataExt;
+        let metadata = metadata_of(fd)?;
+        if self.shadowing.contains(&(metadata.dev(), metadata.ino())) {
+            return Err(path_changed(format!(
+                "{} is the directory of another sandbox region under a new name; refusing to open it",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     fn check_identity(&self, fd: &OwnedFd) -> io::Result<()> {

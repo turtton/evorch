@@ -1,0 +1,62 @@
+//! The rules every launched profile has besides its boundary regions (ADR 0052, "The profile").
+//!
+//! Each rule names its reason. The set is the minimum that starts a process,
+//! runs `/bin/sh` and the base system commands, measured on macOS 26 with
+//! `(deny default)`; the workloads of later steps (Cargo, git, compilers, the
+//! Mach services of step 8) add to it with their own reasons. None of these
+//! rules names a boundary path, so they hold no `(param ...)`.
+//!
+//! One exception goes beyond the boundary: dyld needs to read `/`, so a sandboxed
+//! process can list the names of the top-level directories (not their contents).
+//! The macOS user documentation of step 8 lists it with the other gaps.
+
+/// Placed before the regions, so that a region's rules win where they overlap.
+pub(super) const BEFORE_REGIONS: &str = concat!(
+    // Starting the target and its children.
+    "(allow process-fork)\n",
+    "(allow process-exec)\n",
+    // dyld maps libraries and executables. Mapping needs a descriptor, which
+    // only a readable file gives, so this grants no read of its own.
+    "(allow file-map-executable)\n",
+    // dyld opens `/` while starting every process and aborts when it cannot.
+    // With the ancestor metadata of the regions this lets a process list the
+    // names of the top-level directories, and read nothing below them.
+    "(allow file-read-data (literal \"/\"))\n",
+    // `/etc`, `/tmp` and `/var` are links into `/private`; following one reads
+    // the link itself. Its target is covered (or not) by the regions.
+    "(allow file-read-metadata (literal \"/etc\") (literal \"/tmp\") (literal \"/var\"))\n",
+    // `/bin/sh` reads this link to choose the shell it runs.
+    "(allow file-read* (literal \"/private/var/select/sh\"))\n",
+    // CPU, memory and OS identification that libc (`sysconf`, `uname`) and
+    // language runtimes read. Not `kern.proc.*`, the process table.
+    "(allow sysctl-read\n",
+    "  (sysctl-name \"hw.activecpu\") (sysctl-name \"hw.byteorder\")\n",
+    "  (sysctl-name \"hw.cachelinesize\") (sysctl-name \"hw.cachelinesize_compat\")\n",
+    "  (sysctl-name \"hw.cpufamily\") (sysctl-name \"hw.cpusubtype\") (sysctl-name \"hw.cputype\")\n",
+    "  (sysctl-name \"hw.l1dcachesize\") (sysctl-name \"hw.l1icachesize\")\n",
+    "  (sysctl-name \"hw.l2cachesize\") (sysctl-name \"hw.l3cachesize\")\n",
+    "  (sysctl-name \"hw.logicalcpu\") (sysctl-name \"hw.logicalcpu_max\")\n",
+    "  (sysctl-name \"hw.machine\") (sysctl-name \"hw.memsize\") (sysctl-name \"hw.model\")\n",
+    "  (sysctl-name \"hw.ncpu\") (sysctl-name \"hw.nperflevels\")\n",
+    "  (sysctl-name \"hw.pagesize\") (sysctl-name \"hw.pagesize_compat\")\n",
+    "  (sysctl-name \"hw.physicalcpu\") (sysctl-name \"hw.physicalcpu_max\")\n",
+    "  (sysctl-name \"hw.tbfrequency_compat\") (sysctl-name \"hw.vectorunit\")\n",
+    "  (sysctl-name-prefix \"hw.optional.\") (sysctl-name-prefix \"hw.perflevel\")\n",
+    "  (sysctl-name \"kern.argmax\") (sysctl-name \"kern.hostname\")\n",
+    "  (sysctl-name \"kern.maxfilesperproc\") (sysctl-name \"kern.osproductversion\")\n",
+    "  (sysctl-name \"kern.osrelease\") (sysctl-name \"kern.ostype\")\n",
+    "  (sysctl-name \"kern.osvariant_status\") (sysctl-name \"kern.osversion\")\n",
+    "  (sysctl-name \"kern.secure_kernel\") (sysctl-name \"kern.usrstack64\")\n",
+    "  (sysctl-name \"kern.version\")\n",
+    "  (sysctl-name \"sysctl.proc_cputype\") (sysctl-name \"sysctl.proc_translated\"))\n",
+    // Processes see and signal only processes of the same sandbox.
+    "(allow process-info* (target same-sandbox))\n",
+    "(allow signal (target same-sandbox))\n",
+);
+
+/// Placed after the regions, so that no region (a read-only `/`, say) takes the
+/// null device away; on Linux the device mount likewise comes after the binds.
+pub(super) const AFTER_REGIONS: &str = concat!(
+    "(allow file-read* file-write-data (literal \"/dev/null\") (literal \"/dev/zero\"))\n",
+    "(allow file-read* (literal \"/dev/random\") (literal \"/dev/urandom\"))\n",
+);

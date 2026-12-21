@@ -189,13 +189,57 @@ impl ThreadReadDirectory {
     }
 
     pub fn is_current(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// This directory as it is now: the pinned directory at the spelling the file
+    /// system stores for it today, or `None` when it was replaced, moved or changed.
+    ///
+    /// On macOS a process that may write the parent can change only the case of the
+    /// directory's name (Seatbelt allows that rename, ADR 0052), and the real path then
+    /// has the new spelling. The directory is still the pinned one at an equivalent
+    /// path, so it keeps its read-only region at that spelling instead of dropping
+    /// out and leaving a writable parent to cover it.
+    pub fn current(&self) -> Option<Self> {
         let current = if self.private {
             Self::capture_private(&self.path)
         } else {
             Self::capture(&self.path)
-        };
-        current.is_ok_and(|current| current == *self)
+        }
+        .ok()?;
+        if current == *self {
+            return Some(current);
+        }
+        #[cfg(target_os = "macos")]
+        if current.private == self.private
+            && current.device == self.device
+            && current.inode == self.inode
+            && same_place(&self.path, &current.path)
+        {
+            return Some(current);
+        }
+        None
     }
+}
+
+/// Whether `pinned` and the real path `current` name the same directory entry by
+/// entry: as many components, and each prefix of `pinned` is the very directory at
+/// that prefix of `current`, with no link in either. Only the spelling of a name
+/// may differ, as it can on a case- or normalization-insensitive volume.
+#[cfg(target_os = "macos")]
+fn same_place(pinned: &Path, current: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let entry = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| !metadata.file_type().is_symlink())
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    pinned.components().count() == current.components().count()
+        && pinned
+            .ancestors()
+            .zip(current.ancestors())
+            .all(|(a, b)| matches!((entry(a), entry(b)), (Some(a), Some(b)) if a == b))
 }
 
 /// Read-write and read-only host paths of one run's sandbox.
@@ -260,8 +304,10 @@ impl SandboxBoundary {
 
     pub(crate) fn current_thread_read_directories(
         &self,
-    ) -> impl Iterator<Item = &ThreadReadDirectory> {
-        self.thread_read_only.iter().filter(|dir| dir.is_current())
+    ) -> impl Iterator<Item = ThreadReadDirectory> + '_ {
+        self.thread_read_only
+            .iter()
+            .filter_map(ThreadReadDirectory::current)
     }
 
     #[must_use]
@@ -505,11 +551,68 @@ mod tests {
 mod thread_identity_tests {
     use super::*;
 
+    // Given: a thread read-only directory inside a writable allowed directory / When: only the
+    // case of its name changes, so its real path has the new spelling / Then: fresh snapshots keep
+    // it read-only at that spelling (shell and file tools alike), and a directory put in its place
+    // is still not taken for it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_case_only_rename_keeps_the_pinned_directory_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap().join("Allowed");
+        let pinned = parent.join("Locked");
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::write(pinned.join("f"), b"x").unwrap();
+        let boundary = SandboxBoundary::new("/project".into())
+            .with_allowed(LivePaths::new(vec![parent.clone()]), PathAccess::ReadWrite)
+            .with_thread_read_directory(ThreadReadDirectory::capture(&pinned).unwrap());
+        assert_eq!(
+            boundary.access(&pinned.join("f")),
+            Some(PathAccess::ReadOnly)
+        );
+
+        let renamed = parent.join("LOCKED");
+        std::fs::rename(&pinned, &renamed).unwrap();
+        assert_eq!(renamed.join("f").canonicalize().unwrap(), renamed.join("f"));
+        let snapshot = boundary.snapshot();
+        assert!(snapshot.regions().iter().any(|r| r.root == renamed
+            && r.access == PathAccess::ReadOnly
+            && r.identity.is_some()));
+        assert_eq!(
+            snapshot.access(&renamed.join("f")),
+            Some(PathAccess::ReadOnly)
+        );
+        assert_eq!(
+            boundary.access(&renamed.join("f")),
+            Some(PathAccess::ReadOnly)
+        );
+
+        std::fs::rename(&renamed, parent.join("moved")).unwrap();
+        std::fs::create_dir(&renamed).unwrap();
+        assert!(
+            !boundary
+                .snapshot()
+                .regions()
+                .iter()
+                .any(|r| r.identity.is_some())
+        );
+        std::fs::remove_dir(&renamed).unwrap();
+        std::os::unix::fs::symlink(parent.join("moved"), parent.join("locked")).unwrap();
+        assert!(
+            !boundary
+                .snapshot()
+                .regions()
+                .iter()
+                .any(|r| r.identity.is_some())
+        );
+    }
+
     #[test]
     fn only_thread_ro_regions_are_identity_checked() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        let target = temp.path().join("target");
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        let target = base.join("target");
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(&target).unwrap();
         let identity = ThreadReadDirectory::capture(&root).unwrap();
