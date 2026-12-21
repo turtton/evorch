@@ -49,6 +49,9 @@ impl Layout {
     }
 
     fn write(&self, text: &str) {
+        // The simulated editor runs alongside the live Core's trusted reads.
+        #[cfg(windows)]
+        let _write = config::save::main_file_write_guard();
         std::fs::write(self.options.config_dir.join("config.toml"), text).unwrap();
     }
 }

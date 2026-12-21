@@ -93,7 +93,7 @@ jobs:
       - run: cargo test --locked -p core-launcher -p workbench-protocol --lib --features core-instance/recovery-test-support -- handoff update_paths lifecycle::update successor
       - run: cargo test --locked -p core-launcher --test windows_successor --features core-instance/recovery-test-support
       - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p core-instance -p renderer-ipc -p workbench-client -p evorch
-      - run: cargo test --locked -p config --lib --test settings_suite --test load_suite -- "include::tests::" the_shared_parity_cases_hold_for_the_core_loader "core::" "auto_review_prompt::" "eval_overlay::"
+      - run: cargo test --locked -p config --lib --test settings_suite --test load_suite -- "include::tests::" the_shared_parity_cases_hold_for_the_core_loader "core::" "auto_review_prompt::" "main_file_identity::windows::tests::" "eval_overlay::"
       - run: cargo test --locked -p test-socket-dir --lib
       - run: cargo test --locked -p test-support --lib state_directory_is_removed_when_the_process_exits
       - run: cargo test --locked -p apply-patch --test windows
@@ -260,6 +260,9 @@ jobs:
             'the_candidate_notice_is_the_golden_file_the_owners_screen_reads',
             'review_prompt::tests::',
             'bootstrap::auto_review_prompt_tests::',
+            'a_whole_text_save_does_not_replace_a_file_changed_just_before_the_rename',
+            'a_proof_that_lapses_before_the_rename_leaves_the_file_as_it_was',
+            'a_discord_proof_that_lapses_before_the_rename_leaves_the_file_as_it_was',
             'pull_requests::environment::tests::',
             'git_read::tests::',
             'worktree_records_keep_unicode_and_whitespace_independent_of_git_quoting',

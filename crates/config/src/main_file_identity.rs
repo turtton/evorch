@@ -9,6 +9,12 @@
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
+// Trusted Windows reads exclude writers and renames at the OS level. Coordinate
+// this process's own publications with those short-lived file handles. One gate
+// also covers alternate spellings of the same path. It protects no cached data.
+#[cfg(windows)]
+pub(crate) static MAIN_FILE_IO: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

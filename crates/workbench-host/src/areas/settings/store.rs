@@ -1431,6 +1431,11 @@ impl ConfigStore {
         {
             hook();
         }
+        // A trusted read can still be in flight after a reload. Wait before
+        // checking the final revision and live proofs. Revision reads raw bytes
+        // and includes without opening a trusted guidance source.
+        #[cfg(windows)]
+        let publication = config::save::main_file_write_guard();
         if &self.revision().map_err(remove)? != expected {
             return Err(remove(SaveError::Stale));
         }
@@ -1441,6 +1446,8 @@ impl ConfigStore {
             return Err(remove(SaveError::DiscordBinding));
         }
         std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
+        #[cfg(windows)]
+        drop(publication);
         crate::discord::host::observe_saved(&self.dir);
         // Best effort: the file is replaced already, so a directory that cannot be synced
         // does not fail the save.
@@ -1811,7 +1818,11 @@ mod tests {
         assert_eq!(store.revision().unwrap(), before);
     }
 
+    #[cfg(not(windows))]
     const WITH_TARGET: &str = "version = 2\n[core.restart.targets.web]\npath = \"/usr/bin/true\"\n";
+    #[cfg(windows)]
+    const WITH_TARGET: &str =
+        "version = 2\n[core.restart.targets.web]\npath = \"C:/bin/first.exe\"\n";
 
     #[test]
     fn the_wire_inference_of_a_model_kind_is_the_one_of_the_configuration() {
@@ -2173,7 +2184,11 @@ mod tests {
         assert!(store.save_document(&revision, &added, Some(&proof)).is_ok());
     }
 
+    #[cfg(not(windows))]
     const CHANGED_TARGET: &str = "version = 2\n[core.restart.targets.web]\npath = \"/bin/sh\"\n";
+    #[cfg(windows)]
+    const CHANGED_TARGET: &str =
+        "version = 2\n[core.restart.targets.web]\npath = \"C:/bin/second.exe\"\n";
 
     type Proof = crate::issue_submission::VerifiedLocal;
 
@@ -2346,6 +2361,12 @@ mod tests {
     fn a_discord_proof_that_lapses_before_the_rename_leaves_the_file_as_it_was() {
         const BEFORE: &str = "version = 3\n";
         const WITH_BINDING: &str = "version = 3\n[discord.bindings.mine]\nproject_root = \"/work/project\"\nguild_id = \"100\"\nchannel_id = \"200\"\nbot_user_id = \"300\"\nintake_thread = \"thread-1\"\ncredential = { type = \"keyring\", service = \"evorch\", account = \"discord\" }\n";
+        #[cfg(windows)]
+        let binding = WITH_BINDING.replace("/work/project", "C:/work/project");
+        #[cfg(windows)]
+        let with_binding = binding.as_str();
+        #[cfg(not(windows))]
+        let with_binding = WITH_BINDING;
         for typed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(CONFIG_FILE), BEFORE).unwrap();
@@ -2353,7 +2374,7 @@ mod tests {
             let (proof, lease) = local_proof();
             *store.before_replace.lock().unwrap() = Some(Box::new(move || lease.revoke()));
             assert!(matches!(
-                save_as(&store, typed, WITH_BINDING, Some(&proof)),
+                save_as(&store, typed, with_binding, Some(&proof)),
                 Err(SaveError::DiscordBinding)
             ));
             assert_eq!(store.read().unwrap(), BEFORE.as_bytes());
