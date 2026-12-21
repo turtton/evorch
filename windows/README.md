@@ -477,7 +477,10 @@ for diagnosis and use a new output directory.
   Read a staged file with `git show :src/main.rs` or `git show :0:./main.rs`.
   During a merge, use `git show :1:src/main.rs` for the common ancestor,
   `:2:` for our side and `:3:` for their side. Missing stages return an error.
-  These index queries also work in a primary sparse checkout.
+  These index queries and the branch, commit, log and `show HEAD:path`
+  commands also work in a primary sparse checkout. They recognize conventional
+  local Git LFS filter definitions without running the filters. Reading a
+  stored pointer returns the pointer itself. No asset is downloaded.
   With `--sparse-index` in cone mode, the worker expands the omitted
   directories in memory using their locally verified index trees.
   All directories share a limit of 32,768 entries and 32 MiB of path data.

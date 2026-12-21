@@ -1140,6 +1140,16 @@ fn isolated_sparse_directory_queries_expand_only_the_index_trees() {
         }
         fs::write(f.workspace.join("sub folder/ok"), b"at root\n").unwrap();
         fs::write(f.workspace.join("hidden.txt"), b"adjacent\n").unwrap();
+        fs::write(
+            f.workspace.join(".gitattributes"),
+            b"*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 123\n",
+            "0".repeat(64)
+        );
+        fs::write(f.workspace.join("hidden/asset.bin"), pointer.as_bytes()).unwrap();
         f.git(&["add", "."]);
         f.git(&["commit", "-qm", "collapsed"]);
         f.git(&[
@@ -1159,6 +1169,11 @@ fn isolated_sparse_directory_queries_expand_only_the_index_trees() {
                 .count(),
             2
         );
+        // Configure a conversion command only after constructing the
+        // repository. Raw metadata queries must not run it.
+        f.git(&["config", "filter.lfs.clean", "touch filter-sentinel"]);
+        f.git(&["config", "filter.lfs.smudge", "touch filter-sentinel"]);
+        f.git(&["config", "filter.lfs.required", "true"]);
         let path = f.workspace.join(".git/index");
         let before = fs::read(&path).unwrap();
         for command in [
@@ -1167,10 +1182,19 @@ fn isolated_sparse_directory_queries_expand_only_the_index_trees() {
             "ls-files --unmerged",
             "show :hidden/例.txt",
             "show :other/例.txt",
+            "branch --show-current",
+            "rev-parse HEAD",
+            "log -1 --oneline",
+            "show HEAD:hidden/例.txt",
+            "show HEAD:hidden/asset.bin",
+            "show :hidden/asset.bin",
         ] {
             let mut git = vec!["--no-optional-locks"];
             git.extend(command.split_ascii_whitespace());
             let expected = f.git(&git);
+            if command.ends_with("asset.bin") {
+                assert_eq!(expected, pointer.as_bytes());
+            }
             assert_eq!(
                 f.execute(
                     "",
@@ -1185,5 +1209,6 @@ fn isolated_sparse_directory_queries_expand_only_the_index_trees() {
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(!f.workspace.join("hidden").exists());
         assert!(!f.workspace.join("other").exists());
+        assert!(!f.workspace.join("filter-sentinel").exists());
     }
 }

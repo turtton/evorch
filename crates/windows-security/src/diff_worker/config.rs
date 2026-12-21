@@ -8,6 +8,7 @@ pub(super) enum Purpose {
     Worktree,
     Comparison,
     IndexOnly,
+    Head,
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,6 +52,37 @@ fn boolean(value: &str) -> io::Result<bool> {
     }
 }
 
+// Metadata queries read stored bytes only. Recognize conventional
+// filter sections without retaining commands or interpreting attributes.
+fn filter_header(header: &str) -> bool {
+    header
+        .strip_prefix("filter \"")
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|name| {
+            (1..=128).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+fn filter_entry(line: &str) -> io::Result<()> {
+    let (key, value) = line.split_once('=').ok_or_else(unsupported)?;
+    let value = value.trim();
+    match key.trim().to_ascii_lowercase().as_str() {
+        "required" if !value.is_empty() => boolean(&value.to_ascii_lowercase()).map(|_| ()),
+        "clean" | "smudge" | "process"
+            if (1..=4096).contains(&value.len())
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" _./%+=:-".contains(&b)) =>
+        {
+            Ok(())
+        }
+        _ => Err(unsupported()),
+    }
+}
+
 impl Settings {
     pub(super) fn quote(&self, path: &str) -> String {
         if self.quote_path {
@@ -64,11 +96,13 @@ impl Settings {
     /// we understand. Includes, line continuations and external content
     /// filters could give the same staged bytes a different meaning.
     pub(super) fn parse(input: &[u8], purpose: Purpose) -> io::Result<Self> {
-        let status = purpose == Purpose::Comparison;
+        let status = matches!(purpose, Purpose::Comparison | Purpose::Head);
+        let metadata = matches!(purpose, Purpose::IndexOnly | Purpose::Head);
         let mut settings = Self::default();
         enum Section {
             Core,
             Extensions,
+            Filter,
             Other,
         }
         let mut current = Section::Other;
@@ -102,6 +136,7 @@ impl Settings {
                         has_extensions = true;
                         Section::Extensions
                     }
+                    "filter" if metadata && filter_header(&header) => Section::Filter,
                     "core" | "extensions" | "filter" | "include" | "includeif" | "" => {
                         return Err(unsupported());
                     }
@@ -109,8 +144,13 @@ impl Settings {
                 };
                 continue;
             }
-            if matches!(current, Section::Other) {
-                continue;
+            match current {
+                Section::Other => continue,
+                Section::Filter => {
+                    filter_entry(line)?;
+                    continue;
+                }
+                _ => (),
             }
             let (key, value) = line.split_once('=').unwrap_or((line, "true"));
             let key = key.trim().to_ascii_lowercase();
@@ -120,7 +160,7 @@ impl Settings {
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(value);
             if matches!(current, Section::Extensions) {
-                if purpose == Purpose::IndexOnly && key == "worktreeconfig" {
+                if metadata && key == "worktreeconfig" {
                     if settings.worktree_config || !boolean(&value.to_ascii_lowercase())? {
                         return Err(unsupported());
                     }
@@ -294,6 +334,46 @@ mod tests {
             "sparse=fa\\\nlse",
         ] {
             assert!(sparse_worktree(format!("{settings}{extra}").as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn filter_commands_are_inert_for_raw_metadata_and_never_for_comparisons() {
+        let filter = "[filter \"lfs\"]\nclean = git-lfs clean -- %f\nsmudge = git-lfs smudge -- %f\nprocess = git-lfs filter-process\nrequired = true\n";
+        for purpose in [Purpose::Worktree, Purpose::Comparison] {
+            assert!(Settings::parse(filter.as_bytes(), purpose).is_err());
+        }
+        for purpose in [Purpose::IndexOnly, Purpose::Head] {
+            let parse = |text: &str| Settings::parse(text.as_bytes(), purpose);
+            assert!(parse(filter).is_ok());
+            assert!(
+                !parse(&format!("{filter}[core]\nquotePath=false"))
+                    .unwrap()
+                    .quote_path
+            );
+            for suffix in [
+                "[filter]",
+                "[filter.x]",
+                "[filter \"foo]bar\"]",
+                "[filter \"x\"] tail",
+                "required=perhaps",
+                "clean=abc\\\nmore",
+                "process=",
+                "process=\"unterminated",
+                "[include]\npath=outside",
+                "[includeIf \"gitdir:*\"]\npath=elsewhere",
+            ] {
+                assert!(parse(&format!("{filter}{suffix}")).is_err(), "{suffix}");
+            }
+        }
+        for suffix in [
+            "[diff]\nrenames=copies",
+            "[core]\nabbrev=12",
+            "[color]\nui=true",
+        ] {
+            assert!(
+                Settings::parse(format!("{filter}{suffix}").as_bytes(), Purpose::Head).is_err()
+            );
         }
     }
 

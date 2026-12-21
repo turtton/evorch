@@ -113,7 +113,7 @@ struct Head<'a> {
 // needs the tree, with the same object and traversal bounds as status.
 pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
-    let settings = repository::validate(&git, config::Purpose::Comparison)?;
+    let settings = repository::validate(&git, config::Purpose::Head)?;
     if matches!(query, HeadQuery::Log(_)) && settings.custom_history {
         return Err(unsupported());
     }
