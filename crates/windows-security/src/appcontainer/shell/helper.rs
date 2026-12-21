@@ -11,6 +11,13 @@ pub(super) enum Standalone {
     LanguageServer,
 }
 
+pub(super) struct Component<'a> {
+    pub name: &'static str,
+    pub file: File,
+    pub budget: u64,
+    pub digest: Option<&'a str>,
+}
+
 impl Image {
     /// This executable and its siblings are untrusted project content.
     /// Only the restricted LPAC loader receives the private staged path.
@@ -111,11 +118,38 @@ impl Image {
     pub(super) fn install(
         stage: &stage::Stage,
         subdirectory: Option<&'static str>,
-        (name, mut file): (&'static str, File),
+        (name, file): (&'static str, File),
         budget: u64,
         expected: Option<&str>,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
+        Self::install_bundle(
+            stage,
+            subdirectory,
+            [Component {
+                name,
+                file,
+                budget,
+                digest: expected,
+            }],
+            check,
+        )
+    }
+
+    /// Create a fresh loader directory. The first component is the only
+    /// program. Never discover adjacent libraries by enumerating a host path.
+    pub(super) fn install_bundle<const N: usize>(
+        stage: &stage::Stage,
+        subdirectory: Option<&'static str>,
+        components: [Component<'_>; N],
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let program = components.first().ok_or_else(denied)?.name;
+        if N > 1 && (subdirectory.is_none() || components.iter().any(|file| file.digest.is_none()))
+        {
+            return Err(denied());
+        }
+        let names = components.each_ref().map(|c| OsStr::new(c.name));
         let grant = stage::read_grant(&stage.package)?;
         let mut pins = vec![];
         let mut base = stage.workspace.clone();
@@ -129,57 +163,76 @@ impl Image {
                 None => return Err(denied()),
             };
             let mut buf = vec![0u8; 64 * 1024];
-            check()?;
-            let size = file.metadata()?.len();
-            if size == 0 || size > budget {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            let mut target = objects.create(&dir, Path::new(name), false)?;
-            let mut remaining = size;
-            while remaining > 0 {
+            for Component {
+                name,
+                mut file,
+                budget,
+                digest: expected,
+            } in components
+            {
                 check()?;
-                let len = remaining.min(buf.len() as u64) as usize;
-                file.read_exact(&mut buf[..len])?;
-                target.write_all(&buf[..len])?;
-                remaining -= len as u64;
-            }
-            let id = identity(&target)?;
-            drop(target);
-            let mut pin = File::options()
-                .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(base.join(name))?;
-            if identity(&pin)? != id || pin.metadata()?.len() != size {
-                return Err(denied());
-            }
-            if let Some(expected) = expected {
-                // Authenticate the staged bytes through the same non-writable
-                // handle that remains pinned until the entire Job is retired.
-                relative::require_unnamed_stream(&pin)?;
-                let mut hash = Sha256::new();
+                let size = file.metadata()?.len();
+                if size == 0 || size > budget {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                let mut target = objects.create(&dir, Path::new(name), false)?;
                 let mut remaining = size;
                 while remaining > 0 {
                     check()?;
                     let len = remaining.min(buf.len() as u64) as usize;
-                    pin.read_exact(&mut buf[..len])?;
-                    hash.update(&buf[..len]);
+                    file.read_exact(&mut buf[..len])?;
+                    target.write_all(&buf[..len])?;
                     remaining -= len as u64;
                 }
-                if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("Windows {name} does not match this build"),
-                    ));
+                let id = identity(&target)?;
+                drop(target);
+                let mut pin = File::options()
+                    .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
+                    .share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(base.join(name))?;
+                if identity(&pin)? != id || pin.metadata()?.len() != size {
+                    return Err(denied());
+                }
+                if let Some(expected) = expected {
+                    // Authenticate the staged bytes through the same non-writable
+                    // handle that remains pinned until the entire Job is retired.
+                    relative::require_unnamed_stream(&pin)?;
+                    let mut hash = Sha256::new();
+                    let mut remaining = size;
+                    while remaining > 0 {
+                        check()?;
+                        let len = remaining.min(buf.len() as u64) as usize;
+                        pin.read_exact(&mut buf[..len])?;
+                        hash.update(&buf[..len]);
+                        remaining -= len as u64;
+                    }
+                    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("Windows {name} does not match this build"),
+                        ));
+                    }
+                }
+                pins.push(pin);
+            }
+            if N > 1 {
+                let cursor = relative::enumeration_cursor(&dir)?;
+                let files = relative::enumerate_checked(&cursor, N + 1, check)?;
+                if files.len() != N
+                    || !names
+                        .iter()
+                        .all(|name| files.iter().any(|file| file == name))
+                {
+                    return Err(denied());
                 }
             }
-            pins.push(pin);
             pins.push(dir);
             Ok(())
         })?;
         check()?;
         Ok(Self {
-            path: base.join(name),
+            path: base.join(program),
             _pins: pins,
         })
     }

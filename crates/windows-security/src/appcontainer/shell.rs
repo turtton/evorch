@@ -1,4 +1,6 @@
 //! Pin inbox applications independently of PATH, ComSpec and the project.
+#[cfg(test)]
+mod formatter;
 pub(super) mod git;
 mod helper;
 mod invocation;

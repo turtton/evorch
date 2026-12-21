@@ -94,6 +94,16 @@ jobs:
           $dir = Join-Path $env:LOCALAPPDATA "evorch-git-$([guid]::NewGuid())"
           New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
           try {
+            # Use the real binaries from the pinned MSVC toolchain. The
+            # isolation tests authenticate both staged files before launch.
+            $rustfmt = rustup which rustfmt
+            if ($LASTEXITCODE) { throw 'Missing rustfmt component' }
+            $env:EVORCH_TEST_RUSTFMT = Join-Path $dir 'formatter'
+            New-Item -ItemType Directory -Path $env:EVORCH_TEST_RUSTFMT -ErrorAction Stop | Out-Null
+            foreach ($row in Get-Content crates/windows-security/formatter-tools.txt) {
+              $name = ($row -split ' ')[0]
+              Copy-Item -LiteralPath (Join-Path (Split-Path $rustfmt) $name) -Destination $env:EVORCH_TEST_RUSTFMT -ErrorAction Stop
+            }
             $env:EVORCH_TEST_GIT_WORKER = Join-Path $dir 'evorch-git-worker.exe'
             Copy-Item -LiteralPath target/debug/evorch-git-worker.exe -Destination $env:EVORCH_TEST_GIT_WORKER
             $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
@@ -108,6 +118,8 @@ jobs:
               'status_matches_git_for_unborn_packed_loose_and_detached_heads',
               'new_literal_output_requires_the_captured_parent_and_an_absent_name',
               'cancelled_creation_stays_invisible_until_the_single_gate',
+              'formatter_rejects_incomplete_or_changed_libraries_and_cleans_interrupted_copies',
+              'isolated_rustfmt_checks_the_snapshot_with_the_verified_driver',
               'source_edits_commit_atomically_and_keep_the_eighth_file_checked',
               'reconciliation_holds_all_files_and_reports_mixed_or_unreadable_results',
               'reversible_measurement_matches_git_for_both_object_formats'

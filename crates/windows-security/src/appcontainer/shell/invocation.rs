@@ -65,6 +65,8 @@ impl Stage {
 }
 
 enum Kind {
+    #[cfg(test)]
+    Formatter(PathBuf),
     Verifier(Arc<Verifier>),
     Script(OsString),
     Git(git::Operation),
@@ -98,6 +100,16 @@ fn invalid() -> io::Error {
 }
 
 impl Invocation {
+    #[cfg(test)]
+    pub(in crate::appcontainer) fn check_formatter(directory: PathBuf) -> Self {
+        Self {
+            first: Command(Kind::Formatter(directory)),
+            tail: Vec::new(),
+            edit_data: false,
+            cargo_offline: false,
+        }
+    }
+
     pub fn parse(script: String) -> io::Result<Self> {
         let text = script.trim_start_matches([' ', '\t']);
         if text.is_empty()
@@ -268,18 +280,26 @@ impl Invocation {
             .any(|item| matches!(item.0, Kind::Search(..)))
     }
 
-    /// A verifier or Git worker uses only its typed pipe protocol.
+    // Never grant execution on project files merely to check them.
+    fn data_only(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self.first.0, Kind::Formatter(_)) {
+            return true;
+        }
+        matches!(self.first.0, Kind::Verifier(_))
+    }
+
+    /// Typed project checks use ordinary pipes, never a terminal.
     pub fn requires_pipes(&self) -> bool {
-        matches!(self.first.0, Kind::Verifier(_) | Kind::Git(_))
+        self.data_only() || matches!(self.first.0, Kind::Git(_))
     }
 
     /// Keep project binaries, Git and bundled search commands out
     /// of attachment and external read grants, even in a pipeline.
     pub fn requires_project(&self) -> bool {
-        matches!(
-            self.first.0,
-            Kind::WorkspaceExecutable { .. } | Kind::Verifier(_) | Kind::Git(_)
-        ) || self.uses_search()
+        self.requires_pipes()
+            || matches!(self.first.0, Kind::WorkspaceExecutable { .. })
+            || self.uses_search()
     }
 
     pub(in crate::appcontainer) fn layout<'a>(
@@ -311,10 +331,8 @@ impl Invocation {
                 }
                 _ => None,
             },
-            nested: self.cargo_offline
-                || expected.is_some()
-                || matches!(self.first.0, Kind::Git(_))
-                || self.uses_search(),
+            data_only: self.data_only(),
+            nested: self.cargo_offline || self.requires_pipes() || self.uses_search(),
             scope: match &self.first.0 {
                 Kind::Search(..) if !cwd.as_os_str().is_empty() => Scope::Search(cwd),
                 Kind::Git(git::Operation::Diff(Some(path))) => {
@@ -590,6 +608,11 @@ impl Command {
             ),
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
             Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
+            #[cfg(test)]
+            Kind::Formatter(directory) => {
+                let (image, args) = super::formatter::pin(stage, &directory, workspace, check)?;
+                (image, Bound::Executable(args))
+            }
             Kind::Git(operation) => {
                 let args = operation.prepare(stage)?;
                 let image = Image::git(stage, workspace, check)?;

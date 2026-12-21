@@ -40,6 +40,7 @@ pub(super) struct Layout<'a> {
     pub cwd: &'a Path,
     pub image: Option<&'a Path>,
     pub edit_data: bool,
+    pub data_only: bool,
     pub create: Option<&'a Path>,
     /// Reserve sibling directories for verified loader images.
     pub nested: bool,
@@ -93,6 +94,7 @@ impl Project {
                 image: None,
                 expected: None,
                 edit_data: false,
+                data_only: false,
                 create: None,
                 nested: false,
                 scope: Scope::Full,
@@ -117,8 +119,8 @@ impl Project {
         if limits.depth > ceiling.depth
             || limits.entries > ceiling.entries
             || limits.bytes > ceiling.bytes
-            || layout.expected.is_some()
-                && (layout.edit_data || !layout.nested || layout.image.is_none())
+            || (layout.data_only && (!layout.nested || layout.edit_data))
+            || layout.expected.is_some() && (!layout.data_only || layout.image.is_none())
             || !matches!(layout.scope, Scope::Full) && (layout.edit_data || layout.image.is_some())
         {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -184,9 +186,9 @@ impl Project {
                 if layout.edit_data {
                     let grant = format!("(A;;GRGW;;;{})S:(ML;;NW;;;LW)", stage.package.string()?);
                     relative::StagedObjects::with_acl(&grant, |edit| copy(Some(edit), objects))
-                } else if layout.expected.is_some() {
+                } else if layout.data_only {
                     // Permit directory traversal, but never load code from the
-                    // verifier's cwd. Only its separately pinned image gets GX.
+                    // working directory. Only separately pinned code gets GX.
                     let grant = format!("(A;;GR;;;{})", stage.package.string()?);
                     relative::StagedObjects::with_acl(&grant, |files| copy(None, files))
                 } else {

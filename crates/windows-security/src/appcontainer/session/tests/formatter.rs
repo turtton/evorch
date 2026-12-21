@@ -1,0 +1,141 @@
+//! The CI runner supplies the verified Microsoft-target rustfmt files from
+//! the pinned Rust toolchain. No invocation uses a rustup shim or host PATH.
+use super::*;
+use std::time::Instant;
+
+fn prepare(
+    f: &Fixture,
+    folder: &Path,
+    check: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<Session> {
+    let mut invocation = Invocation::check_formatter(folder.to_owned());
+    invocation.allow_project_edits();
+    assert!(invocation.requires_project());
+    assert!(invocation.requires_pipes());
+    Session::prepare(
+        &f.parent,
+        &f.project,
+        crate::identity(&crate::relative::open_root(&f.project)?)?,
+        Path::new("日本語"),
+        invocation,
+        None,
+        check,
+    )
+}
+
+fn installed() -> Option<PathBuf> {
+    let path = std::env::var_os("EVORCH_TEST_RUSTFMT").map(PathBuf::from);
+    assert!(path.is_some() || std::env::var_os("GITHUB_ACTIONS").is_none());
+    path
+}
+
+const DRIVER: &str = "rustc_driver-9cc664dca72b379e.dll";
+
+#[test]
+fn formatter_rejects_incomplete_or_changed_libraries_and_cleans_interrupted_copies() {
+    let Some(base) = installed() else { return };
+    let f = Fixture::new();
+    // TEMP on hosted Windows can contain a short name. Use the full
+    // path so the test reaches staged authentication, not alias rejection.
+    let dir = f._dir.path().canonicalize().unwrap().join("formatter");
+    crate::create_private(&dir).unwrap();
+    fs::write(f.project.join("日本語/checked.rs"), "fn main() {}\n").unwrap();
+    fs::copy(base.join("rustfmt.exe"), dir.join("rustfmt.exe")).unwrap();
+    assert!(prepare(&f, &dir, &mut || Ok(())).is_err());
+    f.clean();
+    let duplicate = dir.join(DRIVER);
+    fs::File::create(&duplicate)
+        .unwrap()
+        .set_len(fs::metadata(base.join(DRIVER)).unwrap().len())
+        .unwrap();
+    let failure = prepare(&f, &dir, &mut || Ok(())).err().unwrap();
+    assert!(
+        failure.to_string().contains("does not match this build"),
+        "{failure}"
+    );
+    f.clean();
+    fs::write(dir.join("side.dll"), b"extra").unwrap();
+    assert!(prepare(&f, &dir, &mut || Ok(())).is_err());
+    f.clean();
+    fs::remove_file(dir.join("side.dll")).unwrap();
+    fs::hard_link(&duplicate, f._dir.path().join("alias.dll")).unwrap();
+    assert!(prepare(&f, &dir, &mut || Ok(())).is_err());
+    f.clean();
+    let mut copying = false;
+    let mut cancel = || {
+        if let Some(stage) = fs::read_dir(&f.parent)?.next().transpose()? {
+            let dest = stage.path().join("workspace/formatter").join(DRIVER);
+            if dest.try_exists()? {
+                // Observe one chunk boundary, then interrupt the next.
+                if copying {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                copying = true;
+            }
+        }
+        Ok(())
+    };
+    let result = prepare(&f, &base, &mut cancel);
+    assert!(copying && matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+    f.clean();
+}
+
+#[test]
+fn isolated_rustfmt_checks_the_snapshot_with_the_verified_driver() {
+    let Some(base) = installed() else { return };
+    let f = Fixture::new();
+    let cwd = f.project.join("日本語");
+    fs::write(cwd.join("rustfmt.toml"), b"not valid TOML").unwrap();
+    fs::write(cwd.join(DRIVER), b"never load this file").unwrap();
+    for (data, expected) in [("pub fn check() {}\n", 0), ("pub fn check(){ }\n", 1)] {
+        let file = cwd.join("checked.rs");
+        fs::write(&file, data).unwrap();
+        let start = Instant::now();
+        let mut session = prepare(&f, &base, &mut || Ok(())).unwrap();
+        let staged = start.elapsed();
+        let stage = &session.resources.as_ref().unwrap().project.stage;
+        for name in ["rustfmt.exe", DRIVER] {
+            let path = stage.workspace.join("formatter").join(name);
+            assert!(fs::write(&path, b"changed").is_err());
+            assert!(fs::remove_file(&path).is_err());
+        }
+        let Pipes {
+            input,
+            output,
+            error,
+            group,
+        } = session.start().unwrap();
+        drop(input);
+        let drain = |reader: io::PipeReader| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                reader.take(65536).read_to_end(&mut bytes).unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+        };
+        let stdout = drain(output);
+        let stderr = drain(error);
+        session.resume().unwrap();
+        let code = session.wait(Duration::from_secs(30));
+        let peak = group.peak_memory();
+        let retired = session.retire_with_edits().unwrap();
+        retired.process.cleanup.unwrap();
+        assert!(retired.edit.unwrap().is_none());
+        assert!(group.leader().is_none());
+        let stdout = stdout.join().unwrap();
+        let stderr = stderr.join().unwrap();
+        eprintln!(
+            "LPAC rustfmt: stage={staged:?}, total={:?}, peak={peak:?}",
+            start.elapsed()
+        );
+        assert_eq!(code.unwrap(), expected, "{stdout} {stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        if expected == 0 {
+            assert!(stdout.is_empty());
+        } else {
+            assert!(stdout.contains("+pub fn check() {}"), "{stdout}");
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), data);
+        f.clean();
+    }
+}

@@ -535,4 +535,5 @@ fn cancelling_while_copying_a_standalone_tool_retires_the_unstarted_stage() {
 }
 
 mod edits;
+mod formatter;
 mod verifier;
