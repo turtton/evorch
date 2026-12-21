@@ -1,5 +1,6 @@
 //! The filesystem contract of the Seatbelt backend, checked with real compiled
-//! profiles run through `/usr/bin/sandbox-exec` (ADR 0052, step 4).
+//! profiles run through `/usr/bin/sandbox-exec` (ADR 0052, step 4), and the
+//! lifetime of a sandboxed launch through the launcher (step 5).
 //!
 //! Every case is ignored by default because `sandbox-exec` cannot run inside
 //! another sandbox (a developer's Claude Code or Codex session). The macOS CI
@@ -444,93 +445,110 @@ fn case_insensitive_aliases_of_a_denied_path_stay_denied() {
 }
 
 /// How the stored entry of `parent` that matches `name` in any case is spelled.
-fn stored_name(parent: &Path, name: &str) -> String {
-    fs::read_dir(parent)
+/// The name `parent` stores for its only directory.
+fn stored_directory(parent: &Path) -> String {
+    let mut names = fs::read_dir(parent)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .find(|entry| entry.eq_ignore_ascii_case(name))
-        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.file_name().into_string().unwrap());
+    let name = names.next().unwrap();
+    assert!(names.next().is_none());
+    name
 }
+
+/// Renames a volume treats as the same name: the ASCII case of a name, and its
+/// Unicode normalization (NFC `é` to NFD `e` and a combining acute accent).
+const RESPELLINGS: [(&str, &str); 2] = [("Locked", "LOCKED"), ("Caf\u{e9}", "Cafe\u{301}")];
 
 // Given: a read-only directory (an ordinary one, then a pinned thread directory) inside a writable
 // allowed directory, a shell already running under the profile compiled with its first name, and
-// file-tool regions resolved then / When: its name is changed to another case, by a sandboxed
-// process where Seatbelt allows it and otherwise on the host / Then: the rename really happened;
-// the running shell (same profile), a fresh file-tool selection and two later fresh wraps all keep
-// it read-only under every spelling, the stale selection grants nothing there, and the writable
-// parent never takes it over.
+// file-tool regions resolved then / When: its name is respelled, by ASCII case or by Unicode
+// normalization (NFC to NFD), by a sandboxed process where Seatbelt allows it and otherwise on the
+// host / Then: the rename really happened; the running shell (same profile), a fresh file-tool
+// selection and two later fresh wraps all keep it read-only under every spelling, the stale
+// selection grants nothing there, and the writable parent never takes it over.
 #[test]
 #[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
-fn a_case_only_rename_leaves_a_read_only_directory_read_only_in_later_wraps() {
-    for thread in [false, true] {
-        let kind = if thread {
+fn a_respelled_read_only_directory_stays_read_only_in_later_wraps() {
+    for (from, to) in RESPELLINGS {
+        for thread in [false, true] {
+            assert_a_respelling_keeps_read_only(from, to, thread);
+        }
+    }
+}
+
+fn assert_a_respelling_keeps_read_only(from: &str, to: &str, thread: bool) {
+    let kind = format!(
+        "{} renamed from {from:?} to {to:?}",
+        if thread {
             "thread directory"
         } else {
             "read-only directory"
-        };
-        let fixture = Fixture::new();
-        let workspace = fixture.dir("Work");
-        let allowed = fixture.dir("Allowed");
-        let locked = fixture.dir("Allowed/Locked");
-        let boundary = fixture
-            .boundary(&workspace)
-            .with_allowed(LivePaths::new(vec![allowed.clone()]), PathAccess::ReadWrite);
-        let boundary = if thread {
-            boundary.with_thread_read_directory(ThreadReadDirectory::capture(&locked).unwrap())
-        } else {
-            boundary.read_only(&locked)
-        };
-        let sandbox = detect(boundary.clone());
-        let before_rename = ResolvedRegions::from_snapshot(&boundary.snapshot());
-        let renamed = allowed.join("LOCKED");
-        let lower = allowed.join("locked");
-        let spellings: [&Path; 4] = [&renamed, &locked, &lower, &upper(&locked)];
-        let mut cases = Vec::new();
-        for (index, spelling) in spellings.iter().enumerate() {
-            let label = format!("{kind} renamed by case, as {}", spelling.display());
-            cases.extend(writes(&label, index + 1, false));
-            cases.push(case(label, format!("cat \"${{{}}}/f\"", index + 1), true));
         }
-
-        let mut by_sandbox = false;
-        assert_cases_once_started(&sandbox, &spellings, &cases, || {
-            let output = run(sandbox
-                .wrap(CommandSpec {
-                    program: "/bin/mv".to_owned(),
-                    args: [&locked, &renamed]
-                        .map(|path| path.to_str().unwrap().to_owned())
-                        .to_vec(),
-                    cwd: None,
-                    extra_env: Vec::new(),
-                })
-                .unwrap()
-                .to_owned_command());
-            by_sandbox = output.status.success();
-            if !by_sandbox {
-                fs::rename(&locked, &renamed).unwrap();
-            }
-            assert_eq!(stored_name(&allowed, "locked"), "LOCKED", "{kind}");
-        });
-
-        let file = renamed.join("f").canonicalize().unwrap();
-        assert!(file.starts_with(&renamed), "{file:?}");
-        assert_eq!(boundary.access(&file), Some(PathAccess::ReadOnly), "{kind}");
-        let stale = before_rename.select(&file).unwrap();
-        assert_eq!(stale.access(), None, "{kind}");
-        assert!(stale.open().is_err(), "{kind}");
-        let fresh = ResolvedRegions::from_snapshot(&boundary.snapshot());
-        assert_eq!(
-            fresh.select(&file).unwrap().access(),
-            Some(PathAccess::ReadOnly),
-            "{kind}"
-        );
-        for _fresh_wrap in 0..2 {
-            assert_cases(&sandbox, &spellings, &cases);
-        }
-        assert_eq!(fs::read(renamed.join("f")).unwrap(), b"content\n", "{kind}");
-        assert!(renamed.join("del").is_file() && !renamed.join("new").exists());
-        eprintln!("{kind}: the sandboxed rename succeeded: {by_sandbox}");
+    );
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("Work");
+    let allowed = fixture.dir("Allowed");
+    let locked = fixture.dir(Path::new("Allowed").join(from));
+    let boundary = fixture
+        .boundary(&workspace)
+        .with_allowed(LivePaths::new(vec![allowed.clone()]), PathAccess::ReadWrite);
+    let boundary = if thread {
+        boundary.with_thread_read_directory(ThreadReadDirectory::capture(&locked).unwrap())
+    } else {
+        boundary.read_only(&locked)
+    };
+    let sandbox = detect(boundary.clone());
+    let before_rename = ResolvedRegions::from_snapshot(&boundary.snapshot());
+    let renamed = allowed.join(to);
+    let lower = allowed.join(from.to_lowercase());
+    let spellings: [&Path; 4] = [&renamed, &locked, &lower, &upper(&locked)];
+    let mut cases = Vec::new();
+    for (index, spelling) in spellings.iter().enumerate() {
+        let label = format!("{kind}, as {}", spelling.display());
+        cases.extend(writes(&label, index + 1, false));
+        cases.push(case(label, format!("cat \"${{{}}}/f\"", index + 1), true));
     }
+
+    let mut by_sandbox = false;
+    assert_cases_once_started(&sandbox, &spellings, &cases, || {
+        let output = run(sandbox
+            .wrap(CommandSpec {
+                program: "/bin/mv".to_owned(),
+                args: [&locked, &renamed]
+                    .map(|path| path.to_str().unwrap().to_owned())
+                    .to_vec(),
+                cwd: None,
+                extra_env: Vec::new(),
+            })
+            .unwrap()
+            .to_owned_command());
+        by_sandbox = output.status.success();
+        if !by_sandbox {
+            fs::rename(&locked, &renamed).unwrap();
+        }
+        assert_eq!(stored_directory(&allowed), to, "{kind}");
+    });
+
+    let file = renamed.join("f").canonicalize().unwrap();
+    assert!(file.starts_with(&renamed), "{file:?}");
+    assert_eq!(boundary.access(&file), Some(PathAccess::ReadOnly), "{kind}");
+    let stale = before_rename.select(&file).unwrap();
+    assert_eq!(stale.access(), None, "{kind}");
+    assert!(stale.open().is_err(), "{kind}");
+    let fresh = ResolvedRegions::from_snapshot(&boundary.snapshot());
+    assert_eq!(
+        fresh.select(&file).unwrap().access(),
+        Some(PathAccess::ReadOnly),
+        "{kind}"
+    );
+    for _fresh_wrap in 0..2 {
+        assert_cases(&sandbox, &spellings, &cases);
+    }
+    assert_eq!(fs::read(renamed.join("f")).unwrap(), b"content\n", "{kind}");
+    assert!(renamed.join("del").is_file() && !renamed.join("new").exists());
+    eprintln!("{kind}: the sandboxed rename succeeded: {by_sandbox}");
 }
 
 /// Directory names that would change an SBPL profile if they were spliced into its source, or
@@ -643,5 +661,262 @@ fn launches_are_limited_by_arg_max_before_they_start() {
             );
         }
         other => panic!("{over} bytes were not refused: {other:?}"),
+    }
+}
+
+/// Blocks until every process in `pids` has exited, on kqueue process events.
+/// A pid that is already gone (or a zombie) counts as exited.
+fn wait_until_gone(pids: &[i32]) {
+    // SAFETY: a new queue this test owns; events go into stack buffers.
+    unsafe {
+        let queue = libc::kqueue();
+        assert!(queue >= 0, "{}", std::io::Error::last_os_error());
+        let mut watched = 0;
+        for &pid in pids {
+            let change = libc::kevent {
+                ident: pid as usize,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            if libc::kevent(queue, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) == 0 {
+                watched += 1;
+            } else {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.raw_os_error(), Some(libc::ESRCH), "watching {pid}");
+            }
+        }
+        while watched > 0 {
+            let mut fired: libc::kevent = std::mem::zeroed();
+            if libc::kevent(queue, std::ptr::null(), 0, &mut fired, 1, std::ptr::null()) == 1 {
+                watched -= 1;
+            }
+        }
+        libc::close(queue);
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: a null signal only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// A sandboxed shell running `script` with `args`, its stdout piped.
+fn sandboxed_shell(sandbox: &SeatbeltSandbox, script: &str, args: &[String]) -> OwnedCommand {
+    let mut command = sandbox
+        .wrap(CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: ["-c", script, "sh"]
+                .map(str::to_owned)
+                .into_iter()
+                .chain(args.iter().cloned())
+                .collect(),
+            cwd: None,
+            extra_env: Vec::new(),
+        })
+        .unwrap()
+        .to_owned_command();
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn first_line(session: &mut OwnedSession) -> String {
+    let mut line = String::new();
+    BufReader::new(session.take_stdout().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    line.trim().to_owned()
+}
+
+// Given: sandboxed targets that exit with a code and on a signal / When: each runs through the
+// launcher / Then: the owner receives each target's own status.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn a_sandboxed_target_status_reaches_the_owner() {
+    let fixture = Fixture::new();
+    let sandbox = detect(fixture.boundary(&fixture.dir("w")));
+    for (script, code, signal) in [("exit 7", Some(7), None), ("kill -USR1 $$", None, Some(30))] {
+        let mut command = sandboxed_shell(&sandbox, script, &[]);
+        let status = OwnedSession::spawn(&mut command)
+            .unwrap()
+            .output(None)
+            .unwrap()
+            .status;
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!((status.code(), status.signal()), (code, signal), "{script}");
+    }
+}
+
+// Given: an owner holding a file opened without close-on-exec and one end of a connected socket
+// pair / When: a sandboxed target checks those descriptor numbers / Then: neither reaches it, while
+// its standard input (the positive control) does.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn inheritable_descriptors_do_not_reach_a_sandboxed_target() {
+    use std::os::fd::IntoRawFd as _;
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("w");
+    let sandbox = detect(fixture.boundary(&workspace));
+    let file = fs::File::open(workspace.join("f")).unwrap().into_raw_fd();
+    let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let socket = socket.into_raw_fd();
+    for fd in [file, socket] {
+        // SAFETY: clears close-on-exec on descriptors this test owns.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+    }
+    let script = r#"for fd; do if (exec 9<&"$fd") 2>/dev/null; then echo "$fd"; fi; done"#;
+    let args = [0, file, socket].map(|fd| fd.to_string());
+    let output = OwnedSession::spawn(&mut sandboxed_shell(&sandbox, script, &args))
+        .unwrap()
+        .output(None)
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+    // SAFETY: closes the descriptors this test opened.
+    unsafe {
+        libc::close(file);
+        libc::close(socket);
+    }
+}
+
+// Given: a sandboxed target with a descendant in its group, and an unrelated process of the same
+// owner / When: the owner cancels the run / Then: the target and its descendant are gone and the
+// unrelated process keeps running.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn cancelling_a_sandboxed_run_stops_its_group_and_nothing_else() {
+    let fixture = Fixture::new();
+    let sandbox = detect(fixture.boundary(&fixture.dir("w")));
+    let mut unrelated = std::process::Command::new("/bin/sleep")
+        .arg("100000")
+        .spawn()
+        .unwrap();
+    let mut command = sandboxed_shell(&sandbox, "/bin/sleep 100000 & echo $$ $!; wait", &[]);
+    let mut session = OwnedSession::spawn(&mut command).unwrap();
+    let pids: Vec<i32> = first_line(&mut session)
+        .split(' ')
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    assert!(pids.iter().all(|&pid| alive(pid)), "{pids:?}");
+    session.kill_and_wait().unwrap();
+    wait_until_gone(&pids);
+    assert!(unrelated.try_wait().unwrap().is_none());
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+}
+
+const OWNER_FIXTURE: &str = "EVORCH_TEST_SEATBELT_OWNER_FIXTURE";
+
+/// The owner that `killing_the_owner_stops_its_sandboxed_group` starts and kills: it launches a
+/// sandboxed target with a descendant, prints the launcher's, the target's and the descendant's
+/// pids, and blocks until it is killed. Started any other way it does nothing.
+#[test]
+#[ignore = "the owner process of killing_the_owner_stops_its_sandboxed_group; idle on its own"]
+fn seatbelt_owner_process() {
+    use std::io::Write as _;
+    let Some(root) = std::env::var_os(OWNER_FIXTURE).map(PathBuf::from) else {
+        return;
+    };
+    let sandbox = detect(
+        SandboxBoundary::new(root.join("w"))
+            .without_tool_caches()
+            .with_scratch(root.join("scratch")),
+    );
+    let mut command = sandboxed_shell(&sandbox, "/bin/sleep 100000 & echo $$ $!; wait", &[]);
+    let mut session = OwnedSession::spawn(&mut command).unwrap();
+    let launcher = session.id().unwrap();
+    println!("pids {launcher} {}", first_line(&mut session));
+    std::io::stdout().flush().unwrap();
+    let _ = std::io::stdin().read(&mut [0]);
+}
+
+// Given: an owner process whose sandboxed target and its descendant are running / When: the owner
+// is killed with SIGKILL, so it can run no cleanup / Then: the launcher sees the control channel
+// end and the launcher, the target and the descendant are all gone.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn killing_the_owner_stops_its_sandboxed_group() {
+    let fixture = Fixture::new();
+    fixture.dir("w");
+    fixture.dir("scratch");
+    let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "seatbelt_owner_process",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(OWNER_FIXTURE, &fixture.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pids: Vec<i32> = BufReader::new(owner.stdout.take().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .find_map(|line| line.strip_prefix("pids ").map(str::to_owned))
+        .expect("the owner process reported no pids")
+        .split(' ')
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 3, "{pids:?}");
+    assert!(pids.iter().all(|&pid| alive(pid)), "{pids:?}");
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    wait_until_gone(&pids);
+}
+
+/// This user's cache directory, where the owner installs the launcher.
+fn user_cache_directory() -> PathBuf {
+    let mut buffer = [0_u8; libc::PATH_MAX as usize];
+    // SAFETY: writes at most `buffer.len()` bytes into the buffer.
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_CACHE_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    assert!(
+        length > 0 && length <= buffer.len(),
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    PathBuf::from(
+        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&buffer[..length - 1]),
+    )
+    .canonicalize()
+    .unwrap()
+}
+
+// Given: a boundary whose read-write allowed directory holds the launcher (the user cache
+// directory) / When: a command is wrapped / Then: the wrap is refused, because a sandboxed command
+// could replace the launcher, which runs outside the sandbox; without that directory it is not.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn a_boundary_that_can_write_the_launcher_is_refused() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("w");
+    let spec = || CommandSpec {
+        program: "/usr/bin/true".to_owned(),
+        args: Vec::new(),
+        cwd: None,
+        extra_env: Vec::new(),
+    };
+    detect(fixture.boundary(&workspace)).wrap(spec()).unwrap();
+    let sandbox = detect(fixture.boundary(&workspace).with_allowed(
+        LivePaths::new(vec![user_cache_directory()]),
+        PathAccess::ReadWrite,
+    ));
+    match sandbox.wrap(spec()) {
+        Err(SandboxError::Unavailable { detail }) => {
+            assert!(detail.contains("launcher"), "{detail}");
+        }
+        other => panic!("a boundary that can write the launcher was not refused: {other:?}"),
     }
 }

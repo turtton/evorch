@@ -164,8 +164,11 @@ impl SeatbeltProfile {
     /// Refuses a launch of `program` with this profile, `command` and `env` that
     /// `execve` would reject for exceeding `arg_max`. Nothing is truncated: the
     /// error names the sizes so the boundary or the command can be reduced.
+    /// `launcher` is the argv that runs `program` through the owner's launcher
+    /// (empty for a direct launch); its `execve` carries the whole command too.
     pub fn check_exec_size(
         &self,
+        launcher: &[OsString],
         program: &OsStr,
         command: &[OsString],
         env: &[(OsString, OsString)],
@@ -173,7 +176,10 @@ impl SeatbeltProfile {
     ) -> Result<(), SandboxError> {
         let profile = self.sandbox_exec_args();
         let size = exec_size(
-            std::iter::once(program)
+            launcher
+                .iter()
+                .map(OsString::as_os_str)
+                .chain(std::iter::once(program))
                 .chain(profile.iter().map(OsString::as_os_str))
                 .chain(command.iter().map(OsString::as_os_str)),
             env.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())),

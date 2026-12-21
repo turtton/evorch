@@ -291,10 +291,10 @@ fn a_launch_over_the_argument_limit_is_refused_and_not_truncated() {
     let needed = strings + pointers;
 
     profile
-        .check_exec_size(program, &command, &env, needed)
+        .check_exec_size(&[], program, &command, &env, needed)
         .unwrap();
     let error = profile
-        .check_exec_size(program, &command, &env, needed - 1)
+        .check_exec_size(&[], program, &command, &env, needed - 1)
         .unwrap_err()
         .to_string();
     assert!(error.contains(&needed.to_string()), "{error}");

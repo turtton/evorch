@@ -1,4 +1,5 @@
-//! Non-Linux adapter: the existing ownership backend, with no new D-7 claim.
+//! Non-Linux adapter. On macOS every non-PTY launch goes through the launcher
+//! (`owned::launcher`, ADR 0052, step 5); elsewhere it is the plain backend.
 use super::OwnedCommand;
 #[derive(Clone, Debug)]
 pub struct OwnedGroup(pub(super) crate::process::ProcessGroup);
@@ -24,6 +25,22 @@ use std::{
     io,
     process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus},
 };
+/// The command to spawn for `command`, under the launch policy: through the
+/// launcher on macOS, directly elsewhere.
+fn launch_command(
+    command: &mut OwnedCommand,
+) -> io::Result<(std::process::Command, crate::process::Launch)> {
+    #[cfg(target_os = "macos")]
+    {
+        super::launcher::prepare(command)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut raw = command.raw()?;
+        crate::process::apply_launch_policy(&mut raw);
+        Ok((raw, ()))
+    }
+}
 #[derive(Debug)]
 pub struct OwnedChild {
     child: GroupChild,
@@ -31,12 +48,7 @@ pub struct OwnedChild {
 }
 impl OwnedChild {
     pub fn spawn(command: &mut OwnedCommand) -> io::Result<Self> {
-        let mut raw = command.raw()?;
-        crate::process::apply_launch_policy(&mut raw);
-        GroupChild::spawn(&mut raw.into()).map(|child| Self {
-            group: OwnedGroup(child.group().clone()),
-            child,
-        })
+        Self::spawn_in(&Admission::unmanaged(), ChildKind::Other, None, command)
     }
     pub fn spawn_in(
         admission: &Admission<'_>,
@@ -44,10 +56,8 @@ impl OwnedChild {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        let mut raw = command.raw()?;
-        crate::process::apply_launch_policy(&mut raw);
         admission
-            .spawn_group(kind, label, &mut raw.into())
+            .spawn_group(kind, label, launch_command(command)?)
             .map(|child| Self {
                 group: OwnedGroup(child.group().clone()),
                 child,
@@ -100,10 +110,12 @@ impl OwnedSession {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        StdioSession::spawn_command_in(admission, kind, label, command.raw()?).map(|session| Self {
-            group: OwnedGroup(session.owned_group().clone()),
-            session,
-        })
+        StdioSession::spawn_command_in(admission, kind, label, launch_command(command)?).map(
+            |session| Self {
+                group: OwnedGroup(session.owned_group().clone()),
+                session,
+            },
+        )
     }
     pub fn id(&self) -> Option<u32> {
         self.session

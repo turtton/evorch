@@ -393,12 +393,35 @@ impl OwnedCommand {
         );
         Ok(command)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) fn raw(&mut self) -> std::io::Result<Command> {
         self.check_nul()?;
         self.check_no_fds()?;
         let mut command = Command::new(self.command.get_program());
         command.args(self.command.get_args());
+        self.configure(&mut command);
+        Ok(command)
+    }
+    /// The command that starts `program` with `leading` arguments followed by
+    /// this command's program and arguments, with this command's environment,
+    /// directory and standard streams: how the macOS launcher is started.
+    #[cfg(target_os = "macos")]
+    pub(super) fn raw_through(
+        &mut self,
+        program: &std::path::Path,
+        leading: &[&OsStr],
+    ) -> std::io::Result<Command> {
+        self.check_nul()?;
+        let mut command = Command::new(program);
+        command
+            .args(leading)
+            .arg(self.command.get_program())
+            .args(self.command.get_args());
+        self.configure(&mut command);
+        Ok(command)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn configure(&mut self, command: &mut Command) {
         if !self.inherit_env {
             command.env_clear();
         }
@@ -417,7 +440,6 @@ impl OwnedCommand {
             .each_mut()
             .map(|fd| fd.take().unwrap_or_else(Stdio::inherit));
         command.stdin(input).stdout(output).stderr(error);
-        Ok(command)
     }
 }
 

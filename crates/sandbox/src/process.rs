@@ -55,6 +55,13 @@ pub(crate) fn apply_launch_policy(command: &mut Command) {
     detach_from_terminal(command);
 }
 
+/// What a started command still needs before it may run: on macOS the
+/// launcher's handshake (ADR 0052, step 5), elsewhere nothing.
+#[cfg(target_os = "macos")]
+pub(crate) type Launch = crate::owned::launcher::Pending;
+#[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+pub(crate) type Launch = ();
+
 /// The process group of a child that leads its own session, shared by everything
 /// that may stop it.
 ///
@@ -71,6 +78,11 @@ pub(crate) fn apply_launch_policy(command: &mut Command) {
 #[derive(Debug, Clone)]
 pub struct ProcessGroup {
     leader: Arc<Mutex<Option<Pid>>>,
+    /// Whether an owner of the group asked it to stop (`kill`).
+    stop_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// The launcher's target, stopped with the group (ADR 0052, step 5).
+    #[cfg(target_os = "macos")]
+    target: Arc<Mutex<Option<Arc<crate::owned::launcher::Target>>>>,
 }
 
 impl ProcessGroup {
@@ -100,6 +112,9 @@ impl ProcessGroup {
             .and_then(Pid::from_raw);
         Self {
             leader: Arc::new(Mutex::new(leader)),
+            stop_requested: Arc::default(),
+            #[cfg(target_os = "macos")]
+            target: Arc::default(),
         }
     }
 
@@ -110,9 +125,38 @@ impl ProcessGroup {
 
     /// Send SIGKILL to the whole group, unless its leader has been reaped.
     pub fn kill(&self) {
+        self.stop_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(leader) = *self.lock() {
             let _ = rustix::process::kill_process_group(leader, Signal::KILL);
         }
+        self.stop_target();
+    }
+
+    /// Stops `target` together with the group from now on.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn watch_target(&self, target: Arc<crate::owned::launcher::Target>) {
+        *self.target.lock().unwrap_or_else(PoisonError::into_inner) = Some(target);
+    }
+
+    /// After the group was killed: the launcher's target has exited too.
+    fn stop_target(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(target) = self
+            .target
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            target.stop();
+        }
+    }
+
+    /// Whether [`kill`](Self::kill) was called on any clone of this group, as
+    /// a flag a launcher's control channel reads when it is lost.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.stop_requested)
     }
 
     /// Send SIGTERM to the whole group while the leader still reserves its id.
@@ -136,6 +180,7 @@ impl ProcessGroup {
         if let Some(pid) = *leader {
             let _ = rustix::process::kill_process_group(pid, Signal::KILL);
         }
+        self.stop_target();
         let reaped = reap();
         if !matches!(reaped, Ok(None)) {
             *leader = None;
@@ -157,6 +202,7 @@ impl ProcessGroup {
         if let Some(pid) = leader.take() {
             let _ = rustix::process::kill_process_group(pid, Signal::KILL);
         }
+        self.stop_target();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Pid>> {
@@ -201,21 +247,59 @@ mod legacy {
         child: Option<tokio::process::Child>,
         group: ProcessGroup,
         entry: Option<ChildEntry>,
+        /// The launcher's control channel, which carries the target's status.
+        #[cfg(target_os = "macos")]
+        control: crate::owned::launcher::Control,
+        /// The result once the launcher was reaped, for a repeated wait.
+        #[cfg(target_os = "macos")]
+        finished: Option<Result<ExitStatus, String>>,
     }
 
     impl GroupChild {
-        pub(crate) fn spawn(command: &mut tokio::process::Command) -> io::Result<Self> {
-            let child = command.spawn()?;
+        /// Starts `command`, which carries the launch policy, and registers its
+        /// group with `register` before anything is executed (on macOS, before
+        /// the launcher starts the target).
+        pub(crate) fn spawn(
+            (command, launch): (std::process::Command, super::Launch),
+            register: impl FnOnce(&ProcessGroup) -> Option<ChildEntry>,
+        ) -> io::Result<Self> {
+            let child = tokio::process::Command::from(command).spawn()?;
             let group = ProcessGroup::new(child.id());
+            #[cfg(target_os = "macos")]
+            let (control, entry) =
+                match launch.handshake(child.id().unwrap_or_default(), group.stop_flag(), || {
+                    Ok(register(&group))
+                }) {
+                    Ok((control, entry)) => {
+                        group.watch_target(control.target());
+                        (control, entry)
+                    }
+                    Err(failed) => {
+                        group.kill_and_release();
+                        // A registered launch leaves the ledger only once its
+                        // launcher is reaped; otherwise Tokio reaps the dropped child.
+                        // Without the launcher's own exec report the target
+                        // may have run: the dropped entry stays unconfirmed.
+                        if let (Some(Some(entry)), true) = (failed.registered, failed.confirmable) {
+                            entry.reap_in_background(child);
+                        }
+                        return Err(failed.error);
+                    }
+                };
+            #[cfg(not(target_os = "macos"))]
+            let entry = {
+                let () = launch;
+                register(&group)
+            };
             Ok(Self {
                 child: Some(child),
                 group,
-                entry: None,
+                entry,
+                #[cfg(target_os = "macos")]
+                control,
+                #[cfg(target_os = "macos")]
+                finished: None,
             })
-        }
-
-        pub(crate) fn attach(&mut self, entry: ChildEntry) {
-            self.entry = Some(entry);
         }
 
         fn note_reaped(&mut self) {
@@ -248,7 +332,20 @@ mod legacy {
             self.group.kill();
         }
 
+        /// The target exited: on macOS its launcher sent the status or was lost;
+        /// elsewhere the leader itself exited.
+        #[cfg(target_os = "macos")]
         pub(crate) async fn exited(&self) -> io::Result<()> {
+            self.control.wait().await;
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub(crate) async fn exited(&self) -> io::Result<()> {
+            self.leader_exited().await
+        }
+
+        async fn leader_exited(&self) -> io::Result<()> {
             // Subscribed before the first look, so an exit between the look and
             // the await still wakes it.
             let mut child_signals =
@@ -263,9 +360,44 @@ mod legacy {
             }
         }
 
+        /// The target's status. On macOS the launcher sent it (or was lost, and
+        /// its own status stands in); it stays until its group is killed, which
+        /// happens here, before it is reaped.
+        #[cfg(target_os = "macos")]
         pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+            use crate::owned::launcher::Outcome;
+            if let Some(finished) = &self.finished {
+                return finished.clone().map_err(io::Error::other);
+            }
+            let outcome = self.control.wait().await;
+            self.group.kill();
+            if outcome
+                == (Outcome::Lost {
+                    stop_requested: false,
+                })
+            {
+                // Reaped, but the ledger keeps the stop unconfirmed.
+                drop(self.entry.take());
+            }
+            let launcher = self.wait_for_leader().await?;
+            let result = crate::owned::launcher::result(outcome, launcher);
+            self.finished = Some(
+                result
+                    .as_ref()
+                    .map(|status| *status)
+                    .map_err(ToString::to_string),
+            );
+            result
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.wait_for_leader().await
+        }
+
+        async fn wait_for_leader(&mut self) -> io::Result<ExitStatus> {
             loop {
-                self.exited().await?;
+                self.leader_exited().await?;
                 let child = &mut self.child;
                 let reaped = match self.group.leader() {
                     Some(leader) => match has_exited(leader) {

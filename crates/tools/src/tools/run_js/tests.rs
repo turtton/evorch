@@ -257,9 +257,30 @@ fn assert_gone(pid_file: &std::path::Path) {
         .parse()
         .unwrap();
     assert!(
-        rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()).is_err(),
+        rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()).is_err()
+            || exited_awaiting_reap(pid),
         "worker {pid} survived"
     );
+}
+
+/// On macOS the target is the launcher's child (ADR 0052): a group kill takes
+/// both, and launchd reaps the orphaned target a moment later. Until then it is
+/// a zombie, which has exited but still answers `kill(pid, 0)`.
+#[cfg(target_os = "macos")]
+fn exited_awaiting_reap(pid: i32) -> bool {
+    const ZOMBIE: u32 = 5;
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: a zeroed `proc_bsdinfo` is a valid output buffer of `size` bytes.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let read = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        read != size || info.pbi_status == ZOMBIE
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exited_awaiting_reap(_pid: i32) -> bool {
+    false
 }
 
 #[tokio::test]
