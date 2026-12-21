@@ -59,12 +59,12 @@ impl Operation {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git diff [--name-only | --name-status] [--no-renames] [--cached | HEAD | HEAD~N HEAD] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
+                "use git diff [--name-only | --name-status] [--no-renames] [--cached [HEAD or HEAD~N] | HEAD | HEAD~N [HEAD]] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
             )
         };
         let mut output = Output::Patch;
-        let mut head = false;
         let mut base = None;
+        let mut two_commits = false;
         let mut cached = false;
         let mut no_renames = false;
         let mut ignore_submodules = false;
@@ -74,16 +74,19 @@ impl Operation {
             match arg.to_str().ok_or_else(invalid)? {
                 "--name-only" if output == Output::Patch => output = Output::NameOnly,
                 "--name-status" if output == Output::Patch => output = Output::NameStatus,
-                "--cached" | "--staged" if !cached && !head => cached = true,
-                "--no-renames" if !no_renames && !head => no_renames = true,
+                "--cached" | "--staged" if !cached && base.is_none() => cached = true,
+                "--no-renames" if !no_renames && base.is_none() => no_renames = true,
                 "--ignore-submodules=all" if !ignore_submodules => ignore_submodules = true,
-                "HEAD" if !cached && !head => head = true,
-                name if !cached && !head && name.starts_with("HEAD~") => {
-                    base = Some(Revision::parse(name).ok_or_else(invalid)?);
-                    if words.next().and_then(|s| s.to_str()) != Some("HEAD") {
-                        return Err(invalid());
+                name if base.is_none() && name.starts_with("HEAD") => {
+                    let revision = Revision::parse(name).ok_or_else(invalid)?;
+                    base = Some(revision);
+                    if !cached
+                        && revision != Revision::HEAD
+                        && words.as_slice().first().is_some_and(|s| s == "HEAD")
+                    {
+                        words.next();
+                        two_commits = true;
                     }
-                    head = true;
                 }
                 "--" => {
                     let name = words.next().and_then(|s| s.to_str()).ok_or_else(invalid)?;
@@ -109,14 +112,23 @@ impl Operation {
             }
         }
         let source = if ignore_submodules {
-            if !cached || !matches!(output, Output::NameOnly | Output::NameStatus) {
+            if !cached || base.is_some() || !matches!(output, Output::NameOnly | Output::NameStatus)
+            {
                 return Err(invalid());
             }
             Source::IndexIgnoringSubmodules { no_renames }
         } else if let Some(base) = base {
-            Source::Commits { base, no_renames }
-        } else if head {
-            Source::Head { no_renames }
+            if two_commits {
+                Source::Commits { base, no_renames }
+            } else if !cached && base == Revision::HEAD {
+                Source::Head { no_renames }
+            } else {
+                Source::Against {
+                    base,
+                    cached,
+                    no_renames,
+                }
+            }
         } else if cached {
             Source::Index { no_renames }
         } else {

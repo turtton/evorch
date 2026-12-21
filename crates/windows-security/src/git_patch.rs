@@ -5,11 +5,27 @@ use crate::git_head::Revision;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Source {
-    Worktree { no_renames: bool },
-    Index { no_renames: bool },
-    IndexIgnoringSubmodules { no_renames: bool },
-    Head { no_renames: bool },
-    Commits { base: Revision, no_renames: bool },
+    Worktree {
+        no_renames: bool,
+    },
+    Index {
+        no_renames: bool,
+    },
+    IndexIgnoringSubmodules {
+        no_renames: bool,
+    },
+    Head {
+        no_renames: bool,
+    },
+    Commits {
+        base: Revision,
+        no_renames: bool,
+    },
+    Against {
+        base: Revision,
+        cached: bool,
+        no_renames: bool,
+    },
 }
 
 /// Internal request. The staged root contains an empty target directory.
@@ -18,7 +34,9 @@ pub(crate) const OMIT_TARGET: &str = "--worktree-with-empty-target";
 
 const WORKTREE_SEPARATE: &str = "--no-renames";
 const HEAD: &str = "--diff-head";
-const COMMITS: &str = "--diff-commits ";
+const COMMITS: &str = "--diff-commits";
+const CACHED_FROM: &str = "--cached-from";
+const WORKING_FROM: &str = "--worktree-from";
 const HEAD_SEPARATE: &str = "--diff-head --no-renames";
 const STAGED: &str = "--cached";
 const SEPARATE: &str = "--cached --no-renames";
@@ -31,7 +49,10 @@ impl Source {
     pub(crate) fn metadata_names(self, output: Output) -> bool {
         matches!(
             self,
-            Self::Index { .. } | Self::IndexIgnoringSubmodules { .. } | Self::Commits { .. }
+            Self::Index { .. }
+                | Self::IndexIgnoringSubmodules { .. }
+                | Self::Commits { .. }
+                | Self::Against { cached: true, .. }
         ) && matches!(output, Output::NameOnly | Output::NameStatus)
     }
 
@@ -45,28 +66,45 @@ impl Source {
             Self::Index { no_renames: true } => SEPARATE,
             Self::IndexIgnoringSubmodules { no_renames: false } => IGNORE_LINKS,
             Self::IndexIgnoringSubmodules { no_renames: true } => SEPARATE_IGNORE_LINKS,
-            Self::Commits { base, no_renames } => {
+            Self::Commits { base, no_renames }
+            | Self::Against {
+                base, no_renames, ..
+            } => {
+                let mode = match self {
+                    Self::Against { cached: true, .. } => CACHED_FROM,
+                    Self::Against { cached: false, .. } => WORKING_FROM,
+                    _ => COMMITS,
+                };
                 let flag = if no_renames { " --no-renames" } else { "" };
-                return Some(format!("{COMMITS}{base}{flag}"));
+                return Some(format!("{mode} {base}{flag}"));
             }
         };
         Some(marker.to_owned())
     }
 
     #[cfg(feature = "diff-worker")]
-    pub(crate) fn from_marker(marker: &std::ffi::OsStr) -> Self {
-        if let Some(value) = marker.to_str().and_then(|text| text.strip_prefix(COMMITS)) {
-            let revision = value.strip_suffix(" --no-renames");
-            if let Some(base) = Revision::parse(revision.unwrap_or(value))
-                && base != Revision::HEAD
-            {
-                return Self::Commits {
+    fn with_revision(marker: &str) -> Option<Self> {
+        let (mode, value) = marker.split_once(' ')?;
+        let revision = value.strip_suffix(" --no-renames");
+        let no_renames = revision.is_some();
+        let base = Revision::parse(revision.unwrap_or(value))?;
+        match mode {
+            COMMITS if base != Revision::HEAD => Some(Self::Commits { base, no_renames }),
+            CACHED_FROM | WORKING_FROM if mode == CACHED_FROM || base != Revision::HEAD => {
+                Some(Self::Against {
                     base,
-                    no_renames: revision.is_some(),
-                };
+                    cached: mode == CACHED_FROM,
+                    no_renames,
+                })
             }
-            // The caller can only use an unrecognized marker as an
-            // absolute root. This prefix can never name such a path.
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "diff-worker")]
+    pub(crate) fn from_marker(marker: &std::ffi::OsStr) -> Self {
+        if let Some(source) = marker.to_str().and_then(Self::with_revision) {
+            return source;
         }
         if marker == HEAD {
             Self::Head { no_renames: false }
@@ -138,10 +176,39 @@ fn tree_comparison_markers_only_select_bounded_ancestors() {
         "HEAD~1 HEAD",
         "HEAD~1 --no-renames --no-renames",
     ] {
-        let marker = format!("{COMMITS}{name}");
+        let marker = format!("{COMMITS} {name}");
         assert!(!matches!(
             Source::from_marker(marker.as_ref()),
             Source::Commits { .. }
         ));
+    }
+}
+
+#[cfg(all(test, feature = "diff-worker"))]
+#[test]
+fn only_cached_ancestor_name_comparisons_are_metadata_only() {
+    for name in ["HEAD", "HEAD~1", "HEAD~100"] {
+        let base = Revision::parse(name).unwrap();
+        for cached in [false, true] {
+            if !cached && base == Revision::HEAD {
+                assert!(Source::with_revision("--worktree-from HEAD").is_none());
+                continue;
+            }
+            for no_renames in [false, true] {
+                let source = Source::Against {
+                    base,
+                    cached,
+                    no_renames,
+                };
+                let marker = source.marker().unwrap();
+                assert_eq!(Source::with_revision(&marker), Some(source));
+                for suffix in [" HEAD", " --cached", " --no-renames --no-renames"] {
+                    assert!(Source::with_revision(&format!("{marker}{suffix}")).is_none());
+                }
+                assert_eq!(source.metadata_names(Output::NameOnly), cached);
+                assert_eq!(source.metadata_names(Output::NameStatus), cached);
+                assert!(!source.metadata_names(Output::Patch));
+            }
+        }
     }
 }

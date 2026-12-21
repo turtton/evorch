@@ -467,6 +467,9 @@ for diagnosis and use a new output directory.
   Until the first commit this shows staged additions. After the first commit,
   use `git diff HEAD` for the combined changes to tracked files. Files
   removed from the index stay deleted even if an untracked copy remains.
+  Use `git diff HEAD~1` to compare tracked working files with the previous
+  commit. Use `git diff --cached HEAD~1` for just the index against that
+  commit. An explicit base, even `git diff --cached HEAD`, requires a commit.
   Use `git diff HEAD~1 HEAD` to compare the most recent commit with
   its first parent. The first revision can go back up to 100 first-parent
   links. The two-commit form excludes working and staged changes.

@@ -211,16 +211,28 @@ pub(in crate::diff_worker) fn run(
             for entry in &committed {
                 names.insert(&entry.path)?;
             }
-            check_cached_names(&before, &committed, links)?;
             (before, committed.as_slice(), true, no_renames)
         }
         Source::Index { no_renames } | Source::IndexIgnoringSubmodules { no_renames } => {
             let base = head(&git, &store, settings.format, &mut budget, coverage, links)?
                 .unwrap_or_default();
-            if source.metadata_names(presentation) {
-                check_cached_names(&base, entries, links)?;
-            }
             (base, entries, true, no_renames)
+        }
+        Source::Against {
+            base,
+            cached,
+            no_renames,
+        } => {
+            // An explicit revision always requires a verified commit.
+            // Only implicit --cached may start from an empty unborn tree.
+            if settings.partial && base != crate::git_head::Revision::HEAD {
+                return Err(unsupported());
+            }
+            let (tree, _) =
+                refs::comparison_trees(&git, &store, settings.format, &mut budget, base)?;
+            let before = tree::flatten(&store, tree, &mut budget, links)?;
+            coverage.check(before.keys().map(String::as_str))?;
+            (before, entries, cached, no_renames)
         }
         Source::Head { no_renames } => (
             head(&git, &store, settings.format, &mut budget, coverage, links)?
@@ -231,7 +243,10 @@ pub(in crate::diff_worker) fn run(
         ),
         Source::Worktree { .. } => return Err(unsupported()),
     };
-    // With HEAD, only the effective working versions determine ambiguous
+    if source.metadata_names(presentation) || matches!(source, Source::Commits { .. }) {
+        check_cached_names(&base, entries, links)?;
+    }
+    // For working comparisons only the effective versions determine ambiguous
     // pairs. An indexed addition may have disappeared in the meantime.
     let pairs = compare(&base, entries, &mut names, filter, !cached || no_renames)?;
     if source.metadata_names(presentation) {

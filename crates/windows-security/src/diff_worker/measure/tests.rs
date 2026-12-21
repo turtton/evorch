@@ -766,6 +766,19 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
         put("gone", b"worktree deletion\n");
         git(&["add", "."]);
         check(Source::Index { no_renames: false }, &["--cached"]);
+        let explicit = |base, cached| Source::Against {
+            base,
+            cached,
+            no_renames: true,
+        };
+        let head = crate::git_head::Revision::HEAD;
+        assert!(
+            query(
+                root,
+                Query::Diff(explicit(head, true), None, Output::NameOnly)
+            )
+            .is_err()
+        );
         git(&["commit", "-qm", "base"]);
         check(Source::Worktree { no_renames: false }, &[]);
         put("bin", b"binary\0changed");
@@ -806,6 +819,8 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
         put("bin", b"staged again");
         git(&["add", "-A"]);
         put("sub dir/name 変更.txt", b"working\n");
+        // An untracked recreation cannot supply the staged deletion's contents.
+        put("gone", b"recreated\n");
         let index = root.join(".git/index");
         let saved = fs::read(&index).unwrap();
         for packed in [false, true] {
@@ -813,6 +828,25 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
                 git(&["repack", "-ad"]);
             }
             check(source, &flags);
+            for (variant, flags) in [
+                (explicit(base, false), &["--no-renames", "HEAD~1"][..]),
+                (
+                    explicit(base, true),
+                    &["--cached", "--no-renames", "HEAD~1"][..],
+                ),
+                (
+                    explicit(head, true),
+                    &["--cached", "--no-renames", "HEAD"][..],
+                ),
+            ] {
+                check(variant, flags);
+                let mut args = vec!["diff"];
+                args.extend_from_slice(flags);
+                assert_eq!(
+                    query(root, Query::Diff(variant, None, Output::Patch)).unwrap(),
+                    git(&args)
+                );
+            }
             assert_eq!(
                 diff(Output::Patch, None).unwrap(),
                 git(&["diff", "--no-renames", "HEAD~1", "HEAD"])
@@ -840,6 +874,18 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
         put("sub dir/.gitattributes", b"* diff=custom\n");
         assert!(diff(Output::Patch, None).is_err());
         fs::remove_file(root.join("sub dir/.gitattributes")).unwrap();
+        let shallow = root.join(".git/shallow");
+        fs::write(&shallow, git(&["rev-parse", "HEAD"])).unwrap();
+        for cached in [false, true] {
+            assert!(
+                query(
+                    root,
+                    Query::Diff(explicit(base, cached), None, Output::NameOnly)
+                )
+                .is_err()
+            );
+        }
+        fs::remove_file(shallow).unwrap();
         let expected = diff(Output::NameOnly, None).unwrap();
         put(".git/index", b"unusable");
         assert_eq!(diff(Output::NameOnly, None).unwrap(), expected);

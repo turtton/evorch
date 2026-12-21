@@ -290,6 +290,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
             source @ (Source::Index { .. }
             | Source::IndexIgnoringSubmodules { .. }
             | Source::Head { .. }
+            | Source::Against { .. }
             | Source::Commits { .. }),
             filter,
             output,

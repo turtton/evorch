@@ -20,6 +20,9 @@ fn cone_comparisons_distinguish_skips_from_deletions_and_read_absent_ignore_rule
         fs::write(hidden.join(".gitignore"), b"*.out\n").unwrap();
         fs::write(root.join("src/deleted"), b"remove\n").unwrap();
         fs::write(&file, b"old\r\n").unwrap();
+        fs::write(&staged, b"previous hidden\n").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["commit", "-qm", "previous"]);
         fs::write(&staged, b"old hidden\n").unwrap();
         f.git(&["add", "."]);
         f.git(&["commit", "-qm", "initial"]);
@@ -61,6 +64,9 @@ fn cone_comparisons_distinguish_skips_from_deletions_and_read_absent_ignore_rule
             "diff",
             "diff --cached",
             "diff --staged -- hidden",
+            "diff --cached HEAD~1 -- hidden",
+            "diff --no-renames HEAD~1",
+            "diff --cached --name-status HEAD",
             "diff --no-renames HEAD",
             "diff --no-renames --name-status HEAD",
             "status -s",
@@ -72,6 +78,8 @@ fn cone_comparisons_distinguish_skips_from_deletions_and_read_absent_ignore_rule
         for cmd in [
             "diff --cached -- hidden/new",
             "diff --cached --name-only -- hidden/new",
+            "diff --cached HEAD~1 -- hidden/new",
+            "diff --no-renames HEAD~1 -- hidden/new",
             "diff --no-renames HEAD -- hidden/new",
         ] {
             if compressed {

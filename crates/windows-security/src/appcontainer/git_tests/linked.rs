@@ -76,6 +76,8 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         query(sub, "git diff --cached");
         query(sub, "git diff --cached --name-only");
         query(sub, "git diff HEAD~1 HEAD -- 変更.txt");
+        query(sub, "git diff HEAD~1 -- 変更.txt");
+        query(sub, "git diff --cached HEAD~1 -- 変更.txt");
         query(sub, "git diff --name-status HEAD~1 HEAD");
         query(sub, "git show HEAD:./変更.txt");
         query(sub, "git diff --name-status HEAD -- 変更.txt");

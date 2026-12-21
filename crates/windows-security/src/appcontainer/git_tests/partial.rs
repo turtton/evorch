@@ -26,6 +26,7 @@ fn partial_clones_only_expose_available_verified_objects() {
         ]);
         let commands = [
             "diff --cached --name-status",
+            "diff --cached --name-status HEAD",
             "diff --staged --name-only -- pending",
             "ls-files",
             "ls-files --stage",
@@ -71,6 +72,7 @@ fn partial_clones_only_expose_available_verified_objects() {
             "rev-parse --short HEAD",
             "rev-parse HEAD~1",
             "diff --name-only HEAD~1 HEAD",
+            "diff --cached --name-only HEAD~1",
             "log -1 --oneline",
             "status --short",
             "diff",
