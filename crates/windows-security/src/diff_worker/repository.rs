@@ -19,6 +19,11 @@ pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn layout(git: &Path) -> io::Result<()> {
+    common_layout(git)?;
+    worktree_layout(git, false)
+}
+
+fn common_layout(git: &Path) -> io::Result<()> {
     // A primary checkout may own other worktrees. Its own index, HEAD
     // and objects stay local. Never open the links recorded in worktrees/
     // or resolve a .git file in a secondary checkout.
@@ -28,9 +33,9 @@ pub(super) fn layout(git: &Path) -> io::Result<()> {
     for entry in [
         "commondir",
         "gitdir",
-        "config.worktree",
         "index.lock",
-        "info/sparse-checkout",
+        "config.lock",
+        "config.worktree.lock",
         "info/attributes",
         "objects/info/alternates",
         "objects/info/http-alternates",
@@ -54,12 +59,28 @@ pub(super) fn layout(git: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn validate(git: &Path, status: bool) -> io::Result<Settings> {
-    layout(git)?;
-    let config = git.join("config");
-    if config.try_exists()? {
-        Settings::parse(&read(&config, 1024 * 1024)?, status)
-    } else {
-        Ok(Settings::default())
+fn worktree_layout(git: &Path, sparse: bool) -> io::Result<()> {
+    let local = git.join("config.worktree");
+    let patterns = git.join("info/sparse-checkout");
+    if sparse {
+        if !patterns.is_file() {
+            return Err(unsupported());
+        }
+        config::sparse_worktree(&read(&local, 16 << 10)?)?;
+    } else if local.try_exists()? || patterns.try_exists()? {
+        return Err(unsupported());
     }
+    Ok(())
+}
+
+pub(super) fn validate(git: &Path, purpose: config::Purpose) -> io::Result<Settings> {
+    common_layout(git)?;
+    let config = git.join("config");
+    let settings = if config.try_exists()? {
+        Settings::parse(&read(&config, 1024 * 1024)?, purpose)?
+    } else {
+        Settings::default()
+    };
+    worktree_layout(git, settings.worktree_config)?;
+    Ok(settings)
 }

@@ -416,10 +416,9 @@ for diagnosis and use a new output directory.
   matching absolute local paths in both worktree records. Core stages the
   linked checkout with its own HEAD and index and the shared object database
   and refs. It excludes the primary working files and other worktree records.
-  Separate worktree configuration, sparse indexes, submodules, external
-  objects and attribute filters are unsupported. Patches require a resolved
-  index. An unchanged,
-  tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
+  Comparisons require ordinary full checkouts without per-worktree settings,
+  submodules, external objects or attribute filters. Patches require a
+  resolved index. An unchanged, tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
   `eol=lf`, `eol=crlf` and explicit `!text` and `!eol` resets. For example,
   use `* text=auto` with `*.bat text eol=crlf` and `/fixtures/** -text`.
   Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
@@ -478,8 +477,12 @@ for diagnosis and use a new output directory.
   Read a staged file with `git show :src/main.rs` or `git show :0:./main.rs`.
   During a merge, use `git show :1:src/main.rs` for the common ancestor,
   `:2:` for our side and `:3:` for their side. Missing stages return an error.
-  Run each command alone
-  without pipes or a terminal. The same pinned worker handles these commands
+  These index queries also work in a primary sparse checkout created
+  with `--no-sparse-index`. Every tracked path still has an entry, so
+  `git show :path` can read a local blob even if the file is absent.
+  `ls-files` can report a submodule reference (mode `160000`). It does
+  not open the submodule, and `show` refuses to read a reference as a file.
+  Run each command alone without pipes or a terminal. The same pinned worker handles these commands
   without writing the index. For `ls-files`, `log`, `show`, `branch --show-current` and
   `rev-parse HEAD` only the working directory path and the complete `.git`
   directories along it are staged. Unrelated build trees stay on the host.

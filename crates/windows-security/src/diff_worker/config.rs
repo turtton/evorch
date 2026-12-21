@@ -3,8 +3,16 @@
 use gix_hash::Kind;
 use std::io;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Worktree,
+    Comparison,
+    IndexOnly,
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Settings {
+    pub worktree_config: bool,
     pub format: Kind,
     pub autocrlf: bool,
     pub quote_path: bool,
@@ -16,6 +24,7 @@ impl Default for Settings {
     fn default() -> Self {
         // Git for Windows installer defaults for a local NTFS worktree.
         Self {
+            worktree_config: false,
             format: Kind::Sha1,
             autocrlf: true,
             quote_path: true,
@@ -52,7 +61,8 @@ impl Settings {
     /// Only accept the simple config subset whose section boundaries
     /// we understand. Includes, line continuations and external content
     /// filters could give the same staged bytes a different meaning.
-    pub(super) fn parse(input: &[u8], status: bool) -> io::Result<Self> {
+    pub(super) fn parse(input: &[u8], purpose: Purpose) -> io::Result<Self> {
+        let status = purpose == Purpose::Comparison;
         let mut settings = Self::default();
         enum Section {
             Core,
@@ -108,6 +118,13 @@ impl Settings {
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(value);
             if matches!(current, Section::Extensions) {
+                if purpose == Purpose::IndexOnly && key == "worktreeconfig" {
+                    if settings.worktree_config || !boolean(&value.to_ascii_lowercase())? {
+                        return Err(unsupported());
+                    }
+                    settings.worktree_config = true;
+                    continue;
+                }
                 if key != "objectformat" || format.is_some() {
                     return Err(unsupported());
                 }
@@ -151,6 +168,7 @@ impl Settings {
         // or ignore an extension whose semantics the worker doesn't know.
         settings.format = match (version, has_extensions, format) {
             (None | Some(0), false, None) => Kind::Sha1,
+            (Some(0), true, None) if settings.worktree_config => Kind::Sha1,
             (Some(1), true, Some(kind)) => kind,
             _ => return Err(unsupported()),
         };
@@ -158,11 +176,44 @@ impl Settings {
     }
 }
 
+// The full index names every path. Only accept the worktree-specific
+// settings written by Git for sparse checkout without sparse directories.
+// Ignore the selection patterns themselves. They never supply input paths.
+pub(super) fn sparse_worktree(input: &[u8]) -> io::Result<()> {
+    let text = std::str::from_utf8(input).map_err(|_| unsupported())?;
+    let mut section = "";
+    let (mut enabled, mut cone, mut sparse) = (false, false, false);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if line.eq_ignore_ascii_case("[core]") {
+            section = "core";
+        } else if line.eq_ignore_ascii_case("[index]") {
+            section = "index";
+        } else {
+            let (key, value) = line.split_once('=').ok_or_else(unsupported)?;
+            let value = boolean(&value.trim().to_ascii_lowercase())?;
+            match (section, key.trim().to_ascii_lowercase().as_str()) {
+                ("core", "sparsecheckout") if !enabled && value => enabled = true,
+                ("core", "sparsecheckoutcone") if !cone => cone = true,
+                ("index", "sparse") if !sparse && !value => sparse = true,
+                _ => return Err(unsupported()),
+            }
+        }
+    }
+    if !enabled {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn parse(input: &[u8]) -> io::Result<Settings> {
-        Settings::parse(input, false)
+        Settings::parse(input, Purpose::Worktree)
     }
 
     #[test]
@@ -174,7 +225,7 @@ mod tests {
             "[color]\nstatus = always",
             "[diff]\nrenames=copies",
         ] {
-            assert!(Settings::parse(config.as_bytes(), true).is_err());
+            assert!(Settings::parse(config.as_bytes(), Purpose::Comparison).is_err());
             assert!(parse(config.as_bytes()).is_ok());
         }
     }
@@ -187,6 +238,7 @@ mod tests {
         assert_eq!(
             settings,
             Settings {
+                worktree_config: false,
                 format: Kind::Sha1,
                 autocrlf: false,
                 quote_path: false,
@@ -195,6 +247,41 @@ mod tests {
             }
         );
         assert!(parse(b"[core]\nautocrlf = input").unwrap().autocrlf);
+    }
+
+    #[test]
+    fn per_worktree_settings_are_only_for_full_sparse_checkout_inspection() {
+        let opt_in = "[core]\nrepositoryformatversion=0\n[extensions]\nworktreeConfig=true\n";
+        let inspect = |text: &str| Settings::parse(text.as_bytes(), Purpose::IndexOnly);
+        let sha1 = inspect(opt_in).unwrap();
+        assert!(sha1.worktree_config && sha1.format == Kind::Sha1);
+        assert!(parse(opt_in.as_bytes()).is_err());
+        assert!(Settings::parse(opt_in.as_bytes(), Purpose::Comparison).is_err());
+        for extra in [
+            "objectformat=sha256",
+            "worktreeconfig=false",
+            "worktreeconfig=true",
+            "[include]\npath=elsewhere",
+            "[core]\nsparsecheckout=true",
+        ] {
+            assert!(inspect(&format!("{opt_in}{extra}")).is_err(), "{extra}");
+        }
+        let settings =
+            "[core]\r\nsparseCheckout=true\r\nsparseCheckoutCone=false\r\n[index]\nsparse=false\n";
+        sparse_worktree(settings.as_bytes()).unwrap();
+        assert!(sparse_worktree(b"[index]\nsparse=false\n").is_err());
+        for extra in [
+            "[include]\npath=elsewhere",
+            "[core]\nworktree=outside",
+            "[core]\nquotePath=false",
+            "[core]\nsparsecheckout=true",
+            "sparse=true",
+            "sparse=false",
+            "invalid",
+            "sparse=fa\\\nlse",
+        ] {
+            assert!(sparse_worktree(format!("{settings}{extra}").as_bytes()).is_err());
+        }
     }
 
     #[test]

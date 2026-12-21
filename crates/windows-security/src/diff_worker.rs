@@ -201,19 +201,18 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         }
     }
     let git = root.join(".git");
-    let settings = repository::validate(
-        &git,
-        matches!(
-            operation,
-            Query::Status(..) | Query::Diff(Source::Index { .. } | Source::Head { .. }, ..)
-        ),
-    )?;
+    let purpose = match operation {
+        Query::Index(..) => config::Purpose::IndexOnly,
+        Query::Diff(Source::Worktree, ..) => config::Purpose::Worktree,
+        _ => config::Purpose::Comparison,
+    };
+    let settings = repository::validate(&git, purpose)?;
     let index = git.join("index");
     let entries = if index.try_exists()? {
         let bytes = read(&index, 64 << 20)?;
         match operation {
-            Query::Index(..)
-            | Query::Status(..)
+            Query::Index(..) => index::inspect(&bytes, settings.format)?,
+            Query::Status(..)
             | Query::Diff(
                 Source::Worktree | Source::Index { .. },
                 _,
@@ -247,9 +246,13 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
                         "no such path at the selected Git index stage",
                     )
                 })?;
+            let entry = &entries[position];
+            if !matches!(entry.mode, 0o100644 | 0o100755) {
+                return Err(unsupported());
+            }
             let store = objects(&git, settings.format)?;
             let mut buf = Vec::new();
-            return Ok(original(&store, entries[position].id, &mut buf)?.to_vec());
+            return Ok(original(&store, entry.id, &mut buf)?.to_vec());
         }
         Query::Index(listing, cwd) => {
             let prefix = if cwd == "." {

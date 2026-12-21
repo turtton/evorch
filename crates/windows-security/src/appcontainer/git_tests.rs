@@ -1046,3 +1046,83 @@ fn isolated_index_queries_read_the_requested_stage_and_never_fall_back() {
         assert!(!f.workspace.join(".git/index.lock").exists());
     }
 }
+
+#[test]
+fn isolated_full_index_reads_skipped_files_and_lists_opaque_gitlinks() {
+    if !requested() {
+        return;
+    }
+    for (format, version) in [("sha1", "3"), ("sha256", "4")] {
+        let f = Fixture::with_format(format);
+        let hidden = f.workspace.join("hidden/例.txt");
+        fs::create_dir(f.workspace.join("hidden")).unwrap();
+        fs::write(&hidden, b"skipped\n").unwrap();
+        fs::write(f.workspace.join("sub folder/ok"), b"available\n").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["commit", "-qm", "sparse"]);
+        f.git(&[
+            "sparse-checkout",
+            "set",
+            "--cone",
+            "--no-sparse-index",
+            "sub folder",
+        ]);
+        assert!(!hidden.exists());
+        let head = String::from_utf8(f.git(&["rev-parse", "HEAD"])).unwrap();
+        f.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},sub folder/lib", head.trim()),
+        ]);
+        f.git(&["update-index", "--index-version", version]);
+        let path = f.workspace.join(".git/index");
+        let before = fs::read(&path).unwrap();
+        let execute = |cwd: &str, command: &str, success| {
+            f.execute(
+                cwd,
+                Invocation::shell(format!("git {command}")).unwrap(),
+                success,
+            )
+        };
+        for (cwd, command) in [
+            ("", "ls-files"),
+            ("sub folder", "ls-files --stage"),
+            ("", "show :hidden/例.txt"),
+            ("sub folder", "show :./ok"),
+        ] {
+            let mut args = vec![
+                "--no-optional-locks",
+                "-C",
+                if cwd.is_empty() { "." } else { cwd },
+            ];
+            args.extend(command.split_ascii_whitespace());
+            assert_eq!(
+                execute(cwd, command, true),
+                f.git(&args),
+                "{format} {command}"
+            );
+        }
+        for cmd in ["show :./lib", "status -s", "diff"] {
+            execute("sub folder", cmd, false);
+        }
+        assert!(!hidden.exists());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // A malicious link ID can even name a valid local blob. The
+        // worker must reject its mode before attempting object lookup.
+        let blob = String::from_utf8(f.git(&["rev-parse", ":sub folder/ok"])).unwrap();
+        f.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},sub folder/lib", blob.trim()),
+        ]);
+        execute("sub folder", "show :./lib", false);
+        fs::write(
+            f.workspace.join(".git/config.worktree"),
+            b"[core]\nworktree=other\n",
+        )
+        .unwrap();
+        execute("", "ls-files", false);
+    }
+}

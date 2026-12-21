@@ -19,7 +19,7 @@ fn checksum(kind: Kind, data: &[u8]) -> io::Result<ObjectId> {
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "isolated Git needs a self-contained, non-sparse v2, v3 or v4 index",
+        "isolated Git needs a self-contained, full v2, v3 or v4 index",
     )
 }
 
@@ -125,16 +125,29 @@ fn entries(input: &[u8]) -> io::Result<Vec<Entry>> {
     parse(input, Kind::Sha1)
 }
 
-// Ordinary diffs and replay require exactly one entry per tracked path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Resolved,
+    WithConflicts,
+    IndexOnly,
+}
+
+// Patches and replay require exactly one regular file per tracked path.
 pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
-    decode(input, kind, false)
+    decode(input, kind, Mode::Resolved)
 }
 
 pub(super) fn with_conflicts(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
-    decode(input, kind, true)
+    decode(input, kind, Mode::WithConflicts)
 }
 
-fn decode(input: &[u8], kind: Kind, conflicts: bool) -> io::Result<Vec<Entry>> {
+// Listing or looking up staged data never needs to compare a skipped
+// file with a working copy or resolve a gitlink to another repository.
+pub(super) fn inspect(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
+    decode(input, kind, Mode::IndexOnly)
+}
+
+fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
     let id_end = 40 + kind.len_in_bytes();
     let header_size = id_end + 2;
     let mut data = input
@@ -159,19 +172,33 @@ fn decode(input: &[u8], kind: Kind, conflicts: bool) -> io::Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = Vec::with_capacity(count);
     let mut remaining = 64usize << 20;
     for _ in 0..count {
-        // Stat data, object id and flags. Reject gitlinks, sparse
-        // directories and symlinks rather than inspecting another tree.
+        // Never follow a symlink or expand a sparse directory.
         let header = take(&mut data, header_size)?;
         let mode = u32::from_be_bytes(header[24..28].try_into().unwrap());
-        if !matches!(mode, 0o100644 | 0o100755) {
+        if !(matches!(mode, 0o100644 | 0o100755)
+            || (operation == Mode::IndexOnly && mode == 0o160000))
+        {
             return Err(unsupported());
         }
         let flags = u16::from_be_bytes([header[id_end], header[id_end + 1]]);
-        // Never allow assume-valid or extended (including intent and skip).
         let stage = ((flags >> 12) & 3) as u8;
-        if flags & 0xc000 != 0 || (!conflicts && stage != 0) {
+        if flags & 0x8000 != 0 || (operation == Mode::Resolved && stage != 0) {
             return Err(unsupported());
         }
+        // An extended flag word precedes the pathname (or v4 prefix).
+        // Permit only CE_SKIP_WORKTREE, never intent-to-add or unknown bits.
+        let header_size = if flags & 0x4000 != 0 {
+            if operation != Mode::IndexOnly
+                || version < 3
+                || stage != 0
+                || take(&mut data, 2)? != [0x40, 0]
+            {
+                return Err(unsupported());
+            }
+            header_size + 2
+        } else {
+            header_size
+        };
         let id = ObjectId::try_from(&header[40..id_end]).map_err(|_| unsupported())?;
         let previous = entries.last().map_or("", |entry| entry.path.as_str());
         let prefix = if version == 4 {
@@ -251,6 +278,54 @@ mod tests {
         data.extend(extension);
         data.extend(checksum(Kind::Sha1, &data).unwrap().as_bytes());
         data
+    }
+
+    #[test]
+    fn only_index_queries_admit_gitlinks_and_precise_skip_worktree_flags() {
+        let inspect = |data: &[u8]| super::inspect(data, Kind::Sha1);
+        let link = fixture("lib", 0o160000, b"");
+        assert_eq!(inspect(&link).unwrap()[0].mode, 0o160000);
+        assert!(entries(&link).is_err());
+        assert!(with_conflicts(&link, Kind::Sha1).is_err());
+        for mode in [0o120000, 0o040000, 0o160001] {
+            assert!(inspect(&fixture("lib", mode, b"")).is_err());
+        }
+        let extended = |version: u8, main: u8, extra: &[u8], tail: &[u8]| {
+            let mut data = fixture("a", 0o100644, b"");
+            data.truncate(12 + 62);
+            data[7] = version;
+            data[72] = main;
+            data.extend(extra);
+            data.extend(tail);
+            data.extend(checksum(Kind::Sha1, &data).unwrap().as_bytes());
+            data
+        };
+        for (version, tail) in [(3, &b"a\0\0\0\0\0\0\0"[..]), (4, b"\0a\0")] {
+            let data = extended(version, 0x40, &[0x40, 0], tail);
+            assert_eq!(inspect(&data).unwrap()[0].path, "a");
+            assert!(entries(&data).is_err());
+            assert!(with_conflicts(&data, Kind::Sha1).is_err());
+            for word in [0, 1, 0x2000, 0x4001, 0x6000, 0x8000u16] {
+                assert!(inspect(&extended(version, 0x40, &word.to_be_bytes(), tail)).is_err());
+            }
+            for main in [0x50, 0x60, 0x70, 0xc0] {
+                assert!(inspect(&extended(version, main, &[0x40, 0], tail)).is_err());
+            }
+            assert!(inspect(&extended(version, 0x40, &[0x40], b"")).is_err());
+            assert!(
+                inspect(&extended(
+                    version,
+                    0x40,
+                    &[0x40, 0],
+                    &tail[..tail.len() - 1]
+                ))
+                .is_err()
+            );
+        }
+        assert!(inspect(&extended(2, 0x40, &[0x40, 0], b"a\0\0\0\0\0\0\0")).is_err());
+        assert!(inspect(&extended(3, 0x40, &[0x40, 0], b"a\0\0\0\0\0\0x")).is_err());
+        assert!(inspect(&extended(4, 0x40, &[0x40, 0], b"\x01a\0")).is_err());
+        assert!(inspect(&fixture("a", 0o100644, b"sdir\0\0\0\0")).is_err());
     }
 
     #[test]
