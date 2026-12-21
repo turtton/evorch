@@ -115,16 +115,18 @@ impl BwrapSandbox {
     ///
     /// A source that cannot be pinned, including one behind a refused link,
     /// fails the wrap, except where leaving it out only withholds access:
-    /// - An automatic cache source that is absent, or behind a refused link, is
-    ///   left out, with every mount of its family, unless that mount is itself
-    ///   a restriction. A restriction under it is not exempt: it is pinned on
-    ///   its own and fails the wrap when it cannot be.
+    /// - An automatic cache source that is absent, behind a refused link, or
+    ///   below a tool home that no longer has the identity this process kept
+    ///   for it, is left out, with every mount of its family, unless that mount
+    ///   is itself a restriction. A restriction under it is not exempt: it is
+    ///   pinned on its own and fails the wrap when it cannot be.
     /// - An absent optional source that is not a restriction is left out.
     ///
-    /// A restriction is a read-only mount inside an earlier writable one other
-    /// than the scratch, which the command may write anyway. Leaving a
-    /// restriction out would leave its destination writable, so it is never
-    /// left out. `opened` sees each path of the tree right after it is opened.
+    /// A restriction is a read-only mount inside a writable one bound before it,
+    /// other than the scratch, which the command may write anyway. A writable
+    /// mount that was left out makes nothing writable, so nothing under it is a
+    /// restriction because of it. Leaving a restriction out would leave its
+    /// destination writable, so it is never left out. `opened` sees each path of the tree right after it is opened.
     fn argv_with_pins(
         &self,
         spec: &CommandSpec,
@@ -144,21 +146,43 @@ impl BwrapSandbox {
             args.push("--unshare-pid".to_owned());
         }
         let boundary = &self.config.boundary;
-        for (index, mount) in mounts.iter().enumerate() {
+        let mut emitted = Vec::<&BoundaryMount>::new();
+        for mount in mounts {
             let restricts = mount.access == PathAccess::ReadOnly
-                && mounts[..index].iter().any(|earlier| {
+                && emitted.iter().any(|earlier| {
                     earlier.access == PathAccess::ReadWrite
                         && earlier.host != self.scratch
                         && mount.sandbox.starts_with(&earlier.sandbox)
                 });
             let links = (!mount.fixed_root && !mount.cache && mount.access == PathAccess::ReadOnly)
                 .then_some(writable.as_slice());
-            let fd = match tree.pin(&mount.host, links) {
+            let anchored =
+                mount
+                    .anchor
+                    .as_ref()
+                    .is_none_or(|anchor| match tree.pin(&anchor.path, None) {
+                        Ok(home) => file_identity(&home) == Some((anchor.device, anchor.inode)),
+                        Err(error) => error.kind == std::io::ErrorKind::NotFound,
+                    });
+            let pinned = if anchored {
+                tree.pin(&mount.host, links)
+            } else {
+                Err(PinError::link(format!(
+                    "{} is no longer the tool home this process resolved",
+                    mount
+                        .anchor
+                        .as_ref()
+                        .map_or(&mount.host, |a| &a.path)
+                        .display()
+                )))
+            };
+            let fd = match pinned {
                 Ok(fd) => fd,
                 Err(PinError { kind, link, .. })
-                    if (kind == std::io::ErrorKind::NotFound
-                        && (mount.cache || (mount.optional && !restricts)))
-                        || (link && mount.cache && !restricts) =>
+                    if !restricts
+                        && ((kind == std::io::ErrorKind::NotFound
+                            && (mount.cache || mount.optional))
+                            || (link && mount.cache)) =>
                 {
                     continue;
                 }
@@ -179,6 +203,7 @@ impl BwrapSandbox {
                 slot.to_string(),
                 mount.sandbox.to_string_lossy().into_owned(),
             ]);
+            emitted.push(mount);
         }
         #[cfg(target_os = "linux")]
         if fds.len() > process_guard::wire::FD_LIMIT {
@@ -382,6 +407,13 @@ impl<'a> SourceTree<'a> {
         (self.opened)(path);
         node
     }
+}
+
+/// The device and inode `fd` names.
+#[allow(clippy::unnecessary_cast)] // `st_dev` is not `u64` on every platform.
+fn file_identity(fd: &std::os::fd::OwnedFd) -> Option<(u64, u64)> {
+    let stat = rustix::fs::fstat(fd).ok()?;
+    Some((stat.st_dev as u64, stat.st_ino as u64))
 }
 
 /// How the tree opens each component: without following a link, and on Linux
@@ -1386,6 +1418,7 @@ mod tests {
             home_alias: false,
             cache: false,
             identity: None,
+            anchor: None,
             fixed_root: true,
         }
     }
@@ -1401,6 +1434,18 @@ mod tests {
         BoundaryMount {
             cache: true,
             ..fixed(host, destination, access)
+        }
+    }
+
+    /// `mount` anchored to a tool home whose kept identity no longer matches.
+    fn moved_home(mount: BoundaryMount) -> BoundaryMount {
+        BoundaryMount {
+            anchor: Some(crate::boundary::ToolHomeAnchor {
+                path: mount.host.clone(),
+                device: 0,
+                inode: 0,
+            }),
+            ..mount
         }
     }
 
@@ -1500,9 +1545,10 @@ mod tests {
     }
 
     // Given: sources that cannot be pinned / When: wrapping each plan / Then: a restriction (a
-    // read-only mount inside an earlier writable one other than the scratch) fails the wrap,
-    // whether it is absent or replaced by a link, and so does any source that is not absent but
-    // cannot be pinned; only an absent cache and an absent optional grant are left out.
+    // read-only mount inside a writable one bound before it, other than the scratch) fails the
+    // wrap, whether it is absent, behind a link or a cache below a moved tool home, and so does any
+    // source that is not absent but cannot be pinned; only caches and optional grants that are not
+    // restrictions are left out, and nothing under a writable mount that was left out restricts.
     #[test]
     fn only_absent_caches_and_absent_grants_are_left_out() {
         let (_dir, root) = real_dir();
@@ -1530,13 +1576,13 @@ mod tests {
         ] {
             refused(&[writable.clone(), restriction], inside);
         }
-        refused(
-            &[
-                writable.clone(),
-                cache(&linked, inside, PathAccess::ReadOnly),
-            ],
-            inside,
-        );
+        for cache in [
+            cache(&linked, inside, PathAccess::ReadOnly),
+            cache(&gone, inside, PathAccess::ReadOnly),
+            moved_home(cache(&open, inside, PathAccess::ReadOnly)),
+        ] {
+            refused(&[writable.clone(), cache], inside);
+        }
         refused(
             &[BoundaryMount {
                 optional: false,
@@ -1549,8 +1595,11 @@ mod tests {
             scratch_mount(&sandbox),
             declared(&gone, Path::new("/tmp/home/data"), PathAccess::ReadOnly),
             declared(&gone, Path::new("/grant"), PathAccess::ReadWrite),
+            declared(&gone, Path::new("/grant/locked"), PathAccess::ReadOnly),
+            cache(&gone, Path::new("/c"), PathAccess::ReadWrite),
+            cache(&gone, Path::new("/c/ro"), PathAccess::ReadOnly),
+            moved_home(cache(&open, Path::new("/moved"), PathAccess::ReadOnly)),
             writable.clone(),
-            cache(&gone, inside, PathAccess::ReadOnly),
         ])
         .unwrap();
         let destinations: Vec<_> = mounts(&args, &fds)

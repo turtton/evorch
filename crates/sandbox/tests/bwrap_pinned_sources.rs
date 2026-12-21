@@ -208,3 +208,62 @@ fn a_cache_replaced_by_a_link_is_not_followed_by_the_next_fresh_wrap() {
     assert!(output.status.success(), "{output:?}");
     assert!(!outside.join("written").exists());
 }
+
+// Given: the supported configuration where CARGO_HOME lies in a writable allowed HOME subtree,
+// wrapped once / When: the command in that sandbox replaces the tool home with a link to an
+// outside directory holding cache-named directories, and a new boundary is constructed and
+// wrapped / Then: the tool home keeps the resolution and identity this process took first, so
+// nothing from the outside directory is mounted.
+#[test]
+fn a_tool_home_replaced_from_inside_the_sandbox_is_not_followed_by_a_new_boundary() {
+    let Some(root) = fixture_root(
+        "a_tool_home_replaced_from_inside_the_sandbox_is_not_followed_by_a_new_boundary",
+    ) else {
+        return;
+    };
+    let shared = root.join("home/shared");
+    let cargo = shared.join("cargo");
+    let outside = root.join("outside");
+    let project = root.join("project");
+    for dir in [&cargo.join("registry/src"), &project] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for cache in [
+        "registry/src",
+        "registry/index",
+        "git/checkouts",
+        "git/db",
+        "bin",
+    ] {
+        let dir = outside.join(cache);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker"), "outside\n").unwrap();
+    }
+    let boundary = || {
+        SandboxBoundary::new(project.clone())
+            .with_allowed(LivePaths::new(vec![shared.clone()]), PathAccess::ReadWrite)
+    };
+    let replace = format!(
+        "/bin/mv {cargo} {cargo}.old && /bin/ln -s {outside} {cargo}",
+        cargo = cargo.display(),
+        outside = outside.display()
+    );
+    let Some((wrapped, _sandbox)) = wrap(boundary(), &replace) else {
+        return;
+    };
+    let output = run(&wrapped);
+    assert!(output.status.success(), "{output:?}");
+    assert!(std::fs::symlink_metadata(&cargo).unwrap().is_symlink());
+
+    let Some((fresh, _sandbox)) = wrap(boundary(), "true") else {
+        return;
+    };
+    let real_outside = outside.canonicalize().unwrap();
+    for fd in &fresh.fds.0 {
+        use std::os::fd::AsRawFd;
+        let named = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
+        assert!(!named.starts_with(&real_outside), "{named:?} is bound");
+    }
+    let output = run(&fresh);
+    assert!(output.status.success(), "{output:?}");
+}

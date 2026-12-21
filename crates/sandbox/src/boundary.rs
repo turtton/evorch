@@ -272,8 +272,8 @@ impl SandboxBoundary {
             read_only: Vec::new(),
             thread_read_only: Vec::new(),
             read_write: Vec::new(),
-            cargo_home: tool_home("CARGO_HOME", ".cargo").map(|home| resolve_declared(&home)),
-            rustup_home: tool_home("RUSTUP_HOME", ".rustup").map(|home| resolve_declared(&home)),
+            cargo_home: tool_home("CARGO_HOME", ".cargo").map(|home| declare_tool_home(&home)),
+            rustup_home: tool_home("RUSTUP_HOME", ".rustup").map(|home| declare_tool_home(&home)),
             scratch: None,
             scratch_only_writes: false,
             host_home: canonical_home(std::env::var_os("HOME").as_deref().map(Path::new)),
@@ -350,7 +350,7 @@ impl SandboxBoundary {
 
     #[must_use]
     pub fn cargo_cache(mut self, path: impl Into<PathBuf>) -> Self {
-        self.cargo_home = Some(resolve_declared(&path.into()));
+        self.cargo_home = Some(declare_tool_home(&path.into()));
         self
     }
 
@@ -413,10 +413,64 @@ fn canonical_home(home: Option<&Path>) -> Option<PathBuf> {
     (home.parent().is_some() && home.is_dir()).then_some(home)
 }
 
-/// A tool home as declared on the host: its longest existing ancestor replaced
-/// by that ancestor's real path, once, when it is declared. The caches below it
-/// are never resolved by name afterwards; a wrap walks them without following
-/// any link (ADR 0052 shell boundary, PR #1959).
+/// A tool home as this process first resolved it on the host: the first
+/// declaration of a path resolves it, and every later one, for every boundary,
+/// reuses that result instead of resolving again. A tool home may sit under a
+/// directory the sandbox can write, so a later resolution could follow a link
+/// the command put there.
+fn declare_tool_home(declared: &Path) -> PathBuf {
+    static RESOLVED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+    > = std::sync::LazyLock::new(Default::default);
+    RESOLVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(declared.to_owned())
+        .or_insert_with(|| resolve_declared(declared))
+        .clone()
+}
+
+/// The identity a resolved tool home is held to: kept from the first time this
+/// process saw it as a directory, and reused for every later plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolHomeAnchor {
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// What a plan may do with the caches below the resolved tool `home`: anchor
+/// them to its kept identity (`Some(Some(_))`), take them as absent while the
+/// home is absent (`Some(None)`), or leave them out (`None`) because the home is
+/// something other than a directory and has no kept identity. A home that no
+/// longer matches its kept identity is caught when the wrap opens it.
+pub(crate) fn tool_home_anchor(home: &Path) -> Option<Option<ToolHomeAnchor>> {
+    use std::os::unix::fs::MetadataExt;
+    static KEPT: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, u64)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let identity = match kept.get(home) {
+        Some(identity) => *identity,
+        None => match std::fs::symlink_metadata(home) {
+            Ok(metadata) if metadata.is_dir() => {
+                let identity = (metadata.dev(), metadata.ino());
+                kept.insert(home.to_owned(), identity);
+                identity
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            _ => return None,
+        },
+    };
+    Some(Some(ToolHomeAnchor {
+        path: home.to_owned(),
+        device: identity.0,
+        inode: identity.1,
+    }))
+}
+
 fn resolve_declared(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|ancestor| {
