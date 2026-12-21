@@ -4,7 +4,8 @@ use super::*;
 use gix_ignore::{Search, glob::pattern::Case};
 
 struct Selection<'a> {
-    tracked: HashMap<&'a str, u32>,
+    tracked: HashMap<&'a str, &'a index::Entry>,
+    rule_store: Option<&'a gix_odb::Handle>,
     spelling: index::Names<'a>,
     rules: Search,
     case: Case,
@@ -19,9 +20,11 @@ pub(super) fn collect(
     entries: &[index::Entry],
     ignore_case: bool,
     require_ignored_target: bool,
+    rule_store: Option<&gix_odb::Handle>,
 ) -> io::Result<BTreeMap<String, u32>> {
     let mut selection = Selection {
-        tracked: entries.iter().map(|e| (e.path.as_str(), e.mode)).collect(),
+        tracked: entries.iter().map(|e| (e.path.as_str(), e)).collect(),
+        rule_store,
         spelling: index::Names::default(),
         rules: Search::default(),
         case: if ignore_case {
@@ -38,12 +41,10 @@ pub(super) fn collect(
         for part in e.path.split('/') {
             crate::relative::check_long_name(part)?;
         }
-        if e.stage != 0
-            && e.path
-                .rsplit('/')
-                .next()
-                .is_some_and(|leaf| leaf.eq_ignore_ascii_case(".gitignore"))
-        {
+        if e.path.rsplit('/').next().is_some_and(|leaf| {
+            leaf.eq_ignore_ascii_case(".gitignore")
+                && (e.stage != 0 || (e.skip_worktree && leaf != ".gitignore"))
+        }) {
             return Err(unsupported());
         }
         selection.spelling.record(&e.path, e.stage != 0)?;
@@ -64,10 +65,30 @@ pub(super) fn collect(
 
 impl Selection<'_> {
     fn add_rules(&mut self, file: &Path, root: Option<&Path>) -> io::Result<()> {
-        if !file.try_exists()? {
+        let data = if file.try_exists()? {
+            read(file, 256 << 10)?
+        } else if let (Some(root), Some(store)) = (root, self.rule_store) {
+            // An untracked file can populate an otherwise sparse directory.
+            // Only a skipped .gitignore can supply its absent rules. Apply
+            // the same byte and line limits as for an on-disk rule file.
+            let name = file
+                .strip_prefix(root)
+                .map_err(|_| unsupported())?
+                .to_str()
+                .ok_or_else(unsupported)?
+                .replace('\\', "/");
+            let Some(entry) = self.tracked.get(name.as_str()).filter(|e| e.skip_worktree) else {
+                return Ok(());
+            };
+            let mut buf = Vec::new();
+            let data = original(store, entry.id, &mut buf)?;
+            if data.len() > 256 << 10 {
+                return Err(unsupported());
+            }
+            data.to_vec()
+        } else {
             return Ok(());
-        }
-        let data = read(file, 256 << 10)?;
+        };
         self.rule_bytes.consume(data.len())?;
         if data.contains(&0) || data.split(|b| *b == b'\n').any(|line| line.len() > 4096) {
             return Err(unsupported());
@@ -122,7 +143,7 @@ impl Selection<'_> {
                 // An excluded parent can still contain tracked files.
                 self.visit(root, &item.path(), &format!("{path}/"), ignored, depth + 1)?;
             } else if kind.is_file() {
-                let mode = self.tracked.get(path.as_str()).copied();
+                let mode = self.tracked.get(path.as_str()).map(|entry| entry.mode);
                 if !ignored || mode.is_some() {
                     self.files.insert(path, mode.unwrap_or(0o100644));
                 }

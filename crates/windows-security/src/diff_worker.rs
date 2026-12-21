@@ -176,6 +176,25 @@ impl Coverage {
     }
 }
 
+// Only verified index flags identify skipped paths. A missing ordinary
+// file is still a deletion. Refuse a materialized skipped file instead of
+// depending on how the installed Git refreshes or expands its index.
+fn check_sparse(root: &Path, entries: &[index::Entry], filter: Option<&str>) -> io::Result<()> {
+    let mut dirs = Directories::default();
+    for entry in entries {
+        if entry.stage != 0 || !matches!(entry.mode, 0o100644 | 0o100755) || entry.id.is_null() {
+            return Err(unsupported());
+        }
+        if entry.skip_worktree
+            && (entry.path.eq_ignore_ascii_case(".gitattributes")
+                || (selected(filter, &entry.path) && dirs.locate(root, &entry.path)?.is_some()))
+        {
+            return Err(unsupported());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     query_snapshot(root, operation, Coverage::Complete)
@@ -214,7 +233,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let entries = if index.try_exists()? {
         let bytes = read(&index, 64 << 20)?;
         match operation {
-            _ if matches!(purpose, config::Purpose::IndexOnly | config::Purpose::Head) => {
+            _ if purpose.metadata_only() || settings.worktree_config => {
                 index::inspect(&bytes, settings.format, settings.sparse_index)?
             }
             Query::Status(..)
@@ -228,6 +247,20 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     };
     let mut sparse_store = None;
     let entries = if settings.sparse_index && entries.iter().any(index::Entry::sparse_directory) {
+        // Git for Windows can return an empty diff for a literal path
+        // inside a collapsed directory even when the directory changed.
+        // Do not silently report a clean file or change path semantics.
+        if let Query::Diff(source, Some(path), _) = operation
+            && source != Source::Worktree
+            && entries
+                .iter()
+                .any(|e| e.sparse_directory() && path.starts_with(&e.path))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "select the collapsed sparse directory itself for this Git diff",
+            ));
+        }
         let store = objects(&git, settings.format)?;
         let logical = measure::expand_index(&store, entries)?;
         sparse_store = Some(store);
@@ -235,6 +268,14 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     } else {
         entries
     };
+    if settings.worktree_config && !purpose.metadata_only() {
+        let filter = match operation {
+            Query::Diff(_, filter, _) => filter,
+            Query::Status(..) => None,
+            Query::Index(..) => unreachable!(),
+        };
+        check_sparse(root, &entries, filter)?;
+    }
     coverage.check(entries.iter().map(|entry| entry.path.as_str()))?;
     let mut patch = patch::Patch::default();
     let (filter, output) = match operation {
@@ -305,7 +346,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let mut remaining = 512usize << 20;
     for group in entries.chunk_by(|a, b| a.path == b.path) {
         let first = &group[0];
-        if !selected(filter, &first.path) {
+        if first.skip_worktree || !selected(filter, &first.path) {
             continue;
         }
         let entry = if first.stage == 0 {

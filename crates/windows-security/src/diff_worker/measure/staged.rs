@@ -235,7 +235,10 @@ pub(in crate::diff_worker) fn run(
         if pair.conflict != 0 {
             return Err(unsupported());
         }
-        if cached && pair.code() == ' ' {
+        // A verified absent skip-worktree path still represents its
+        // indexed version when comparing the working tree to HEAD.
+        let use_index = cached || pair.entry.is_some_and(|entry| entry.skip_worktree);
+        if use_index && pair.code() == ' ' {
             continue;
         }
         check_parents(root, path, &mut checked)?;
@@ -245,7 +248,7 @@ pub(in crate::diff_worker) fn run(
             (_, entry) => version(&store, entry.map(|e| (e.mode, e.id)), &mut new, &mut budget)?,
         };
         let mut data;
-        let after = match (cached, indexed) {
+        let after = match (use_index, indexed) {
             (true, _) => indexed,
             // Even a recreated file is untracked after a staged deletion.
             (false, None) => None,

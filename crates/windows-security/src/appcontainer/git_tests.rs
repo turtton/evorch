@@ -5,6 +5,8 @@ use super::*;
 mod linked;
 #[path = "git_tests/partial.rs"]
 mod partial;
+#[path = "git_tests/sparse.rs"]
+mod sparse;
 #[path = "git_tests/submodule.rs"]
 mod submodule;
 use std::{fs::File, path::PathBuf};

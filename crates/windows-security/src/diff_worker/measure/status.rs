@@ -90,7 +90,15 @@ pub(in crate::diff_worker) fn run(
         attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
     let require_ignored_target =
         coverage == Coverage::OmittedTarget && options.untracked != Untracked::No;
-    let files = files::collect(root, entries, settings.ignore_case, require_ignored_target)?;
+    let rule_store =
+        (settings.worktree_config && options.untracked != Untracked::No).then_some(&store);
+    let files = files::collect(
+        root,
+        entries,
+        settings.ignore_case,
+        require_ignored_target,
+        rule_store,
+    )?;
     let mut names = index::Names::default();
     let pairs = staged::compare(&base, entries, &mut names, None, options.no_renames)?;
     let mut output = patch::Patch::default();
@@ -111,7 +119,9 @@ pub(in crate::diff_worker) fn run(
             continue;
         }
         let staged = pair.code();
-        let unstaged = if let Some(entry) = pair.entry {
+        // A skipped path's absence has already been verified. Keep the
+        // staged column but never report a working deletion for it.
+        let unstaged = if let Some(entry) = pair.entry.filter(|e| !e.skip_worktree) {
             let old = original(&store, entry.id, &mut buf)?;
             budget.consume(old.len())?;
             if files.contains_key(path) {

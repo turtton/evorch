@@ -11,6 +11,12 @@ pub(super) enum Purpose {
     Head,
 }
 
+impl Purpose {
+    pub(super) fn metadata_only(self) -> bool {
+        matches!(self, Self::IndexOnly | Self::Head)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Settings {
     pub worktree_config: bool,
@@ -152,7 +158,7 @@ impl Settings {
     /// filters could give the same staged bytes a different meaning.
     pub(super) fn parse(input: &[u8], purpose: Purpose) -> io::Result<Self> {
         let status = matches!(purpose, Purpose::Comparison | Purpose::Head);
-        let metadata = matches!(purpose, Purpose::IndexOnly | Purpose::Head);
+        let metadata = purpose.metadata_only();
         let mut settings = Self::default();
         enum Section {
             Core,
@@ -226,7 +232,7 @@ impl Settings {
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(value);
             if matches!(current, Section::Extensions) {
-                if metadata && key == "worktreeconfig" {
+                if key == "worktreeconfig" {
                     if settings.worktree_config || !boolean(&value.to_ascii_lowercase())? {
                         return Err(unsupported());
                     }
@@ -295,9 +301,9 @@ impl Settings {
 }
 
 // Accept only the local settings Git writes for sparse checkout. The
-// selection patterns never supply input paths. A compressed index also
-// needs explicit cone mode and index.sparse.
-pub(super) fn sparse_worktree(input: &[u8]) -> io::Result<bool> {
+// selection patterns never supply input paths. A compressed index and
+// any comparison involving a checkout both require explicit cone mode.
+pub(super) fn sparse_worktree(input: &[u8], require_cone: bool) -> io::Result<bool> {
     let text = std::str::from_utf8(input).map_err(|_| unsupported())?;
     let mut section = "";
     let (mut enabled, mut cone, mut sparse) = (false, None, None);
@@ -322,7 +328,7 @@ pub(super) fn sparse_worktree(input: &[u8]) -> io::Result<bool> {
         }
     }
     let compressed = sparse.unwrap_or_default();
-    if !enabled || (compressed && cone != Some(true)) {
+    if !enabled || ((compressed || require_cone) && cone != Some(true)) {
         return Err(unsupported());
     }
     Ok(compressed)
@@ -376,8 +382,12 @@ mod tests {
         let inspect = |text: &str| Settings::parse(text.as_bytes(), Purpose::IndexOnly);
         let sha1 = inspect(opt_in).unwrap();
         assert!(sha1.worktree_config && sha1.format == Kind::Sha1);
-        assert!(parse(opt_in.as_bytes()).is_err());
-        assert!(Settings::parse(opt_in.as_bytes(), Purpose::Comparison).is_err());
+        assert!(parse(opt_in.as_bytes()).unwrap().worktree_config);
+        assert!(
+            Settings::parse(opt_in.as_bytes(), Purpose::Comparison)
+                .unwrap()
+                .worktree_config
+        );
         for extra in [
             "objectformat=sha256",
             "worktreeconfig=false",
@@ -389,17 +399,20 @@ mod tests {
         }
         let settings =
             "[core]\r\nsparseCheckout=true\r\nsparseCheckoutCone=false\r\n[index]\nsparse=false\n";
-        assert!(!sparse_worktree(settings.as_bytes()).unwrap());
+        assert!(!sparse_worktree(settings.as_bytes(), false).unwrap());
+        assert!(sparse_worktree(settings.as_bytes(), true).is_err());
+        let full = settings.replace("Cone=false", "Cone=true");
+        assert!(!sparse_worktree(full.as_bytes(), true).unwrap());
         let compressed = settings.replace("false", "true");
-        assert!(sparse_worktree(compressed.as_bytes()).unwrap());
+        assert!(sparse_worktree(compressed.as_bytes(), true).unwrap());
         for input in [
             settings.replace("sparse=false", "sparse=true"),
             compressed.replace("sparseCheckoutCone=true", ""),
             compressed.replace("sparseCheckout=true", "sparseCheckout=false"),
         ] {
-            assert!(sparse_worktree(input.as_bytes()).is_err());
+            assert!(sparse_worktree(input.as_bytes(), false).is_err());
         }
-        assert!(sparse_worktree(b"[index]\nsparse=false\n").is_err());
+        assert!(sparse_worktree(b"[index]\nsparse=false\n", false).is_err());
         for extra in [
             "[include]\npath=elsewhere",
             "[core]\nworktree=outside",
@@ -410,7 +423,7 @@ mod tests {
             "invalid",
             "sparse=fa\\\nlse",
         ] {
-            assert!(sparse_worktree(format!("{settings}{extra}").as_bytes()).is_err());
+            assert!(sparse_worktree(format!("{settings}{extra}").as_bytes(), false).is_err());
         }
     }
 
@@ -509,7 +522,7 @@ mod tests {
             format!("{version}objectFormat=SHA256"),
             format!("{version}objectFormat=\"SHA1\""),
             format!("{valid}objectformat=sha1"),
-            format!("{valid}worktreeConfig=true"),
+            format!("{valid}worktreeConfig=false"),
             format!("{valid}[core]\nrepositoryformatversion=0"),
             "[extensions]\nobjectformat=sha256".into(),
             "[core]\nrepositoryformatversion=0\n[extensions]\nobjectformat=sha256".into(),

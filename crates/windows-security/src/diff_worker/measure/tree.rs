@@ -66,6 +66,7 @@ pub(super) fn expand_with_limits(
         mode,
         id,
         stage: 0,
+        skip_worktree: true,
     }));
     entries.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
     let mut names = index::Names::default();

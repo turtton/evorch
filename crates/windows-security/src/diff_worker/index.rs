@@ -8,6 +8,7 @@ pub(super) struct Entry {
     pub mode: u32,
     pub id: ObjectId,
     pub stage: u8,
+    pub skip_worktree: bool,
 }
 
 fn checksum(kind: Kind, data: &[u8]) -> io::Result<ObjectId> {
@@ -206,7 +207,8 @@ fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
         }
         // An extended flag word precedes the pathname (or v4 prefix).
         // Permit only CE_SKIP_WORKTREE, never intent-to-add or unknown bits.
-        let header_size = if flags & 0x4000 != 0 {
+        let skip_worktree = flags & 0x4000 != 0;
+        let header_size = if skip_worktree {
             if !inspect || version < 3 || stage != 0 || take(&mut data, 2)? != [0x40, 0] {
                 return Err(unsupported());
             }
@@ -250,6 +252,7 @@ fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
             mode,
             id,
             stage,
+            skip_worktree,
         });
         // Version four omits alignment padding but still has the NUL.
         let padding = if version == 4 {
@@ -389,7 +392,9 @@ mod tests {
         };
         for (version, tail) in [(3, &b"a\0\0\0\0\0\0\0"[..]), (4, b"\0a\0")] {
             let data = extended(version, 0x40, &[0x40, 0], tail);
-            assert_eq!(inspect(&data).unwrap()[0].path, "a");
+            let inspected = inspect(&data).unwrap();
+            assert_eq!(inspected[0].path, "a");
+            assert!(inspected[0].skip_worktree);
             assert!(entries(&data).is_err());
             assert!(with_conflicts(&data, Kind::Sha1).is_err());
             for word in [0, 1, 0x2000, 0x4001, 0x6000, 0x8000u16] {

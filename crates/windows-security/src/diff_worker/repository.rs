@@ -21,7 +21,7 @@ pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 pub(super) fn layout(git: &Path) -> io::Result<()> {
     common_layout(git)?;
     pack_layout(git, None)?;
-    worktree_layout(git, false).map(|_| ())
+    worktree_layout(git, false, true).map(|_| ())
 }
 
 fn common_layout(git: &Path) -> io::Result<()> {
@@ -109,14 +109,14 @@ fn pack_layout(git: &Path, partial: Option<Kind>) -> io::Result<()> {
     Ok(())
 }
 
-fn worktree_layout(git: &Path, sparse: bool) -> io::Result<bool> {
+fn worktree_layout(git: &Path, sparse: bool, require_cone: bool) -> io::Result<bool> {
     let local = git.join("config.worktree");
     let patterns = git.join("info/sparse-checkout");
     if sparse {
         if !patterns.is_file() {
             return Err(unsupported());
         }
-        return config::sparse_worktree(&read(&local, 16 << 10)?);
+        return config::sparse_worktree(&read(&local, 16 << 10)?, require_cone);
     }
     if local.try_exists()? || patterns.try_exists()? {
         return Err(unsupported());
@@ -133,7 +133,8 @@ pub(super) fn validate(git: &Path, purpose: config::Purpose) -> io::Result<Setti
         Settings::default()
     };
     pack_layout(git, settings.partial.then_some(settings.format))?;
-    settings.sparse_index = worktree_layout(git, settings.worktree_config)?;
+    settings.sparse_index =
+        worktree_layout(git, settings.worktree_config, !purpose.metadata_only())?;
     Ok(settings)
 }
 

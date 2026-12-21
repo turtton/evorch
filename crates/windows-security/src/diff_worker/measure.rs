@@ -44,7 +44,7 @@ fn compare(
     };
     let mut rules =
         attributes::Attributes::load(root, &mut Directories::default(), &index, store, &settings)?;
-    let files = files::collect(root, &index, settings.ignore_case, false)?;
+    let files = files::collect(root, &index, settings.ignore_case, false, None)?;
     let base = tree::flatten(store, start, budget, tree::Gitlinks::Reject)?;
     let mut patch = patch::Patch::default();
     let mut result = tree::Builder::default();

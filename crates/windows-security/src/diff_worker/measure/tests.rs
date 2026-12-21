@@ -1119,9 +1119,12 @@ fn repeated_sparse_trees_share_one_traversal_and_path_budget() {
         mode: 0o040000,
         id,
         stage: 0,
+        skip_worktree: true,
     };
     let paths = |n: usize| (0..n).map(|i| dir(format!("d{i:05}/"), id)).collect();
-    assert_eq!(expand_index(&store, paths(2)).unwrap().len(), 2);
+    let expanded = expand_index(&store, paths(2)).unwrap();
+    assert_eq!(expanded.len(), 2);
+    assert!(expanded.iter().all(|entry| entry.skip_worktree));
     // Two 7-byte directory names and two 8-byte file names. Reusing
     // a tree cannot reset either limit, even with a different prefix.
     let expand =
