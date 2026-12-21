@@ -145,6 +145,7 @@ impl SeatbeltSandbox {
         )?;
         args.extend(command);
         Ok(WrappedCommand {
+            fds: Default::default(),
             program: SANDBOX_EXEC.to_owned(),
             args,
             cwd: Some(cwd),
