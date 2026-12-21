@@ -1,6 +1,10 @@
 //! A bounded history of verified commits. No external revision parsers,
 //! formatters, reflog, replacement objects, or index and worktree reads.
+mod tracking;
 use super::*;
+pub(super) use tracking::divergence;
+
+const MAX_EDGES: usize = 4096;
 use crate::git_head::{Format, History, Revision};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -97,6 +101,9 @@ fn boundaries(
     budget: &mut Budget,
     buf: &mut Vec<u8>,
 ) -> io::Result<HashSet<ObjectId>> {
+    if git.join("info/grafts").try_exists()? || git.join("shallow.lock").try_exists()? {
+        return Err(unsupported());
+    }
     let mut ids = HashSet::new();
     let path = git.join("shallow");
     if !path.try_exists()? {
@@ -145,12 +152,9 @@ impl Walk {
         budget: &mut Budget,
         buf: &mut Vec<u8>,
     ) -> io::Result<Self> {
-        if git.join("info/grafts").try_exists()? || git.join("shallow.lock").try_exists()? {
-            return Err(unsupported());
-        }
         Ok(Self {
             shallow: boundaries(git, store, head, budget, buf)?,
-            edges: Budget(4096),
+            edges: Budget(MAX_EDGES),
             seen: HashSet::from([head]),
             queue: BinaryHeap::new(),
             scratch: Vec::new(),

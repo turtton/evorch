@@ -246,8 +246,18 @@ pub(super) fn head_tree(
         branch.push_str(&short);
         match lookup(git, &upstream, &packed, hash)? {
             None => branch.push_str(" [gone]"),
-            Some(id) if head.tip.as_ref().is_some_and(|tip| tip.id == id) => (),
-            Some(_) => return Err(unsupported()),
+            Some(id) => {
+                let tip = head.tip.as_ref().ok_or_else(unsupported)?;
+                if id != tip.id {
+                    let (ahead, behind) = history::divergence(git, store, tip, id, budget)?;
+                    match (ahead, behind) {
+                        (0, 0) => return Err(unsupported()),
+                        (a, 0) => branch.push_str(&format!(" [ahead {a}]")),
+                        (0, b) => branch.push_str(&format!(" [behind {b}]")),
+                        (a, b) => branch.push_str(&format!(" [ahead {a}, behind {b}]")),
+                    }
+                }
+            }
         }
     }
     Ok((head.branch, head.tip.map(|t| t.commit.tree())))

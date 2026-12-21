@@ -95,6 +95,8 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         f.git(&["config", "branch.topic.merge", "refs/heads/main"]);
         f.git(&["update-ref", "refs/remotes/origin/main", "refs/heads/topic"]);
         query(sub, "git status -sb");
+        f.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        query(sub, "git status --short --branch");
         let ambiguous = primary_metadata.join("origin");
         fs::create_dir(&ambiguous).unwrap();
         fs::write(ambiguous.join("main"), &primary).unwrap();

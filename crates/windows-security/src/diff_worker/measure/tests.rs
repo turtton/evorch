@@ -65,6 +65,30 @@ fn git_bytes(repo: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
     out.stdout
 }
 
+fn dated_commit(root: &Path, tree: &str, parents: &[&str], message: &str, date: &str) -> String {
+    let mut text = format!("tree {tree}\n");
+    for parent in parents {
+        text.push_str(&format!("parent {parent}\n"));
+    }
+    text.push_str("author Test <example@example.org> 1577836800 +0000\n");
+    text.push_str(&format!(
+        "committer Test <example@example.org> {date} -0800\n\n"
+    ));
+    text.push_str(message);
+    git(
+        root,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            "--literally",
+            "--stdin",
+        ],
+        text.as_bytes(),
+    )
+}
+
 #[test]
 fn head_queries_share_the_checked_commit_without_reading_index_or_tree() {
     use crate::git_head::{
@@ -1018,27 +1042,7 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         assert!(query("log -1 --oneline").is_err());
         let tree = git(root, &["mktree"], &[]);
         let dated = |parents: &[&str], message: &str, date: &str| {
-            let mut text = format!("tree {tree}\n");
-            for parent in parents {
-                text.push_str(&format!("parent {parent}\n"));
-            }
-            text.push_str("author Test <example@example.org> 1577836800 +0000\n");
-            text.push_str(&format!(
-                "committer Test <example@example.org> {date} -0800\n\n"
-            ));
-            text.push_str(message);
-            git(
-                root,
-                &[
-                    "hash-object",
-                    "-t",
-                    "commit",
-                    "-w",
-                    "--literally",
-                    "--stdin",
-                ],
-                text.as_bytes(),
-            )
+            dated_commit(root, &tree, parents, message, date)
         };
         let make = |parents: &[&str], message: &str| dated(parents, message, "1577836800");
         let base = make(&[], "");
@@ -1532,8 +1536,63 @@ fn branch_status_reports_only_verified_local_origin_refs() {
             command(&["config", key, restore]);
         }
         command(&["commit", "-qm", "ahead"]);
-        assert!(status("status -sb").is_err());
+        check();
         command(&["update-ref", upstream, "HEAD"]);
         check();
+
+        let tree = git(&root, &["rev-parse", "HEAD^{tree}"], &[]);
+        let make = |parents: &[&str], subject: &str, date: &str| {
+            dated_commit(&root, &tree, parents, subject, date)
+        };
+        let base = make(&[], "base", "1700000000");
+        let a = make(&[&base], "left", "1500000000");
+        let b = make(&[&base], "right", "1600000000");
+        let left = make(&[&a, &b], "merge left", "1400000000");
+        let right = make(&[&b, &a], "merge right", "1800000000");
+        let orphan = make(&[], "other", "1710000000");
+        let join = make(&[&left, &right, &orphan], "join", "1670000000");
+        let tips = |local: &str, remote: &str| {
+            fs::write(root.join(".git/refs/heads/main"), format!("{local}\n")).unwrap();
+            fs::write(&loose, format!("{remote}\n")).unwrap();
+        };
+        for (local, remote) in [
+            (&base, &a),
+            (&a, &b),
+            (&a, &right),
+            (&left, &right),
+            (&join, &a),
+            (&orphan, &left),
+        ] {
+            tips(local, remote);
+            check();
+        }
+        tips(&left, &right);
+        let shallow = root.join(".git/shallow");
+        for boundary in [&left, &a, &right] {
+            fs::write(&shallow, format!("{boundary}\n")).unwrap();
+            check();
+        }
+        fs::remove_file(shallow).unwrap();
+        let large = make(&vec![base.as_str(); 4097], "too many edges", "1700000100");
+        tips(&large, &a);
+        assert_eq!(
+            status("status -sb").unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        tips(&a, &b);
+        let common = root.join(".git/objects").join(&base[..2]).join(&base[2..]);
+        // Loose objects can be read-only on Windows. Move this fixture
+        // outside the object store without changing its attributes.
+        let held = tempfile::tempdir().unwrap();
+        fs::rename(common, held.path().join("common")).unwrap();
+        assert!(
+            status("status -sb").is_err(),
+            "the intersection itself must be verified"
+        );
+        tips(&left, &right);
+        assert!(
+            status("status -sb").is_err(),
+            "a missing common ancestor in the full walk"
+        );
     }
 }

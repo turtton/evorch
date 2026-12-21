@@ -559,9 +559,12 @@ for diagnosis and use a new output directory.
   Add `--branch` (`-b`) to include the branch or detached HEAD, as in
   `git status -sb`. Conventional settings for other local branches are fine.
   For a single `origin` with the default fetch mapping, status can also
-  show a matching local tracking ref or `[gone]` for an absent one.
-  The worker never contacts a remote. If the tips differ, the short
-  name is ambiguous or the configuration is unsupported, request
+  show a local tracking ref, the counts ahead of and behind it,
+  or `[gone]` for an absent ref. The worker never contacts a remote.
+  Counts include every merge parent up to each shallow root. Simple
+  histories stop at the first shared commit. A comparison can inspect
+  up to 4,096 parent links. If the comparison exceeds that bound, the
+  short name is ambiguous or the configuration is unsupported, request
   `git branch --show-current` and `git status -s` separately.
   Untracked directories appear once by default. Add `-uall` for individual
   files or `-uno` to hide untracked files. Append `--no-renames`
