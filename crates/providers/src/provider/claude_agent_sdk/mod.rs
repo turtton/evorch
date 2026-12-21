@@ -4,7 +4,17 @@
 //! configuration reaches it: either the offline loopback mock, or a dedicated profile's
 //! credential store with the official destinations (and no way to name another).
 
-const NO_ISOLATION: &str = "Claude Agent SDK requires a protected inference sandbox and egress relay, which are unavailable on Windows. Select an API provider.";
+#[cfg(windows)]
+use event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE as NO_ISOLATION;
+
+// A caller may construct the client without routing's platform checks.
+// Refuse before touching its bundle, managed profile or resident session.
+fn require_isolation() -> Result<(), &'static str> {
+    #[cfg(windows)]
+    return Err(NO_ISOLATION);
+    #[cfg(not(windows))]
+    Ok(())
+}
 
 mod auth;
 #[cfg(unix)]

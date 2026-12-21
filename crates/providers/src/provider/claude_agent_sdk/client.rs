@@ -113,6 +113,7 @@ impl ClaudeAgentSdkClient {
     /// Checks, without starting anything, that the bundle and (but for a managed profile, whose
     /// account is not known until it signs in) the upstream are acceptable.
     fn check_static(&self) -> Result<(), ProviderError> {
+        super::require_isolation().map_err(unavailable)?;
         open_pinned_bundle(&self.settings.bundle_dir)
             .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
         if !matches!(self.settings.launch, SdkLaunch::Managed { .. }) {
@@ -139,9 +140,7 @@ impl ClaudeAgentSdkClient {
     /// # Errors
     /// A managed profile that is not signed in, or whose record cannot be trusted.
     fn resolved(&self) -> Result<SdkSettings, ProviderError> {
-        if cfg!(windows) {
-            return Err(unavailable(super::NO_ISOLATION));
-        }
+        super::require_isolation().map_err(unavailable)?;
         let SdkLaunch::Managed { profile } = &self.settings.launch else {
             return Ok(self.settings.clone());
         };
@@ -965,11 +964,9 @@ impl ProviderClient for ClaudeAgentSdkClient {
     /// A managed profile is set up once it is signed in; what the directory says is read now
     /// (a stat and a 64-byte record), never kept, so the answer follows a sign-in at once.
     fn setup_readiness(&self) -> Result<(), crate::SetupProblem> {
-        if cfg!(windows) {
-            return Err(crate::SetupProblem {
-                reason: super::NO_ISOLATION.into(),
-            });
-        }
+        super::require_isolation().map_err(|reason| crate::SetupProblem {
+            reason: reason.into(),
+        })?;
         let SdkLaunch::Managed { profile } = &self.settings.launch else {
             return Ok(());
         };
@@ -1024,6 +1021,7 @@ impl ProviderClient for ClaudeAgentSdkClient {
     }
 
     fn resident_launch_host(&self) -> Option<&dyn ResidentLaunchHost> {
+        super::require_isolation().ok()?;
         Some(self)
     }
 }
@@ -1132,6 +1130,7 @@ impl ClaudeAgentSdkClient {
         request: &ChatRequest,
         launch: Option<(hub::PrepareGuard, ResidentPermit)>,
     ) -> Result<DeltaStream, ProviderError> {
+        super::require_isolation().map_err(unavailable)?;
         crate::message::video::check_unsupported(request)?;
         if request.observation.as_ref().is_some_and(|observation| {
             matches!(

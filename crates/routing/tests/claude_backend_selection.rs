@@ -567,3 +567,69 @@ async fn windows_claude_rejects_both_setups_without_contacting_the_api() {
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+// The factory normally returns an unavailable client. Direct SDK clients
+// must stop at the same boundary, before inspecting the bundle or taking a
+// resident slot, even if the caller supplies an explicit offline setup.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_direct_claude_clients_refuse_before_bundle_slot_or_network() {
+    use providers::{
+        HostedWebSearchError, HostedWebSearchRequest, ProviderClient, ProviderError,
+        provider::claude_agent_sdk::{
+            ClaudeAgentSdkClient, ManagedProfile, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
+        },
+    };
+    let server = endpoint().await;
+    let root = tempfile::tempdir().unwrap();
+    let reason = event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE;
+    let refused = ProviderError::Request(format!("Claude Agent SDK backend: {reason}"));
+    let auth = ProviderAuth::new("");
+    for launch in [
+        SdkLaunch::Offline {
+            addr: *server.address(),
+            ca: root.path().join("mock.pem"),
+        },
+        SdkLaunch::Managed {
+            profile: ManagedProfile::locate(root.path(), "claude"),
+        },
+    ] {
+        let settings = SdkSettings {
+            profile: "claude".into(),
+            models: vec!["claude-test".into()],
+            account_id: if matches!(&launch, SdkLaunch::Offline { .. }) {
+                OFFLINE_ACCOUNT_ID.into()
+            } else {
+                String::new()
+            },
+            bundle_dir: root.path().join("absent-bundle"),
+            launch,
+        };
+        let client = ClaudeAgentSdkClient::new(settings, None);
+        assert_eq!(client.setup_readiness().unwrap_err().reason, reason);
+        assert!(client.resident_launch_host().is_none());
+        assert_eq!(client.list_models(&auth).await.unwrap_err(), refused);
+        assert_eq!(client.send(&auth, &request()).await.unwrap_err(), refused);
+        // An unsupported-tool result could reroute the query. The provider
+        // itself must refuse without trying to start an auxiliary session.
+        let search = HostedWebSearchRequest {
+            model: "claude-test".into(),
+            query: "offline test".into(),
+            max_results: None,
+            reasoning_effort: None,
+            observation: request().observation,
+            usage_sink: None,
+        };
+        assert_eq!(
+            client
+                .hosted_web_search()
+                .unwrap()
+                .search(&auth, &search)
+                .await
+                .unwrap_err(),
+            HostedWebSearchError::Provider(refused.clone())
+        );
+    }
+    assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

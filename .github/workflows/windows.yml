@@ -237,6 +237,7 @@ jobs:
             'windows_claude_slots_and_login_refuse_before_launch',
             'windows_claude_add_is_refused_without_writing_or_losing_api_key_support',
             'windows_claude_rejects_both_setups_without_contacting_the_api',
+            'windows_direct_claude_clients_refuse_before_bundle_slot_or_network',
             'ordinary_tool_turns_reuse_all_previous_wire_input',
             'openai_responses_tool_turns_reuse_all_previous_wire_input',
             'codex_developer_instructions_are_a_stable_input_prefix_across_tool_turns',
