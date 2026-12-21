@@ -5,6 +5,9 @@ use serde_json::json;
 use std::{fs, time::Instant};
 use tools::{Tool, tools::Shell};
 
+#[path = "python_loader.rs"]
+mod loader;
+
 const REPORT: &str = r#"
 import csv, json, os, sys, time
 assert sys.flags.isolated and sys.flags.ignore_environment and sys.flags.no_site
@@ -66,6 +69,9 @@ async fn portable_python_uses_the_pinned_standard_library() {
         }))
         .await
         .unwrap();
+    if result.is_error || !result.content.contains("total 10") {
+        loader::diagnose(&shell, &ledger).await;
+    }
     assert!(
         !result.is_error && result.content.contains("total 10"),
         "{}",

@@ -26,6 +26,24 @@ try {
     $libraries = foreach ($name in $dlls) { Join-Path $fixture $name }
     & "$PSScriptRoot/install-shell-tool.ps1" -Installation $Installation -Name python-test `
         -Program (Join-Path $fixture 'python.exe') -Library $libraries -PythonZip (Join-Path $fixture 'python314.zip')
+    # Only the private CI test installation gets the two controls below.
+    # The second one uses the harness as the entry point. The host never
+    # executes a module from the package.
+    $runtime = Join-Path $fixture 'python314.dll'
+    $library = Join-Path $fixture 'python314.zip'
+    & "$PSScriptRoot/install-shell-tool.ps1" -Installation $Installation -Name python-minimum `
+        -Program (Join-Path $fixture 'python.exe') -Library $runtime -PythonZip $library
+    $probe = Join-Path $fixture 'control'
+    New-Item -ItemType Directory -Path $probe -ErrorAction Stop | Out-Null
+    $control = Join-Path $probe 'python.exe'
+    $harness = Join-Path $Installation 'windows_js.exe'
+    Copy-Item -LiteralPath $harness -Destination $control -ErrorAction Stop
+    & "$PSScriptRoot/install-shell-tool.ps1" -Installation $Installation -Name python-control `
+        -Program $control -Library $libraries -PythonZip $library
+    $manifest = Get-Content -Raw -LiteralPath (Join-Path $Installation 'shell-tools/python-control/tool.json') | ConvertFrom-Json
+    if ($manifest.files[0].sha256 -ne (Get-FileHash -LiteralPath $harness).Hash) {
+        throw 'Mismatched loader control'
+    }
 } finally {
     [IO.Directory]::Delete($fixture, $true)
 }
