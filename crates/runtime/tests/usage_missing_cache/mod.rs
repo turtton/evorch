@@ -213,26 +213,37 @@ async fn usage_reported_then_missing_then_reported_keeps_the_wire_prefix_and_cac
 #[test]
 fn control_comparison_holds_when_artifact_slot_names_change_digits() {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
     const TEST: &str = "usage_missing_cache::usage_reported_then_missing_then_reported_keeps_the_wire_prefix_and_cache";
     for cursor in [9u8, 63] {
         let base = tempfile::tempdir().unwrap();
-        // `<base>/evorch-output-<euid>` is the store layout `tools::output` creates.
-        let euid = std::fs::metadata(base.path()).unwrap().uid();
-        let root = base.path().join(format!("evorch-output-{euid}"));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(root.join(".next"))
-            .unwrap()
-            .write_all(&[cursor])
-            .unwrap();
+        #[cfg(unix)]
+        let mut seed = {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+            // `<base>/evorch-output-<euid>` is the store layout `tools::output` creates.
+            let euid = std::fs::metadata(base.path()).unwrap().uid();
+            let root = base.path().join(format!("evorch-output-{euid}"));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join(".next"))
+                .unwrap()
+        };
+        #[cfg(windows)]
+        let mut seed = {
+            let root = base.path().canonicalize().unwrap().join("evorch-output");
+            windows_security::create_private(&root).unwrap();
+            let parent = windows_security::open_private(&root).unwrap();
+            windows_security::relative::create_private_file(&parent, std::path::Path::new(".next"))
+                .unwrap()
+        };
+        seed.write_all(&[cursor]).unwrap();
+        drop(seed);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .env("EVORCH_OUTPUT_DIR", base.path())

@@ -77,6 +77,18 @@ fn main() {
     assert_eq!(args.len(), 3);
     assert_eq!(&args[..2], ["check", "--prompt"]);
     #[cfg(windows)]
+    if args[2] == "cache-warning-fixture" {
+        let input: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
+        assert_eq!(input["tool_name"], "Write");
+        let file = std::env::current_exe()
+            .unwrap()
+            .with_file_name("diagnostic.txt");
+        std::io::stderr()
+            .write_all(&std::fs::read(file).unwrap())
+            .unwrap();
+        std::process::exit(2);
+    }
+    #[cfg(windows)]
     if args[2] == "runtime-checker" {
         let input: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
         assert_eq!(input["tool_name"], "Write");

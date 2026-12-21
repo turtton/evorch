@@ -20,6 +20,8 @@ on:
       - crates/tools/tests/mcp_stdio.rs
       - crates/tools/tests/mcp_stdio/**
       - crates/mock-openai/tests/responses_prompt_cache.rs
+      - crates/runtime/tests/cache_preservation_e2e.rs
+      - crates/runtime/tests/usage_missing_cache/**
       - crates/evorch/tests/restart_admin.rs
       - crates/evorch/tests/restart_admin/**
       - crates/evorch/tests/*_e2e.rs
@@ -149,6 +151,15 @@ jobs:
           $hostTests = @('--include-ignored', $nativeMcp, 'windows_checks_every_context_selector_and_place_regardless_of_case', 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
           $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
           $runtimeTests = @(
+            'ordinary_tool_turns_reuse_all_previous_wire_input',
+            'openai_responses_tool_turns_reuse_all_previous_wire_input',
+            'codex_developer_instructions_are_a_stable_input_prefix_across_tool_turns',
+            'manual_compaction_can_replace_history_then_warms_a_new_prefix',
+            'usage_reported_then_missing_then_reported_keeps_the_wire_prefix_and_cache',
+            'control_comparison_holds_when_artifact_slot_names_change_digits',
+            'compaction_without_usage_still_replaces_history_then_reuses_the_new_prefix',
+            'saved_image_history_survives_repeated_restore_with_identical_wire_prefix',
+            'external_comment_warning_preserves_wire_prefix_across_following_turns',
             'review_prompt::tests::',
             'bootstrap::auto_review_prompt_tests::',
             'pull_requests::environment::tests::',
@@ -185,10 +196,10 @@ jobs:
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             cargo test --locked --release -p gui --lib -- @gui | Tee-Object -Variable screens
             $guiExit = $LASTEXITCODE
-            cargo test --locked --no-fail-fast -p workbench-host -p runtime -p evorch-offline --lib -- @hostTests @runtimeTests | Tee-Object -Variable services
+            cargo test --locked --no-fail-fast -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @hostTests @runtimeTests | Tee-Object -Variable services
             $lines = @($screens) + @($services)
           } else {
-            cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime -p evorch-offline --lib -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
+            cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
           }
           if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
           if (-not ($lines -match 'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body .* ok')) {
