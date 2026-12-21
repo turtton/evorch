@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{self, File},
-    io::{Read, Write},
+    fs::File,
+    io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{
@@ -26,7 +26,8 @@ use std::{
 };
 #[cfg(unix)]
 use std::{
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
+    io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
 };
 #[cfg(unix)]
@@ -250,10 +251,24 @@ struct Record {
 }
 #[derive(Default)]
 struct State {
+    // Ordinal spellings can refer to distinct directories on a
+    // case-sensitive volume. Never transfer a pending preview or clear
+    // a local denial in a different directory.
+    #[cfg(windows)]
+    directory: OnceLock<(u64, u64)>,
     pending: Vec<McpApprovalPreview>,
     live: Vec<(ApprovalScope, ApprovalFingerprint, Weak<AtomicBool>)>,
     denied: Vec<ApprovalScope>,
 }
+struct LockedLedger<'a> {
+    _lock: File,
+    dir: &'a Path,
+    #[cfg(windows)]
+    pin: windows_security::installation::Directory,
+}
+#[cfg(windows)]
+mod windows;
+
 type SharedState = Arc<Mutex<State>>;
 static STATES: OnceLock<Mutex<HashMap<PathBuf, SharedState>>> = OnceLock::new();
 
@@ -274,6 +289,9 @@ impl ApprovalLedger {
         if !dir.is_absolute() {
             return Err(McpErrorKind::Configuration);
         }
+        #[cfg(windows)]
+        windows_security::installation::local_name(&dir)
+            .map_err(|_| McpErrorKind::Configuration)?;
         let mut states = STATES
             .get_or_init(Mutex::default)
             .lock()
@@ -287,22 +305,21 @@ impl ApprovalLedger {
                         || s.live.iter().any(|(_, _, flag)| flag.strong_count() > 0)
                 })
         });
+        #[cfg(windows)]
+        if let Some((_, state)) = states
+            .iter()
+            .find(|(known, _)| windows_security::installation::same_name(known, &dir).is_ok())
+        {
+            return Ok(Self {
+                dir,
+                state: state.clone(),
+            });
+        }
         let state = states.entry(dir.clone()).or_default().clone();
         Ok(Self { dir, state })
     }
-    #[cfg(windows)]
-    fn locked_file(&self) -> Result<File, McpErrorKind> {
-        let parent = self.dir.parent().ok_or(McpErrorKind::Configuration)?;
-        fs::create_dir_all(parent)
-            .and_then(|_| windows_security::ensure_private(&self.dir))
-            .map_err(|_| McpErrorKind::Unavailable)?;
-        let file = crate::windows::private_file(&self.dir.join(".mcp-approvals.lock"), true)
-            .map_err(|_| McpErrorKind::Unavailable)?;
-        file.lock().map_err(|_| McpErrorKind::Unavailable)?;
-        Ok(file)
-    }
     #[cfg(unix)]
-    fn locked_file(&self) -> Result<File, McpErrorKind> {
+    fn locked_file(&self, _: &State) -> Result<LockedLedger<'_>, McpErrorKind> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder
@@ -331,67 +348,75 @@ impl ApprovalLedger {
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|_| McpErrorKind::Unavailable)?;
         file.lock().map_err(|_| McpErrorKind::Unavailable)?;
-        Ok(file)
+        Ok(LockedLedger {
+            _lock: file,
+            dir: &self.dir,
+        })
     }
+}
+
+impl LockedLedger<'_> {
     fn load(&self) -> Option<Ledger> {
+        self.read().ok().flatten()
+    }
+
+    fn for_update(&self) -> Result<Ledger, McpErrorKind> {
+        // Preserve Unix recovery behavior. On Windows only malformed
+        // private JSON can be repaired by an explicit user action.
+        #[cfg(unix)]
+        return Ok(self.load().unwrap_or_default());
+        #[cfg(windows)]
+        Ok(self.read()?.unwrap_or_default())
+    }
+
+    fn read(&self) -> Result<Option<Ledger>, McpErrorKind> {
         #[cfg(unix)]
         let opened = secure_options().read(true).open(self.dir.join(LEDGER_FILE));
         #[cfg(windows)]
-        let opened = crate::windows::private_file(&self.dir.join(LEDGER_FILE), false);
+        let opened =
+            windows_security::relative::open_source(self.pin.handle(), Path::new(LEDGER_FILE));
         let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Some(Ledger::default());
+                return Ok(Some(Ledger::default()));
             }
-            Err(_) => return None,
+            Err(_) => return Err(McpErrorKind::Unavailable),
         };
+        #[cfg(windows)]
+        windows_security::validate_private_file(&file).map_err(|_| McpErrorKind::Unavailable)?;
         #[cfg(unix)]
-        let metadata = file.metadata().ok()?;
-        #[cfg(unix)]
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-            return None;
+        {
+            let metadata = file.metadata().map_err(|_| McpErrorKind::Unavailable)?;
+            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+                return Err(McpErrorKind::Unavailable);
+            }
         }
         let mut bytes = Vec::new();
         file.take(MAX_LEDGER_BYTES + 1)
             .read_to_end(&mut bytes)
-            .ok()?;
+            .map_err(|_| McpErrorKind::Unavailable)?;
         if bytes.len() as u64 > MAX_LEDGER_BYTES {
-            return None;
+            return Err(McpErrorKind::LimitExceeded);
         }
-        serde_json::from_slice(&bytes).ok()
+        Ok(serde_json::from_slice(&bytes).ok())
     }
     fn save(&self, ledger: &Ledger) -> Result<(), McpErrorKind> {
-        #[cfg(windows)]
-        let mut temp =
-            crate::windows::temporary(&self.dir).map_err(|_| McpErrorKind::Unavailable)?;
-        #[cfg(unix)]
-        let mut temp = NamedTempFile::new_in(&self.dir).map_err(|_| McpErrorKind::Unavailable)?;
-        #[cfg(unix)]
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| McpErrorKind::Unavailable)?;
         let bytes = serde_json::to_vec(ledger).map_err(|_| McpErrorKind::Unavailable)?;
         if bytes.len() as u64 > MAX_LEDGER_BYTES {
             return Err(McpErrorKind::LimitExceeded);
         }
-        temp.write_all(&bytes)
-            .map_err(|_| McpErrorKind::Unavailable)?;
+        self.publish(&bytes).map_err(|_| McpErrorKind::Unavailable)
+    }
+
+    #[cfg(unix)]
+    fn publish(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut temp = NamedTempFile::new_in(self.dir)?;
         temp.as_file()
-            .sync_all()
-            .map_err(|_| McpErrorKind::Unavailable)?;
-        #[cfg(windows)]
-        {
-            crate::windows::publish(temp.path(), &self.dir.join(LEDGER_FILE), true)
-                .map_err(|_| McpErrorKind::Unavailable)
-        }
-        #[cfg(unix)]
-        {
-            temp.persist(self.dir.join(LEDGER_FILE))
-                .map_err(|_| McpErrorKind::Unavailable)?;
-            File::open(&self.dir)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|_| McpErrorKind::Unavailable)
-        }
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.dir.join(LEDGER_FILE))?;
+        File::open(self.dir)?.sync_all()
     }
 }
 #[cfg(unix)]
@@ -441,10 +466,10 @@ impl McpApprovalStore for ApprovalLedger {
         if state.denied.contains(scope) {
             return Err(McpErrorKind::NeedsApproval);
         }
-        let _lock = self
-            .locked_file()
+        let lock = self
+            .locked_file(&state)
             .map_err(|_| McpErrorKind::NeedsApproval)?;
-        let ledger = self.load().ok_or(McpErrorKind::NeedsApproval)?;
+        let ledger = lock.load().ok_or(McpErrorKind::NeedsApproval)?;
         match ledger
             .entries
             .into_iter()
@@ -457,8 +482,8 @@ impl McpApprovalStore for ApprovalLedger {
     }
     fn preview(&self, current: &McpApprovalInspection) -> Result<McpApprovalPreview, McpErrorKind> {
         let mut state = self.state.lock().map_err(|_| McpErrorKind::Unavailable)?;
-        let _lock = self.locked_file()?;
-        let previous = self.load().and_then(|ledger| {
+        let lock = self.locked_file(&state)?;
+        let previous = lock.load().and_then(|ledger| {
             ledger
                 .entries
                 .into_iter()
@@ -505,8 +530,8 @@ impl McpApprovalStore for ApprovalLedger {
         {
             return Err(McpErrorKind::StalePreview);
         }
-        let _lock = self.locked_file()?;
-        let mut ledger = self.load().unwrap_or_default();
+        let lock = self.locked_file(&state)?;
+        let mut ledger = lock.for_update()?;
         let same_grant = !state.denied.contains(&current.scope)
             && ledger.entries.iter().any(|record| {
                 record.scope == current.scope
@@ -524,7 +549,7 @@ impl McpApprovalStore for ApprovalLedger {
             approved_ips: current.approved_ips.clone(),
             revoked: false,
         });
-        self.save(&ledger)?;
+        lock.save(&ledger)?;
         state.denied.retain(|scope| scope != &current.scope);
         if same_grant {
             // Keep only the identical grant, without clearing any revoked flag.
@@ -541,8 +566,8 @@ impl McpApprovalStore for ApprovalLedger {
             state.denied.push(scope.clone());
         }
         invalidate(&mut state, scope);
-        let _lock = self.locked_file()?;
-        let mut ledger = self.load().unwrap_or_default();
+        let lock = self.locked_file(&state)?;
+        let mut ledger = lock.for_update()?;
         ledger.entries.retain(|record| &record.scope != scope);
         ledger.entries.push(Record {
             scope: scope.clone(),
@@ -551,7 +576,7 @@ impl McpApprovalStore for ApprovalLedger {
             approved_ips: vec![],
             revoked: true,
         });
-        self.save(&ledger)?;
+        lock.save(&ledger)?;
         // The durable tombstone now guards new checks; retain process-local
         // denials only if persistence failed above.
         state.denied.retain(|denied| denied != scope);
@@ -562,11 +587,11 @@ impl McpApprovalStore for ApprovalLedger {
         if state.denied.contains(&current.scope) {
             return Err(McpErrorKind::NeedsApproval);
         }
-        let _lock = self.locked_file().map_err(|_| {
+        let lock = self.locked_file(&state).map_err(|_| {
             invalidate_live(&mut state, &current.scope);
             McpErrorKind::NeedsApproval
         })?;
-        let approved = self.load().is_some_and(|ledger| {
+        let approved = lock.load().is_some_and(|ledger| {
             match ledger
                 .entries
                 .iter()

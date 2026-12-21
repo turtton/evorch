@@ -17,6 +17,8 @@ on:
       - crates/tools/tests/support/comment_checker.rs
       - crates/tools/tests/support/lsp_server.rs
       - crates/tools/tests/support/mcp_server.rs
+      - crates/tools/tests/mcp_approval.rs
+      - crates/tools/tests/mcp_approval/**
       - crates/tools/tests/mcp_stdio.rs
       - crates/tools/tests/mcp_stdio/**
       - crates/mock-openai/tests/responses_prompt_cache.rs
@@ -81,7 +83,7 @@ jobs:
       - name: Verify and stage static FFmpeg for the isolated video checks
         shell: pwsh
         run: .\windows\qualify-video.ps1
-      - run: cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio
+      - run: cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval
       - name: Test shell completion, waits and portable output handling
         shell: pwsh
         run: |

@@ -108,6 +108,10 @@ Preview and launch resolve the same canonical paths. A different executable
 path needs fresh approval. Replacing a binary at the same path does not
 change the fingerprint, so protect the installation against other writers.
 Only the existing MCP environment allowlist and explicit settings are passed.
+Keep the approval ledger under the private local NTFS config directory.
+A case or drive-prefix change does not split live revocations. The Core
+refuses to transfer pending approvals to a replacement directory or to
+overwrite a ledger with an unsafe ACL, link or unsupported size.
 
 The optional post-edit comment checker uses the same settings, JSON input,
 warning handling and separate permission check as Linux. Install a standalone

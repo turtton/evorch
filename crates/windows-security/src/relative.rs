@@ -181,13 +181,39 @@ pub fn pin_directory(path: &Path) -> io::Result<Vec<File>> {
 
 /// Keep the verified root and every intermediate directory alive together.
 pub(crate) fn pin_descendants(root: File, path: &Path) -> io::Result<Vec<File>> {
+    pin_with(root, path, open_directory)
+}
+
+/// Create missing private components relative to pinned ancestors. Never
+/// create through a junction, even when several ancestors are missing.
+pub(crate) fn pin_or_create(root: File, path: &Path) -> io::Result<Vec<File>> {
+    pin_with(root, path, |parent, name| {
+        match open_directory(parent, name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match create_private_directory(parent, name) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        open_directory(parent, name)
+                    }
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    })
+}
+
+fn pin_with(
+    root: File,
+    path: &Path,
+    next: impl Fn(&File, &Path) -> io::Result<File>,
+) -> io::Result<Vec<File>> {
     let mut guards = vec![root];
     for part in path.components() {
         let parent = guards.last().ok_or_else(denied)?;
         let Component::Normal(name) = part else {
             return Err(denied());
         };
-        guards.push(open_directory(parent, Path::new(name))?);
+        guards.push(next(parent, Path::new(name))?);
     }
     Ok(guards)
 }

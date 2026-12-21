@@ -125,7 +125,29 @@ pub struct Directory {
 impl Directory {
     pub fn pin(path: &Path) -> io::Result<Self> {
         fixed(path)?;
-        let pins = relative::pin_directory(path)?;
+        Self::from_pins(path, relative::pin_directory(path)?)
+    }
+
+    /// As for pin, with private creation of missing descendants and a
+    /// required user-only ACL on the final directory, including on reuse.
+    pub fn pin_or_create_private(path: &Path) -> io::Result<Self> {
+        fixed(path)?;
+        let root = path.ancestors().last().ok_or_else(denied)?;
+        let volume = relative::open_root(root)?;
+        if !relative::local_ntfs(path, &volume)? {
+            return Err(denied());
+        }
+        let suffix = path.strip_prefix(root).map_err(|_| denied())?;
+        for part in suffix.iter() {
+            relative::check_long_name(part.to_str().ok_or_else(denied)?)?;
+        }
+        let pins = relative::pin_or_create(volume, suffix)?;
+        let directory = Self::from_pins(path, pins)?;
+        relative::verify_private_directory(directory.handle())?;
+        Ok(directory)
+    }
+
+    fn from_pins(path: &Path, pins: Vec<File>) -> io::Result<Self> {
         let directory = pins.last().ok_or_else(denied)?;
         let canonical = path.canonicalize()?;
         same_name(path, &canonical)?;
