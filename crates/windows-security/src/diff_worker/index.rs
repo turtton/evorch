@@ -130,6 +130,7 @@ enum Mode {
     Resolved,
     WithConflicts,
     IndexOnly,
+    SparseIndex,
 }
 
 // Patches and replay require exactly one regular file per tracked path.
@@ -143,8 +144,22 @@ pub(super) fn with_conflicts(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>>
 
 // Listing or looking up staged data never needs to compare a skipped
 // file with a working copy or resolve a gitlink to another repository.
-pub(super) fn inspect(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
-    decode(input, kind, Mode::IndexOnly)
+pub(super) fn inspect(input: &[u8], kind: Kind, compressed: bool) -> io::Result<Vec<Entry>> {
+    decode(
+        input,
+        kind,
+        if compressed {
+            Mode::SparseIndex
+        } else {
+            Mode::IndexOnly
+        },
+    )
+}
+
+impl Entry {
+    pub(super) fn sparse_directory(&self) -> bool {
+        self.mode == 0o040000
+    }
 }
 
 fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
@@ -171,16 +186,20 @@ fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
     }
     let mut entries: Vec<Entry> = Vec::with_capacity(count);
     let mut remaining = 64usize << 20;
+    let inspect = matches!(operation, Mode::IndexOnly | Mode::SparseIndex);
+    let mut has_directories = false;
     for _ in 0..count {
-        // Never follow a symlink or expand a sparse directory.
         let header = take(&mut data, header_size)?;
         let mode = u32::from_be_bytes(header[24..28].try_into().unwrap());
-        if !(matches!(mode, 0o100644 | 0o100755)
-            || (operation == Mode::IndexOnly && mode == 0o160000))
-        {
-            return Err(unsupported());
-        }
         let flags = u16::from_be_bytes([header[id_end], header[id_end + 1]]);
+        match mode {
+            0o100644 | 0o100755 => (),
+            0o160000 if inspect => (),
+            0o040000 if operation == Mode::SparseIndex && flags & 0x4000 != 0 => {
+                has_directories = true;
+            }
+            _ => return Err(unsupported()),
+        }
         let stage = ((flags >> 12) & 3) as u8;
         if flags & 0x8000 != 0 || (operation == Mode::Resolved && stage != 0) {
             return Err(unsupported());
@@ -188,11 +207,7 @@ fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
         // An extended flag word precedes the pathname (or v4 prefix).
         // Permit only CE_SKIP_WORKTREE, never intent-to-add or unknown bits.
         let header_size = if flags & 0x4000 != 0 {
-            if operation != Mode::IndexOnly
-                || version < 3
-                || stage != 0
-                || take(&mut data, 2)? != [0x40, 0]
-            {
+            if !inspect || version < 3 || stage != 0 || take(&mut data, 2)? != [0x40, 0] {
                 return Err(unsupported());
             }
             header_size + 2
@@ -248,16 +263,37 @@ fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
     }
     let mut names = Names::default();
     for group in entries.chunk_by(|a, b| a.path == b.path) {
-        names.insert(&group[0].path)?;
-    }
-    while !data.is_empty() {
-        // Cache tree, resolve undo and index read optimizations only.
-        // In particular no split index, sparse index or fsmonitor state.
-        if !matches!(take(&mut data, 4)?, b"TREE" | b"REUC" | b"EOIE" | b"IEOT") {
-            return Err(unsupported());
+        let first = &group[0];
+        if first.sparse_directory() {
+            // The slash is part of the on-disk name and prefix coding.
+            // Reserve the directory as an opaque leaf until expansion,
+            // so no explicit file may coincide with it or be beneath it.
+            let root = first.path.strip_suffix('/').ok_or_else(unsupported)?;
+            if root.is_empty()
+                || entries
+                    .binary_search_by(|e| e.path.as_str().cmp(root))
+                    .is_ok()
+            {
+                return Err(unsupported());
+            }
+            names.insert(root)?;
+        } else {
+            names.insert(&first.path)?;
         }
+    }
+    let mut sdir = false;
+    while !data.is_empty() {
+        let tag = take(&mut data, 4)?;
         let size = word(&mut data)?;
+        match tag {
+            b"TREE" | b"REUC" | b"EOIE" | b"IEOT" => (),
+            b"sdir" if operation == Mode::SparseIndex && !sdir && size == 0 => sdir = true,
+            _ => return Err(unsupported()),
+        }
         take(&mut data, size as usize)?;
+    }
+    if has_directories && !sdir {
+        return Err(unsupported());
     }
     Ok(entries)
 }
@@ -281,8 +317,59 @@ mod tests {
     }
 
     #[test]
+    fn compressed_roots_need_exact_skip_flags_unambiguous_paths_and_one_empty_marker() {
+        const MARKER: &[u8] = b"sdir\0\0\0\0";
+        let build = |items: &[(&str, u32, u16)], ext: &[u8]| {
+            let mut data = b"DIRC\0\0\0\x03\0\0\0\0".to_vec();
+            data[11] = items.len() as u8;
+            for &(name, mode, flags) in items {
+                let start = data.len();
+                let mut header = [0; 62];
+                header[24..28].copy_from_slice(&mode.to_be_bytes());
+                header[60..].copy_from_slice(&(flags | name.len() as u16).to_be_bytes());
+                data.extend(header);
+                if flags & 0x4000 != 0 {
+                    data.extend([0x40, 0]);
+                }
+                data.extend(name.as_bytes());
+                data.resize(data.len() + 8 - (data.len() - start) % 8, 0);
+            }
+            data.extend(ext);
+            data.extend(checksum(Kind::Sha1, &data).unwrap().as_bytes());
+            data
+        };
+        let dir = ("root/", 0o040000, 0x4000);
+        let read = |bytes: &[u8]| inspect(bytes, Kind::Sha1, true);
+        let data = build(&[dir], MARKER);
+        assert!(read(&data).unwrap()[0].sparse_directory());
+        assert!(inspect(&data, Kind::Sha1, false).is_err());
+        assert!(with_conflicts(&data, Kind::Sha1).is_err());
+        assert!(entries(&data).is_err());
+        for ext in [
+            b"".as_slice(),
+            b"sdir\0\0\0\x01a",
+            b"sdir\0\0\0\0sdir\0\0\0\0",
+        ] {
+            assert!(read(&build(&[dir], ext)).is_err());
+        }
+        for bad in [
+            vec![("root", 0o040000, 0x4000)],
+            vec![("root//", 0o040000, 0x4000)],
+            vec![("root/", 0o100644, 0x4000)],
+            vec![("root/", 0o040000, 0)],
+            vec![("root/", 0o040000, 0x5000)],
+            vec![("root", 0o100644, 0), dir],
+            vec![("ROOT/x", 0o100644, 0), dir],
+            vec![dir, ("root/x", 0o100644, 0)],
+            vec![dir, ("root/sub/", 0o040000, 0x4000)],
+        ] {
+            assert!(read(&build(&bad, MARKER)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn only_index_queries_admit_gitlinks_and_precise_skip_worktree_flags() {
-        let inspect = |data: &[u8]| super::inspect(data, Kind::Sha1);
+        let inspect = |data: &[u8]| super::inspect(data, Kind::Sha1, false);
         let link = fixture("lib", 0o160000, b"");
         assert_eq!(inspect(&link).unwrap()[0].mode, 0o160000);
         assert!(entries(&link).is_err());

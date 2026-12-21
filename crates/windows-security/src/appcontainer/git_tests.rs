@@ -1126,3 +1126,64 @@ fn isolated_full_index_reads_skipped_files_and_lists_opaque_gitlinks() {
         execute("", "ls-files", false);
     }
 }
+
+#[test]
+fn isolated_sparse_directory_queries_expand_only_the_index_trees() {
+    if !requested() {
+        return;
+    }
+    for (format, version) in [("sha1", "3"), ("sha256", "4")] {
+        let f = Fixture::with_format(format);
+        for dir in ["hidden", "other", "sub folder/nested"] {
+            fs::create_dir(f.workspace.join(dir)).unwrap();
+            fs::write(f.workspace.join(dir).join("例.txt"), b"same\n").unwrap();
+        }
+        fs::write(f.workspace.join("sub folder/ok"), b"at root\n").unwrap();
+        fs::write(f.workspace.join("hidden.txt"), b"adjacent\n").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["commit", "-qm", "collapsed"]);
+        f.git(&[
+            "sparse-checkout",
+            "set",
+            "--cone",
+            "--sparse-index",
+            "sub folder",
+        ]);
+        f.git(&["update-index", "--index-version", version]);
+        let collapsed = f.git(&["--no-optional-locks", "ls-files", "--sparse", "--stage"]);
+        assert_eq!(
+            String::from_utf8(collapsed)
+                .unwrap()
+                .lines()
+                .filter(|l| l.starts_with("040000 "))
+                .count(),
+            2
+        );
+        let path = f.workspace.join(".git/index");
+        let before = fs::read(&path).unwrap();
+        for command in [
+            "ls-files",
+            "ls-files --stage",
+            "ls-files --unmerged",
+            "show :hidden/例.txt",
+            "show :other/例.txt",
+        ] {
+            let mut git = vec!["--no-optional-locks"];
+            git.extend(command.split_ascii_whitespace());
+            let expected = f.git(&git);
+            assert_eq!(
+                f.execute(
+                    "",
+                    Invocation::shell(format!("git {command}")).unwrap(),
+                    true
+                ),
+                expected,
+                "{format} {command}"
+            );
+        }
+        f.worker("", None, false);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!f.workspace.join("hidden").exists());
+        assert!(!f.workspace.join("other").exists());
+    }
+}

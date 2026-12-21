@@ -477,9 +477,12 @@ for diagnosis and use a new output directory.
   Read a staged file with `git show :src/main.rs` or `git show :0:./main.rs`.
   During a merge, use `git show :1:src/main.rs` for the common ancestor,
   `:2:` for our side and `:3:` for their side. Missing stages return an error.
-  These index queries also work in a primary sparse checkout created
-  with `--no-sparse-index`. Every tracked path still has an entry, so
+  These index queries also work in a primary sparse checkout.
+  With `--sparse-index` in cone mode, the worker expands the omitted
+  directories in memory using their locally verified index trees.
+  All directories share a limit of 32,768 entries and 32 MiB of path data.
   `git show :path` can read a local blob even if the file is absent.
+  Missing trees and unsupported modes inside a collapsed tree stop the query.
   `ls-files` can report a submodule reference (mode `160000`). It does
   not open the submodule, and `show` refuses to read a reference as a file.
   Run each command alone without pipes or a terminal. The same pinned worker handles these commands

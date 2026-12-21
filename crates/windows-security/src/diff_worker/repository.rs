@@ -20,7 +20,7 @@ pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 
 pub(super) fn layout(git: &Path) -> io::Result<()> {
     common_layout(git)?;
-    worktree_layout(git, false)
+    worktree_layout(git, false).map(|_| ())
 }
 
 fn common_layout(git: &Path) -> io::Result<()> {
@@ -59,28 +59,29 @@ fn common_layout(git: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn worktree_layout(git: &Path, sparse: bool) -> io::Result<()> {
+fn worktree_layout(git: &Path, sparse: bool) -> io::Result<bool> {
     let local = git.join("config.worktree");
     let patterns = git.join("info/sparse-checkout");
     if sparse {
         if !patterns.is_file() {
             return Err(unsupported());
         }
-        config::sparse_worktree(&read(&local, 16 << 10)?)?;
-    } else if local.try_exists()? || patterns.try_exists()? {
+        return config::sparse_worktree(&read(&local, 16 << 10)?);
+    }
+    if local.try_exists()? || patterns.try_exists()? {
         return Err(unsupported());
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) fn validate(git: &Path, purpose: config::Purpose) -> io::Result<Settings> {
     common_layout(git)?;
     let config = git.join("config");
-    let settings = if config.try_exists()? {
+    let mut settings = if config.try_exists()? {
         Settings::parse(&read(&config, 1024 * 1024)?, purpose)?
     } else {
         Settings::default()
     };
-    worktree_layout(git, settings.worktree_config)?;
+    settings.sparse_index = worktree_layout(git, settings.worktree_config)?;
     Ok(settings)
 }

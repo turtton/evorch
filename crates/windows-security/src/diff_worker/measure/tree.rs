@@ -10,9 +10,66 @@ pub(super) fn flatten(
     start: ObjectId,
     budget: &mut Budget,
 ) -> io::Result<Base> {
-    let mut pending = vec![(String::new(), start, 0)];
-    let mut remaining = Budget(MAX_ENTRIES);
-    let mut path_bytes = Budget(32 << 20);
+    flatten_roots(
+        store,
+        vec![(String::new(), start, 0)],
+        budget,
+        Budget(MAX_ENTRIES),
+        Budget(32 << 20),
+    )
+}
+
+// Expand only the trees actually named by the verified index. Never
+// consult HEAD or the worktree. Charge a repeated tree at every prefix.
+pub(in crate::diff_worker) fn expand_index(
+    store: &gix_odb::Handle,
+    entries: Vec<index::Entry>,
+) -> io::Result<Vec<index::Entry>> {
+    expand_with_limits(store, entries, Budget(MAX_ENTRIES), Budget(32 << 20))
+}
+
+pub(super) fn expand_with_limits(
+    store: &gix_odb::Handle,
+    mut entries: Vec<index::Entry>,
+    mut remaining: Budget,
+    mut paths: Budget,
+) -> io::Result<Vec<index::Entry>> {
+    let mut roots = Vec::new();
+    remaining.consume(entries.len())?;
+    for entry in &entries {
+        paths.consume(entry.path.len())?;
+        if entry.sparse_directory() {
+            let depth = entry.path.matches('/').count();
+            roots.push((entry.path.clone(), entry.id, depth));
+        }
+    }
+    let expanded = flatten_roots(store, roots, &mut Budget(512 << 20), remaining, paths)?;
+    entries.retain(|e| !e.sparse_directory());
+    entries.extend(expanded.into_iter().map(|(path, (mode, id))| index::Entry {
+        path,
+        mode,
+        id,
+        stage: 0,
+    }));
+    entries.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+    let mut names = index::Names::default();
+    for group in entries.chunk_by(|a, b| a.path == b.path) {
+        let first = &group[0];
+        if group.len() > 1 && first.stage == 0 {
+            return Err(unsupported());
+        }
+        names.insert(&first.path)?;
+    }
+    Ok(entries)
+}
+
+fn flatten_roots(
+    store: &gix_odb::Handle,
+    mut pending: Vec<(String, ObjectId, usize)>,
+    budget: &mut Budget,
+    mut remaining: Budget,
+    mut path_bytes: Budget,
+) -> io::Result<Base> {
     let mut base = Base::new();
     let mut buf = Vec::new();
     while let Some((prefix, id, depth)) = pending.pop() {

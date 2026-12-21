@@ -12,6 +12,7 @@ use crate::measurement::{Baseline, Measurement, ORIGIN_DIR};
 use gix_hash::Kind;
 use patch::Version;
 use std::collections::BTreeMap;
+pub(super) use tree::expand_index;
 
 const MAX_ENTRIES: usize = 32_768;
 const MAX_DEPTH: usize = 64;

@@ -1089,3 +1089,33 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
         assert!(status().is_ok());
     }
 }
+
+#[test]
+fn repeated_sparse_trees_share_one_traversal_and_path_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    git(&root, &["init", "--template=", "--object-format=sha1"], &[]);
+    fs::write(root.join("a"), "line\n").unwrap();
+    git(&root, &["add", "a"], &[]);
+    let object = |args: &[&str]| ObjectId::from_hex(git(&root, args, &[]).as_bytes()).unwrap();
+    let id = object(&["write-tree"]);
+    let blob = object(&["rev-parse", ":a"]);
+    let store = objects(&root.join(".git"), Kind::Sha1).unwrap();
+    let dir = |path: String, id| index::Entry {
+        path,
+        mode: 0o040000,
+        id,
+        stage: 0,
+    };
+    let paths = |n: usize| (0..n).map(|i| dir(format!("d{i:05}/"), id)).collect();
+    assert_eq!(expand_index(&store, paths(2)).unwrap().len(), 2);
+    // Two 7-byte directory names and two 8-byte file names. Reusing
+    // a tree cannot reset either limit, even with a different prefix.
+    let expand =
+        |items, bytes| tree::expand_with_limits(&store, paths(2), Budget(items), Budget(bytes));
+    assert_eq!(expand(4, 30).unwrap().len(), 2);
+    assert!(expand(3, 30).is_err());
+    assert!(expand(4, 29).is_err());
+    assert!(expand_index(&store, vec![dir("x/".repeat(MAX_DEPTH), id)]).is_err());
+    assert!(expand_index(&store, vec![dir("file/".into(), blob)]).is_err());
+}

@@ -13,6 +13,7 @@ pub(super) enum Purpose {
 #[derive(Debug, PartialEq)]
 pub(super) struct Settings {
     pub worktree_config: bool,
+    pub sparse_index: bool,
     pub format: Kind,
     pub autocrlf: bool,
     pub quote_path: bool,
@@ -25,6 +26,7 @@ impl Default for Settings {
         // Git for Windows installer defaults for a local NTFS worktree.
         Self {
             worktree_config: false,
+            sparse_index: false,
             format: Kind::Sha1,
             autocrlf: true,
             quote_path: true,
@@ -176,13 +178,13 @@ impl Settings {
     }
 }
 
-// The full index names every path. Only accept the worktree-specific
-// settings written by Git for sparse checkout without sparse directories.
-// Ignore the selection patterns themselves. They never supply input paths.
-pub(super) fn sparse_worktree(input: &[u8]) -> io::Result<()> {
+// Accept only the local settings Git writes for sparse checkout. The
+// selection patterns never supply input paths. A compressed index also
+// needs explicit cone mode and index.sparse.
+pub(super) fn sparse_worktree(input: &[u8]) -> io::Result<bool> {
     let text = std::str::from_utf8(input).map_err(|_| unsupported())?;
     let mut section = "";
-    let (mut enabled, mut cone, mut sparse) = (false, false, false);
+    let (mut enabled, mut cone, mut sparse) = (false, None, None);
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with(['#', ';']) {
@@ -197,16 +199,17 @@ pub(super) fn sparse_worktree(input: &[u8]) -> io::Result<()> {
             let value = boolean(&value.trim().to_ascii_lowercase())?;
             match (section, key.trim().to_ascii_lowercase().as_str()) {
                 ("core", "sparsecheckout") if !enabled && value => enabled = true,
-                ("core", "sparsecheckoutcone") if !cone => cone = true,
-                ("index", "sparse") if !sparse && !value => sparse = true,
+                ("core", "sparsecheckoutcone") if cone.is_none() => cone = Some(value),
+                ("index", "sparse") if sparse.is_none() => sparse = Some(value),
                 _ => return Err(unsupported()),
             }
         }
     }
-    if !enabled {
+    let compressed = sparse.unwrap_or_default();
+    if !enabled || (compressed && cone != Some(true)) {
         return Err(unsupported());
     }
-    Ok(())
+    Ok(compressed)
 }
 
 #[cfg(test)]
@@ -239,6 +242,7 @@ mod tests {
             settings,
             Settings {
                 worktree_config: false,
+                sparse_index: false,
                 format: Kind::Sha1,
                 autocrlf: false,
                 quote_path: false,
@@ -250,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn per_worktree_settings_are_only_for_full_sparse_checkout_inspection() {
+    fn per_worktree_sparse_settings_require_consistent_mode_and_explicit_opt_in() {
         let opt_in = "[core]\nrepositoryformatversion=0\n[extensions]\nworktreeConfig=true\n";
         let inspect = |text: &str| Settings::parse(text.as_bytes(), Purpose::IndexOnly);
         let sha1 = inspect(opt_in).unwrap();
@@ -268,7 +272,16 @@ mod tests {
         }
         let settings =
             "[core]\r\nsparseCheckout=true\r\nsparseCheckoutCone=false\r\n[index]\nsparse=false\n";
-        sparse_worktree(settings.as_bytes()).unwrap();
+        assert!(!sparse_worktree(settings.as_bytes()).unwrap());
+        let compressed = settings.replace("false", "true");
+        assert!(sparse_worktree(compressed.as_bytes()).unwrap());
+        for input in [
+            settings.replace("sparse=false", "sparse=true"),
+            compressed.replace("sparseCheckoutCone=true", ""),
+            compressed.replace("sparseCheckout=true", "sparseCheckout=false"),
+        ] {
+            assert!(sparse_worktree(input.as_bytes()).is_err());
+        }
         assert!(sparse_worktree(b"[index]\nsparse=false\n").is_err());
         for extra in [
             "[include]\npath=elsewhere",

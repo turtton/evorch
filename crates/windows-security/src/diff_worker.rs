@@ -211,7 +211,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let entries = if index.try_exists()? {
         let bytes = read(&index, 64 << 20)?;
         match operation {
-            Query::Index(..) => index::inspect(&bytes, settings.format)?,
+            Query::Index(..) => index::inspect(&bytes, settings.format, settings.sparse_index)?,
             Query::Status(..)
             | Query::Diff(
                 Source::Worktree | Source::Index { .. },
@@ -222,6 +222,15 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         }
     } else {
         Vec::new()
+    };
+    let mut sparse_store = None;
+    let entries = if settings.sparse_index && entries.iter().any(index::Entry::sparse_directory) {
+        let store = objects(&git, settings.format)?;
+        let logical = measure::expand_index(&store, entries)?;
+        sparse_store = Some(store);
+        logical
+    } else {
+        entries
     };
     coverage.check(entries.iter().map(|entry| entry.path.as_str()))?;
     let mut patch = patch::Patch::default();
@@ -250,7 +259,10 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
             if !matches!(entry.mode, 0o100644 | 0o100755) {
                 return Err(unsupported());
             }
-            let store = objects(&git, settings.format)?;
+            let store = match sparse_store {
+                Some(store) => store,
+                None => objects(&git, settings.format)?,
+            };
             let mut buf = Vec::new();
             return Ok(original(&store, entry.id, &mut buf)?.to_vec());
         }
