@@ -112,7 +112,7 @@ async fn each_planner_registers_and_releases_only_its_own_scratch() {
     assert_ne!(dirs[0], dirs[1]);
     for (run, dir) in planners.iter().zip(&dirs) {
         assert_eq!(
-            dir.file_name().unwrap().to_string_lossy(),
+            sandbox::ScratchRoot::name_of_entry(&dir.file_name().unwrap().to_string_lossy()),
             format!("r.{run}")
         );
         assert_eq!(dir.parent(), scratch.thread_dir("thread-p").parent());

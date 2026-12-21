@@ -90,15 +90,48 @@ impl SeatbeltProfile {
     /// The profile a launch uses: the regions of [`Self::compile`] with the
     /// execution, process and device rules every launched process needs.
     pub fn compile_launch(snapshot: &BoundarySnapshot) -> Result<Self, SandboxError> {
+        Self::compile_launch_protecting(snapshot, &[])
+    }
+
+    /// [`Self::compile_launch`], with writes denied to each of the absolute
+    /// `protected` paths themselves (not to what is below them), after every
+    /// region, so no region gives them back. The private HOME's links and their
+    /// parents are protected this way.
+    pub fn compile_launch_protecting(
+        snapshot: &BoundarySnapshot,
+        protected: &[PathBuf],
+    ) -> Result<Self, SandboxError> {
         let regions = Self::compile(snapshot)?;
-        let body = &regions.source[HEADER.len()..];
+        let mut params = Params {
+            names: regions
+                .params
+                .iter()
+                .map(|(name, path)| (path.clone(), name.clone()))
+                .collect(),
+            list: regions.params,
+        };
+        let mut body = regions.source[HEADER.len()..].to_owned();
+        for path in protected {
+            if !path.is_absolute() {
+                return Err(SandboxError::InvalidSpec {
+                    detail: format!(
+                        "a protected sandbox path is not absolute: {}",
+                        path.display()
+                    ),
+                });
+            }
+            let name = params.name(path);
+            body.push_str(&format!(
+                "(deny file-write* (literal (param \"{name}\")))\n"
+            ));
+        }
         Ok(Self {
             source: format!(
                 "{HEADER}{}{body}{}",
                 super::base::BEFORE_REGIONS,
                 super::base::AFTER_REGIONS
             ),
-            params: regions.params,
+            params: params.list,
         })
     }
 

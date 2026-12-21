@@ -27,6 +27,14 @@ pub(super) const BEFORE_REGIONS: &str = concat!(
     "(allow file-read-metadata (literal \"/etc\") (literal \"/tmp\") (literal \"/var\"))\n",
     // `/bin/sh` reads this link to choose the shell it runs.
     "(allow file-read* (literal \"/private/var/select/sh\"))\n",
+    // `xcode-select` and `xcrun` (behind `/usr/bin/cc`, `git` and the other
+    // shims) read this link when a developer directory was selected with
+    // `xcode-select -s`. Its target is a system region (ADR 0052, "The profile", item 3).
+    "(allow file-read* (literal \"/private/var/select/developer_dir\"))\n",
+    // An Xcode bundle's tools refuse to run until they read the accepted
+    // license version from this system preference (Xcode's machine-wide
+    // settings; no user data).
+    "(allow file-read* (literal \"/Library/Preferences/com.apple.dt.Xcode.plist\"))\n",
     // CPU, memory and OS identification that libc (`sysconf`, `uname`) and
     // language runtimes read. Not `kern.proc.*`, the process table.
     "(allow sysctl-read\n",

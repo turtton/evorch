@@ -109,7 +109,6 @@ struct World {
     allowed: PathBuf,
     /// The scratch of another run of the same thread.
     rival: PathBuf,
-    base: PathBuf,
     scratch: Arc<ThreadScratch>,
 }
 
@@ -128,14 +127,13 @@ impl World {
         let rival = base.join("r.run-other");
         support::private_dir(&rival);
         std::fs::write(rival.join("keep.txt"), "rival").unwrap();
-        let scratch = Arc::new(ThreadScratch::at(base.clone()));
+        let scratch = Arc::new(ThreadScratch::at(base));
         Self {
             _temps: vec![repo_temp, outside_temp, allowed_temp, scratch_temp],
             repo,
             outside,
             allowed,
             rival,
-            base,
             scratch,
         }
     }
@@ -228,7 +226,7 @@ async fn a_delegated_planner_prototypes_in_its_scratch_and_cannot_leave_the_sand
     let secret = world.outside.join("secret.txt");
     let inside = world.repo.join("inside.txt");
     // run-1 is the parent chat, run-2 the Planner: its directory is `r.run-2`.
-    let own = world.base.join("r.run-2");
+    let own = world.scratch.run_dir(runtime::RunId::new(2));
     let note = own.join("note.txt");
     let shared = world.scratch.thread_dir("thread-a");
     let factory = Arc::new(RecordingFactory::default());
@@ -589,7 +587,7 @@ fn js_started(events: &[event_bus::Event], name: &str) -> usize {
 #[tokio::test]
 async fn a_delegated_planners_run_js_stays_in_its_scratch_and_cannot_escalate() {
     let world = World::new();
-    let own = world.base.join("r.run-2");
+    let own = world.scratch.run_dir(runtime::RunId::new(2));
     let shared = world.scratch.thread_dir("thread-a");
     let host_marker = world.outside.join("host-marker");
     let escalation =

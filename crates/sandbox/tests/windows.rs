@@ -123,16 +123,42 @@ async fn planned_shell_keeps_the_ready_gate_and_its_original_ledger() {
     );
 }
 
+// Given a missing parent, every named operation rejects a Windows alias before
+// it can create the parent, open a device or detach a different directory.
+#[test]
+fn scratch_rejects_windows_aliases_before_accessing_the_parent() {
+    use std::io::ErrorKind::InvalidInput;
+    let temp = tempfile::tempdir().unwrap();
+    let root = ScratchRoot::at(temp.path().join("scratch"));
+    for name in ["NUL.txt", "com1.log", "trailing."] {
+        assert_eq!(root.dir(name).unwrap_err().kind(), InvalidInput);
+        assert_eq!(root.prepare(name).unwrap_err().kind(), InvalidInput);
+        assert_eq!(root.exists(name).unwrap_err().kind(), InvalidInput);
+        assert_eq!(
+            root.discard_deferred(name).unwrap_err().kind(),
+            InvalidInput
+        );
+        let error = root.remove_bounded(name, 1).unwrap_err();
+        assert_eq!(error.source.kind(), InvalidInput);
+        assert_eq!(error.removed_entries, 0);
+        assert!(!root.parent().try_exists().unwrap());
+    }
+}
+
 #[test]
 fn private_scopes_retain_files_and_refuse_aliases() {
     let temp = tempfile::tempdir().unwrap();
     let root = ScratchRoot::at(temp.path().join("scratch"));
-    assert!(root.prepare("NUL.txt").is_err());
-    assert!(root.prepare("trailing.").is_err());
+    assert!(!root.exists("thread").unwrap());
     let dir = root.prepare("thread").unwrap();
+    assert!(root.exists("thread").unwrap());
     std::fs::write(dir.join("output"), b"hello").unwrap();
-    assert!(!root.remove_bounded("thread", 1).unwrap().complete);
+    let first = root.remove_bounded("thread", 1).unwrap();
+    assert_eq!(first.removed_entries, 1);
+    assert!(!first.complete);
+    assert!(root.exists("thread").unwrap());
     assert!(root.remove_bounded("thread", 8).unwrap().complete);
+    assert!(!root.exists("thread").unwrap());
     let attachments = AttachmentRoot::at(temp.path().join("attachments"));
     let lock = attachments.lock_thread("t").unwrap();
     assert!(attachments.try_lock_thread("t").is_err());

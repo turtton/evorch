@@ -12,6 +12,8 @@ mod system;
 #[cfg(unix)]
 pub(crate) use mounts::BoundaryMount;
 pub(crate) use mounts::MountPlan;
+#[cfg(target_os = "macos")]
+pub(crate) use mounts::SANDBOX_HOME;
 pub(crate) use snapshot::resolve_root;
 pub use snapshot::{BoundarySnapshot, SnapshotRegion};
 pub(crate) use system::{SYSTEM_ROOTS_ARE_FIXED, platform_system_regions};
