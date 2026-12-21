@@ -7,10 +7,13 @@ for a project that requires automated command execution.
 
 ## Run
 
-Extract the Windows workflow artifact. In PowerShell, change into its
+Extract the Windows workflow artifact into a fresh directory.
+In PowerShell, change into its
 `target\debug` directory (or `target\release` for a manual build).
 Keep the six executables and the complete `search` folder together in a
-directory writable only by trusted users.
+directory writable only by trusted users. Keep `shell-tools/lua` beside them
+to use Lua scripts in the isolated shell. You can remove that folder
+if you don't need Lua.
 
 ```powershell
 .\evorch-gui.exe
@@ -210,7 +213,14 @@ GitHub releases using curl.exe. The version and SHA-256 digests of the
 archives and executables come from crates/windows-security/search-tools.txt.
 Keep the bundled executables unchanged and retain their license files.
 
-The optional `-TestWorker` check also downloads the official x64 CPython
+The optional `-TestWorker` check downloads Lua 5.4.8 sources from lua.org,
+checks the archive digest and builds a standalone interpreter with MSVC.
+The desktop workflow packages the tested program and its manifest.
+To create the same layout from source, add `-PackageDirectory C:\Builds\evorch-new`
+to the `build.ps1 -TestWorker` command. Choose a directory that does not
+exist. This leaves locally registered tools in your build directory alone.
+
+The check also downloads the official x64 CPython
 3.14.11 embeddable test package from python.org and verifies its SHA-256.
 The isolated shell runs two processes connected by an ordinary pipe.
 The test installation is removed afterward. Python is not bundled.
@@ -624,14 +634,14 @@ for diagnosis and use a new output directory.
   PowerShell 7 to register a fresh alias in the directory containing Core.
 
   ```powershell
-  .\windows\install-shell-tool.ps1 -Installation .\target\debug -Name lua -Program C:\Tools\lua.exe
+  .\windows\install-shell-tool.ps1 -Installation .\target\debug -Name mylua -Program C:\Tools\lua.exe
   ```
 
-  Then run `argv ["@lua","script.lua","an argument"]` with the desired
+  Then run `argv ["@mylua","script.lua","an argument"]` with the desired
   project `cwd`. For an interpreter that needs a matching DLL, also
   pass `-Library C:\Tools\lua54.dll` during registration. The installer
   copies the specified local files without running them. It records their
-  SHA-256 hashes in `shell-tools\lua\tool.json`. To replace a registered
+  SHA-256 hashes in `shell-tools\mylua\tool.json`. To replace a registered
   tool, use a new alias or move the old directory out first. Keep this
   directory outside your projects, thread attachments and scratch.
   The installer accepts one EXE and up to 31 DLLs totaling at most 256 MiB.
@@ -643,9 +653,8 @@ for diagnosis and use a new output directory.
   and network restrictions apply. Neither the host PATH nor the tool's
   original folder is available inside the job. A tool that expects a full
   desktop installation, a terminal or auxiliary data files may fail.
-* A standalone Lua 5.4.8 executable built with the static MSVC runtime
-  passed the Windows isolation tests. After registering it as `lua`,
-  save this example as `report.lua` next to `rows.csv`.
+* The desktop artifact includes Lua 5.4.8 under `@lua`.
+  No separate installation is needed. Save this example as `report.lua` next to `rows.csv`.
 
   ```lua
   local rows = (arg[1] == "file") and io.lines("rows.csv") or io.lines()

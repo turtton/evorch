@@ -397,7 +397,9 @@ jobs:
         shell: pwsh
         run: |
           ./windows/test-build-images.ps1
-          ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery -BuildWorkbenchTests
+          $package = Join-Path $env:RUNNER_TEMP "evorch-desktop-$([guid]::NewGuid())"
+          ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery -BuildWorkbenchTests -PackageDirectory $package
+          "package=$package" >> $env:GITHUB_OUTPUT
       - name: Exercise the native workbench, CLI and resident Core
         if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
         timeout-minutes: 4
@@ -463,11 +465,4 @@ jobs:
           name: evorch-windows-x64-${{ env.PROFILE }}
           if-no-files-found: error
           retention-days: 7
-          path: |
-            target/${{ env.PROFILE }}/evorch*.exe
-            target/${{ env.PROFILE }}/search/*
-            windows/README.md
-            windows/install-shell-tool.ps1
-            LICENSE-*
-            NOTICE
-            THIRD_PARTY_NOTICES.md
+          path: ${{ steps.desktop.outputs.package }}

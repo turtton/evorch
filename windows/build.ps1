@@ -1,8 +1,11 @@
 #Requires -Version 7.0
 # Build the two workers first. Hash the actual executables after signing, if any.
-param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff, [switch]$TestRecovery, [switch]$BuildWorkbenchTests)
+param([switch]$Release, [switch]$TestWorker, [switch]$TestHandoff, [switch]$TestRecovery, [switch]$BuildWorkbenchTests,
+      [ValidateNotNullOrEmpty()][string]$PackageDirectory)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/build-images.ps1"
+. "$PSScriptRoot/package.ps1"
+if ($PackageDirectory -and !$TestWorker) { throw 'Packaging requires the installed worker tests' }
 $flags = @('--locked', '--target-dir', 'target')
 $profileName = 'debug'
 if ($Release) { $flags += '--release'; $profileName = 'release' }
@@ -85,6 +88,7 @@ if ($TestWorker -or $TestRecovery -or $BuildWorkbenchTests) {
                     try {
                         & "$PSHOME/pwsh.exe" -NoProfile -NonInteractive -File "$PSScriptRoot/qualify-$language.ps1" -Installation $install.FullName
                         if ($LASTEXITCODE) { throw "Could not prepare the $language fixture" }
+                        if ($language -eq 'lua') { $luaIdentity = Get-EvorchLuaIdentity $install.FullName }
                     } catch {
                         $failures += $_.Exception.Message
                         Write-Warning $_.Exception.Message
@@ -162,6 +166,10 @@ if ($TestWorker -or $TestRecovery -or $BuildWorkbenchTests) {
                     Write-Warning $_.Exception.Message
                 }
             }
+        }
+        if ($PackageDirectory -and !$failures.Count) {
+            Export-EvorchDesktop -PackageDirectory $PackageDirectory -ProfileName $profileName -Names ($workers + $desktop) `
+                -Installation $install.FullName -LuaIdentity $luaIdentity
         }
     } finally {
         $env:EVORCH_TEST_DESKTOP = $previousDesktop

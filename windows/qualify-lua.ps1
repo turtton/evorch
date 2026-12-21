@@ -1,6 +1,7 @@
 #Requires -Version 7.0
-# Test-only source build. Run in a separate PowerShell process so the
-# developer shell cannot change the environment of Core or the test runner.
+# Build the interpreter tested and packaged by the desktop workflow.
+# Use a separate PowerShell process to keep the developer shell out
+# of the environment of Core and the test runner.
 param([Parameter(Mandatory)][string]$Installation)
 $ErrorActionPreference = 'Stop'
 $fixture = Join-Path $Installation ("lua-fixture-" + [guid]::NewGuid().ToString('N'))
@@ -43,8 +44,8 @@ try {
         Pop-Location
     }
     Write-Host "Lua test image took $($timer.ElapsedMilliseconds) ms"
-    # Only the isolated test launches this executable.
-    & "$PSScriptRoot/install-shell-tool.ps1" -Installation $Installation -Name lua-test -Program $image
+    # Never execute the interpreter on the build host outside isolation.
+    & "$PSScriptRoot/install-shell-tool.ps1" -Installation $Installation -Name lua -Program $image
 } finally {
     [IO.Directory]::Delete($fixture, $true)
 }

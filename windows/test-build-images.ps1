@@ -2,6 +2,7 @@
 # Inert images only. Exercise the same publisher as the real desktop build.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/build-images.ps1"
+. "$PSScriptRoot/package.ps1"
 $dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "evorch build-$([guid]::NewGuid())")
 $previous = $env:EVORCH_WINDOWS_JS_SHA256
 function Confirm-Refusal([scriptblock] $Action, [string] $Expected) {
@@ -82,7 +83,54 @@ try {
     $record.executable = $gui
     $record.manifest_path = (Get-Item -LiteralPath 'crates/tools/Cargo.toml').FullName
     Confirm-Refusal { Get-EvorchLibraryTest @harness -Artifacts $record } 'single library'
-    Write-Host 'Standalone image and stale output controls passed'
+    # The package must contain only the tested files even when the source
+    # folders also contain user registrations or unrelated build outputs.
+    $source = Join-Path $dir.FullName 'source'
+    $install = Join-Path $dir.FullName 'private'
+    $package = Join-Path $dir.FullName 'new package'
+    $alias = Join-Path $install 'shell-tools/lua'
+    [IO.Directory]::CreateDirectory($install) | Out-Null
+    $lua = Join-Path $dir.FullName 'lua.exe'
+    [IO.File]::WriteAllText($lua, 'inert Lua')
+    & "$PSScriptRoot/install-shell-tool.ps1" -Installation $install -Name lua -Program $lua
+    $identity = Get-EvorchLuaIdentity $install
+    $extra = Join-Path $alias 'extra.dll'
+    [IO.File]::WriteAllText($extra, 'fixture')
+    Confirm-Refusal { Get-EvorchLuaIdentity $install } 'Unexpected Lua'
+    [IO.File]::Delete($extra)
+    $inputFiles = @(
+        'windows/README.md', 'windows/install-shell-tool.ps1'
+        'NOTICE', 'LICENSE-APACHE', 'LICENSE-MIT', 'THIRD_PARTY_NOTICES.md'
+        'target/debug/evorch.exe', 'target/debug/evorch-fixture.exe', 'target/debug/shell-tools/lua/tool.json'
+        foreach ($item in 'rg.exe', 'rg-COPYING', 'rg-LICENSE-MIT', 'rg-UNLICENSE',
+                          'fd.exe', 'fd-LICENSE-MIT', 'fd-LICENSE-APACHE', 'ignored.txt') {
+            "target/debug/search/$item"
+        }
+    )
+    foreach ($name in $inputFiles) {
+        $path = Join-Path $source $name
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path)) | Out-Null
+        [IO.File]::WriteAllText($path, 'fixture')
+    }
+    $params = @{ ProfileName = 'debug'; Names = @('evorch'); Installation = $install; LuaIdentity = $identity }
+    Push-Location -LiteralPath $source
+    try {
+        Export-EvorchDesktop @params -PackageDirectory $package
+        $files = @(Get-ChildItem -LiteralPath $package -File -Recurse -Force)
+        if ($files.Count -ne 16 -or $files.Name -contains 'evorch-fixture.exe' -or $files.Name -contains 'ignored.txt' -or
+            (Get-EvorchLuaIdentity (Join-Path $package 'target/debug')) -cne $identity -or
+            [IO.File]::ReadAllText((Join-Path $source 'target/debug/shell-tools/lua/tool.json')) -cne 'fixture') {
+            throw 'Unexpected desktop package'
+        }
+        Confirm-Refusal { Export-EvorchDesktop @params -PackageDirectory $package } 'exist'
+        [IO.File]::AppendAllText((Join-Path $alias 'tool.json'), ' ')
+        Confirm-Refusal { Export-EvorchDesktop @params -PackageDirectory "$package-2" } 'changed during'
+        [IO.File]::AppendAllText((Join-Path $alias 'lua.exe'), 'changed')
+        Confirm-Refusal { Get-EvorchLuaIdentity $install } 'Mismatched Lua'
+    } finally {
+        Pop-Location
+    }
+    Write-Host 'Standalone image, package and stale output controls passed'
 } finally {
     $env:EVORCH_WINDOWS_JS_SHA256 = $previous
     Remove-Item -LiteralPath $dir.FullName -Force -Recurse

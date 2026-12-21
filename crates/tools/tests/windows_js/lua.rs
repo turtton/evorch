@@ -48,7 +48,7 @@ async fn standalone_lua_reads_a_project_script_and_piped_data_in_isolation() {
     let start = Instant::now();
     for (input, prefix) in [("file", ""), ("pipe", "type rows.csv | ")] {
         let args = json!([
-            "@lua-test",
+            "@lua",
             "report.lua",
             input,
             "a|b & c",
