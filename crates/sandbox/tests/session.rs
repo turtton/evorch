@@ -8,8 +8,11 @@ use std::{
     time::Duration,
 };
 
+#[path = "../shared-test-support/platform.rs"]
+mod platform;
+
 use sandbox::owned::OwnedSession;
-use sandbox::{BwrapSandbox, CommandSpec, DirectSandbox, Sandbox, SandboxConfig, SandboxError};
+use sandbox::{CommandSpec, DirectSandbox, Sandbox, SandboxError};
 
 fn spec(program: &str, args: &[&str]) -> CommandSpec {
     CommandSpec {
@@ -118,14 +121,11 @@ fn returns_io_error_when_executable_is_missing() {
     );
 }
 
-#[ignore = "bwrap 実行環境が必要"]
+#[ignore = "needs the platform sandbox backend"]
 #[test]
-fn echoes_when_cat_runs_inside_bwrap() {
-    // Given: the same detected bwrap and workspace fixture as existing isolation tests.
-    let workspace =
-        tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
-            .expect("workspace");
-    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
-        .expect("bwrap required");
-    round_trip(&sandbox, spec("cat", &[]));
+fn echoes_when_cat_runs_inside_the_platform_sandbox() {
+    // Given: the platform sandbox and workspace fixture of the shared isolation suite.
+    let workspace = platform::Workspace::new();
+    let sandbox = platform::detect_at(workspace.path());
+    round_trip(sandbox.as_ref(), spec("cat", &[]));
 }

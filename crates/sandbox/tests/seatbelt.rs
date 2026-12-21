@@ -761,38 +761,6 @@ fn a_sandboxed_target_status_reaches_the_owner() {
     }
 }
 
-// Given: an owner holding a file opened without close-on-exec and one end of a connected socket
-// pair / When: a sandboxed target checks those descriptor numbers / Then: neither reaches it, while
-// its standard input (the positive control) does.
-#[test]
-#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
-fn inheritable_descriptors_do_not_reach_a_sandboxed_target() {
-    use std::os::fd::IntoRawFd as _;
-    let fixture = Fixture::new();
-    let workspace = fixture.dir("w");
-    let sandbox = detect(fixture.boundary(&workspace));
-    let file = fs::File::open(workspace.join("f")).unwrap().into_raw_fd();
-    let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    let socket = socket.into_raw_fd();
-    for fd in [file, socket] {
-        // SAFETY: clears close-on-exec on descriptors this test owns.
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
-    }
-    let script = r#"for fd; do if (exec 9<&"$fd") 2>/dev/null; then echo "$fd"; fi; done"#;
-    let args = [0, file, socket].map(|fd| fd.to_string());
-    let output = OwnedSession::spawn(&mut sandboxed_shell(&sandbox, script, &args))
-        .unwrap()
-        .output(None)
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
-    // SAFETY: closes the descriptors this test opened.
-    unsafe {
-        libc::close(file);
-        libc::close(socket);
-    }
-}
-
 // Given: a sandboxed target with a descendant in its group, and an unrelated process of the same
 // owner / When: the owner cancels the run / Then: the target and its descendant are gone and the
 // unrelated process keeps running.

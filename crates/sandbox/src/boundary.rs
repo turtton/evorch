@@ -608,6 +608,29 @@ mod tests {
         }
     }
 
+    // Given: a read-only system prefix whose excluded directory does not exist yet / When: the
+    // snapshot is taken and the directory appears afterwards / Then: the exclusion is still in the
+    // snapshot, so the new directory is not readable through the prefix.
+    #[test]
+    fn an_excluded_path_that_appears_after_the_snapshot_stays_excluded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let prefix = root.join("brew");
+        let data = prefix.join("var");
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut boundary = SandboxBoundary::new(root.join("workspace")).without_tool_caches();
+        boundary.system = vec![prefix.clone()];
+        boundary.system_fixed = true;
+        boundary.excluded = vec![data.clone()];
+        let snapshot = boundary.snapshot();
+        std::fs::create_dir(&data).unwrap();
+        assert_eq!(snapshot.access(&data.join("db")), None);
+        assert_eq!(
+            snapshot.access(&prefix.join("bin/tool")),
+            Some(PathAccess::ReadOnly)
+        );
+    }
+
     // Given: allowed directories shared with the host, one of them a parent of the runtime's paths
     // When: the host replaces the list after the boundary was built
     // Then: regions list the current directories right after the system paths, before the

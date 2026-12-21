@@ -7,6 +7,8 @@ mod approval;
 mod execution_mode;
 mod executor;
 mod origin;
+#[path = "../../../sandbox/shared-test-support/platform.rs"]
+mod platform;
 mod prepared_calls;
 mod production_sandbox;
 mod shell_cwd;

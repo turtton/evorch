@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted (2026-12-20). Steps 1 to 7 and 8a are implemented; production on macOS turns on with step
-8b. It follows up
+Accepted (2026-12-20). Steps 1 to 7, 8a and 8b-1 are implemented; production on macOS turns on with
+step 8b-2. It follows up
 [ADR 0021](0021-bwrap-linux-sandbox.md), which left macOS and Windows implementations for later, and
 [ADR 0009](0009-platform-linux-first-gui-only.md), which planned macOS (Seatbelt) for after Linux.
 The owner has decided the guarantee level (macOS is an explicitly weaker level than Linux), loopback,
@@ -372,6 +372,40 @@ As built (step 8a):
   are excluded by the parent's lease, so this needs two concurrent owners. A project root or allowed
   directory inside the excluded `var/` keeps its own access, but `getcwd` through `var/` itself fails,
   because the exclusion also takes the metadata of `var/` away.
+
+As built (step 8b-1):
+
+- **Harness.** `crates/sandbox/shared-test-support/platform.rs`, included by the sandbox, tools and
+  runtime suites, builds the sandbox (bubblewrap through the platform function on Linux; on macOS
+  `SeatbeltSandbox` directly until step 8b-2 switches it to the platform function) and fails the test
+  when the backend is unavailable. Its contract table holds what differs on purpose: the sandboxed
+  `HOME` (`/tmp/home`, or below the scratch), the scratch at `/tmp`, the network variant, process
+  isolation, HOME mirrors as links, and subtree overlays. A shared case reads the table and never
+  asks the backend. The shared cases are ignored by default (`sandbox-exec` cannot nest) and the
+  macOS job runs them with `--run-ignored only`.
+- **Kept Linux-only:** `private_process_namespace_hides_host_root_and_cwd` (`/proc`), the Planner's
+  `scratch_only_writes_confines_every_write_to_the_scratch` (it needs process isolation; the role is
+  unavailable on macOS), `owned.rs` and `owned_pty.rs` (the Linux process guard and pidfds; neither
+  has a sandboxed case left, and the Seatbelt PTY cases are in `seatbelt.rs`), and the bwrap case of
+  `launch_policy.rs`, which checks that bubblewrap itself hands descriptors on and reads the session
+  from `/proc`. The descriptor assertion both backends share is
+  `inheritable_descriptors_do_not_reach_a_sandboxed_command`, moved from `seatbelt.rs`.
+- **Per backend in the shared cases:** a write to `/tmp` lands privately with bubblewrap and is
+  denied by Seatbelt, and neither reaches the host; the network variant runs where it exists and
+  fails closed elsewhere; Seatbelt refuses every overlay of `explicit_mirrors_win_over_custom_cache_aliases`.
+  The Cargo fork pool case needs Nix store binaries and is left out of the macOS job.
+- **Found while moving.** The two escalation cases no longer passed on either platform: the gate now
+  needs a run that holds the user's request, so they run one first. The browser upload case runs by
+  default on Linux, as before (the runtime CI group has bubblewrap), and in the macOS job on macOS;
+  it no longer skips when the backend is missing.
+- **Folded in from the step 8a review.** An exclusion that does not exist when the snapshot is taken
+  (the Homebrew `var/` before a formula creates it) stays in the snapshot at its path, so a `var/`
+  created while a command runs is not readable through the prefix (unit test with a mutation check).
+  An explicit `~/.cargo` declared after earlier wraps created the private one fails closed and is
+  documented: the private directory holds the earlier wraps' links and may hold what commands wrote,
+  and the host does not replace a directory a sandboxed command can write. A new scratch takes the
+  link; the shared HOME case checks both. Noted, not changed: a cache directory that is itself a link
+  is reached only through its target with Seatbelt.
 
 ### Loopback (owner decision)
 
@@ -762,7 +796,18 @@ unavailable until step 8.
      documentation, and the backend's wording in the core's startup log.
    - **8b**: the shared suite's isolated assertions, browser upload staging, the GUI label and the
      core status (a protocol field), and the platform function returning Seatbelt on macOS, so that
-     production turns on together with the shared suites that guard it.
+     production turns on together with the shared suites that guard it. Split in two PRs when 8b
+     started (owner decision: the suite migration first, the production flip last):
+     - **8b-1**, production still disabled: the platform harness and its contract table, the suites
+       that build their sandbox directly moved onto it (`tests/bwrap.rs` as `shared_sandbox.rs` with
+       `home_mirrors.rs`, `session.rs`, the sandboxed cases of `owned.rs` and the descriptor case,
+       `two_layer.rs`, `shell_escalation_bwrap.rs` and `browser_upload_bwrap.rs`), browser upload
+       staging, and the macOS CI job running them.
+     - **8b-2**: the platform function returning Seatbelt on macOS, the GUI label and the core
+       status, and the suites that reach the sandbox through the production path
+       (`composition_root.rs`, `production_sandbox.rs`, and the sandboxed cases of
+       `allowed_directories.rs` and `thread_read_dirs.rs`), which can run on macOS only once that
+       path returns Seatbelt.
 
    `with_network_access()` still fails closed on macOS, so a network escalation is refused.
 9. **Network variant**: the network-variant assertions of the shared suite (for example the second
