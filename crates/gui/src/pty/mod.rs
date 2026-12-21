@@ -214,14 +214,32 @@ impl Drop for PtySession {
 }
 
 #[cfg(all(test, windows))]
+pub(crate) fn test_shell(script: Option<&str>) -> ShellSpawner {
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join("cmd.exe");
+    assert!(shell.is_absolute());
+    let mut args = vec!["/d".into(), "/q".into()];
+    if let Some(script) = script {
+        args.extend(["/c".into(), script.into()]);
+    }
+    ShellSpawner::new(shell.to_str().unwrap(), args)
+}
+
+#[cfg(all(test, windows))]
 #[test]
 fn conpty_roundtrip_reports_shell_exit() {
+    use crate::terminal::{GridSize, TerminalEmulator};
     use std::time::{Duration, Instant};
 
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(15);
     let (tx, rx) = mpsc::channel();
-    let mut session = ShellSpawner::from_env()
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("marker.txt"), b"cwd-confirmed\r\n").unwrap();
+    let mut session = test_shell(None)
         .spawn(
-            &std::env::temp_dir(),
+            dir.path(),
             24,
             80,
             Arc::new(move || {
@@ -230,22 +248,28 @@ fn conpty_roundtrip_reports_shell_exit() {
         )
         .unwrap();
     session.resize(30, 100).unwrap();
+    let size = session.master.get_size().unwrap();
+    assert_eq!((size.rows, size.cols), (30, 100));
+    let mut emulator = TerminalEmulator::new(GridSize::new(100, 30));
     session
-        .write(b"echo %TERM_PROGRAM%-ready\rexit 7\r")
+        .write(b"type marker.txt\recho %TERM_PROGRAM%-%TERM%-%COLORTERM%\rexit 7\r")
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut output = Vec::new();
     loop {
-        output.extend(session.drain_output());
+        emulator.feed(&session.drain_output());
+        let screen = emulator.screen_lines().join("\n");
         if session.exit_code().is_some()
-            && String::from_utf8_lossy(&output).contains("evorch-ready")
+            && screen.contains("cwd-confirmed")
+            && screen.contains("evorch-xterm-256color-truecolor")
         {
             break;
         }
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("ConPTY output and exit");
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("ConPTY timed out");
+        rx.recv_timeout(left).expect("ConPTY output and exit");
     }
     assert_eq!(session.exit_code(), Some(7));
+    eprintln!("ConPTY input, resize and exit in {:?}", start.elapsed());
 }
 
 #[cfg(all(test, unix))]
