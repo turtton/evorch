@@ -172,7 +172,7 @@ impl Project {
                         #[cfg(test)]
                         if matches!(layout.scope, Scope::Worktree(_)) {
                             eprintln!(
-                                "Unstaged diff snapshot copied {} bytes and charged {} entries",
+                                "Git snapshot copied {} bytes and charged {} entries",
                                 limits.bytes - import.remaining.bytes,
                                 limits.entries - import.remaining.entries
                             );

@@ -185,6 +185,7 @@ jobs:
               'metadata_queries_check_each_repository_but_skip_unrelated_worktree_files',
               'explicit_searches_select_only_exact_roots_and_check_each_ancestor',
               'unfiltered_diff_checks_the_index_before_omitting_unrelated_build_output',
+              'a_build_directory_must_be_untracked_and_excluded_to_omit_it_from_status',
               'source_edits_commit_atomically_and_keep_the_eighth_file_checked',
               'reconciliation_holds_all_files_and_reports_mixed_or_unreadable_results',
               'reversible_measurement_matches_git_for_both_object_formats'

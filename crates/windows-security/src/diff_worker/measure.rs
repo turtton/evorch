@@ -43,7 +43,7 @@ fn compare(
     };
     let mut rules =
         attributes::Attributes::load(root, &mut Directories::default(), &index, store, &settings)?;
-    let files = files::collect(root, &index, settings.ignore_case)?;
+    let files = files::collect(root, &index, settings.ignore_case, false)?;
     let base = tree::flatten(store, start, budget)?;
     let mut patch = patch::Patch::default();
     let mut result = tree::Builder::default();

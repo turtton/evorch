@@ -822,10 +822,9 @@ fn unfiltered_diff_checks_the_index_before_omitting_unrelated_build_output() {
         expected
     );
     for script in [
-        "git status -s",
-        "git diff --cached",
-        "git diff HEAD",
         "git diff -- target",
+        "git diff --cached -- target",
+        "git diff HEAD -- target",
     ] {
         assert!(
             f.prepare("", Invocation::parse(script.into()).unwrap())
@@ -849,4 +848,81 @@ fn unfiltered_diff_checks_the_index_before_omitting_unrelated_build_output() {
     assert!(f.session("sub folder", None).is_err());
     assert_eq!(fs::read_to_string(&data).unwrap(), "not project data");
     assert_eq!(fs::read_dir(&f.private).unwrap().count(), 0);
+}
+
+#[test]
+fn a_build_directory_must_be_untracked_and_excluded_to_omit_it_from_status() {
+    if !requested() {
+        return;
+    }
+    let f = Fixture::new();
+    let path = |p: &str| f.workspace.join(p);
+    let execute =
+        |cwd: &str, script: &str, ok| f.execute(cwd, Invocation::parse(script.into()).unwrap(), ok);
+    let compare = |cwd: &str, script: &str| {
+        let mut args = vec!["-C", cwd];
+        args.extend(script.split_ascii_whitespace().skip(1));
+        let expected = f.git(&args);
+        assert_eq!(execute(cwd, script, true), expected, "{script}");
+    };
+    let ignored = path(".gitignore");
+    let file = path("sub folder/変更.txt");
+    fs::write(&ignored, "/target/\n").unwrap();
+    fs::write(&file, "before\n").unwrap();
+    f.git(&["add", "."]);
+    fs::create_dir(path("target")).unwrap();
+    let outside = f.temp.path().join("unrelated");
+    fs::write(&outside, "private").unwrap();
+    fs::hard_link(&outside, path("target/item")).unwrap();
+
+    compare("sub folder", "git diff --cached");
+    compare("sub folder", "git status --porcelain -uall");
+    execute("", "git diff HEAD", false);
+    f.git(&["commit", "-qm", "base"]);
+    fs::write(&file, b"staged\r\n").unwrap();
+    f.git(&["add", "."]);
+    fs::write(&file, b"working\r\n").unwrap();
+    fs::write(path("note.txt"), "visible").unwrap();
+    for script in [
+        "git diff --staged",
+        "git diff HEAD",
+        "git status -s",
+        "git status --porcelain -uall",
+        "git status --short -uno",
+    ] {
+        compare("sub folder", script);
+    }
+
+    // Child-only rules can have exceptions. A later negation in the
+    // worktree also wins over a full exclusion in the repository.
+    fs::write(&ignored, "target/*\n").unwrap();
+    execute("", "git status -s", false);
+    fs::create_dir_all(path(".git/info")).unwrap();
+    fs::write(path(".git/info/exclude"), "target/\n").unwrap();
+    fs::write(&ignored, "!target/\n").unwrap();
+    execute("", "git status --porcelain -uall", false);
+    compare("sub folder", "git status -s -uno");
+    fs::write(&ignored, "").unwrap();
+    compare("sub folder", "git status -s");
+
+    // Keep a case variant first only in the index and then only in HEAD.
+    let blob = f.git(&["rev-parse", "HEAD:.gitignore"]);
+    let oid = std::str::from_utf8(&blob).unwrap().trim();
+    f.git(&["config", "core.ignorecase", "false"]);
+    f.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{oid},Target/file"),
+    ]);
+    for stage in 0..=1 {
+        for script in ["git diff --cached", "git diff HEAD", "git status -s -uno"] {
+            execute("", script, false);
+        }
+        if stage == 0 {
+            f.git(&["commit", "-qm", "previously tracked"]);
+            f.git(&["read-tree", "--empty"]);
+        }
+    }
+    assert_eq!(fs::read_to_string(outside).unwrap(), "private");
 }

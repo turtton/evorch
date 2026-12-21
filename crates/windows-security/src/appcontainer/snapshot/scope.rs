@@ -8,7 +8,7 @@ pub(in crate::appcontainer) use search::SearchRoots;
 
 pub(in crate::appcontainer) enum Scope<'a> {
     Full,
-    /// The root of an unfiltered unstaged diff. Only its second, prelaunch
+    /// The root of an unfiltered diff or status query. Only its second, prelaunch
     /// attempt can have a pin. Its children are normally full snapshots.
     Worktree(Option<&'a File>),
     EmptyTarget,

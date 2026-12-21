@@ -24,10 +24,15 @@ pub(super) fn head(
     store: &gix_odb::Handle,
     hash: Kind,
     budget: &mut Budget,
+    coverage: Coverage,
 ) -> io::Result<Option<tree::Base>> {
-    refs::head_tree(git, store, hash, budget)?
+    let base = refs::head_tree(git, store, hash, budget)?
         .map(|tree| tree::flatten(store, tree, budget))
-        .transpose()
+        .transpose()?;
+    if let Some(base) = &base {
+        coverage.check(base.keys().map(String::as_str))?;
+    }
+    Ok(base)
 }
 
 pub(super) fn compare<'a>(
@@ -117,11 +122,12 @@ pub(in crate::diff_worker) fn run(
     entries: &[index::Entry],
     filter: Option<&str>,
     source: Source,
+    coverage: Coverage,
 ) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
     let mut budget = Budget(512 << 20);
-    let head = head(&git, &store, settings.format, &mut budget)?;
+    let head = head(&git, &store, settings.format, &mut budget, coverage)?;
     let (base, cached, no_renames) = match source {
         Source::Index { no_renames } => (head.unwrap_or_default(), true, no_renames),
         Source::Head { no_renames } => (

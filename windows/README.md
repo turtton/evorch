@@ -369,12 +369,15 @@ for diagnosis and use a new output directory.
   Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
   Git for Windows line endings unless the repository sets `core.autocrlf`.
   Each object or working file and the entire patch must fit in 16 MiB.
-  If hard links or the entry or byte limit inside the project's root
-  `target` directory prevent an unfiltered unstaged diff, Core can rebuild
-  the snapshot once before launch, retaining the empty directory. The Git
-  worker then checks the entire index and refuses to produce a patch if
-  `target` or any of its contents are tracked. This applies to `git_diff`
-  and plain `git diff` in the root repository, with `cwd` outside `target`.
+  In a built Rust checkout, hard links or the entry or byte limit inside
+  the root `target` directory can prevent a complete snapshot. For
+  `git_diff`, unfiltered Git diffs and status, Core can rebuild the
+  snapshot once before launch, retaining the empty directory. This works
+  in the root repository with `cwd` outside `target`. The worker checks
+  the index and, for commands that use HEAD, the committed tree. It
+  refuses to omit any tracked path. Status also requires the directory
+  itself to be ignored, for example by `/target/` in `.gitignore`,
+  unless you explicitly hide all untracked paths with `-uno`.
 * Use `git branch --show-current` to get the local branch name, even
   before the first commit. It prints nothing for a detached HEAD.
   Use `git rev-parse HEAD` for the full commit ID. It requires a verified

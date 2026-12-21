@@ -71,15 +71,19 @@ pub(in crate::diff_worker) fn run(
     entries: &[index::Entry],
     options: Options,
     cwd: &str,
+    coverage: Coverage,
 ) -> io::Result<Vec<u8>> {
     let cwd = if options.short { cwd } else { "." };
     let mut budget = Budget(512 << 20);
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
-    let base = staged::head(&git, &store, settings.format, &mut budget)?.unwrap_or_default();
+    let base =
+        staged::head(&git, &store, settings.format, &mut budget, coverage)?.unwrap_or_default();
     let mut attributes =
         attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
-    let files = files::collect(root, entries, settings.ignore_case)?;
+    let require_ignored_target =
+        coverage == Coverage::OmittedTarget && options.untracked != Untracked::No;
+    let files = files::collect(root, entries, settings.ignore_case, require_ignored_target)?;
     let mut names = index::Names::default();
     let pairs = staged::compare(&base, entries, &mut names, None, options.no_renames)?;
     let mut output = patch::Patch::default();

@@ -10,9 +10,6 @@ pub(super) enum Operation {
         source: crate::git_patch::Source,
         path: Option<String>,
     },
-    // Never parsed from a shell command. Retain the original directory
-    // through reconstruction of the snapshot and verification of its root.
-    OmittedTarget(File),
     ListFiles,
     Head(crate::git_head::Query),
     Status(crate::git_status::Options),
@@ -70,53 +67,50 @@ impl Operation {
         Ok(Self::Diff { source, path })
     }
 
-    pub(super) fn prepare(self, stage: &stage::Stage) -> io::Result<Vec<OsString>> {
-        match self {
-            Self::Diff { source, path } => {
-                let mut args = repository::prepare(stage, path.as_deref())?;
-                if let Some(marker) = source.marker() {
-                    args.insert(0, marker.into());
-                }
-                Ok(args)
-            }
-            Self::OmittedTarget(_pin) => {
-                let mut args = repository::prepare(stage, None)?;
-                if args.as_slice() != [stage.workspace.join("source").into_os_string()] {
-                    return Err(denied());
-                }
-                args.insert(0, crate::git_patch::OMIT_TARGET.into());
-                Ok(args)
-            }
-            Self::Head(query) => {
-                let mut args = repository::prepare(stage, None)?;
-                args.insert(0, query.marker().into());
-                Ok(args)
-            }
-            Self::ListFiles => {
-                // Derive the cwd relative to the *nearest* repository in
-                // the immutable project, using the same checks as git_diff.
-                let mut args = repository::prepare(stage, Some("."))?;
-                args.insert(0, "--list-files".into());
-                Ok(args)
-            }
-            Self::Status(options) => {
-                let mut args = repository::prepare(stage, Some("."))?;
-                args.insert(0, options.to_string().into());
-                Ok(args)
-            }
+    pub(super) fn can_omit_target(&self) -> bool {
+        matches!(self, Self::Diff { path: None, .. } | Self::Status(_))
+    }
+
+    pub(super) fn prepare(
+        self,
+        stage: &stage::Stage,
+        target_pin: Option<File>,
+    ) -> io::Result<Vec<OsString>> {
+        if target_pin.is_some() && !self.can_omit_target() {
+            return Err(denied());
+        }
+        let (marker, path): (Option<OsString>, Option<String>) = match self {
+            Self::Diff { source, path } => (source.marker().map(OsString::from), path),
+            Self::Head(query) => (Some(query.marker().into()), None),
+            // Both reports need cwd relative to the nearest repository.
+            Self::ListFiles => (Some("--list-files".into()), Some(".".into())),
+            Self::Status(options) => (Some(options.to_string().into()), Some(".".into())),
             Self::Measure(baseline) => {
                 let root = stage.workspace.join("source");
                 if root != stage.cwd {
                     return Err(denied());
                 }
-                Ok(vec![
+                return Ok(vec![
                     "--measure-replay".into(),
                     root.into_os_string(),
                     baseline.start_tree.into(),
                     baseline.configuration.into(),
-                ])
+                ]);
             }
+        };
+        let mut args = repository::prepare(stage, path.as_deref())?;
+        if target_pin.is_some()
+            && args.first() != Some(&stage.workspace.join("source").into_os_string())
+        {
+            return Err(denied());
         }
+        if let Some(marker) = marker {
+            args.insert(0, marker);
+        }
+        if target_pin.is_some() {
+            args.insert(0, crate::git_patch::OMIT_TARGET.into());
+        }
+        Ok(args)
     }
 }
 

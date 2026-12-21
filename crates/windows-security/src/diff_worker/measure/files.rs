@@ -18,6 +18,7 @@ pub(super) fn collect(
     root: &Path,
     entries: &[index::Entry],
     ignore_case: bool,
+    require_ignored_target: bool,
 ) -> io::Result<BTreeMap<String, u32>> {
     let mut selection = Selection {
         tracked: entries.iter().map(|e| (e.path.as_str(), e.mode)).collect(),
@@ -40,6 +41,15 @@ pub(super) fn collect(
         selection.spelling.insert(&e.path)?;
     }
     selection.add_rules(&root.join(".git/info/exclude"), None)?;
+    selection.add_rules(&root.join(".gitignore"), Some(root))?;
+    // Matching the contents (target/*) is insufficient. Only exclusion
+    // of the directory itself prevents Git descending to find exceptions.
+    if require_ignored_target && !selection.ignored("target", true) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the omitted target directory may contain visible untracked files",
+        ));
+    }
     selection.visit(root, root, "", false, 0)?;
     Ok(selection.files)
 }
@@ -75,7 +85,7 @@ impl Selection<'_> {
         depth: usize,
     ) -> io::Result<()> {
         let parent_rules = self.rules.patterns.len();
-        if !excluded {
+        if depth > 0 && !excluded {
             self.add_rules(&dir.join(".gitignore"), Some(root))?;
         }
         let mut names = HashSet::new();

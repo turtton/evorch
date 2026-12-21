@@ -104,7 +104,6 @@ fn selected(filter: Option<&str>, path: &str) -> bool {
 
 enum Query<'a> {
     Diff(Source, Option<&'a str>),
-    OmittedTarget,
     ListFiles(&'a str),
     Status(crate::git_status::Options, &'a str),
 }
@@ -131,7 +130,56 @@ fn working_version<'a>(
     }))
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Coverage {
+    Complete,
+    OmittedTarget,
+}
+
+impl Coverage {
+    // The same proof applies to both the index and the relevant HEAD tree.
+    // In particular, an empty index does not make a staged deletion safe.
+    fn check<'a>(self, mut names: impl Iterator<Item = &'a str>) -> io::Result<()> {
+        if self == Self::OmittedTarget
+            && names.any(|path| {
+                path.split('/')
+                    .next()
+                    .is_some_and(|part| part.eq_ignore_ascii_case("target"))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the omitted target directory contains a tracked path",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
+    query_snapshot(root, operation, Coverage::Complete)
+}
+
+fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::Result<Vec<u8>> {
+    if coverage == Coverage::OmittedTarget {
+        match operation {
+            Query::Diff(_, None) => (),
+            Query::Status(_, cwd)
+                if cwd == "."
+                    || (!cwd.contains('\\')
+                        && cwd
+                            .split('/')
+                            .all(|part| crate::relative::check_name(part).is_ok())) =>
+            {
+                coverage.check(std::iter::once(cwd))?;
+            }
+            _ => return Err(unsupported()),
+        }
+        if fs::read_dir(root.join("target"))?.next().is_some() {
+            return Err(unsupported());
+        }
+    }
     let git = root.join(".git");
     let settings = repository::validate(
         &git,
@@ -146,34 +194,14 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     } else {
         Vec::new()
     };
+    coverage.check(entries.iter().map(|entry| entry.path.as_str()))?;
     let mut patch = patch::Patch::default();
     let filter = match operation {
         Query::Diff(source @ (Source::Index { .. } | Source::Head { .. }), filter) => {
-            return measure::staged::run(root, &settings, &entries, filter, source);
+            return measure::staged::run(root, &settings, &entries, filter, source, coverage);
         }
         Query::Status(options, cwd) => {
-            return measure::status::run(root, &settings, &entries, options, cwd);
-        }
-        Query::OmittedTarget => {
-            // Trust only the final private index. A tracked cache must never
-            // turn into a set of deletions because of a staging failure.
-            if entries.iter().any(|entry| {
-                entry
-                    .path
-                    .split('/')
-                    .next()
-                    .is_some_and(|part| part.eq_ignore_ascii_case("target"))
-            }) || fs::read_dir(root.join("target"))?.next().is_some()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the target directory could not be copied and may contain tracked files",
-                ));
-            }
-            if entries.is_empty() {
-                return Ok(Vec::new());
-            }
-            None
+            return measure::status::run(root, &settings, &entries, options, cwd, coverage);
         }
         Query::Diff(Source::Worktree, _) if entries.is_empty() => return Ok(Vec::new()),
         Query::Diff(Source::Worktree, path) => path,
@@ -251,15 +279,16 @@ pub fn run() -> io::Result<()> {
         let output = measure::query_head(&root, query)?;
         return io::stdout().lock().write_all(&output);
     }
-    if first == crate::git_patch::OMIT_TARGET {
-        let root = PathBuf::from(args.next().ok_or_else(unsupported)?);
-        if !root.is_absolute() || args.next().is_some() {
-            return Err(unsupported());
-        }
-        return io::stdout()
-            .lock()
-            .write_all(&query(&root, Query::OmittedTarget)?);
-    }
+    // Only canonical status and unfiltered diff operations may carry the
+    // internal prefix. Replay and metadata commands are parsed separately.
+    let (first, coverage) = if first == crate::git_patch::OMIT_TARGET {
+        (
+            args.next().ok_or_else(unsupported)?,
+            Coverage::OmittedTarget,
+        )
+    } else {
+        (first, Coverage::Complete)
+    };
     let source = Source::from_marker(&first);
     let list = first == "--list-files";
     let status = first.to_str().and_then(crate::git_status::Options::parse);
@@ -282,6 +311,6 @@ pub fn run() -> io::Result<()> {
     } else {
         Query::Diff(source, filter.as_deref())
     };
-    let output = query(&root, operation)?;
+    let output = query_snapshot(&root, operation, coverage)?;
     io::stdout().lock().write_all(&output)
 }

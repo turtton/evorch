@@ -67,7 +67,8 @@ impl Stage {
 enum Kind {
     Verifier(Arc<Verifier>),
     Script(OsString),
-    Git(git::Operation),
+    // Only a tagged prelaunch copy failure can attach a target directory pin.
+    Git(git::Operation, Option<File>),
     Search(Search, Arguments),
     WorkspaceExecutable {
         image: PathBuf,
@@ -117,7 +118,7 @@ impl Invocation {
         }
         let producer = producer.trim_matches([' ', '\t']);
         let first = Command::parse(producer.to_owned(), false)?;
-        if matches!(first.0, Kind::Git(_)) {
+        if matches!(first.0, Kind::Git(..)) {
             return Err(invalid());
         }
         if matches!(first.0, Kind::Script(_)) {
@@ -234,10 +235,13 @@ impl Invocation {
 
     pub fn git_diff(path: Option<String>) -> Self {
         Self {
-            first: Command(Kind::Git(git::Operation::Diff {
-                source: crate::git_patch::Source::Worktree,
-                path,
-            })),
+            first: Command(Kind::Git(
+                git::Operation::Diff {
+                    source: crate::git_patch::Source::Worktree,
+                    path,
+                },
+                None,
+            )),
             tail: Vec::new(),
             edit_data: false,
             cargo_offline: false,
@@ -248,7 +252,7 @@ impl Invocation {
     /// a path-filtered Git query or a writable project view.
     pub fn measure_replay(baseline: crate::measurement::Baseline) -> Self {
         Self {
-            first: Command(Kind::Git(git::Operation::Measure(baseline))),
+            first: Command(Kind::Git(git::Operation::Measure(baseline), None)),
             tail: Vec::new(),
             edit_data: false,
             cargo_offline: false,
@@ -278,7 +282,7 @@ impl Invocation {
 
     /// Typed project checks use ordinary pipes, never a terminal.
     pub fn requires_pipes(&self) -> bool {
-        self.data_only() || matches!(self.first.0, Kind::Git(_))
+        self.data_only() || matches!(self.first.0, Kind::Git(..))
     }
 
     /// Keep project binaries, Git and bundled search commands out
@@ -298,7 +302,7 @@ impl Invocation {
             Kind::WorkspaceExecutable { image, .. } => Some(image.as_path()),
             Kind::Verifier(plan) if cwd.as_os_str().is_empty() => Some(plan.image.as_path()),
             Kind::Verifier(_) => return Err(invalid()),
-            Kind::Git(git::Operation::Measure(_)) if !cwd.as_os_str().is_empty() => {
+            Kind::Git(git::Operation::Measure(_), _) if !cwd.as_os_str().is_empty() => {
                 return Err(invalid());
             }
             _ => None,
@@ -322,20 +326,19 @@ impl Invocation {
             nested: self.cargo_offline || self.requires_pipes() || self.uses_search(),
             scope: match &self.first.0 {
                 Kind::Search(_, args) => Scope::search(cwd, &args.roots),
-                Kind::Git(git::Operation::Diff {
-                    source: crate::git_patch::Source::Worktree,
-                    path: None,
-                }) if !inside_target(cwd) => Scope::Worktree(None),
-                Kind::Git(git::Operation::OmittedTarget(pin)) if !inside_target(cwd) => {
-                    Scope::Worktree(Some(pin))
+                Kind::Git(operation, pin) if operation.can_omit_target() && !inside_target(cwd) => {
+                    Scope::Worktree(pin.as_ref())
                 }
-                Kind::Git(git::Operation::OmittedTarget(_)) => return Err(invalid()),
-                Kind::Git(git::Operation::ListFiles | git::Operation::Head(_)) => {
+                Kind::Git(_, Some(_)) => return Err(invalid()),
+                Kind::Git(git::Operation::ListFiles | git::Operation::Head(_), None) => {
                     Scope::GitMetadata(cwd)
                 }
-                Kind::Git(git::Operation::Diff {
-                    path: Some(path), ..
-                }) => {
+                Kind::Git(
+                    git::Operation::Diff {
+                        path: Some(path), ..
+                    },
+                    None,
+                ) => {
                     let target = git::resolve(cwd.to_owned(), std::path::Path::new(path))?;
                     if target.as_os_str().is_empty() {
                         Scope::Full
@@ -349,17 +352,13 @@ impl Invocation {
     }
 
     pub(in crate::appcontainer) fn omit_target(&mut self, pin: File) -> io::Result<()> {
-        if !matches!(
-            self.first.0,
-            Kind::Git(git::Operation::Diff {
-                source: crate::git_patch::Source::Worktree,
-                path: None
-            })
-        ) {
-            return Err(invalid());
+        match &mut self.first.0 {
+            Kind::Git(operation, slot @ None) if operation.can_omit_target() => {
+                *slot = Some(pin);
+                Ok(())
+            }
+            _ => Err(invalid()),
         }
-        self.first = Command(Kind::Git(git::Operation::OmittedTarget(pin)));
-        Ok(())
     }
 
     pub(in crate::appcontainer) fn pin(
@@ -560,7 +559,7 @@ impl Command {
                         "run git diff, git ls-files or git status --short as a standalone command")
                 })?),
             };
-            return Ok(Self(Kind::Git(operation)));
+            return Ok(Self(Kind::Git(operation, None)));
         }
         if let Some(tool) = Search::resolve(name) {
             let args = tool.arguments(&literal_arguments(rest)?, filter)?;
@@ -634,8 +633,8 @@ impl Command {
             ),
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
             Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
-            Kind::Git(operation) => {
-                let args = operation.prepare(stage)?;
+            Kind::Git(operation, pin) => {
+                let args = operation.prepare(stage, pin)?;
                 let image = Image::git(stage, workspace, check)?;
                 stage.cwd = image.path().parent().ok_or_else(crate::denied)?.to_owned();
                 (image, Bound::Git(args))
@@ -763,7 +762,7 @@ mod tests {
             assert!(invocation.requires_project() && invocation.requires_pipes());
             invocation.allow_project_edits();
             assert!(!invocation.edit_data);
-            assert!(matches!(invocation.first.0, Kind::Git(_)));
+            assert!(matches!(invocation.first.0, Kind::Git(..)));
         }
         for script in [
             "git status --porcelain=v1 --untracked-files=all -z",
