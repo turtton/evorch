@@ -134,6 +134,12 @@ impl AgentRuntime {
         );
         let thread = self.registration_thread_context(run_id, parent, runs);
         let review_thread = self.registration_review_thread(run_id, parent, runs);
+        // A same-ID re-registration is a current-process source only when the entry it
+        // replaces was one and this registration brings a new input to wait on.
+        let review_source_current = !history_only
+            && runs
+                .get(&run_id)
+                .is_some_and(|entry| entry.review_source_current);
         self.bind_approval_owner(run_id, &config, &execution, thread);
         if !intent_admitted {
             self.admit_intent(
@@ -183,6 +189,7 @@ impl AgentRuntime {
                 parent,
                 escalated_from: None,
                 review_thread,
+                review_source_current,
                 // This registration owns a new completion generation. The old
                 // generation's relay/observation state stays on its own receipt.
                 completion_relay: CompletionRelay::Automatic,
@@ -372,6 +379,127 @@ mod review_tests {
                 assert!(rows.is_empty());
                 assert_eq!(runtime.follow_up_status(run).unwrap().pending, 0);
             }
+            runtime.cancel(run).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    fn restored_state(has_new_input: bool, message: &AgentMessage) -> RestoredState {
+        RestoredState {
+            saved_children: Default::default(),
+            model_system: None,
+            archive_cache_diagnostic: None,
+            input_selection_transition: None,
+            recovery_waits: Vec::new(),
+            tool_descriptions: None,
+            mcp_snapshot: None,
+            harness_notice_pending: false,
+            provenance: Default::default(),
+            snapshot_revision: crate::restore::revision::SnapshotRevision::fresh(),
+            responses_replay: Default::default(),
+            host_inputs: Vec::new(),
+            cache_observation: None,
+            admission_reservation: None,
+            turn: None,
+            boundary_pending: false,
+            continuity: Default::default(),
+            pending_reference_id: None,
+            messages: vec![],
+            checkpoints: vec![],
+            trigger: has_new_input
+                .then(|| crate::mailbox::QueuedMessage::explicit(message.clone())),
+            turn_completed: true,
+            idle_turn_observed: false,
+            allowed_directories: Default::default(),
+            allowed_instructions: Default::default(),
+            project_rule_injections: Default::default(),
+            plan_notice: Default::default(),
+            plan_reminder: Default::default(),
+            loaded_skills: Vec::new(),
+        }
+    }
+
+    // Given: a live in-process run re-registered under the same ID / When: once with a new input
+    // and once with history only / Then: only the new input keeps the current-process provenance,
+    // and a run whose prior registration was restored never gains it
+    #[tokio::test]
+    async fn same_id_reregistration_keeps_provenance_only_with_a_new_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("review.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let bus = Arc::new(EventBus::new(32));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(ToolExecutor::new(bus)),
+            Arc::new(crate::escalation_review::support::ScriptedModel::new([])),
+        )
+        .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+        for (prior_current, has_new_input, expected) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let run = runtime.reserve_run_id();
+            let trigger = AgentMessage {
+                message_id: format!("trigger-{run}"),
+                sender_run_id: run.to_string(),
+                recipient_run_id: run.to_string(),
+                kind: AgentMessageKind::Send,
+                content: "internal".into(),
+                reply_to: None,
+            };
+            // The run is registered live under this ID; the prior provenance is set by hand for
+            // the restored case, which the runtime produces from a restore.
+            runtime
+                .spawn_reserved(run, None, Role::Worker, "first", RunConfig::default())
+                .unwrap();
+            lock_runs(&runtime.shared.runs)
+                .get_mut(&run)
+                .unwrap()
+                .review_source_current = prior_current;
+            let scratch_key = runtime.scratch_key(run);
+            {
+                let mut intents = runtime.shared.spawn_intents.lock().unwrap();
+                let mut admissions = runtime.shared.admissions.lock().unwrap();
+                let execution =
+                    AgentRuntime::prepare_restored_execution(run, None, &intents).unwrap();
+                AgentRuntime::install_restored_execution(
+                    run,
+                    None,
+                    &mut intents,
+                    &mut admissions,
+                    &execution,
+                );
+                runtime
+                    .register_restored(
+                        &mut lock_runs(&runtime.shared.runs),
+                        scratch_key,
+                        &intents,
+                        execution,
+                        (run, None, Role::Worker, RunConfig::default(), run),
+                        restored_state(has_new_input, &trigger),
+                        &trigger,
+                        None,
+                        true,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                lock_runs(&runtime.shared.runs)
+                    .get(&run)
+                    .unwrap()
+                    .review_source_current,
+                expected,
+                "prior_current={prior_current}, has_new_input={has_new_input}"
+            );
             runtime.cancel(run).unwrap();
         }
     }

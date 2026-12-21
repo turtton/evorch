@@ -161,7 +161,7 @@ fn set_once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
     Some(())
 }
 
-fn repo_digest(value: &str) -> Option<[u8; 32]> {
+pub(super) fn repo_digest(value: &str) -> Option<[u8; 32]> {
     let valid = value.len() <= MAX_REPO_BYTES
         && value.starts_with(|c: char| c.is_ascii_alphanumeric())
         && value
@@ -171,14 +171,14 @@ fn repo_digest(value: &str) -> Option<[u8; 32]> {
     valid.then(|| digest(value.as_bytes()))
 }
 
-fn pull_request_number(value: &str) -> Option<u64> {
+pub(super) fn pull_request_number(value: &str) -> Option<u64> {
     let valid = (1..=10).contains(&value.len())
         && !value.starts_with('0')
         && value.bytes().all(|b| b.is_ascii_digit());
     valid.then(|| value.parse().ok()).flatten()
 }
 
-fn head_sha(value: &str) -> Option<[u8; 20]> {
+pub(super) fn head_sha(value: &str) -> Option<[u8; 20]> {
     if value.len() != 40 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -554,6 +554,7 @@ impl RunVerifications {
         Some(RunVerification {
             source: SOURCE,
             pull_request: target.number,
+            repo: target.repo,
             view: ViewItem {
                 age_seconds: age.as_secs(),
                 state: view.state.as_str(),
@@ -580,8 +581,24 @@ impl RunVerifications {
 pub(crate) struct RunVerification {
     source: &'static str,
     pull_request: u64,
+    /// The repository the run's view and checks selected. Never sent; it only matches the
+    /// final-review item to the same target.
+    #[serde(skip)]
+    repo: Option<[u8; 32]>,
     view: ViewItem,
     checks: ChecksItem,
+}
+
+impl RunVerification {
+    /// The explicit repository, pull request and head this verification pins. `None` when the
+    /// command named no repository.
+    pub(super) fn review_target(&self) -> Option<super::final_reviews::Target> {
+        Some(super::final_reviews::Target {
+            repo: self.repo?,
+            number: self.pull_request,
+            head: head_sha(&self.view.head_sha)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

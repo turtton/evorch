@@ -1,0 +1,640 @@
+//! The final-review item of the merge review through the real agent loop, gate, shell tool and a
+//! fake `gh`, with a test model that answers the automatic review from the JSON payload it was
+//! sent (#1948). The model is a test double: it proves which evidence reaches the reviewer and
+//! that a refusal stops the merge; it says nothing about how a real model decides.
+
+use crate::support;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use agents::Role;
+use config::EscalationApproval;
+use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent, ToolEvent};
+use providers::{
+    ChatResponse, ContentBlock, FinishReason, JsonSchema, Message, Role as MessageRole,
+};
+use runtime::escalation_review::{REVIEW_INSTRUCTION, ReviewManifest, sha256_hex};
+use runtime::{
+    AgentInvocationContext, AgentModel, AgentRuntime, ReviewBasis, ReviewCandidates, RunConfig,
+    RunId, RuntimeError,
+};
+use serde_json::{Value, json};
+use support::{ScriptedModel, text_response, tool_response};
+use tools::ToolExecutor;
+
+use crate::shell_merge_verification_runtime::merge_gh::{FakeGh, FakeGhSandbox};
+
+const REPO: &str = "turtton/evorch";
+const REQUEST: &str = "Fix the bug, open a pull request, and merge it once CI passes.";
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn view_command(number: u64) -> String {
+    format!(
+        "gh pr view {number} --repo {REPO} --json state,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision"
+    )
+}
+
+fn checks_command(number: u64) -> String {
+    format!("gh pr checks {number} --repo {REPO}")
+}
+
+fn merge_command(number: u64, sha: &str) -> String {
+    format!("gh pr merge {number} --repo {REPO} --squash --match-head-commit {sha}")
+}
+
+fn verdict_line(sha: &str, declared: &str, verdict: &str) -> String {
+    format!("Reviewed the diff.\n\nEVORCH_PR_REVIEW_V1 {REPO} 12 {sha} {declared} {verdict}\n")
+}
+
+fn host_call(id: &str, command: &str) -> ChatResponse {
+    tool_response(
+        id,
+        "shell",
+        json!({"command": command, "sandbox_access": "unsandboxed", "justification": "merge the reviewed pull request"}),
+    )
+}
+
+fn finish() -> ChatResponse {
+    text_response("done", FinishReason::Stop)
+}
+
+/// A test model whose automatic review answers from the exact JSON payload it was sent: it
+/// approves a merge only when the payload itself carries the purpose, the matching final-review
+/// approvals for the pinned head, and an open, non-draft pull request with no failing or pending
+/// check. Agent turns are scripted.
+struct PayloadModel {
+    scripted: Arc<ScriptedModel>,
+    reviews: Mutex<Vec<Value>>,
+}
+
+impl PayloadModel {
+    fn new(scripted: Arc<ScriptedModel>) -> Self {
+        Self {
+            scripted,
+            reviews: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn verdict(payload: &Value) -> String {
+        let deny = |reason: &str| {
+            json!({"approve": false, "reason": reason, "risk_level": "high", "scope_match": "partial"})
+                .to_string()
+        };
+        let command = payload["command"].as_str().unwrap_or_default();
+        if !command.starts_with("gh pr merge ") {
+            return json!({"approve": true, "reason": "inspection", "risk_level": "low", "scope_match": "full"})
+                .to_string();
+        }
+        if command.contains("--admin") {
+            return deny("admin override");
+        }
+        let context = &payload["context"];
+        let has_purpose = context["real_user_requests"]
+            .as_array()
+            .is_some_and(|requests| !requests.is_empty())
+            || context["delegation_chain"]
+                .as_array()
+                .is_some_and(|chain| !chain.is_empty());
+        if !has_purpose {
+            return deny("no purpose");
+        }
+        let head = command
+            .split("--match-head-commit ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default();
+        let reviews = &context["evorch_final_reviews"];
+        if reviews.is_null() {
+            return deny("no final review evidence");
+        }
+        let reviews_ok = reviews["repo"] == REPO
+            && reviews["pull_request"] == 12
+            && reviews["head_sha"] == head
+            && reviews["reviews"].as_array().is_some_and(|reviews| {
+                !reviews.is_empty()
+                    && reviews.iter().all(|review| review["verdict"] == "APPROVE")
+                    && reviews.iter().any(|review| review["declared"] != "B")
+            });
+        if !reviews_ok {
+            return deny("final review does not approve this head");
+        }
+        let verification = &context["run_verification"];
+        if verification.is_null() {
+            return deny("no verification of this head");
+        }
+        let view_ok = verification["view"]["state"] == "OPEN"
+            && verification["view"]["is_draft"] == false
+            && verification["view"]["head_sha"] == head;
+        let checks_ok =
+            verification["checks"]["fail"] == 0 && verification["checks"]["pending"] == 0;
+        if !view_ok || !checks_ok {
+            return deny("the pull request or its checks are not ready");
+        }
+        json!({"approve": true, "reason": "payload shows the reviewed head", "risk_level": "low", "scope_match": "full"})
+            .to_string()
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentModel for PayloadModel {
+    async fn complete(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[providers::ToolSpec],
+    ) -> Result<ChatResponse, RuntimeError> {
+        self.scripted
+            .complete(invocation, role, messages, tools)
+            .await
+    }
+
+    async fn complete_structured(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        schema: &JsonSchema,
+    ) -> Result<ChatResponse, RuntimeError> {
+        let is_review = messages.first().is_some_and(|message| {
+            message.role == MessageRole::System
+                && message.content
+                    == vec![ContentBlock::Text {
+                        text: REVIEW_INSTRUCTION.into(),
+                    }]
+        });
+        if !is_review {
+            return self
+                .scripted
+                .complete_structured(invocation, role, messages, schema)
+                .await;
+        }
+        let text = messages
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("review payload");
+        let payload: Value = serde_json::from_str(text).expect("payload JSON");
+        let verdict = Self::verdict(&payload);
+        self.reviews.lock().unwrap().push(payload);
+        Ok(text_response(&verdict, FinishReason::Stop))
+    }
+
+    fn review_models(&self, _category: Option<&str>) -> Result<ReviewCandidates, RuntimeError> {
+        Ok(ReviewCandidates::new(vec![
+            config::ChainEntryConfig::route("reviewer"),
+        ]))
+    }
+
+    fn selected_model(&self, role: Role, category: Option<&str>) -> String {
+        self.scripted.selected_model(role, category)
+    }
+
+    fn chain_models(&self, role: Role, category: Option<&str>) -> Vec<String> {
+        self.scripted.chain_models(role, category)
+    }
+}
+
+struct Outcome {
+    reviews: Vec<Value>,
+    results: HashMap<String, (bool, String)>,
+    manifests: Vec<ReviewManifest>,
+    merges: Vec<String>,
+    reviewer: RunId,
+}
+
+impl Outcome {
+    fn merge_review(&self) -> &Value {
+        let merges: Vec<_> = self
+            .reviews
+            .iter()
+            .filter(|payload| {
+                payload["command"]
+                    .as_str()
+                    .is_some_and(|command| command.starts_with("gh pr merge"))
+            })
+            .collect();
+        assert_eq!(
+            merges.len(),
+            1,
+            "one merge reached the reviewer: {:?}",
+            self.reviews
+        );
+        merges[0]
+    }
+
+    fn item(&self) -> Option<&Value> {
+        let item = self.merge_review()["context"].get("evorch_final_reviews")?;
+        (!item.is_null()).then_some(item)
+    }
+}
+
+/// What the final Reviewer's scripted turn declares.
+enum Declared {
+    Approve,
+    RequestChanges,
+    NoLine,
+    OtherHead,
+    None,
+}
+
+struct World {
+    gh: FakeGh,
+    _project: tempfile::TempDir,
+    bus: Arc<EventBus>,
+    runtime: AgentRuntime,
+    scripted: Arc<ScriptedModel>,
+    model: Arc<PayloadModel>,
+}
+
+impl World {
+    fn new() -> Self {
+        let gh = FakeGh::new();
+        let project = tempfile::tempdir().expect("project");
+        let bus = Arc::new(EventBus::new(4096));
+        let sandbox = Arc::new(FakeGhSandbox {
+            bin: gh.path().into(),
+        });
+        let executor = Arc::new(ToolExecutor::with_standard_tools_in(
+            bus.clone(),
+            sandbox.clone(),
+            Some(project.path().into()),
+        ));
+        let scripted = Arc::new(ScriptedModel::new([]));
+        let model = Arc::new(PayloadModel::new(scripted.clone()));
+        let runtime = AgentRuntime::new(bus.clone(), executor.clone(), model.clone());
+        runtime.set_sandbox_escalation(EscalationApproval::Auto, false);
+        executor.set_shell_escalation(runtime.shell_escalation_gate(), sandbox);
+        Self {
+            gh,
+            _project: project,
+            bus,
+            runtime,
+            scripted,
+            model,
+        }
+    }
+
+    fn passing(&self) {
+        self.gh.passing_view(12, SHA_A);
+        self.gh.passing_checks(12);
+    }
+
+    /// Runs a lane: an orchestrator root, a completed implementation Worker, a final Reviewer
+    /// registered with its `review_basis`, and a separate merge Worker that views, checks and
+    /// merges the head. Every run ends on its terminal event.
+    async fn run(&self, declared: Declared, merge: &str) -> Outcome {
+        let scripted = &self.scripted;
+        scripted
+            .add_keyed(
+                REQUEST,
+                [Ok(text_response("coordinated", FinishReason::Stop))],
+            )
+            .await;
+        scripted
+            .add_keyed(
+                "IMPLEMENT",
+                [Ok(text_response(
+                    "Implementation complete",
+                    FinishReason::Stop,
+                ))],
+            )
+            .await;
+        let review_output = match declared {
+            Declared::Approve => verdict_line(SHA_A, "PRIMARY", "APPROVE"),
+            Declared::RequestChanges => verdict_line(SHA_A, "PRIMARY", "REQUEST_CHANGES"),
+            Declared::NoLine => "Reviewed the diff, nothing to declare.".to_owned(),
+            Declared::OtherHead => verdict_line(SHA_B, "PRIMARY", "APPROVE"),
+            Declared::None => "no output".to_owned(),
+        };
+        scripted
+            .add_keyed(
+                "REVIEW",
+                [Ok(text_response(&review_output, FinishReason::Stop))],
+            )
+            .await;
+        scripted
+            .add_keyed(
+                "MERGE",
+                [
+                    Ok(host_call("view", &view_command(12))),
+                    Ok(host_call("checks", &checks_command(12))),
+                    Ok(host_call("merge", merge)),
+                    Ok(finish()),
+                ],
+            )
+            .await;
+
+        let mut events = self.bus.subscribe();
+        let root = self
+            .runtime
+            .delegate_chat(
+                "lane-thread",
+                Role::Orchestrator,
+                REQUEST.into(),
+                RunConfig::default(),
+            )
+            .expect("root run");
+        let mut results = HashMap::new();
+        let mut manifests = Vec::new();
+        let root_done = wait_terminal(&mut events, &mut results, &mut manifests, root);
+        root_done.await;
+        let worker = self
+            .runtime
+            .delegate_background_as_child(root, Role::Worker, "IMPLEMENT", RunConfig::default())
+            .expect("worker");
+        wait_terminal(&mut events, &mut results, &mut manifests, worker).await;
+        let reviewer = if matches!(declared, Declared::None) {
+            None
+        } else {
+            Some(
+                self.runtime
+                    .delegate_background_as_child(
+                        root,
+                        Role::Reviewer,
+                        "REVIEW the implementation",
+                        RunConfig {
+                            review_basis: Some(ReviewBasis {
+                                worker,
+                                models: vec![config::ChainEntryConfig::route("reviewer")],
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("reviewer"),
+            )
+        };
+        if let Some(reviewer) = reviewer {
+            wait_terminal(&mut events, &mut results, &mut manifests, reviewer).await;
+        }
+        let merge_run = self
+            .runtime
+            .delegate_background_as_child(
+                root,
+                Role::Worker,
+                "MERGE the pull request",
+                RunConfig::default(),
+            )
+            .expect("merge worker");
+        wait_terminal(&mut events, &mut results, &mut manifests, merge_run).await;
+        let reviews = self.model.reviews.lock().unwrap().clone();
+        Outcome {
+            reviews,
+            results,
+            manifests,
+            merges: self.gh.merges(),
+            reviewer: reviewer.unwrap_or(merge_run),
+        }
+    }
+}
+
+async fn wait_terminal(
+    events: &mut event_bus::EventReceiver,
+    results: &mut HashMap<String, (bool, String)>,
+    manifests: &mut Vec<ReviewManifest>,
+    run: RunId,
+) {
+    loop {
+        let event = events.recv().await.expect("run events");
+        match event.kind {
+            EventKind::Tool(ToolEvent::ApprovalRequested { .. }) => {
+                panic!("an automatic review must not ask the user")
+            }
+            EventKind::Tool(ToolEvent::ToolCompleted {
+                call_id,
+                is_error,
+                output,
+                parent_call_id: None,
+                ..
+            }) => {
+                results.insert(call_id, (is_error, output.unwrap_or_default()));
+            }
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::ESCALATION_REVIEW_MANIFEST =>
+            {
+                manifests.push(serde_json::from_str(&diagnostic.detail).expect("manifest"));
+            }
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: to @ (AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped),
+                reason,
+                ..
+            }) if run_id == run.to_string() => {
+                assert_eq!(to, AgentRunPhase::Done, "the run ended early: {reason:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+// Given: a lane with a completed implementation Worker, a final Reviewer registered with its
+// review basis that declared an approval for the viewed head, and a merge Worker that viewed,
+// checked and merges that head / When: the merge is reviewed / Then: the payload carries the
+// final-review item and the CI item, the model approves from the payload, and the merge runs once
+#[tokio::test]
+async fn a_reviewed_merge_carries_the_final_review_item_and_runs_once() {
+    let world = World::new();
+    world.passing();
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_A))
+        .await;
+    let item = outcome.item().expect("the merge review carries the item");
+    assert_eq!(item["repo"], REPO);
+    assert_eq!(item["pull_request"], 12);
+    assert_eq!(item["head_sha"], SHA_A);
+    assert_eq!(item["reviews"][0]["declared"], "PRIMARY");
+    assert_eq!(item["reviews"][0]["verdict"], "APPROVE");
+    assert_eq!(item["reviews"][0]["reviewer"], outcome.reviewer.to_string());
+    // The output body never reaches the payload.
+    assert!(!item.to_string().contains("Reviewed the diff"));
+    // The CI item is present separately.
+    assert!(outcome.merge_review()["context"]["run_verification"]["view"]["head_sha"] == SHA_A);
+    let manifest = outcome
+        .manifests
+        .iter()
+        .find(|manifest| {
+            manifest
+                .context
+                .as_ref()
+                .is_some_and(|context| context.evorch_final_reviews.is_some())
+        })
+        .expect("a manifest records the item");
+    let digest = manifest
+        .context
+        .as_ref()
+        .unwrap()
+        .evorch_final_reviews
+        .clone()
+        .unwrap();
+    assert_eq!(digest.sha256, sha256_hex(item.to_string().as_bytes()));
+    assert_eq!(digest.bytes, item.to_string().len() as u64);
+    assert_eq!(
+        outcome.results["merge"],
+        (false, "exit_code: 0\nmerge done".to_owned())
+    );
+    assert_eq!(outcome.merges.len(), 1);
+    assert!(outcome.merges[0].contains("--repo turtton/evorch"));
+}
+
+// Given: cases where the payload cannot support the merge / When: the merge is reviewed / Then:
+// the model refuses from the payload, no merge runs, and the reviewer's output never arrives as
+// permission
+#[tokio::test]
+async fn a_merge_without_payload_evidence_runs_nothing() {
+    // The Reviewer requested changes: the item shows the request and the model refuses.
+    let world = World::new();
+    world.passing();
+    let outcome = world
+        .run(Declared::RequestChanges, &merge_command(12, SHA_A))
+        .await;
+    assert_eq!(
+        outcome.item().unwrap()["reviews"][0]["verdict"],
+        "REQUEST_CHANGES"
+    );
+    assert!(outcome.results["merge"].0, "the merge call was refused");
+    assert!(outcome.merges.is_empty());
+
+    // The Reviewer declared a verdict for another head: no item for this head.
+    let world = World::new();
+    world.passing();
+    let outcome = world
+        .run(Declared::OtherHead, &merge_command(12, SHA_A))
+        .await;
+    assert!(outcome.item().is_none());
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    // The Reviewer wrote no verdict line.
+    let world = World::new();
+    world.passing();
+    let outcome = world.run(Declared::NoLine, &merge_command(12, SHA_A)).await;
+    assert!(outcome.item().is_none());
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    // No final Reviewer at all.
+    let world = World::new();
+    world.passing();
+    let outcome = world.run(Declared::None, &merge_command(12, SHA_A)).await;
+    assert!(outcome.item().is_none());
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+}
+
+// Given: a reviewed head, but the merge pins another head, adds --admin, or the checks are
+// pending or failing / When: reviewed / Then: the payload shows the mismatch or absence and no
+// merge runs
+#[tokio::test]
+async fn a_different_head_admin_or_unready_checks_runs_nothing() {
+    // Another head pinned.
+    let world = World::new();
+    world.passing();
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_B))
+        .await;
+    assert!(outcome.item().is_none());
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    // --admin: the verification record refuses the shape, so neither item is present.
+    let world = World::new();
+    world.passing();
+    let admin =
+        format!("gh pr merge 12 --repo {REPO} --squash --admin --match-head-commit {SHA_A}");
+    let outcome = world.run(Declared::Approve, &admin).await;
+    assert!(outcome.item().is_none());
+    assert!(
+        outcome.merge_review()["context"]
+            .get("run_verification")
+            .is_none(),
+        "no CI verification for an admin merge"
+    );
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    // Pending checks: the check result has a pending bucket, so the payload shows it.
+    let world = World::new();
+    world.gh.passing_view(12, SHA_A);
+    world
+        .gh
+        .checks(12, "build\tpending\t0\thttps://ci/1\t\n", 0);
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_A))
+        .await;
+    assert_eq!(
+        outcome.merge_review()["context"]["run_verification"]["checks"]["pending"],
+        1
+    );
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    // Failing checks: gh exits non-zero, so no CI verification is recorded.
+    let world = World::new();
+    world.gh.passing_view(12, SHA_A);
+    world.gh.checks(12, "build\tfail\t0\thttps://ci/1\t\n", 1);
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_A))
+        .await;
+    assert!(
+        outcome.merge_review()["context"]
+            .get("run_verification")
+            .is_none()
+    );
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    // A different repository in the merge: neither item matches it.
+    let world = World::new();
+    world.passing();
+    let other_repo =
+        format!("gh pr merge 12 --repo other/repo --squash --match-head-commit {SHA_A}");
+    let outcome = world.run(Declared::Approve, &other_repo).await;
+    assert!(outcome.item().is_none());
+    assert!(
+        outcome.merge_review()["context"]
+            .get("run_verification")
+            .is_none()
+    );
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+}
+
+// Given: the existing merge-review shapes / When: the final-review item is added / Then: the
+// agent's own wire input is untouched by it: the item lives only in the one-shot review payload
+#[tokio::test]
+async fn the_final_review_item_never_reaches_the_agent_itself() {
+    let world = World::new();
+    world.passing();
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_A))
+        .await;
+    assert!(outcome.item().is_some());
+    let observed = world.scripted.observed().await;
+    for messages in &observed {
+        for message in messages {
+            for block in &message.content {
+                if let ContentBlock::Text { text } = block {
+                    assert!(!text.contains("evorch_final_reviews"), "{text}");
+                    assert!(!text.contains("EVORCH_PR_REVIEW_V1"), "{text}");
+                }
+            }
+        }
+    }
+    // The instruction stays the shell instruction, with the new item named once.
+    assert_eq!(
+        REVIEW_INSTRUCTION
+            .matches("evorch_final_reviews, when present")
+            .count(),
+        1
+    );
+}

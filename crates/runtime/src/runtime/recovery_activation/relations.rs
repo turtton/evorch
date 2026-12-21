@@ -366,6 +366,8 @@ impl PreparedRelations {
         &self,
         candidate: &mut PreparedRunCandidate,
     ) -> Result<(), RuntimeError> {
+        // A recovery activation is never a new start of this process.
+        candidate.entry.review_source_current = false;
         // Use the validated component, not the not-yet-published runs registry.
         let ancestry = self.ancestries[&candidate.task.run_id];
         candidate.task.ancestry = ancestry;
@@ -475,6 +477,7 @@ impl PreparedRelations {
             parent: source.record.parent,
             escalated_from: None,
             review_thread: source.record.thread.clone(),
+            review_source_current: false,
             completion_relay: if source.intent.terminal_replay_revoked() {
                 CompletionRelay::Automatic
             } else if archive.is_some() {

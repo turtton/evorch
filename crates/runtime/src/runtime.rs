@@ -499,6 +499,10 @@ pub(crate) struct RunEntry {
     /// root binding, else inherited from its parent, so a run keeps the thread whose review
     /// settings judge it after a hand-off has removed the live binding.
     pub(crate) review_thread: Option<String>,
+    /// Whether the entry's current output comes from this process: true for a new start (or a
+    /// same-ID re-registration with a new input after one), false for a restored or hand-off
+    /// registration. Never persisted; used to keep old outputs out of final-review evidence.
+    pub(crate) review_source_current: bool,
     completion_relay: CompletionRelay,
     completion_notice: Arc<crate::mailbox::CompletionNotice>,
     terminal_reason: Option<String>,
@@ -529,6 +533,31 @@ type MessageDelivery = (String, AgentMessage, DeliveryDisposition);
 struct SentRecord {
     sender: RunId,
     recipient: RunId,
+}
+
+impl RunEntry {
+    /// Replaces the entry's current phase and completed output, as a finished run leaves them.
+    #[cfg(test)]
+    pub(crate) fn set_completed_for_test(&mut self, phase: AgentRunPhase, output: Option<String>) {
+        self.phase_tx.send_replace(phase);
+        let (_, rx) = watch::channel(output);
+        self.result_rx = rx;
+        self.idle_turn = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_phase_for_test(&mut self, phase: AgentRunPhase) {
+        self.phase_tx.send_replace(phase);
+    }
+
+    /// Replaces the completion generation without touching the output or its `output_ref`.
+    #[cfg(test)]
+    pub(crate) fn set_completion_generation_for_test(&mut self, generation: u64) {
+        let recipient = self.completion_notice.recipient;
+        let child = self.completion_notice.child;
+        self.completion_notice =
+            crate::mailbox::CompletionNotice::new(recipient, child, generation);
+    }
 }
 
 impl AgentRuntime {
@@ -2312,6 +2341,13 @@ impl AgentRuntime {
             _ => CompletionRelay::Automatic,
         };
         let history_only = matches!(continuation, RunContinuation::Resume { .. });
+        let review_source_current = matches!(
+            continuation,
+            RunContinuation::Fresh
+                | RunContinuation::FreshThread(_)
+                | RunContinuation::Awaited
+                | RunContinuation::Foreground(_)
+        );
         let original_prompt = prompt.clone();
         let mut start_thread = None;
         let (handoff, restored) = match continuation {
@@ -2532,6 +2568,7 @@ impl AgentRuntime {
             model,
             config: config.clone(),
             review_thread: None,
+            review_source_current,
             parent,
             escalated_from,
             completion_relay,

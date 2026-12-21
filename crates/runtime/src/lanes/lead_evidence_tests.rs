@@ -1051,3 +1051,174 @@ async fn a_later_lead_revocation_is_sent_after_the_cited_standing_answer() {
         Some(&"PR の自動マージ許可は取り消す")
     );
 }
+
+// Given: a lane with the user's standing merge authorization (no clause accepting an agent's
+// report), an implementation Worker, a final Reviewer registered with its review_of basis that
+// declared an approval for the head, and a separate merge Worker / When: the merge Worker's
+// merge is reviewed citing that answer / Then: the payload carries the stored answer and the
+// harness's final-review item together, and the verdict is the Reviewer's own declaration
+#[tokio::test]
+async fn a_lane_merge_review_gets_the_standing_answer_and_the_final_review_item_together() {
+    let mut request = brief();
+    request.objective =
+        "Fix issue #1920 in turtton/evorch; this lane's PR is turtton/evorch#1931".into();
+    request.deliverables = vec!["turtton/evorch PR #1931 fixing #1920".into()];
+    request.acceptance_criteria = vec!["final review approves the PR head".into()];
+    let mut w = World::new(request).await;
+    let answer = w.answer(QUESTION, "Merge policy: may lane PRs be merged?", STANDING);
+    let root = w.lane_root();
+    let worker =
+        w.f.runtime
+            .delegate_background_as_child(root, Role::Worker, "IMPLEMENT", RunConfig::default())
+            .unwrap();
+    w.f.runtime.wait(worker).await.unwrap();
+    let reviewer =
+        w.f.runtime
+            .delegate_background_as_child(
+                root,
+                Role::Reviewer,
+                "REVIEW the implementation",
+                RunConfig {
+                    review_basis: Some(crate::ReviewBasis {
+                        worker,
+                        models: vec![config::ChainEntryConfig::route("reviewer")],
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    w.f.runtime.wait(reviewer).await.unwrap();
+    let line = format!(
+        "Reviewed the diff.\n\nEVORCH_PR_REVIEW_V1 turtton/evorch 1931 {HEAD} PRIMARY APPROVE\n"
+    );
+    w.f.runtime.seed_terminal_output_for_test(reviewer, line);
+    let merge_worker =
+        w.f.runtime
+            .delegate_background_as_child(root, Role::Worker, "MERGE", RunConfig::default())
+            .unwrap();
+    w.f.runtime.wait(merge_worker).await.unwrap();
+    // The merge worker's own view and checks: the merge review pairs the CI item with the
+    // final-review item only when the run's verification pins the explicit repository and head.
+    let now = std::time::Instant::now();
+    let cwd = "/work/repo";
+    let view_command = "gh pr view 1931 --repo turtton/evorch --json state,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision";
+    let checks_command = "gh pr checks 1931 --repo turtton/evorch";
+    let shell = |command: &str| {
+        crate::escalation_review::candidate(
+            "shell",
+            &json!({"command": command, "justification": "check", "sandbox_access": "unsandboxed", "cwd": cwd}),
+        )
+    };
+    let job = |body: &str| {
+        let end = body.len();
+        tools::ToolResult::success(format!(
+            "shell job: job-1\nstatus: completed\ncursor: {end}\nexit_code: 0\n{body}"
+        ))
+        .with_detail(json!({
+            "shell_job": {"job_id": "job-1", "status": "completed", "exit_code": 0, "cursor": end,
+                "available_from": 0, "output_end": end, "has_more": false, "output_gap": false},
+            "output_artifact": null
+        }))
+    };
+    let view_body = json!({
+        "state": "OPEN", "headRefOid": HEAD, "isDraft": false, "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN", "reviewDecision": ""
+    })
+    .to_string()
+        + "\n";
+    let checks_body = "build\tpass\t1m\thttps://ci/1\t\n";
+    let verifications = &w.f.runtime.shared.run_verifications;
+    verifications.dispatch(merge_worker, [("v", "shell")]);
+    verifications.settle(
+        merge_worker,
+        "shell",
+        "v",
+        shell(view_command),
+        &job(&view_body),
+        now,
+    );
+    verifications.dispatch(merge_worker, [("c", "shell")]);
+    verifications.settle(
+        merge_worker,
+        "shell",
+        "c",
+        shell(checks_command),
+        &job(checks_body),
+        now,
+    );
+    verifications.dispatch(merge_worker, [("m", "shell")]);
+
+    let model = approving(1);
+    let mut events = w.f.runtime.shared.bus.subscribe();
+    let justification = merge_justification();
+    let decision = gate(&w.f.runtime, model.clone())
+        .decide_execution(
+            &tools::ToolExecutionContext {
+                run_id: merge_worker.to_string(),
+                call_id: Some("m".into()),
+                ..Default::default()
+            },
+            &merge_command(),
+            &justification,
+            tools::tools::shell_escalation::ShellExecutionContext {
+                cwd: Some(std::path::Path::new(cwd)),
+                workspace_root: Some(std::path::Path::new(cwd)),
+                access: tools::tools::shell_escalation::ShellAccess::Host,
+                operation: tools::tools::shell_escalation::ShellOperation::Start,
+            },
+        )
+        .await;
+    assert!(matches!(decision, EscalationDecision::Approve));
+    let sent = payload(&model, 0).await;
+    let lead = lead_of(&sent);
+    let answers: Vec<_> = lead["user_inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|input| input["text"] == STANDING)
+        .collect();
+    assert_eq!(answers.len(), 1, "the stored answer is in the window");
+    assert_eq!(answers[0]["in_reply_to"]["id"], QUESTION);
+    assert_eq!(answers[0]["cited"], true);
+    assert!(sent["context"].get("harness_facts").is_none());
+    let item = &sent["context"]["evorch_final_reviews"];
+    assert_eq!(item["repo"], "turtton/evorch");
+    assert_eq!(item["pull_request"], 1931);
+    assert_eq!(item["head_sha"], HEAD);
+    assert_eq!(item["reviews"][0]["worker"], worker.to_string());
+    assert_eq!(item["reviews"][0]["reviewer"], reviewer.to_string());
+    assert_eq!(item["reviews"][0]["declared"], "PRIMARY");
+    assert_eq!(item["reviews"][0]["verdict"], "APPROVE");
+    // The CI item is present separately, for the same head.
+    assert_eq!(
+        sent["context"]["run_verification"]["view"]["head_sha"],
+        HEAD
+    );
+    // The Reviewer's output text never reaches the payload.
+    assert!(!sent.to_string().contains("Reviewed the diff"));
+    // The standing authorization still comes from the stored answer alone.
+    for (name, part) in [
+        ("lane_brief", &sent["context"]["lane_brief"]),
+        ("delegation_chain", &sent["context"]["delegation_chain"]),
+        ("justification", &sent["justification"]),
+    ] {
+        assert!(!part.to_string().contains("マージしてよい"), "{name}");
+    }
+    let record = manifests(&mut events).remove(0).context.unwrap();
+    assert!(
+        record
+            .lead_thread
+            .unwrap()
+            .cited_evidence_ids
+            .contains(&answer)
+    );
+    let digest = record
+        .evorch_final_reviews
+        .expect("the manifest records the item");
+    assert_eq!(
+        digest.sha256,
+        crate::escalation_review::sha256_hex(item.to_string().as_bytes())
+    );
+    assert_eq!(digest.bytes, item.to_string().len() as u64);
+    assert!(record.run_verification.is_some());
+}
