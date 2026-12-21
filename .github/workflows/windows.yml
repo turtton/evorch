@@ -180,6 +180,7 @@ jobs:
               'formatter_paths_are_readable_in_the_restricted_process',
               'isolated_head_queries_find_the_nearest_repository_and_match_git',
               'metadata_queries_check_each_repository_but_skip_unrelated_worktree_files',
+              'explicit_searches_select_only_exact_roots_and_check_each_ancestor',
               'source_edits_commit_atomically_and_keep_the_eighth_file_checked',
               'reconciliation_holds_all_files_and_reports_mixed_or_unreadable_results',
               'reversible_measurement_matches_git_for_both_object_formats'

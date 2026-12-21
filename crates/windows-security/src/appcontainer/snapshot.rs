@@ -303,7 +303,7 @@ fn names(dir: &File, max: usize, check: Check<'_>) -> io::Result<Vec<OsString>> 
 }
 
 mod scope;
-pub(super) use scope::Scope;
+pub(super) use scope::{Scope, SearchRoots};
 
 struct Import<'a> {
     objects: &'a relative::StagedObjects<'a>,
@@ -348,7 +348,7 @@ impl Import<'_> {
             let tail = selected.and_then(|path| path.strip_prefix(&name).ok());
             let mut handle = relative::open_source(source, path)?;
             let meta = handle.metadata()?;
-            if matches!(scope, Scope::Search(_) | Scope::GitMetadata(_)) && !meta.is_dir() {
+            if scope.requires_directory(&name) && !meta.is_dir() {
                 return Err(denied());
             }
             let modified = meta.modified()?;

@@ -463,3 +463,106 @@ fn scoped_search_pins_the_exact_cwd_and_limits_the_entire_walk() {
     assert!(prepare("fd", cwd, Limits::default(), &mut || Ok(())).is_err());
     f.clean();
 }
+
+#[test]
+fn explicit_searches_select_only_exact_roots_and_check_each_ancestor() {
+    let f = Fixture::new();
+    let sub = f.root.join("sub folder");
+    let target = f.root.join("target");
+    fs::create_dir(&target).unwrap();
+    let outside = f._temp.path().join("unrelated");
+    fs::write(&outside, "other").unwrap();
+    fs::hard_link(outside, target.join("build-artifact")).unwrap();
+    fs::write(sub.join("sibling"), [1; 64]).unwrap();
+    let cmd = r#"rg -g *.txt --files -- "./sub folder/日本語.txt" data data | sort"#;
+    let limits = Limits {
+        entries: 5,
+        depth: 2,
+        bytes: 10,
+    };
+    let start = std::time::Instant::now();
+    let mut held = false;
+    let project = f
+        .command(cmd, "", limits, &mut || {
+            if !held
+                && File::options()
+                    .write(true)
+                    .open(f.root.join("data"))
+                    .is_err()
+            {
+                assert!(fs::rename(f.root.join("data"), f.root.join("moved")).is_err());
+                held = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(held);
+    eprintln!(
+        "Selected two files, five enumerated names, ten bytes in {:?}",
+        start.elapsed()
+    );
+    let view = &project.stage.cwd;
+    assert_eq!(fs::read_to_string(view.join("data")).unwrap(), "file");
+    assert_eq!(
+        fs::read_to_string(view.join("sub folder/日本語.txt")).unwrap(),
+        "確認"
+    );
+    assert!(!view.join("sub folder/sibling").exists());
+    assert!(!view.join("target").exists());
+    project.close().unwrap();
+    let all = Limits::default();
+    // Include the whole selected directory even with a redundant child operand.
+    let overlapping = r#"rg --files "sub folder" "sub folder\日本語.txt""#;
+    let project = f.command(overlapping, "", all, &mut || Ok(())).unwrap();
+    assert!(project.stage.cwd.join("sub folder/sibling").is_file());
+    project.close().unwrap();
+    f.command("rg needle 日本語.txt", "sub folder", limits, &mut || {
+        Ok(())
+    })
+    .unwrap()
+    .close()
+    .unwrap();
+    for (command, cwd, cap) in [
+        (
+            cmd,
+            "",
+            Limits {
+                entries: 4,
+                ..limits
+            },
+        ),
+        (cmd, "", Limits { bytes: 9, ..limits }),
+        (cmd, "", Limits { depth: 1, ..limits }),
+        ("rg --files . data", "", all),
+        ("rg --files", "", all),
+        ("rg x DATA", "", all),
+        ("rg x missing data", "", all),
+        ("fd x data/child", "", all),
+        (r#"fd . "sub folder" "sub folder/日本語.TXT""#, "", all),
+        (r#"fd . "sub folder" "sub folder/missing""#, "", all),
+        ("rg x . missing", "sub folder", all),
+        ("rg x 日本語.txt", "Sub folder", all),
+        ("rg x target", "", all),
+    ] {
+        assert!(
+            f.command(command, cwd, cap, &mut || Ok(())).is_err(),
+            "{command} {cwd}"
+        );
+        f.clean();
+    }
+    let cancelled = f.command(cmd, "", limits, &mut || {
+        if File::options()
+            .write(true)
+            .open(f.root.join("data"))
+            .is_err()
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    });
+    assert!(matches!(cancelled, Err(e) if e.kind()==io::ErrorKind::Interrupted));
+    f.clean();
+    fs::hard_link(sub.join("日本語.txt"), target.join("alias")).unwrap();
+    assert!(f.command(cmd, "", all, &mut || Ok(())).is_err());
+    f.clean();
+}

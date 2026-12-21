@@ -35,6 +35,63 @@ fn reject_alternate_images() {
     rejected("does not match");
 }
 
+// Compare the bundled commands before and after adding unrelated build output.
+// No command may have to copy a sibling to search a named path.
+async fn named_roots(shell: &Shell) -> Vec<Vec<String>> {
+    let mut results = Vec::new();
+    for (cmd, cwd, wanted, omitted) in [
+        ("rg --files sub", ".", "needle 項目.txt", "omitted.txt"),
+        (
+            "rg --no-ignore --files sub",
+            ".",
+            "omitted.txt",
+            "outside.txt",
+        ),
+        (
+            r#"rg matching-line "sub\needle 項目.txt""#,
+            ".",
+            "matching-line",
+            "other.txt",
+        ),
+        (
+            r#"rg --files "needle 項目.txt" other.txt"#,
+            "sub",
+            "needle 項目.txt",
+            "notes.txt",
+        ),
+        ("fd -e txt . sub", ".", "omitted.txt", "outside.txt"),
+        (
+            "rg --files sub docs | rg outside -",
+            ".",
+            "outside.txt",
+            "needle",
+        ),
+    ] {
+        let mut call = json!({"command":cmd});
+        if cwd != "." {
+            call["cwd"] = json!(cwd);
+        }
+        let result = shell
+            .execute(call)
+            .await
+            .unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert!(
+            !result.is_error
+                && result.content.contains(wanted)
+                && !result.content.contains(omitted),
+            "{cmd}: {}",
+            result.content
+        );
+        if cwd == "sub" {
+            assert!(result.content.contains("other.txt"), "{}", result.content);
+        }
+        let mut lines: Vec<_> = result.content.lines().map(str::to_owned).collect();
+        lines.sort();
+        results.push(lines);
+    }
+    results
+}
+
 #[tokio::test]
 async fn packaged_search_uses_only_the_verified_images() {
     if std::env::var_os("EVORCH_TEST_JS_REQUIRED").is_none() {
@@ -125,7 +182,14 @@ async fn packaged_search_uses_only_the_verified_images() {
         "{}",
         all.content
     );
-    fs::hard_link(project.join("source"), project.join("alias")).unwrap();
+    fs::write(project.join(".ignore"), "needle*\n").unwrap();
+    fs::create_dir(project.join("docs")).unwrap();
+    fs::write(project.join("docs/outside.txt"), "other").unwrap();
+    let baseline = named_roots(&shell).await;
+    let target = project.join("target");
+    fs::create_dir(&target).unwrap();
+    fs::hard_link(project.join("source"), target.join("artifact")).unwrap();
+    assert_eq!(named_roots(&shell).await, baseline);
     let scoped = search().await.unwrap();
     assert!(
         !scoped.is_error
@@ -144,9 +208,26 @@ async fn packaged_search_uses_only_the_verified_images() {
         found.content
     );
     let before = ledger.child_stats().registered;
+    for cmd in [
+        "rg --files",
+        "fd . . sub",
+        "rg --files target",
+        "rg --files sub sub/MISSING",
+    ] {
+        assert!(
+            matches!(
+                shell.execute(json!({"command":cmd})).await,
+                Err(ToolError::SpawnFailed { .. })
+            ),
+            "{cmd}"
+        );
+    }
     for command in [
         r".\producer.exe --publish-search | rg published -",
         "type notes.txt | rg updated -",
+        "rg --files . missing",
+        "rg --files NOTES.txt",
+        "rg --files notes.txt/child",
     ] {
         assert!(matches!(
             shell.execute(json!({"command":command, "cwd":"sub"})).await,
@@ -155,6 +236,12 @@ async fn packaged_search_uses_only_the_verified_images() {
     }
     fs::hard_link(cwd.join("notes.txt"), cwd.join("alias")).unwrap();
     assert!(matches!(search().await, Err(ToolError::SpawnFailed { .. })));
+    assert!(matches!(
+        shell
+            .execute(json!({"command":"rg --files sub/notes.txt"}))
+            .await,
+        Err(ToolError::SpawnFailed { .. })
+    ));
     assert_eq!(ledger.child_stats().registered, before);
     shell.drain_shell_jobs("").await.unwrap();
     ledger.join_workers().await.unwrap();

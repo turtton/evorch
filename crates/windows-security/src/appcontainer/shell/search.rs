@@ -1,7 +1,10 @@
 //! Fixed, self-contained search utilities. The shell never looks up these
 //! names on PATH or passes a command string to the bundled executables.
-use super::{super::stage, Image};
-use crate::{denied, relative};
+use super::{
+    super::{snapshot::SearchRoots, stage},
+    Image,
+};
+use crate::denied;
 use std::{ffi::OsString, io};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,6 +18,11 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidInput,
         "expected rg [options] PATTERN [PATH...], rg --files [PATH...], fd [options] [PATTERN [PATH...]], or a pipeline ending in rg [options] PATTERN -",
     )
+}
+
+pub(super) struct Arguments {
+    pub argv: Vec<OsString>,
+    pub roots: SearchRoots,
 }
 
 impl Search {
@@ -35,7 +43,7 @@ impl Search {
     /// Only switches with known arity. Never allow helper commands, archives,
     /// pattern/ignore files, options from the environment or recursive links.
     /// Move validated flags ahead of an explicit end-of-options marker.
-    pub(super) fn arguments(self, words: &[OsString], filter: bool) -> io::Result<Vec<OsString>> {
+    pub(super) fn arguments(self, words: &[OsString], filter: bool) -> io::Result<Arguments> {
         let flags: &[&str] = match self {
             // A subtree snapshot deliberately omits the parent repository.
             // Honor its own .gitignore even without a .git ancestor.
@@ -122,21 +130,22 @@ impl Search {
             };
             args.push(pattern.into());
         }
-        if filter {
+        let roots = if filter {
             if operands != ["-"] {
                 return Err(invalid());
             }
             args.push("-".into());
+            SearchRoots::default()
         } else if operands.is_empty() {
             // No implicit stdin or paths chosen from outside the snapshot.
             args.push(".".into());
+            SearchRoots::default()
         } else {
-            for &path in operands {
-                validate_path(path)?;
-                args.push(path.into());
-            }
-        }
-        Ok(args)
+            let roots = SearchRoots::parse(operands).map_err(|_| invalid())?;
+            args.extend(operands.iter().map(OsString::from));
+            roots
+        };
+        Ok(Arguments { argv: args, roots })
     }
 
     pub(super) fn pin(
@@ -168,21 +177,4 @@ impl Search {
         }
         Image::install(stage, Some(loader), (name, file), size, Some(digest), check)
     }
-}
-
-fn validate_path(path: &str) -> io::Result<()> {
-    if path == "." {
-        return Ok(());
-    }
-    if path == "-" {
-        return Err(invalid());
-    }
-    let path = path
-        .strip_prefix("./")
-        .or_else(|| path.strip_prefix(r".\"))
-        .unwrap_or(path);
-    for part in path.split(['/', '\\']) {
-        relative::check_name(part).map_err(|_| invalid())?;
-    }
-    Ok(())
 }

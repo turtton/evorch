@@ -429,9 +429,13 @@ for diagnosis and use a new output directory.
 * Use the bundled ripgrep and fd to search the selected project.
   Try `rg -n TODO`, `rg --files -g *.rs` or `fd -e rs | rg tests -`.
   If the first command is a search, setting `cwd` to a project
-  subdirectory limits the snapshot to that subtree. Use separate flags
-  and literal relative paths. Ripgrep reads ignore rules within the
-  snapshot even without a Git repository. Use `--no-ignore` to include
+  subdirectory limits the snapshot to that subtree. In large projects,
+  name the files or directories to search. For example, `rg TODO src tests`
+  and `fd -e rs . src` leave unrelated build output out of the snapshot.
+  Use separate flags and exact relative names. Each named path must exist.
+  An explicit `.` path includes the entire working directory. Ripgrep
+  reads ignore rules inside each selected directory even without a Git
+  repository. Use `--no-ignore` to include
   ignored files. fd skips ignore rules by default. For both programs
   `--hidden` includes hidden entries. External helpers, pattern files,
   link following and execution options are unavailable. The launcher checks

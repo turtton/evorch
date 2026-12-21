@@ -6,7 +6,7 @@ use super::{
         snapshot::{Layout, Scope},
     },
     Image, git,
-    search::Search,
+    search::{Arguments, Search},
 };
 use std::{ffi::OsString, fs::File, io, path::PathBuf, sync::Arc};
 
@@ -68,7 +68,7 @@ enum Kind {
     Verifier(Arc<Verifier>),
     Script(OsString),
     Git(git::Operation),
-    Search(Search, Vec<OsString>),
+    Search(Search, Arguments),
     WorkspaceExecutable {
         image: PathBuf,
         args: Vec<OsString>,
@@ -321,7 +321,7 @@ impl Invocation {
             data_only: self.data_only(),
             nested: self.cargo_offline || self.requires_pipes() || self.uses_search(),
             scope: match &self.first.0 {
-                Kind::Search(..) if !cwd.as_os_str().is_empty() => Scope::Search(cwd),
+                Kind::Search(_, args) => Scope::search(cwd, &args.roots),
                 Kind::Git(git::Operation::ListFiles | git::Operation::Head(_)) => {
                     Scope::GitMetadata(cwd)
                 }
@@ -602,7 +602,7 @@ impl Command {
             }
             Kind::Search(tool, args) => (
                 tool.pin(stage, workspace, slot, check)?,
-                Bound::Executable(args),
+                Bound::Executable(args.argv),
             ),
             Kind::Script(script) => (Image::installed()?, Bound::Script(script)),
             Kind::Utility { image, args } => (Image::system(image)?, Bound::Executable(args)),
@@ -906,7 +906,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            args,
+            args.argv,
             [
                 "--no-config",
                 "--no-ignore-parent",
@@ -926,7 +926,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            args,
+            args.argv,
             [
                 "--no-ignore",
                 "--no-ignore-parent",
@@ -949,7 +949,7 @@ mod tests {
             let plan = Invocation::parse(command.to_owned()).unwrap();
             let path = std::path::Path::new("src");
             assert!(
-                matches!(plan.layout(path).unwrap().unwrap().scope, Scope::Search(p) if p == path)
+                matches!(plan.layout(path).unwrap().unwrap().scope, Scope::Search { cwd, .. } if cwd == path)
             );
             assert!(matches!(
                 plan.layout(std::path::Path::new(""))
@@ -968,6 +968,28 @@ mod tests {
                     .scope,
                 Scope::Full
             ));
+        }
+    }
+
+    #[test]
+    fn search_roots_do_not_rewrite_arguments_or_consume_option_values() {
+        for (command, expected) in [
+            (
+                r#"rg -g *.rs -n -- -text ".\code base" a a"#,
+                vec!["-text", r".\code base", "a", "a"],
+            ),
+            ("fd -e rs pat ./src", vec!["pat", "./src"]),
+            ("rg --files -g *.rs -- app lib", vec!["app", "lib"]),
+        ] {
+            let plan = Invocation::parse(command.into()).unwrap();
+            let Kind::Search(_, ref args) = plan.first.0 else {
+                panic!()
+            };
+            let paths = &args.argv[args.argv.iter().position(|arg| arg == "--").unwrap() + 1..];
+            assert_eq!(paths, expected.as_slice());
+            let layout = plan.layout(std::path::Path::new("")).unwrap().unwrap();
+            assert!(matches!(layout.scope, Scope::Search { .. }));
+            assert!(!layout.edit_data);
         }
     }
 
@@ -994,6 +1016,8 @@ mod tests {
             r"rg --files \\host\dir",
             "rg --files aux.log",
             "rg p file:stream",
+            "rg p DIR~1/file",
+            "rg p . DIR~1/file",
             r"rg t .\other\..\..",
             r"rg t sub\\dir",
             "rg p -",

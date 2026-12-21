@@ -3,9 +3,16 @@
 use super::*;
 use std::ffi::OsStr;
 
+mod search;
+pub(in crate::appcontainer) use search::SearchRoots;
+
 pub(in crate::appcontainer) enum Scope<'a> {
     Full,
-    Search(&'a Path),
+    Search {
+        cwd: &'a Path,
+        roots: &'a SearchRoots,
+        whole: bool,
+    },
     /// Queries that need the repository and cwd but no worktree contents.
     GitMetadata(&'a Path),
     /// Project-relative paths to the working directory and the filter.
@@ -60,13 +67,8 @@ impl Scope<'_> {
         *remaining -= listing.len();
         let (cwd, attributes, target) = match self {
             Self::Full => return Ok(listing),
-            Self::Search(path) => {
-                let name = first(path)?.ok_or_else(denied)?;
-                return if exact(&listing, name) {
-                    Ok(vec![name.to_owned()])
-                } else {
-                    Err(denied())
-                };
+            Self::Search { cwd, roots, whole } => {
+                return Self::select_operands(listing, cwd, roots, *whole, check);
             }
             Self::Git { cwd, target } => (*cwd, Some(OsStr::new(".gitattributes")), first(target)?),
             Self::GitMetadata(cwd) => (*cwd, None, None),
@@ -98,10 +100,7 @@ impl Scope<'_> {
         let part = Path::new(name);
         match self {
             Self::Full => Ok(Scope::Full),
-            Self::Search(path) => match path.strip_prefix(part).map_err(|_| denied())? {
-                tail if tail.as_os_str().is_empty() => Ok(Scope::Full),
-                tail => Ok(Scope::Search(tail)),
-            },
+            Self::Search { cwd, roots, whole } => search::child(cwd, roots, *whole, name),
             Self::GitMetadata(cwd) => {
                 if name == ".git" {
                     return Ok(Scope::Full);
