@@ -100,6 +100,7 @@ fn request(run: usize, index: usize) -> [Event; 3] {
             diagnosis,
         }),
         Event::new(ProviderEvent::RequestCompleted {
+            generation: None,
             request_id,
             provider: "openai".into(),
             profile: Some("main".into()),

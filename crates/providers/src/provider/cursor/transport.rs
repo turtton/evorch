@@ -341,6 +341,8 @@ impl Run {
                     Some(bytes) => {
                         self.telemetry.note_body_chunk(bytes.len());
                         if self.buffer.len().saturating_add(bytes.len()) > wire::MAX_FRAME * 2 { return Err(protocol_error("Cursor stream buffer exceeds size limit")); }
+                        // One received chunk of bytes is one receive unit for the generation observation.
+                        self.observer.begin_generation_batch();
                         self.buffer.extend_from_slice(&bytes);
                     }
                     None => { if !self.buffer.is_empty() { return Err(protocol_error("Truncated Cursor Connect frame")); } self.ended = Some(ResponseEnd::Eof); }
@@ -405,11 +407,13 @@ impl Run {
                                 ContentBlock::Text { text: text.clone() }
                             }),
                         }
-                        self.events.push_back(if reasoning {
+                        let event = if reasoning {
                             StreamEvent::ReasoningDelta { text }
                         } else {
                             StreamEvent::TextDelta { text }
-                        });
+                        };
+                        self.observer.note_generation(&event);
+                        self.events.push_back(event);
                     }
                 }
                 2 | 3 | 7 => {

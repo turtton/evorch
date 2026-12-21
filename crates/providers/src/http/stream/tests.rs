@@ -66,6 +66,7 @@ impl FakeInterpreter {
                 },
                 FinishReason::Stop,
             )),
+            generation_excluded: false,
         }
     }
 }
@@ -106,6 +107,7 @@ impl WireStreamInterpreter for FakeInterpreter {
         Ok(FrameInterpretation {
             events: vec![event],
             completion: None,
+            generation_excluded: false,
         })
     }
 
@@ -119,6 +121,7 @@ impl WireStreamInterpreter for FakeInterpreter {
             return Ok(FrameInterpretation {
                 events: Vec::new(),
                 completion: Some((Usage::default(), FinishReason::Length)),
+                generation_excluded: false,
             });
         }
         Ok(FrameInterpretation::default())
@@ -376,6 +379,109 @@ async fn reasoning_then_text_records_exact_ttft() {
         next_provider_event(&mut rx).await,
         ProviderEvent::FirstTokenObserved { ttft_ms: 11, .. }
     ));
+}
+
+// Given: paused time 上の pump で、別の chunk に reasoning と text が届き、遅れて完了する
+// When: 各 chunk を読み、時計を進めながら完了する
+// Then: 新 TTFT は reasoning の chunk、従来 TTFT は text の chunk で、生成区間は使える
+#[tokio::test(start_paused = true)]
+async fn generation_ttft_follows_the_reasoning_chunk_while_the_old_ttft_waits_for_text() {
+    let bus = Arc::new(EventBus::new(16));
+    let mut rx = bus.subscribe();
+    let mut observer = observer(Some(bus));
+    observer.emit_started();
+    let _ = next_provider_event(&mut rx).await;
+    let mut pump = SsePump::new(
+        FakeInterpreter::new(),
+        UsageEmitter::new(None, "test"),
+        "model-a".to_string(),
+        observer,
+    );
+
+    tokio::time::advance(Duration::from_millis(4)).await;
+    pump.push_chunk("data: {\"reasoning\":\"考察\"}\n\n".as_bytes());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), rx.recv())
+            .await
+            .is_err(),
+        "reasoning では従来 TTFT を発行しない"
+    );
+    tokio::time::advance(Duration::from_millis(7)).await;
+    pump.push_chunk("data: {\"text\":\"答え\"}\n\n".as_bytes());
+    assert!(matches!(
+        next_provider_event(&mut rx).await,
+        ProviderEvent::FirstTokenObserved { ttft_ms: 12, .. }
+    ));
+    tokio::time::advance(Duration::from_millis(89)).await;
+    pump.push_chunk("data: [DONE]\n\n".as_bytes());
+
+    let completed = loop {
+        match rx.recv().await.expect("観測イベント").kind {
+            EventKind::Provider(event @ ProviderEvent::RequestCompleted { .. }) => break event,
+            EventKind::Provider(_) | EventKind::Usage(_) | EventKind::Diagnostic(_) => continue,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    };
+    let ProviderEvent::RequestCompleted {
+        duration_ms,
+        generation,
+        output_tokens,
+        ..
+    } = completed
+    else {
+        unreachable!()
+    };
+    assert_eq!(duration_ms, 101);
+    assert_eq!(output_tokens, 5);
+    assert_eq!(
+        generation,
+        Some(event_bus::GenerationObservation {
+            first_ms: 4,
+            usable_span: true,
+        })
+    );
+}
+
+// Given: 1 つの chunk に reasoning と text の両方が入る pump / When: 完了する
+// Then: 新 TTFT は観測されるが、同じ受信単位だけでは生成区間は使えない
+#[tokio::test(start_paused = true)]
+async fn deltas_in_one_chunk_do_not_make_a_usable_generation_span() {
+    let bus = Arc::new(EventBus::new(16));
+    let mut rx = bus.subscribe();
+    let mut observer = observer(Some(bus));
+    observer.emit_started();
+    let _ = next_provider_event(&mut rx).await;
+    let mut pump = SsePump::new(
+        FakeInterpreter::new(),
+        UsageEmitter::new(None, "test"),
+        "model-a".to_string(),
+        observer,
+    );
+
+    tokio::time::advance(Duration::from_millis(30)).await;
+    pump.push_chunk(
+        b"data: {\"reasoning\":\"\xe8\x80\x83\"}\n\ndata: {\"text\":\"\xe7\xad\x94\"}\n\n",
+    );
+    tokio::time::advance(Duration::from_millis(70)).await;
+    pump.push_chunk(b"data: [DONE]\n\n");
+
+    let completed = loop {
+        match rx.recv().await.expect("観測イベント").kind {
+            EventKind::Provider(event @ ProviderEvent::RequestCompleted { .. }) => break event,
+            EventKind::Provider(_) | EventKind::Usage(_) | EventKind::Diagnostic(_) => continue,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    };
+    let ProviderEvent::RequestCompleted { generation, .. } = completed else {
+        unreachable!()
+    };
+    assert_eq!(
+        generation,
+        Some(event_bus::GenerationObservation {
+            first_ms: 30,
+            usable_span: false,
+        })
+    );
 }
 
 // Given: 空 text・tool call・後続 text を含む frame 列 / When: pump が解釈 / Then: tool call でのみ TTFT を一度発行する

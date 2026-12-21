@@ -34,6 +34,10 @@ pub(crate) struct FrameInterpretation {
     /// 終了理由を伴って `Some` になる。完了フレーム以前に受け取った
     /// usage はインタプリタが内部状態として保持する。
     pub completion: Option<(Usage, FinishReason)>,
+    /// この解釈結果の canonical イベントを、生成速度の観測には数えない。
+    /// 終端での引数補完や JSON の閉じ処理、空入力から組み立てた断片など、
+    /// 受け取った生成差分ではないイベントを新観測だけから除くために使う。
+    pub generation_excluded: bool,
 }
 
 /// wire 形式の SSE フレームを canonical イベント列へ解釈するインタプリタ。
@@ -135,6 +139,9 @@ impl<I: WireStreamInterpreter> SsePump<I> {
 
     /// バイトチャンクを消化する。
     fn push_chunk(&mut self, chunk: &[u8]) {
+        // A chunk of bytes is one receive unit: deltas interpreted from it are not
+        // separate observations in time from each other.
+        self.observer.begin_generation_batch();
         match self.parser.feed(chunk) {
             Ok(frames) => self.absorb(frames),
             Err(err) => self.fail_with_sse_error(err),
@@ -229,8 +236,12 @@ impl<I: WireStreamInterpreter> SsePump<I> {
     /// 完了時はアキュムレータを確定させて usage を 1 回だけ発行し、
     /// [`StreamEvent::Completed`] を最後にキューイングする。
     fn absorb_interpretation(&mut self, interpretation: FrameInterpretation) {
+        let counted = !interpretation.generation_excluded;
         for event in interpretation.events {
             self.observer.note_delta(&event);
+            if counted {
+                self.observer.note_generation(&event);
+            }
             self.accumulator.feed(&event);
             self.pending.push_back(Ok(event));
         }

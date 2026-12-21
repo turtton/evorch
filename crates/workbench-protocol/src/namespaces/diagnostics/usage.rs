@@ -94,6 +94,24 @@ pub struct RootTiming {
 /// is the sum of the output tokens over the sum of the durations of the requests that have a
 /// value, so it is weighted by duration.
 ///
+/// `generation_tokens_per_second_x10` is an estimate of the generation rate after the first
+/// streamed output: `(output_tokens - 1)` / (the request duration minus `generation_ttft_ms`),
+/// counting reasoning deltas too, and including the wait from the last delta to completion. It
+/// is present only for a streaming request that reported usage, has more than one output token,
+/// observed a first output before its duration, observed a further nonempty generation delta in
+/// a later receive unit, and (when the provider reported reasoning tokens) also observed a
+/// reasoning delta. Its average sums the numerators and the denominators over the requests that
+/// qualify, subtracting one token per request, so it is not the mean of the rates. A provider
+/// that delivers its whole reasoning as one delta and then streams the visible text overstates
+/// this estimate: the reasoning tokens are counted in the numerator but their time is not.
+///
+/// `ttft_ms` is the time to the first visible output (a nonempty text delta or a tool-call
+/// delta); `generation_ttft_ms` is the time to the first observed generation output, which
+/// includes reasoning deltas. They are different measurements of the same request and are never
+/// substituted for one another. `generation_ttft_ms` is absent for rows written before it
+/// existed, for non-streaming requests and for requests that observed no generation delta; its
+/// average is the mean of the requests that observed one, whether or not they reported usage.
+///
 /// The token counts are of the latest successful response request alone, for the cache hit
 /// rate of that request (`cache_read_tokens / input_tokens`, the input being the normalised
 /// total that includes the cached part). They are absent in an average, and when the
@@ -103,6 +121,10 @@ pub struct RootTiming {
 pub struct RequestTiming {
     pub tokens_per_second_x10: Option<u64>,
     pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_tokens_per_second_x10: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_ttft_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -53,6 +53,7 @@ fn request(id: &str, run_id: &str, parent_run_id: Option<&str>) -> UsageRequestR
         cache_write_tokens: 0,
         reasoning_tokens: None,
         ttft_ms: None,
+        generation: None,
         duration_ms: 1,
         cost_usd: None,
         service_tier: None,

@@ -180,6 +180,7 @@ fn event_sequence() -> Vec<Event> {
         event(
             3,
             ProviderEvent::RequestCompleted {
+                generation: None,
                 cursor_transport: None,
                 usage_reported: true,
                 request_id: "req-1".to_owned(),

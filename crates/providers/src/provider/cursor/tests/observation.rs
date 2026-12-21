@@ -282,12 +282,14 @@ struct Observed {
     completed: Vec<CursorTransportObservation>,
     failed: Vec<CursorTransportObservation>,
     json: Vec<String>,
+    generations: Vec<Option<event_bus::GenerationObservation>>,
 }
 fn observed(receiver: &mut event_bus::EventReceiver) -> Observed {
     let mut observed = Observed {
         completed: Vec::new(),
         failed: Vec::new(),
         json: Vec::new(),
+        generations: Vec::new(),
     };
     for event in receiver.drain_pending_snapshot() {
         let EventKind::Provider(provider) = event.kind else {
@@ -298,10 +300,15 @@ fn observed(receiver: &mut event_bus::EventReceiver) -> Observed {
             .push(serde_json::to_string(&provider).unwrap());
         match provider {
             ProviderEvent::RequestCompleted {
-                cursor_transport, ..
-            } => observed
-                .completed
-                .push(cursor_transport.expect("a started Cursor attempt carries its transport")),
+                cursor_transport,
+                generation,
+                ..
+            } => {
+                observed.generations.push(generation);
+                observed.completed.push(
+                    cursor_transport.expect("a started Cursor attempt carries its transport"),
+                );
+            }
             ProviderEvent::RequestFailed {
                 cursor_transport, ..
             } => observed
@@ -351,6 +358,11 @@ async fn completed_attempt_reports_measured_transport_fields() {
     let first_body = run.first_body_byte_ms.expect("body arrived");
     let first_reasoning = run.first_reasoning_ms.expect("reasoning arrived");
     assert!(first_body <= first_reasoning, "a chunk precedes its parse");
+    // The generation observation of the same attempt starts no later than the reasoning delta
+    // it counts as the first output. Whether the span is usable depends on the wall-clock gap
+    // between chunks, which this real-socket test does not control.
+    let generation = observed.generations[0].expect("the reasoning and text were observed");
+    assert!(generation.first_ms <= first_reasoning);
     // The opening append plus the reply to the blob request.
     assert_eq!(fixture.state.appends.load(Ordering::SeqCst), 2);
     assert_eq!(run.append_count, 2);
@@ -388,6 +400,8 @@ async fn tool_only_turn_without_reasoning_or_checkpoint_leaves_them_unknown() {
     assert_eq!(run.context_tokens, None);
     // The opening append and the tool handoff reply.
     assert_eq!(run.append_count, 2);
+    // The tool name is a generation output, so an observation exists.
+    observed.generations[0].expect("the tool start was observed");
 }
 
 // Given: a server that keeps connections alive, and one that closes them after each response

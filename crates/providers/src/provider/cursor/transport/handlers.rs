@@ -123,14 +123,16 @@ impl Run {
         };
         self.mcp_arguments.record_exec(&id, args)?;
         if self.tool_ids.insert(id.clone()) {
-            self.events.push_back(StreamEvent::ToolCallDelta {
+            let event = StreamEvent::ToolCallDelta {
                 index: self.tool_ids.len() - 1,
                 id: Some(id.clone()),
                 name: Some(name.clone()),
                 // Completion frames may still contribute or correct arguments.
                 // Publish the final JSON once at the protocol terminal boundary.
                 arguments_delta: String::new(),
-            });
+            };
+            self.observer.note_generation(&event);
+            self.events.push_back(event);
             self.content.push(ContentBlock::ToolUse {
                 id,
                 name,

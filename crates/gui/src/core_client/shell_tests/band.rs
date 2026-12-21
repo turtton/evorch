@@ -92,19 +92,22 @@ pub(super) const KIDS: [(&str, &str); 4] = [
 // When: the Subagents tab is drawn
 // Then: the first card of the list, the band and the first stacked pane's text follow from
 //       the top without overlapping, the list keeps its least height, and the first pane's
-//       text shows at least four lines of the body font inside the tab
+//       text shows at least four lines of the body font inside the tab. The card's three
+//       named metrics may make it taller than the smallest list: its header and first
+//       metric row stay in the list and the rest of the card is reached by scrolling it.
 #[test]
 fn the_list_the_band_and_the_first_pane_keep_their_least_in_the_default_dock() {
     for size in [vec2(1024.0, 768.0), vec2(1440.0, 900.0)] {
-        let screen = window(size, &KIDS);
+        let mut screen = window(size, &KIDS);
         let tab = screen.rect(TAB);
         let band = screen.rect(&band_label(1, 1));
-        let card = screen
+        let list = Rect::from_min_max(tab.min, Pos2::new(tab.right(), band.top() - SP_1));
+        let name = screen
             .harness
-            .get_all_by_label("Open pane")
-            .next()
-            .expect("a card of the list")
-            .rect();
+            .get_all_by_label(&name_of("run-1-a"))
+            .map(|node| node.rect())
+            .find(|rect| list.contains_rect(*rect))
+            .unwrap_or_else(|| panic!("{size:?}: the first card's name is not in {list:?}"));
         let text = screen.rect(&transcript("run-1-a"));
         let shown = text.intersect(tab);
 
@@ -113,10 +116,26 @@ fn the_list_the_band_and_the_first_pane_keep_their_least_in_the_default_dock() {
             "{size:?}: the list is {} tall",
             band.top() - tab.top()
         );
-        let list = Rect::from_min_max(tab.min, Pos2::new(tab.right(), band.top() - SP_1));
+        assert!(
+            list.contains_rect(name),
+            "{size:?}: the first card's header {name:?} is in {list:?}"
+        );
+        screen
+            .harness
+            .get_all_by_label("Open pane")
+            .next()
+            .expect("a card of the list")
+            .scroll_to_me();
+        screen.harness.run_steps(4);
+        let card = screen
+            .harness
+            .get_all_by_label("Open pane")
+            .next()
+            .expect("a card of the list")
+            .rect();
         assert!(
             card.intersect(list).height() >= card.height() / 2.0,
-            "{size:?}: card {card:?}, list {list:?}"
+            "{size:?}: the card's buttons are reached in the list: {card:?}, {list:?}"
         );
         assert!(
             band.bottom() <= text.top() + 1.0,
@@ -169,6 +188,13 @@ fn the_column_scrolls_while_the_list_stays_and_open_pane_still_opens_a_tab() {
     assert_eq!(screen.rect(&band_label(1, 1)), band);
     assert!(screen.run_tabs().is_empty());
 
+    screen
+        .harness
+        .get_all_by_label("Open pane")
+        .next()
+        .unwrap()
+        .scroll_to_me();
+    screen.harness.run_steps(4);
     screen
         .harness
         .get_all_by_label("Open pane")
@@ -774,7 +800,13 @@ fn the_list_keeps_its_scroll_position_when_the_tab_splits_and_joins() {
         window(vec2(1440.0, 900.0), &borrowed)
     };
     let tab = screen.rect(TAB);
-    wheel(&screen, Pos2::new(tab.center().x, tab.top() + 40.0), -150.0);
+    // The taller named-metric cards put the first card's button lower: scroll far enough
+    // that the list is visibly scrolled.
+    wheel(
+        &screen,
+        Pos2::new(tab.center().x, tab.top() + 120.0),
+        -300.0,
+    );
     screen.harness.run_steps(6);
     let before = card_tops(&screen);
     assert!(before[0] < tab.top(), "the list is scrolled: {before:?}");

@@ -55,6 +55,10 @@ pub struct UsageRequestRecord {
     /// `None` when the provider did not report a reasoning breakdown.
     pub reasoning_tokens: Option<u64>,
     pub ttft_ms: Option<u64>,
+    /// The streamed generation observation of the request, `None` when none was observed
+    /// and for rows written before it existed. Never inferred from `ttft_ms` or the saved
+    /// deltas.
+    pub generation: Option<event_bus::GenerationObservation>,
     /// Context the provider reported as occupied when the request ended (not the billed tokens).
     /// `None` when none was reported, and for rows written before it was recorded.
     pub context_tokens: Option<u64>,

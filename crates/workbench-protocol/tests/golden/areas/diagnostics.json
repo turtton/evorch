@@ -500,6 +500,7 @@
       "payload": {
         "data": {
           "average": {
+            "generation_tokens_per_second_x10": 750,
             "tokens_per_second_x10": 500,
             "ttft_ms": 1200
           },
@@ -594,12 +595,16 @@
             }
           },
           "conversation_average": {
+            "generation_tokens_per_second_x10": 750,
+            "generation_ttft_ms": 600,
             "tokens_per_second_x10": 500,
             "ttft_ms": 1200
           },
           "current_root_latest": {
             "latest": {
               "cache_read_tokens": 800,
+              "generation_tokens_per_second_x10": 450,
+              "generation_ttft_ms": 500,
               "input_tokens": 1000,
               "tokens_per_second_x10": 333,
               "ttft_ms": 840

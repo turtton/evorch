@@ -266,6 +266,7 @@ mod tests {
                 cache_write_tokens: 0,
                 reasoning_tokens: None,
                 ttft_ms: None,
+                generation: None,
                 duration_ms: 1,
                 cost_usd: Some(cost),
                 usage_reported: true,

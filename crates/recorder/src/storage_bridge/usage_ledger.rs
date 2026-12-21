@@ -97,6 +97,7 @@ impl UsageRecorder {
             cache_write_tokens: 0,
             reasoning_tokens: None,
             ttft_ms: self.first_token_ms.remove(request_id),
+            generation: None,
             context_tokens: None,
             duration_ms: 0,
             cost_usd: None,
@@ -115,8 +116,10 @@ impl UsageRecorder {
                 service_tier,
                 usage_reported,
                 cursor_transport,
+                generation,
                 ..
             }) => {
+                record.generation = *generation;
                 record.context_tokens = cursor_transport
                     .as_ref()
                     .and_then(|observation| observation.context_tokens);

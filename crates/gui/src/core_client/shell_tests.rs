@@ -1254,7 +1254,9 @@ mod progress_band {
     // When: the window is drawn at a roomy and at the smallest size, and the goal's details are
     //       opened
     // Then: from the top the question comes first, then the plan, then the composer, which stays
-    //       whole on screen; the details open inside the band without overlapping any of them
+    //       whole on screen; the details open inside the band without overlapping any of them.
+    //       At the smallest size the named metrics make the status line wrap, so the band
+    //       scrolls: the plan is scrolled into view before its place is checked.
     #[test]
     fn the_question_sits_above_the_plan_and_the_plan_above_the_composer() {
         for (width, height) in [(1440.0, 900.0), (960.0, 600.0)] {
@@ -1264,6 +1266,20 @@ mod progress_band {
                     screen.harness.get_by_label("Show goal details").click();
                 }
                 screen.harness.run_steps(4);
+                if width < 1000.0 {
+                    let plan = screen
+                        .harness
+                        .get_by_label("Plan 50% complete, 2 of 4 tasks completed, 1 blocked")
+                        .rect();
+                    let message = screen.harness.get_by_label("Message").rect();
+                    if plan.max.y > message.min.y {
+                        screen
+                            .harness
+                            .get_by_label("Plan 50% complete, 2 of 4 tasks completed, 1 blocked")
+                            .scroll_to_me();
+                        screen.harness.run_steps(4);
+                    }
+                }
                 let harness = &screen.harness;
                 let question = harness.get_by_label("Question for you").rect();
                 let plan = harness

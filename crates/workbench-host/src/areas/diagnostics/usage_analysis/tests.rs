@@ -65,6 +65,7 @@ fn request(row: &Row<'_>) -> UsageRequestRow {
             cache_write_tokens: 0,
             reasoning_tokens: None,
             ttft_ms: Some(300),
+            generation: None,
             context_tokens: None,
             duration_ms: 0,
             cost_usd: Some(row.recorded_micro_usd as f64 / 1_000_000.0),

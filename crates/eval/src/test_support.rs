@@ -68,6 +68,7 @@ impl ScriptedModel {
     fn report(&self, invocation: &AgentInvocationContext) {
         if let Some(bus) = self.bus.lock().unwrap().as_ref() {
             bus.emit(Event::new(ProviderEvent::RequestCompleted {
+                generation: None,
                 cursor_transport: None,
                 usage_reported: true,
                 request_id: format!("request-{}", self.requests.lock().unwrap().len()),
@@ -217,6 +218,7 @@ pub(crate) fn usage(
         cache_write_tokens: 0,
         reasoning_tokens: None,
         ttft_ms: None,
+        generation: None,
         duration_ms: 1,
         cost_usd: Some(1_000.0),
         service_tier: None,

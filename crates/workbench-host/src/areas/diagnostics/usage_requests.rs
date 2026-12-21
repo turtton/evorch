@@ -292,6 +292,7 @@ mod tests {
             cache_write_tokens: 0,
             reasoning_tokens: None,
             ttft_ms: None,
+            generation: None,
             context_tokens: None,
             duration_ms: 1,
             cost_usd: Some(0.0),

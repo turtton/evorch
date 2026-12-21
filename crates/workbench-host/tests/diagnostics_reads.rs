@@ -110,6 +110,7 @@ fn record(
         cache_write_tokens: 0,
         reasoning_tokens: None,
         ttft_ms: None,
+        generation: None,
         duration_ms: 5,
         cost_usd: cost,
         usage_reported: reported,
@@ -699,6 +700,204 @@ fn the_throughput_of_a_request_counts_the_time_before_its_first_output() {
         throughput(&w, "second"),
         (Some(100), Some(300), Some(1_999)),
         "600 tokens over 3.001 s, not the mean of the two rates"
+    );
+}
+
+// Given: two measurable streaming requests, an old row without a generation observation, and a
+//        newest request that reported no usage but observed its first generation output
+// When: the run's and the thread's usage are read
+// Then: Effective stays as before, Generation is the summed output-minus-one over the summed
+//       spans (not the mean of the rates), TTFT is the mean of the observed requests, and a
+//       newest request without a rate reads as a dash rather than an older request
+#[test]
+fn generation_throughput_and_the_new_ttft_are_aggregated_apart_from_effective() {
+    use event_bus::GenerationObservation;
+    let w = diagnostics_world_keeping(0);
+    let writer = w.store.handle();
+    writer
+        .upsert_thread_runtime(&ThreadUpsert {
+            root_run_id: Some("root".into()),
+            ..thread_row("t", 1)
+        })
+        .unwrap();
+    writer
+        .upsert_run_context(&run_row("root", None, "t"))
+        .unwrap();
+    let request = |id, at, output_tokens, duration_ms, generation| UsageRequestRecord {
+        output_tokens,
+        duration_ms,
+        ttft_ms: Some(duration_ms / 10),
+        generation,
+        ..request_of(id, Some("root"), Some(0.1), at)
+    };
+    let write = |row| {
+        writer.record_usage_requests(vec![row]).unwrap();
+        writer.flush_usage_now().unwrap();
+    };
+    let read = |w: &World, id: &str| {
+        let run = w
+            .read(|| ask_run_usage(w, &format!("{id}-run"), "root"))
+            .data
+            .unwrap();
+        let thread = w
+            .read(|| ask_thread_usage(w, &format!("{id}-thread"), "t"))
+            .data
+            .unwrap();
+        assert_eq!(thread.conversation_average, run.average);
+        assert_eq!(
+            thread.current_root_latest.unwrap().latest,
+            run.latest,
+            "the thread's latest root request is this run's latest"
+        );
+        (run.latest, run.average)
+    };
+
+    write(request(
+        "A",
+        2,
+        101,
+        3_000,
+        Some(GenerationObservation {
+            first_ms: 1_000,
+            usable_span: true,
+        }),
+    ));
+    write(request(
+        "B",
+        3,
+        201,
+        1_500,
+        Some(GenerationObservation {
+            first_ms: 500,
+            usable_span: true,
+        }),
+    ));
+    let (latest, average) = read(&w, "a-and-b");
+    assert_eq!(latest.tokens_per_second_x10, Some(1_340));
+    assert_eq!(latest.generation_tokens_per_second_x10, Some(2_000));
+    assert_eq!(latest.generation_ttft_ms, Some(500));
+    assert_eq!(
+        average.tokens_per_second_x10,
+        Some(671),
+        "302 tokens over 4.5 s = 67.1 tok/s"
+    );
+    assert_eq!(
+        average.generation_tokens_per_second_x10,
+        Some(1_000),
+        "100 and 200 tokens over 2 s and 1 s = 100.0 tok/s, not the mean of 50 and 200"
+    );
+    assert_eq!(average.generation_ttft_ms, Some(750));
+    assert_eq!(average.ttft_ms, Some(225), "the old TTFT is untouched");
+
+    write(request("C", 4, 98, 500, None));
+    write(UsageRequestRecord {
+        usage_reported: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: None,
+        generation: Some(GenerationObservation {
+            first_ms: 300,
+            usable_span: false,
+        }),
+        ..request("D", 5, 0, 1_200, None)
+    });
+    let (latest, average) = read(&w, "with-c-and-d");
+    assert_eq!(latest.tokens_per_second_x10, None);
+    assert_eq!(latest.generation_tokens_per_second_x10, None);
+    assert_eq!(latest.generation_ttft_ms, Some(300));
+    assert_eq!(average.tokens_per_second_x10, Some(800));
+    assert_eq!(average.generation_tokens_per_second_x10, Some(1_000));
+    assert_eq!(
+        average.generation_ttft_ms,
+        Some(600),
+        "(1000 + 500 + 300) / 3"
+    );
+}
+
+// Given: rows that observed a generation span that must not be rated
+// When: the usage of its run is read
+// Then: a missing or inconsistent span is a dash: a single output token, a first output at or
+//       after the duration, an unusable span, and a zero duration or unreported usage
+#[test]
+fn an_unmeasurable_generation_span_is_a_dash() {
+    use event_bus::GenerationObservation;
+    let w = diagnostics_world_keeping(0);
+    let writer = w.store.handle();
+    writer
+        .upsert_thread_runtime(&ThreadUpsert {
+            root_run_id: Some("root".into()),
+            ..thread_row("t", 1)
+        })
+        .unwrap();
+    writer
+        .upsert_run_context(&run_row("root", None, "t"))
+        .unwrap();
+    let span = |first_ms, usable_span| {
+        Some(GenerationObservation {
+            first_ms,
+            usable_span,
+        })
+    };
+    let cases = [
+        ("one-token", 1, 1_000, span(100, true)),
+        ("ends-at-first", 100, 1_000, span(1_000, true)),
+        ("past-duration", 100, 1_000, span(1_001, true)),
+        ("single-burst", 100, 1_000, span(100, false)),
+        ("zero-duration", 100, 0, span(0, true)),
+    ];
+    for (index, (id, output_tokens, duration_ms, generation)) in cases.into_iter().enumerate() {
+        // A thread and root run per case, so each case is read as its own latest request.
+        let thread = format!("t-{id}");
+        let run = format!("r-{id}");
+        writer
+            .upsert_thread_runtime(&ThreadUpsert {
+                root_run_id: Some(run.clone()),
+                ..thread_row(&thread, 1)
+            })
+            .unwrap();
+        writer
+            .upsert_run_context(&run_row(&run, None, &thread))
+            .unwrap();
+        writer
+            .record_usage_requests(vec![UsageRequestRecord {
+                output_tokens,
+                duration_ms,
+                generation,
+                ..request_of(id, Some(&run), Some(0.1), index as i64 + 2)
+            }])
+            .unwrap();
+    }
+    writer.flush_usage_now().unwrap();
+    let read = |w: &World, id: &str| {
+        w.read(|| ask_run_usage(w, &format!("{id}-run"), &format!("r-{id}")))
+            .data
+            .unwrap()
+    };
+    for id in [
+        "one-token",
+        "ends-at-first",
+        "past-duration",
+        "single-burst",
+        "zero-duration",
+    ] {
+        let usage = read(&w, id);
+        assert_eq!(usage.latest.generation_tokens_per_second_x10, None, "{id}");
+    }
+    // The observation later than the duration is not a TTFT of this request either.
+    assert_eq!(read(&w, "past-duration").latest.generation_ttft_ms, None);
+    assert_eq!(
+        read(&w, "ends-at-first").latest.generation_ttft_ms,
+        Some(1_000)
+    );
+    assert_eq!(
+        read(&w, "zero-duration").latest.generation_ttft_ms,
+        Some(0),
+        "a real zero is kept as a measured value"
+    );
+    assert_eq!(
+        read(&w, "single-burst").latest.generation_ttft_ms,
+        Some(100),
+        "the first output time is kept even when the span cannot rate"
     );
 }
 

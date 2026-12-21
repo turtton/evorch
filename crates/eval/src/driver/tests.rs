@@ -493,6 +493,7 @@ fn completed(
     usage_reported: bool,
 ) -> Event {
     Event::new(ProviderEvent::RequestCompleted {
+        generation: None,
         cursor_transport: None,
         usage_reported,
         request_id: "request".into(),

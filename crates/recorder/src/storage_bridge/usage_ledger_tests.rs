@@ -34,6 +34,7 @@ fn priced() -> crate::pricing::SharedUsagePricing {
 
 fn completed(request_id: &str, model: &str) -> Event {
     Event::new(ProviderEvent::RequestCompleted {
+        generation: None,
         cursor_transport: None,
         usage_reported: true,
         request_id: request_id.into(),
@@ -142,6 +143,7 @@ fn unreported_usage_is_not_booked_as_a_known_zero_cost() {
     let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
     let zero = |request_id: &str, usage_reported| {
         Event::new(ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport: None,
             usage_reported,
             request_id: request_id.into(),
@@ -234,6 +236,7 @@ fn fast_and_large_requests_are_recorded_at_their_configured_rates() {
     let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(pricing);
     let request = |request_id: &str, input_tokens: u64, service_tier| {
         Event::new(ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport: None,
             usage_reported: true,
             request_id: request_id.into(),
@@ -305,6 +308,7 @@ fn cursor_observation(context_tokens: Option<u64>) -> event_bus::CursorTransport
 
 fn cursor_completed(request_id: &str, context_tokens: Option<u64>) -> Event {
     Event::new(ProviderEvent::RequestCompleted {
+        generation: None,
         cursor_transport: Some(cursor_observation(context_tokens)),
         usage_reported: true,
         request_id: request_id.into(),
@@ -684,4 +688,81 @@ fn a_completion_whose_request_id_the_ledger_already_holds_keeps_its_event_row() 
         warnings[0].contains("already holds another record"),
         "{warnings:?}"
     );
+}
+
+// Given: a streaming completion carrying a generation observation that differs from its old
+//        TTFT, and one without any observation
+// When: both reach the ledger
+// Then: each row keeps its own observation, the old TTFT correlation is unchanged, and the
+//       price is the same as before the observation existed
+#[test]
+fn the_generation_observation_is_copied_into_the_same_ledger_row_as_the_old_ttft() {
+    use event_bus::GenerationObservation;
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    let observed = |request_id: &str, generation| {
+        let mut event = completed(request_id, "model");
+        if let EventKind::Provider(ProviderEvent::RequestCompleted {
+            generation: slot, ..
+        }) = &mut event.kind
+        {
+            *slot = generation;
+        }
+        event
+    };
+    for event in [
+        Event::new(ProviderEvent::FirstTokenObserved {
+            request_id: "req-1".into(),
+            provider: "openai".into(),
+            profile: Some("main".into()),
+            protocol: "openai-chat-completions".into(),
+            model: "model".into(),
+            ttft_ms: 640,
+            run_id: Some("run-2".into()),
+        }),
+        Event::new(ProviderEvent::FirstTokenObserved {
+            request_id: "req-2".into(),
+            provider: "openai".into(),
+            profile: Some("main".into()),
+            protocol: "openai-chat-completions".into(),
+            model: "model".into(),
+            ttft_ms: 700,
+            run_id: Some("run-2".into()),
+        }),
+    ] {
+        bridge.handle_event(&event).unwrap();
+    }
+
+    bridge
+        .handle_event(&observed(
+            "req-1",
+            Some(GenerationObservation {
+                first_ms: 250,
+                usable_span: true,
+            }),
+        ))
+        .unwrap();
+    bridge.handle_event(&observed("req-2", None)).unwrap();
+
+    let rows = db.usage_requests_between(0, i64::MAX).unwrap();
+    let row = |id: &str| {
+        rows.iter()
+            .find(|row| row.record.request_id == id)
+            .unwrap()
+            .record
+            .clone()
+    };
+    let first = row("req-1");
+    assert_eq!(first.ttft_ms, Some(640), "the old TTFT is not replaced");
+    assert_eq!(
+        first.generation,
+        Some(GenerationObservation {
+            first_ms: 250,
+            usable_span: true,
+        })
+    );
+    let second = row("req-2");
+    assert_eq!(second.ttft_ms, Some(700));
+    assert_eq!(second.generation, None);
+    assert_eq!(first.cost_usd, second.cost_usd);
 }

@@ -199,8 +199,10 @@ pub fn samples() -> AreaSamples {
                     "conversation": {"totals": totals(), "incomplete": true},
                     "current_root_latest": {"run": "run-1", "latest": {
                         "tokens_per_second_x10": 333, "ttft_ms": 840,
+                        "generation_tokens_per_second_x10": 450, "generation_ttft_ms": 500,
                         "input_tokens": 1_000, "cache_read_tokens": 800}},
-                    "conversation_average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200},
+                    "conversation_average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200,
+                        "generation_tokens_per_second_x10": 750, "generation_ttft_ms": 600},
                     "lanes": {"lanes": 2, "total": {"totals": totals(), "incomplete": true}},
                     "wall_ms": 754_000, "running": true}}),
             ),
@@ -209,7 +211,8 @@ pub fn samples() -> AreaSamples {
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "run": "run-1", "total": {"totals": totals(), "incomplete": false},
                     "latest": {"tokens_per_second_x10": 333, "ttft_ms": null},
-                    "average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200},
+                    "average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200,
+                        "generation_tokens_per_second_x10": 750},
                     "measured": {"tokens": 96_000, "source": "provider_context",
                         "local_time": "2026-01-07 12:34:56"},
                     "wall_ms": 12_345, "running": false}}),

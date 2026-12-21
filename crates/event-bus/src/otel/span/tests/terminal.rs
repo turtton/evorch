@@ -26,6 +26,7 @@ fn request_success_ends_with_usage_and_finish_reason_attributes() {
     // When: the request completes.
     let actions = mapper.ingest(&event(
         ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport: None,
             usage_reported: true,
             request_id: "request-1".to_owned(),
@@ -89,6 +90,7 @@ fn unreported_usage_leaves_the_usage_attributes_off_the_span() {
     // When: the provider reported no usage.
     let actions = mapper.ingest(&event(
         ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport: None,
             usage_reported: false,
             request_id: "request-1".to_owned(),

@@ -100,8 +100,14 @@ async fn until(window: &mut Window, shown: impl Fn(&Shared) -> bool) {
     }
 }
 
-fn completed(request_id: &str, run: &str, input_tokens: u64) -> event_bus::Event {
+fn completed(
+    request_id: &str,
+    run: &str,
+    input_tokens: u64,
+    generation: Option<event_bus::GenerationObservation>,
+) -> event_bus::Event {
     event_bus::Event::new(event_bus::ProviderEvent::RequestCompleted {
+        generation,
         cursor_transport: None,
         usage_reported: true,
         request_id: request_id.into(),
@@ -268,13 +274,19 @@ async fn a_completed_provider_request_updates_the_thread_cost_through_the_core_n
     // The provider completes a request: the core commits it and announces it, and the
     // client reads the thread again without anyone asking.
     let bus = boot.runtime.event_bus();
-    bus.emit(completed("req-1", &run, 1_000));
+    // Both requests observed a usable generation span: 4 of 5 output tokens after the first
+    // output, in the 6 ms from it to completion.
+    let span = Some(event_bus::GenerationObservation {
+        first_ms: 4,
+        usable_span: true,
+    });
+    bus.emit(completed("req-1", &run, 1_000, span));
     let asked = thread.clone();
     until(&mut window, move |shared| {
         requests_of(shared, &asked) == Some(1)
     })
     .await;
-    bus.emit(completed("req-2", &run, 2_000));
+    bus.emit(completed("req-2", &run, 2_000, span));
     let asked = thread.clone();
     until(&mut window, move |shared| {
         requests_of(shared, &asked) == Some(2)
@@ -294,6 +306,19 @@ async fn a_completed_provider_request_updates_the_thread_cost_through_the_core_n
         usage.conversation.totals.requests, 2,
         "the thread's root run is the main agent"
     );
+    // The new observation reaches the client's usage read through the same path.
+    let latest = usage.current_root_latest.as_ref().unwrap().latest;
+    assert_eq!(latest.tokens_per_second_x10, Some(5_000));
+    assert_eq!(latest.generation_tokens_per_second_x10, Some(6_667));
+    assert_eq!(latest.generation_ttft_ms, Some(4));
+    let average = usage.conversation_average;
+    assert_eq!(average.tokens_per_second_x10, Some(5_000));
+    assert_eq!(
+        average.generation_tokens_per_second_x10,
+        Some(6_667),
+        "8 tokens over 12 ms, not the mean of two rates"
+    );
+    assert_eq!(average.generation_ttft_ms, Some(4));
 
     actions.send(Action::Shutdown).await.unwrap();
     desktop.await.unwrap();

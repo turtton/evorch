@@ -845,7 +845,7 @@ fn render_latency(ui: &mut Ui, data: &AnalysisData) {
     section(
         ui,
         "Latency",
-        "Time to first token (TTFT) of the retained requests; percentiles are nearest rank",
+        "Time to first token (TTFT) of the retained requests; percentiles are nearest rank. This TTFT counts visible output only, not reasoning.",
     );
     let Some(period) = latency.period else {
         let observed = data.analysis.totals.ttft_count;

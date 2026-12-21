@@ -16,8 +16,9 @@ use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
-    RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
-    context_metric, rate_text, ttft_text, wall_text,
+    GENERATION_HINT, RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint,
+    cache_notice, cache_text, context_metric, generation_rate_value, rate_value, ttft_text,
+    wall_text,
 };
 use super::features::diagnostics::{ContextTarget, WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
@@ -1879,21 +1880,37 @@ fn status_metrics(
     metric_detailed(
         ui,
         &format!(
-            "{} (avg {})",
-            rate_text(latest.tokens_per_second_x10),
-            rate_text(average.tokens_per_second_x10),
+            "Effective {} tok/s (avg {})",
+            rate_value(latest.tokens_per_second_x10),
+            rate_value(average.tokens_per_second_x10),
         ),
-        RATE_HINT,
+        &format!(
+            "{RATE_HINT}\nShown: latest root request; average: retained requests of the conversation's root runs."
+        ),
+        false,
+    );
+    metric_detailed(
+        ui,
+        &format!(
+            "Generation {} tok/s (avg {})",
+            generation_rate_value(latest.generation_tokens_per_second_x10),
+            generation_rate_value(average.generation_tokens_per_second_x10),
+        ),
+        &format!(
+            "{GENERATION_HINT}\nShown: latest root request; average: retained requests of the conversation's root runs."
+        ),
         false,
     );
     metric_detailed(
         ui,
         &format!(
             "TTFT {} (avg {})",
-            ttft_text(latest.ttft_ms),
-            ttft_text(average.ttft_ms),
+            ttft_text(latest.generation_ttft_ms),
+            ttft_text(average.generation_ttft_ms),
         ),
-        TTFT_HINT,
+        &format!(
+            "{TTFT_HINT}\nShown: latest root request; average: retained requests of the conversation's root runs."
+        ),
         false,
     );
     let (label, hint) = context_metric(current.and_then(|run| run.context));
@@ -2016,12 +2033,16 @@ mod tests {
                 latest: RequestTiming {
                     tokens_per_second_x10: Some(333),
                     ttft_ms: Some(840),
+                    generation_tokens_per_second_x10: Some(456),
+                    generation_ttft_ms: Some(840),
                     ..Default::default()
                 },
             }),
             conversation_average: RequestTiming {
                 tokens_per_second_x10: Some(500),
                 ttft_ms: Some(1_200),
+                generation_tokens_per_second_x10: Some(789),
+                generation_ttft_ms: Some(1_200),
                 ..Default::default()
             },
             lanes: Default::default(),
@@ -2044,10 +2065,16 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("— tok/s (avg 50.0 tok/s)");
+        harness.get_by_label("Effective — tok/s (avg 50.0)");
+        harness.get_by_label("Generation — tok/s (avg ~78.9)");
         harness.get_by_label("TTFT — (avg 1.2s)");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());
+        assert!(
+            harness
+                .query_by_label("Generation — tok/s (avg 45.6)")
+                .is_none()
+        );
         assert_eq!(harness.query_all_by_label("$—").count(), 1);
     }
 

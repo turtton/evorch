@@ -300,3 +300,46 @@ fn custom_tool_unknown_incomplete_is_discarded_but_known_reason_is_preserved() {
     .unwrap();
     assert!(response.message.content.is_empty());
 }
+
+// Given: a Responses stream whose function-call arguments arrive as a delta and then as the
+//        restating done event, and a custom tool call whose input only arrives at done
+// When: each frame is interpreted
+// Then: only the frames carrying received deltas are counted by the generation observation;
+//       the done restatements and the synthesized wrapper JSON are excluded, while the
+//       canonical events themselves are unchanged
+#[test]
+fn done_restatements_and_synthesized_json_are_excluded_from_the_generation_observation() {
+    use crate::http::stream::WireStreamInterpreter;
+    let mut interpreter = ResponsesStreamInterpreter::new();
+    let delta = frame(
+        "response.function_call_arguments.delta",
+        json!({"item_id": "fc_0", "output_index": 0, "delta": "{\"path\":"}),
+    );
+    let arguments_done = frame(
+        "response.function_call_arguments.done",
+        json!({"item_id": "fc_0", "output_index": 0, "arguments": "{\"path\":\"a\"}"}),
+    );
+    let added = item("response.output_item.added", "x", 1);
+    let item_done = item("response.output_item.done", "xy", 1);
+    let custom_done = done("xy", 1);
+    for (f, counted, emits) in [
+        (delta, true, true),
+        (arguments_done, false, true),
+        (added, true, true),
+        (item_done, false, true),
+        (custom_done, false, false),
+    ] {
+        let interpreted = interpreter.interpret(f).unwrap();
+        assert_eq!(
+            interpreted.generation_excluded, !counted,
+            "events: {:?}",
+            interpreted.events
+        );
+        assert_eq!(
+            !interpreted.events.is_empty(),
+            emits,
+            "the canonical events still flow: {:?}",
+            interpreted.events
+        );
+    }
+}
