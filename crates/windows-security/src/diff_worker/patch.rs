@@ -1,9 +1,8 @@
-//! Format an index-to-worktree patch. Keep output private until every
+//! Format Git display and reversible replay patches. Keep output private until every
 //! selected file and object has been checked.
 mod replay;
-use super::{config::Settings, index::Entry, repository::unsupported};
-use gix_hash::{ObjectId, Prefix};
-pub(super) use replay::Version;
+use super::{config::Settings, repository::unsupported};
+use gix_hash::{Kind, ObjectId, Prefix};
 use similar::TextDiff;
 use std::io::{self, Write};
 
@@ -58,42 +57,92 @@ fn text(data: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(data).map_err(|_| unsupported())
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Version<'a> {
+    pub id: ObjectId,
+    pub mode: u32,
+    pub data: &'a [u8],
+}
+
+pub(super) enum Format<'a> {
+    Display(&'a gix_odb::Handle, &'a Settings),
+    Replay(Kind),
+}
+
 impl Patch {
-    pub(super) fn append(
+    pub(super) fn change(
         &mut self,
-        store: &gix_odb::Handle,
-        settings: &Settings,
-        entry: &Entry,
-        old: &[u8],
-        new: Option<Vec<u8>>,
+        format: Format<'_>,
+        path: &str,
+        before: Option<Version<'_>>,
+        after: Option<Version<'_>>,
     ) -> io::Result<()> {
-        if new.as_deref() == Some(old) {
+        if before.map(|v| (v.id, v.mode)) == after.map(|v| (v.id, v.mode)) {
             return Ok(());
         }
-        let label = |prefix| settings.quote(&format!("{prefix}/{}", entry.path));
-        let a = label("a");
-        let b = label("b");
-        writeln!(self, "diff --git {a} {b}")?;
-        let previous = abbreviate(store, entry.id)?;
-        let (b, new) = match new.as_deref() {
-            None => {
-                writeln!(self, "deleted file mode {:o}", entry.mode)?;
-                writeln!(self, "index {previous}..0000000")?;
-                if old.is_empty() {
-                    return Ok(());
-                }
-                ("/dev/null", &[][..])
-            }
-            Some(data) => {
-                let next = abbreviate(store, super::blob_id(entry.id.kind(), data)?)?;
-                writeln!(self, "index {previous}..{next} {:o}", entry.mode)?;
-                (b.as_str(), data)
+        let quote = |prefix| {
+            let name = format!("{prefix}/{path}");
+            match format {
+                Format::Replay(_) => gix_quote::ansi_c::quote(name.as_str().into()).to_string(),
+                Format::Display(_, settings) => settings.quote(&name),
             }
         };
-        if binary(old) || binary(new) {
-            return writeln!(self, "Binary files {a} and {b} differ");
+        let a = quote("a");
+        let b = quote("b");
+        let hash = match format {
+            Format::Replay(kind) => kind,
+            Format::Display(_, settings) => settings.format,
+        };
+        let id = |side: Option<Version<'_>>| side.map_or_else(|| ObjectId::null(hash), |v| v.id);
+        let old = id(before);
+        let new = id(after);
+        let mut suffix = String::new();
+        writeln!(self, "diff --git {a} {b}")?;
+        let (from, to) = match (before, after) {
+            (None, Some(v)) => {
+                writeln!(self, "new file mode {:o}", v.mode)?;
+                ("/dev/null", b.as_str())
+            }
+            (Some(v), None) => {
+                writeln!(self, "deleted file mode {:o}", v.mode)?;
+                (a.as_str(), "/dev/null")
+            }
+            (Some(x), Some(y)) => {
+                if x.mode != y.mode {
+                    writeln!(self, "old mode {:o}\nnew mode {:o}", x.mode, y.mode)?;
+                } else {
+                    suffix = format!(" {:o}", x.mode);
+                }
+                (a.as_str(), b.as_str())
+            }
+            (None, None) => return Ok(()),
+        };
+        if old == new {
+            return Ok(());
         }
-        self.text_hunks(&a, b, old, new)
+        let label = |id: ObjectId| match format {
+            Format::Replay(_) => Ok(id.to_string()),
+            Format::Display(_, _) if id.is_null() => Ok("0000000".to_owned()),
+            Format::Display(store, _) => abbreviate(store, id),
+        };
+        writeln!(self, "index {}..{}{suffix}", label(old)?, label(new)?)?;
+        let old = before.map_or(&[][..], |f| f.data);
+        let new = after.map_or(&[][..], |f| f.data);
+        if old.is_empty() && new.is_empty() {
+            return Ok(());
+        }
+        let is_binary = binary(old) || binary(new);
+        if matches!(format, Format::Display(..)) {
+            if is_binary {
+                return writeln!(self, "Binary files {from} and {to} differ");
+            }
+        } else if is_binary || text(old).is_err() || text(new).is_err() {
+            // Replay needs an exact, reversible representation of every blob.
+            writeln!(self, "GIT binary patch")?;
+            replay::literal(self, new)?;
+            return replay::literal(self, old);
+        }
+        self.text_hunks(from, to, old, new)
     }
 
     fn text_hunks(&mut self, a: &str, b: &str, old: &[u8], new: &[u8]) -> io::Result<()> {

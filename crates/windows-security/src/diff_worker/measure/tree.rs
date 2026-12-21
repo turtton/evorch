@@ -3,7 +3,7 @@
 use super::*;
 use gix_object::{Tree, TreeRef, WriteTo, tree::Entry};
 
-type Base = BTreeMap<String, (u32, ObjectId)>;
+pub(super) type Base = BTreeMap<String, (u32, ObjectId)>;
 
 pub(super) fn flatten(
     store: &gix_odb::Handle,

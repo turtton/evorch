@@ -344,11 +344,14 @@ for diagnosis and use a new output directory.
   Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
   Git for Windows line endings unless the repository sets `core.autocrlf`.
   Each object or working file and the entire patch must fit in 16 MiB.
-* Run `git diff` or `git ls-files` as a single isolated command with no
-  flags, pipes or terminal. Both use the same pinned worker. The former
-  shows unstaged changes in the nearest project repository. The latter
-  lists tracked names relative to the current directory, including paths
-  deleted from the working tree. Neither command writes the index.
+* Run `git diff` for unstaged changes in the nearest project repository.
+  Use `git diff --cached` (or `--staged`) to compare HEAD with the index.
+  Until the first commit this shows all staged additions. Simultaneous staged
+  additions and deletions are refused because they may represent renames.
+  Use `git ls-files` to list tracked names relative to the current directory,
+  including paths deleted from the working tree. Run each command alone
+  without pipes or a terminal. The same pinned worker handles all three
+  without writing the index.
 * Run `git status --short` (or `-s`) for names relative to the current
   directory. Use `--porcelain` (or `--porcelain=v1`) for root-relative paths.
   Untracked directories appear once by default. Add `-uall` for individual

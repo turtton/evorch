@@ -7,6 +7,7 @@ pub(super) use repository::resolve;
 
 pub(super) enum Operation {
     Diff(Option<String>),
+    Cached,
     ListFiles,
     Status(crate::git_status::Options),
     Measure(crate::measurement::Baseline),
@@ -15,6 +16,11 @@ impl Operation {
     pub(super) fn prepare(self, stage: &stage::Stage) -> io::Result<Vec<OsString>> {
         match self {
             Self::Diff(path) => repository::prepare(stage, path.as_deref()),
+            Self::Cached => {
+                let mut args = repository::prepare(stage, None)?;
+                args.insert(0, "--cached".into());
+                Ok(args)
+            }
             Self::ListFiles => {
                 // Derive the cwd relative to the *nearest* repository in
                 // the immutable project, using the same checks as git_diff.

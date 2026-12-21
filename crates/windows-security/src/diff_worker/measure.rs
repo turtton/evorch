@@ -3,6 +3,7 @@
 //! configuration fingerprint come from the host, not from a ref in this copy.
 mod files;
 mod refs;
+pub(super) mod staged;
 pub(super) mod status;
 mod tree;
 use super::*;
@@ -94,7 +95,7 @@ fn compare(
         } else {
             None
         };
-        patch.change(hash, path, before, after)?;
+        patch.change(patch::Format::Replay(hash), path, before, after)?;
     }
     Ok((result.finish(hash)?, patch.0))
 }

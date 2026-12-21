@@ -76,48 +76,17 @@ pub(in crate::diff_worker) fn run(
     let mut budget = Budget(512 << 20);
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
-    let base = match refs::head_tree(&git, &store, settings.format, &mut budget)? {
-        Some(tree) => tree::flatten(&store, tree, &mut budget)?,
-        None => BTreeMap::new(),
-    };
+    let base = staged::head(&git, &store, settings.format, &mut budget)?;
     let mut attributes =
         attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
     let files = files::collect(root, entries, settings.ignore_case)?;
-    let index: BTreeMap<_, _> = entries.iter().map(|e| (&e.path, e)).collect();
     let mut names = index::Names::default();
-    for path in base.keys() {
-        names.insert(path)?;
-    }
+    let pairs = staged::compare(&base, entries, &mut names, options.no_renames)?;
     let mut output = patch::Patch::default();
     let mut buf = Vec::new();
-    let mut added = false;
-    let mut deleted = false;
-    for path in base
-        .keys()
-        .chain(index.keys().copied())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        names.check_spelling(path)?;
-        let entry = index.get(path);
-        let staged = match (base.get(path), entry) {
-            (None, Some(_)) => {
-                added = true;
-                'A'
-            }
-            (Some(_), None) => {
-                deleted = true;
-                'D'
-            }
-            (Some(old), Some(new)) if *old != (new.mode, new.id) => 'M',
-            _ => ' ',
-        };
-        if added && deleted && !options.no_renames {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "possible rename, append --no-renames for separate additions and deletions",
-            ));
-        }
-        let unstaged = if let Some(entry) = entry {
+    for (&path, pair) in &pairs {
+        let staged = pair.code();
+        let unstaged = if let Some(entry) = pair.entry {
             let old = original(&store, entry.id, &mut buf)?;
             budget.consume(old.len())?;
             if files.contains_key(path) {
@@ -143,7 +112,10 @@ pub(in crate::diff_worker) fn run(
     }
     let mut last = None;
     for path in files.keys() {
-        if index.contains_key(path) {
+        if pairs
+            .get(path.as_str())
+            .is_some_and(|pair| pair.entry.is_some())
+        {
             continue;
         }
         names.check_spelling(path)?;

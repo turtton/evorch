@@ -509,6 +509,7 @@ impl Command {
             }
             let operation = match rest.trim_matches([' ', '\t']) {
                 "diff" => git::Operation::Diff(None),
+                "diff --staged" | "diff --cached" => git::Operation::Cached,
                 "ls-files" => git::Operation::ListFiles,
                 text => git::Operation::Status(crate::git_status::Options::parse(text).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput,
@@ -695,6 +696,8 @@ mod tests {
     fn git_shell_commands_are_read_only_project_operations() {
         for script in [
             "git diff",
+            "git diff --cached",
+            "git diff --staged",
             "git ls-files",
             "git status --short --untracked-files=all",
             "git status -s",
@@ -711,6 +714,9 @@ mod tests {
             "git status --porcelain=v1 --untracked-files=all -z",
             "git status --short --untracked-files=all | sort",
             "git status --short --untracked-files=all && echo unsafe",
+            "git diff --cached HEAD",
+            "git diff --staged | sort",
+            "git --cached",
             "git diff > patch",
             "git diff -- path",
             "git diff || echo bad",

@@ -134,7 +134,7 @@ impl Settings {
                 "bare" | "filemode" | "sparsecheckout" if boolean(value)? => {
                     return Err(unsupported());
                 }
-                "excludesfile" if status => return Err(unsupported()),
+                "abbrev" | "excludesfile" if status => return Err(unsupported()),
                 "worktree" | "attributesfile" => return Err(unsupported()),
                 _ => (),
             }
@@ -161,6 +161,7 @@ mod tests {
     #[test]
     fn status_rejects_local_output_and_external_ignore_overrides() {
         for config in [
+            "[core]\nabbrev = 12",
             "[core]\nexcludesFile = elsewhere",
             "[status]\nbranch = true",
             "[color]\nstatus = always",

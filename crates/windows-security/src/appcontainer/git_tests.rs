@@ -629,3 +629,55 @@ fn isolated_status_reports_staged_unstaged_and_untracked_without_mutation() {
     fs::write(path(".git/HEAD"), b"ref: refs/heads/../invalid\n").unwrap();
     status("--short", " --no-renames", false);
 }
+
+#[test]
+fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
+    if !requested() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::with_format(format);
+        let path = |name: &str| f.workspace.join(name);
+        let query =
+            |cmd: &str, ok| f.execute("sub folder", Invocation::parse(cmd.into()).unwrap(), ok);
+        let check = |flag: &str| {
+            let expected = f.git(&["diff", flag]);
+            assert!(!expected.is_empty());
+            let index = fs::read(path(".git/index")).unwrap();
+            assert_eq!(query(&format!("git diff {flag}"), true), expected);
+            assert_eq!(fs::read(path(".git/index")).unwrap(), index);
+        };
+        fs::write(path("main"), b"base\r\n").unwrap();
+        fs::write(path("sub folder/例.txt"), b"text\r\n").unwrap();
+        fs::write(path("empty"), []).unwrap();
+        fs::write(path("binary"), b"\0start").unwrap();
+        f.git(&["add", "."]);
+        check("--cached");
+        f.git(&["commit", "-qm", "start"]);
+        f.git(&["pack-refs", "--all"]);
+        fs::write(path("main"), b"staged\r\n").unwrap();
+        fs::write(path("binary"), b"\0end").unwrap();
+        f.git(&["add", "main", "binary"]);
+        f.git(&["update-index", "--chmod=+x", "sub folder/例.txt"]);
+        f.git(&["update-index", "--force-remove", "empty"]);
+        fs::write(path("main"), b"other\r\n").unwrap();
+        check("--staged");
+        fs::write(path("added"), b"extra").unwrap();
+        f.git(&["add", "added"]);
+        query("git diff --cached", false);
+        f.git(&["update-index", "--force-remove", "added"]);
+        // A late missing blob must not leak the patch for "binary".
+        let unknown = "f".repeat(if format == "sha1" { 40 } else { 64 });
+        f.git(&[
+            "update-index",
+            "--cacheinfo",
+            &format!("100644,{unknown},main"),
+        ]);
+        query("git diff --cached", false);
+        if format == "sha1" {
+            fs::write(path("main"), vec![0; (16 << 20) + 1]).unwrap();
+            f.git(&["add", "main"]);
+            query("git diff --staged", false);
+        }
+    }
+}

@@ -382,3 +382,68 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
         );
     }
 }
+
+#[test]
+fn staged_patch_uses_only_head_and_index_even_when_working_files_differ() {
+    for format in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let run = |args: &[&str]| git(root, args, &[]);
+        let put = |path: &str, data: &[u8]| fs::write(root.join(path), data).unwrap();
+        let check = || {
+            let expected = git_bytes(root, &["diff", "--cached"], &[]);
+            let index = root.join(".git/index");
+            let before = fs::read(&index).ok();
+            let got = query(root, Query::Cached).unwrap();
+            assert_eq!(
+                String::from_utf8(got).unwrap(),
+                String::from_utf8(expected).unwrap()
+            );
+            assert_eq!(before, fs::read(index).ok());
+        };
+        run(&[
+            "init",
+            "--template=",
+            "--initial-branch=main",
+            &format!("--object-format={format}"),
+        ]);
+        for key in ["core.autocrlf", "core.filemode"] {
+            run(&["config", key, "false"]);
+        }
+        check();
+        fs::create_dir(root.join("sub")).unwrap();
+        put("sub/one 子", b"initial\r\n");
+        put("bin", b"binary\0start");
+        put("empty", b"");
+        put("exec", b"unchanged\n");
+        put("gone", b"deleted\n");
+        run(&["add", "."]);
+        put("sub/one 子", b"working only");
+        check();
+        run(&["commit", "-qm", "start"]);
+        run(&["repack", "-ad"]);
+        run(&["pack-refs", "--all"]);
+        check();
+        put("sub/one 子", b"staged only");
+        put("bin", b"bin\0new");
+        run(&["add", "sub", "bin"]);
+        run(&["update-index", "--chmod=+x", "exec"]);
+        run(&["update-index", "--force-remove", "gone", "empty"]);
+        put("sub/one 子", b"working again\n");
+        put("bin", b"not staged\n");
+        check();
+        let head = run(&["rev-parse", "HEAD"]);
+        put(".git/HEAD", format!("{head}\n").as_bytes());
+        check();
+        put("sub/.gitattributes", b"* diff=custom\n");
+        assert!(query(root, Query::Cached).is_err());
+        fs::remove_file(root.join("sub/.gitattributes")).unwrap();
+        put("new", b"deleted\n");
+        run(&["add", "new"]);
+        assert!(query(root, Query::Cached).is_err(), "possible rename");
+        fs::remove_file(root.join(".git/index")).unwrap();
+        check();
+        run(&["config", "diff.renames", "copies"]);
+        assert!(query(root, Query::Cached).is_err());
+    }
+}

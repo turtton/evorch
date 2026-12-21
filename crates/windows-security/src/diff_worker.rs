@@ -92,13 +92,15 @@ fn objects(git: &Path, hash: gix_hash::Kind) -> io::Result<gix_odb::Handle> {
 
 enum Query<'a> {
     Diff(Option<&'a str>),
+    Cached,
     ListFiles(&'a str),
     Status(crate::git_status::Options, &'a str),
 }
 
 fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
-    let settings = repository::validate(&git, matches!(operation, Query::Status(..)))?;
+    let settings =
+        repository::validate(&git, matches!(operation, Query::Status(..) | Query::Cached))?;
     let index = git.join("index");
     let entries = if index.try_exists()? {
         index::parse(&read(&index, 64 << 20)?, settings.format)?
@@ -107,6 +109,7 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     };
     let mut patch = patch::Patch::default();
     let filter = match operation {
+        Query::Cached => return measure::staged::run(root, &settings, &entries),
         Query::Status(options, cwd) => {
             return measure::status::run(root, &settings, &entries, options, cwd);
         }
@@ -153,7 +156,26 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
         if let Some(data) = &mut new {
             attributes::clean(data, original, attributes.digest(&entry.path))?;
         }
-        patch.append(&store, &settings, &entry, original, new)?;
+        let before = patch::Version {
+            id: entry.id,
+            mode: entry.mode,
+            data: original,
+        };
+        let after = match new.as_deref() {
+            Some(data) if data == original => continue,
+            Some(data) => Some(patch::Version {
+                id: blob_id(settings.format, data)?,
+                mode: entry.mode,
+                data,
+            }),
+            None => None,
+        };
+        patch.change(
+            patch::Format::Display(&store, &settings),
+            &entry.path,
+            Some(before),
+            after,
+        )?;
     }
     Ok(patch.0)
 }
@@ -177,9 +199,10 @@ pub fn run() -> io::Result<()> {
             .lock()
             .write_all(&measure::run(&root, baseline)?);
     }
+    let cached = first == "--cached";
     let list = first == "--list-files";
     let status = first.to_str().and_then(crate::git_status::Options::parse);
-    let root = PathBuf::from(if list || status.is_some() {
+    let root = PathBuf::from(if cached || list || status.is_some() {
         args.next().ok_or_else(unsupported)?
     } else {
         first
@@ -193,6 +216,11 @@ pub fn run() -> io::Result<()> {
     }
     let operation = if let Some(options) = status {
         Query::Status(options, filter.as_deref().ok_or_else(unsupported)?)
+    } else if cached {
+        if filter.is_some() {
+            return Err(unsupported());
+        }
+        Query::Cached
     } else if list {
         Query::ListFiles(filter.as_deref().ok_or_else(unsupported)?)
     } else {

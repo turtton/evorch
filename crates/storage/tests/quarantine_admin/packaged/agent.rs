@@ -449,6 +449,12 @@ async fn packaged_worker_edits_source_and_verifies_the_git_patch() {
                 name: "shell",
                 args: json!({"command":"git ls-files","cwd":"src"}),
             },
+            #[cfg(windows)]
+            Call {
+                id: "call-shell-index",
+                name: "shell",
+                args: json!({"command":"git diff --cached","cwd":"src"}),
+            },
         ],
     )
     .await;
@@ -467,6 +473,13 @@ async fn packaged_worker_edits_source_and_verifies_the_git_patch() {
                 && !results[4].contains(FILE),
             "{}",
             results[4]
+        );
+        assert!(
+            results[5].contains("exit_code: 0")
+                && results[5].contains(&format!("+{OLD}"))
+                && !results[5].contains(NEW),
+            "{}",
+            results[5]
         );
     }
     for diff in &results[1..3] {
