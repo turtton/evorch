@@ -138,6 +138,50 @@ pub(super) fn validate(git: &Path, purpose: config::Purpose) -> io::Result<Setti
     Ok(settings)
 }
 
+// Git sizes automatic abbreviations from the approximate *packed* object
+// count. Require a complete set of ordinary pack/index pairs.
+pub(super) fn abbreviation_width(git: &Path, store: &gix_odb::Handle) -> io::Result<usize> {
+    let packs = git.join("objects/pack");
+    if packs.try_exists()? {
+        for entry in fs::read_dir(packs)? {
+            let entry = entry?;
+            let name = entry.file_name().into_string().map_err(|_| unsupported())?;
+            if name.to_ascii_lowercase().starts_with("multi-pack-index") {
+                return Err(unsupported());
+            }
+            let path = entry.path();
+            let other = match path.extension().and_then(|s| s.to_str()) {
+                Some("idx") => "pack",
+                Some("pack") => "idx",
+                _ => continue,
+            };
+            if !entry.file_type()?.is_file() || !path.with_extension(other).is_file() {
+                return Err(unsupported());
+            }
+        }
+    }
+    let packed = store.packed_object_count().map_err(|_| unsupported())?;
+    Ok(width(packed))
+}
+
+fn width(packed: u64) -> usize {
+    (u64::BITS - packed.leading_zeros()).div_ceil(2).max(7) as usize
+}
+
+#[test]
+fn automatic_width_uses_packed_object_count_boundaries() {
+    for (count, expected) in [
+        (0, 7),
+        (16383, 7),
+        (16384, 8),
+        (65535, 8),
+        (65536, 9),
+        (82529, 9),
+    ] {
+        assert_eq!(width(count), expected);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

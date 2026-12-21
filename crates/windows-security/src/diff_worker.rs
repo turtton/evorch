@@ -470,7 +470,12 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         let rules = attributes.for_path(&entry.path);
         let after = working_version(before, new.as_mut(), rules.eol)?;
         patch.change(
-            patch::Format::Display(&store, &settings, output),
+            patch::Format::Display {
+                git: &git,
+                store: &store,
+                settings: &settings,
+                output,
+            },
             &entry.path,
             Some(before),
             after,

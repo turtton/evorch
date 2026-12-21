@@ -341,7 +341,12 @@ pub(in crate::diff_worker) fn run(
             return Err(ambiguous_rename());
         }
         output.change(
-            patch::Format::Display(&store, settings, presentation),
+            patch::Format::Display {
+                git: &git,
+                store: &store,
+                settings,
+                output: presentation,
+            },
             path,
             before,
             after,

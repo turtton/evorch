@@ -2,11 +2,16 @@
 //! selected file and object has been checked.
 mod replay;
 mod stats;
-use super::{Output, config::Settings, repository::unsupported};
+use super::{
+    Output,
+    config::Settings,
+    repository::{abbreviation_width, unsupported},
+};
 use crate::git_patch::Stat;
 use gix_hash::{Kind, ObjectId, Prefix};
 use similar::TextDiff;
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: usize = 16 << 20;
@@ -16,6 +21,8 @@ const MAX_LINES: usize = 256_000;
 pub(super) struct Patch {
     bytes: Vec<u8>,
     summary: stats::Summary,
+    // Computed on the first display index line for this snapshot only.
+    abbreviation: Option<usize>,
 }
 
 impl Write for Patch {
@@ -32,8 +39,12 @@ impl Write for Patch {
     }
 }
 
-fn abbreviate(store: &gix_odb::Handle, id: ObjectId) -> io::Result<String> {
-    for length in 7..id.kind().len_in_hex() {
+fn abbreviate(store: &gix_odb::Handle, id: ObjectId, width: usize) -> io::Result<String> {
+    if id.is_null() {
+        return Ok("0".repeat(width));
+    }
+    // An edited working file can have an ID absent from the object store.
+    for length in width..id.kind().len_in_hex() {
         let prefix = Prefix::new(&id, length).map_err(|_| unsupported())?;
         match store
             .lookup_prefix(prefix, None)
@@ -80,7 +91,12 @@ pub(super) struct Version<'a> {
 }
 
 pub(super) enum Format<'a> {
-    Display(&'a gix_odb::Handle, &'a Settings, Output),
+    Display {
+        git: &'a Path,
+        store: &'a gix_odb::Handle,
+        settings: &'a Settings,
+        output: Output,
+    },
     Replay(Kind),
 }
 
@@ -118,7 +134,9 @@ impl Patch {
         if before.map(|v| (v.id, v.mode)) == after.map(|v| (v.id, v.mode)) {
             return Ok(());
         }
-        if let Format::Display(_, settings, output) = format
+        if let Format::Display {
+            settings, output, ..
+        } = format
             && output.names()
         {
             let code = match (before, after) {
@@ -129,7 +147,12 @@ impl Patch {
             };
             return self.named(settings, output, code, path);
         }
-        if let Format::Display(_, settings, Output::Stats { kind, minimal }) = format {
+        if let Format::Display {
+            settings,
+            output: Output::Stats { kind, minimal },
+            ..
+        } = format
+        {
             let old = before.map_or(&[][..], |v| v.data);
             let new = after.map_or(&[][..], |v| v.data);
             let counts = if binary_diff || binary(old) || binary(new) {
@@ -156,14 +179,14 @@ impl Patch {
             let name = format!("{prefix}/{path}");
             match format {
                 Format::Replay(_) => gix_quote::ansi_c::quote(name.as_str().into()).to_string(),
-                Format::Display(_, settings, _) => settings.quote(&name),
+                Format::Display { settings, .. } => settings.quote(&name),
             }
         };
         let a = quote("a");
         let b = quote("b");
         let hash = match format {
             Format::Replay(kind) => kind,
-            Format::Display(_, settings, _) => settings.format,
+            Format::Display { settings, .. } => settings.format,
         };
         let id = |side: Option<Version<'_>>| side.map_or_else(|| ObjectId::null(hash), |v| v.id);
         let old = id(before);
@@ -192,19 +215,27 @@ impl Patch {
         if old == new {
             return Ok(());
         }
-        let label = |id: ObjectId| match format {
-            Format::Replay(_) => Ok(id.to_string()),
-            Format::Display(..) if id.is_null() => Ok("0000000".to_owned()),
-            Format::Display(store, ..) => abbreviate(store, id),
+        let (left, right) = match format {
+            Format::Replay(_) => (old.to_string(), new.to_string()),
+            Format::Display { git, store, .. } => {
+                let width = match self.abbreviation {
+                    Some(width) => width,
+                    None => *self.abbreviation.insert(abbreviation_width(git, store)?),
+                };
+                (
+                    abbreviate(store, old, width)?,
+                    abbreviate(store, new, width)?,
+                )
+            }
         };
-        writeln!(self, "index {}..{}{suffix}", label(old)?, label(new)?)?;
+        writeln!(self, "index {left}..{right}{suffix}")?;
         let old = before.map_or(&[][..], |f| f.data);
         let new = after.map_or(&[][..], |f| f.data);
         if old.is_empty() && new.is_empty() {
             return Ok(());
         }
         let is_binary = binary_diff || binary(old) || binary(new);
-        if matches!(format, Format::Display(..)) {
+        if matches!(format, Format::Display { .. }) {
             if is_binary {
                 return writeln!(self, "Binary files {from} and {to} differ");
             }
@@ -249,3 +280,6 @@ impl Patch {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod labels;
