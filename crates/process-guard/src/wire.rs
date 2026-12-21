@@ -9,9 +9,12 @@ pub const FRAME_LIMIT: usize = 64 * 1024;
 pub const LAUNCH_LIMIT: usize = 16 * 1024 * 1024;
 pub const QUEUE_LIMIT: usize = 256 * 1024;
 /// Descriptors one launch may hand to its target, at 3, 4, ... in order.
-pub const FD_LIMIT: usize = 64;
-/// Room for one `SCM_RIGHTS` message of [`FD_LIMIT`] descriptors, 8-byte aligned.
-type Control = [u64; 64];
+/// Linux's `SCM_MAX_FD`: the most one `SCM_RIGHTS` message carries.
+pub const FD_LIMIT: usize = 253;
+/// Room for one `SCM_RIGHTS` message of [`FD_LIMIT`] descriptors (a 16-byte
+/// header and 4 bytes each), 8-byte aligned, with a word to spare.
+const CONTROL_WORDS: usize = (16 + 4 * FD_LIMIT).div_ceil(8) + 1;
+type Control = [u64; CONTROL_WORDS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -183,7 +186,7 @@ impl Decoder {
     pub fn read(&mut self, s: &mut UnixStream) -> io::Result<usize> {
         let (want, whole, begins_frame) = self.boundary();
         let mut b = [0u8; 8192];
-        let mut control: Control = [0; 64];
+        let mut control: Control = [0; CONTROL_WORDS];
         let mut iov = libc::iovec {
             iov_base: b.as_mut_ptr().cast(),
             iov_len: want.min(b.len()),
@@ -312,7 +315,7 @@ fn send_bytes_with_fds(
                 "guard handshake deadline",
             ));
         }
-        let mut control: Control = [0; 64];
+        let mut control: Control = [0; CONTROL_WORDS];
         let mut iov = libc::iovec {
             iov_base: bytes.as_ptr().cast_mut().cast(),
             iov_len: bytes.len(),

@@ -110,10 +110,7 @@ impl SandboxBoundary {
             let host = if mirrors.is_empty() {
                 cache.host.clone()
             } else {
-                cache
-                    .host
-                    .canonicalize()
-                    .unwrap_or_else(|_| cache.host.clone())
+                resolve_existing(&cache.host)
             };
             // Destination coverage replaces the automatic mount. Canonical
             // source coverage alone must retain its different Cargo/Rustup alias.
@@ -255,6 +252,22 @@ impl SandboxBoundary {
         );
         MountPlan { mounts }
     }
+}
+
+/// `path` with its longest existing ancestor replaced by that ancestor's real
+/// path, so a cache absent below a linked tool home stays absent instead of
+/// passing through the link.
+fn resolve_existing(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            Some(
+                ancestor
+                    .canonicalize()
+                    .ok()?
+                    .join(path.strip_prefix(ancestor).ok()?),
+            )
+        })
+        .unwrap_or_else(|| path.into())
 }
 
 fn sort_aliases(aliases: &mut Vec<BoundaryMount>) {

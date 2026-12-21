@@ -209,3 +209,63 @@ fn a_protected_child_removed_and_restored_mid_wrap_fails_the_wrap() {
     );
     assert!(!locked.join("written").exists());
 }
+
+// Given: a link opened the way the tree opens it / When: the name is swapped for a link to
+// another place before the link is read / Then: the target read is the opened link's, since it is
+// read through the descriptor and never by name.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_link_is_read_through_the_descriptor_that_opened_it() {
+    let f = fixture();
+    let link = f.root.join("link");
+    std::os::unix::fs::symlink("first", &link).unwrap();
+    let parent = rustix::fs::open(&f.root, pin_flags(), rustix::fs::Mode::empty()).unwrap();
+    let opened =
+        rustix::fs::openat(&parent, "link", pin_flags(), rustix::fs::Mode::empty()).unwrap();
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("second", &link).unwrap();
+
+    match classify(opened).unwrap() {
+        Node::Link(target) => assert_eq!(target, Path::new("first")),
+        Node::Fd(_) => panic!("the link was opened as a file"),
+    }
+}
+
+// Given: a read-only region declared inside the writable workspace, which the command replaced
+// by a link to a secret outside / When: wrapping / Then: the wrap fails instead of following the
+// link. A writable source through a link fails too, while a read-only source through a link
+// outside every writable tree is followed, and the command reads it under the real bubblewrap.
+#[test]
+fn links_inside_writable_trees_and_on_writable_sources_fail_the_wrap() {
+    let f = fixture();
+    let workspace = f.root.join("workspace");
+    let secret = made(&f.root, "secret");
+    std::fs::write(secret.join("key"), "secret\n").unwrap();
+    let region = workspace.join("region");
+    std::os::unix::fs::symlink(&secret, &region).unwrap();
+    let data = made(&f.root, "data");
+    std::fs::write(data.join("file"), "data\n").unwrap();
+    let linked = f.root.join("linked");
+    std::os::unix::fs::symlink(&data, &linked).unwrap();
+    let view = f.root.join("view");
+
+    for (mount, needle) in [
+        (declared(&region, &region, ReadOnly), "inside the writable"),
+        (declared(&linked, &view, ReadWrite), "may not pass"),
+    ] {
+        let error = f.wrap(vec![mount], "true", &mut |_| {}).unwrap_err();
+        assert!(matches!(error, SandboxError::InvalidSpec { .. }), "{error}");
+        assert!(error.to_string().contains(needle), "{error}");
+    }
+
+    let wrapped = f
+        .wrap(
+            vec![declared(&linked, &view, ReadOnly)],
+            &format!("read line < {}/file && test \"$line\" = data", text(&view)),
+            &mut |_| {},
+        )
+        .unwrap();
+    let Some(output) = f.run(wrapped) else { return };
+    assert!(output.status.success(), "{output:?}");
+}

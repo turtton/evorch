@@ -64,7 +64,9 @@ impl BwrapSandbox {
             }
             None => {
                 let owned = crate::scratch::Scratch::new().map_err(unavailable)?;
-                (owned.path().to_path_buf(), Some(Arc::new(owned)))
+                // Resolved once, here: a writable source passes through no link.
+                let path = owned.path().canonicalize().map_err(unavailable)?;
+                (path, Some(Arc::new(owned)))
             }
         };
         Ok(Self {
@@ -98,10 +100,18 @@ impl BwrapSandbox {
     ///
     /// Every source is decided once, in a [`SourceTree`], and bound only from
     /// its descriptor: bubblewrap never gets a pathname, which it would resolve
-    /// again. A source the plan fixed is the real path it found, so a link
-    /// anywhere on its way fails it. Any other source is a declared path that
-    /// may pass through a link (`/bin` is `usr/bin` on many systems); the tree
-    /// follows such a link once and keeps where it led, like every other path.
+    /// again.
+    ///
+    /// Links: a declaration is resolved by whoever declares it, on the host,
+    /// when it is declared. From then on only a link outside every writable
+    /// tree is followed, since nothing inside the sandbox can change one:
+    /// - A fixed source (the real path the plan found) and every writable
+    ///   source pass through no link at all.
+    /// - Any other read-only source may follow a link (`/bin` is `usr/bin` on
+    ///   many systems), once, unless the link lies at or below the source of a
+    ///   writable mount of this plan.
+    ///
+    /// Passing through a refused link fails the wrap.
     ///
     /// A source that cannot be pinned fails the wrap, except where leaving it
     /// out only withholds access:
@@ -123,6 +133,11 @@ impl BwrapSandbox {
         use crate::boundary::PathAccess;
         let mut args = vec!["--die-with-parent".to_owned()];
         let mut fds = Vec::new();
+        let writable: Vec<_> = mounts
+            .iter()
+            .filter(|mount| mount.access == PathAccess::ReadWrite)
+            .map(|mount| mount.host.clone())
+            .collect();
         let mut tree = SourceTree::new(opened);
         if self.config.isolate_processes {
             args.push("--unshare-pid".to_owned());
@@ -135,7 +150,9 @@ impl BwrapSandbox {
                         && earlier.host != self.scratch
                         && mount.sandbox.starts_with(&earlier.sandbox)
                 });
-            let fd = match tree.pin(&mount.host, !mount.fixed_root) {
+            let links = (!mount.fixed_root && mount.access == PathAccess::ReadOnly)
+                .then_some(writable.as_slice());
+            let fd = match tree.pin(&mount.host, links) {
                 Ok(fd) => fd,
                 Err(PinError { kind, .. })
                     if kind == std::io::ErrorKind::NotFound
@@ -160,6 +177,16 @@ impl BwrapSandbox {
                 slot.to_string(),
                 mount.sandbox.to_string_lossy().into_owned(),
             ]);
+        }
+        #[cfg(target_os = "linux")]
+        if fds.len() > process_guard::wire::FD_LIMIT {
+            return Err(SandboxError::InvalidSpec {
+                detail: format!(
+                    "the sandbox binds {} sources, but a launch passes at most {} descriptors",
+                    fds.len(),
+                    process_guard::wire::FD_LIMIT
+                ),
+            });
         }
         args.extend(["--dev".to_owned(), "/dev".to_owned()]);
         args.extend(["--proc".to_owned(), "/proc".to_owned()]);
@@ -233,9 +260,15 @@ impl<'a> SourceTree<'a> {
     }
 
     /// The descriptor of the absolute `path`, or why it has none. With
-    /// `follow`, a link on the way is followed to its target once it is in the
-    /// tree; without it, a link anywhere on the way fails the path.
-    fn pin(&mut self, path: &Path, follow: bool) -> Result<Arc<std::os::fd::OwnedFd>, PinError> {
+    /// `follow_outside`, a link on the way that is not at or below one of those
+    /// roots is followed to its target once it is in the tree; any other link
+    /// fails the path.
+    fn pin(
+        &mut self,
+        path: &Path,
+        follow_outside: Option<&[PathBuf]>,
+    ) -> Result<Arc<std::os::fd::OwnedFd>, PinError> {
+        let follow = follow_outside.is_some();
         use std::path::Component;
         let plain = || {
             PinError::new(
@@ -274,10 +307,27 @@ impl<'a> SourceTree<'a> {
             }
             if let Node::Link(target) = &node {
                 links += 1;
+                let inside = follow_outside
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|root| current.starts_with(root));
+                if let Some(root) = inside {
+                    return Err(PinError::new(
+                        std::io::ErrorKind::Other,
+                        &format!(
+                            "{} is a link inside the writable {}, which is never followed",
+                            current.display(),
+                            root.display()
+                        ),
+                    ));
+                }
                 if !follow || links > 40 {
                     return Err(PinError::new(
                         std::io::ErrorKind::Other,
-                        "bind source is a link",
+                        &format!(
+                            "{} is a link, which this source may not pass",
+                            current.display()
+                        ),
                     ));
                 }
                 current.pop();
@@ -345,28 +395,38 @@ fn open_root() -> std::io::Result<std::os::fd::OwnedFd> {
     )?)
 }
 
-/// Opens `name` in the directory `parent`. A link is read instead (Linux opens
-/// the link itself, other systems refuse it), and a parent that is not a
-/// directory fails the open itself.
+/// Opens `name` in the directory `parent`, and decides from that one open
+/// what it is. A parent that is not a directory fails the open itself.
 fn open_child(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<Node, PinError> {
-    use std::os::unix::ffi::OsStringExt;
-    let link = || {
-        let target = rustix::fs::readlinkat(parent, name, Vec::new())?;
-        Ok(Node::Link(PathBuf::from(std::ffi::OsString::from_vec(
-            target.into_bytes(),
-        ))))
-    };
     match rustix::fs::openat(parent, name, pin_flags(), rustix::fs::Mode::empty()) {
-        Ok(child)
-            if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&child)?.st_mode)
-                == rustix::fs::FileType::Symlink =>
-        {
-            link()
+        Ok(child) => classify(child),
+        // Other systems refuse to open a link and run no bubblewrap; only their
+        // tests read the link by name.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Err(rustix::io::Errno::LOOP) => {
+            link_target(rustix::fs::readlinkat(parent, name, Vec::new())?)
         }
-        Ok(child) => Ok(Node::Fd(Arc::new(child))),
-        Err(rustix::io::Errno::LOOP) => link(),
         Err(error) => Err(error.into()),
     }
+}
+
+/// What the opened `child` is. Linux opens a link itself (`O_PATH|O_NOFOLLOW`),
+/// and its target is read through that descriptor (`readlinkat(fd, "")`), so a
+/// link swapped in under the same name afterwards is never read.
+fn classify(child: std::os::fd::OwnedFd) -> Result<Node, PinError> {
+    if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&child)?.st_mode)
+        == rustix::fs::FileType::Symlink
+    {
+        return link_target(rustix::fs::readlinkat(&child, "", Vec::new())?);
+    }
+    Ok(Node::Fd(Arc::new(child)))
+}
+
+fn link_target(target: std::ffi::CString) -> Result<Node, PinError> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(Node::Link(PathBuf::from(std::ffi::OsString::from_vec(
+        target.into_bytes(),
+    ))))
 }
 
 impl Sandbox for BwrapSandbox {
@@ -622,7 +682,7 @@ mod tests {
         BwrapSandbox {
             program: PathBuf::from("bwrap"),
             config,
-            scratch: owned.path().to_path_buf(),
+            scratch: owned.path().canonicalize().unwrap(),
             _owned_scratch: Some(owned),
         }
     }
@@ -1549,6 +1609,53 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    // Given: a Cargo home reached through a linked HOME, inside a writable allowed HOME subtree,
+    // whose caches are absent / When: wrapping / Then: the absent caches are left out instead of
+    // failing on the link, since their existing ancestor was resolved when the plan was made.
+    #[test]
+    fn absent_caches_below_a_linked_tool_home_are_left_out() {
+        let (_dir, root) = real_dir();
+        let home = made(&root, "home");
+        let shared = made(&home, "shared");
+        let linked = root.join("linked-home");
+        std::os::unix::fs::symlink(&home, &linked).unwrap();
+        let mut boundary = SandboxBoundary::new(made(&root, "project"))
+            .cargo_cache(linked.join("shared/cargo"))
+            .with_allowed(LivePaths::new(vec![shared]), PathAccess::ReadWrite);
+        boundary.host_home = Some(home);
+        boundary.rustup_home = None;
+        let mounted = planned_mounts(
+            &sandbox(SandboxConfig::from_boundary(boundary)),
+            &spec(None),
+        );
+        assert!(
+            !mounted.iter().any(|m| m[2].contains(".cargo")),
+            "{mounted:?}"
+        );
+    }
+
+    // Given: more mounts than one launch can pass descriptors for / When: wrapping / Then: the
+    // wrap fails with that limit instead of failing in the launch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plan_beyond_the_descriptor_limit_fails_the_wrap() {
+        let (_dir, root) = real_dir();
+        let sandbox = sandbox(SandboxConfig::new(made(&root, "project")));
+        let mounts: Vec<_> = (0..=process_guard::wire::FD_LIMIT)
+            .map(|index| {
+                fixed(
+                    &root,
+                    &Path::new("/many").join(index.to_string()),
+                    PathAccess::ReadOnly,
+                )
+            })
+            .collect();
+        let error = sandbox
+            .argv_with_pins(&spec(None), &mounts, &mut |_| {})
+            .unwrap_err();
+        assert!(error.to_string().contains("at most"), "{error}");
     }
 
     #[test]
