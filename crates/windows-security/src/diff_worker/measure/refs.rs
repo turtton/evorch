@@ -144,7 +144,13 @@ pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::R
     let mut output = Vec::new();
     let select = |revision, budget: &mut Budget| {
         let tip = head.tip.as_ref().ok_or_else(unsupported)?;
-        history::select(&git, &store, tip, revision, budget)
+        history::select(
+            &git,
+            &store,
+            tip,
+            crate::git_patch::CommitBase::from(revision),
+            budget,
+        )
     };
     match query {
         HeadQuery::Commit { revision, short } => {
@@ -191,7 +197,7 @@ pub(super) fn comparison_trees(
     store: &gix_odb::Handle,
     hash: Kind,
     budget: &mut Budget,
-    base: Revision,
+    base: crate::git_patch::CommitBase,
 ) -> io::Result<(ObjectId, ObjectId)> {
     let mut buf = Vec::new();
     let tip = resolve(

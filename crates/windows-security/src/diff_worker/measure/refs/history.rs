@@ -5,7 +5,7 @@ use super::*;
 pub(super) use tracking::divergence;
 
 const MAX_EDGES: usize = 4096;
-use crate::git_head::{Format, History, Revision};
+use crate::git_head::{Format, History};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// Return the verified commit and tree, without reading beyond the
@@ -14,20 +14,34 @@ pub(super) fn select(
     git: &Path,
     store: &gix_odb::Handle,
     first: &Tip<'_>,
-    revision: Revision,
+    base: crate::git_patch::CommitBase,
     budget: &mut Budget,
 ) -> io::Result<(ObjectId, ObjectId)> {
-    if revision == Revision::HEAD {
+    let depth = base.first.depth();
+    let steps = depth + u8::from(base.second_parent);
+    if steps == 0 {
         return Ok((first.id, first.commit.tree()));
     }
     let mut buf = Vec::new();
     let mut walk = Walk::start(git, store, first.id, budget, &mut buf)?;
-    let mut next = walk.next(first, true, store, budget)?;
-    for _ in 1..revision.depth() {
-        let tip = verified_commit(store, next.ok_or_else(unsupported)?, budget, &mut buf)?;
-        next = walk.next(&tip, true, store, budget)?;
+    let mut step = |tip: &Tip<'_>, position, budget: &mut Budget| {
+        if position < depth {
+            return walk.next(tip, true, store, budget)?.ok_or_else(unsupported);
+        }
+        // ^2 names the second recorded parent, independent of dates.
+        // Do not enqueue or read any of its siblings.
+        if walk.shallow.contains(&tip.id) {
+            return Err(unsupported());
+        }
+        walk.edges.consume(tip.commit.parents.len())?;
+        tip.commit.parents().nth(1).ok_or_else(unsupported)
+    };
+    let mut id = step(first, 0, budget)?;
+    for position in 1..steps {
+        let current = verified_commit(store, id, budget, &mut buf)?;
+        id = step(&current, position, budget)?;
     }
-    let selected = verified_commit(store, next.ok_or_else(unsupported)?, budget, &mut buf)?;
+    let selected = verified_commit(store, id, budget, &mut buf)?;
     Ok((selected.id, selected.commit.tree()))
 }
 

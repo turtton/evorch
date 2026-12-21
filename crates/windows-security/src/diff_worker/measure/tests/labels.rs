@@ -42,7 +42,7 @@ fn object_labels_keep_alias_and_checkout_validation_separate() {
 fn commit_comparisons_report_device_labels_without_opening_them() {
     let base = crate::git_head::Revision::parse("HEAD~1").unwrap();
     let pair = Source::Commits {
-        base,
+        base: base.into(),
         no_renames: true,
     };
     for (format, hash) in [("sha1", Kind::Sha1), ("sha256", Kind::Sha256)] {

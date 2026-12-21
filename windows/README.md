@@ -485,6 +485,12 @@ for diagnosis and use a new output directory.
   Use `git diff HEAD~1 HEAD` to compare the most recent commit with
   its first parent. The first revision can go back up to 100 first-parent
   links. The two-commit form excludes working and staged changes.
+  In the isolated shell, compare a merge with its second parent using
+  `git diff HEAD^2 HEAD`. If the merge is three first-parent steps back,
+  try `git diff --name-status --no-renames HEAD~3^2 HEAD`. The final
+  `^2` counts as one of the 100 steps. It follows the recorded second
+  parent even in a merge with more than two parents. This command does
+  not calculate a merge base or contact a remote.
   Its name reports do not parse the copied index. Both trees
   must fit the shared traversal limits. File-to-directory changes between
   the commits, submodules and partial clones are unsupported.

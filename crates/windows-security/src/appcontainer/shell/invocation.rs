@@ -660,7 +660,9 @@ impl Command {
             }
             let text = rest.trim_matches([' ', '\t']);
             let operation = match split_name(text) {
-                ("diff", args) => git::Operation::diff(&literal_arguments(args)?)?,
+                // Only this typed parser accepts a literal ^2 on a commit.
+                // It rejects carets in paths and never passes text to cmd.exe.
+                ("diff", args) => git::Operation::diff(&argument_words(args)?)?,
                 ("show", args) => git::Operation::show(&literal_arguments(args)?)?,
                 ("ls-files", args) => git::Operation::list_files(&literal_arguments(args)?)?,
                 ("rev-parse" | "branch" | "log", _) => git::Operation::Head(
@@ -770,10 +772,16 @@ impl Command {
     }
 }
 
-fn literal_arguments(mut text: &str) -> io::Result<Vec<OsString>> {
-    // Keep this route free of command expansion, secondary programs,
-    // redirections and cmd metacharacters even when they are quoted.
-    if text.contains(['%', '!', '^', '&', '|', '<', '>', '(', ')'])
+fn literal_arguments(text: &str) -> io::Result<Vec<OsString>> {
+    if text.contains('^') {
+        return Err(invalid());
+    }
+    argument_words(text)
+}
+
+fn argument_words(mut text: &str) -> io::Result<Vec<OsString>> {
+    // Reject expansions, secondary commands and redirections even when quoted.
+    if text.contains(['%', '!', '&', '|', '<', '>', '(', ')'])
         || text.chars().any(|ch| ch.is_control() && ch != '\t')
     {
         return Err(invalid());
@@ -866,6 +874,9 @@ mod tests {
             "git diff --name-status HEAD",
             "git diff HEAD --name-only -- src",
             "git diff HEAD~1 HEAD",
+            "git diff HEAD^2 HEAD",
+            "git diff --name-only HEAD~99^2 HEAD -- directory",
+            r#"git diff --stat --minimal "HEAD~2^2" HEAD"#,
             "git diff HEAD~1",
             "git diff --cached HEAD",
             "git diff --name-status --cached HEAD~20 -- src",
@@ -1060,6 +1071,22 @@ mod tests {
             "git diff HEAD~0 HEAD",
             "git diff HEAD~01 HEAD",
             "git diff HEAD~101 HEAD",
+            "git diff HEAD~100^2 HEAD",
+            "git diff HEAD^2",
+            "git diff --cached HEAD^2 HEAD",
+            "git diff HEAD^1 HEAD",
+            "git diff HEAD^02 HEAD",
+            "git diff HEAD^2^2 HEAD",
+            "git diff HEAD^2~1 HEAD",
+            "git diff HEAD~1^2 HEAD^2",
+            "git diff HEAD^2 HEAD -- src^name",
+            "git diff HEAD^2 HEAD -- HEAD^2",
+            r#"git diff -- "HEAD^2""#,
+            "git diff HE^AD~1 HEAD",
+            "git diff HEAD^2 HEAD ^| sort",
+            "git diff HEAD^2 HEAD ^& echo bad",
+            "git rev-parse HEAD^2",
+            "git ls-files ^2",
             "git diff HEAD~1 HEAD --no-renames",
             "git diff --cached HEAD~1 HEAD",
             "git diff HEAD~1 HEAD -- .git",

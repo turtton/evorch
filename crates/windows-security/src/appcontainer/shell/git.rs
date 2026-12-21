@@ -59,7 +59,7 @@ impl Operation {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git diff [--name-only | --name-status | --numstat [--minimal] | --shortstat [--minimal] | --stat [--minimal]] [--no-renames] [--cached [HEAD or HEAD~N] | HEAD | HEAD~N [HEAD]] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
+                "use git diff [--name-only | --name-status | --numstat [--minimal] | --shortstat [--minimal] | --stat [--minimal]] [--no-renames] [--cached [HEAD or HEAD~N] | HEAD | HEAD~N [HEAD] | HEAD^2 HEAD | HEAD~N^2 HEAD] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
             )
         };
         let mut output = Output::Patch;
@@ -98,19 +98,15 @@ impl Operation {
                 "--no-renames" if !no_renames && base.is_none() => no_renames = true,
                 "--ignore-submodules=all" if !ignore_submodules => ignore_submodules = true,
                 name if base.is_none() && name.starts_with("HEAD") => {
-                    let revision = Revision::parse(name).ok_or_else(invalid)?;
-                    base = Some(revision);
-                    if !cached
-                        && revision != Revision::HEAD
-                        && words.as_slice().first().is_some_and(|s| s == "HEAD")
-                    {
+                    base = Some(name);
+                    if !cached && words.as_slice().first().is_some_and(|s| s == "HEAD") {
                         words.next();
                         two_commits = true;
                     }
                 }
                 "--" => {
                     let name = words.next().and_then(|s| s.to_str()).ok_or_else(invalid)?;
-                    if words.next().is_some() || name.contains(['[', ']']) {
+                    if words.next().is_some() || name.contains(['[', ']', '^']) {
                         return Err(invalid());
                     }
                     let name = name
@@ -142,16 +138,22 @@ impl Operation {
                 return Err(invalid());
             }
             Source::IndexIgnoringSubmodules { no_renames }
-        } else if let Some(base) = base {
+        } else if let Some(name) = base {
             if two_commits {
-                Source::Commits { base, no_renames }
-            } else if !cached && base == Revision::HEAD {
-                Source::Head { no_renames }
-            } else {
-                Source::Against {
-                    base,
-                    cached,
+                Source::Commits {
+                    base: crate::git_patch::CommitBase::parse(name).ok_or_else(invalid)?,
                     no_renames,
+                }
+            } else {
+                let base = Revision::parse(name).ok_or_else(invalid)?;
+                if !cached && base == Revision::HEAD {
+                    Source::Head { no_renames }
+                } else {
+                    Source::Against {
+                        base,
+                        cached,
+                        no_renames,
+                    }
                 }
             }
         } else if cached {

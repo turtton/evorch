@@ -19,6 +19,7 @@ pub(in crate::tools) const SEARCH: &str = concat!(
     "Use git branch --show-current and git rev-parse HEAD for the branch and commit. ",
     "HEAD~N follows 1 to 100 first-parent links, stopping at shallow roots. Try git rev-parse --short HEAD~1 or git show HEAD~1:./main.rs. ",
     "Compare the parent with working files via git diff HEAD~1, the index via git diff --cached HEAD~1 or the latest commit via git diff HEAD~1 HEAD. ",
+    "For a merge's second parent use git diff HEAD^2 HEAD or git diff HEAD~1^2 HEAD. The final ^2 counts as one of the 100 steps. ",
     "Use git log -5 --oneline or git log -1 --format=%B for 1 to 100 commits. Add --first-parent for the main line. ",
     "List paths with git ls-files, git ls-files --stage or git ls-files --unmerged. ",
     "Read committed files with git show HEAD:src/main.rs from the root or git show HEAD:./main.rs relative to cwd. Read the index with git show :./main.rs or a merge stage with git show :2:./main.rs. ",

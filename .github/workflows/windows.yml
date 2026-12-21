@@ -204,6 +204,7 @@ jobs:
               'line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines',
               'graph_widths_match_git_for_scaled_shortened_and_mixed_changes',
               'commit_comparisons_report_device_labels_without_opening_them',
+              'isolated_diff_selects_the_recorded_second_parent_of_a_merge',
               'isolated_git_show_reads_the_committed_blob_without_a_working_file',
               'isolated_index_queries_read_the_requested_stage_and_never_fall_back',
               'isolated_full_index_reads_skipped_files_and_lists_opaque_gitlinks',

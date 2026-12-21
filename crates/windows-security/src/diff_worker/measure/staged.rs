@@ -200,13 +200,16 @@ pub(in crate::diff_worker) fn run(
     let committed;
     let (base, entries, cached, no_renames) = match source {
         Source::Commits { base, no_renames } => {
-            if settings.partial || base == crate::git_head::Revision::HEAD {
+            if settings.partial || base == crate::git_head::Revision::HEAD.into() {
                 return Err(unsupported());
             }
             if let Some(path) = filter
                 && path != "."
             {
                 // Only labels read from verified trees may be device names.
+                if path.contains('^') {
+                    return Err(unsupported());
+                }
                 crate::git_head::check_blob_path(path)?;
             }
             let ids = refs::comparison_trees(&git, &store, settings.format, &mut budget, base)?;
@@ -252,7 +255,7 @@ pub(in crate::diff_worker) fn run(
                 return Err(unsupported());
             }
             let (tree, _) =
-                refs::comparison_trees(&git, &store, settings.format, &mut budget, base)?;
+                refs::comparison_trees(&git, &store, settings.format, &mut budget, base.into())?;
             let before = tree::flatten(&store, tree, &mut budget, links)?;
             coverage.check(before.keys().map(String::as_str))?;
             (before, entries, cached, no_renames)

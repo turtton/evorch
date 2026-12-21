@@ -261,6 +261,8 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("working files via git diff HEAD~1,"));
         assert!(description(name).contains("index via git diff --cached HEAD~1"));
         assert!(description(name).contains("latest commit via git diff HEAD~1 HEAD"));
+        assert!(description(name).contains("git diff HEAD^2 HEAD"));
+        assert!(description(name).contains("git diff HEAD~1^2 HEAD"));
         assert!(description(name).contains("--name-only"));
         assert!(description(name).contains("--name-status"));
         assert!(description(name).contains("During conflicts use these lists without HEAD"));

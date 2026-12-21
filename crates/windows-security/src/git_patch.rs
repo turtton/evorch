@@ -3,6 +3,35 @@
 
 use crate::git_head::Revision;
 
+/// Only a two-commit diff can take a final step to a merge's second
+/// parent. All other queries construct a first-parent endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CommitBase {
+    pub first: Revision,
+    pub second_parent: bool,
+}
+
+impl From<Revision> for CommitBase {
+    fn from(first: Revision) -> Self {
+        Self {
+            first,
+            second_parent: false,
+        }
+    }
+}
+
+impl CommitBase {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        let merge = name.strip_suffix("^2");
+        let first = Revision::parse(merge.unwrap_or(name))?;
+        let steps = first.depth() + u8::from(merge.is_some());
+        (1..=Revision::MAX_DEPTH).contains(&steps).then_some(Self {
+            first,
+            second_parent: merge.is_some(),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Source {
     Worktree {
@@ -18,7 +47,7 @@ pub(crate) enum Source {
         no_renames: bool,
     },
     Commits {
-        base: Revision,
+        base: CommitBase,
         no_renames: bool,
     },
     Against {
@@ -66,15 +95,17 @@ impl Source {
             Self::Index { no_renames: true } => SEPARATE,
             Self::IndexIgnoringSubmodules { no_renames: false } => IGNORE_LINKS,
             Self::IndexIgnoringSubmodules { no_renames: true } => SEPARATE_IGNORE_LINKS,
-            Self::Commits { base, no_renames }
-            | Self::Against {
-                base, no_renames, ..
+            Self::Commits { base, no_renames } => {
+                let parent = if base.second_parent { "^2" } else { "" };
+                let flag = if no_renames { " --no-renames" } else { "" };
+                return Some(format!("{COMMITS} {}{parent}{flag}", base.first));
+            }
+            Self::Against {
+                base,
+                no_renames,
+                cached,
             } => {
-                let mode = match self {
-                    Self::Against { cached: true, .. } => CACHED_FROM,
-                    Self::Against { cached: false, .. } => WORKING_FROM,
-                    _ => COMMITS,
-                };
+                let mode = if cached { CACHED_FROM } else { WORKING_FROM };
                 let flag = if no_renames { " --no-renames" } else { "" };
                 return Some(format!("{mode} {base}{flag}"));
             }
@@ -87,9 +118,15 @@ impl Source {
         let (mode, value) = marker.split_once(' ')?;
         let revision = value.strip_suffix(" --no-renames");
         let no_renames = revision.is_some();
-        let base = Revision::parse(revision.unwrap_or(value))?;
+        let name = revision.unwrap_or(value);
+        if mode == COMMITS {
+            return Some(Self::Commits {
+                base: CommitBase::parse(name)?,
+                no_renames,
+            });
+        }
+        let base = Revision::parse(name)?;
         match mode {
-            COMMITS if base != Revision::HEAD => Some(Self::Commits { base, no_renames }),
             CACHED_FROM | WORKING_FROM if mode == CACHED_FROM || base != Revision::HEAD => {
                 Some(Self::Against {
                     base,
@@ -184,8 +221,8 @@ impl Output {
 #[cfg(all(test, feature = "diff-worker"))]
 #[test]
 fn tree_comparison_markers_only_select_bounded_ancestors() {
-    for name in ["HEAD~1", "HEAD~100"] {
-        let base = Revision::parse(name).unwrap();
+    for name in ["HEAD~1", "HEAD~100", "HEAD^2", "HEAD~1^2", "HEAD~99^2"] {
+        let base = CommitBase::parse(name).unwrap();
         for no_renames in [true, false] {
             let source = Source::Commits { base, no_renames };
             assert_eq!(
@@ -202,6 +239,15 @@ fn tree_comparison_markers_only_select_bounded_ancestors() {
         "HEAD~01",
         "HEAD~101",
         "HEAD~1 HEAD",
+        "HEAD^",
+        "HEAD^1",
+        "HEAD^3",
+        "HEAD^02",
+        "HEAD~01^2",
+        "HEAD~100^2",
+        "HEAD^2^2",
+        "HEAD^2~1",
+        "HEAD^2 HEAD",
         "HEAD~1 --no-renames --no-renames",
     ] {
         let marker = format!("{COMMITS} {name}");
@@ -215,6 +261,12 @@ fn tree_comparison_markers_only_select_bounded_ancestors() {
 #[cfg(all(test, feature = "diff-worker"))]
 #[test]
 fn only_cached_ancestor_name_comparisons_are_metadata_only() {
+    for marker in [
+        "--worktree-from HEAD^2",
+        "--cached-from HEAD~1^2 --no-renames",
+    ] {
+        assert!(Source::with_revision(marker).is_none());
+    }
     for name in ["HEAD", "HEAD~1", "HEAD~100"] {
         let base = Revision::parse(name).unwrap();
         for cached in [false, true] {
@@ -255,7 +307,7 @@ fn statistic_formats_need_both_blobs_and_their_attributes() {
         for source in [
             Source::Index { no_renames: false },
             Source::Commits {
-                base: Revision::parse("HEAD~1").unwrap(),
+                base: CommitBase::parse("HEAD~1").unwrap(),
                 no_renames: true,
             },
             Source::Against {

@@ -5,6 +5,8 @@ use super::*;
 mod attributes;
 #[path = "git_tests/linked.rs"]
 mod linked;
+#[path = "git_tests/merge.rs"]
+mod merge;
 #[path = "git_tests/partial.rs"]
 mod partial;
 #[path = "git_tests/sparse.rs"]

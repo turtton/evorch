@@ -900,7 +900,7 @@ fn line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines() {
     check(Source::Head { no_renames: false }, &["HEAD"], short);
     check(
         Source::Commits {
-            base,
+            base: base.into(),
             no_renames: true,
         },
         &["--no-renames", "HEAD~1", "HEAD"],
@@ -1093,7 +1093,7 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
         git(&["commit", "-qm", "second"]);
         let base = crate::git_head::Revision::parse("HEAD~1").unwrap();
         let source = Source::Commits {
-            base,
+            base: base.into(),
             no_renames: true,
         };
         let flags = ["--no-renames", "HEAD~1", "HEAD"];
@@ -1142,7 +1142,7 @@ fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
                     root,
                     Query::Diff(
                         Source::Commits {
-                            base,
+                            base: base.into(),
                             no_renames: false
                         },
                         None,
@@ -1295,8 +1295,8 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         compare("rev-parse HEAD~2");
         compare("rev-parse --verify HEAD~3");
         assert!(query("rev-parse HEAD~4").is_err());
-        let compare_trees = |n| {
-            let base = crate::git_head::Revision::parse(&format!("HEAD~{n}")).unwrap();
+        let compare_trees = |name| {
+            let base = crate::git_patch::CommitBase::parse(name).unwrap();
             super::super::query(
                 root,
                 super::super::Query::Diff(
@@ -1310,10 +1310,16 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
             )
         };
         assert_eq!(
-            compare_trees(3).unwrap(),
+            compare_trees("HEAD~3").unwrap(),
             git_bytes(root, &["diff", "--name-only", "HEAD~3", "HEAD"], &[])
         );
-        assert!(compare_trees(4).is_err());
+        assert!(compare_trees("HEAD~4").is_err());
+        assert!(compare_trees("HEAD~1^2").is_err());
+        let second = dir.join("objects").join(&side[..2]).join(&side[2..]);
+        fs::rename(&second, root.join("removed")).unwrap();
+        assert!(compare_trees("HEAD^2").is_err());
+        assert!(compare_trees("HEAD~1").is_ok());
+        fs::rename(root.join("removed"), &second).unwrap();
         compare("log -10 --format=%H");
         compare("log --first-parent -n 4 --oneline");
         // The first parent is a shallow root. Its sibling still leads to base.
@@ -1324,8 +1330,9 @@ fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
         ] {
             let at_head = data == merge;
             fs::write(&shallow, data).unwrap();
-            assert_eq!(compare_trees(1).is_err(), at_head);
-            assert!(compare_trees(2).is_err());
+            assert_eq!(compare_trees("HEAD~1").is_err(), at_head);
+            assert_eq!(compare_trees("HEAD^2").is_err(), at_head);
+            assert!(compare_trees("HEAD~2").is_err());
             compare("log -100 --format=%H");
             compare("log --first-parent -n 4 --oneline");
         }

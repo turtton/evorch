@@ -8,6 +8,7 @@ pub(crate) struct Revision(u8);
 
 impl Revision {
     pub(crate) const HEAD: Self = Self(0);
+    pub(crate) const MAX_DEPTH: u8 = 100;
 
     pub(crate) fn parse(name: &str) -> Option<Self> {
         Self::from_suffix(name.strip_prefix("HEAD")?)
@@ -24,7 +25,7 @@ impl Revision {
         digits
             .parse()
             .ok()
-            .filter(|n| (1..=100).contains(n))
+            .filter(|n| (1..=Self::MAX_DEPTH).contains(n))
             .map(Self)
     }
 
@@ -45,7 +46,6 @@ impl Revision {
         Self::from_suffix(marker.strip_prefix(SHOW)?)
     }
 
-    #[cfg(feature = "diff-worker")]
     pub(crate) fn depth(self) -> u8 {
         self.0
     }
