@@ -27,6 +27,8 @@ pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 const PROBE_TARGET: &str = "/usr/bin/true";
 
+const OUTPUT_DIR_ENV: &str = "EVORCH_OUTPUT_DIR";
+
 /// A probed Seatbelt sandbox for pipe (non-PTY) launches.
 #[derive(Debug, Clone)]
 pub struct SeatbeltSandbox {
@@ -94,19 +96,42 @@ impl SeatbeltSandbox {
         })
     }
 
-    fn snapshot(&self) -> BoundarySnapshot {
-        BoundarySnapshot::from_plan(self.config.boundary.mount_plan(Some(&self.scratch), false))
+    /// The private HOME: `HOME` of every command, below the scratch.
+    fn home(&self) -> PathBuf {
+        self.scratch.join("home")
+    }
+
+    /// Prepares the scratch and the links of the private HOME for one wrap, and
+    /// returns the snapshot of the boundary with the paths its profile protects.
+    /// Links are put in place at every wrap, also while earlier commands of
+    /// the scratch run: the host never follows a link on the way, and a link
+    /// grants nothing, so a running command can at most make the wrap fail.
+    pub(super) fn prepare_wrap(
+        &self,
+        opened: &mut dyn FnMut(&Path),
+    ) -> Result<(BoundarySnapshot, Vec<PathBuf>), SandboxError> {
+        let unavailable = |error: std::io::Error| SandboxError::Unavailable {
+            detail: format!("the sandbox scratch directory cannot be created: {error}"),
+        };
+        crate::scratch::ensure_layout(&self.scratch).map_err(unavailable)?;
+        let plan = self.config.boundary.mount_plan(Some(&self.scratch), false);
+        let links = super::home::plan_links(&plan.mounts, Path::exists)?;
+        // Profiles name canonical paths (`/var` is `/private/var`).
+        let home = self
+            .scratch
+            .canonicalize()
+            .map_err(unavailable)?
+            .join("home");
+        super::home::apply_links(&home, &links, opened)?;
+        let protected = super::home::protected_paths(&home, &links);
+        Ok((BoundarySnapshot::from_plan(plan), protected))
     }
 }
 
 impl Sandbox for SeatbeltSandbox {
     fn wrap(&self, spec: CommandSpec) -> Result<WrappedCommand, SandboxError> {
-        crate::scratch::ensure_layout(&self.scratch).map_err(|error| {
-            SandboxError::Unavailable {
-                detail: format!("the sandbox scratch directory cannot be created: {error}"),
-            }
-        })?;
-        self.wrap_snapshot(&self.snapshot(), spec)
+        let (snapshot, protected) = self.prepare_wrap(&mut |_| {})?;
+        self.wrap_snapshot(&snapshot, &protected, spec)
     }
 }
 
@@ -114,9 +139,10 @@ impl SeatbeltSandbox {
     fn wrap_snapshot(
         &self,
         snapshot: &BoundarySnapshot,
+        protected: &[PathBuf],
         spec: CommandSpec,
     ) -> Result<WrappedCommand, SandboxError> {
-        let profile = SeatbeltProfile::compile_launch(snapshot)?;
+        let profile = SeatbeltProfile::compile_launch_protecting(snapshot, protected)?;
         crate::owned::launcher::check_outside(
             snapshot
                 .regions()
@@ -134,8 +160,30 @@ impl SeatbeltSandbox {
             None => boundary.workspace_root.clone(),
         };
         let mut env = merge_environment(spec.extra_env);
-        env.retain(|(key, _)| key != "TMPDIR");
-        env.push(("TMPDIR".to_owned(), utf8(self.scratch.as_os_str())?));
+        env.retain(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "HOME" | "TMPDIR" | "CARGO_HOME" | "RUSTUP_HOME"
+            )
+        });
+        let scratch = utf8(self.scratch.as_os_str())?;
+        let home = utf8(self.home().as_os_str())?;
+        env.extend([
+            ("HOME".to_owned(), home.clone()),
+            ("TMPDIR".to_owned(), scratch.clone()),
+            ("CARGO_HOME".to_owned(), format!("{home}/.cargo")),
+            ("RUSTUP_HOME".to_owned(), format!("{home}/.rustup")),
+        ]);
+        // The host's tool output root is not writable, so an evorch started
+        // inside the sandbox stores its outputs in the scratch, as with bwrap.
+        if !env.iter().any(|(key, _)| key == OUTPUT_DIR_ENV) {
+            env.push((OUTPUT_DIR_ENV.to_owned(), scratch));
+        }
+        // The forwarded PATH keeps its order (Nix wrappers first); the private
+        // Cargo home's binaries come last, as with bwrap.
+        if let Some((_, path)) = env.iter_mut().find(|(key, _)| key == "PATH") {
+            path.push_str(&format!(":{home}/.cargo/bin"));
+        }
         let mut args = profile
             .sandbox_exec_args()
             .iter()

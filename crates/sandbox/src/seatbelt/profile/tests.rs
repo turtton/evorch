@@ -530,3 +530,42 @@ fn a_launch_profile_adds_only_the_reviewed_base_rules_around_the_regions() {
         }
     }
 }
+
+// Given: a writable region and two paths inside it to protect, one of them also a region root /
+// When: the launch profile is compiled with them / Then: each gets one write denial on its literal
+// path after every region and before the device rules, reusing the parameter of an equal root, and
+// a relative path is refused.
+#[test]
+fn protected_paths_are_denied_writes_after_every_region() {
+    let snapshot = snapshot(&[("/w", ReadWrite), ("/w/home/link", ReadWrite)]);
+    let protected = [PathBuf::from("/w/home/link"), PathBuf::from("/w/home/dir")];
+    let profile = SeatbeltProfile::compile_launch_protecting(&snapshot, &protected).unwrap();
+    let launch = SeatbeltProfile::compile_launch(&snapshot).unwrap();
+    let params = profile.params();
+    let name = |path: &str| {
+        params
+            .iter()
+            .find(|(_, value)| value == Path::new(path))
+            .map(|(name, _)| name.clone())
+            .unwrap()
+    };
+    assert_eq!(params.len(), launch.params().len() + 1);
+    let denials = format!(
+        "(deny file-write* (literal (param \"{}\")))\n(deny file-write* (literal (param \"{}\")))\n",
+        name("/w/home/link"),
+        name("/w/home/dir")
+    );
+    let regions_end = launch.source().len() - super::super::base::AFTER_REGIONS.len();
+    assert_eq!(
+        profile.source(),
+        format!(
+            "{}{denials}{}",
+            &launch.source()[..regions_end],
+            super::super::base::AFTER_REGIONS
+        )
+    );
+    assert!(matches!(
+        SeatbeltProfile::compile_launch_protecting(&snapshot, &[PathBuf::from("home/link")]),
+        Err(SandboxError::InvalidSpec { .. })
+    ));
+}

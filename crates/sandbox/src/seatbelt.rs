@@ -8,6 +8,8 @@
 
 mod base;
 #[cfg(target_os = "macos")]
+mod home;
+#[cfg(target_os = "macos")]
 mod launch;
 mod profile;
 

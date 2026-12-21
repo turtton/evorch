@@ -307,22 +307,22 @@ never lends that region's access to the new name.
    an allowed service is listed in the documentation.
 7. **Network.** Nothing in the isolated sandbox, Unix sockets and loopback included (owner decision;
    see below).
-8. **Terminal.** A PTY job receives its terminal as standard streams that are already open, and may
-   open `/dev/tty` (its controlling terminal) with the ioctls a shell needs. It gets no rule for other
-   `/dev/ttys*` devices. If testing shows that operations on the inherited terminal need a path rule,
-   the PTY is allocated before the profile is compiled and its device is passed as a parameter; the
-   current order in `shell.rs` (wrap, then `OwnedPtyChild::spawn_in`) is changed for that.
+8. **Terminal.** A PTY job receives its terminal as standard streams that are already open. Two base
+   rules, with no parameter, cover it:
+   - `file-read* file-write-data file-ioctl` on `/dev/tty`, so the job can open its controlling
+     terminal;
+   - `file-ioctl` alone on `^/dev/ttys[0-9]+$`, for the ioctls on the terminal it inherited.
+     Reading, writing and resizing that terminal need no rule. Setting its modes and the job-control
+     ioctls (`TIOCSPGRP` and the like) do: without the rule, an interactive shell starts with "no job
+     control" and `stty` cannot set modes.
 
-   As built (step 6): reading, writing and resizing the inherited terminal need no rule. Setting its
-   modes and the job-control ioctls (`TIOCSPGRP` and the like) do: without a rule, an interactive
-   shell starts with "no job control" and `stty` cannot set modes. Two base rules cover the
-   terminal, with no parameter and no change to the order in `shell.rs`:
-   `file-read* file-write-data file-ioctl` on `/dev/tty`, and `file-ioctl` alone on
-   `^/dev/ttys[0-9]+$`. The second grants no open, and an ioctl needs a descriptor, so another
-   terminal stays closed to the job, as the terminal test proves with a terminal that the owner can
-   open. A job that is handed a descriptor of another terminal could use ioctls on it; nothing in
-   evorch hands one out. Job control lets a shell job move to its own process group, which is the
-   escaped-descendant case below and is handled there.
+   No rule opens a numbered terminal, for reading or for writing, and an ioctl needs a descriptor, so
+   another terminal stays closed to the job. The terminal test opens a terminal that the owner can open
+   read-write, read-only and write-only, and each open fails inside the sandbox. A job that is handed a
+   descriptor of another terminal could use ioctls on it; nothing in evorch hands one out. Job control
+   lets a shell job move to its own process group, which is the escaped-descendant case below and is
+   handled there. The plan's fallback (allocate the PTY before the profile is compiled and pass its
+   device as a parameter, changing the order in `shell.rs`) was not needed (step 6).
 
 ### Loopback (owner decision)
 
@@ -401,6 +401,55 @@ without review.
 - Model-visible text that names `/tmp`, `/tmp/home` or Linux path behaviour (the scratch note and the
   Planner's dedicated scratch note in `runtime/src/scratch.rs`) takes the wording from the backend. It
   is fixed per platform and per run start, so the prompt-cache contract is unchanged.
+
+As built (step 7):
+
+- Every wrap sets `HOME` to `<scratch>/home`, `TMPDIR` to the scratch, `CARGO_HOME` and
+  `RUSTUP_HOME` to `.cargo` and `.rustup` in that HOME, and `EVORCH_OUTPUT_DIR` to the scratch unless
+  the command sets it. The forwarded `PATH` keeps its order and gets `<scratch>/home/.cargo/bin`
+  appended, as with bwrap. A write to a fixed `/tmp` or `/private/tmp` path fails.
+- Each alias that bwrap mounts below its `/tmp/home` (a HOME mirror, a cache alias, a projection)
+  becomes a link at the same relative place below `<scratch>/home`. An alias below a link that already
+  reaches the same host path gets no link of its own, so an allowed HOME directory is one link however
+  many regions lie inside it. An absent cache or optional mirror gets no link, as bwrap leaves its mount
+  out.
+- An alias below a link that would reach another host path is an overlay, and the wrap fails before
+  launch with an error naming both aliases.
+- The host walks from `<scratch>/home` by descriptors, without following a link, and creates the
+  missing parents (`0700`). An existing link in a link's place is replaced. Any other entry there, or
+  anything but a directory on the way, fails the wrap. The profile denies `file-write*` on each link
+  and on each directory between HOME and a link, as literal paths placed after every region, so a
+  command cannot move, delete or replace them and can still create entries next to them. A link left
+  by a withdrawn declaration stays until the scratch goes and grants nothing.
+- Plan change: links are put in place at every wrap, also while earlier commands of the scratch still
+  run, instead of waiting for a wrap with no running command. The analysis above for an untracked
+  process holds for a tracked one as well: the host follows no link, a link grants nothing, and a
+  running command can at most make the wrap fail or move a link within a writable region of its own
+  run. This avoids tracking running commands per scratch. The tests build the interference with a hook
+  after each opened directory: a parent renamed during the walk takes the new link with it inside the
+  scratch, and a parent replaced by a link, a file in a parent's place and a file in a link's place
+  each fail the wrap with nothing created through them.
+- The scratch notes take a fixed wording per platform. On macOS they say that the shell's `~` is
+  `$TMPDIR/home`, that `/tmp` cannot be written, and that a new owner moves the directory to a new path
+  (see Escaped descendants). The note of a restored run whose path changed is appended again with the
+  new path, through the existing stale-note path, so the system message is not rewritten.
+- Workloads, run with the host's forwarded `PATH` and its own caches: git creates a repository and
+  commits; Cargo builds and tests a crate, whether it is a rustup proxy (settings and toolchains through
+  the private HOME's links) or a devShell's Cargo in `/nix/store`; the Command Line Tools driver
+  `/usr/bin/cc` (an `xcrun` shim) compiles, links and runs a program. On the hosted runner Cargo is a
+  Homebrew rustup, so the workload boundary declares `/opt/homebrew` as a read-only allowed directory
+  until step 8 adds the Homebrew regions. Two findings from the runner, where Xcode is selected with
+  `xcode-select -s`: `xcrun` reads the link `/private/var/select/developer_dir`, and the bundle's
+  tools read the accepted license version from `/Library/Preferences/com.apple.dt.Xcode.plist`; the
+  base rules now allow both literal paths. Also, an Xcode bundle's tools read `Contents/Info.plist` and the frameworks next to
+  `Contents/Developer`, so the system region of a bundle is its whole `Contents`, not only
+  `Contents/Developer`. The Command Line Tools stay one region as before. A devShell puts `/nix/store` paths
+  on `PATH`, which work. Profile links whose chain leaves `/nix/store` do not resolve inside the
+  sandbox: `/run/current-system/sw/bin` (nix-darwin) goes through `/private/var/run`, and
+  `/nix/var/nix/profiles/default/bin` through `/nix/var`. Neither is mounted by bwrap either, so a tool
+  reached only through them is missing on both backends; `/etc/profiles/per-user/<user>/bin` (Home
+  Manager under nix-darwin) resolves, through `/private/etc`. This was checked on a nix-darwin host and
+  is not a CI test, since the hosted runner has no Nix.
 
 ### Descriptors and process lifetime
 
@@ -509,6 +558,31 @@ without review.
   restore on macOS and is an owner decision (see [Owner decisions](#owner-decisions), item 2). A test starts an escaped descendant and checks
   that it cannot read what is written after an owner death and reclaim, neither through a descriptor
   it kept open nor through a hard link it made in the workspace.
+
+  As built (step 7): on macOS a scratch directory is `<name>.<generation>`. The generation is the
+  minute it was taken since 2026, written as five lowercase base-36 digits, and at least one more than
+  any generation on disk, so a later owner never uses a path again. The suffix adds six bytes, which
+  keeps the runtime's socket-path test within `sun_path` (104 bytes on macOS). A process keeps one
+  generation per name for its life, shared by every `ScratchRoot` of the process, so runs, resets and
+  resumes of one owner see one path, and a path asked for before the first prepare (`thread_dir`, the
+  context preview) reserves the generation that the prepare then uses. When a prepare finds the
+  directory of its generation missing and an earlier generation present, it clones the newest earlier
+  one into a hidden staging name and renames it into place. It then detaches every earlier generation
+  for the background collector.
+  - The copy is an APFS clone (`clonefileat` without following links): every file of the new tree is
+    a new inode, so a kept descriptor or a hard link reaches only the earlier contents, while the data
+    blocks are shared until written. This replaces the full copy the plan expected, and its time and
+    space cost.
+  - A plain directory from before generations counts as generation zero and is carried over once.
+  - Removal, discarding, listing and the existence check act on every generation of a name.
+  - The test runs a sandboxed command whose descendant leaves its session, keeps a descriptor to a
+    scratch file and hard-links the file into the workspace. After the command ends, a new owner takes
+    over and writes to the file at the new path. The descendant, still running, reads the earlier
+    contents through both and cannot open the new path.
+  - Noted, not defended (unusual and not default): a crash during the clone leaves its hidden staging
+    directory in the parent until the parent is removed; and if a new owner crashes after renaming its
+    clone into place but before detaching the earlier generation while the earlier owner still runs,
+    a later owner may carry over the older of the two.
 - `isolate_processes` is not offered on macOS. The roles and modes that need it (the Planner's
   `scratch_only_writes`, evaluation and benchmarks) stay unavailable on macOS (owner decision) until
   the owner accepts the `same-sandbox` rules as enough for them or process tracking exists.
@@ -525,7 +599,8 @@ Each of these must appear in the user documentation for macOS.
    `/proc`. But descendants that leave their process group survive the group kill, and nothing kills
    every descendant when the sandbox ends.
 3. **No remapping.** HOME and TMPDIR are real scratch paths; a fixed `/tmp` path is refused; overlay
-   layouts of mirrors and caches are rejected.
+   layouts of mirrors and caches are rejected; the scratch moves to a new path for each owner; tools
+   reached only through a Nix profile link outside `/nix/store` are missing, as with bwrap.
 4. **Path rules, not bound directories.** A running command follows a replacement of a host path, where
    bwrap keeps the directory it bound at start. ADR 0051 already excludes a shell that is running when
    access changes; this widens that documented limit.

@@ -9,6 +9,8 @@
 mod mounts;
 mod snapshot;
 mod system;
+#[cfg(target_os = "macos")]
+pub(crate) use mounts::SANDBOX_HOME;
 pub(crate) use mounts::{BoundaryMount, MountPlan};
 pub(crate) use snapshot::resolve_root;
 pub use snapshot::{BoundarySnapshot, SnapshotRegion};

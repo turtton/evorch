@@ -26,6 +26,11 @@ use sandbox::{
 };
 use tempfile::TempDir;
 
+#[path = "seatbelt/home.rs"]
+mod home;
+#[path = "seatbelt/workloads.rs"]
+mod workloads;
+
 /// A canonical fixture root in the test's `$TMPDIR` (`/var` is `/private/var`).
 struct Fixture {
     _dir: TempDir,
@@ -1019,12 +1024,15 @@ fn an_interactive_sandboxed_session_runs_resizes_and_cannot_open_another_termina
     type_line(r#"stty size; echo "resized-""done""#);
     let resized = until("resized-done");
     assert!(resized.iter().any(|line| line == "40 100"), "{resized:?}");
-    type_line(&format!(
-        r#"if (exec 3<>"{}") 2>/dev/null; then echo "other-""opened"; else echo "other-""denied"; fi"#,
-        other_device.display()
-    ));
-    let verdict = until_either(&received, ["other-opened", "other-denied"]);
-    assert_eq!(verdict, "other-denied");
+    // Read-write, read-only and write-only: each open of the other terminal is refused.
+    for redirect in ["<>", "<", ">"] {
+        type_line(&format!(
+            r#"if (exec 3{redirect}"{}") 2>/dev/null; then echo "other-""opened"; else echo "other-""denied"; fi"#,
+            other_device.display()
+        ));
+        let verdict = until_either(&received, ["other-opened", "other-denied"]);
+        assert_eq!(verdict, "other-denied", "open with {redirect}");
+    }
     type_line("exit 5");
     assert_eq!(child.wait().unwrap().code(), Some(5));
     drop(writer);
