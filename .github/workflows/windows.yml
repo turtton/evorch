@@ -160,7 +160,8 @@ jobs:
             # Separate test process for the process-wide job directory.
             $formatCase = 'formatter::reviewed_host_checks_formatting_with_the_pinned_toolchain'
             cargo test --locked -p tools -p mock-openai --test windows_shell -- --ignored --exact $formatCase | Tee-Object -Variable formatted
-            if ($LASTEXITCODE -or !($formatted -match "$formatCase .* ok")) { throw 'Reviewed host formatter check failed' }
+            # Preserve the reviewed result but still exercise isolation on failure.
+            $formatFailed = $LASTEXITCODE -ne 0 -or !($formatted -match "$formatCase .* ok")
             $env:EVORCH_TEST_GIT_WORKER = Join-Path $dir 'evorch-git-worker.exe'
             Copy-Item -LiteralPath target/debug/evorch-git-worker.exe -Destination $env:EVORCH_TEST_GIT_WORKER
             $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
@@ -185,6 +186,7 @@ jobs:
             )) {
               if (!($isolated -match "$case .* ok")) { throw "Missing isolation test $case" }
             }
+            if ($formatFailed) { throw 'Reviewed host formatter check failed' }
           } finally {
             Remove-Item -LiteralPath $dir -Recurse -Force
           }

@@ -69,7 +69,7 @@ async fn reviewed_host_checks_formatting_with_the_pinned_toolchain() {
     let review = Arc::new(Review::default());
     shell.set_shell_escalation(review.clone(), composition::unsandboxed());
     let command = format!(
-        "& '{}' --check --edition 2024 --config-path .\\rustfmt.toml .\\checked.rs\nexit $LASTEXITCODE",
+        "& '{}' --check --color never --edition 2024 --config-path .\\rustfmt.toml .\\checked.rs\nexit $LASTEXITCODE",
         formatter.to_str().unwrap().replace('\'', "''")
     );
     let script = format!(
@@ -99,15 +99,15 @@ async fn reviewed_host_checks_formatting_with_the_pinned_toolchain() {
             result.content
         );
         if expected == 0 {
-            assert!(output.trim().is_empty(), "{output}");
+            assert!(output.trim().is_empty(), "{output:?}");
         } else {
             assert!(
                 output.lines().any(|line| line == "-pub fn check(){ }"),
-                "{output}"
+                "{output:?}"
             );
             assert!(
                 output.lines().any(|line| line == "+pub fn check() {}"),
-                "{output}"
+                "{output:?}"
             );
         }
         assert_eq!(fs::read_to_string(&source).unwrap(), data);

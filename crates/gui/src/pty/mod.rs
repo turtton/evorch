@@ -219,9 +219,9 @@ pub(crate) fn test_shell(script: Option<&str>) -> ShellSpawner {
         .join("System32")
         .join("cmd.exe");
     assert!(shell.is_absolute());
-    let mut args = vec!["/d".into(), "/q".into()];
+    let mut args = vec!["/d".into()];
     if let Some(script) = script {
-        args.extend(["/c".into(), script.into()]);
+        args.extend(["/q".into(), "/c".into(), script.into()]);
     }
     ShellSpawner::new(shell.to_str().unwrap(), args)
 }
@@ -237,38 +237,76 @@ fn conpty_roundtrip_reports_shell_exit() {
     let (tx, rx) = mpsc::channel();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("marker.txt"), b"cwd-confirmed\r\n").unwrap();
-    let mut session = test_shell(None)
-        .spawn(
-            dir.path(),
-            24,
-            80,
-            Arc::new(move || {
-                let _ = tx.send(());
-            }),
-        )
-        .unwrap();
+    let mut command = test_shell(None).command(dir.path());
+    command.env("PROMPT", "EVORCH$G");
+    let mut session = PtySession::spawn(
+        command,
+        24,
+        80,
+        Some(Arc::new(move || {
+            let _ = tx.send(());
+        })),
+    )
+    .unwrap();
+    let mut emulator = TerminalEmulator::new(GridSize::new(80, 24));
+    let mut received = 0;
+    let mut tail = Vec::new();
+    // ConPTY sends screen updates. Give cmd a chance to display each result
+    // before the next command (especially exit), as an interactive user would.
+    let mut wait = |session: &mut PtySession,
+                    emulator: &mut TerminalEmulator,
+                    marker: Option<&str>| {
+        loop {
+            let bytes = session.drain_output();
+            received += bytes.len();
+            tail.extend_from_slice(&bytes);
+            tail.drain(..tail.len().saturating_sub(256));
+            emulator.feed(&bytes);
+            let replies = emulator.take_responses();
+            let code = session.exit_code();
+            if !replies.is_empty() && code.is_none() {
+                session.write(&replies).unwrap();
+            }
+            let screen = emulator.screen_lines().join("\n");
+            if marker.map_or_else(|| code.is_some(), |text| screen.contains(text)) {
+                eprintln!("ConPTY reached {marker:?} in {:?}", start.elapsed());
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                code.is_none() && !left.is_zero() && rx.recv_timeout(left).is_ok(),
+                "ConPTY waiting for {marker:?} after {:?}, exit {:?}, {received} bytes, tail {:?}, screen {:?}",
+                start.elapsed(),
+                session.exit_code(),
+                String::from_utf8_lossy(&tail),
+                screen.trim_end()
+            );
+        }
+    };
+    wait(&mut session, &mut emulator, Some("EVORCH>"));
+    session.write(b"echo %TERM_PROGRAM%-ready\r").unwrap();
+    wait(&mut session, &mut emulator, Some("evorch-ready"));
+
     session.resize(30, 100).unwrap();
     let size = session.master.get_size().unwrap();
     assert_eq!((size.rows, size.cols), (30, 100));
-    let mut emulator = TerminalEmulator::new(GridSize::new(100, 30));
+    assert!(emulator.resize(GridSize::new(100, 30)));
+    let cwd = "cwd-confirmed";
+    let environment = "evorch-xterm-256color-truecolor";
+    session.write(b"type marker.txt\r").unwrap();
+    wait(&mut session, &mut emulator, Some(cwd));
     session
-        .write(b"type marker.txt\recho %TERM_PROGRAM%-%TERM%-%COLORTERM%\rexit 7\r")
+        .write(b"echo %TERM_PROGRAM%-%TERM%-%COLORTERM%\r")
         .unwrap();
-    loop {
-        emulator.feed(&session.drain_output());
-        let screen = emulator.screen_lines().join("\n");
-        if session.exit_code().is_some()
-            && screen.contains("cwd-confirmed")
-            && screen.contains("evorch-xterm-256color-truecolor")
-        {
-            break;
-        }
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .expect("ConPTY timed out");
-        rx.recv_timeout(left).expect("ConPTY output and exit");
-    }
+    wait(&mut session, &mut emulator, Some(environment));
+    session.write(b"exit 7\r").unwrap();
+    wait(&mut session, &mut emulator, None);
     assert_eq!(session.exit_code(), Some(7));
+    let screen = emulator.screen_lines().join("\n");
+    assert!(
+        screen.contains(cwd) && screen.contains(environment),
+        "{screen:?}"
+    );
     eprintln!("ConPTY input, resize and exit in {:?}", start.elapsed());
 }
 
