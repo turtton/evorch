@@ -416,9 +416,12 @@ for diagnosis and use a new output directory.
   matching absolute local paths in both worktree records. Core stages the
   linked checkout with its own HEAD and index and the shared object database
   and refs. It excludes the primary working files and other worktree records.
-  Comparisons require ordinary full checkouts without per-worktree settings,
-  submodules, external objects or attribute filters. Patches require a
-  resolved index. An unchanged, tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
+  Linked worktrees require a full checkout without per-worktree settings.
+  For primary sparse checkouts, partial clones and submodule pointers,
+  see the command-specific limits below.
+  Patches require a resolved index. Working comparisons, status and
+  patches require local objects, regular files and supported attributes.
+  An unchanged, tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
   `eol=lf`, `eol=crlf` and explicit `!text` and `!eol` resets. For example,
   use `* text=auto` with `*.bat text eol=crlf` and `/fixtures/** -text`.
   Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
@@ -458,7 +461,8 @@ for diagnosis and use a new output directory.
   removed from the index stay deleted even if an untracked copy remains.
   To see only changed paths, add `--name-only`. For a list prefixed
   with `A`, `D`, `M` or `U`, use `--name-status`. For example, run
-  `git diff --cached --name-status`. During a merge, cached lists report
+  `git diff --cached --name-status`. During a regular-file merge in a
+  full checkout, cached lists report
   each unmerged file once. Unstaged lists repeat its name if the working
   file differs from stage 2 or has been deleted since that stage.
   Resolve conflicts before requesting a patch or comparing with `HEAD`.
@@ -477,21 +481,43 @@ for diagnosis and use a new output directory.
   Read a staged file with `git show :src/main.rs` or `git show :0:./main.rs`.
   During a merge, use `git show :1:src/main.rs` for the common ancestor,
   `:2:` for our side and `:3:` for their side. Missing stages return an error.
-  These index queries and the branch, commit, log and `show HEAD:path`
-  commands also work in a primary sparse checkout. They recognize conventional
-  local Git LFS filter definitions without running the filters. Reading a
-  stored pointer returns the pointer itself. No asset is downloaded.
-  With `--sparse-index` in cone mode, the worker expands the omitted
-  directories in memory using their locally verified index trees.
-  All directories share a limit of 32,768 entries and 32 MiB of path data.
-  `git show :path` can read a local blob even if the file is absent.
-  Missing trees and unsupported modes inside a collapsed tree stop the query.
-  `ls-files` can report a submodule reference (mode `160000`). It does
-  not open the submodule, and `show` refuses to read a reference as a file.
-  Run each command alone without pipes or a terminal. The same pinned worker handles these commands
-  without writing the index. For `ls-files`, `log`, `show`, `branch --show-current` and
-  `rev-parse HEAD` only the working directory path and the complete `.git`
-  directories along it are staged. Unrelated build trees stay on the host.
+* Run Git commands individually without pipes or a terminal. The pinned
+  worker reads the private snapshot and never writes the index or fetches
+  objects. For `ls-files`, `log`, `show`, `branch --show-current`,
+  `rev-parse HEAD` and cached name lists, Core copies the path to the
+  working directory and repository metadata along that path. Unrelated
+  working files and `.git/modules` stay on the host. These queries can
+  read through conventional local Git LFS settings without running filters.
+  Reading a stored LFS pointer returns the pointer itself.
+* **Sparse checkout.** Metadata queries work in primary sparse checkouts.
+  In cone mode, `git_diff`, `git diff`, staged and HEAD comparisons and
+  `git status` also support resolved regular files with full or compressed
+  indexes. Git's skip-worktree flag distinguishes omitted files from
+  deletions. Status can use a skipped `.gitignore` from the index when
+  untracked files appear in that directory. A working comparison or patch
+  stops if an expected skipped file is present in the selected scope.
+  With `--sparse-index`, the worker expands omitted directories in memory
+  using verified local trees. All directories share a limit of 32,768
+  entries and 32 MiB of path data. For staged or HEAD diffs, select a
+  collapsed directory as a whole, for example `git diff --cached -- hidden`.
+  A filter inside it can produce a misleading empty result in Git for
+  Windows and is refused. To read a single stored file, use
+  `git show :hidden/main.rs` or `git show HEAD:hidden/main.rs`.
+* **Partial clone.** For a single `origin` with `promisor=true`,
+  `partialclonefilter=blob:none` and matching local pack files, use
+  `ls-files`, `branch --show-current`, `rev-parse HEAD`, `show` or
+  `git diff --cached --name-status` (also `--name-only`). Missing required
+  objects stop the query. Cached names need index entries and trees, so
+  they can work even when a changed file's contents are absent. History,
+  status, patches and working comparisons are unavailable in partial clones.
+* **Submodules.** `ls-files --stage` can report a submodule pointer
+  (mode `160000`). `show` reads regular files alongside pointers and
+  refuses the pointer itself. Use
+  `git diff --cached --name-status --ignore-submodules=all` or the same
+  command with `--name-only` to omit pointers present at matching paths in
+  both HEAD and the index, even when their IDs differ. Added, removed,
+  unresolved or type-changing pointers stop the query before path filtering.
+  Other comparisons require a checkout without submodules.
 * Run `git status --short` (or `-s`) for names relative to the current
   directory. Use `--porcelain` (or `--porcelain=v1`) for root-relative paths.
   Untracked directories appear once by default. Add `-uall` for individual

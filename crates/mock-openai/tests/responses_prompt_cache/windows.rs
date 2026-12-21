@@ -257,6 +257,12 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("--name-only"));
         assert!(description(name).contains("--name-status"));
         assert!(description(name).contains("During conflicts use these lists without HEAD"));
+        assert!(
+            description(name).contains("collapsed directory as a whole for cached or HEAD diffs")
+        );
+        assert!(description(name).contains("git diff --cached --name-status"));
+        assert!(description(name).contains("--ignore-submodules=all for paired pointers"));
+        assert!(description(name).contains("Git reads never fetch missing objects"));
         assert!(description(name).contains("git show HEAD:./main.rs"));
         assert!(description(name).contains("git ls-files --stage"));
         assert!(description(name).contains("git ls-files --unmerged"));
