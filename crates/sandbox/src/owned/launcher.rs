@@ -1,19 +1,21 @@
 //! The macOS launcher between an owner and its target (ADR 0052, step 5).
 //!
-//! Every non-PTY launch of the macOS owner adapter goes through it. The owner
-//! executes its own binary again as the launcher: the standard library forks,
-//! sets up the standard streams, the directory and the environment of the
-//! target, and executes the current executable with a marker argument, the
-//! control descriptor and the target's program and arguments. In the new image
-//! an initializer (`__mod_init_func`) recognises the marker before `main` and
-//! runs the launcher; anything else continues to `main` untouched.
+//! Every non-PTY launch of the macOS owner adapter goes through it. The
+//! launcher is a small C program (`launcher/launcher.c`) that the build
+//! compiles and this library embeds; the first launch of a process writes it
+//! into a directory only this user can write, named by its digest. The
+//! standard library forks, sets up the standard streams, the directory and the
+//! environment of the target, and executes the launcher with the fault seam,
+//! the control descriptor and the target's program and arguments, all prepared
+//! before the fork.
 //!
-//! A re-exec rather than a separate launcher binary: every binary that links
-//! the launch path (the core, the CLI, test harnesses) carries the launcher, so
-//! there is nothing to install, sign or locate beside it. The launcher is a
-//! fresh, single-threaded image, and it starts the target with `posix_spawnp`,
-//! which the kernel performs without running any `pthread_atfork` handler; the
-//! target's arguments and environment are the ones the image was executed with.
+//! A separate image rather than a re-exec of the current binary: the kernel
+//! validates the whole image on every exec, at about a millisecond per
+//! megabyte, so a re-exec of the core or of a test harness (hundreds of
+//! megabytes in a debug build) added that much to every launch. The launcher
+//! is a fresh, single-threaded image, and it starts the target with
+//! `posix_spawnp`, which runs no `pthread_atfork` handler; the target's
+//! arguments and environment are the ones it was executed with.
 //!
 //! States, as in the ADR:
 //!
@@ -42,7 +44,6 @@
 use std::{
     ffi::{CStr, OsStr},
     io::{self, Read as _, Write as _},
-    mem::size_of,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
@@ -50,7 +51,7 @@ use std::{
             process::ExitStatusExt as _,
         },
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -58,12 +59,8 @@ use std::{
     },
 };
 
-use libc::{c_char, c_int};
-
 use super::OwnedCommand;
 
-/// The first argument of an image executed as the launcher.
-const MARKER: &CStr = c"--evorch-sandbox-launcher";
 const READY: u8 = b'R';
 const ACK: u8 = b'A';
 const EXECUTED: u8 = b'X';
@@ -73,15 +70,11 @@ const STATUS: u8 = b'S';
 const MESSAGE: usize = 5;
 /// The launcher's own exit status when it stops before executing anything.
 /// The owner never reads it as a result.
-const LAUNCHER_FAILED: c_int = 125;
+#[cfg(test)]
+const LAUNCHER_FAILED: i32 = 125;
 
-const STOP_SIGNALS: [c_int; 5] = [
-    libc::SIGPIPE,
-    libc::SIGINT,
-    libc::SIGTERM,
-    libc::SIGHUP,
-    libc::SIGQUIT,
-];
+/// The launcher image, compiled by the build script.
+const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/evorch-sandbox-launcher"));
 
 /// A failure injected into the launcher for the lifetime tests, passed to it
 /// as its second argument.
@@ -103,15 +96,6 @@ impl Fault {
         }
     }
 }
-
-/// The initializer every image linking this module runs before `main`. It
-/// returns at once unless the image was executed as a launcher. Nothing may
-/// refer to it: the linker turns the section into `__init_offsets` and gives
-/// the static no address. `#[used]` keeps it, and rustc's `symbols.o` keeps
-/// the object holding it in every image that links this crate.
-#[used]
-#[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]
-static LAUNCHER_ENTRY: extern "C" fn(c_int, *const *const c_char, *const *const c_char) = entry;
 
 /// A launch whose process is not started yet: the owner's end of the control
 /// channel and the launcher's end, which the owner closes once it started.
@@ -146,7 +130,6 @@ pub(crate) fn prepare_with(
     let mut raw = command.raw_through(
         launcher_executable()?,
         &[
-            OsStr::new(MARKER.to_str().expect("ASCII")),
             OsStr::new(fault.argument().to_str().expect("ASCII")),
             OsStr::new(&control_argument),
         ],
@@ -164,13 +147,12 @@ pub(crate) fn prepare_with(
     Ok((raw, Pending { owner, launcher }))
 }
 
-/// This process's executable, found once.
 /// The arguments a launch puts before the target's argv, at their largest
 /// (the longest fault, the widest descriptor), for sizing the launcher's
 /// `execve` against `ARG_MAX`.
 ///
 /// # Errors
-/// The current executable cannot be found.
+/// The launcher cannot be installed.
 pub(crate) fn exec_prefix() -> io::Result<Vec<std::ffi::OsString>> {
     let widest_fault = [Fault::NONE, Fault::EXIT_BEFORE_READY]
         .into_iter()
@@ -178,22 +160,61 @@ pub(crate) fn exec_prefix() -> io::Result<Vec<std::ffi::OsString>> {
         .unwrap_or(Fault::NONE);
     Ok(vec![
         launcher_executable()?.as_os_str().to_owned(),
-        OsStr::from_bytes(MARKER.to_bytes()).to_owned(),
         OsStr::from_bytes(widest_fault.to_bytes()).to_owned(),
         libc::c_int::MAX.to_string().into(),
     ])
 }
 
-fn launcher_executable() -> io::Result<&'static std::path::Path> {
+/// The installed launcher, installed once per process.
+fn launcher_executable() -> io::Result<&'static Path> {
     static EXECUTABLE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     EXECUTABLE
-        .get_or_init(|| std::env::current_exe().map_err(|error| error.to_string()))
+        .get_or_init(|| install(&std::env::temp_dir()).map_err(|error| error.to_string()))
         .as_deref()
         .map_err(|error| {
-            io::Error::other(format!(
-                "the launcher (this executable) cannot be found: {error}"
-            ))
+            io::Error::other(format!("the sandbox launcher cannot be installed: {error}"))
         })
+}
+
+/// Writes the launcher into `<base>/evorch-sandbox-launcher-<uid>`, a directory
+/// only this user can write, under the digest of the image, unless an
+/// identical copy is there already. A file is replaced by a rename, so a
+/// launch that runs the old copy is not disturbed.
+fn install(base: &Path) -> io::Result<PathBuf> {
+    use sha2::Digest as _;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    // SAFETY: reads this process's real user id.
+    let uid = unsafe { libc::getuid() };
+    let directory = base.join(format!("evorch-sandbox-launcher-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    let metadata = std::fs::symlink_metadata(&directory)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other(format!(
+            "{} is not a directory that only this user can write",
+            directory.display()
+        )));
+    }
+    let digest: String = sha2::Sha256::digest(IMAGE)
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let path = directory.join(format!("launcher-{digest}"));
+    if std::fs::read(&path).is_ok_and(|installed| installed == IMAGE) {
+        return Ok(path);
+    }
+    let mut staged = tempfile::Builder::new()
+        .prefix(".launcher-")
+        .tempfile_in(&directory)?;
+    staged.write_all(IMAGE)?;
+    staged
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o500))?;
+    staged.persist(&path).map_err(|error| error.error)?;
+    Ok(path)
 }
 
 fn dup_above_standard_streams(fd: &UnixStream) -> io::Result<OwnedFd> {
@@ -256,7 +277,7 @@ impl Pending {
         }
         let registered = register().map_err(failed)?;
         match acknowledge(&mut owner) {
-            Ok(()) => Ok((Control::new(owner, stop), registered)),
+            Ok(target) => Ok((Control::new(owner, stop, target), registered)),
             Err(error) => Err(Failed {
                 error,
                 registered: Some(registered),
@@ -265,8 +286,8 @@ impl Pending {
     }
 }
 
-/// Step 2's acknowledgement and step 3's report.
-fn acknowledge(owner: &mut UnixStream) -> io::Result<()> {
+/// Step 2's acknowledgement and step 3's report, which carries the target's pid.
+fn acknowledge(owner: &mut UnixStream) -> io::Result<Arc<Target>> {
     owner.write_all(&[ACK])?;
     let mut executed = [0; MESSAGE];
     owner.read_exact(&mut executed).map_err(|error| {
@@ -276,7 +297,10 @@ fn acknowledge(owner: &mut UnixStream) -> io::Result<()> {
         )
     })?;
     match executed[0] {
-        EXECUTED => owner.set_nonblocking(true),
+        EXECUTED => {
+            owner.set_nonblocking(true)?;
+            Target::watch(i32::from_le_bytes(payload(&executed))).map(Arc::new)
+        }
         EXEC_FAILED => Err(io::Error::from_raw_os_error(i32::from_le_bytes(payload(
             &executed,
         )))),
@@ -332,6 +356,7 @@ pub(crate) fn unconfirmed(launcher: ExitStatus) -> io::Error {
 pub(crate) struct Control {
     stream: UnixStream,
     stop: Arc<AtomicBool>,
+    target: Arc<Target>,
     state: Mutex<Received>,
 }
 
@@ -344,12 +369,18 @@ struct Received {
 }
 
 impl Control {
-    fn new(stream: UnixStream, stop: Arc<AtomicBool>) -> Self {
+    fn new(stream: UnixStream, stop: Arc<AtomicBool>, target: Arc<Target>) -> Self {
         Self {
             stream,
             stop,
+            target,
             state: Mutex::default(),
         }
+    }
+
+    /// The target this launch started, for its group to stop.
+    pub(crate) fn target(&self) -> Arc<Target> {
+        Arc::clone(&self.target)
     }
 
     /// The outcome, once the launcher sent it or the channel ended. Never blocks.
@@ -363,6 +394,7 @@ impl Control {
                     state.filled += read;
                     if state.filled == MESSAGE {
                         state.outcome = Some(if state.message[0] == STATUS {
+                            self.target.reaped();
                             Outcome::Exited(ExitStatus::from_raw(i32::from_le_bytes(payload(
                                 &state.message,
                             ))))
@@ -431,6 +463,113 @@ impl Control {
     }
 }
 
+/// The target of an acknowledged launch, watched by the owner. The target is
+/// the launcher's child, so a group kill can take the launcher first and leave
+/// the target dying a moment longer, or the target may have left the group.
+/// A queue that reports the target's exit lets the owner stop it after the
+/// group, and wait until it has exited, without signalling a reused pid: the
+/// pid is the target's until the exit is reported.
+#[derive(Debug)]
+pub(crate) struct Target {
+    pid: libc::pid_t,
+    queue: OwnedFd,
+    exited: AtomicBool,
+}
+
+impl Target {
+    fn watch(pid: libc::pid_t) -> io::Result<Self> {
+        if pid <= 0 {
+            return Err(io::Error::other("the launcher reported no target"));
+        }
+        // SAFETY: a new queue, owned below.
+        let queue = unsafe { libc::kqueue() };
+        if queue < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `queue` is a fresh descriptor that nothing else owns.
+        let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+        let change = libc::kevent {
+            ident: pid as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: registers one event on the queue this target owns.
+        let registered = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        let exited = registered < 0;
+        if exited && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            pid,
+            queue,
+            exited: AtomicBool::new(exited),
+        })
+    }
+
+    /// The launcher reported the target's status: it was reaped.
+    fn reaped(&self) {
+        self.exited.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the target has exited; with `block`, waits until it has.
+    fn has_exited(&self, block: bool) -> bool {
+        let immediately = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        while !self.exited.load(Ordering::SeqCst) {
+            // SAFETY: a zeroed kevent is a valid output buffer.
+            let mut fired: libc::kevent = unsafe { std::mem::zeroed() };
+            let timeout = if block {
+                std::ptr::null()
+            } else {
+                &raw const immediately
+            };
+            // SAFETY: waits on this target's own queue into one stack event.
+            let count = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut fired,
+                    1,
+                    timeout,
+                )
+            };
+            match count {
+                0 => return false,
+                count if count > 0 => self.reaped(),
+                _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                // The queue cannot be read; nothing more can be learnt.
+                _ => return !block,
+            }
+        }
+        true
+    }
+
+    /// Called after the group was killed: kills the target itself unless it
+    /// has exited, then waits until it has.
+    pub(crate) fn stop(&self) {
+        if !self.has_exited(false) {
+            // SAFETY: the pid is the target's, whose exit is not reported yet.
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            self.has_exited(true);
+        }
+    }
+}
+
 /// A descriptor the control owns, registered with the reactor for one wait.
 struct Borrowed(RawFd);
 
@@ -438,304 +577,6 @@ impl AsRawFd for Borrowed {
     fn as_raw_fd(&self) -> RawFd {
         self.0
     }
-}
-
-/// Runs the launcher when this image was executed as one, and never returns
-/// then. Darwin passes an initializer the arguments and environment of `main`.
-extern "C" fn entry(argc: c_int, argv: *const *const c_char, envp: *const *const c_char) {
-    // SAFETY: `argv` holds `argc` valid C strings, as the loader passes them.
-    unsafe {
-        if argc < 5 || CStr::from_ptr(*argv.add(1)) != MARKER {
-            return;
-        }
-        let fault = if CStr::from_ptr(*argv.add(2)) == Fault::EXIT_BEFORE_READY {
-            Fault::ExitBeforeReady
-        } else {
-            Fault::None
-        };
-        let control = CStr::from_ptr(*argv.add(3))
-            .to_str()
-            .ok()
-            .and_then(|fd| fd.parse::<RawFd>().ok());
-        let Some(control) = control.filter(|&fd| fd > 2) else {
-            libc::_exit(LAUNCHER_FAILED);
-        };
-        run(control, fault, argv.add(4), envp)
-    }
-}
-
-/// The launcher. `target` is the target's NUL-terminated argument vector.
-unsafe fn run(
-    control: RawFd,
-    fault: Fault,
-    target: *const *const c_char,
-    envp: *const *const c_char,
-) -> ! {
-    // SAFETY: system calls on descriptors and buffers this process owns, and
-    // on the argument and environment vectors the loader passed.
-    unsafe {
-        let mut unblocked: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut unblocked);
-        libc::sigprocmask(libc::SIG_SETMASK, &unblocked, std::ptr::null_mut());
-        for signal in STOP_SIGNALS {
-            libc::signal(signal, libc::SIG_IGN);
-        }
-        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
-        close_other_descriptors(control);
-        if fault == Fault::ExitBeforeReady {
-            libc::_exit(LAUNCHER_FAILED);
-        }
-        if !send(control, READY, libc::getpid()) {
-            libc::_exit(LAUNCHER_FAILED);
-        }
-        let mut ack = [0];
-        if read_byte(control, &mut ack) != 1 || ack[0] != ACK {
-            libc::_exit(LAUNCHER_FAILED);
-        }
-        let queue = libc::kqueue();
-        if queue < 0 {
-            libc::_exit(LAUNCHER_FAILED);
-        }
-        // Registered before the spawn, so the target's exit cannot be missed.
-        let changes = [
-            event(control as usize, libc::EVFILT_READ),
-            event(libc::SIGCHLD as usize, libc::EVFILT_SIGNAL),
-        ];
-        if libc::kevent(
-            queue,
-            changes.as_ptr(),
-            changes.len() as c_int,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        ) < 0
-        {
-            libc::_exit(LAUNCHER_FAILED);
-        }
-        match spawn(target, envp) {
-            Ok(child) => {
-                for stream in 0..=2 {
-                    libc::close(stream);
-                }
-                if !send(control, EXECUTED, 0) {
-                    libc::kill(0, libc::SIGKILL);
-                    libc::_exit(LAUNCHER_FAILED);
-                }
-                supervise(control, queue, child)
-            }
-            Err(error) => {
-                // Nothing runs; the owner kills and reaps the launcher.
-                send(control, EXEC_FAILED, error);
-                let mut byte = [0];
-                while read_byte(control, &mut byte) > 0 {}
-                libc::_exit(LAUNCHER_FAILED)
-            }
-        }
-    }
-}
-
-unsafe extern "C" {
-    fn posix_spawn_file_actions_addinherit_np(
-        actions: *mut libc::posix_spawn_file_actions_t,
-        fd: c_int,
-    ) -> c_int;
-}
-
-/// Spawns the target in this group with only the standard streams, the stop
-/// signals at their default action and no signal blocked. The pid, or the error
-/// of executing it.
-unsafe fn spawn(
-    target: *const *const c_char,
-    envp: *const *const c_char,
-) -> Result<libc::pid_t, c_int> {
-    // SAFETY: the attribute and action objects are initialised before use and
-    // destroyed after; `target` and `envp` are NUL-terminated vectors.
-    unsafe {
-        let mut attributes: libc::posix_spawnattr_t = std::ptr::null_mut();
-        let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
-        let error = libc::posix_spawnattr_init(&mut attributes);
-        if error != 0 {
-            return Err(error);
-        }
-        let error = libc::posix_spawn_file_actions_init(&mut actions);
-        if error != 0 {
-            libc::posix_spawnattr_destroy(&mut attributes);
-            return Err(error);
-        }
-        let mut defaults: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut defaults);
-        for signal in STOP_SIGNALS.into_iter().chain([libc::SIGCHLD]) {
-            libc::sigaddset(&mut defaults, signal);
-        }
-        let mut unblocked: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut unblocked);
-        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
-            | libc::POSIX_SPAWN_SETSIGDEF
-            | libc::POSIX_SPAWN_SETSIGMASK;
-        let mut error = libc::posix_spawnattr_setflags(&mut attributes, flags as libc::c_short);
-        for done in [
-            libc::posix_spawnattr_setsigdefault(&mut attributes, &defaults),
-            libc::posix_spawnattr_setsigmask(&mut attributes, &unblocked),
-            posix_spawn_file_actions_addinherit_np(&mut actions, 0),
-            posix_spawn_file_actions_addinherit_np(&mut actions, 1),
-            posix_spawn_file_actions_addinherit_np(&mut actions, 2),
-        ] {
-            if error == 0 {
-                error = done;
-            }
-        }
-        let mut child: libc::pid_t = 0;
-        if error == 0 {
-            error = libc::posix_spawnp(
-                &mut child,
-                *target,
-                &actions,
-                &attributes,
-                target.cast::<*mut c_char>(),
-                envp.cast::<*mut c_char>(),
-            );
-        }
-        libc::posix_spawn_file_actions_destroy(&mut actions);
-        libc::posix_spawnattr_destroy(&mut attributes);
-        if error == 0 { Ok(child) } else { Err(error) }
-    }
-}
-
-/// Steps 4 and 5: reports the target's status once, and kills the group on
-/// end-of-file or any failure of the control channel.
-unsafe fn supervise(control: RawFd, queue: c_int, target: libc::pid_t) -> ! {
-    let stop = || -> ! {
-        // SAFETY: signals this process's own group, itself included.
-        unsafe {
-            libc::kill(0, libc::SIGKILL);
-            libc::_exit(LAUNCHER_FAILED)
-        }
-    };
-    let mut reported = false;
-    loop {
-        if !reported {
-            let mut status = 0;
-            // SAFETY: waits for this process's own child without blocking.
-            match unsafe { libc::waitpid(target, &mut status, libc::WNOHANG) } {
-                0 => {}
-                reaped if reaped == target => {
-                    if !send(control, STATUS, status) {
-                        stop();
-                    }
-                    reported = true;
-                }
-                _ if errno() == libc::EINTR => continue,
-                _ => stop(),
-            }
-        }
-        // SAFETY: a zeroed kevent is a valid output buffer.
-        let mut fired: libc::kevent = unsafe { std::mem::zeroed() };
-        // SAFETY: waits on this process's own queue into one stack event.
-        let count =
-            unsafe { libc::kevent(queue, std::ptr::null(), 0, &mut fired, 1, std::ptr::null()) };
-        if count < 0 {
-            if errno() == libc::EINTR {
-                continue;
-            }
-            stop();
-        }
-        if count == 1 && fired.filter == libc::EVFILT_READ {
-            let mut byte = [0];
-            match read_byte(control, &mut byte) {
-                0 => stop(),
-                n if n < 0 && errno() != libc::EINTR && errno() != libc::EAGAIN => stop(),
-                _ => {}
-            }
-        }
-    }
-}
-
-fn event(ident: usize, filter: i16) -> libc::kevent {
-    libc::kevent {
-        ident,
-        filter,
-        flags: libc::EV_ADD,
-        fflags: 0,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    }
-}
-
-/// Closes every descriptor except the standard streams and `control`, from the
-/// kernel's list of this process's descriptors, or one by one up to the
-/// descriptor limit when the list does not fit.
-unsafe fn close_other_descriptors(control: RawFd) {
-    const ENTRIES: usize = 4096;
-    let mut listing = [libc::proc_fdinfo {
-        proc_fd: 0,
-        proc_fdtype: 0,
-    }; ENTRIES];
-    let size = (ENTRIES * size_of::<libc::proc_fdinfo>()) as c_int;
-    // SAFETY: lists into a stack buffer of `size` bytes.
-    let bytes = unsafe {
-        libc::proc_pidinfo(
-            libc::getpid(),
-            libc::PROC_PIDLISTFDS,
-            0,
-            listing.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    let keep = |fd: RawFd| fd <= 2 || fd == control;
-    if bytes > 0 && bytes < size {
-        let count = bytes as usize / size_of::<libc::proc_fdinfo>();
-        for info in &listing[..count] {
-            if !keep(info.proc_fd) {
-                // SAFETY: closes a descriptor of this process.
-                unsafe { libc::close(info.proc_fd) };
-            }
-        }
-    } else {
-        // SAFETY: reads this process's descriptor limit.
-        let limit = unsafe { libc::getdtablesize() };
-        for fd in 3..limit {
-            if !keep(fd) {
-                // SAFETY: closes a descriptor of this process, if open.
-                unsafe { libc::close(fd) };
-            }
-        }
-    }
-}
-
-fn send(fd: RawFd, tag: u8, value: i32) -> bool {
-    let value = value.to_le_bytes();
-    write_all(fd, &[tag, value[0], value[1], value[2], value[3]])
-}
-
-fn write_all(fd: RawFd, mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        // SAFETY: writes from a buffer of the length passed.
-        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        if written > 0 {
-            bytes = &bytes[written as usize..];
-        } else if written < 0 && errno() == libc::EINTR {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
-fn read_byte(fd: RawFd, byte: &mut [u8; 1]) -> isize {
-    loop {
-        // SAFETY: reads into a one-byte buffer.
-        let read = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
-        if read < 0 && errno() == libc::EINTR {
-            continue;
-        }
-        return read;
-    }
-}
-
-fn errno() -> c_int {
-    // SAFETY: the calling thread's errno.
-    unsafe { *libc::__error() }
 }
 
 #[cfg(test)]

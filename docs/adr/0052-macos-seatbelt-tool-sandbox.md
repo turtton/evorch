@@ -419,19 +419,22 @@ without review.
   each transition with pipe and PTY launches, including core death during step 2 and between steps 5
   and 6.
 
-  As built (step 5): the launcher is the current executable, executed again. The owner prepares the
-  whole `execve` before it forks: the path of the running executable, a marker argument, the number
-  of the launcher's end of the control channel, then the target's program and arguments, with the
-  target's environment as the launcher's own. In the forked child only the standard library's spawn
-  runs, plus a pre-exec hook that clears close-on-exec on that one descriptor; nothing else runs
-  between that fork and the exec. Every image that links the launch path carries an initializer
-  (`__mod_init_func`) that sees the marker before `main` and becomes the launcher, so there is no
-  second binary to install, sign or locate, and the core, the CLI and the test harnesses all carry
-  the same reviewed code. A separate launcher binary would need all three, for one more file that
-  must match the core. The launcher starts the target with `posix_spawnp` (no `fork`, so no atfork
-  handler of the libraries it links runs), with its signal mask cleared and default dispositions,
-  close-on-exec for every descriptor but the standard streams, and the environment it was executed
-  with, so nothing reads or changes an environment after the owner's fork. It lists its descriptors
+  As built (step 5): the launcher is a small C program that the `sandbox` build compiles and the
+  library embeds. The first launch of a process writes it under the digest of the image into
+  `evorch-sandbox-launcher-<uid>` in the temporary directory. That directory must belong to the user
+  and must not be writable by others; the file is read-only, and a copy that differs is replaced by a
+  rename. Nothing is installed beside the core, and the core, the CLI and the test harnesses all
+  carry the same reviewed program. A re-exec of the current executable was tried first and dropped:
+  the kernel validates the whole image on every exec, at about a millisecond per megabyte, which
+  added up to half a second to every launch from a debug test binary and timed out the runtime
+  suites. The owner prepares the whole `execve` before it forks: the launcher's path, a fault
+  argument (a test seam) and the number of the launcher's end of the control channel, then the
+  target's program and arguments, with the target's environment as the launcher's own. In the forked
+  child only the standard library's spawn runs, plus a pre-exec hook that clears close-on-exec on
+  that one descriptor. The launcher starts the target with `posix_spawnp` (no `fork`, so no atfork
+  handler runs), with its signal mask cleared and default dispositions, close-on-exec for every
+  descriptor but the standard streams, and the environment it was executed with, so nothing reads or
+  changes an environment after the owner's fork. It lists its descriptors
   from the kernel (`PROC_PIDLISTFDS`) and closes all but its standard streams and the control channel,
   then reports either that the target was executed or the error of executing it, which the owner
   returns as the launch error, as a direct spawn would. After starting the target it keeps no standard
@@ -446,6 +449,14 @@ without review.
   confirmed one; a loss without a stop request fails the wait and leaves the entry unconfirmed. A
   status message cut short by end-of-file is a loss. The forwarded result is kept, so a repeated wait
   returns it.
+
+  The target is the launcher's child, so a group kill can take the launcher first and leave the
+  target dying a moment longer, and a target that left the group would not be killed at all. The
+  launcher therefore reports the target's pid with the execution report, and the owner watches its
+  exit on a kqueue. Every stop of the group then kills the target directly unless its exit was already
+  reported, and waits until it has exited. Until the exit is reported the pid cannot belong to another
+  process. After the stop the target may still be a zombie until launchd reaps it, because its parent
+  (the launcher) died with the group.
 - **Escaped descendants.** A descendant that changes its process group (job control in a shell, or
   `setsid`) leaves the group the owner kills, and keeps the sandbox's permissions after the run ends.
   Confirming that the group stopped does not prove it is gone. ADR 0033 restores a scratch at the same

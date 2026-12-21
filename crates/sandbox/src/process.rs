@@ -80,6 +80,9 @@ pub struct ProcessGroup {
     leader: Arc<Mutex<Option<Pid>>>,
     /// Whether an owner of the group asked it to stop (`kill`).
     stop_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// The launcher's target, stopped with the group (ADR 0052, step 5).
+    #[cfg(target_os = "macos")]
+    target: Arc<Mutex<Option<Arc<crate::owned::launcher::Target>>>>,
 }
 
 impl ProcessGroup {
@@ -110,6 +113,8 @@ impl ProcessGroup {
         Self {
             leader: Arc::new(Mutex::new(leader)),
             stop_requested: Arc::default(),
+            #[cfg(target_os = "macos")]
+            target: Arc::default(),
         }
     }
 
@@ -124,6 +129,26 @@ impl ProcessGroup {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(leader) = *self.lock() {
             let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+        }
+        self.stop_target();
+    }
+
+    /// Stops `target` together with the group from now on.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn watch_target(&self, target: Arc<crate::owned::launcher::Target>) {
+        *self.target.lock().unwrap_or_else(PoisonError::into_inner) = Some(target);
+    }
+
+    /// After the group was killed: the launcher's target has exited too.
+    fn stop_target(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(target) = self
+            .target
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            target.stop();
         }
     }
 
@@ -155,6 +180,7 @@ impl ProcessGroup {
         if let Some(pid) = *leader {
             let _ = rustix::process::kill_process_group(pid, Signal::KILL);
         }
+        self.stop_target();
         let reaped = reap();
         if !matches!(reaped, Ok(None)) {
             *leader = None;
@@ -176,6 +202,7 @@ impl ProcessGroup {
         if let Some(pid) = leader.take() {
             let _ = rustix::process::kill_process_group(pid, Signal::KILL);
         }
+        self.stop_target();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Pid>> {
@@ -243,7 +270,10 @@ mod legacy {
                 match launch.handshake(child.id().unwrap_or_default(), group.stop_flag(), || {
                     Ok(register(&group))
                 }) {
-                    Ok(launched) => launched,
+                    Ok((control, entry)) => {
+                        group.watch_target(control.target());
+                        (control, entry)
+                    }
                     Err(failed) => {
                         group.kill_and_release();
                         // A registered launch leaves the ledger only once its

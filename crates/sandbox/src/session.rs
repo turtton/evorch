@@ -77,7 +77,10 @@ mod raw {
             let (control, entry) = match launch.handshake(child.id(), group.stop_flag(), || {
                 Ok(admission.register_pty_group(kind, label, &group))
             }) {
-                Ok(launched) => launched,
+                Ok((control, entry)) => {
+                    group.watch_target(control.target());
+                    (control, entry)
+                }
                 Err(failed) => {
                     let reaped = group.kill_and_reap(|| child.wait().map(Some));
                     if let (Ok(Some(_)), Some(Some(entry))) = (reaped, failed.registered) {

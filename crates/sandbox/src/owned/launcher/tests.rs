@@ -469,7 +469,8 @@ async fn a_repeated_wait_returns_the_forwarded_status() {
 fn a_truncated_status_is_a_loss() {
     let (owner, mut launcher) = UnixStream::pair().unwrap();
     owner.set_nonblocking(true).unwrap();
-    let control = Control::new(owner, no_stop());
+    let watched = Target::watch(std::process::id() as i32).unwrap();
+    let control = Control::new(owner, no_stop(), Arc::new(watched));
     launcher.write_all(&[STATUS, 0]).unwrap();
     assert_eq!(control.poll(), None);
     drop(launcher);
@@ -479,4 +480,97 @@ fn a_truncated_status_is_a_loss() {
             stop_requested: false
         }
     );
+}
+
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+// Given: an empty base directory / When: the launcher is installed twice, then over a damaged copy,
+// then into a directory others can write / Then: one private, read-only copy of the image is
+// reused, a damaged copy is replaced, and a shared directory is refused.
+#[test]
+fn the_launcher_is_installed_once_in_a_private_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let base = tempfile::tempdir().unwrap();
+    let first = install(base.path()).unwrap();
+    assert_eq!(install(base.path()).unwrap(), first);
+    assert_eq!(std::fs::read(&first).unwrap(), IMAGE);
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode(&first) & 0o777, 0o500);
+    let directory = first.parent().unwrap();
+    assert_eq!(mode(directory) & 0o777, 0o700);
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&first, b"#!/bin/sh\n").unwrap();
+    assert_eq!(install(base.path()).unwrap(), first);
+    assert_eq!(std::fs::read(&first).unwrap(), IMAGE);
+
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let error = install(base.path()).unwrap_err();
+    assert!(error.to_string().contains("only this user"), "{error}");
+}
+
+/// Whether `pid` is a process that has not exited: gone and zombie processes
+/// are not running.
+fn running(pid: i32) -> bool {
+    const ZOMBIE: u32 = 5;
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: a zeroed `proc_bsdinfo` is a valid output buffer of `size` bytes.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let read = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        read == size && info.pbi_status != ZOMBIE
+    }
+}
+
+fn reported_pid(stdout: impl io::Read) -> i32 {
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    line.trim().parse().unwrap()
+}
+
+// Given: a running target, the launcher's child / When: its owner stops the group, from a pipe
+// session and from a Tokio child, many times over / Then: the target has exited when the stop
+// returns, although the group kill takes the launcher at the same moment.
+#[tokio::test]
+async fn a_stopped_group_leaves_its_target_exited() {
+    for _ in 0..20 {
+        let mut session = OwnedSession::spawn(&mut shell("echo $$; exec sleep 600")).unwrap();
+        let pid = reported_pid(session.take_stdout().unwrap());
+        session.kill_and_wait().unwrap();
+        assert!(!running(pid), "the target {pid} still runs");
+
+        let mut child = OwnedChild::spawn(&mut shell("echo $$; exec sleep 600")).unwrap();
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(
+            &mut tokio::io::BufReader::new(child.take_stdout().unwrap()),
+            &mut line,
+        )
+        .await
+        .unwrap();
+        let pid: i32 = line.trim().parse().unwrap();
+        child.kill_and_wait().await.unwrap();
+        assert!(!running(pid), "the target {pid} still runs");
+    }
+}
+
+// Given: a target that left its process group (`setsid`) / When: its owner stops the group /
+// Then: the target is stopped as well, because the owner watches the target itself.
+#[test]
+fn a_target_that_left_the_group_is_stopped_with_it() {
+    let mut command = OwnedCommand::new("/usr/bin/perl");
+    command
+        .args([
+            "-e",
+            "use POSIX; POSIX::setsid() or die; $| = 1; print \"$$\\n\"; sleep 600",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut session = OwnedSession::spawn(&mut command).unwrap();
+    let pid = reported_pid(session.take_stdout().unwrap());
+    session.kill_and_wait().unwrap();
+    assert!(!running(pid), "the target {pid} still runs");
 }
