@@ -204,6 +204,7 @@ models = [{{ route = "fixture" }}]
         f.advance();
         if scenario == "probe_success" {
             let ready = f.event("ready");
+            // One probe: the descriptor-bind probe, which also covers the plain features.
             assert_eq!(
                 ready["probe"],
                 serde_json::json!({"registered":1,"reaped":1,"unconfirmed":0})

@@ -22,14 +22,16 @@ fn workspace() -> TempDir {
         .expect("作業領域を作成できるはずです")
 }
 
+/// Runs through the typed owner, which also hands bwrap the descriptors of pinned sources.
 fn run(wrapped: WrappedCommand) -> Output {
-    let mut command = Command::new(&wrapped.program);
-    wrapped.apply_environment(&mut command);
-    command.args(&wrapped.args);
-    if let Some(cwd) = wrapped.cwd {
-        command.current_dir(cwd);
-    }
-    command.output().expect("隔離コマンドを起動できるはずです")
+    let mut command = wrapped.to_owned_command();
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    sandbox::owned::OwnedSession::spawn(&mut command)
+        .and_then(|session| session.output(None))
+        .expect("隔離コマンドを起動できるはずです")
 }
 
 #[ignore = "bwrap 実行環境が必要"]

@@ -1472,6 +1472,11 @@ ssize_t recv(int fd,void *buf,size_t len,int flags) {
     if(!real) real=dlsym(RTLD_NEXT,"recv");
     ssize_t n=real(fd,buf,len,flags); consumed(fd,n); return n;
 }
+ssize_t recvmsg(int fd,struct msghdr *msg,int flags) {
+    static ssize_t (*real)(int,struct msghdr*,int);
+    if(!real) real=dlsym(RTLD_NEXT,"recvmsg");
+    ssize_t n=real(fd,msg,flags); consumed(fd,n); return n;
+}
 "#,
     )
     .unwrap();
@@ -1539,4 +1544,119 @@ ssize_t recv(int fd,void *buf,size_t len,int flags) {
         "the first 5s deadline must not slide with progress"
     );
     assert_eq!(helper.wait().unwrap().code(), Some(125));
+}
+
+// Given: two descriptors handed to a launch, in order / When: the target runs, in both pipe and
+// PTY launches / Then: it reads them at 3 and 4, holds nothing at 5, and the core's copies are not
+// inherited by any other launch.
+#[test]
+fn inherited_descriptors_reach_the_target_at_three_and_four_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        std::sync::Arc::new(std::os::fd::OwnedFd::from(
+            std::fs::File::open(path).unwrap(),
+        ))
+    };
+    let rt = runtime();
+    let script = "cat <&3; cat <&4; if [ -e /proc/self/fd/5 ]; then echo leak; fi; echo end";
+    let mut spec = LaunchSpec::new(shell()).unwrap();
+    spec.argv
+        .extend([b"-c".to_vec(), script.as_bytes().to_vec()]);
+    spec.fds = vec![open("first", "a"), open("second", "b")];
+    let (mut output, child_output) = UnixStream::pair().unwrap();
+    let mut child = rt
+        .spawn(
+            &spec,
+            [
+                Stdio::null(),
+                Stdio::from(child_output.into_owned_fd()),
+                Stdio::null(),
+            ],
+        )
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "abend\n");
+
+    // The PTY's own output is not a reliable record once the slave hangs up, so the target
+    // reports through a file, as the placement test does.
+    let record = dir.path().join("pty-record");
+    let mut pty_spec = LaunchSpec::new(shell()).unwrap();
+    pty_spec.argv.extend([
+        b"-c".to_vec(),
+        format!("{{ {script}; }} > \"$1\"").into_bytes(),
+        b"sh".to_vec(),
+        record.as_os_str().as_encoded_bytes().to_vec(),
+    ]);
+    // Fresh descriptions: the pipe launch above already read the first ones to their end.
+    pty_spec.fds = vec![open("pty-first", "a"), open("pty-second", "b")];
+    let (mut pty_child, _master) = rt
+        .spawn_pty(&pty_spec, process_guard::PtySize::default())
+        .unwrap();
+    assert!(pty_child.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "abend\n");
+
+    let mut plain = LaunchSpec::new(shell()).unwrap();
+    plain.argv.extend([
+        b"-c".to_vec(),
+        b"if [ -e /proc/self/fd/3 ]; then echo leak; fi; echo end".to_vec(),
+    ]);
+    let (mut output, child_output) = UnixStream::pair().unwrap();
+    let mut child = rt
+        .spawn(
+            &plain,
+            [
+                Stdio::null(),
+                Stdio::from(child_output.into_owned_fd()),
+                Stdio::null(),
+            ],
+        )
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "end\n");
+}
+
+// Given: the write end of a socket handed to a target that closes it and then waits on its input
+// / When: the core drops its own copy / Then: the read end reaches end-of-file while the target is
+// still running, because the guard helper keeps no copy after the fork.
+#[test]
+fn a_handed_down_descriptor_closes_when_the_target_and_the_core_close_theirs() {
+    let rt = runtime();
+    let (mut watched, handed) = UnixStream::pair().unwrap();
+    let mut spec = LaunchSpec::new(shell()).unwrap();
+    spec.argv
+        .extend([b"-c".to_vec(), b"exec 3>&-; read line; echo done".to_vec()]);
+    spec.fds = vec![std::sync::Arc::new(handed.into_owned_fd())];
+    let (mut release, child_input) = UnixStream::pair().unwrap();
+    let (mut output, child_output) = UnixStream::pair().unwrap();
+    let mut child = rt
+        .spawn(
+            &spec,
+            [
+                Stdio::from(child_input.into_owned_fd()),
+                Stdio::from(child_output.into_owned_fd()),
+                Stdio::null(),
+            ],
+        )
+        .unwrap();
+    drop(spec);
+
+    let mut rest = Vec::new();
+    watched.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the target waits for its input"
+    );
+
+    release.write_all(b"\n").unwrap();
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "done\n");
+    assert!(child.wait().unwrap().success());
 }

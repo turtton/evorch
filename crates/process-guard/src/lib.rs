@@ -47,6 +47,10 @@ mod client {
         pub argv: Vec<Vec<u8>>,
         pub env: Vec<(Vec<u8>, Vec<u8>)>,
         pub cwd: Vec<u8>,
+        /// Descriptors the target inherits as 3, 4, ... in this order, and no
+        /// others. They reach the guard as `SCM_RIGHTS`, never by inheritance.
+        #[serde(skip)]
+        pub fds: Vec<Arc<OwnedFd>>,
     }
     impl LaunchSpec {
         pub fn new(program: impl AsRef<std::ffi::OsStr>) -> io::Result<Self> {
@@ -56,6 +60,7 @@ mod client {
                     .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
                     .collect(),
                 cwd: std::env::current_dir()?.as_os_str().as_bytes().to_vec(),
+                fds: Vec::new(),
             })
         }
     }
@@ -296,6 +301,10 @@ mod client {
                 }
                 for chunk in bytes.chunks(wire::FRAME_LIMIT) {
                     wire::send(&mut stream, Kind::LaunchChunk, chunk, Some(deadline))?;
+                }
+                if !spec.fds.is_empty() {
+                    let fds = spec.fds.iter().map(|fd| fd.as_fd()).collect::<Vec<_>>();
+                    wire::send_fds(&mut stream, &fds, Some(deadline))?;
                 }
                 wire::send(&mut stream, Kind::LaunchEnd, &[], Some(deadline))?;
                 let (kind, p) = wire::receive_with_abort(

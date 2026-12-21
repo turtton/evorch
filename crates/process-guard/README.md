@@ -12,7 +12,16 @@ GuardRuntime::spawn_pty(&LaunchSpec, PtySize)
     -> std::io::Result<(GuardChild, PtyMaster)>
 ```
 
-- `LaunchSpec` still describes only target argv/env/cwd. `spawn` selects direct;
+- `LaunchSpec` describes target argv/env/cwd and, optionally, `fds`: descriptors
+  the target inherits as 3, 4, ... in order (at most `wire::FD_LIMIT`). They are
+  never inherited by the helper: the core sends them on the authenticated stream
+  as one `LaunchFds` frame with `SCM_RIGHTS`, between the chunks and `LaunchEnd`.
+  The rights must arrive with the bytes of that frame and match its count; rights
+  that are missing, extra, duplicated or carried by any other frame end the
+  launch. The helper keeps them close-on-exec above the slots, the target
+  `dup2`s them into place right before exec, and the helper drops its copies once
+  it has forked the target. Without `fds` the target
+  still gets only its standard streams. `spawn` selects direct;
   `spawn_pty` selects PTY. The authenticated wire request carries the explicit
   mode, which must match the helper's launch mode. No raw `Command`,
   slave/master descriptor, or numeric PID/PGID ownership API is exposed.

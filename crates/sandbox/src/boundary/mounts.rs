@@ -16,6 +16,8 @@ pub(crate) struct BoundaryMount {
     pub cache: bool,
     /// Pinned run-start identity of a thread-only directory.
     pub identity: Option<RegionIdentity>,
+    /// The tool home a cache lies below, held to its kept identity.
+    pub anchor: Option<super::ToolHomeAnchor>,
     /// `host` is the real path found when the plan was made (or the source that
     /// was missing then): it is used verbatim and never resolved again.
     pub fixed_root: bool,
@@ -32,6 +34,7 @@ impl BoundaryMount {
             home_alias: false,
             cache: false,
             identity: None,
+            anchor: None,
             fixed_root: false,
         }
     }
@@ -45,12 +48,11 @@ impl BoundaryMount {
         }
     }
 
-    pub fn flag(&self) -> &'static str {
-        match (self.access, self.optional) {
-            (PathAccess::ReadOnly, true) => "--ro-bind-try",
-            (PathAccess::ReadOnly, false) => "--ro-bind",
-            (PathAccess::ReadWrite, true) => "--bind-try",
-            (PathAccess::ReadWrite, false) => "--bind",
+    /// The bubblewrap flag that binds this mount from a descriptor.
+    pub fn fd_flag(&self) -> &'static str {
+        match self.access {
+            PathAccess::ReadOnly => "--ro-bind-fd",
+            PathAccess::ReadWrite => "--bind-fd",
         }
     }
 }
@@ -107,14 +109,25 @@ impl SandboxBoundary {
         let mut projections = mirrors.clone();
         let mut early = Vec::new();
         let mut late = Vec::new();
+        let homes: Vec<_> = [&self.cargo_home, &self.rustup_home]
+            .into_iter()
+            .flatten()
+            .map(|home| (home.clone(), super::tool_home_anchor(home)))
+            .collect();
         for cache in caches {
-            let host = if mirrors.is_empty() {
-                cache.host.clone()
-            } else {
-                cache
-                    .host
-                    .canonicalize()
-                    .unwrap_or_else(|_| cache.host.clone())
+            // Never resolved by name here: the tool home was resolved once, when it
+            // was first declared, and the wrap walks the cache below it without
+            // following links, from the home it holds to its kept identity.
+            let host = cache.host.clone();
+            let Some(anchor) = homes
+                .iter()
+                .find(|(home, _)| host.starts_with(home))
+                .map(|(_, anchor)| anchor.clone())
+            else {
+                continue;
+            };
+            let Some(anchor) = anchor else {
+                continue;
             };
             // Destination coverage replaces the automatic mount. Canonical
             // source coverage alone must retain its different Cargo/Rustup alias.
@@ -149,12 +162,19 @@ impl SandboxBoundary {
                 sandbox: cache.sandbox.clone(),
                 access,
                 cache: true,
+                anchor: anchor.clone(),
                 fixed_root: !mirrors.is_empty(),
                 home_alias: source_cover.is_some() && cache.sandbox.starts_with(SANDBOX_HOME),
                 ..BoundaryMount::direct(&cache.host, ReadOnly, false)
             };
             if source_cover.is_some() {
-                projections.push(BoundaryMount::alias(&host, &cache.sandbox, access, true));
+                // Part of the cache family: omitted with the cache when its source is absent.
+                projections.push(BoundaryMount {
+                    fixed_root: mount.fixed_root,
+                    cache: true,
+                    anchor: anchor.clone(),
+                    ..BoundaryMount::alias(&host, &cache.sandbox, access, true)
+                });
                 early.push(mount);
             } else if ancestor {
                 early.push(mount);
@@ -276,12 +296,14 @@ fn project(
     optional: bool,
 ) -> Option<BoundaryMount> {
     if mirror.host.starts_with(path) {
-        Some(BoundaryMount::alias(
-            &mirror.host,
-            &mirror.sandbox,
-            access,
-            optional,
-        ))
+        // The alias binds the mirror's own source, so it keeps that source's fixing
+        // and its cache family.
+        Some(BoundaryMount {
+            fixed_root: mirror.fixed_root,
+            cache: mirror.cache,
+            anchor: mirror.anchor.clone(),
+            ..BoundaryMount::alias(&mirror.host, &mirror.sandbox, access, optional)
+        })
     } else {
         path.strip_prefix(&mirror.host).ok().map(|relative| {
             BoundaryMount::alias(path, &mirror.sandbox.join(relative), access, optional)
@@ -328,10 +350,14 @@ fn append_region(
             .iter()
             .filter(|m| m.host_region && (!m.cache || m.host.exists()))
         {
-            let host = region
-                .host
-                .canonicalize()
-                .unwrap_or_else(|_| region.host.clone());
+            let host = if region.cache {
+                region.host.clone()
+            } else {
+                region
+                    .host
+                    .canonicalize()
+                    .unwrap_or_else(|_| region.host.clone())
+            };
             if let Some(alias) = project(mirror, &host, region.access, region.optional) {
                 restored.push(alias);
             }

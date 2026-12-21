@@ -41,6 +41,8 @@ pub struct OwnedCommand {
     #[cfg(target_os = "linux")]
     cpu: Option<crate::cpu_budget::linux::Placement>,
     stdio: [Option<Stdio>; 3],
+    /// See [`OwnedCommand::inherit_fds`].
+    fds: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 impl OwnedCommand {
     pub fn new(program: impl AsRef<OsStr>) -> Self {
@@ -54,7 +56,18 @@ impl OwnedCommand {
             #[cfg(target_os = "linux")]
             cpu: None,
             stdio: [None, None, None],
+            fds: Vec::new(),
         }
+    }
+    /// Descriptors the target inherits as 3, 4, ... in this order, and no
+    /// others. Only the guarded Linux launch supports them; elsewhere a launch
+    /// with any is refused.
+    pub fn inherit_fds(
+        &mut self,
+        fds: impl IntoIterator<Item = std::sync::Arc<std::os::fd::OwnedFd>>,
+    ) -> &mut Self {
+        self.fds.extend(fds);
+        self
     }
     /// Explicit library runtime takes precedence over installed/inherited policy.
     #[cfg(target_os = "linux")]
@@ -179,6 +192,7 @@ impl OwnedCommand {
                 .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
                 .collect(),
             cwd: cwd.as_os_str().as_bytes().to_vec(),
+            fds: self.fds.clone(),
         })
     }
     #[cfg(target_os = "linux")]
@@ -344,8 +358,20 @@ impl OwnedCommand {
         result
     }
     #[cfg(not(target_os = "linux"))]
+    fn check_no_fds(&self) -> std::io::Result<()> {
+        if self.fds.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "inherited descriptors need the guarded Linux launch",
+            ))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn pty(&self) -> std::io::Result<portable_pty::CommandBuilder> {
         self.check_nul()?;
+        self.check_no_fds()?;
         let mut command = portable_pty::CommandBuilder::new(self.command.get_program());
         command.args(self.command.get_args());
         if !self.inherit_env {
@@ -370,6 +396,7 @@ impl OwnedCommand {
     #[cfg(not(target_os = "linux"))]
     pub(super) fn raw(&mut self) -> std::io::Result<Command> {
         self.check_nul()?;
+        self.check_no_fds()?;
         let mut command = Command::new(self.command.get_program());
         command.args(self.command.get_args());
         if !self.inherit_env {

@@ -4,7 +4,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 fn fixture(home: &Path, paths: LivePaths, access: PathAccess) -> BwrapSandbox {
-    let mut boundary = SandboxBoundary::new(home.parent().unwrap().join("project"))
+    let project = home.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let mut boundary = SandboxBoundary::new(project)
         .without_tool_caches()
         .with_allowed(paths, access);
     boundary.host_home = Some(home.into());
@@ -13,40 +15,46 @@ fn fixture(home: &Path, paths: LivePaths, access: PathAccess) -> BwrapSandbox {
 
 #[test]
 fn wrap_mirrors_live_declarations_and_keeps_forced_environment_and_network_variant() {
-    let home = tempfile::tempdir().unwrap();
-    let first = home.path().join(".cargo/targets");
-    let second = home.path().join(".cache/tool/data");
+    let (_dir, home) = super::tests::real_dir();
+    let first = home.join(".cargo/targets");
+    let second = home.join(".cache/tool/data");
     fs::create_dir_all(&first).unwrap();
     fs::create_dir_all(&second).unwrap();
     for access in [PathAccess::ReadOnly, PathAccess::ReadWrite] {
         let live = LivePaths::new(vec![first.clone()]);
-        let sandbox = fixture(home.path(), live.clone(), access);
+        let sandbox = fixture(&home, live.clone(), access);
         let spec = super::tests::spec(None);
         let before = sandbox.wrap(spec.clone()).unwrap();
         let flag = if access == PathAccess::ReadWrite {
-            "--bind-try"
+            "--bind"
         } else {
-            "--ro-bind-try"
+            "--ro-bind"
         };
-        let contains = |args: &[String], source: &Path, destination: &Path| {
-            args.windows(3).any(|a| {
-                a[0] == flag
-                    && a[1] == source.to_string_lossy()
-                    && a[2] == destination.to_string_lossy()
-            })
+        let contains = |command: &WrappedCommand, source: &Path, destination: &Path| {
+            super::tests::mounts(&command.args, &command.fds)
+                .iter()
+                .any(|a| {
+                    a[0] == flag
+                        && a[1] == source.to_string_lossy()
+                        && a[2] == destination.to_string_lossy()
+                })
         };
-        assert!(contains(&before.args, &first, &first));
+        assert!(contains(&before, &first, &first));
         assert!(contains(
-            &before.args,
+            &before,
             &first,
             Path::new("/tmp/home/.cargo/targets")
         ));
         live.set(vec![second.clone()]);
         let after = sandbox.wrap(spec.clone()).unwrap();
-        assert!(!after.args.iter().any(|a| a == &first.to_string_lossy()));
-        assert!(contains(&after.args, &second, &second));
+        assert!(
+            !super::tests::mounts(&after.args, &after.fds)
+                .iter()
+                .any(|a| a[1] == first.to_string_lossy())
+        );
+        assert!(contains(&after, &second, &second));
         assert!(contains(
-            &after.args,
+            &after,
             &second,
             Path::new("/tmp/home/.cache/tool/data")
         ));
@@ -125,28 +133,24 @@ fn preparation_fails_closed_when_an_original_bind_covers_private_home() {
 
 #[test]
 fn deep_child_of_ro_cache_prepares_only_private_parents_and_preserves_priority() {
-    let home = tempfile::tempdir().unwrap();
-    let deep = home.path().join(".cargo/registry/src/index/dep");
+    let (_dir, home) = super::tests::real_dir();
+    let deep = home.join(".cargo/registry/src/index/dep");
     fs::create_dir_all(&deep).unwrap();
     let mut sandbox = fixture(
-        home.path(),
+        &home,
         LivePaths::new(vec![deep.clone()]),
         PathAccess::ReadWrite,
     );
-    sandbox.config.boundary.cargo_home = Some(home.path().join(".cargo"));
+    sandbox.config.boundary.cargo_home = Some(home.join(".cargo"));
     let command = sandbox.wrap(super::tests::spec(None)).unwrap();
-    let mounts: Vec<_> = command
-        .args
-        .windows(3)
-        .filter(|a| super::tests::is_mount(&a[0]))
-        .collect();
+    let mounts = super::tests::mounts(&command.args, &command.fds);
     let parent = mounts
         .iter()
         .position(|a| a[0] == "--ro-bind" && a[2] == "/tmp/home/.cargo/registry/src")
         .unwrap();
     let child = mounts
         .iter()
-        .position(|a| a[0] == "--bind-try" && a[2] == "/tmp/home/.cargo/registry/src/index/dep")
+        .position(|a| a[0] == "--bind" && a[2] == "/tmp/home/.cargo/registry/src/index/dep")
         .unwrap();
     assert!(parent < child);
     assert!(sandbox.scratch.join("home/.cargo/registry").is_dir());
@@ -158,19 +162,23 @@ fn deep_child_of_ro_cache_prepares_only_private_parents_and_preserves_priority()
     );
 }
 
+// Given: an allowed source that vanished before the command / When: wrapping / Then: the absent
+// grant is left out, and neither it nor its private HOME parent is recreated.
 #[test]
-fn vanished_allowed_sources_keep_try_binds_and_are_not_recreated() {
-    let home = tempfile::tempdir().unwrap();
-    let missing = home.path().join(".cache/tool/data");
+fn vanished_allowed_sources_are_left_out_and_not_recreated() {
+    let (_dir, home) = super::tests::real_dir();
+    let missing = home.join(".cache/tool/data");
     let sandbox = fixture(
-        home.path(),
+        &home,
         LivePaths::new(vec![missing.clone()]),
         PathAccess::ReadWrite,
     );
     let command = sandbox.wrap(super::tests::spec(None)).unwrap();
-    assert!(command.args.windows(3).any(|a| a[0] == "--bind-try"
-        && a[1] == missing.to_string_lossy()
-        && a[2] == "/tmp/home/.cache/tool/data"));
-    assert!(!home.path().join(".cache").exists());
+    assert!(
+        !super::tests::mounts(&command.args, &command.fds)
+            .iter()
+            .any(|a| a[1] == missing.to_string_lossy() || a[2] == "/tmp/home/.cache/tool/data")
+    );
+    assert!(!home.join(".cache").exists());
     assert!(!sandbox.scratch.join("home/.cache").exists());
 }
